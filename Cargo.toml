@@ -1,0 +1,19 @@
+[package]
+name = "shelter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
+
+[build-dependencies]
+treat-build = { path = ".treat-local/source/crates/treat-build", version = "=0.1.0" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
