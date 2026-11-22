@@ -1,0 +1,310 @@
+#!/usr/bin/env bash
+# End-to-end test: runs a real shelter-server and drives it with the
+# `shl` CLI, the stock `jj` binary and `git`.
+#
+#   scripts/e2e.sh            # builds the release server (`npm run build`) and
+#                             # the debug CLI first
+#   KEEP=1 scripts/e2e.sh     # keep the temp directory for inspection
+#
+# Requires a completed `npm run setup`, plus `jj` (same version as the jj-lib
+# this workspace depends on), `git` and `lsof` on PATH.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+(cd "$ROOT" && npm run --silent build)
+cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p shelter-cli
+SH="$ROOT/target/debug/shl"
+
+TMP="$(mktemp -d)"
+PORT=$((20000 + RANDOM % 20000))
+BASE="http://127.0.0.1:$PORT"
+URL="$BASE/alice/demo"
+SERVER_PID= LAUNCHER_PID=
+# `npm start`'s launcher runs target/release/shelter-server inside the Treat
+# checkout's Nix shell with the local Bun runtime. SERVER_PID is the server
+# process itself, found by its port, so stopping it ends the launcher too.
+start_server() {
+  node "$ROOT/scripts/treat.mjs" start --listen "127.0.0.1:$PORT" --data "$TMP/server-data" \
+    >>"$TMP/server.log" 2>&1 &
+  LAUNCHER_PID=$!
+  for _ in $(seq 600); do
+    if curl -sf "$BASE/healthz" >/dev/null; then
+      SERVER_PID="$(lsof -t -i "tcp:$PORT" -s tcp:LISTEN)"
+      return
+    fi
+    sleep 0.1
+  done
+  echo "server did not start; see $TMP/server.log" >&2
+  exit 1
+}
+stop_server() {
+  kill "$SERVER_PID" 2>/dev/null || true
+  wait "$LAUNCHER_PID" 2>/dev/null || true
+}
+cleanup() {
+  stop_server
+  if [[ -z "${KEEP:-}" ]]; then rm -rf "$TMP"; else echo "kept $TMP"; fi
+}
+trap cleanup EXIT
+start_server
+
+# Isolate from the user's jj, git and Shelter configuration.
+export JJ_CONFIG="$TMP/jjconfig.toml"
+export SHELTER_CREDENTIALS="$TMP/credentials.toml"
+export SHELTER_SERVERS="$TMP/servers.toml"
+export GIT_CONFIG_GLOBAL="$TMP/gitconfig" GIT_CONFIG_NOSYSTEM=1
+touch "$JJ_CONFIG" "$GIT_CONFIG_GLOBAL"
+
+step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+# Reads all input (unlike `grep -q`), so jj never fails with a broken pipe
+# under `pipefail`.
+contains() { grep -e "$1" >/dev/null; }
+as() { export JJ_USER="$1" JJ_EMAIL="$(echo "$1" | tr '[:upper:]' '[:lower:]')@example.com"; }
+commit_id() { jj log --no-pager --no-graph --ignore-working-copy -r "$1" -T 'commit_id'; }
+has_bookmark() { jj bookmark list --all --no-pager --ignore-working-copy 2>/dev/null | contains "^$1"; }
+op_id() { jj op log --no-pager --no-graph --ignore-working-copy -n 1 -T 'id'; }
+# The Git ref a Shelter remote-tracking bookmark is mirrored to.
+git_ref() { git --git-dir "$(jj git root --ignore-working-copy)" rev-parse --verify --quiet "refs/remotes/$1"; }
+
+step "server aliases"
+# The first server added becomes the default server.
+"$SH" server add local "$BASE"
+"$SH" server list | contains "^\* local $BASE\$" || fail "local is not the default server"
+
+step "alice creates a project and pushes main"
+as Alice
+cd "$TMP"
+"$SH" init alice
+cd alice
+mkdir src
+printf 'fn main() {}\n' > src/main.rs
+chmod +x src/main.rs
+ln -s src/main.rs LINK
+seq 1 20000 > numbers.txt
+jj describe -m "Initial commit" && jj new && jj bookmark create main -r @-
+"$SH" project create "$URL"
+"$SH" push -b main
+
+step "credentials in URLs are refused"
+if "$SH" remote add creds "http://user:secret@127.0.0.1:$PORT/alice/demo" 2>/dev/null; then
+  fail "URL with credentials was accepted"
+fi
+
+step "bob clones"
+as Bob
+cd "$TMP"
+"$SH" clone local:alice/demo bob
+cd bob
+[[ -x src/main.rs ]] || fail "executable bit lost"
+[[ "$(readlink LINK)" == "src/main.rs" ]] || fail "symlink lost"
+[[ "$(commit_id main)" == "$(cd ../alice && commit_id main)" ]] || fail "commit ids differ"
+
+step "bob pushes an edit (snapshot without running jj)"
+sed -i.bak 's/^10000$/ten thousand/' numbers.txt && rm numbers.txt.bak
+jj describe -m "Spell out 10000" && jj new && jj bookmark move main --to @-
+echo "// unsnapshotted edit" >> src/main.rs
+jj describe --ignore-working-copy -r @- -m "Spell out 10000 (edited)"
+jj bookmark move main --to @- --ignore-working-copy
+"$SH" push
+jj file show --no-pager --ignore-working-copy -r @ src/main.rs | contains "unsnapshotted" \
+  || fail "shelter push did not snapshot the working copy"
+
+step "alice's stale push is rejected, fetch conflicts the bookmark"
+as Alice
+cd "$TMP/alice"
+echo notes > notes.txt
+jj describe -m "Alice notes" && jj bookmark move main --to @
+if "$SH" push 2>/dev/null; then fail "stale push was accepted"; fi
+"$SH" fetch
+jj bookmark list --no-pager main | contains conflicted || fail "bookmark should be conflicted"
+jj rebase -r @ -d main@origin && jj bookmark set main -r @ && "$SH" push
+
+step "a push whose result was lost can be retried"
+jj new main -m "Retry me" && echo retry > retry.txt && jj bookmark move main --to @
+"$SH" push
+jj undo
+[[ "$(commit_id main@origin)" != "$(commit_id main)" ]] || fail "undo did not restore main@origin"
+"$SH" push
+[[ "$(commit_id main@origin)" == "$(commit_id main)" ]] || fail "retry did not record main@origin"
+
+step "rewrites on the remote rebase local descendants"
+jj new main -m "Alice's follow-up" && echo more > more.txt && jj new
+as Bob
+cd "$TMP/bob"
+"$SH" fetch
+jj describe -r main -m "Retry me (reworded by Bob)" --ignore-immutable
+"$SH" push -b main
+as Alice
+cd "$TMP/alice"
+old_main="$(commit_id main)"
+"$SH" fetch
+parent_desc="$(jj log --no-pager --no-graph -r 'description(substring:"follow-up")-' -T 'description')"
+[[ "$parent_desc" == *"reworded by Bob"* ]] || fail "follow-up was not rebased onto the rewrite: $parent_desc"
+jj evolog --no-pager --no-graph --ignore-working-copy -r main -T 'commit.commit_id() ++ "\n"' \
+  | contains "^$old_main" || fail "the fetched rewrite has no evolog link to $old_main"
+
+step "Git refs mirror the remote-tracking bookmarks"
+[[ "$(git_ref origin/main)" == "$(commit_id main@origin)" ]] || fail "refs/remotes/origin/main is stale"
+before="$(op_id)"
+jj git import --ignore-working-copy
+[[ "$(op_id)" == "$before" ]] || fail "jj git import changed something after shelter fetch"
+
+step "push -c --dry-run leaves no bookmark behind"
+jj new main -m "Dry run" && echo dry > dry.txt
+"$SH" push -c @ --dry-run
+if jj bookmark list --no-pager | contains '^push-'; then fail "dry run created a bookmark"; fi
+jj abandon @
+
+step "conflicted commits round-trip"
+jj new main -m "side A" && echo A > c.txt && A="$(jj log --no-pager --no-graph -r @ -T change_id)"
+jj new main -m "side B" && echo B > c.txt && B="$(jj log --no-pager --no-graph -r @ -T change_id)"
+jj new "$A" "$B" -m "conflicted merge" && jj bookmark create conflicted -r @
+"$SH" push -b conflicted
+as Carol
+cd "$TMP"
+"$SH" clone "$URL" carol
+cd carol
+jj log --no-pager -r conflicted@origin | contains "(conflict)" || fail "conflict lost"
+[[ "$(commit_id conflicted@origin)" == "$(cd ../alice && commit_id conflicted)" ]] || fail "conflicted commit id differs"
+
+step "an untracked remote bookmark is not overwritten"
+has_bookmark "conflicted@origin" || fail "carol should see conflicted@origin"
+jj new main -m "Carol's unrelated work" && echo carol > carol.txt
+jj bookmark create conflicted -r @
+if "$SH" push -b conflicted 2>/dev/null; then fail "push overwrote an untracked remote bookmark"; fi
+jj bookmark delete conflicted
+
+step "deleting a bookmark"
+as Alice
+cd "$TMP/alice"
+jj bookmark delete conflicted
+"$SH" push
+"$SH" project info | contains conflicted || fail "a bare push must not delete bookmarks"
+"$SH" push --deleted
+cd "$TMP/carol"
+"$SH" fetch
+if has_bookmark conflicted; then fail "deletion not fetched"; fi
+
+step "snapshot.auto-track is honoured"
+cd "$TMP/alice"
+cp "$JJ_CONFIG" "$TMP/jjconfig.bak"
+printf '[snapshot]\nauto-track = "none()"\n' >> "$JJ_CONFIG"
+echo secret > secret.txt
+"$SH" fetch
+if jj file list --no-pager --ignore-working-copy -r @ | contains secret.txt; then
+  fail "untracked file was snapshotted"
+fi
+rm secret.txt
+cp "$TMP/jjconfig.bak" "$JJ_CONFIG"
+
+step "history written by plain git round-trips"
+cd "$TMP"
+git init -q -b main gitsrc
+(
+  cd gitsrc
+  echo a > a.txt && git add a.txt
+  git -c user.name=G -c user.email=g@example.com commit -q -m "made by git"
+  # A commit with headers jj doesn't model: an unknown header and a gpgsig.
+  tree="$(git rev-parse HEAD^{tree})"
+  parent="$(git rev-parse HEAD)"
+  {
+    printf 'tree %s\nparent %s\n' "$tree" "$parent"
+    printf 'author G <g@example.com> 1700000000 +0130\ncommitter G <g@example.com> 1700000000 +0130\n'
+    printf 'x-custom-header kept verbatim\n'
+    printf 'gpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lHAAAAAQ==\n -----END SSH SIGNATURE-----\n'
+    printf '\nunusual commit\n'
+  } > ../odd-commit
+  odd="$(git hash-object -t commit -w --literally ../odd-commit)"
+  git update-ref refs/heads/main "$odd"
+)
+jj git clone --no-colocate --quiet gitsrc fromgit
+cd fromgit
+if "$SH" remote add origin "$BASE/alice/fromgit" 2>/dev/null; then
+  fail "a Shelter remote may not shadow the Git remote origin"
+fi
+"$SH" project create alice/fromgit --remote shelter
+# Like `jj git push`, a bookmark that already tracks another remote must be
+# tracked on the new remote before it is created there.
+jj bookmark track main@shelter
+"$SH" push --remote shelter -b main
+cd "$TMP"
+"$SH" clone "$BASE/alice/fromgit" fromgit-clone
+[[ "$(cd fromgit-clone && commit_id main)" == "$(cd gitsrc && git rev-parse main)" ]] \
+  || fail "git-made commit id changed in transit"
+
+step "nested project paths"
+cd "$TMP/alice"
+"$SH" project create "$BASE/acme/tools/demo" --remote nested
+jj bookmark track main@nested
+"$SH" push --remote nested -b main
+"$SH" project list local:acme | contains "acme/tools/demo" || fail "nested project not listed"
+
+step "a colocated workspace with a Shelter remote"
+as Dave
+cd "$TMP"
+jj git init --colocate --quiet dave
+cd dave
+"$SH" remote add origin "$URL"
+"$SH" fetch
+jj bookmark track main@origin
+jj new main -m "Dave's change" && echo dave > dave.txt
+jj bookmark move main --to @ && jj new
+"$SH" push -b main
+dave_main="$(commit_id main)"
+jj log --no-pager >/dev/null && jj status --no-pager >/dev/null && jj new && jj abandon
+[[ "$(commit_id main@origin)" == "$dave_main" ]] || fail "jj moved main@origin after the push"
+[[ "$(git_ref origin/main)" == "$dave_main" ]] || fail "refs/remotes/origin/main not exported by push"
+as Alice
+cd "$TMP/alice"
+"$SH" fetch
+jj new main -m "Alice after Dave" && echo after > after.txt && jj bookmark move main --to @
+"$SH" push -b main
+alice_main="$(commit_id main)"
+as Dave
+cd "$TMP/dave"
+"$SH" fetch
+jj log --no-pager >/dev/null
+[[ "$(commit_id main@origin)" == "$alice_main" ]] || fail "colocated fetch did not update main@origin"
+[[ "$(commit_id main)" == "$alice_main" ]] || fail "colocated fetch did not move main"
+[[ "$(git_ref origin/main)" == "$alice_main" ]] || fail "refs/remotes/origin/main is stale"
+if jj bookmark list --all --no-pager main | contains conflict; then fail "main is conflicted"; fi
+"$SH" remote remove origin
+if git_ref origin/main >/dev/null; then fail "remote remove left refs/remotes/origin/main"; fi
+jj log --no-pager >/dev/null
+if has_bookmark "main@origin"; then fail "jj re-imported main@origin after remote remove"; fi
+
+step "editing, moving and deleting a project"
+as Alice
+cd "$TMP/alice"
+"$SH" project create alice/scratch --remote scratch --description "throwaway"
+jj bookmark track main@scratch
+"$SH" push --remote scratch -b main
+if "$SH" project edit scratch 2>/dev/null; then fail "project edit without options was accepted"; fi
+if "$SH" project edit scratch --path "$BASE/alice/elsewhere" 2>/dev/null; then
+  fail "project edit --path accepted a URL"
+fi
+"$SH" project edit scratch --description "renamed scratch" --path alice/scratch-renamed
+"$SH" remote list | contains "^scratch $BASE/alice/scratch-renamed\$" || fail "remote scratch was not re-pointed"
+"$SH" fetch --remote scratch
+"$SH" project info scratch | contains "^Project: *alice/scratch-renamed\$" || fail "project info after the move"
+"$SH" project info scratch | contains "^Description: *renamed scratch\$" || fail "description not updated"
+if "$SH" project info local:alice/scratch 2>/dev/null; then fail "the old path still names a project"; fi
+if "$SH" project delete scratch </dev/null 2>/dev/null; then
+  fail "project delete without --yes did not ask for confirmation"
+fi
+"$SH" project info scratch >/dev/null || fail "an unconfirmed delete deleted the project"
+"$SH" project delete scratch --yes 2>&1 | contains "shl remote remove scratch" \
+  || fail "project delete did not hint at removing the remote"
+if "$SH" project info scratch 2>/dev/null; then fail "deleted project still exists"; fi
+if "$SH" project list local:alice | contains scratch; then fail "deleted project still listed"; fi
+"$SH" remote remove scratch
+
+step "server state survives a restart"
+cd "$TMP/alice"
+stop_server
+start_server
+"$SH" project log -n 3
+"$SH" fetch
+
+printf '\n\033[1;32mAll end-to-end checks passed.\033[0m\n'

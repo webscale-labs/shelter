@@ -1,0 +1,222 @@
+//! HTTP-level constants and URL helpers shared by client and server.
+
+/// Prefix of every API endpoint. The API version lives only in this path.
+pub const API_PREFIX: &str = "/api/v1";
+
+/// Protobuf-encoded request/response bodies, including `Error` bodies.
+pub const CONTENT_TYPE_PROTOBUF: &str = "application/x-protobuf";
+
+/// A bare pack (`POST .../-/packs` request body).
+pub const CONTENT_TYPE_PACK: &str = "application/x-shelter-pack";
+
+/// A length-delimited `FetchResponseHeader` followed by a pack.
+pub const CONTENT_TYPE_FETCH: &str = "application/x-shelter-fetch";
+
+/// Raw object payloads returned by the object endpoint.
+pub const CONTENT_TYPE_OBJECT: &str = "application/octet-stream";
+
+/// Response header carrying a machine-readable error code on failures.
+pub const ERROR_CODE_HEADER: &str = "shelter-error-code";
+
+/// Capability: a fetch response may end with an abort record that carries
+/// the server's error (see `pack::abort_record`).
+pub const CAPABILITY_ABORT_RECORD: &str = "abort-record";
+
+/// Most commit IDs in one `has` request.
+pub const MAX_HAS_IDS: usize = 50_000;
+
+/// Fewest segments in a project path (`owner/name`).
+pub const MIN_PROJECT_PATH_SEGMENTS: usize = 2;
+
+/// Most segments in a project path (`owner/group/…/name`).
+pub const MAX_PROJECT_PATH_SEGMENTS: usize = 8;
+
+/// Separates a project path from the endpoint below it in API URLs
+/// (`/api/v1/projects/{path}/-/{endpoint}`).
+pub const ENDPOINT_SEPARATOR: &str = "/-/";
+
+/// Validates one segment of a project path.
+///
+/// Segments are 1-100 characters from `[A-Za-z0-9._-]`, are not `-` (which
+/// separates endpoints in URLs), do not start with a `.` and do not end with
+/// `.git` (to avoid confusion with Git hosts).
+pub fn is_valid_project_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 100
+        && segment != "-"
+        && !segment.starts_with('.')
+        && !segment.ends_with(".git")
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Validates a project path: `owner[/group…]/name`, 2-8 valid segments
+/// separated by single slashes.
+pub fn is_valid_project_path(path: &str) -> bool {
+    let mut segments = 0;
+    for segment in path.split('/') {
+        if !is_valid_project_segment(segment) {
+            return false;
+        }
+        segments += 1;
+    }
+    (MIN_PROJECT_PATH_SEGMENTS..=MAX_PROJECT_PATH_SEGMENTS).contains(&segments)
+}
+
+/// Builds the URL of a project endpoint:
+/// `{server}/api/v1/projects/{path}`, followed by `/-/{endpoint}` when
+/// `endpoint` is non-empty. A trailing slash on `server` is ignored.
+pub fn project_api_url(server: &str, project_path: &str, endpoint: &str) -> String {
+    let server = server.trim_end_matches('/');
+    let mut url = format!("{server}{API_PREFIX}/projects/{project_path}");
+    if !endpoint.is_empty() {
+        url.push_str(ENDPOINT_SEPARATOR);
+        url.push_str(endpoint);
+    }
+    url
+}
+
+/// Validates a bookmark or tag name.
+///
+/// Every name must be usable as a Git ref, because the CLI mirrors
+/// remote-tracking bookmarks as `refs/remotes/<remote>/<name>` (which is what
+/// keeps colocated workspaces working). The rules are those of
+/// `git check-ref-format --branch`, plus a few of Shelter's own so names are
+/// safe in URLs, storage keys and command lines:
+///
+/// - 1-255 bytes;
+/// - `/`-separated components, none empty (no leading, trailing or doubled
+///   `/`), none starting with `.` or ending with `.lock`;
+/// - no `..`, no `@{`, not exactly `@` or `HEAD`, not ending with `.`;
+/// - no control characters, whitespace (Unicode included), or any of
+///   `~ ^ : ? * [ \`;
+/// - not starting with `-`.
+pub fn is_valid_ref_name(name: &str) -> bool {
+    const FORBIDDEN: &[char] = &['~', '^', ':', '?', '*', '[', '\\'];
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "@"
+        && name != "HEAD"
+        && !name.starts_with('-')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || FORBIDDEN.contains(&c))
+        && name.split('/').all(|component| {
+            !component.is_empty() && !component.starts_with('.') && !component.ends_with(".lock")
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_segments() {
+        assert!(is_valid_project_segment("shelter"));
+        assert!(is_valid_project_segment("my_repo-2.0"));
+        assert!(is_valid_project_segment("-x"));
+        assert!(!is_valid_project_segment(""));
+        assert!(!is_valid_project_segment("-"));
+        assert!(!is_valid_project_segment(".hidden"));
+        assert!(!is_valid_project_segment(".repo"));
+        assert!(!is_valid_project_segment("repo.git"));
+        assert!(!is_valid_project_segment("a/b"));
+        assert!(!is_valid_project_segment("a b"));
+    }
+
+    #[test]
+    fn project_paths() {
+        assert!(is_valid_project_path("alice/project"));
+        assert!(is_valid_project_path("org/team/sub/project"));
+        assert!(is_valid_project_path("a/b/c/d/e/f/g/h"));
+        assert!(!is_valid_project_path("a/b/c/d/e/f/g/h/i"));
+        assert!(!is_valid_project_path("alice"));
+        assert!(!is_valid_project_path(""));
+        assert!(!is_valid_project_path("alice//project"));
+        assert!(!is_valid_project_path("/alice/project"));
+        assert!(!is_valid_project_path("alice/project/"));
+        assert!(!is_valid_project_path("alice/-/project"));
+        assert!(!is_valid_project_path("alice/.repo"));
+    }
+
+    #[test]
+    fn project_urls() {
+        assert_eq!(
+            project_api_url("https://host/prefix", "alice/project", ""),
+            "https://host/prefix/api/v1/projects/alice/project"
+        );
+        assert_eq!(
+            project_api_url("https://host/", "org/team/project", "view"),
+            "https://host/api/v1/projects/org/team/project/-/view"
+        );
+        assert_eq!(
+            project_api_url("http://h:8080", "a/b", "objects/tree/00"),
+            "http://h:8080/api/v1/projects/a/b/-/objects/tree/00"
+        );
+    }
+
+    #[test]
+    fn ref_names() {
+        let longest = "a".repeat(255);
+        let too_long = "a".repeat(256);
+        let valid = [
+            "main",
+            "feature/x",
+            "push-kxqzvlmn",
+            "v1.2.3",
+            "a/b/c",
+            "user@host",
+            "a@b{c}",
+            "x-",
+            "a.b",
+            "lock",
+            "a.lock.b",
+            "naïve",
+            "@a",
+            "HEADS",
+            "a/HEAD",
+            longest.as_str(),
+        ];
+        for name in valid {
+            assert!(is_valid_ref_name(name), "{name:?} should be valid");
+        }
+        let invalid = [
+            "",
+            "-rf",
+            "a b",
+            "a\nb",
+            "a\tb",
+            "a\u{7f}b",
+            "a\u{a0}b",
+            "a\u{2003}b",
+            "/a",
+            "a/",
+            "a//b",
+            ".a",
+            "a/.b",
+            "a.lock",
+            "a/b.lock/c",
+            "a..b",
+            "a.",
+            "a/b.",
+            "@",
+            "HEAD",
+            "a@{b",
+            "a~1",
+            "a^",
+            "a:b",
+            "a?",
+            "a*",
+            "a[b",
+            "a\\b",
+            too_long.as_str(),
+        ];
+        for name in invalid {
+            assert!(!is_valid_ref_name(name), "{name:?} should be invalid");
+        }
+    }
+}

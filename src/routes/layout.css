@@ -12,9 +12,3 @@ main {
   margin: 4rem auto;
   padding: 0 1.5rem;
 }
-
-button {
-  font: inherit;
-  padding: 0.5rem 1rem;
-  cursor: pointer;
-}

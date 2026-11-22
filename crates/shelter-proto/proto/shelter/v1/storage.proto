@@ -1,0 +1,81 @@
+// Shelter server storage formats (not part of the wire protocol).
+//
+// These messages describe how shelter-server records a project: rows of
+// its SQLite database, and pack files kept as Treat Assets.
+
+syntax = "proto3";
+
+package shelter.v1;
+
+import "shelter/v1/api.proto";
+import "shelter/v1/objects.proto";
+
+// A row of `shelter_projects`, written once with the project.
+message ProjectConfig {
+  // Storage format version: 2 (records in SQLite, packs as Treat Assets).
+  uint32 storage_version = 1;
+  ObjectFormat object_format = 2;
+  string default_bookmark = 3;
+  string description = 4;
+  int64 created_at_millis = 5;
+  // 16 random bytes generated at creation (`ProjectInfo.project_id`).
+  bytes project_id = 6;
+}
+
+// A row of `shelter_operations`, inserted once under `(project_id, seq)`. The
+// operation with the highest sequence number is the current state of the
+// project. Operation 0 is written with the project.
+message StoredOperation {
+  uint64 seq = 1;
+  int64 timestamp_millis = 2;
+  string description = 3;
+  string client = 4;
+  // Refs after this operation. `view.op_seq == seq`.
+  View view = 5;
+  // Every live pack after this operation (pack IDs: SHA-256 of the stored
+  // pack, hex).
+  repeated string packs = 6;
+  // What changed relative to operation `seq - 1`.
+  repeated RefChange changes = 7;
+  repeated string added_packs = 8;
+}
+
+// The index of a stored pack. It is stored in front of the pack in the same
+// immutable Asset, whose ID is the pack ID (see src/server/pack_file.rs).
+message PackIndex {
+  uint32 version = 1;
+  // Size of the pack in bytes, after the index in the same file.
+  uint64 pack_size = 2;
+  // Sorted by (kind, id).
+  repeated PackIndexEntry entries = 3;
+  // Every commit in the pack, decoded, so the commit graph can be built
+  // without reading pack data.
+  repeated IndexedCommit commits = 4;
+}
+
+// Where an object's frames live inside a stored pack.
+//
+// Every object has exactly one *full* frame: raw or zstd, never a delta, so
+// any object can be read with one ranged read and at most one
+// decompression. If the pusher sent the object as a zstd delta, that frame
+// is kept as well, so fetches can forward it verbatim to clients that have
+// its base. The server never computes deltas itself.
+message PackIndexEntry {
+  // ObjectKind (1 = commit, 2 = tree, 3 = file, 4 = symlink).
+  uint32 kind = 1;
+  bytes id = 2;
+  // The full frame.
+  uint64 offset = 3;
+  uint32 length = 4;
+  // Its encoding: 0 = raw, 1 = zstd.
+  uint32 encoding = 5;
+  // Optional delta frame (encoding 2) and its base, as uploaded.
+  bytes delta_base_id = 6;
+  uint64 delta_offset = 7;
+  uint32 delta_length = 8;
+}
+
+message IndexedCommit {
+  bytes id = 1;
+  Commit commit = 2;
+}

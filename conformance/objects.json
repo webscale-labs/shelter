@@ -1,0 +1,2063 @@
+[
+  {
+    "description": "blob \"hello\\n\" (git hash-object)",
+    "id": "ce013625030ba8dba906f756967f9e9ca394464a",
+    "kind": "file",
+    "name": "id_file_hello",
+    "payload": "68656c6c6f0a",
+    "type": "object_id"
+  },
+  {
+    "description": "the empty blob",
+    "id": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+    "kind": "file",
+    "name": "id_empty_file",
+    "payload": "",
+    "type": "object_id"
+  },
+  {
+    "description": "symlink target README.md (spec 2.3 example)",
+    "id": "42061c01a1c70097d1e4579f29a5adf40abdec95",
+    "kind": "symlink",
+    "name": "id_symlink",
+    "payload": "524541444d452e6d64",
+    "type": "object_id"
+  },
+  {
+    "description": "a file with the same bytes as a symlink has the same ID (both are blobs)",
+    "id": "42061c01a1c70097d1e4579f29a5adf40abdec95",
+    "kind": "file",
+    "name": "id_file_same_bytes_as_symlink",
+    "payload": "524541444d452e6d64",
+    "type": "object_id"
+  },
+  {
+    "description": "the empty tree",
+    "id": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+    "kind": "tree",
+    "name": "id_empty_tree",
+    "payload": "",
+    "type": "object_id"
+  },
+  {
+    "description": "testdata tree-modes (written by git)",
+    "id": "ade4496f7829947054a03060127e2eeb3e4286a4",
+    "kind": "tree",
+    "name": "id_tree_modes",
+    "payload": "31303036343420612d6200ce013625030ba8dba906f756967f9e9ca394464a31303036343420612e6200ce013625030ba8dba906f756967f9e9ca394464a343030303020610066c31ab1b81cb3c5a77682b67611d2d6984ba73d31303036343420613000ce013625030ba8dba906f756967f9e9ca394464a313230303030206c696e6b00f6f28df96c2b40c951164286e08be7c38ec748513130303735352072756e2e7368004163036efa65bd4a469e752267498f01ea36a55c31363030303020737562000123456789abcdef0123456789abcdef01234567",
+    "type": "object_id"
+  },
+  {
+    "description": "testdata commit-root (written by git)",
+    "id": "d7e5a327fb4cb5bbd1734da944ba7666d24c069f",
+    "kind": "commit",
+    "name": "id_commit_root",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f7220416c696365204578616d706c65203c616c696365406578616d706c652e636f6d3e2031373030303030303030202b303133300a636f6d6d697474657220426f62204578616d706c65203c626f62406578616d706c652e636f6d3e2031373030303030313030202d303730300a0a6669727374206c696e650a0a626f6479207769746820c3bc6ec3af636f64650a",
+    "type": "object_id"
+  },
+  {
+    "description": "a file with NUL and high bytes",
+    "id": "9fee52f96ba006e2389e08f9f5ccbafcc43d8ef3",
+    "kind": "file",
+    "name": "id_binary_file",
+    "payload": "000102fffe00",
+    "type": "object_id"
+  },
+  {
+    "description": "the empty payload is the empty tree",
+    "entries": [],
+    "name": "tree_empty",
+    "payload": "",
+    "type": "tree"
+  },
+  {
+    "description": "real git tree with every mode, in Git order (a-b, a.b, tree a, a0, link, run.sh, submodule sub)",
+    "entries": [
+      {
+        "id": "ce013625030ba8dba906f756967f9e9ca394464a",
+        "name": "a-b",
+        "type": "file"
+      },
+      {
+        "id": "ce013625030ba8dba906f756967f9e9ca394464a",
+        "name": "a.b",
+        "type": "file"
+      },
+      {
+        "id": "66c31ab1b81cb3c5a77682b67611d2d6984ba73d",
+        "name": "a",
+        "type": "tree"
+      },
+      {
+        "id": "ce013625030ba8dba906f756967f9e9ca394464a",
+        "name": "a0",
+        "type": "file"
+      },
+      {
+        "id": "f6f28df96c2b40c951164286e08be7c38ec74851",
+        "name": "link",
+        "type": "symlink"
+      },
+      {
+        "id": "4163036efa65bd4a469e752267498f01ea36a55c",
+        "name": "run.sh",
+        "type": "executable_file"
+      },
+      {
+        "id": "0123456789abcdef0123456789abcdef01234567",
+        "name": "sub",
+        "type": "submodule"
+      }
+    ],
+    "name": "tree_modes_git",
+    "payload": "31303036343420612d6200ce013625030ba8dba906f756967f9e9ca394464a31303036343420612e6200ce013625030ba8dba906f756967f9e9ca394464a343030303020610066c31ab1b81cb3c5a77682b67611d2d6984ba73d31303036343420613000ce013625030ba8dba906f756967f9e9ca394464a313230303030206c696e6b00f6f28df96c2b40c951164286e08be7c38ec748513130303735352072756e2e7368004163036efa65bd4a469e752267498f01ea36a55c31363030303020737562000123456789abcdef0123456789abcdef01234567",
+    "type": "tree"
+  },
+  {
+    "description": "real jj-written .jjconflict tree",
+    "entries": [
+      {
+        "id": "c8aeb034b6b1d3f1d84cc0545c83f3a1b0ea9115",
+        "name": ".jjconflict-base-0",
+        "type": "tree"
+      },
+      {
+        "id": "b8c58af0e4c91c626b937e1d68ae37a3d45b9ae2",
+        "name": ".jjconflict-side-0",
+        "type": "tree"
+      },
+      {
+        "id": "71c6e0f54cf4dbcf53ab0df7f12707438af1f449",
+        "name": ".jjconflict-side-1",
+        "type": "tree"
+      },
+      {
+        "id": "c8ea641ab5bf70d65b8845ea2b801a35450abf83",
+        "name": "JJ-CONFLICT-README",
+        "type": "file"
+      },
+      {
+        "id": "a6a99f6ac0eaf7919b28d96d9966627c5543fdbc",
+        "name": "f",
+        "type": "file"
+      }
+    ],
+    "name": "tree_conflict_jj",
+    "payload": "3430303030202e6a6a636f6e666c6963742d626173652d3000c8aeb034b6b1d3f1d84cc0545c83f3a1b0ea91153430303030202e6a6a636f6e666c6963742d736964652d3000b8c58af0e4c91c626b937e1d68ae37a3d45b9ae23430303030202e6a6a636f6e666c6963742d736964652d310071c6e0f54cf4dbcf53ab0df7f12707438af1f449313030363434204a4a2d434f4e464c4943542d524541444d4500c8ea641ab5bf70d65b8845ea2b801a35450abf83313030363434206600a6a99f6ac0eaf7919b28d96d9966627c5543fdbc",
+    "type": "tree"
+  },
+  {
+    "description": "100664 is a non-executable file",
+    "entries": [
+      {
+        "id": "0707070707070707070707070707070707070707",
+        "name": "x",
+        "type": "file"
+      }
+    ],
+    "name": "tree_mode_100664",
+    "payload": "3130303636342078000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "100755 is an executable file",
+    "entries": [
+      {
+        "id": "0707070707070707070707070707070707070707",
+        "name": "x",
+        "type": "executable_file"
+      }
+    ],
+    "name": "tree_mode_100755",
+    "payload": "3130303735352078000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "120000 is a symlink",
+    "entries": [
+      {
+        "id": "0707070707070707070707070707070707070707",
+        "name": "x",
+        "type": "symlink"
+      }
+    ],
+    "name": "tree_mode_120000",
+    "payload": "3132303030302078000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "40000 is a tree",
+    "entries": [
+      {
+        "id": "0707070707070707070707070707070707070707",
+        "name": "x",
+        "type": "tree"
+      }
+    ],
+    "name": "tree_mode_40000",
+    "payload": "34303030302078000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "040000 is also a tree",
+    "entries": [
+      {
+        "id": "0707070707070707070707070707070707070707",
+        "name": "x",
+        "type": "tree"
+      }
+    ],
+    "name": "tree_mode_040000",
+    "payload": "3034303030302078000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "160000 is a submodule",
+    "entries": [
+      {
+        "id": "0707070707070707070707070707070707070707",
+        "name": "x",
+        "type": "submodule"
+      }
+    ],
+    "name": "tree_mode_160000",
+    "payload": "3136303030302078000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "file a sorts before file a.b",
+    "entries": [
+      {
+        "id": "0707070707070707070707070707070707070707",
+        "name": "a",
+        "type": "file"
+      },
+      {
+        "id": "0808080808080808080808080808080808080808",
+        "name": "a.b",
+        "type": "file"
+      }
+    ],
+    "name": "tree_file_then_dotted_file",
+    "payload": "313030363434206100070707070707070707070707070707070707070731303036343420612e62000808080808080808080808080808080808080808",
+    "type": "tree"
+  },
+  {
+    "description": "file a.txt sorts before tree a (compared as a/)",
+    "entries": [
+      {
+        "id": "0707070707070707070707070707070707070707",
+        "name": "a.txt",
+        "type": "file"
+      },
+      {
+        "id": "0808080808080808080808080808080808080808",
+        "name": "a",
+        "type": "tree"
+      }
+    ],
+    "name": "tree_dotted_file_then_dir",
+    "payload": "31303036343420612e74787400070707070707070707070707070707070707070734303030302061000808080808080808080808080808080808080808",
+    "type": "tree"
+  },
+  {
+    "description": "tree a (a/) sorts before file a0",
+    "entries": [
+      {
+        "id": "0707070707070707070707070707070707070707",
+        "name": "a",
+        "type": "tree"
+      },
+      {
+        "id": "0808080808080808080808080808080808080808",
+        "name": "a0",
+        "type": "file"
+      }
+    ],
+    "name": "tree_dir_then_a0",
+    "payload": "34303030302061000707070707070707070707070707070707070707313030363434206130000808080808080808080808080808080808080808",
+    "type": "tree"
+  },
+  {
+    "description": "UTF-8 names sort byte-wise",
+    "entries": [
+      {
+        "id": "0707070707070707070707070707070707070707",
+        "name": "z",
+        "type": "file"
+      },
+      {
+        "id": "0808080808080808080808080808080808080808",
+        "name": "é",
+        "type": "file"
+      }
+    ],
+    "name": "tree_unicode_name",
+    "payload": "313030363434207a00070707070707070707070707070707070707070731303036343420c3a9000808080808080808080808080808080808080808",
+    "type": "tree"
+  },
+  {
+    "description": "tree a before file a.txt is out of Git order",
+    "error": "tree_entries_not_sorted",
+    "name": "tree_dir_before_dotted_file",
+    "payload": "3430303030206100070707070707070707070707070707070707070731303036343420612e747874000808080808080808080808080808080808080808",
+    "type": "tree"
+  },
+  {
+    "description": "file a0 before tree a is out of Git order",
+    "error": "tree_entries_not_sorted",
+    "name": "tree_a0_before_dir",
+    "payload": "31303036343420613000070707070707070707070707070707070707070734303030302061000808080808080808080808080808080808080808",
+    "type": "tree"
+  },
+  {
+    "description": "b before a",
+    "error": "tree_entries_not_sorted",
+    "name": "tree_reverse_order",
+    "payload": "31303036343420620007070707070707070707070707070707070707073130303634342061000808080808080808080808080808080808080808",
+    "type": "tree"
+  },
+  {
+    "description": "the same file name twice is not strictly sorted",
+    "error": "tree_entries_not_sorted",
+    "name": "tree_duplicate_same_kind",
+    "payload": "31303036343420620007070707070707070707070707070707070707073130303634342062000808080808080808080808080808080808080808",
+    "type": "tree"
+  },
+  {
+    "description": "file a and tree a are in Git order but repeat a name",
+    "error": "duplicate_tree_entry",
+    "name": "tree_duplicate_file_and_dir",
+    "payload": "313030363434206100070707070707070707070707070707070707070734303030302061000808080808080808080808080808080808080808",
+    "type": "tree"
+  },
+  {
+    "description": "file a, file a.b, tree a: sorted but a repeats",
+    "error": "duplicate_tree_entry",
+    "name": "tree_duplicate_with_gap",
+    "payload": "313030363434206100070707070707070707070707070707070707070731303036343420612e620008080808080808080808080808080808080808083034303030302061000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "unsupported mode 100600",
+    "error": "unsupported_tree_entry_mode",
+    "name": "tree_bad_mode_100600",
+    "payload": "3130303630302078000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "unsupported mode 644",
+    "error": "unsupported_tree_entry_mode",
+    "name": "tree_bad_mode_644",
+    "payload": "3634342078000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "empty mode",
+    "error": "unsupported_tree_entry_mode",
+    "name": "tree_bad_mode_empty",
+    "payload": "2078000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "leading zero on a file mode",
+    "error": "unsupported_tree_entry_mode",
+    "name": "tree_bad_mode_0100644",
+    "payload": "303130303634342078000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "empty name",
+    "error": "invalid_tree_entry_name",
+    "name": "tree_name_empty",
+    "payload": "31303036343420000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "name .",
+    "error": "invalid_tree_entry_name",
+    "name": "tree_name_dot",
+    "payload": "313030363434202e000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "name ..",
+    "error": "invalid_tree_entry_name",
+    "name": "tree_name_dotdot",
+    "payload": "3430303030202e2e000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "name containing /",
+    "error": "invalid_tree_entry_name",
+    "name": "tree_name_slash",
+    "payload": "31303036343420612f62000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "name byte ff",
+    "error": "tree_entry_name_not_utf8",
+    "name": "tree_name_not_utf8",
+    "payload": "31303036343420ff000707070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "payload ends inside the mode (no space)",
+    "error": "truncated_tree_entry_mode",
+    "name": "tree_truncated_mode",
+    "payload": "313030",
+    "type": "tree"
+  },
+  {
+    "description": "payload ends inside the name (no NUL)",
+    "error": "truncated_tree_entry_name",
+    "name": "tree_truncated_name",
+    "payload": "3130303634342078",
+    "type": "tree"
+  },
+  {
+    "description": "only 19 bytes of the ID",
+    "error": "truncated_tree_entry_id",
+    "name": "tree_truncated_id",
+    "payload": "31303036343420780007070707070707070707070707070707070707",
+    "type": "tree"
+  },
+  {
+    "description": "a complete entry followed by a partial mode",
+    "error": "truncated_tree_entry_mode",
+    "name": "tree_truncated_after_entry",
+    "payload": "313030363434207800070707070707070707070707070707070707070731303036",
+    "type": "tree"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "alice@example.com",
+        "name": "Alice Example",
+        "timestamp_millis": 1700000000000,
+        "tz_offset_minutes": 90
+      },
+      "change_id": "f960324b666e5d2295b2ce8bddad32df",
+      "committer": {
+        "email": "bob@example.com",
+        "name": "Bob Example",
+        "timestamp_millis": 1700000100000,
+        "tz_offset_minutes": -420
+      },
+      "conflict_labels": [],
+      "description": "first line\n\nbody with ünïcode\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "real git root commit: no parent -> root commit, synthetic change ID, +0130/-0700 offsets, UTF-8 message",
+    "id": "d7e5a327fb4cb5bbd1734da944ba7666d24c069f",
+    "name": "commit_git_root",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f7220416c696365204578616d706c65203c616c696365406578616d706c652e636f6d3e2031373030303030303030202b303133300a636f6d6d697474657220426f62204578616d706c65203c626f62406578616d706c652e636f6d3e2031373030303030313030202d303730300a0a6669727374206c696e650a0a626f6479207769746820c3bc6ec3af636f64650a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "alice@example.com",
+        "name": "Alice Example",
+        "timestamp_millis": 1700000000000,
+        "tz_offset_minutes": 90
+      },
+      "change_id": "1eef26e2bdae543c630c55895dc52ac4",
+      "committer": {
+        "email": "bob@example.com",
+        "name": "Bob Example",
+        "timestamp_millis": 1700000100000,
+        "tz_offset_minutes": -420
+      },
+      "conflict_labels": [],
+      "description": "second\n",
+      "extra_trees": [],
+      "parents": [
+        "d7e5a327fb4cb5bbd1734da944ba7666d24c069f"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "real git child commit",
+    "id": "d6052a112354a3ba91aa30c63c2a75bd4764f778",
+    "name": "commit_git_child",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a706172656e7420643765356133323766623463623562626431373334646139343462613736363664323463303639660a617574686f7220416c696365204578616d706c65203c616c696365406578616d706c652e636f6d3e2031373030303030303030202b303133300a636f6d6d697474657220426f62204578616d706c65203c626f62406578616d706c652e636f6d3e2031373030303030313030202d303730300a0a7365636f6e640a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "alice@example.com",
+        "name": "Alice Example",
+        "timestamp_millis": 1700000200000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "ff612ba3c27817840e9a1dd646a50e95",
+      "committer": {
+        "email": "bob@example.com",
+        "name": "Bob Example",
+        "timestamp_millis": 1700000300000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "signed\n",
+      "extra_trees": [],
+      "parents": [
+        "d6052a112354a3ba91aa30c63c2a75bd4764f778"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": true
+    },
+    "description": "real gpgsig-signed git commit",
+    "id": "cadbbfe6a970a5626bb8597021e81e43c5d486ff",
+    "name": "commit_git_signed",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a706172656e7420643630353261313132333534613362613931616133306336336332613735626434373634663737380a617574686f7220416c696365204578616d706c65203c616c696365406578616d706c652e636f6d3e2031373030303030323030202b303030300a636f6d6d697474657220426f62204578616d706c65203c626f62406578616d706c652e636f6d3e2031373030303030333030202b303030300a677067736967202d2d2d2d2d424547494e20535348205349474e41545552452d2d2d2d2d0a2055314e4955306c48414141414151414141444d414141414c63334e6f4c57566b4d6a55314d546b41414141675874554c705849494c68776e694478344b6a6e3867626168336e0a20414e5a736642475632724d52315530623041414141445a326c30414141414141414141415a7a614745314d544941414142544141414143334e7a6143316c5a4449314e5445350a20414141415145587a7457434f544a776f745042395677596d324c74666c397a32652f7a567643506763693979794d326b64705551354c32634c73626566753053315353744a780a2032727a514a4d47596b50624e45576b43776b4b67673d0a202d2d2d2d2d454e4420535348205349474e41545552452d2d2d2d2d0a0a7369676e65640a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "carol@example.com",
+        "name": "Carol",
+        "timestamp_millis": 1767315845000,
+        "tz_offset_minutes": 120
+      },
+      "change_id": "219458bb399d4047ac43a674f62e2826",
+      "committer": {
+        "email": "carol@example.com",
+        "name": "Carol",
+        "timestamp_millis": 1767315845000,
+        "tz_offset_minutes": 120
+      },
+      "conflict_labels": [
+        "mqvxnnqy 81bb3e6d \"side1\" (rebase destination)",
+        "lvltxkok d788553c \"base\" (parents of rebased revision)",
+        "xyqvuroo 21438eff \"side2\" (rebased revision)"
+      ],
+      "description": "side2\n",
+      "extra_trees": [
+        "fee9c767725a94ab80bcd09d0faa613622b96e88"
+      ],
+      "parents": [
+        "81bb3e6d835865a6e8117971a6e7696a7e27c431"
+      ],
+      "root_tree": [
+        "b8c58af0e4c91c626b937e1d68ae37a3d45b9ae2",
+        "c8aeb034b6b1d3f1d84cc0545c83f3a1b0ea9115",
+        "71c6e0f54cf4dbcf53ab0df7f12707438af1f449"
+      ],
+      "signed": false
+    },
+    "description": "real jj conflicted commit: jj:trees (3 terms), extra .jjconflict tree, conflict labels, change-id",
+    "id": "e19cc81f90caf568e9844f59d6e753fda11954e1",
+    "name": "commit_jj_conflict",
+    "payload": "7472656520666565396337363737323561393461623830626364303964306661613631333632326239366538380a706172656e7420383162623365366438333538363561366538313137393731613665373639366137653237633433310a617574686f72204361726f6c203c6361726f6c406578616d706c652e636f6d3e2031373637333135383435202b303230300a636f6d6d6974746572204361726f6c203c6361726f6c406578616d706c652e636f6d3e2031373637333135383435202b303230300a6a6a3a636f6e666c6963742d6c6162656c73206d7176786e6e7179203831626233653664202273696465312220287265626173652064657374696e6174696f6e290a206c766c74786b6f6b206437383835353363202262617365222028706172656e7473206f662072656261736564207265766973696f6e290a207879717675726f6f2032313433386566662022736964653222202872656261736564207265766973696f6e290a6a6a3a74726565732062386335386166306534633931633632366239333765316436386165333761336434356239616532206338616562303334623662316433663164383463633035343563383366336131623065613931313520373163366530663534636634646263663533616230646637663132373037343338616631663434390a6368616e67652d6964207879717675726f6f7771716d767a7673706e7677707473766b74786c787278740a0a73696465320a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "",
+        "name": "",
+        "timestamp_millis": 1767342845000,
+        "tz_offset_minutes": -330
+      },
+      "change_id": "b5c56fe284a44e7f281c55410e9e0084",
+      "committer": {
+        "email": "",
+        "name": "",
+        "timestamp_millis": 1767342845000,
+        "tz_offset_minutes": -330
+      },
+      "conflict_labels": [],
+      "description": "no identity\n",
+      "extra_trees": [],
+      "parents": [
+        "d6052a112354a3ba91aa30c63c2a75bd4764f778"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "real jj commit with JJ_EMPTY_STRING name/email and -0530",
+    "id": "4bde35e75cdb4e4d052b87210978d4748ba9f7f9",
+    "name": "commit_jj_empty_identity",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a706172656e7420643630353261313132333534613362613931616133306336336332613735626434373634663737380a617574686f72204a4a5f454d5054595f535452494e47203c4a4a5f454d5054595f535452494e473e2031373637333432383435202d303533300a636f6d6d6974746572204a4a5f454d5054595f535452494e47203c4a4a5f454d5054595f535452494e473e2031373637333432383435202d303533300a6368616e67652d6964206f756e75746b6c7872767076766c736b7872796e757576797a6c716c7a7a72760a0a6e6f206964656e746974790a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "a9ed8870605614dcd38cb2fe3547c98b",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "merge\n",
+      "extra_trees": [],
+      "parents": [
+        "2222222222222222222222222222222222222222",
+        "1111111111111111111111111111111111111111"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "two parents keep their order",
+    "id": "2d6ca4b0d193e2ac7f4d31cb3b286a060e11b795",
+    "name": "commit_merge",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a706172656e7420323232323232323232323232323232323232323232323232323232323232323232323232323232320a706172656e7420313131313131313131313131313131313131313131313131313131313131313131313131313131310a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a0a6d657267650a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "0c9b2b2521738ab9f196bebc3288addc",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "no blank line: empty description",
+    "id": "c4924b8d3bb5114c3d7d698f9d51ce84a4d4d930",
+    "name": "commit_minimal_no_message",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "b4896f673491319b838cc523a0a9e43c",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "blank line with nothing after it",
+    "id": "d0dea5953c279505c4a331c1d98c892ce6f6912d",
+    "name": "commit_empty_message",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "46ac3bb7e91bf9bf7056087d53fbd1fc",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "a\u0000\r\n�\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "invalid UTF-8 in the message becomes U+FFFD; CR is ordinary data",
+    "id": "0486a18e3f8bdfcabe106a0efd9fd897eddc3562",
+    "name": "commit_message_lossy_utf8",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a0a61000d0aff0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "0123456789abcdef0123456789abcdef",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "reverse-hex change-id header",
+    "id": "06b7e79f198b41b6af95dfe337a6a7691c70fa61",
+    "name": "commit_change_id",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6368616e67652d6964207a797877767574737271706f6e6d6c6b7a797877767574737271706f6e6d6c6b0a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "0123456789abcdef0123456789abcdef",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "upper-case reverse hex is accepted",
+    "id": "cb8fb882da9c1d45234eb2545be6d46659f4f045",
+    "name": "commit_change_id_uppercase",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6368616e67652d6964205a595857565554535251504f4e4d4c4b5a595857565554535251504f4e4d4c4b0a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "5be9145c3239167b760e4c4254bb4c5b",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "a 2-byte change-id is ignored: synthetic change ID",
+    "id": "0ccfcf3bda32dd2a4232706ede689c4c3a2897da",
+    "name": "commit_change_id_wrong_length",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6368616e67652d6964207a7a7a7a0a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "48b573d19e9462f17e2ae3ed9c904026",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "odd length is ignored: synthetic change ID",
+    "id": "ad72ed8164020939b7c7547e8f4629798bcead12",
+    "name": "commit_change_id_odd_length",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6368616e67652d6964207a797877767574737271706f6e6d6c6b7a797877767574737271706f6e6d6c6b7a0a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "364ad7fee4e5651f552d9742aac30149",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "a digit outside z..k is ignored: synthetic change ID",
+    "id": "4d3ff67e9280c35542e9b4aaf8a6a7277feb526c",
+    "name": "commit_change_id_bad_digit",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6368616e67652d69642061797877767574737271706f6e6d6c6b7a797877767574737271706f6e6d6c6b0a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "00000000000000000000000000000001",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "a repeated extra header: the first occurrence wins",
+    "id": "cbcf1819c4db36a0d1a15eaa59b08273b15c512d",
+    "name": "commit_change_id_first_wins",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6368616e67652d6964207a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a790a6368616e67652d69642079797979797979797979797979797979797979797979797979797979797979790a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "4f9b5befa4ed136aa345dd674300e80d",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4",
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        "66c31ab1b81cb3c5a77682b67611d2d6984ba73d"
+      ],
+      "signed": false
+    },
+    "description": "jj:trees containing the tree header: no extra tree",
+    "id": "b3f391c3b01700c2e6bba2c556c8b725f7dad9f2",
+    "name": "commit_jj_trees_includes_tree",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a74726565732061646534343936663738323939343730353461303330363031323765326565623365343238366134203462383235646336343263623665623961303630653534626638643639323838666265653439303420363663333161623162383163623363356137373638326236373631316432643639383462613733640a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "932521e821c6ffcacb4b4c9be9015c14",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "1111111111111111111111111111111111111111",
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        "2222222222222222222222222222222222222222"
+      ],
+      "signed": false
+    },
+    "description": "jj:trees not containing the tree header: tree is an extra tree",
+    "id": "9980637b283a8097d932d2d353ff63841784a4c9",
+    "name": "commit_jj_trees_extra_tree",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a74726565732031313131313131313131313131313131313131313131313131313131313131313131313131313131203462383235646336343263623665623961303630653534626638643639323838666265653439303420323232323232323232323232323232323232323232323232323232323232323232323232323232320a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "ed1c62e43e2a8a1c387766cda6f7433f",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "1111111111111111111111111111111111111111",
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        "2222222222222222222222222222222222222222"
+      ],
+      "signed": false
+    },
+    "description": "jj:trees terms accept upper-case hex",
+    "id": "08cdaa20fcc2ef65b366ee1c3851547c274638b7",
+    "name": "commit_jj_trees_uppercase",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a74726565732031313131313131313131313131313131313131313131313131313131313131313131313131313131203442383235444336343243423645423941303630453534424638443639323838464245453439303420323232323232323232323232323232323232323232323232323232323232323232323232323232320a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "3b78ffa267625ad26de2804004bdbb62",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "1111111111111111111111111111111111111111",
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        "2222222222222222222222222222222222222222",
+        "1111111111111111111111111111111111111111",
+        "2222222222222222222222222222222222222222"
+      ],
+      "signed": false
+    },
+    "description": "five terms",
+    "id": "fe50fad646ddbd20020147b64b5a46e645ff1edc",
+    "name": "commit_jj_trees_five",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a7472656573203131313131313131313131313131313131313131313131313131313131313131313131313131313120346238323564633634326362366562396130363065353462663864363932383866626565343930342032323232323232323232323232323232323232323232323232323232323232323232323232323232203131313131313131313131313131313131313131313131313131313131313131313131313131313120323232323232323232323232323232323232323232323232323232323232323232323232323232320a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "2408dca0d33292c4ee97d31d5582752f",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [
+        "left",
+        "base",
+        "right"
+      ],
+      "description": "m\n",
+      "extra_trees": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "1111111111111111111111111111111111111111",
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        "2222222222222222222222222222222222222222"
+      ],
+      "signed": false
+    },
+    "description": "three labels for three trees (multi-line header)",
+    "id": "9d3a45e3f4ae41aab8cbe97723494ccb053b1024",
+    "name": "commit_labels_matching",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a74726565732031313131313131313131313131313131313131313131313131313131313131313131313131313131203462383235646336343263623665623961303630653534626638643639323838666265653439303420323232323232323232323232323232323232323232323232323232323232323232323232323232320a6a6a3a636f6e666c6963742d6c6162656c73206c6566740a20626173650a2072696768740a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "1ee872146816a2a16cb91ca910c5daa0",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [
+        "only"
+      ],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "a single label without jj:trees",
+    "id": "3e41fda9055ba30895389d3685456816284e1778",
+    "name": "commit_label_single",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a636f6e666c6963742d6c6162656c73206f6e6c790a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "124765fbb5508c711b5c45aab5019fe4",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [
+        "",
+        "",
+        ""
+      ],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "three empty labels need not match the tree count",
+    "id": "5b4e8a4227f980ad55a23ad88e310aaddfa6e248",
+    "name": "commit_labels_all_empty",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a636f6e666c6963742d6c6162656c73200a200a200a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "d69fd936095fca34678dc64256f38fbc",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "message\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": true
+    },
+    "description": "gpgsig-sha256 marks the commit signed; unknown multi-line mergetag is ignored",
+    "id": "4467b5043df1cf6a4263b1e62c53fa906c9bf96b",
+    "name": "commit_gpgsig_sha256",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6d65726765746167206f626a65637420310a207479706520636f6d6d69740a200a202d2d2d2d2d454e442d2d2d2d2d0a6770677369672d73686132353620780a20790a0a6d6573736167650a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "d0c9174a7e2c3fcfaeebb83d607e6d51",
+      "committer": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "only exact header names gpgsig / gpgsig-sha256 count",
+    "id": "d03daef58ab67e06bc1dd775f3fc347e52e8930b",
+    "name": "commit_gpgsig_prefix_not_signed",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6770677369677820780a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 100000,
+        "tz_offset_minutes": 330
+      },
+      "change_id": "8a4ea2938735a4b73ca0d4bf517fbf56",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "+hhmmss offset: +053045 -> 330 minutes (floor)",
+    "id": "e5b04e756afdfe8afd2b053ced25ace1c9457251",
+    "name": "sig_offset_hhmmss",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e20313030202b3035333034350a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 100000,
+        "tz_offset_minutes": -1
+      },
+      "change_id": "7ff3dc377d8dc8f1a8d5ab25a342bfaa",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "-000030 is -30 seconds -> floor(-0.5) = -1 minute",
+    "id": "cd300d9955fd42c5a4d5ab158f13b1beec3bcffe",
+    "name": "sig_offset_negative_seconds",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e20313030202d3030303033300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 100000,
+        "tz_offset_minutes": 6039
+      },
+      "change_id": "84b1b9931e1035ac396b2961ef8f9d2e",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "+9999 is not range-checked: 99h99m",
+    "id": "1572a9eb74b9f1f78694d69c35ac0878c99d8d21",
+    "name": "sig_offset_no_range_check",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e20313030202b393939390a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 12000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "240a4f93eeb2fc867b6162f5829f3e03",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "a malformed offset decodes as 0 but keeps the seconds",
+    "id": "3c58a587c07cf941af4686de613f4d77c9f25024",
+    "name": "sig_offset_malformed",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e203132202b307830300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 12000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "754c51adf14ffeb7a462fc6d1ad93162",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "a 4-character offset decodes as 0",
+    "id": "4ea08ee1468c9b58b63f4625ed7ff28fb58a32ae",
+    "name": "sig_offset_bad_length",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e203132202b3031300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 0,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "62fa35b34bb88013faeb924721da0638",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "no digits at all: epoch, offset 0",
+    "id": "a5de33e41c605b84e249d75fc8011dd2cdac5f46",
+    "name": "sig_time_unparseable",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e20736f6f6e0a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 0,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "3930a6cfbbfb362c440a93e00fc62549",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "nothing after the email: epoch",
+    "id": "2e27a30692a463f007c95022346cdfddf3650c9c",
+    "name": "sig_time_missing",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e0a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 12000,
+        "tz_offset_minutes": 60
+      },
+      "change_id": "78eac05f7be5a7ae477fd42b23e94b55",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "12-3 does not parse as i64; its leading digits 12 are used",
+    "id": "3dff52e0aad297c4d42bfee275e5a7defa03571e",
+    "name": "sig_time_leading_digits",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031322d33202b303130300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 7000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "877cb50caf9c2058aabc8f5b334503cd",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "more than two tokens: offset 0",
+    "id": "548159e5b3c0a2ccdaf13d551a0439f530ad3ee1",
+    "name": "sig_time_three_tokens",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2037202b30313030202b303230300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": -5000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "006a2efded42b69aa333202000dda0bf",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "negative seconds are allowed",
+    "id": "dab3e8f3fd05bb000404ccc5596d42b7bf745600",
+    "name": "sig_time_negative",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e202d35202b303030300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 9000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "40425fb9c219bfd56833ee6ef064897c",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "the time text ends at the first byte outside [+-0-9 space tab]",
+    "id": "4a3630293e91260f7677cc16abfd98439dfa4202",
+    "name": "sig_time_stops_at_letter",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e203978202b303130300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 9007199254740000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "099f0289b71872ba94482e1d734648e2",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "seconds near 2^53/1000 still fit",
+    "id": "a4caeb63471262ceb87412295d4e18ed9140f990",
+    "name": "sig_time_large",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2039303037313939323534373430202b303030300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A ",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "3ffc9e8837c657d0626500fbbb283d33",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "only one trailing space is stripped from the name",
+    "id": "90cf949dccbc14dddf00a6460bea63ec11793ffc",
+    "name": "sig_name_spaces",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f72204120203c6140623e2031202b303030300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "76a204063ed834639464ee33cdc3756d",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "no space before < is fine",
+    "id": "ba68cba4b6aec3b3cc772629c62c1b7c6020456e",
+    "name": "sig_name_no_space",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f7220413c6140623e2031202b303030300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "3387430a682f96660cee5c76d50665a5",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "runs of < and > around the email are skipped",
+    "id": "a5433e34a5a660ab6e3a77306669f41650c2e1cc",
+    "name": "sig_angle_runs",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c3c6140623e3e2031202b303030300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "",
+        "name": "A",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "8bb6844a99299c07e23c357e4fa7a642",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "an empty email is allowed",
+    "id": "332cdcc44265e5f27eac3c47e039949952216dd1",
+    "name": "sig_empty_email",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c3e2031202b303030300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "",
+        "name": "",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "a07fc91336b757f8f01b3702fe48d78b",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "JJ_EMPTY_STRING becomes empty name and email",
+    "id": "0d3fb5e0d1eb127f40ecd80f1feaed6cc893fe05",
+    "name": "sig_jj_empty_string",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f72204a4a5f454d5054595f535452494e47203c4a4a5f454d5054595f535452494e473e2031202b303030300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "commit": {
+      "author": {
+        "email": "a@b",
+        "name": "A�",
+        "timestamp_millis": 1000,
+        "tz_offset_minutes": 0
+      },
+      "change_id": "b4bcbf17d12d78d4c325f0cd5ee0c2cf",
+      "committer": {
+        "email": "c@d",
+        "name": "C",
+        "timestamp_millis": 5000,
+        "tz_offset_minutes": 0
+      },
+      "conflict_labels": [],
+      "description": "m\n",
+      "extra_trees": [],
+      "parents": [
+        "0000000000000000000000000000000000000000"
+      ],
+      "root_tree": [
+        "ade4496f7829947054a03060127e2eeb3e4286a4"
+      ],
+      "signed": false
+    },
+    "description": "invalid UTF-8 in the name becomes U+FFFD",
+    "id": "8682aca1f343077ab30fa4c32b1eb48be8fd3d2d",
+    "name": "sig_lossy_name",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041ff203c6140623e2031202b303030300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "description": "seconds * 1000 overflows i64",
+    "error": "timestamp_out_of_range",
+    "id": "cad6b9a3de55f0aea516357db5ecf2b2df88fd02",
+    "name": "sig_timestamp_overflow",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2039323233333732303336383534373735383037202b303030300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "description": "no > at all",
+    "error": "malformed_signature",
+    "id": "8b3d95c44b8a6b3fb8a075dc07d6673f42bfc221",
+    "name": "sig_no_closing",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041206140622031202b303030300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "description": "a > but no <",
+    "error": "malformed_signature",
+    "id": "59fff7c10fd319e741b88c661d0cc33afb5412bb",
+    "name": "sig_no_opening",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041206140623e2031202b303030300a636f6d6d69747465722043203c6340643e2035202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "description": "empty payload: missing tree header",
+    "error": "missing_header",
+    "id": "dcf5b16e76cce7425d0beaef62d79a7d10fce1f5",
+    "name": "err_empty_payload",
+    "payload": "",
+    "type": "commit"
+  },
+  {
+    "description": "author before tree",
+    "error": "unexpected_header",
+    "id": "fd01ec8fa5d003ac961e67e143fc7852952d12c8",
+    "name": "err_author_first",
+    "payload": "617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a",
+    "type": "commit"
+  },
+  {
+    "description": "only a tree header",
+    "error": "missing_header",
+    "id": "8de4ea1fbd5a33ab269bcae40f770d164c934d9e",
+    "name": "err_missing_author",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a",
+    "type": "commit"
+  },
+  {
+    "description": "tree and author only, then the message",
+    "error": "missing_header",
+    "id": "13d80e69178155e372dbd5ac6d507761ecfa3bee",
+    "name": "err_missing_committer",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "description": "parent after author",
+    "error": "unexpected_header",
+    "id": "89152041ebec85119785a97a2c50340527eb385f",
+    "name": "err_parent_after_author",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a706172656e7420313131313131313131313131313131313131313131313131313131313131313131313131313131310a636f6d6d69747465722041203c6140623e2031202b303030300a",
+    "type": "commit"
+  },
+  {
+    "description": "an extra header between author and committer",
+    "error": "unexpected_header",
+    "id": "7371fb94f19e241545af88578f8038875cee83c4",
+    "name": "err_extra_before_committer",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a6368616e67652d6964207a7a0a636f6d6d69747465722041203c6140623e2031202b303030300a",
+    "type": "commit"
+  },
+  {
+    "description": "tree must be single-line",
+    "error": "unexpected_header",
+    "id": "522d6313da8c9da165d2ebe024d5685caec2f450",
+    "name": "err_multiline_tree",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a206d6f72650a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a",
+    "type": "commit"
+  },
+  {
+    "description": "author must be single-line",
+    "error": "unexpected_header",
+    "id": "baa94f263d897f5922d2ad2931813e8d6e53223e",
+    "name": "err_multiline_author",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a20780a636f6d6d69747465722041203c6140623e2031202b303030300a",
+    "type": "commit"
+  },
+  {
+    "description": "upper-case hex in the tree header",
+    "error": "malformed_tree_header",
+    "id": "74cfdb43ab3285628c929019006f0725c6cc1507",
+    "name": "err_uppercase_tree",
+    "payload": "7472656520414445343439364637383239393437303534413033303630313237453245454233453432383641340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a",
+    "type": "commit"
+  },
+  {
+    "description": "a 3-digit tree header",
+    "error": "malformed_tree_header",
+    "id": "2c12026e7c431091c41467a5ffdaca6886747c35",
+    "name": "err_short_tree",
+    "payload": "74726565206162630a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a",
+    "type": "commit"
+  },
+  {
+    "description": "non-hex tree header",
+    "error": "malformed_tree_header",
+    "id": "5a2c843b5658535bca64f556ca028b55c673cdf2",
+    "name": "err_tree_not_hex",
+    "payload": "7472656520676767676767676767676767676767676767676767676767676767676767676767676767676767670a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a",
+    "type": "commit"
+  },
+  {
+    "description": "upper-case hex in a parent header",
+    "error": "malformed_parent_header",
+    "id": "05126cb4ddc28fddd7f077aefa8e27f8cf05d82c",
+    "name": "err_uppercase_parent",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a706172656e7420414141414141414141414141414141414141414141414141414141414141414141414141414141410a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a",
+    "type": "commit"
+  },
+  {
+    "description": "non-hex parent",
+    "error": "malformed_parent_header",
+    "id": "121caf040cb5fe281c1403034b58ab1d1389bea7",
+    "name": "err_parent_not_hex",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a706172656e742078797a0a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a",
+    "type": "commit"
+  },
+  {
+    "description": "parent must be single-line",
+    "error": "malformed_parent_header",
+    "id": "ec35f28bbdba788e66bb3ecf57e05f3ed046c2ba",
+    "name": "err_multiline_parent",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a706172656e7420313131313131313131313131313131313131313131313131313131313131313131313131313131310a20780a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a",
+    "type": "commit"
+  },
+  {
+    "description": "jj:trees with non-hex terms",
+    "error": "invalid_jj_trees",
+    "id": "7347cecc53c961b5127e5e046b376de91e5e29ed",
+    "name": "err_jj_trees_not_hex",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a74726565732061206220630a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "description": "jj:trees term of 19 bytes",
+    "error": "invalid_jj_trees",
+    "id": "34ee9543bd4700db44313eb6f2475d2525690593",
+    "name": "err_jj_trees_short_term",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a7472656573206164653434393666373832393934373035346130333036303132376532656562336534323836613420616465343439366637383239393437303534613033303630313237653265656233653432383661342031313131313131313131313131313131313131313131313131313131313131313131313131310a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "description": "two spaces produce an empty term",
+    "error": "invalid_jj_trees",
+    "id": "67dc264b0d057860aa17845cf7cfeba428bbb898",
+    "name": "err_jj_trees_double_space",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a7472656573206164653434393666373832393934373035346130333036303132376532656562336534323836613420206164653434393666373832393934373035346130333036303132376532656562336534323836613420616465343439366637383239393437303534613033303630313237653265656233653432383661340a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "description": "a single term",
+    "error": "jj_trees_term_count",
+    "id": "317c60b3a4c0f42f19469254459cf68b909f1754",
+    "name": "err_jj_trees_one_term",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a747265657320616465343439366637383239393437303534613033303630313237653265656233653432383661340a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "description": "even term count",
+    "error": "jj_trees_term_count",
+    "id": "681986e1cf6d45769fb078c509a9589df5bfa39e",
+    "name": "err_jj_trees_two_terms",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a7472656573206164653434393666373832393934373035346130333036303132376532656562336534323836613420616465343439366637383239393437303534613033303630313237653265656233653432383661340a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "description": "two labels",
+    "error": "conflict_labels_even_count",
+    "id": "3c635f89ab42b90ec9095b1c15ceebe3166946eb",
+    "name": "err_labels_even",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a636f6e666c6963742d6c6162656c7320610a20620a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "description": "five labels for three trees",
+    "error": "conflict_labels_mismatch",
+    "id": "c05d8410e2778b613150b6996690ba7e4b4d4c65",
+    "name": "err_labels_mismatch",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a74726565732031313131313131313131313131313131313131313131313131313131313131313131313131313131203462383235646336343263623665623961303630653534626638643639323838666265653439303420323232323232323232323232323232323232323232323232323232323232323232323232323232320a6a6a3a636f6e666c6963742d6c6162656c7320610a20620a20630a20640a20650a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "description": "three non-empty labels without jj:trees (one tree)",
+    "error": "conflict_labels_mismatch",
+    "id": "63ecb30c851f221de4d1f081432f5cea02d7d700",
+    "name": "err_labels_three_for_one_tree",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a636f6e666c6963742d6c6162656c7320610a20620a20630a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "description": "label bytes are not UTF-8",
+    "error": "conflict_labels_not_utf8",
+    "id": "678ab3cdbb6173035fbb54b62fc81be28ba99cdf",
+    "name": "err_labels_not_utf8",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a6a6a3a636f6e666c6963742d6c6162656c7320ff0a0a6d0a",
+    "type": "commit"
+  },
+  {
+    "description": "last header line has no LF",
+    "error": "truncated_commit_header",
+    "id": "dfb799606e252560de10d502104e24e8455b98d5",
+    "name": "err_truncated_header",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a666f6f20626172",
+    "type": "commit"
+  },
+  {
+    "description": "a continuation line without LF",
+    "error": "truncated_commit_header",
+    "id": "b5904d59c07c03bba043245163e15c109e3ee0a5",
+    "name": "err_truncated_continuation",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a666f6f206261720a2062617a",
+    "type": "commit"
+  },
+  {
+    "description": "payload ends in the tree header",
+    "error": "truncated_commit_header",
+    "id": "340abb2660e6f3b2cb8c3fbbc63c34504f55e911",
+    "name": "err_truncated_tree_line",
+    "payload": "747265652061646534343936663738",
+    "type": "commit"
+  },
+  {
+    "description": "a header line without a space",
+    "error": "malformed_commit_header_line",
+    "id": "5d2098cc8cbb83208eb06c17b134b12b0d2e9712",
+    "name": "err_header_without_space",
+    "payload": "7472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a666f6f0a0a6d7367",
+    "type": "commit"
+  },
+  {
+    "description": "a first line starting with a space has an empty name",
+    "error": "malformed_commit_header_line",
+    "id": "e15d020c350c0a70535ef1258697510526562ef2",
+    "name": "err_header_leading_space",
+    "payload": "207472656520616465343439366637383239393437303534613033303630313237653265656233653432383661340a617574686f722041203c6140623e2031202b303030300a636f6d6d69747465722041203c6140623e2031202b303030300a",
+    "type": "commit"
+  }
+]

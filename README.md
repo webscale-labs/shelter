@@ -1,6 +1,12 @@
 # Shelter
 
-A standalone Rust + React application using the local Treat rewrite before its release packaging is complete.
+A hosting service built for [Jujutsu (jj)](https://jj-vcs.dev), with its own sync protocol. This workspace holds the Shelter server, a Rust + React application on the local Treat rewrite, and the `shelter` CLI. The protocol specification and its reference implementation live in the `shelter-protocol` repository; `conformance/` holds a copy of its test vectors.
+
+| Path | Package | Binary |
+| --- | --- | --- |
+| `.` (`src/`) | `shelter-server`: the Treat application that serves the protocol from a directory or an S3 bucket | `shelter-server` |
+| `crates/shelter-proto` | `shelter-proto`: wire types, Git object decoding, pack format, shared planner | — |
+| `crates/shelter-cli` | `shelter-cli`: jj-cli 0.44 with the Shelter commands | `shl` |
 
 ## Set up a computer
 
@@ -13,7 +19,7 @@ npm run setup -- /absolute/path/to/treat-rewrite
 npm run dev
 ```
 
-Open http://127.0.0.1:3000. Ctrl-C stops development. To choose another port:
+Open http://127.0.0.1:3000 for the home page; the API is under `/api/v1` at the same address. Ctrl-C stops development. To choose another port:
 
 ```sh
 npm run dev -- --address 127.0.0.1:3100
@@ -26,11 +32,11 @@ Do not run `npm install` or `bun install` before setup on a new computer: the ma
 - Enters the selected checkout's pinned `nix develop` environment automatically. The other npm commands use that same environment; no manually exported variables or global `treat` installation are needed.
 - Runs Treat's `artifact verify` gate to verify the ABI and bridge against current inputs. The gate reuses a matching published runtime instead of rebuilding Bun, but still runs its connected checks. Setup does not run the Biome/TypeScript verification gate.
 - Builds the checkout's CLI and copies it and the verified runtime into `.treat-local`.
-- Builds and packs `@treatjs/schema` and `@treatjs/vite` with `bun pm pack`. These are real built-package tarballs, not links to TypeScript source. `.treat-local/packages` is the local package store; nothing is uploaded and no registry service runs.
+- Builds and packs `@treatjs/schema`, `@treatjs/vite`, and `@treatjs/live` with `bun pm pack`. These are real built-package tarballs, not links to TypeScript source. `.treat-local/packages` is the local package store; nothing is uploaded and no registry service runs.
 - Names tarballs by version and SHA-256, and records local `file:` dependencies and overrides in `package.json`, including the transitive schema dependency. Pins frontend versions to Treat's Vite peer dependencies and TypeScript to `versions.toml`.
 - Links `.treat-local/source` to the supplied checkout for Cargo's relative path dependencies. Copies its Rust toolchain pin and generates the application types with `treat sync`.
 
-Commit application source, scripts, `package.json`, `bun.lock`, `Cargo.toml`, `Cargo.lock`, and `rust-toolchain.toml`. `.treat-local`, `node_modules`, `.treat`, `dist`, and `target` are machine-local/generated and ignored. Open this directory in RustRover after setup.
+Commit application source, scripts, `package.json`, `bun.lock`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, and the live schema snapshots in `live/`. `.treat-local`, `node_modules`, `.treat`, `dist`, `target`, and `shelter-data` are machine-local/generated and ignored. Open this directory in RustRover after setup.
 
 Stop running Shelter commands before rerunning setup. Run the same setup command after updating Treat or moving its checkout. Setup refreshes the local packages, runtime, CLI, lockfiles, and types without replacing application code or removing added dependencies. If Treat's release version changes, update the two exact Treat versions in `Cargo.toml` as the setup diagnostic directs, then rerun setup. Rust dependencies remain linked to the selected checkout, so avoid changing it underneath a running session.
 
@@ -40,14 +46,85 @@ Stop running Shelter commands before rerunning setup. Run the same setup command
 npm run sync   # regenerate Treat's types
 npm run check  # sync and type-check application TypeScript
 npm run build  # current Treat release-profile build (not a D release bundle)
-npm start      # run target/release/shelter with the local runtime
+npm start      # run target/release/shelter-server with the local runtime
+
+cargo test --workspace   # protocol, server API (temporary store), and CLI tests
+scripts/e2e.sh           # the CLI, stock jj, and git against a real release server
 ```
 
-Before D is complete, `build`/`start` are local-machine workflows, not distributable deployment artifacts. Move the project by rerunning setup on the destination, not by copying binaries.
+Before D is complete, `build`/`start` are local-machine workflows, not distributable deployment artifacts. Move this checkout to another computer by rerunning setup on the destination, not by copying binaries.
+
+`npm start` passes its arguments to the server. Without a subcommand it serves. `prune <project-path>` removes content no bookmark or tag reaches; it needs no Treat runtime, so `cargo run -- prune <project-path>` works too. Each option also reads its environment variable:
+
+| Option | Variable | Default |
+| --- | --- | --- |
+| `--data` | `SHELTER_DATA` | `./shelter-data`: the SQLite database `shelter.db`, and the pack files in `assets/` unless an S3 bucket holds them |
+| `--s3-bucket`, `--s3-endpoint`, `--s3-region` | `SHELTER_S3_BUCKET`, `SHELTER_S3_ENDPOINT`, `SHELTER_S3_REGION` | unset, unset, `us-east-1`; credentials from `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` |
+| `--listen` | `SHELTER_LISTEN` | `127.0.0.1:7070`; `npm run dev` uses its own address |
+| `--max-pack-mib`, `--max-inline-pack-mib` | `SHELTER_MAX_PACK_MIB`, `SHELTER_MAX_INLINE_PACK_MIB` | `1024`, `8` |
+| `--clone-cache-mib`, `--cache-mib` | `SHELTER_CLONE_CACHE_MIB`, `SHELTER_CACHE_MIB` | `256`, `512` |
+| `--project-idle-secs`, `--compact-min-packs` | `SHELTER_PROJECT_IDLE_SECS`, `SHELTER_COMPACT_MIN_PACKS` | `600`, `32` |
+
+## Storage
+
+Pack files and cached full clones are Treat Assets: content-addressed by SHA-256 (a pack's ID is its Asset ID), one asset namespace per project, in a directory or an S3 bucket. The SQLite database holds their rows and Shelter's records: projects, the operation log, and which packs and clone snapshots each project may read. Publishing an operation inserts `(project_id, seq)` once, so pushes stay linearizable, and marks the packs it lists in the same transaction.
+
+Nothing needs a `gc` command any more. Each minute the server releases uploads that no operation published within 24 hours, and packs and clone snapshots that the latest operation stopped listing (compaction, `prune`) more than 10 minutes ago. The asset collection, which runs each minute, then deletes the bytes of each Asset without a reference whose last upload is more than an hour old.
+
+The live table `projects` mirrors the records for the home page, which keeps it current in the browser. The server writes a row at each create and push, and each start catches the table up with the records. `live/` holds its committed schema snapshots; after changing `Project`, run `npm run dev` once, then `node scripts/treat.mjs live snapshot`.
+
+SQLite allows one serving process per data directory. Several server processes sharing one store need Treat's Postgres stores, which Shelter does not use yet.
+
+## Using the CLI
+
+A server hosts **projects**, addressed by path (`owner[/group…]/name`). On your computer, each one is an ordinary jj repository with a Shelter remote. `shl` is a complete jj 0.44 plus the Shelter commands, so a separate `jj` binary on the same repositories must be 0.44 as well.
+
+```sh
+cargo build -p shelter-cli && export PATH="$PWD/target/debug:$PATH"
+shl server add local http://127.0.0.1:3000   # the first server becomes the default
+
+shl init demo && cd demo
+echo hello > README.md
+shl describe -m "Initial commit" && shl bookmark create main -r @
+shl project create alice/demo                # creates it and adds the remote origin
+shl push -b main
+cd .. && shl clone alice/demo demo2
+```
+
+Wherever a command takes a project, it accepts a full URL (`http://127.0.0.1:3000/alice/demo`), `ALIAS:PATH` (`local:alice/demo`), or a bare path on the default server (`alice/demo`).
+
+| Command | Does |
+| --- | --- |
+| `shl init [DEST]`, `shl clone PROJECT [DEST]` | Create a jj repository, empty or from a project |
+| `shl fetch`, `shl push` | Sync with a Shelter remote, like `jj git fetch`/`push` |
+| `shl project create PROJECT [--remote NAME]` | Create a project; inside a workspace also add it as remote `NAME` (default `origin`) |
+| `shl project info [TARGET]`, `shl project log [TARGET]` | Show a project, or its server operation log; `TARGET` is a remote name or a project (default: the default remote) |
+| `shl project list [SCOPE]` | List projects on a server, optionally under an owner or group (`acme`, `local:acme/tools`) |
+| `shl project edit [TARGET] [--description D] [--default-bookmark B] [--path NEW]` | Change a project's description or default bookmark, or move it to another path on the same server; remotes in the workspace follow the move |
+| `shl project delete [TARGET] [--yes]` | Delete a project and its history from the server; asks you to type its path unless `--yes` |
+| `shl remote add\|remove\|set-url\|list` | Manage the workspace's Shelter remotes |
+| `shl server add\|remove\|list\|default` | Manage global server aliases (`$SHELTER_SERVERS`, default `<config dir>/shelter/servers.toml`) |
+| `shl auth login\|logout [SERVER]`, `shl auth list` | Store credentials for a server alias or URL (`$SHELTER_CREDENTIALS`, `<config dir>/shelter/credentials.toml`) |
+
+To reach the Shelter commands from a stock `jj` as `jj shl …` (or `jj shelter …`), add these aliases to your jj user config (`jj config edit --user`). They run `shl` from `PATH` in the workspace `jj` resolved, so `jj -R <path> shl …` works too:
+
+```toml
+[aliases]
+shl = ["util", "exec", "--", "sh", "-c", 'if [ -n "$JJ_WORKSPACE_ROOT" ]; then exec shl -R "$JJ_WORKSPACE_ROOT" "$@"; else exec shl "$@"; fi', "jj shl"]
+shelter = ["shl"]
+```
 
 ## Application files
 
-- `src/main.rs`: application state, trusted local runtime loading, and HTTP serving.
-- `src/server/welcome.rs`: Rust server function, imported as `$/welcome` in the page.
-- `src/routes`: React server pages, root layout, and CSS.
-- `src/components/counter.tsx`: hydrated React client component.
+- `src/main.rs`: application state, command line, trusted local runtime loading, and HTTP serving with the API layer.
+- `src/routes/api/v1`: native method files of the protocol endpoints. `projects/[...rest]` takes every `/api/v1/projects/{path}[/-/{endpoint}]` request: `GET`/`POST` for the project and its endpoints, `PATCH` to update or move a project, `DELETE` to delete it.
+- `src/routes/healthz/get.rs`: liveness probe.
+- `src/routes/page.tsx`, `layout.tsx`, `layout.css`: the home page, which shows the server facts through `$/overview` and the projects through `$/projects`.
+- `src/components/project-list.tsx`: the client component that keeps the project list current with `useLive`.
+- `src/server/api.rs`: the protocol's HTTP layer, which the native method files call, and `protobuf_errors`, the layer that gives each `/api` error its protobuf body.
+- `src/server/overview.rs`: the server facts of the home page.
+- `src/server/projects.rs`: the live table `projects`, its scope resolver, and the server function the home page reads it with.
+- `src/server/storage.rs`: the SQLite records and the Treat Assets of each project, and the release of expired packs.
+- `src/server/{project,ingest,pack_file,push,fetch,graph,cache}.rs`: the per-project index and commit graph, pack uploads, push, and fetch.
+- `src/server/prune.rs`: the `prune` command.
+- `src/tests`: API, conformance, prune and release, and live table tests on a temporary store.

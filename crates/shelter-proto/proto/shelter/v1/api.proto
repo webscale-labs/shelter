@@ -1,0 +1,282 @@
+// Shelter protocol v1 — request/response messages of the HTTP API.
+//
+// All messages are sent as `application/x-protobuf` unless noted otherwise.
+
+syntax = "proto3";
+
+package shelter.v1;
+
+// ---------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------
+
+// Response of `GET /api/v1/info`.
+message ServerInfo {
+  // Implementation name and version, e.g. "shelter-server/0.1.0".
+  string server_version = 1;
+  // API versions this server speaks ([1]).
+  repeated uint32 api_versions = 2;
+  // Optional features. None are defined yet.
+  repeated string capabilities = 3;
+  // Largest pack (in bytes, as uploaded) accepted by `POST .../-/packs`.
+  uint64 max_pack_size = 4;
+  // Largest inline pack (`PushRequest.pack`) accepted by `POST .../-/push`.
+  uint64 max_inline_pack_size = 5;
+  // Object formats this server can host, e.g. ["git"].
+  repeated string object_formats = 6;
+}
+
+// Describes how object IDs are computed. It is fixed when a project is
+// created and every client MUST check that its local backend matches.
+message ObjectFormat {
+  // Backend name as reported by jj (`Backend::name()`), e.g. "git".
+  string name = 1;
+  // Length in bytes of commit, tree, file and symlink IDs.
+  uint32 object_id_length = 2;
+  // Length in bytes of change IDs.
+  uint32 change_id_length = 3;
+  // ID of the virtual root commit. It is never transferred; every repository
+  // implicitly contains it.
+  bytes root_commit_id = 4;
+  // Change ID of the root commit.
+  bytes root_change_id = 5;
+  // ID of the empty tree. It is never transferred; every repository
+  // implicitly contains it.
+  bytes empty_tree_id = 6;
+}
+
+// Body of every non-2xx response except 303 and 304. The code is repeated
+// in the `shelter-error-code` response header.
+message Error {
+  string code = 1;
+  string message = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
+
+// Body of `POST /api/v1/projects/{path}`.
+message CreateProjectRequest {
+  ObjectFormat object_format = 1;
+  // Bookmark that `clone` checks out. Defaults to "main".
+  string default_bookmark = 2;
+  string description = 3;
+}
+
+// Response of project endpoints.
+message ProjectInfo {
+  // Project path, `owner[/group…]/name`.
+  string path = 1;
+  // 16 random bytes generated at creation; identifies the project
+  // independently of its URL.
+  bytes project_id = 2;
+  ObjectFormat object_format = 3;
+  string default_bookmark = 4;
+  string description = 5;
+  int64 created_at_millis = 6;
+  // Sequence number of the latest server operation.
+  uint64 op_seq = 7;
+}
+
+// Response of `GET /api/v1/projects?prefix=P&after=A&limit=N`, sorted by path.
+message ProjectList {
+  repeated ProjectInfo projects = 1;
+  // Pass as `after` to get the next page; empty when there are no more.
+  string next_after = 2;
+}
+
+// Body of `PATCH /api/v1/projects/{path}`; the response is the updated
+// `ProjectInfo`. Unset fields keep their value; a request without any set
+// field changes nothing. The object format never changes.
+message UpdateProjectRequest {
+  // If non-empty, the request fails with `project_id_mismatch` unless the
+  // project at `{path}` has this `project_id`, so a client never changes a
+  // different project that took over the path.
+  bytes project_id = 1;
+  // Moves the project to this path on the same server. Its `project_id`,
+  // refs and operation log are kept.
+  optional string path = 2;
+  optional string default_bookmark = 3;
+  optional string description = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Refs
+// ---------------------------------------------------------------------------
+
+// A jj `RefTarget` (`Merge<Option<CommitId>>`): an odd number of terms
+// alternating add, remove, add, ... An empty term means "absent" inside a
+// conflict. A normal ref has a single, non-empty term.
+//
+// An absent ref is encoded by leaving the `RefTarget` field unset; `[""]` is
+// invalid.
+message RefTarget {
+  repeated bytes terms = 1;
+}
+
+message Ref {
+  string name = 1;
+  RefTarget target = 2;
+}
+
+// The server's refs at a given operation.
+message View {
+  // Sequence number of the operation this view belongs to.
+  uint64 op_seq = 1;
+  // Sorted by name.
+  repeated Ref bookmarks = 2;
+  // Sorted by name.
+  repeated Ref tags = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Fetch
+// ---------------------------------------------------------------------------
+
+// Body of `POST /api/v1/projects/{path}/-/fetch`.
+message FetchRequest {
+  // Commits the client already has. The client MUST also have every ancestor
+  // of these commits and every object reachable from them. Unknown IDs are
+  // ignored by the server.
+  repeated bytes haves = 1;
+  // Bookmarks to fetch, by exact name. Empty means all bookmarks.
+  repeated string bookmarks = 2;
+  // Do not fetch tags.
+  bool skip_tags = 3;
+  // Additional commit IDs to fetch, e.g. a commit that no ref points at.
+  // Every ID MUST exist on the server.
+  repeated bytes wants = 4;
+  // Optional features the client can handle. The server MUST NOT use an
+  // optional feature that is not listed; unknown entries are ignored.
+  repeated string capabilities = 5;
+}
+
+// First part of the `fetch` response, sent as a length-delimited message
+// (varint length followed by the encoded message) directly before the pack.
+message FetchResponseHeader {
+  // The server's refs, restricted to the requested bookmarks (and all tags
+  // unless `skip_tags` was set).
+  View view = 1;
+  // True if `view.bookmarks` only contains the requested subset. Clients
+  // MUST NOT treat bookmarks missing from a partial view as deleted.
+  bool partial = 2;
+}
+
+// Body of `POST /api/v1/projects/{path}/-/has`.
+message HasRequest {
+  repeated bytes commit_ids = 1;
+}
+
+// Response of `has`. Bit `i` (LSB-first within byte `i / 8`) is set iff the
+// server has `commit_ids[i]` (and therefore its entire closure).
+message HasResponse {
+  bytes bitmap = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Push
+// ---------------------------------------------------------------------------
+
+// Response of `POST /api/v1/projects/{path}/-/packs`.
+message PackUploadResponse {
+  // SHA-256 (lower-case hex) of the whole file the server stored: the pack
+  // and its index. Empty if every object in the upload was already present
+  // on the server.
+  string pack_id = 1;
+  // Objects received / newly stored.
+  uint64 objects_received = 2;
+  uint64 objects_stored = 3;
+  // Commits newly stored.
+  uint64 commits_stored = 4;
+}
+
+// A compare-and-swap update of a single ref.
+message RefUpdate {
+  string name = 1;
+  // What the client believes the server currently has. Unset means "the ref
+  // must not exist". Ignored when `force` is set.
+  RefTarget expected = 2;
+  // New target: a single commit ID. Unset deletes the ref.
+  RefTarget new_target = 3;
+  // Skip the `expected` check.
+  bool force = 4;
+}
+
+// Body of `POST /api/v1/projects/{path}/-/push`.
+message PushRequest {
+  // Packs previously uploaded with `POST .../-/packs` that this push
+  // publishes.
+  repeated string packs = 1;
+  repeated RefUpdate bookmarks = 2;
+  repeated RefUpdate tags = 3;
+  // Free-form, informational. Recorded in the server operation log.
+  string description = 4;
+  // Client software identification. Recorded in the server operation log.
+  string client = 5;
+  // Optional inline pack (at most `ServerInfo.max_inline_pack_size` bytes),
+  // ingested exactly like an upload to `POST .../-/packs`.
+  bytes pack = 6;
+  // Optional features the client can handle in the response. The server
+  // MUST NOT use an optional feature that is not listed; unknown entries are
+  // ignored.
+  repeated string capabilities = 7;
+}
+
+message RefUpdateResult {
+  enum Outcome {
+    UPDATED = 0;
+    // `new_target` was equal to the current target.
+    UNCHANGED = 1;
+    // `expected` did not match the current target.
+    STALE = 2;
+    // The update was malformed (bad name, duplicate, bad or missing target).
+    INVALID = 3;
+    // The update was valid, but another update in the same push was not, so
+    // nothing was applied.
+    NOT_ATTEMPTED = 4;
+  }
+  string name = 1;
+  bool is_tag = 2;
+  Outcome outcome = 3;
+  // The server's target at the time of the push (unset = absent).
+  RefTarget actual = 4;
+  string message = 5;
+}
+
+// Response of `push`, sent with status 200 whenever the push was evaluated.
+// Pushes are atomic: either every update is applied or none is.
+message PushResponse {
+  bool accepted = 1;
+  // Sequence number of the operation that recorded the push. If nothing was
+  // written (rejected, or every update UNCHANGED), the operation the updates
+  // were evaluated against.
+  uint64 op_seq = 2;
+  repeated RefUpdateResult results = 3;
+  string message = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Server operation log
+// ---------------------------------------------------------------------------
+
+message RefChange {
+  string name = 1;
+  bool is_tag = 2;
+  RefTarget old_target = 3;
+  RefTarget new_target = 4;
+}
+
+message OperationSummary {
+  uint64 seq = 1;
+  int64 timestamp_millis = 2;
+  string description = 3;
+  string client = 4;
+  repeated RefChange changes = 5;
+  repeated string added_packs = 6;
+}
+
+// Response of `GET /api/v1/projects/{path}/-/ops`, newest first.
+message OperationLog {
+  repeated OperationSummary operations = 1;
+}

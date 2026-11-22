@@ -1,0 +1,442 @@
+//! `POST .../-/fetch`: negotiation and pack streaming.
+//!
+//! The server answers a fetch in a single round trip:
+//!
+//! 1. Resolve the requested refs in the current view to commit IDs
+//!    (`wants`), drop unknown `haves`, and compute
+//!    `ancestors(wants) - ancestors(haves)` on the commit graph.
+//! 2. Send a length-delimited `FetchResponseHeader` right away.
+//! 3. Plan the objects commit by commit with the shared
+//!    [`Planner`](shelter_proto::walk::Planner), and stream each commit's
+//!    frames as soon as they are planned: the delta frame the pusher
+//!    uploaded if the receiver is guaranteed to have its base, the full
+//!    frame otherwise. The pack's end record carries the object count.
+//!
+//! Nothing is compressed or decompressed on this path: the pack is a
+//! byte-for-byte concatenation of stored frames. Full clones (no haves, no
+//! filters) are additionally cached in storage per view, so repeated clones
+//! (CI, mirrors, scrapers) cost one sequential read instead of a walk of
+//! the whole project.
+//!
+//! `FetchRequest.capabilities` lists optional features the client handles;
+//! with `abort-record`, a failure after the response started ends the pack
+//! with an abort record carrying the error instead of cutting the
+//! connection.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use futures::StreamExt as _;
+use prost::Message as _;
+use shelter_proto::ObjectKind;
+use shelter_proto::http::CAPABILITY_ABORT_RECORD;
+use shelter_proto::http::CONTENT_TYPE_FETCH;
+use shelter_proto::ids::to_hex;
+use shelter_proto::pack;
+use shelter_proto::pack::PackWriter;
+use shelter_proto::pb;
+use shelter_proto::walk::PlanItem;
+use shelter_proto::walk::Planner;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use treat::axum::body::Body;
+use treat::axum::http::HeaderMap;
+use treat::axum::http::header;
+use treat::axum::response::IntoResponse;
+use treat::axum::response::Response;
+
+use crate::server::api::if_none_match;
+use crate::server::error::ApiError;
+use crate::server::error::ApiResult;
+use crate::server::project::PackMeta;
+use crate::server::project::Project;
+use crate::server::project::ProjectSource;
+
+/// Change ID -> commits the client has with that change ID.
+type PredecessorHints = HashMap<Bytes, Vec<Bytes>>;
+
+type Chunk = Result<Bytes, std::io::Error>;
+type Chunks = mpsc::Sender<Chunk>;
+
+/// Flush the pack writer to the response once this much is buffered.
+const CHUNK_SIZE: usize = 256 * 1024;
+
+/// A stored frame to copy into the response.
+struct FrameRef {
+    pack: Arc<PackMeta>,
+    offset: u64,
+    len: u32,
+}
+
+/// What a fetch sends: the header and the commits to plan, in topological
+/// order.
+struct Selection {
+    header: pb::FetchResponseHeader,
+    commits: Vec<Bytes>,
+    hints: PredecessorHints,
+}
+
+pub async fn fetch(project: Arc<Project>, request: pb::FetchRequest) -> ApiResult<Response> {
+    project.refresh().await?;
+    let full_clone = request.haves.is_empty()
+        && request.wants.is_empty()
+        && request.bookmarks.is_empty()
+        && !request.skip_tags;
+    if full_clone && project.limits().clone_cache_max > 0 {
+        return cached_clone(project, request).await;
+    }
+    let selection = select(&project, &request)?;
+    let abort_record = request
+        .capabilities
+        .iter()
+        .any(|capability| capability == CAPABILITY_ABORT_RECORD);
+    Ok(stream_response(project, selection, abort_record))
+}
+
+fn select(project: &Project, request: &pb::FetchRequest) -> ApiResult<Selection> {
+    let view = project.current_view();
+    let partial = !request.bookmarks.is_empty();
+    let requested: HashSet<&str> = request.bookmarks.iter().map(String::as_str).collect();
+    let bookmarks: Vec<pb::Ref> = view
+        .bookmarks
+        .into_iter()
+        .filter(|r| !partial || requested.contains(r.name.as_str()))
+        .collect();
+    let tags: Vec<pb::Ref> = if request.skip_tags {
+        Vec::new()
+    } else {
+        view.tags
+    };
+
+    let (commits, hints) =
+        project.with_graph(|graph| -> ApiResult<(Vec<Bytes>, PredecessorHints)> {
+            let mut wants = Vec::new();
+            for target in bookmarks
+                .iter()
+                .chain(&tags)
+                .filter_map(|r| r.target.as_ref())
+            {
+                for id in target.added_ids() {
+                    let node = graph.lookup(id).ok_or_else(|| {
+                        ApiError::internal(format!("ref target {} is not in the graph", to_hex(id)))
+                    })?;
+                    wants.push(node);
+                }
+            }
+            for id in &request.wants {
+                let node = graph.lookup(id).ok_or_else(|| {
+                    ApiError::not_found(
+                        "unknown_commit",
+                        format!("commit {} not found", to_hex(id)),
+                    )
+                })?;
+                wants.push(node);
+            }
+            let haves: Vec<_> = request
+                .haves
+                .iter()
+                .filter_map(|id| graph.lookup(id))
+                .collect();
+            let missing = graph.missing(&wants, &haves);
+            // Commits the client has that are not in the wanted history are
+            // mostly earlier versions of rewritten changes; index them by
+            // change ID so the planner can use them as bases.
+            let mut hints: PredecessorHints = HashMap::new();
+            if !missing.is_empty() && !haves.is_empty() {
+                for node in graph.missing(&haves, &wants).into_iter().take(10_000) {
+                    if let Some(commit) = graph.commit(graph.id(node)) {
+                        hints
+                            .entry(commit.change_id.clone())
+                            .or_default()
+                            .push(graph.id(node).clone());
+                    }
+                }
+            }
+            let ids = missing
+                .into_iter()
+                .map(|node| graph.id(node).clone())
+                .collect();
+            Ok((ids, hints))
+        })?;
+    tracing::info!(
+        project = %project.key,
+        commits = commits.len(),
+        haves = request.haves.len(),
+        "fetch selected"
+    );
+    Ok(Selection {
+        header: pb::FetchResponseHeader {
+            view: Some(pb::View {
+                op_seq: view.op_seq,
+                bookmarks,
+                tags,
+            }),
+            partial,
+        },
+        commits,
+        hints,
+    })
+}
+
+/// Picks the stored frame to send for each planned object. A delta frame
+/// is only usable if the receiver is guaranteed to have its base: the
+/// planner's suggested base (which the receiver has by construction), or an
+/// object sent earlier in this response.
+fn choose_frames(
+    project: &Project,
+    items: &[PlanItem],
+    sent: &mut HashSet<(ObjectKind, Bytes)>,
+) -> ApiResult<Vec<FrameRef>> {
+    let mut frames = Vec::with_capacity(items.len());
+    for item in items {
+        let loc = project.locate(item.kind, &item.id).ok_or_else(|| {
+            ApiError::internal(format!("{} {} vanished", item.kind, to_hex(&item.id)))
+        })?;
+        let frame = match &loc.delta {
+            Some(delta)
+                if item.base.as_ref() == Some(&delta.base)
+                    || sent.contains(&(item.kind, delta.base.clone())) =>
+            {
+                FrameRef {
+                    pack: loc.pack.clone(),
+                    offset: delta.offset,
+                    len: delta.len,
+                }
+            }
+            _ => FrameRef {
+                pack: loc.pack.clone(),
+                offset: loc.offset,
+                len: loc.len,
+            },
+        };
+        frames.push(frame);
+        sent.insert((item.kind, item.id.clone()));
+    }
+    Ok(frames)
+}
+
+/// Copies frames into the pack writer. Adjacent frames of the same pack are
+/// fetched with a single read.
+async fn copy_frames(
+    project: &Project,
+    frames: &[FrameRef],
+    writer: &mut PackWriter,
+) -> ApiResult<()> {
+    let mut i = 0;
+    while i < frames.len() {
+        let first = &frames[i];
+        let mut end = first.offset + u64::from(first.len);
+        let mut j = i + 1;
+        while j < frames.len()
+            && Arc::ptr_eq(&frames[j].pack, &first.pack)
+            && frames[j].offset == end
+            && end - first.offset < 8 << 20
+        {
+            end += u64::from(frames[j].len);
+            j += 1;
+        }
+        let run = project
+            .read_pack_range(&first.pack, first.offset, (end - first.offset) as u32)
+            .await?;
+        let mut at = 0usize;
+        for frame in &frames[i..j] {
+            writer.push_encoded_frame(&run[at..at + frame.len as usize]);
+            at += frame.len as usize;
+        }
+        i = j;
+    }
+    Ok(())
+}
+
+/// Plans and writes the pack commit by commit, sending it in chunks.
+async fn write_pack(project: &Project, selection: &Selection, tx: &Chunks) -> ApiResult<()> {
+    let source = ProjectSource {
+        project,
+        overlay: None,
+    };
+    let mut planner = Planner::new(&source, project.root_commit_id(), project.empty_tree_id());
+    let mut writer = PackWriter::new();
+    // Send the pack header at once, so an abort record always follows it.
+    if tx
+        .send(Ok(Bytes::from(writer.take_buffered())))
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
+    let mut sent = HashSet::new();
+    for id in &selection.commits {
+        let change_id = project.with_graph(|graph| graph.commit(id).map(|c| c.change_id.clone()));
+        let hints = change_id
+            .and_then(|change_id| selection.hints.get(&change_id))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        planner.add_commit_with_hints(id, hints).await?;
+        let frames = choose_frames(project, &planner.take_items(), &mut sent)?;
+        copy_frames(project, &frames, &mut writer).await?;
+        if writer.buffered_len() >= CHUNK_SIZE
+            && tx
+                .send(Ok(Bytes::from(writer.take_buffered())))
+                .await
+                .is_err()
+        {
+            return Ok(()); // client went away
+        }
+    }
+    let objects = writer.object_count();
+    let mut last = writer.take_buffered();
+    let (rest, _) = writer.finish();
+    last.extend_from_slice(&rest);
+    let _ = tx.send(Ok(Bytes::from(last))).await;
+    tracing::info!(
+        project = %project.key,
+        commits = selection.commits.len(),
+        objects,
+        "fetch sent"
+    );
+    Ok(())
+}
+
+/// Sends the header, then the pack, from a background task. A failure ends
+/// the pack with an abort record if `abort_record` is set, and aborts the
+/// body otherwise.
+fn spawn_producer(
+    project: Arc<Project>,
+    selection: Selection,
+    abort_record: bool,
+) -> mpsc::Receiver<Chunk> {
+    let (tx, rx) = mpsc::channel(4);
+    tokio::spawn(async move {
+        let header = Bytes::from(selection.header.encode_length_delimited_to_vec());
+        if tx.send(Ok(header)).await.is_err() {
+            return;
+        }
+        if let Err(err) = write_pack(&project, &selection, &tx).await {
+            tracing::error!(project = %project.key, "fetch stream failed: {err}");
+            let chunk = if abort_record {
+                Ok(Bytes::from(pack::abort_record(err.code, &err.message)))
+            } else {
+                // Aborting the body makes the client see a truncated pack.
+                Err(std::io::Error::other(err.to_string()))
+            };
+            let _ = tx.send(chunk).await;
+        }
+    });
+    rx
+}
+
+fn fetch_response(body: Body) -> Response {
+    ([(header::CONTENT_TYPE, CONTENT_TYPE_FETCH)], body).into_response()
+}
+
+fn stream_response(project: Arc<Project>, selection: Selection, abort_record: bool) -> Response {
+    fetch_response(Body::from_stream(ReceiverStream::new(spawn_producer(
+        project,
+        selection,
+        abort_record,
+    ))))
+}
+
+/// Answers a full clone with `303 See Other` to its content-addressed,
+/// immutable cache entry (`clones/{hash}`, relative to `.../-/fetch`),
+/// building the entry if needed. The redirect target is a plain `GET` that
+/// CDNs and proxies can cache forever, so repeated clones cost the server
+/// one tiny lookup. Only one task builds an entry at a time; concurrent
+/// cloners wait for it. Responses larger than the cache limit are streamed
+/// instead. Storing an entry retires the entries of earlier views; they stay
+/// downloadable for the superseded grace period.
+async fn cached_clone(project: Arc<Project>, request: pb::FetchRequest) -> ApiResult<Response> {
+    let view_key = view_key(&project.current_view());
+    if let Some(hash) = project.storage.clone_for_view(project.id, &view_key).await? {
+        return Ok(redirect_to_clone(&hash));
+    }
+    let _guard = project.clone_lock.lock().await;
+    if let Some(hash) = project.storage.clone_for_view(project.id, &view_key).await? {
+        return Ok(redirect_to_clone(&hash));
+    }
+    let selection = select(&project, &request)?;
+    // Snapshots are shared by every cloner, so they never carry an abort
+    // record.
+    let mut rx = spawn_producer(project.clone(), selection, false);
+    let limit = project.limits().clone_cache_max;
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut size = 0u64;
+    while let Some(chunk) = rx.recv().await {
+        let chunk = chunk.map_err(ApiError::internal)?;
+        size += chunk.len() as u64;
+        chunks.push(chunk);
+        if size > limit {
+            // Too large to cache: send what was produced so far, then the rest.
+            let head = futures::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>));
+            let body = head.chain(ReceiverStream::new(rx));
+            return Ok(fetch_response(Body::from_stream(body)));
+        }
+    }
+    let body = Bytes::from(chunks.concat());
+    let hash = project.storage.put_clone(project.id, &view_key, body).await?;
+    tracing::info!(project = %project.key, clone = %hash, "cached full clone");
+    Ok(redirect_to_clone(&hash))
+}
+
+fn redirect_to_clone(hash: &str) -> Response {
+    // Relative to `.../-/fetch`, so it works behind path-prefixing proxies.
+    (
+        treat::axum::http::StatusCode::SEE_OTHER,
+        [(header::LOCATION, format!("clones/{hash}"))],
+    )
+        .into_response()
+}
+
+/// `GET .../-/clones/{hash}`: a cached full-clone response.
+/// Content-addressed, so it is cacheable forever.
+pub async fn clone_body(
+    project: Arc<Project>,
+    hash: &str,
+    headers: &HeaderMap,
+) -> ApiResult<Response> {
+    if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(ApiError::bad_request("bad_clone_id", "invalid clone id"));
+    }
+    let etag = format!("\"{hash}\"");
+    let cache_headers = [
+        (
+            header::CACHE_CONTROL,
+            "public, max-age=31536000, immutable".to_owned(),
+        ),
+        (header::ETAG, etag.clone()),
+    ];
+    let Some(snapshot) = project.storage.read_clone(project.id, hash).await? else {
+        return Err(clone_expired());
+    };
+    if if_none_match(headers, &etag) {
+        return Ok((treat::axum::http::StatusCode::NOT_MODIFIED, cache_headers).into_response());
+    }
+    Ok((
+        [(header::CONTENT_TYPE, CONTENT_TYPE_FETCH.to_owned())],
+        cache_headers,
+        snapshot.into_body(),
+    )
+        .into_response())
+}
+
+fn clone_expired() -> ApiError {
+    ApiError::not_found(
+        "clone_expired",
+        "this clone snapshot has been superseded; fetch again",
+    )
+}
+
+/// A stable name for the refs of a view (the op sequence number is left out
+/// so that operations that don't change refs, like compaction, keep the
+/// cache warm).
+fn view_key(view: &pb::View) -> String {
+    let refs = pb::View {
+        op_seq: 0,
+        bookmarks: view.bookmarks.clone(),
+        tags: view.tags.clone(),
+    };
+    let hash = blake3::hash(&refs.encode_to_vec());
+    hex::encode(&hash.as_bytes()[..16])
+}

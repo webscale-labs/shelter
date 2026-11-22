@@ -1,0 +1,35 @@
+//! Shared definitions for the Shelter protocol, a jj-native sync protocol.
+//!
+//! This crate contains everything both ends of a connection must agree on:
+//!
+//! * [`pb`]: protobuf messages generated from `proto/shelter/v1/*.proto`
+//!   (API messages, the decoded object model, server storage records).
+//! * [`git`]: the `git` object format: object IDs, and decoders that derive
+//!   jj metadata from raw Git commit and tree objects exactly like jj's Git
+//!   backend.
+//! * [`pack`]: the streaming pack format and its zstd / zstd-delta codecs.
+//! * [`walk`]: the object planner that decides which objects a sender has to
+//!   transmit for a set of commits, and which delta base to use for each.
+//! * [`refs`] and [`http`]: small helpers and constants.
+//!
+//! It deliberately does not depend on jj-lib, so that the server does not
+//! need to track jj's (unstable) library API.
+
+pub mod git;
+pub mod http;
+pub mod ids;
+pub mod pack;
+pub mod refs;
+pub mod varint;
+pub mod walk;
+
+/// Generated protobuf messages (package `shelter.v1`).
+#[allow(clippy::all, missing_docs)]
+pub mod pb {
+    include!(concat!(env!("OUT_DIR"), "/shelter.v1.rs"));
+}
+
+pub use ids::ObjectKind;
+
+/// The protocol (API) version implemented by this crate.
+pub const PROTOCOL_VERSION: u32 = 1;

@@ -1,0 +1,1449 @@
+//! End-to-end tests of the HTTP API against a temporary store.
+
+use bytes::Bytes;
+use http_body_util::BodyExt as _;
+use prost::Message;
+use sha2::Digest as _;
+use shelter_proto::ObjectKind;
+use shelter_proto::git::object_id;
+use shelter_proto::pack::PackReader;
+use shelter_proto::pack::PackWriter;
+use shelter_proto::pb;
+use shelter_proto::pb::ref_update_result::Outcome;
+use tower::ServiceExt as _;
+use treat::axum::Router;
+use treat::axum::body::Body;
+use treat::axum::http::Request;
+use treat::axum::http::StatusCode;
+
+use super::TestStore;
+use crate::server::project::Limits;
+use crate::server::storage::ProjectId;
+
+const PROJECT: &str = "/api/v1/projects/alice/demo";
+const ROOT: [u8; 20] = [0; 20];
+
+async fn app(store: &TestStore) -> Router {
+    store.app(Limits::default()).await
+}
+
+async fn app_with(store: &TestStore, limits: Limits) -> Router {
+    store.app(limits).await
+}
+
+pub(super) async fn call(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Bytes) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Body::from(body))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    if status == StatusCode::SEE_OTHER {
+        // Follow the (relative) redirect with a GET, like HTTP clients do.
+        let location = response.headers()["location"].to_str().unwrap().to_owned();
+        let base = &uri[..uri.rfind('/').unwrap() + 1];
+        return Box::pin(call(app, "GET", &format!("{base}{location}"), vec![])).await;
+    }
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, body)
+}
+
+/// Sends a request and decodes the protobuf error it must fail with.
+pub(super) async fn call_err(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Vec<u8>,
+) -> (StatusCode, pb::Error) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Body::from(body))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    assert!(!status.is_success(), "{uri} unexpectedly succeeded");
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/x-protobuf",
+        "{uri}"
+    );
+    let header_code = response.headers()["shelter-error-code"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let error = pb::Error::decode(body).unwrap();
+    assert_eq!(error.code, header_code);
+    (status, error)
+}
+
+fn git_format() -> pb::ObjectFormat {
+    pb::ObjectFormat {
+        name: "git".into(),
+        object_id_length: 20,
+        change_id_length: 16,
+        root_commit_id: Bytes::from_static(&ROOT),
+        root_change_id: Bytes::from(vec![0; 16]),
+        empty_tree_id: Bytes::from(
+            hex::decode("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap(),
+        ),
+    }
+}
+
+pub(super) async fn create_project(app: &Router, uri: &str) -> pb::ProjectInfo {
+    let create = pb::CreateProjectRequest {
+        object_format: Some(git_format()),
+        ..Default::default()
+    };
+    let (status, body) = call(app, "POST", uri, create.encode_to_vec()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+    pb::ProjectInfo::decode(body).unwrap()
+}
+
+/// jj's reverse-hex encoding of change IDs (`z` = 0 … `k` = 15).
+fn reverse_hex(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 16] = b"zyxwvutsrqponmlk";
+    bytes
+        .iter()
+        .flat_map(|b| [ALPHABET[(b >> 4) as usize], ALPHABET[(b & 15) as usize]])
+        .map(char::from)
+        .collect()
+}
+
+/// Pseudo-random text: compresses poorly on its own, well as a delta.
+fn noise(len: usize, seed: u32) -> Vec<u8> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            b"abcdefghijklmnopqrstuvwxyz \n"[(state % 28) as usize]
+        })
+        .collect()
+}
+
+/// A raw Git commit body.
+fn commit_body(tree: &[u8], parent: &[u8], headers: &str, message: &str) -> Vec<u8> {
+    let mut body = format!("tree {}\n", hex::encode(tree));
+    if parent != ROOT {
+        body.push_str(&format!("parent {}\n", hex::encode(parent)));
+    }
+    body.push_str("author Alice <alice@example.com> 1700000000 +0100\n");
+    body.push_str("committer Alice <alice@example.com> 1700000000 +0100\n");
+    body.push_str(headers);
+    body.push('\n');
+    body.push_str(message);
+    body.into_bytes()
+}
+
+/// Builds packs of raw Git objects with their real IDs.
+struct Objects {
+    writer: PackWriter,
+}
+
+impl Objects {
+    fn new() -> Self {
+        Self {
+            writer: PackWriter::new(),
+        }
+    }
+
+    fn raw(&mut self, kind: ObjectKind, payload: &[u8], base: Option<(&[u8], &[u8])>) -> Bytes {
+        let id = Bytes::from(object_id(kind, payload, 20).unwrap());
+        self.writer
+            .push_object(kind, &id, payload, base, 3)
+            .unwrap();
+        id
+    }
+
+    fn file(&mut self, content: &[u8], base: Option<(&[u8], &[u8])>) -> Bytes {
+        self.raw(ObjectKind::File, content, base)
+    }
+
+    /// A tree of regular files.
+    fn tree(&mut self, entries: Vec<(&str, Bytes)>) -> Bytes {
+        let entries = entries
+            .into_iter()
+            .map(|(name, id)| ("100644", name, id))
+            .collect();
+        self.tree_with_modes(entries)
+    }
+
+    /// A tree with arbitrary modes, written in Git order.
+    fn tree_with_modes(&mut self, mut entries: Vec<(&str, &str, Bytes)>) -> Bytes {
+        let sort_key = |mode: &str, name: &str| {
+            let mut key = name.as_bytes().to_vec();
+            if mode == "40000" {
+                key.push(b'/');
+            }
+            key
+        };
+        entries.sort_by_key(|(mode, name, _)| sort_key(mode, name));
+        let mut payload = Vec::new();
+        for (mode, name, id) in entries {
+            payload.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+            payload.extend_from_slice(&id);
+        }
+        self.raw(ObjectKind::Tree, &payload, None)
+    }
+
+    /// A jj-style commit (with a `change-id` header derived from `seed`).
+    fn commit(&mut self, seed: u8, parent: &[u8], tree: Bytes, description: &str) -> Bytes {
+        let headers = format!("change-id {}\n", reverse_hex(&[seed; 16]));
+        let body = commit_body(&tree, parent, &headers, &format!("{description}\n"));
+        self.raw(ObjectKind::Commit, &body, None)
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.writer.finish_to_vec().0
+    }
+}
+
+async fn upload_to(
+    app: &Router,
+    project: &str,
+    pack: Vec<u8>,
+    bases: &[&str],
+) -> pb::PackUploadResponse {
+    let query: Vec<String> = bases.iter().map(|base| format!("base={base}")).collect();
+    let uri = if query.is_empty() {
+        format!("{project}/-/packs")
+    } else {
+        format!("{project}/-/packs?{}", query.join("&"))
+    };
+    let (status, body) = call(app, "POST", &uri, pack).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    pb::PackUploadResponse::decode(body).unwrap()
+}
+
+async fn upload(app: &Router, pack: Vec<u8>) -> pb::PackUploadResponse {
+    upload_to(app, PROJECT, pack, &[]).await
+}
+
+fn update(name: &str, expected: Option<&Bytes>, new: Option<&Bytes>) -> pb::RefUpdate {
+    pb::RefUpdate {
+        name: name.into(),
+        expected: expected.map(|id| pb::RefTarget::normal(id.clone())),
+        new_target: new.map(|id| pb::RefTarget::normal(id.clone())),
+        force: false,
+    }
+}
+
+async fn push_request(app: &Router, request: pb::PushRequest) -> pb::PushResponse {
+    let (status, body) = call(
+        app,
+        "POST",
+        &format!("{PROJECT}/-/push"),
+        request.encode_to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    pb::PushResponse::decode(body).unwrap()
+}
+
+async fn push(app: &Router, packs: Vec<String>, bookmarks: Vec<pb::RefUpdate>) -> pb::PushResponse {
+    push_request(
+        app,
+        pb::PushRequest {
+            packs,
+            bookmarks,
+            client: "test".into(),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Decodes a fetch response into its header and the frames' (kind, id).
+pub(super) fn parse_fetch(body: &[u8]) -> (pb::FetchResponseHeader, Vec<(ObjectKind, Bytes)>) {
+    let mut buf = body;
+    let header = pb::FetchResponseHeader::decode_length_delimited(&mut buf).unwrap();
+    let mut reader = PackReader::new(buf).unwrap();
+    let mut objects = Vec::new();
+    while let Some(located) = reader.next_frame().unwrap() {
+        objects.push((located.frame.kind, Bytes::copy_from_slice(located.frame.id)));
+    }
+    (header, objects)
+}
+
+pub(super) fn commit_count(objects: &[(ObjectKind, Bytes)]) -> usize {
+    objects
+        .iter()
+        .filter(|(kind, _)| *kind == ObjectKind::Commit)
+        .count()
+}
+
+async fn fetch(
+    app: &Router,
+    haves: Vec<Bytes>,
+) -> (pb::FetchResponseHeader, Vec<(ObjectKind, Bytes)>) {
+    let request = pb::FetchRequest {
+        haves,
+        ..Default::default()
+    };
+    let (status, body) = call(
+        app,
+        "POST",
+        &format!("{PROJECT}/-/fetch"),
+        request.encode_to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    parse_fetch(&body)
+}
+
+async fn get_object(app: &Router, kind: &str, id: &[u8]) -> (StatusCode, Bytes) {
+    call(
+        app,
+        "GET",
+        &format!("{PROJECT}/-/objects/{kind}/{}", hex::encode(id)),
+        vec![],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn push_fetch_roundtrip() {
+    let store = TestStore::new().await;
+    let app = app(&store).await;
+
+    let info = create_project(&app, PROJECT).await;
+    assert_eq!(info.path, "alice/demo");
+    assert_eq!(info.default_bookmark, "main");
+    assert_eq!(info.project_id.len(), 16);
+    let create = pb::CreateProjectRequest {
+        object_format: Some(git_format()),
+        ..Default::default()
+    };
+    let (status, error) = call_err(&app, "POST", PROJECT, create.encode_to_vec()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error.code, "project_exists");
+
+    // First commit.
+    let v1 = b"line one\nline two\nline three\n".repeat(20);
+    let mut objects = Objects::new();
+    let file1 = objects.file(&v1, None);
+    let tree1 = objects.tree(vec![("README", file1.clone())]);
+    let c1 = objects.commit(1, &ROOT, tree1.clone(), "first");
+    let pack1 = upload(&app, objects.finish()).await;
+    assert_eq!(pack1.objects_stored, 3);
+    assert_eq!(pack1.commits_stored, 1);
+
+    // Uploaded but unpublished objects are invisible.
+    let (status, _) = get_object(&app, "commit", &c1).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let response = push(
+        &app,
+        vec![pack1.pack_id.clone()],
+        vec![update("main", None, Some(&c1))],
+    )
+    .await;
+    assert!(response.accepted, "{response:?}");
+    assert_eq!(response.op_seq, 1);
+
+    // Second commit: the file is sent as a delta against its previous version.
+    let mut v2 = v1.clone();
+    v2.extend_from_slice(b"line four\n");
+    let mut objects = Objects::new();
+    let file2 = objects.file(&v2, Some((&file1, &v1)));
+    let tree2 = objects.tree(vec![("README", file2.clone())]);
+    let c2 = objects.commit(2, &c1, tree2.clone(), "second");
+    let pack2 = upload(&app, objects.finish()).await;
+
+    // A push with a stale expectation is rejected atomically, with HTTP 200.
+    let response = push(
+        &app,
+        vec![pack2.pack_id.clone()],
+        vec![
+            update("main", None, Some(&c2)),
+            update("feature", None, Some(&c2)),
+        ],
+    )
+    .await;
+    assert!(!response.accepted);
+    assert_eq!(response.results[0].outcome(), Outcome::Stale);
+    assert_eq!(
+        response.results[0].actual.as_ref().unwrap().as_normal(),
+        Some(&c1)
+    );
+    assert_eq!(response.results[1].outcome(), Outcome::NotAttempted);
+
+    let response = push(
+        &app,
+        vec![pack2.pack_id.clone()],
+        vec![update("main", Some(&c1), Some(&c2))],
+    )
+    .await;
+    assert!(response.accepted, "{response:?}");
+    assert_eq!(response.op_seq, 2);
+
+    // Full fetch: everything, parents before children.
+    let (header, objects) = fetch(&app, vec![]).await;
+    assert!(!header.partial);
+    let view = header.view.unwrap();
+    assert_eq!(view.bookmarks.len(), 1);
+    assert_eq!(
+        view.bookmarks[0].target.as_ref().unwrap().as_normal(),
+        Some(&c2)
+    );
+    assert_eq!(
+        objects,
+        vec![
+            (ObjectKind::File, file1.clone()),
+            (ObjectKind::Tree, tree1.clone()),
+            (ObjectKind::Commit, c1.clone()),
+            (ObjectKind::File, file2.clone()),
+            (ObjectKind::Tree, tree2.clone()),
+            (ObjectKind::Commit, c2.clone()),
+        ]
+    );
+
+    // Incremental fetch.
+    let (_, objects) = fetch(&app, vec![c1.clone()]).await;
+    assert_eq!(commit_count(&objects), 1);
+    assert_eq!(objects.len(), 3);
+
+    // Up-to-date fetch.
+    let (_, objects) = fetch(&app, vec![c2.clone()]).await;
+    assert!(objects.is_empty());
+
+    // `has`.
+    let has = pb::HasRequest {
+        commit_ids: vec![c1.clone(), Bytes::from(vec![9; 20]), c2.clone()],
+    };
+    let (_, body) = call(&app, "POST", &format!("{PROJECT}/-/has"), has.encode_to_vec()).await;
+    assert_eq!(
+        pb::HasResponse::decode(body).unwrap().bitmap.as_ref(),
+        &[0b101]
+    );
+
+    // Objects are served as raw Git object bodies.
+    let (status, body) = get_object(&app, "file", &file2).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), &v2[..]);
+
+    // A push whose closure is incomplete is refused.
+    let mut objects = Objects::new();
+    let dangling_tree = objects.tree(vec![("missing", Bytes::from(vec![7; 20]))]);
+    let c3 = objects.commit(3, &c2, dangling_tree, "broken");
+    let pack3 = upload(&app, objects.finish()).await;
+    let request = pb::PushRequest {
+        packs: vec![pack3.pack_id],
+        bookmarks: vec![update("main", Some(&c2), Some(&c3))],
+        ..Default::default()
+    };
+    let (status, error) = call_err(
+        &app,
+        "POST",
+        &format!("{PROJECT}/-/push"),
+        request.encode_to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error.code, "missing_object");
+    assert!(error.message.contains("push is incomplete"), "{error:?}");
+
+    // Content that doesn't match its ID is refused at upload time.
+    let mut writer = PackWriter::new();
+    writer
+        .push_object(ObjectKind::File, &[5; 20], b"not matching", None, 3)
+        .unwrap();
+    let (status, error) = call_err(
+        &app,
+        "POST",
+        &format!("{PROJECT}/-/packs"),
+        writer.finish_to_vec().0,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error.code, "object_id_mismatch");
+
+    // Server op log.
+    let (_, body) = call(&app, "GET", &format!("{PROJECT}/-/ops"), vec![]).await;
+    let log = pb::OperationLog::decode(body).unwrap();
+    let seqs: Vec<u64> = log.operations.iter().map(|op| op.seq).collect();
+    assert_eq!(seqs, vec![2, 1, 0]);
+    assert_eq!(log.operations[1].description, "push: create main");
+    let (_, body) = call(
+        &app,
+        "GET",
+        &format!("{PROJECT}/-/ops?limit=1&before=2"),
+        vec![],
+    )
+    .await;
+    let log = pb::OperationLog::decode(body).unwrap();
+    assert_eq!(log.operations.len(), 1);
+    assert_eq!(log.operations[0].seq, 1);
+
+    // A fresh server process sees the same state.
+    let restarted = self::app(&store).await;
+    let (header, objects) = fetch(&restarted, vec![c1.clone()]).await;
+    assert_eq!(header.view.unwrap().op_seq, 2);
+    assert_eq!(objects.len(), 3);
+}
+
+#[tokio::test]
+async fn push_retry_after_lost_response_is_unchanged() {
+    let store = TestStore::new().await;
+    let app = app(&store).await;
+    create_project(&app, PROJECT).await;
+    let mut objects = Objects::new();
+    let file = objects.file(b"hello\n", None);
+    let tree = objects.tree(vec![("f", file)]);
+    let c1 = objects.commit(1, &ROOT, tree, "one");
+    let pack = upload(&app, objects.finish()).await;
+    let request = vec![update("main", None, Some(&c1))];
+    let first = push(&app, vec![pack.pack_id.clone()], request.clone()).await;
+    assert!(first.accepted);
+    assert_eq!(first.results[0].outcome(), Outcome::Updated);
+
+    // The client never saw the response and sends the same push again: the
+    // ref already has the new target, so the push succeeds without a new
+    // operation even though `expected` is now stale.
+    let retry = push(&app, vec![pack.pack_id], request).await;
+    assert!(retry.accepted, "{retry:?}");
+    assert_eq!(retry.results[0].outcome(), Outcome::Unchanged);
+    assert_eq!(
+        retry.results[0].actual.as_ref().unwrap().as_normal(),
+        Some(&c1)
+    );
+    assert_eq!(retry.op_seq, first.op_seq);
+}
+
+#[tokio::test]
+async fn push_requires_names_that_are_git_refs() {
+    let store = TestStore::new().await;
+    let app = app(&store).await;
+    create_project(&app, PROJECT).await;
+    let mut objects = Objects::new();
+    let file = objects.file(b"hello\n", None);
+    let tree = objects.tree(vec![("f", file)]);
+    let c1 = objects.commit(1, &ROOT, tree, "one");
+    let pack = upload(&app, objects.finish()).await;
+    let packs = vec![pack.pack_id.clone()];
+
+    // Names Git can't store as refs are INVALID and reject the whole push.
+    for name in [
+        "a..b", "a.lock", "x/.y", "a//b", "a/", "x:y", "a~1", "@", "HEAD", "a@{1}", "end.",
+    ] {
+        let response = push(
+            &app,
+            packs.clone(),
+            vec![
+                update("main", None, Some(&c1)),
+                update(name, None, Some(&c1)),
+            ],
+        )
+        .await;
+        assert!(!response.accepted, "{name:?}");
+        assert_eq!(response.results[0].outcome(), Outcome::NotAttempted);
+        assert_eq!(response.results[1].outcome(), Outcome::Invalid, "{name:?}");
+    }
+
+    let created = push(&app, packs.clone(), vec![update("a", None, Some(&c1))]).await;
+    assert!(created.accepted, "{created:?}");
+
+    // `a/b` can't coexist with `a` as a Git ref, nor `a` with `a/b`, whether
+    // the other name exists already or is created by the same push.
+    for updates in [
+        vec![update("a/b", None, Some(&c1))],
+        vec![
+            update("x", None, Some(&c1)),
+            update("x/y/z", None, Some(&c1)),
+        ],
+    ] {
+        let response = push(&app, packs.clone(), updates).await;
+        assert!(!response.accepted);
+        let conflicting = response.results.last().unwrap();
+        assert_eq!(conflicting.outcome(), Outcome::Invalid);
+        assert!(
+            conflicting.message.starts_with("conflicts with bookmark "),
+            "{conflicting:?}"
+        );
+    }
+    let response = push(&app, packs.clone(), vec![update("a/b", None, Some(&c1))]).await;
+    assert_eq!(response.results[0].message, "conflicts with bookmark a");
+
+    // Tags are a separate namespace.
+    let tag = push_request(
+        &app,
+        pb::PushRequest {
+            packs: packs.clone(),
+            tags: vec![update("a/b", None, Some(&c1))],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(tag.accepted, "{tag:?}");
+
+    // Deleting `a` and creating `a/b` in one push is fine: only the view
+    // after the push matters.
+    let moved = push(
+        &app,
+        packs.clone(),
+        vec![update("a/b", None, Some(&c1)), update("a", Some(&c1), None)],
+    )
+    .await;
+    assert!(moved.accepted, "{moved:?}");
+    assert!(
+        moved
+            .results
+            .iter()
+            .all(|r| r.outcome() == Outcome::Updated)
+    );
+
+    // Now `a` conflicts with the bookmark `a/b`.
+    let response = push(&app, packs, vec![update("a", None, Some(&c1))]).await;
+    assert!(!response.accepted);
+    assert_eq!(response.results[0].outcome(), Outcome::Invalid);
+    assert_eq!(response.results[0].message, "conflicts with bookmark a/b");
+}
+
+#[tokio::test]
+async fn push_validates_ref_targets_and_commit_ids() {
+    let store = TestStore::new().await;
+    let app = app(&store).await;
+    create_project(&app, PROJECT).await;
+    let mut objects = Objects::new();
+    let file = objects.file(b"hello\n", None);
+    let tree = objects.tree(vec![("f", file)]);
+    let c1 = objects.commit(1, &ROOT, tree.clone(), "one");
+    let pack = upload(&app, objects.finish()).await;
+
+    // Malformed ref targets are bad requests.
+    for terms in [
+        vec![],
+        vec![Bytes::new()],
+        vec![c1.clone(), c1.clone()],
+        vec![Bytes::from_static(b"short")],
+    ] {
+        let request = pb::PushRequest {
+            packs: vec![pack.pack_id.clone()],
+            bookmarks: vec![pb::RefUpdate {
+                name: "main".into(),
+                new_target: Some(pb::RefTarget { terms }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (status, error) = call_err(
+            &app,
+            "POST",
+            &format!("{PROJECT}/-/push"),
+            request.encode_to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.code, "bad_ref_target");
+    }
+
+    // Unknown commits and the root commit are INVALID, which rejects the
+    // whole push with HTTP 200.
+    let root = Bytes::from_static(&ROOT);
+    for target in [Bytes::from(vec![3; 20]), root] {
+        let response = push(
+            &app,
+            vec![pack.pack_id.clone()],
+            vec![
+                update("main", None, Some(&c1)),
+                update("other", None, Some(&target)),
+            ],
+        )
+        .await;
+        assert!(!response.accepted);
+        assert_eq!(response.results[0].outcome(), Outcome::NotAttempted);
+        assert_eq!(response.results[1].outcome(), Outcome::Invalid);
+    }
+
+    // A commit whose content doesn't hash to its ID is refused.
+    let body = commit_body(&tree, &ROOT, "", "forged\n");
+    let mut writer = PackWriter::new();
+    writer
+        .push_object(ObjectKind::Commit, &[9; 20], &body, None, 3)
+        .unwrap();
+    let (status, error) = call_err(
+        &app,
+        "POST",
+        &format!("{PROJECT}/-/packs"),
+        writer.finish_to_vec().0,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error.code, "object_id_mismatch");
+
+    // So is a commit jj could not read, even with the right ID.
+    let mut objects = Objects::new();
+    objects.raw(ObjectKind::Commit, b"not a commit\n", None);
+    let (status, error) =
+        call_err(&app, "POST", &format!("{PROJECT}/-/packs"), objects.finish()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error.code, "bad_object");
+}
+
+#[tokio::test]
+async fn git_origin_commits_round_trip() {
+    let store = TestStore::new().await;
+    let app = app(&store).await;
+    create_project(&app, PROJECT).await;
+
+    let mut objects = Objects::new();
+    let readme = objects.file(b"# demo\n", None);
+    let script = objects.file(b"#!/bin/sh\necho hi\n", None);
+    let link = objects.raw(ObjectKind::Symlink, b"README", None);
+    let lib = objects.tree(vec![("lib.rs", readme.clone())]);
+    let tree = objects.tree_with_modes(vec![
+        ("100644", "README", readme.clone()),
+        ("100755", "run.sh", script),
+        ("120000", "link", link),
+        ("40000", "src", lib),
+        ("100644", "src.txt", readme),
+    ]);
+    // Plain Git commits: no change-id header; the second one is signed with
+    // a multi-line header jj doesn't know about.
+    let plain = commit_body(&tree, &ROOT, "", "from git\n");
+    let c1 = objects.raw(ObjectKind::Commit, &plain, None);
+    let signed = commit_body(
+        &tree,
+        &c1,
+        "gpgsig -----BEGIN PGP SIGNATURE-----\n \n abcdef\n -----END PGP SIGNATURE-----\n",
+        "signed\n",
+    );
+    let c2 = objects.raw(ObjectKind::Commit, &signed, None);
+    let pack = upload(&app, objects.finish()).await;
+    assert_eq!(pack.commits_stored, 2);
+    let response = push(
+        &app,
+        vec![pack.pack_id],
+        vec![update("main", None, Some(&c2))],
+    )
+    .await;
+    assert!(response.accepted, "{response:?}");
+
+    // Fetching returns the very same bytes, so the receiver gets the same IDs.
+    let (_, objects) = fetch(&app, vec![]).await;
+    assert_eq!(commit_count(&objects), 2);
+    for (id, payload) in [(&c1, &plain), (&c2, &signed)] {
+        let (status, body) = get_object(&app, "commit", id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), payload.as_slice());
+    }
+    let (status, body) = get_object(&app, "tree", &tree).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        object_id(ObjectKind::Tree, &body, 20).unwrap(),
+        tree.to_vec()
+    );
+}
+
+#[tokio::test]
+async fn nested_project_paths_and_pagination() {
+    let store = TestStore::new().await;
+    let app = app(&store).await;
+    let paths = [
+        "alice/a",
+        "alice/group/c",
+        "alice/group/c/d",
+        "alice/group-x/e",
+        "bob/x",
+    ];
+    for path in paths.iter().rev() {
+        let info = create_project(&app, &format!("/api/v1/projects/{path}")).await;
+        assert_eq!(info.path, *path);
+    }
+
+    // Nested projects are independent.
+    let mut objects = Objects::new();
+    let file = objects.file(b"nested\n", None);
+    let tree = objects.tree(vec![("f", file)]);
+    let commit = objects.commit(1, &ROOT, tree, "nested");
+    let nested = "/api/v1/projects/alice/group/c/d";
+    let pack = upload_to(&app, nested, objects.finish(), &[]).await;
+    let request = pb::PushRequest {
+        packs: vec![pack.pack_id],
+        bookmarks: vec![update("main", None, Some(&commit))],
+        ..Default::default()
+    };
+    let (status, _) = call(
+        &app,
+        "POST",
+        &format!("{nested}/-/push"),
+        request.encode_to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, body) = call(&app, "GET", "/api/v1/projects/alice/group/c/-/view", vec![]).await;
+    assert!(pb::View::decode(body).unwrap().bookmarks.is_empty());
+    let (_, body) = call(&app, "GET", &format!("{nested}/-/view"), vec![]).await;
+    assert_eq!(pb::View::decode(body).unwrap().bookmarks.len(), 1);
+
+    // Paging through everything, two at a time.
+    let mut listed = Vec::new();
+    let mut after = String::new();
+    loop {
+        let (status, body) = call(
+            &app,
+            "GET",
+            &format!("/api/v1/projects?limit=2&after={after}"),
+            vec![],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let page = pb::ProjectList::decode(body).unwrap();
+        assert!(page.projects.len() <= 2);
+        listed.extend(page.projects.into_iter().map(|project| project.path));
+        if page.next_after.is_empty() {
+            break;
+        }
+        after = page.next_after;
+    }
+    assert_eq!(listed, paths);
+
+    let (_, body) = call(&app, "GET", "/api/v1/projects?prefix=alice/group/", vec![]).await;
+    let page = pb::ProjectList::decode(body).unwrap();
+    let names: Vec<&str> = page.projects.iter().map(|project| project.path.as_str()).collect();
+    assert_eq!(names, ["alice/group/c", "alice/group/c/d"]);
+    assert!(page.next_after.is_empty());
+
+    for bad in ["alice", "alice/.hidden", "alice/-", "a/b/c/d/e/f/g/h/i"] {
+        let (status, error) =
+            call_err(&app, "GET", &format!("/api/v1/projects/{bad}"), vec![]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(error.code, "bad_project_path");
+    }
+}
+
+#[tokio::test]
+async fn inline_pack_push() {
+    let store = TestStore::new().await;
+    let limits = Limits {
+        max_inline_pack_size: 4096,
+        ..Limits::default()
+    };
+    let app = app_with(&store, limits).await;
+    create_project(&app, PROJECT).await;
+
+    let mut objects = Objects::new();
+    let file = objects.file(b"inline\n", None);
+    let tree = objects.tree(vec![("f", file.clone())]);
+    let commit = objects.commit(1, &ROOT, tree, "inline");
+    let response = push_request(
+        &app,
+        pb::PushRequest {
+            bookmarks: vec![update("main", None, Some(&commit))],
+            pack: Bytes::from(objects.finish()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(response.accepted, "{response:?}");
+    let (_, body) = call(&app, "GET", &format!("{PROJECT}/-/ops?limit=1"), vec![]).await;
+    let log = pb::OperationLog::decode(body).unwrap();
+    assert_eq!(log.operations[0].added_packs.len(), 1);
+    let (_, objects) = fetch(&app, vec![]).await;
+    assert_eq!(objects.len(), 3);
+    let (status, _) = get_object(&app, "file", &file).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Larger than the inline limit.
+    let mut objects = Objects::new();
+    let big = objects.file(&noise(20_000, 7), None);
+    let tree = objects.tree(vec![("big", big)]);
+    let c2 = objects.commit(2, &commit, tree, "big");
+    let request = pb::PushRequest {
+        bookmarks: vec![update("main", Some(&commit), Some(&c2))],
+        pack: Bytes::from(objects.finish()),
+        ..Default::default()
+    };
+    let (status, error) = call_err(
+        &app,
+        "POST",
+        &format!("{PROJECT}/-/push"),
+        request.encode_to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(error.code, "too_large");
+}
+
+#[tokio::test]
+async fn inline_pack_delta_bases_in_named_packs() {
+    let store = TestStore::new().await;
+    let app = app(&store).await;
+    create_project(&app, PROJECT).await;
+
+    let v1 = noise(8000, 0x2545f491);
+    let mut v2 = v1.clone();
+    v2.extend_from_slice(b"an edit\n");
+
+    // Pack A: the first commit, uploaded but never published.
+    let mut objects = Objects::new();
+    let f1 = objects.file(&v1, None);
+    let t1 = objects.tree(vec![("f", f1.clone())]);
+    let c1_body = commit_body(&t1, &ROOT, "", "one\n");
+    let c1 = objects.raw(ObjectKind::Commit, &c1_body, None);
+    let pack_a = upload(&app, objects.finish()).await;
+
+    // Inline pack: the file and the commit are deltas against pack A.
+    let mut objects = Objects::new();
+    let f2 = objects.file(&v2, Some((&f1, &v1)));
+    let t2 = objects.tree(vec![("f", f2.clone())]);
+    let c2_body = commit_body(&t2, &c1, "", "two\n");
+    let c2 = objects.raw(ObjectKind::Commit, &c2_body, Some((&c1, &c1_body)));
+    let inline = Bytes::from(objects.finish());
+
+    // Without naming pack A, the bases are missing.
+    let request = pb::PushRequest {
+        bookmarks: vec![update("main", None, Some(&c2))],
+        pack: inline.clone(),
+        ..Default::default()
+    };
+    let (status, error) = call_err(
+        &app,
+        "POST",
+        &format!("{PROJECT}/-/push"),
+        request.encode_to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error.code, "missing_delta_base");
+
+    let response = push_request(
+        &app,
+        pb::PushRequest {
+            packs: vec![pack_a.pack_id],
+            bookmarks: vec![update("main", None, Some(&c2))],
+            pack: inline,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(response.accepted, "{response:?}");
+    let (status, body) = get_object(&app, "file", &f2).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), &v2[..]);
+    let (_, objects) = fetch(&app, vec![]).await;
+    assert_eq!(commit_count(&objects), 2);
+    assert_eq!(objects.len(), 6);
+}
+
+#[tokio::test]
+async fn delta_bases_across_packs() {
+    let store = TestStore::new().await;
+    let app = app(&store).await;
+    create_project(&app, PROJECT).await;
+
+    let v1 = noise(8000, 0x2545f491);
+    let mut v2 = v1.clone();
+    v2.extend_from_slice(b"an edit\n");
+
+    // Pack A: the first version, unpublished.
+    let mut objects = Objects::new();
+    let f1 = objects.file(&v1, None);
+    let t1 = objects.tree(vec![("f", f1.clone())]);
+    let c1 = objects.commit(1, &ROOT, t1, "one");
+    let pack_a = upload(&app, objects.finish()).await;
+
+    // Pack B: the second version as a delta against an object of pack A.
+    let pack_b = || {
+        let mut objects = Objects::new();
+        let f2 = objects.file(&v2, Some((&f1, &v1)));
+        let t2 = objects.tree(vec![("f", f2.clone())]);
+        let c2 = objects.commit(2, &c1, t2, "two");
+        (objects.finish(), f2, c2)
+    };
+    let (bytes, f2, c2) = pack_b();
+    let (status, error) =
+        call_err(&app, "POST", &format!("{PROJECT}/-/packs"), bytes.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error.code, "missing_delta_base");
+    let (status, error) = call_err(
+        &app,
+        "POST",
+        &format!("{PROJECT}/-/packs?base={}", "a".repeat(64)),
+        bytes.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error.code, "unknown_pack");
+    let stored_b = upload_to(&app, PROJECT, bytes, &[&pack_a.pack_id]).await;
+    assert_eq!(stored_b.objects_stored, 3);
+
+    let response = push(
+        &app,
+        vec![pack_a.pack_id, stored_b.pack_id],
+        vec![update("main", None, Some(&c2))],
+    )
+    .await;
+    assert!(response.accepted, "{response:?}");
+    let (status, body) = get_object(&app, "file", &f2).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), &v2[..]);
+
+    // The stored pack is self-contained: a fresh process can read it.
+    let restarted = self::app(&store).await;
+    let (status, body) = get_object(&restarted, "file", &f2).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), &v2[..]);
+}
+
+#[tokio::test]
+async fn errors_are_protobuf() {
+    let store = TestStore::new().await;
+    let limits = Limits {
+        max_pack_size: 1024,
+        ..Limits::default()
+    };
+    let app = app_with(&store, limits).await;
+
+    let (status, error) = call_err(&app, "GET", PROJECT, vec![]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error.code, "project_not_found");
+    let (status, error) =
+        call_err(&app, "GET", "/api/v1/projects/alice/bad.git", vec![]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error.code, "bad_project_path");
+    let (status, error) = call_err(&app, "GET", "/api/v0/info", vec![]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error.code, "not_found");
+    let (status, error) = call_err(&app, "PUT", PROJECT, vec![]).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(error.code, "method_not_allowed");
+
+    create_project(&app, PROJECT).await;
+    let (status, error) = call_err(&app, "GET", &format!("{PROJECT}/-/bogus"), vec![]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error.code, "not_found");
+    let (status, error) = call_err(&app, "POST", &format!("{PROJECT}/-/push"), vec![0xff]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error.code, "bad_message");
+    let (status, error) =
+        call_err(&app, "POST", &format!("{PROJECT}/-/packs"), vec![0; 4096]).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(error.code, "too_large");
+    let (status, error) =
+        call_err(&app, "GET", &format!("{PROJECT}/-/objects/blob/00"), vec![]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error.code, "bad_kind");
+
+    // Server info.
+    let (status, body) = call(&app, "GET", "/api/v1/info", vec![]).await;
+    assert_eq!(status, StatusCode::OK);
+    let info = pb::ServerInfo::decode(body).unwrap();
+    assert_eq!(info.api_versions, [1]);
+    assert_eq!(info.capabilities, ["abort-record"]);
+    assert_eq!(info.max_pack_size, 1024);
+    assert_eq!(info.max_inline_pack_size, 8 << 20);
+}
+
+#[tokio::test]
+async fn uploads_validate_known_objects_has_is_capped_and_etags_match_loosely() {
+    let store = TestStore::new().await;
+    let app = app(&store).await;
+    create_project(&app, PROJECT).await;
+    let mut objects = Objects::new();
+    let file = objects.file(b"published content\n", None);
+    let tree = objects.tree(vec![("README", file.clone())]);
+    let commit = objects.commit(1, &ROOT, tree, "first");
+    let pack = upload(&app, objects.finish()).await;
+    let response = push(
+        &app,
+        vec![pack.pack_id],
+        vec![update("main", None, Some(&commit))],
+    )
+    .await;
+    assert!(response.accepted);
+
+    // A frame for an object the server already has is still hash-checked.
+    let mut writer = PackWriter::new();
+    writer
+        .push_object(ObjectKind::File, &file, b"other content\n", None, 3)
+        .unwrap();
+    let (status, error) = call_err(
+        &app,
+        "POST",
+        &format!("{PROJECT}/-/packs"),
+        writer.finish_to_vec().0,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error.code, "object_id_mismatch");
+
+    let too_many = pb::HasRequest {
+        commit_ids: vec![commit.clone(); shelter_proto::http::MAX_HAS_IDS + 1],
+    };
+    let (status, error) = call_err(
+        &app,
+        "POST",
+        &format!("{PROJECT}/-/has"),
+        too_many.encode_to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(error.code, "too_large");
+
+    for if_none_match in [r#"W/"op-1""#, r#""op-0", "op-1""#, "*"] {
+        let request = Request::builder()
+            .uri(format!("{PROJECT}/-/view"))
+            .header("if-none-match", if_none_match)
+            .body(Body::empty())
+            .unwrap();
+        let status = app.clone().oneshot(request).await.unwrap().status();
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{if_none_match}");
+    }
+    let request = Request::builder()
+        .uri(format!("{PROJECT}/-/view"))
+        .header("if-none-match", r#""op-0""#)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn fetch_failures_end_in_an_abort_record_when_the_client_handles_them() {
+    let store = TestStore::new().await;
+    let app = app(&store).await;
+    create_project(&app, PROJECT).await;
+    let mut objects = Objects::new();
+    let file = objects.file(&noise(4096, 7), None);
+    let tree = objects.tree(vec![("README", file)]);
+    let commit = objects.commit(1, &ROOT, tree, "first");
+    let pack = upload(&app, objects.finish()).await;
+    let pack_file = store.asset_file(&pack.pack_id);
+    let response = push(
+        &app,
+        vec![pack.pack_id],
+        vec![update("main", None, Some(&commit))],
+    )
+    .await;
+    assert!(response.accepted);
+
+    // Keep the pack file's index but zero its frames, so reading a tree
+    // fails mid-stream, and serve the project from a fresh process
+    // without caches.
+    let mut corrupt = std::fs::read(&pack_file).unwrap();
+    let index_len = u64::from_le_bytes(corrupt[8..16].try_into().unwrap()) as usize;
+    corrupt[16 + index_len + 8..].fill(0);
+    std::fs::write(&pack_file, corrupt).unwrap();
+    let app = self::app(&store).await;
+    let request = pb::FetchRequest {
+        bookmarks: vec!["main".into()],
+        capabilities: vec!["abort-record".into()],
+        ..Default::default()
+    };
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("{PROJECT}/-/fetch"),
+        request.encode_to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut buf = &body[..];
+    pb::FetchResponseHeader::decode_length_delimited(&mut buf).unwrap();
+    let mut decoder = shelter_proto::pack::PackDecoder::with_abort_records();
+    decoder.push(buf);
+    let err = loop {
+        match decoder.next_frame() {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("pack ended without an abort record"),
+            Err(err) => break err,
+        }
+    };
+    assert!(
+        matches!(&err, shelter_proto::pack::PackError::Aborted { code, .. } if code == "internal"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn packs_are_compacted_and_other_processes_rebuild() {
+    let store = TestStore::new().await;
+    let limits = Limits {
+        compact_min_packs: 2,
+        ..Limits::default()
+    };
+    let app = app_with(&store, limits.clone()).await;
+    // A second server process sharing the store, which doesn't compact and
+    // streams every fetch (no clone cache).
+    let observer = app_with(
+        &store,
+        Limits {
+            clone_cache_max: 0,
+            ..Limits::default()
+        },
+    )
+    .await;
+    create_project(&app, PROJECT).await;
+
+    // Five pushes, one pack each.
+    let mut parent = Bytes::from_static(&ROOT);
+    let mut expected_old: Option<Bytes> = None;
+    for i in 1..=5u8 {
+        let mut objects = Objects::new();
+        let content = format!("version {i}\n").repeat(50);
+        let file = objects.file(content.as_bytes(), None);
+        let tree = objects.tree(vec![("file.txt", file)]);
+        let commit = objects.commit(i, &parent, tree, &format!("commit {i}"));
+        let pack = upload(&app, objects.finish()).await;
+        let response = push(
+            &app,
+            vec![pack.pack_id],
+            vec![update("main", expected_old.as_ref(), Some(&commit))],
+        )
+        .await;
+        assert!(response.accepted);
+        if i == 1 {
+            // The observer loads the project before any compaction.
+            let (_, objects) = fetch(&observer, vec![]).await;
+            assert_eq!(objects.len(), 3);
+        }
+        parent = commit.clone();
+        expected_old = Some(commit);
+    }
+
+    // Wait for a compaction operation to show up.
+    let mut compacted = false;
+    for _ in 0..100 {
+        let (_, body) = call(&app, "GET", &format!("{PROJECT}/-/ops"), vec![]).await;
+        let log = pb::OperationLog::decode(body).unwrap();
+        if log
+            .operations
+            .iter()
+            .any(|op| op.description.starts_with("compact"))
+        {
+            compacted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(compacted, "no compaction happened");
+
+    // Everything is still served: by the compacting process, by the
+    // observer (which rebuilds its index from the shrunken pack list), and
+    // after a restart.
+    for app in [app.clone(), observer, app_with(&store, limits).await] {
+        let (header, objects) = fetch(&app, vec![]).await;
+        assert_eq!(commit_count(&objects), 5);
+        assert_eq!(objects.len(), 15);
+        let view = header.view.unwrap();
+        assert_eq!(
+            view.bookmarks[0].target.as_ref().unwrap().as_normal(),
+            Some(&parent)
+        );
+    }
+}
+
+#[tokio::test]
+async fn reads_are_copies_deltas_forwarded_and_clones_cached() {
+    use shelter_proto::pack::Encoding;
+    let store = TestStore::new().await;
+    let app = app(&store).await;
+    let project = ProjectId::from_bytes(&create_project(&app, PROJECT).await.project_id).unwrap();
+
+    let v1 = noise(8000, 0x2545f491);
+    let mut objects = Objects::new();
+    let f1 = objects.file(&v1, None);
+    let t1 = objects.tree(vec![("f", f1.clone())]);
+    let c1 = objects.commit(1, &ROOT, t1, "one");
+    let p1 = upload(&app, objects.finish()).await;
+    push(
+        &app,
+        vec![p1.pack_id],
+        vec![update("main", None, Some(&c1))],
+    )
+    .await;
+
+    let mut v2 = v1.clone();
+    v2.extend_from_slice(b"another line\n");
+    let mut objects = Objects::new();
+    let f2 = objects.file(&v2, Some((&f1, &v1)));
+    let t2 = objects.tree(vec![("f", f2.clone())]);
+    let c2 = objects.commit(2, &c1, t2, "two");
+    let p2 = upload(&app, objects.finish()).await;
+    push(
+        &app,
+        vec![p2.pack_id],
+        vec![update("main", Some(&c1), Some(&c2))],
+    )
+    .await;
+
+    let encodings = |body: &Bytes| {
+        let mut buf = &body[..];
+        pb::FetchResponseHeader::decode_length_delimited(&mut buf).unwrap();
+        let mut reader = PackReader::new(buf).unwrap();
+        let mut out = Vec::new();
+        while let Some(f) = reader.next_frame().unwrap() {
+            out.push((Bytes::copy_from_slice(f.frame.id), f.frame.encoding));
+        }
+        out
+    };
+    let fetch_body = |haves: Vec<Bytes>| {
+        let app = app.clone();
+        async move {
+            let req = pb::FetchRequest {
+                haves,
+                ..Default::default()
+            };
+            call(
+                &app,
+                "POST",
+                &format!("{PROJECT}/-/fetch"),
+                req.encode_to_vec(),
+            )
+            .await
+            .1
+        }
+    };
+
+    // Incremental fetch forwards the uploaded delta verbatim.
+    let incremental = encodings(&fetch_body(vec![c1.clone()]).await);
+    assert!(incremental.contains(&(f2.clone(), Encoding::ZstdDelta)));
+
+    // Full clone: identical bytes the second time (served from the cache).
+    let clone1 = fetch_body(vec![]).await;
+    let clone2 = fetch_body(vec![]).await;
+    assert_eq!(clone1, clone2);
+    let frames = encodings(&clone1);
+    assert_eq!(frames.len(), 6);
+    assert!(frames.contains(&(f2.clone(), Encoding::ZstdDelta)));
+    assert_eq!(store.clone_count(project).await, 1);
+
+    // A push invalidates it: the next clone has the new commit, old entry gone.
+    let mut objects = Objects::new();
+    let t3 = objects.tree(vec![("f", f1.clone())]);
+    let c3 = objects.commit(3, &c2, t3, "three");
+    let p3 = upload(&app, objects.finish()).await;
+    push(
+        &app,
+        vec![p3.pack_id],
+        vec![update("main", Some(&c2), Some(&c3))],
+    )
+    .await;
+    let (_, objects) = parse_fetch(&fetch_body(vec![]).await);
+    assert_eq!(commit_count(&objects), 3);
+    // A new snapshot; the old one stays downloadable for the grace period.
+    assert_eq!(store.clone_count(project).await, 2);
+
+    // Objects: zstd passthrough and immutable caching.
+    let request = Request::builder()
+        .uri(format!("{PROJECT}/-/objects/file/{}", hex::encode(&f2)))
+        .header("accept-encoding", "gzip, zstd")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.headers()["content-encoding"], "zstd");
+    assert!(
+        response.headers()["cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("immutable")
+    );
+    let etag = response.headers()["etag"].clone();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(zstd::bulk::decompress(&body, 1 << 20).unwrap(), v2);
+    let request = Request::builder()
+        .uri(format!("{PROJECT}/-/objects/file/{}", hex::encode(&f2)))
+        .header("if-none-match", etag)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::NOT_MODIFIED
+    );
+}
+
+#[tokio::test]
+async fn clones_redirect_to_immutable_snapshots_and_listing_is_cheap() {
+    let store = TestStore::new().await;
+    let app = app(&store).await;
+    let create = pb::CreateProjectRequest {
+        object_format: Some(git_format()),
+        description: "demo project".into(),
+        ..Default::default()
+    };
+    let (_, body) = call(&app, "POST", PROJECT, create.encode_to_vec()).await;
+    let created = pb::ProjectInfo::decode(body).unwrap();
+    let mut objects = Objects::new();
+    let file = objects.file(b"hello\n", None);
+    let tree = objects.tree(vec![("f", file)]);
+    let commit = objects.commit(1, &ROOT, tree, "one");
+    let pack = upload(&app, objects.finish()).await;
+    push(
+        &app,
+        vec![pack.pack_id],
+        vec![update("main", None, Some(&commit))],
+    )
+    .await;
+
+    // A full clone is a 303 to a content-addressed snapshot.
+    let clone_request = || {
+        Request::builder()
+            .method("POST")
+            .uri(format!("{PROJECT}/-/fetch"))
+            .body(Body::from(pb::FetchRequest::default().encode_to_vec()))
+            .unwrap()
+    };
+    let response = app.clone().oneshot(clone_request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()["location"].to_str().unwrap().to_owned();
+    assert!(
+        location.starts_with("clones/") && location.len() == 7 + 64,
+        "{location}"
+    );
+    let again = app.clone().oneshot(clone_request()).await.unwrap();
+    assert_eq!(again.headers()["location"].to_str().unwrap(), location);
+
+    let snapshot = Request::builder()
+        .uri(format!("{PROJECT}/-/{location}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(snapshot).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.headers()["cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("immutable")
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(hex::encode(sha2::Sha256::digest(&body)), &location[7..]);
+    let (_, objects) = parse_fetch(&body);
+    assert_eq!(commit_count(&objects), 1);
+
+    let (status, error) = call_err(
+        &app,
+        "GET",
+        &format!("{PROJECT}/-/clones/{}", "0".repeat(64)),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error.code, "clone_expired");
+
+    // Listing from a fresh process doesn't load the project.
+    let state = store.state(Limits::default()).await;
+    let registry = state.registry.clone();
+    let fresh = super::router(state);
+    let (status, body) = call(&fresh, "GET", "/api/v1/projects", vec![]).await;
+    assert_eq!(status, StatusCode::OK);
+    let list = pb::ProjectList::decode(body).unwrap();
+    assert_eq!(list.projects.len(), 1);
+    assert_eq!(list.projects[0].path, "alice/demo");
+    assert_eq!(list.projects[0].project_id, created.project_id);
+    assert_eq!(list.projects[0].description, "demo project");
+    assert_eq!(list.projects[0].op_seq, 1);
+    assert!(list.next_after.is_empty());
+    assert_eq!(registry.loaded_count().await, 0);
+}

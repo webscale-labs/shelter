@@ -1,0 +1,513 @@
+[
+  {
+    "description": "plain name",
+    "input": "main",
+    "kind": "ref_name",
+    "name": "ref_simple",
+    "valid": true
+  },
+  {
+    "description": "slash-separated components",
+    "input": "feature/x",
+    "kind": "ref_name",
+    "name": "ref_with_slash",
+    "valid": true
+  },
+  {
+    "description": "single dots inside a name",
+    "input": "v1.2.3",
+    "kind": "ref_name",
+    "name": "ref_dots",
+    "valid": true
+  },
+  {
+    "description": "@ is allowed when not followed by {",
+    "input": "user@host",
+    "kind": "ref_name",
+    "name": "ref_at_inside",
+    "valid": true
+  },
+  {
+    "description": "braces without a preceding @",
+    "input": "a@b{c}",
+    "kind": "ref_name",
+    "name": "ref_braces",
+    "valid": true
+  },
+  {
+    "description": "non-ASCII letters are allowed",
+    "input": "naïve",
+    "kind": "ref_name",
+    "name": "ref_unicode",
+    "valid": true
+  },
+  {
+    "description": "@ followed by more characters",
+    "input": "@a",
+    "kind": "ref_name",
+    "name": "ref_starts_with_at",
+    "valid": true
+  },
+  {
+    "description": "HEAD as a non-first component",
+    "input": "a/HEAD",
+    "kind": "ref_name",
+    "name": "ref_head_component",
+    "valid": true
+  },
+  {
+    "description": "only exact HEAD is reserved",
+    "input": "head",
+    "kind": "ref_name",
+    "name": "ref_lowercase_head",
+    "valid": true
+  },
+  {
+    "description": "dash not at the start",
+    "input": "a-",
+    "kind": "ref_name",
+    "name": "ref_dash_inside",
+    "valid": true
+  },
+  {
+    "description": "only the whole name may not start with -",
+    "input": "a/-b",
+    "kind": "ref_name",
+    "name": "ref_component_starts_with_dash",
+    "valid": true
+  },
+  {
+    "description": ".lock in the middle of a component",
+    "input": "a.lockx",
+    "kind": "ref_name",
+    "name": "ref_lock_not_suffix",
+    "valid": true
+  },
+  {
+    "description": "255 bytes is the maximum",
+    "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "kind": "ref_name",
+    "name": "ref_255_bytes",
+    "valid": true
+  },
+  {
+    "description": "length is counted in bytes: 85 three-byte characters",
+    "input": "€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€",
+    "kind": "ref_name",
+    "name": "ref_255_bytes_multibyte",
+    "valid": true
+  },
+  {
+    "description": "empty name",
+    "input": "",
+    "kind": "ref_name",
+    "name": "ref_empty",
+    "valid": false
+  },
+  {
+    "description": "longer than 255 bytes",
+    "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "kind": "ref_name",
+    "name": "ref_256_bytes",
+    "valid": false
+  },
+  {
+    "description": "128 two-byte characters = 256 bytes",
+    "input": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+    "kind": "ref_name",
+    "name": "ref_256_bytes_multibyte",
+    "valid": false
+  },
+  {
+    "description": "exactly @",
+    "input": "@",
+    "kind": "ref_name",
+    "name": "ref_at",
+    "valid": false
+  },
+  {
+    "description": "exactly HEAD",
+    "input": "HEAD",
+    "kind": "ref_name",
+    "name": "ref_head",
+    "valid": false
+  },
+  {
+    "description": "starts with -",
+    "input": "-rf",
+    "kind": "ref_name",
+    "name": "ref_leading_dash",
+    "valid": false
+  },
+  {
+    "description": "ends with .",
+    "input": "a.",
+    "kind": "ref_name",
+    "name": "ref_trailing_dot",
+    "valid": false
+  },
+  {
+    "description": "contains ..",
+    "input": "a..b",
+    "kind": "ref_name",
+    "name": "ref_double_dot",
+    "valid": false
+  },
+  {
+    "description": "contains @{",
+    "input": "a@{b",
+    "kind": "ref_name",
+    "name": "ref_at_brace",
+    "valid": false
+  },
+  {
+    "description": "contains U+0001",
+    "input": "a\u0001b",
+    "kind": "ref_name",
+    "name": "ref_control_char",
+    "valid": false
+  },
+  {
+    "description": "contains DEL (U+007F)",
+    "input": "ab",
+    "kind": "ref_name",
+    "name": "ref_del",
+    "valid": false
+  },
+  {
+    "description": "contains U+0085 (a C1 control)",
+    "input": "ab",
+    "kind": "ref_name",
+    "name": "ref_c1_control",
+    "valid": false
+  },
+  {
+    "description": "contains a space",
+    "input": "a b",
+    "kind": "ref_name",
+    "name": "ref_space",
+    "valid": false
+  },
+  {
+    "description": "contains a tab",
+    "input": "a\tb",
+    "kind": "ref_name",
+    "name": "ref_tab",
+    "valid": false
+  },
+  {
+    "description": "contains LF",
+    "input": "a\nb",
+    "kind": "ref_name",
+    "name": "ref_newline",
+    "valid": false
+  },
+  {
+    "description": "contains U+00A0 no-break space (Unicode whitespace)",
+    "input": "a b",
+    "kind": "ref_name",
+    "name": "ref_nbsp",
+    "valid": false
+  },
+  {
+    "description": "contains U+2003 em space",
+    "input": "a b",
+    "kind": "ref_name",
+    "name": "ref_em_space",
+    "valid": false
+  },
+  {
+    "description": "contains U+3000 ideographic space",
+    "input": "a　b",
+    "kind": "ref_name",
+    "name": "ref_ideographic_space",
+    "valid": false
+  },
+  {
+    "description": "contains ~",
+    "input": "a~1",
+    "kind": "ref_name",
+    "name": "ref_tilde",
+    "valid": false
+  },
+  {
+    "description": "contains ^",
+    "input": "a^",
+    "kind": "ref_name",
+    "name": "ref_caret",
+    "valid": false
+  },
+  {
+    "description": "contains :",
+    "input": "a:b",
+    "kind": "ref_name",
+    "name": "ref_colon",
+    "valid": false
+  },
+  {
+    "description": "contains ?",
+    "input": "a?",
+    "kind": "ref_name",
+    "name": "ref_question",
+    "valid": false
+  },
+  {
+    "description": "contains *",
+    "input": "a*",
+    "kind": "ref_name",
+    "name": "ref_star",
+    "valid": false
+  },
+  {
+    "description": "contains [",
+    "input": "a[b",
+    "kind": "ref_name",
+    "name": "ref_bracket",
+    "valid": false
+  },
+  {
+    "description": "contains a backslash",
+    "input": "a\\b",
+    "kind": "ref_name",
+    "name": "ref_backslash",
+    "valid": false
+  },
+  {
+    "description": "empty first component",
+    "input": "/a",
+    "kind": "ref_name",
+    "name": "ref_leading_slash",
+    "valid": false
+  },
+  {
+    "description": "empty last component",
+    "input": "a/",
+    "kind": "ref_name",
+    "name": "ref_trailing_slash",
+    "valid": false
+  },
+  {
+    "description": "empty middle component",
+    "input": "a//b",
+    "kind": "ref_name",
+    "name": "ref_double_slash",
+    "valid": false
+  },
+  {
+    "description": "name starts with .",
+    "input": ".a",
+    "kind": "ref_name",
+    "name": "ref_dot_component_start",
+    "valid": false
+  },
+  {
+    "description": "a later component starts with .",
+    "input": "a/.b",
+    "kind": "ref_name",
+    "name": "ref_dot_later_component",
+    "valid": false
+  },
+  {
+    "description": "ends with .lock",
+    "input": "a.lock",
+    "kind": "ref_name",
+    "name": "ref_lock_suffix",
+    "valid": false
+  },
+  {
+    "description": "an inner component ends with .lock",
+    "input": "a/b.lock/c",
+    "kind": "ref_name",
+    "name": "ref_lock_inner_component",
+    "valid": false
+  },
+  {
+    "description": "exactly . (also ends with .)",
+    "input": ".",
+    "kind": "ref_name",
+    "name": "ref_dot",
+    "valid": false
+  },
+  {
+    "description": "owner/name",
+    "input": "alice/tools",
+    "kind": "project_path",
+    "name": "path_two_segments",
+    "valid": true
+  },
+  {
+    "description": "owner/group/name",
+    "input": "alice/tools/cli",
+    "kind": "project_path",
+    "name": "path_three_segments",
+    "valid": true
+  },
+  {
+    "description": "8 segments is the maximum",
+    "input": "a/b/c/d/e/f/g/h",
+    "kind": "project_path",
+    "name": "path_eight_segments",
+    "valid": true
+  },
+  {
+    "description": "letters, digits, . _ -",
+    "input": "Alice_9/my-repo.v2",
+    "kind": "project_path",
+    "name": "path_allowed_chars",
+    "valid": true
+  },
+  {
+    "description": "100-byte segment",
+    "input": "alice/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "kind": "project_path",
+    "name": "path_segment_100",
+    "valid": true
+  },
+  {
+    "description": "a segment may start with - (only exactly - is reserved)",
+    "input": "alice/-x",
+    "kind": "project_path",
+    "name": "path_segment_dash_prefix",
+    "valid": true
+  },
+  {
+    "description": "dots inside a segment",
+    "input": "alice/a..b",
+    "kind": "project_path",
+    "name": "path_segment_double_dot_inside",
+    "valid": true
+  },
+  {
+    "description": "a segment may end with .",
+    "input": "alice/a.",
+    "kind": "project_path",
+    "name": "path_segment_trailing_dot",
+    "valid": true
+  },
+  {
+    "description": ".git in the middle",
+    "input": "alice/a.gitx",
+    "kind": "project_path",
+    "name": "path_git_not_suffix",
+    "valid": true
+  },
+  {
+    "description": "fewer than 2 segments",
+    "input": "alice",
+    "kind": "project_path",
+    "name": "path_one_segment",
+    "valid": false
+  },
+  {
+    "description": "more than 8 segments",
+    "input": "a/b/c/d/e/f/g/h/i",
+    "kind": "project_path",
+    "name": "path_nine_segments",
+    "valid": false
+  },
+  {
+    "description": "empty path",
+    "input": "",
+    "kind": "project_path",
+    "name": "path_empty",
+    "valid": false
+  },
+  {
+    "description": "leading /",
+    "input": "/alice/tools",
+    "kind": "project_path",
+    "name": "path_leading_slash",
+    "valid": false
+  },
+  {
+    "description": "trailing /",
+    "input": "alice/tools/",
+    "kind": "project_path",
+    "name": "path_trailing_slash",
+    "valid": false
+  },
+  {
+    "description": "empty segment",
+    "input": "alice//tools",
+    "kind": "project_path",
+    "name": "path_double_slash",
+    "valid": false
+  },
+  {
+    "description": "101-byte segment",
+    "input": "alice/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "kind": "project_path",
+    "name": "path_segment_101",
+    "valid": false
+  },
+  {
+    "description": "a segment that is exactly -",
+    "input": "alice/-/tools",
+    "kind": "project_path",
+    "name": "path_segment_dash",
+    "valid": false
+  },
+  {
+    "description": "segment starting with .",
+    "input": "alice/.tools",
+    "kind": "project_path",
+    "name": "path_segment_dot_prefix",
+    "valid": false
+  },
+  {
+    "description": "segment .",
+    "input": "alice/.",
+    "kind": "project_path",
+    "name": "path_segment_dot",
+    "valid": false
+  },
+  {
+    "description": "segment ..",
+    "input": "alice/..",
+    "kind": "project_path",
+    "name": "path_segment_dotdot",
+    "valid": false
+  },
+  {
+    "description": "segment ending with .git",
+    "input": "alice/tools.git",
+    "kind": "project_path",
+    "name": "path_git_suffix",
+    "valid": false
+  },
+  {
+    "description": "space is not allowed",
+    "input": "alice/my tools",
+    "kind": "project_path",
+    "name": "path_space",
+    "valid": false
+  },
+  {
+    "description": "@ is not allowed",
+    "input": "alice/a@b",
+    "kind": "project_path",
+    "name": "path_at",
+    "valid": false
+  },
+  {
+    "description": "~ is not allowed",
+    "input": "alice/a~b",
+    "kind": "project_path",
+    "name": "path_tilde",
+    "valid": false
+  },
+  {
+    "description": "non-ASCII is not allowed",
+    "input": "alice/naïve",
+    "kind": "project_path",
+    "name": "path_unicode",
+    "valid": false
+  },
+  {
+    "description": "% is not allowed",
+    "input": "alice/a%20b",
+    "kind": "project_path",
+    "name": "path_percent",
+    "valid": false
+  }
+]

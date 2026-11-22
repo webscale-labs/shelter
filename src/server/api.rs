@@ -1,0 +1,578 @@
+//! The HTTP layer of the Shelter protocol (specification §4–5). The native method files under
+//! `src/routes/api/v1` hand their requests to these functions, and [`protobuf_errors`] gives every
+//! API error response its protobuf body.
+//!
+//! Project paths have a variable number of segments, so every project endpoint is served by the
+//! catch-all route `/api/v1/projects/[...rest]`, which splits its path at the first `/-/`:
+//! `/api/v1/projects/{path}` is the project itself and `/api/v1/projects/{path}/-/{endpoint}` its
+//! endpoints.
+
+use std::sync::Arc;
+
+use prost::Message;
+use shelter_proto::ObjectKind;
+use shelter_proto::PROTOCOL_VERSION;
+use shelter_proto::http::API_PREFIX;
+use shelter_proto::http::CAPABILITY_ABORT_RECORD;
+use shelter_proto::http::CONTENT_TYPE_OBJECT;
+use shelter_proto::http::CONTENT_TYPE_PROTOBUF;
+use shelter_proto::http::ENDPOINT_SEPARATOR;
+use shelter_proto::http::ERROR_CODE_HEADER;
+use shelter_proto::http::MAX_HAS_IDS;
+use shelter_proto::pack::Encoding;
+use shelter_proto::pack::parse_single_frame;
+use shelter_proto::pb;
+use treat::axum::body::Body;
+use treat::axum::body::Bytes;
+use treat::axum::extract::Request;
+use treat::axum::http::HeaderMap;
+use treat::axum::http::HeaderValue;
+use treat::axum::http::Method;
+use treat::axum::http::StatusCode;
+use treat::axum::http::header;
+use treat::axum::middleware::Next;
+use treat::axum::response::IntoResponse;
+use treat::axum::response::Response;
+
+use crate::AppState;
+use crate::server::error::ApiError;
+use crate::server::error::ApiResult;
+use crate::server::fetch;
+use crate::server::ingest;
+use crate::server::push;
+use crate::server::project::Project;
+use crate::server::project::Registry;
+use crate::server::projects;
+use crate::server::storage::ProjectId;
+use crate::server::storage::ProjectPath;
+
+/// Smallest limit for request bodies other than pack uploads.
+const MIN_BODY_LIMIT: u64 = 64 << 20;
+
+/// Default and largest page size of the project listing.
+const DEFAULT_LIST_LIMIT: usize = 100;
+const MAX_LIST_LIMIT: usize = 1000;
+
+/// Protobuf response wrapper.
+pub struct Proto<T>(pub T);
+
+impl<T: Message> IntoResponse for Proto<T> {
+    fn into_response(self) -> Response {
+        (
+            [(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)],
+            self.0.encode_to_vec(),
+        )
+            .into_response()
+    }
+}
+
+fn decode<T: Message + Default>(body: Bytes) -> ApiResult<T> {
+    Ok(T::decode(body)?)
+}
+
+/// The query parameters of a request, in order. `?base=` of a pack upload repeats.
+pub type QueryPairs = Vec<(String, String)>;
+
+/// The application layer of the API: gives every error response under `/api` the protobuf
+/// `Error` body and the `shelter-error-code` header that the specification requires (§4.5),
+/// also the responses produced outside the handlers (paths without a route, unknown methods,
+/// query rejections).
+///
+/// Treat answers a path with an empty segment, such as a trailing slash, with a redirect or no
+/// route. The protocol makes such a project path invalid (§4.7), so this layer answers it first:
+/// `400 bad_project_path` for a project path with an empty segment, `404 not_found` for each
+/// other API path with one.
+pub async fn protobuf_errors(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if path != "/api" && !path.starts_with("/api/") {
+        return next.run(request).await;
+    }
+    if path.split('/').skip(1).any(str::is_empty) {
+        return empty_segment_error(path).into_response();
+    }
+    with_error_body(next.run(request).await).await
+}
+
+/// The error of the API path `path` that has an empty segment.
+fn empty_segment_error(path: &str) -> ApiError {
+    let project_path = path
+        .strip_prefix(API_PREFIX)
+        .and_then(|path| path.strip_prefix("/projects/"))
+        .map(|rest| {
+            rest.split_once(ENDPOINT_SEPARATOR)
+                .map_or(rest, |(path, _)| path)
+        });
+    match project_path {
+        Some(path) if path.split('/').any(str::is_empty) => {
+            ApiError::bad_request("bad_project_path", format!("invalid project path {path:?}"))
+        }
+        _ => ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such endpoint"),
+    }
+}
+
+/// Gives `response` the protobuf error body when it is an error response without one.
+/// Redirects pass unchanged: their `Location` is their content.
+async fn with_error_body(response: Response) -> Response {
+    let status = response.status();
+    if status.is_success()
+        || status.is_informational()
+        || status.is_redirection()
+        || response.headers().contains_key(ERROR_CODE_HEADER)
+    {
+        return response;
+    }
+    let code = match status {
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
+        StatusCode::PAYLOAD_TOO_LARGE => "too_large",
+        status if status.is_server_error() => "internal",
+        _ => "bad_message",
+    };
+    let message = match treat::axum::body::to_bytes(response.into_body(), 16 << 10).await {
+        Ok(body) if !body.is_empty() => String::from_utf8_lossy(&body).trim().to_owned(),
+        _ => status
+            .canonical_reason()
+            .unwrap_or("request failed")
+            .to_owned(),
+    };
+    ApiError::new(status, code, message).into_response()
+}
+
+/// `GET /api/v1/info` (§5.1).
+pub fn info(registry: &Registry) -> Proto<pb::ServerInfo> {
+    let limits = registry.limits();
+    Proto(pb::ServerInfo {
+        server_version: concat!("shelter-server/", env!("CARGO_PKG_VERSION")).into(),
+        api_versions: vec![PROTOCOL_VERSION],
+        capabilities: vec![CAPABILITY_ABORT_RECORD.into()],
+        max_pack_size: limits.max_pack_size,
+        max_inline_pack_size: limits.max_inline_pack_size,
+        object_formats: vec![shelter_proto::git::FORMAT_NAME.into()],
+    })
+}
+
+fn param<'a>(params: &'a QueryPairs, name: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn number_param(params: &QueryPairs, name: &str) -> ApiResult<Option<u64>> {
+    param(params, name)
+        .map(|value| {
+            value.parse::<u64>().map_err(|_| {
+                ApiError::bad_request("bad_message", format!("invalid {name} {value:?}"))
+            })
+        })
+        .transpose()
+}
+
+/// `GET /api/v1/projects?prefix=P&after=A&limit=N` (§5.2).
+pub async fn list_projects(
+    registry: &Registry,
+    params: &QueryPairs,
+) -> ApiResult<Proto<pb::ProjectList>> {
+    let prefix = param(params, "prefix").unwrap_or_default();
+    let after = param(params, "after").unwrap_or_default();
+    let limit = number_param(params, "limit")?.map_or(DEFAULT_LIST_LIMIT, |limit| {
+        (limit as usize).clamp(1, MAX_LIST_LIMIT)
+    });
+    let (projects, next_after) = registry.list(prefix, after, limit).await?;
+    Ok(Proto(pb::ProjectList {
+        projects,
+        next_after,
+    }))
+}
+
+/// Splits `{path}[/-/{endpoint}]` and validates the project path.
+fn split_project_path(rest: &str) -> ApiResult<(ProjectPath, &str)> {
+    let (path, endpoint) = rest.split_once(ENDPOINT_SEPARATOR).unwrap_or((rest, ""));
+    let key = ProjectPath::parse(path).ok_or_else(|| {
+        ApiError::bad_request("bad_project_path", format!("invalid project path {path:?}"))
+    })?;
+    Ok((key, endpoint))
+}
+
+fn no_endpoint(method: &Method, endpoint: &str) -> ApiError {
+    let known = matches!(
+        endpoint,
+        "" | "view" | "fetch" | "has" | "packs" | "push" | "ops"
+    ) || endpoint.starts_with("objects/")
+        || endpoint.starts_with("clones/");
+    if known {
+        ApiError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            format!("{method} is not supported here"),
+        )
+    } else {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("unknown project endpoint {endpoint:?}"),
+        )
+    }
+}
+
+/// `GET /api/v1/projects/{rest}`, where `rest` is the decoded path after `/api/v1/projects/`.
+pub async fn project_get(
+    registry: &Registry,
+    rest: &str,
+    params: &QueryPairs,
+    headers: &HeaderMap,
+) -> ApiResult<Response> {
+    let (key, endpoint) = split_project_path(rest)?;
+    match endpoint {
+        "" => {
+            let project = registry.get(&key).await?;
+            project.refresh().await?;
+            Ok(Proto(project.info()).into_response())
+        }
+        "view" => view(registry.get(&key).await?, headers).await,
+        "ops" => ops(registry.get(&key).await?, params).await,
+        _ => {
+            if let Some(hash) = endpoint.strip_prefix("clones/") {
+                return fetch::clone_body(registry.get(&key).await?, hash, headers).await;
+            }
+            if let Some((kind, id)) = endpoint
+                .strip_prefix("objects/")
+                .and_then(|rest| rest.split_once('/'))
+            {
+                return object(registry.get(&key).await?, kind, id, headers).await;
+            }
+            Err(no_endpoint(&Method::GET, endpoint))
+        }
+    }
+}
+
+/// `POST /api/v1/projects/{rest}`, where `rest` is the decoded path after `/api/v1/projects/`.
+/// The endpoint name is checked before the body is read (§4.7).
+pub async fn project_post(
+    state: &AppState,
+    rest: &str,
+    params: QueryPairs,
+    body: Body,
+) -> ApiResult<Response> {
+    let (key, endpoint) = split_project_path(rest)?;
+    let registry = &state.registry;
+    let limits = registry.limits();
+    let body_limit = if endpoint == "packs" {
+        limits.max_pack_size
+    } else {
+        MIN_BODY_LIMIT.max(limits.max_inline_pack_size + (1 << 20))
+    };
+    if !matches!(endpoint, "" | "fetch" | "has" | "packs" | "push") {
+        return Err(no_endpoint(&Method::POST, endpoint));
+    }
+    let body = read_body(body, body_limit).await?;
+    match endpoint {
+        "" => {
+            let request: pb::CreateProjectRequest = decode(body)?;
+            let project = registry.create(&key, request).await?;
+            tracing::info!(project = %key, "created project");
+            mirror(state, &project.info(), project.config.created_at_millis, projects::insert)
+                .await;
+            Ok((StatusCode::CREATED, Proto(project.info())).into_response())
+        }
+        "fetch" => {
+            let request: pb::FetchRequest = decode(body)?;
+            fetch::fetch(registry.get(&key).await?, request).await
+        }
+        "has" => {
+            let request: pb::HasRequest = decode(body)?;
+            let project = registry.get(&key).await?;
+            Ok(Proto(has(&project, request).await?).into_response())
+        }
+        "packs" => {
+            let bases: Vec<String> = params
+                .into_iter()
+                .filter(|(name, _)| name == "base")
+                .map(|(_, value)| value)
+                .collect();
+            let project = registry.get(&key).await?;
+            let ingested = ingest::ingest_pack(&project, body, &bases).await?;
+            Ok(Proto(ingested.response).into_response())
+        }
+        _ => {
+            let request: pb::PushRequest = decode(body)?;
+            let project = registry.get(&key).await?;
+            let response = push(project.clone(), request).await?;
+            if response.accepted {
+                let updated_at = project.current_op().timestamp_millis;
+                mirror(state, &project.info(), updated_at, projects::advance).await;
+            }
+            Ok(Proto(response).into_response())
+        }
+    }
+}
+
+/// `PATCH /api/v1/projects/{rest}`: edits the project, or moves it to another path.
+pub async fn project_patch(state: &AppState, rest: &str, body: Body) -> ApiResult<Response> {
+    let (key, endpoint) = split_project_path(rest)?;
+    if !endpoint.is_empty() {
+        return Err(no_endpoint(&Method::PATCH, endpoint));
+    }
+    let mut request: pb::UpdateProjectRequest = decode(read_body(body, MIN_BODY_LIMIT).await?)?;
+    // Checked once the project is known to exist (§5.13.1).
+    let guard = project_id_guard(&std::mem::take(&mut request.project_id));
+    let info = state
+        .registry
+        .update(&key, guard, request, async |info: &pb::ProjectInfo, at| {
+            mirror(state, info, at, projects::edit).await;
+        })
+        .await?;
+    Ok(Proto(info).into_response())
+}
+
+/// `DELETE /api/v1/projects/{rest}[?project_id=HEX]`: deletes the project.
+pub async fn project_delete(
+    state: &AppState,
+    rest: &str,
+    params: &QueryPairs,
+) -> ApiResult<Response> {
+    let (key, endpoint) = split_project_path(rest)?;
+    if !endpoint.is_empty() {
+        return Err(no_endpoint(&Method::DELETE, endpoint));
+    }
+    // Checked once the project is known to exist (§5.14).
+    let guard = match param(params, "project_id") {
+        Some(hex)
+            if hex.len() == 32
+                && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            hex::decode(hex)
+                .ok()
+                .and_then(|bytes| ProjectId::from_bytes(&bytes))
+                .map(Some)
+                .ok_or_else(bad_project_id)
+        }
+        Some(_) => Err(bad_project_id()),
+        None => Ok(None),
+    };
+    state
+        .registry
+        .delete(&key, guard, async |id: ProjectId| {
+            if let Err(err) = projects::remove(state, id).await {
+                tracing::warn!(project = %key, "the projects table missed a delete: {err}");
+            }
+        })
+        .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Parses the `project_id` guard of an update or a delete: empty for none, else 16 bytes.
+fn project_id_guard(bytes: &[u8]) -> ApiResult<Option<ProjectId>> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    ProjectId::from_bytes(bytes)
+        .map(Some)
+        .ok_or_else(bad_project_id)
+}
+
+fn bad_project_id() -> ApiError {
+    ApiError::bad_request(
+        "bad_project_id",
+        "project_id must be 16 bytes (32 lower-case hex characters)",
+    )
+}
+
+/// Writes the row of a project to the live table of the home page with `write`. Its records
+/// are already committed, so a failure only delays the row until the next push or start.
+async fn mirror<F>(
+    state: &AppState,
+    info: &pb::ProjectInfo,
+    updated_at_millis: i64,
+    write: impl AsyncFnOnce(&AppState, projects::Project) -> Result<(), F>,
+) where
+    F: std::fmt::Display,
+{
+    let Some(row) = projects::Project::new(info, updated_at_millis) else {
+        return;
+    };
+    if let Err(err) = write(state, row).await {
+        tracing::warn!(project = %info.path, "the projects table missed an update: {err}");
+    }
+}
+
+/// Reads a request body of at most `limit` bytes.
+async fn read_body(body: Body, limit: u64) -> ApiResult<Bytes> {
+    treat::axum::body::to_bytes(body, usize::try_from(limit).unwrap_or(usize::MAX))
+        .await
+        .map_err(|err| {
+            let err = err.into_inner();
+            if err.is::<http_body_util::LengthLimitError>() {
+                ApiError::too_large(format!("request body exceeds the limit of {limit} bytes"))
+            } else {
+                ApiError::bad_request("bad_message", format!("failed to read request body: {err}"))
+            }
+        })
+}
+
+/// `GET .../-/view`. Supports `If-None-Match` with the `ETag` of a previous
+/// response, so polling for changes is cheap.
+async fn view(project: Arc<Project>, headers: &HeaderMap) -> ApiResult<Response> {
+    project.refresh().await?;
+    let view = project.current_view();
+    let etag = format!("\"op-{}\"", view.op_seq);
+    let etag_header = HeaderValue::from_str(&etag).unwrap();
+    if if_none_match(headers, &etag) {
+        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag_header)]).into_response());
+    }
+    let no_cache = (header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    Ok(([(header::ETAG, etag_header), no_cache], Proto(view)).into_response())
+}
+
+async fn has(project: &Project, request: pb::HasRequest) -> ApiResult<pb::HasResponse> {
+    if request.commit_ids.len() > MAX_HAS_IDS {
+        return Err(ApiError::too_large(format!(
+            "has request lists {} commit ids; the limit is {MAX_HAS_IDS}",
+            request.commit_ids.len()
+        )));
+    }
+    project.refresh().await?;
+    let mut bitmap = vec![0u8; request.commit_ids.len().div_ceil(8)];
+    for (i, id) in request.commit_ids.iter().enumerate() {
+        if project.has_object(ObjectKind::Commit, id) {
+            bitmap[i / 8] |= 1 << (i % 8);
+        }
+    }
+    Ok(pb::HasResponse {
+        bitmap: bitmap.into(),
+    })
+}
+
+async fn push(project: Arc<Project>, request: pb::PushRequest) -> ApiResult<pb::PushResponse> {
+    let response = push::push(&project, request).await?;
+    if response.accepted && project.current_op().packs.len() > project.limits().compact_min_packs
+    {
+        // Merge small packs in the background, off the push's latency path.
+        tokio::spawn(async move {
+            if let Err(err) = project.maybe_compact().await {
+                tracing::warn!(project = %project.key, "compaction failed: {err}");
+            }
+        });
+    }
+    Ok(response)
+}
+
+/// `GET .../-/ops?limit=N&before=S`: newest first.
+async fn ops(project: Arc<Project>, params: &QueryPairs) -> ApiResult<Response> {
+    project.refresh().await?;
+    let limit = number_param(params, "limit")?.unwrap_or(20).clamp(1, 1000);
+    let latest = project.current_op().seq;
+    let Some(start) = (match number_param(params, "before")? {
+        Some(0) => None,
+        Some(before) => Some((before - 1).min(latest)),
+        None => Some(latest),
+    }) else {
+        return Ok(Proto(pb::OperationLog::default()).into_response());
+    };
+    let mut operations = Vec::new();
+    let mut seq = start;
+    while (operations.len() as u64) < limit {
+        if let Some(op) = project.read_op(seq).await? {
+            operations.push(pb::OperationSummary {
+                seq: op.seq,
+                timestamp_millis: op.timestamp_millis,
+                description: op.description,
+                client: op.client,
+                changes: op.changes,
+                added_packs: op.added_packs,
+            });
+        }
+        if seq == 0 {
+            break;
+        }
+        seq -= 1;
+    }
+    Ok(Proto(pb::OperationLog { operations }).into_response())
+}
+
+/// `GET .../-/objects/{kind}/{id}`: the raw Git object body.
+///
+/// Objects are content-addressed and immutable, so responses are cacheable
+/// forever by browsers, proxies and CDNs; put one in front of the server and
+/// repeated reads (web UIs, crawlers) never reach it. Objects stored
+/// zstd-compressed are sent exactly as stored, with `Content-Encoding: zstd`,
+/// to clients that accept it, so serving them costs no CPU.
+async fn object(
+    project: Arc<Project>,
+    kind: &str,
+    id: &str,
+    headers: &HeaderMap,
+) -> ApiResult<Response> {
+    let kind = ObjectKind::from_name(kind).ok_or_else(|| {
+        ApiError::bad_request("bad_kind", format!("unknown object kind {kind:?}"))
+    })?;
+    let id = hex::decode(id)
+        .ok()
+        .filter(|id| id.len() == project.id_len())
+        .ok_or_else(|| {
+            ApiError::bad_request("bad_object_id", format!("invalid object id {id:?}"))
+        })?;
+    if !project.has_object(kind, &id) {
+        return Err(ApiError::not_found(
+            "object_not_found",
+            format!("{kind} {} not found", hex::encode(&id)),
+        ));
+    }
+    let etag_text = format!("\"{}\"", hex::encode(&id));
+    let etag = HeaderValue::from_str(&etag_text).unwrap();
+    let cache_headers = [
+        (
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        ),
+        (header::ETAG, etag.clone()),
+        (header::VARY, HeaderValue::from_static("Accept-Encoding")),
+    ];
+    if if_none_match(headers, &etag_text) {
+        return Ok((StatusCode::NOT_MODIFIED, cache_headers).into_response());
+    }
+    let content_type = (
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(CONTENT_TYPE_OBJECT),
+    );
+    if let Some(loc) = project.locate(kind, &id)
+        && loc.encoding == Encoding::Zstd
+        && accepts_zstd(headers)
+    {
+        let frame_bytes = project.read_frame_bytes(&loc).await?;
+        let frame = parse_single_frame(&frame_bytes).map_err(ApiError::internal)?;
+        let data = frame_bytes.slice_ref(frame.data);
+        let encoding = (header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+        return Ok((cache_headers, [content_type, encoding], data).into_response());
+    }
+    let payload = project.read_payload(None, kind, &id).await?;
+    Ok((cache_headers, [content_type], payload).into_response())
+}
+
+fn accepts_zstd(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|coding| {
+            let mut parts = coding.split(';').map(str::trim);
+            parts
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("zstd"))
+                && !parts.any(|param| param.replace(' ', "") == "q=0")
+        })
+}
+
+/// Evaluates `If-None-Match` against a strong `etag` (with quotes) using
+/// weak comparison: `*` matches, `W/` prefixes are ignored, and every
+/// comma-separated tag in every header value is tried.
+pub fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
+}

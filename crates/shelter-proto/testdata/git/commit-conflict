@@ -1,0 +1,11 @@
+tree fee9c767725a94ab80bcd09d0faa613622b96e88
+parent 81bb3e6d835865a6e8117971a6e7696a7e27c431
+author Carol <carol@example.com> 1767315845 +0200
+committer Carol <carol@example.com> 1767315845 +0200
+jj:conflict-labels mqvxnnqy 81bb3e6d "side1" (rebase destination)
+ lvltxkok d788553c "base" (parents of rebased revision)
+ xyqvuroo 21438eff "side2" (rebased revision)
+jj:trees b8c58af0e4c91c626b937e1d68ae37a3d45b9ae2 c8aeb034b6b1d3f1d84cc0545c83f3a1b0ea9115 71c6e0f54cf4dbcf53ab0df7f12707438af1f449
+change-id xyqvuroowqqmvzvspnvwptsvktxlxrxt
+
+side2

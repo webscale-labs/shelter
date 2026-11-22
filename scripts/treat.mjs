@@ -24,7 +24,7 @@ try {
       run(cli, ["sync"], { env });
       run("bun", ["x", "--bun", "tsc", "--noEmit"], { env });
     } else if (args[0] === "start") {
-      run(join(project, "target/release/shelter"), args.slice(1), { env });
+      run(join(project, "target/release/shelter-server"), args.slice(1), { env });
     } else {
       run(cli, args, { env });
     }

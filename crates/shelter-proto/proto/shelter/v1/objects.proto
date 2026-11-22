@@ -1,0 +1,66 @@
+// Shelter protocol v1 — decoded object model.
+//
+// These messages are never transmitted. Object payloads on the wire are the
+// object format's native encoding (for `git`: raw Git object bodies); the
+// messages below are what `shelter_proto::git` decodes them into, for use by
+// the object planner and the server's pack index.
+
+syntax = "proto3";
+
+package shelter.v1;
+
+// A commit, with jj metadata derived from the raw object the way jj's
+// backend derives it.
+message Commit {
+  // Parent commit IDs, in order. A commit without parents in the raw object
+  // lists the root commit ID.
+  repeated bytes parents = 1;
+  // The root tree as a jj `Merge<TreeId>`: an odd number of terms
+  // alternating add, remove, add, ... A resolved commit has one term.
+  repeated bytes root_tree = 2;
+  // Trees referenced by the raw object that are not root-tree terms (the
+  // synthesized `.jjconflict-*` tree of a conflicted Git commit). Senders
+  // transfer them like root-tree terms.
+  repeated bytes extra_trees = 3;
+  // Conflict labels; empty when the commit has none.
+  repeated string conflict_labels = 4;
+  bytes change_id = 5;
+  string description = 6;
+  Signature author = 7;
+  Signature committer = 8;
+  // True if the raw object carries a cryptographic signature.
+  bool signed = 9;
+}
+
+message Signature {
+  string name = 1;
+  string email = 2;
+  // Milliseconds since the Unix epoch.
+  int64 timestamp_millis = 3;
+  // Offset from UTC in minutes.
+  int32 tz_offset_minutes = 4;
+}
+
+// A directory. Entries are in payload order (Git order for `git`).
+message Tree {
+  repeated TreeEntry entries = 1;
+}
+
+message TreeEntry {
+  // A single, non-empty path component.
+  string name = 1;
+
+  oneof value {
+    File file = 2;
+    bytes symlink_id = 3;
+    bytes tree_id = 4;
+    // Commit ID of a Git submodule. The referenced commit is never
+    // transferred.
+    bytes submodule_id = 5;
+  }
+}
+
+message File {
+  bytes id = 1;
+  bool executable = 2;
+}

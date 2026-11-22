@@ -1,13 +1,96 @@
-[package]
-name = "shelter"
+[workspace]
+resolver = "3"
+# The root package, the server, is a member too.
+members = ["crates/shelter-proto", "crates/shelter-cli"]
+# Treat's crates belong to the workspace of its checkout, which setup links here.
+exclude = [".treat-local"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.95"
 publish = false
 
+[workspace.dependencies]
+shelter-proto = { path = "crates/shelter-proto" }
+
+anyhow = "1"
+async-trait = "0.1"
+blake3 = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+hex = "0.4"
+itertools = "0.15"
+lru = "0.18"
+parking_lot = "0.12"
+prost = "0.14"
+prost-build = "0.14"
+protox = "0.9"
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "signal", "fs", "io-util"] }
+tokio-stream = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+zstd = "0.14"
+
+# CLI-only
+jj-lib = "=0.44.0"
+jj-cli = { version = "=0.44.0", default-features = false, features = ["git"] }
+dunce = "1"
+gix = { version = "0.85", default-features = false }
+indexmap = "2"
+reqwest = "0.13"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+dirs = "7"
+
+# The Treat application: the Shelter server. Its binary is `shelter-server`; the CLI in
+# `crates/shelter-cli` is `shl`.
+[package]
+name = "shelter-server"
+description = "Hosts jj projects on Treat Assets over the Shelter protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
 [dependencies]
-treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0" }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-tracing-subscriber = { version = "0.3", features = ["fmt"] }
+# Treat Assets keep the pack files and clone snapshots, in a directory or an S3 bucket, with their
+# rows in the SQLite database of the server. The live table of the projects shares that
+# database.
+treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0", features = ["assets-s3", "assets-sqlite", "live-sqlite"] }
+shelter-proto.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap.workspace = true
+futures.workspace = true
+getrandom = "0.4"
+hex.workspace = true
+http-body-util = "0.1"
+lru.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+sha2 = "0.11"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zstd.workspace = true
+tower-http = { version = "0.6", features = ["trace"] }
+uuid = { version = "1", default-features = false }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 
 [build-dependencies]
 treat-build = { path = ".treat-local/source/crates/treat-build", version = "=0.1.0" }

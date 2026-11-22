@@ -1,0 +1,175 @@
+[
+  {
+    "added_ids": [
+      "1111111111111111111111111111111111111111"
+    ],
+    "description": "one 20-byte term: a resolved target",
+    "name": "resolved",
+    "object_id_length": 20,
+    "resolved": true,
+    "terms": [
+      "1111111111111111111111111111111111111111"
+    ]
+  },
+  {
+    "added_ids": [
+      "1111111111111111111111111111111111111111",
+      "3333333333333333333333333333333333333333"
+    ],
+    "description": "add, remove, add",
+    "name": "conflict_three_terms",
+    "object_id_length": 20,
+    "resolved": false,
+    "terms": [
+      "1111111111111111111111111111111111111111",
+      "2222222222222222222222222222222222222222",
+      "3333333333333333333333333333333333333333"
+    ]
+  },
+  {
+    "added_ids": [
+      "1111111111111111111111111111111111111111",
+      "2222222222222222222222222222222222222222"
+    ],
+    "description": "an empty remove term means absent inside a conflict",
+    "name": "conflict_absent_base",
+    "object_id_length": 20,
+    "resolved": false,
+    "terms": [
+      "1111111111111111111111111111111111111111",
+      "",
+      "2222222222222222222222222222222222222222"
+    ]
+  },
+  {
+    "added_ids": [
+      "1111111111111111111111111111111111111111"
+    ],
+    "description": "one side deleted the ref: an empty add term",
+    "name": "conflict_absent_add",
+    "object_id_length": 20,
+    "resolved": false,
+    "terms": [
+      "1111111111111111111111111111111111111111",
+      "2222222222222222222222222222222222222222",
+      ""
+    ]
+  },
+  {
+    "added_ids": [
+      "1111111111111111111111111111111111111111",
+      "3333333333333333333333333333333333333333",
+      "1111111111111111111111111111111111111111"
+    ],
+    "description": "five terms",
+    "name": "conflict_five_terms",
+    "object_id_length": 20,
+    "resolved": false,
+    "terms": [
+      "1111111111111111111111111111111111111111",
+      "2222222222222222222222222222222222222222",
+      "3333333333333333333333333333333333333333",
+      "",
+      "1111111111111111111111111111111111111111"
+    ]
+  },
+  {
+    "description": "a set target with no terms (absent is encoded only as an unset field)",
+    "error": "no_terms",
+    "name": "no_terms",
+    "object_id_length": 20,
+    "terms": []
+  },
+  {
+    "description": "even term count",
+    "error": "even_term_count",
+    "name": "two_terms",
+    "object_id_length": 20,
+    "terms": [
+      "1111111111111111111111111111111111111111",
+      "2222222222222222222222222222222222222222"
+    ]
+  },
+  {
+    "description": "even term count",
+    "error": "even_term_count",
+    "name": "four_terms",
+    "object_id_length": 20,
+    "terms": [
+      "1111111111111111111111111111111111111111",
+      "2222222222222222222222222222222222222222",
+      "3333333333333333333333333333333333333333",
+      "1111111111111111111111111111111111111111"
+    ]
+  },
+  {
+    "description": "[\"\"] would be absent; it must be an unset field",
+    "error": "all_terms_empty",
+    "name": "single_empty",
+    "object_id_length": 20,
+    "terms": [
+      ""
+    ]
+  },
+  {
+    "description": "all terms empty",
+    "error": "all_terms_empty",
+    "name": "three_empty",
+    "object_id_length": 20,
+    "terms": [
+      "",
+      "",
+      ""
+    ]
+  },
+  {
+    "description": "19-byte term",
+    "error": "bad_term_length",
+    "name": "short_term",
+    "object_id_length": 20,
+    "terms": [
+      "11111111111111111111111111111111111111"
+    ]
+  },
+  {
+    "description": "32-byte term",
+    "error": "bad_term_length",
+    "name": "long_term",
+    "object_id_length": 20,
+    "terms": [
+      "1111111111111111111111111111111111111111111111111111111111111111"
+    ]
+  },
+  {
+    "description": "a wrong-length remove term",
+    "error": "bad_term_length",
+    "name": "bad_length_inside_conflict",
+    "object_id_length": 20,
+    "terms": [
+      "1111111111111111111111111111111111111111",
+      "11111111111111111111111111111111111111",
+      "2222222222222222222222222222222222222222"
+    ]
+  },
+  {
+    "description": "two empty terms: the term count check comes first",
+    "error": "even_term_count",
+    "name": "even_count_checked_before_empty",
+    "object_id_length": 20,
+    "terms": [
+      "",
+      ""
+    ]
+  },
+  {
+    "description": "a wrong-length term among empty terms",
+    "error": "bad_term_length",
+    "name": "wrong_length_among_empty",
+    "object_id_length": 20,
+    "terms": [
+      "",
+      "11111111111111111111111111111111111111",
+      ""
+    ]
+  }
+]

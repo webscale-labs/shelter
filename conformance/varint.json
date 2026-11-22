@@ -1,0 +1,139 @@
+[
+  {
+    "bytes": "00",
+    "consumed": 1,
+    "description": "0 encodes as the single byte 00",
+    "name": "zero",
+    "value": "0"
+  },
+  {
+    "bytes": "01",
+    "consumed": 1,
+    "description": "1",
+    "name": "one",
+    "value": "1"
+  },
+  {
+    "bytes": "7f",
+    "consumed": 1,
+    "description": "127 is the largest one-byte value",
+    "name": "max_one_byte",
+    "value": "127"
+  },
+  {
+    "bytes": "8001",
+    "consumed": 2,
+    "description": "128 needs a continuation byte: 80 01",
+    "name": "min_two_bytes",
+    "value": "128"
+  },
+  {
+    "bytes": "ac02",
+    "consumed": 2,
+    "description": "300 = ac 02 (spec example)",
+    "name": "three_hundred",
+    "value": "300"
+  },
+  {
+    "bytes": "ff7f",
+    "consumed": 2,
+    "description": "16383 = ff 7f",
+    "name": "max_two_bytes",
+    "value": "16383"
+  },
+  {
+    "bytes": "808001",
+    "consumed": 3,
+    "description": "16384 = 80 80 01",
+    "name": "min_three_bytes",
+    "value": "16384"
+  },
+  {
+    "bytes": "ffffffff0f",
+    "consumed": 5,
+    "description": "2^32-1",
+    "name": "u32_max",
+    "value": "4294967295"
+  },
+  {
+    "bytes": "80808080808080808001",
+    "consumed": 10,
+    "description": "2^63 uses the tenth byte with group 1",
+    "name": "two_pow_63",
+    "value": "9223372036854775808"
+  },
+  {
+    "bytes": "ffffffffffffffffff01",
+    "consumed": 10,
+    "description": "2^64-1 is ten bytes ending in 01",
+    "name": "u64_max",
+    "value": "18446744073709551615"
+  },
+  {
+    "bytes": "ac02ff00",
+    "consumed": 2,
+    "description": "decoding stops after the first byte without the continuation bit; later bytes are not consumed",
+    "name": "trailing_data_ignored",
+    "value": "300"
+  },
+  {
+    "bytes": "",
+    "description": "no bytes at all: more data may follow",
+    "error": "truncated",
+    "name": "empty"
+  },
+  {
+    "bytes": "80",
+    "description": "a lone continuation byte",
+    "error": "truncated",
+    "name": "truncated_one_byte"
+  },
+  {
+    "bytes": "ffffffffffffffffff",
+    "description": "nine continuation bytes may still be completed by a tenth",
+    "error": "truncated",
+    "name": "truncated_nine_bytes"
+  },
+  {
+    "bytes": "8000",
+    "description": "80 00 is a non-minimal encoding of 0",
+    "error": "malformed",
+    "name": "non_minimal_zero"
+  },
+  {
+    "bytes": "8100",
+    "description": "81 00 is a non-minimal encoding of 1",
+    "error": "malformed",
+    "name": "non_minimal_one"
+  },
+  {
+    "bytes": "ffff00",
+    "description": "ff ff 00: a final zero group after continuation bytes",
+    "error": "malformed",
+    "name": "non_minimal_long"
+  },
+  {
+    "bytes": "ffffffffffffffffff02",
+    "description": "tenth byte group 2 overflows 64 bits",
+    "error": "malformed",
+    "name": "overflow_tenth_byte_2"
+  },
+  {
+    "bytes": "8080808080808080807f",
+    "description": "tenth byte group 0x7f overflows 64 bits",
+    "error": "malformed",
+    "name": "overflow_tenth_byte_7f"
+  },
+  {
+    "bytes": "ffffffffffffffffffff",
+    "description": "ten bytes all with the continuation bit: longer than 10 bytes",
+    "error": "malformed",
+    "name": "too_long_ten_continuations"
+  },
+  {
+    "bytes": "8080808080808080808080",
+    "description": "eleven continuation bytes",
+    "error": "malformed",
+    "name": "too_long_eleven"
+  }
+]

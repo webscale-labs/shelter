@@ -1,0 +1,1215 @@
+//! In-memory state of a hosted project, backed by [`Storage`].
+//!
+//! A project is a set of packs plus a log of operations; the latest
+//! operation lists the live packs. Every live object is indexed in memory
+//! (`(kind, id)` → pack location) and every commit is kept decoded in a
+//! [`CommitGraph`]. Pushes only add packs, so the index grows incrementally;
+//! an operation that drops packs (compaction, `shelter-server prune`) makes
+//! the project rebuild its index and graph from the new pack list.
+//! Readers never observe objects that are not durably published.
+//!
+//! Read paths never compress: every object has a self-contained full frame
+//! (one ranged read, at most one decompression), and fetches forward stored
+//! frames verbatim. All compression happens once, when a pack is ingested.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::AtomicI64;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use lru::LruCache;
+use parking_lot::Mutex;
+use parking_lot::RwLock;
+use shelter_proto::ObjectKind;
+use shelter_proto::ids::short_hex;
+use shelter_proto::ids::to_hex;
+use shelter_proto::pack::Encoding;
+use shelter_proto::pack::HEADER_LEN;
+use shelter_proto::pack::PackWriter;
+use shelter_proto::pack::parse_single_frame;
+use shelter_proto::pb;
+use shelter_proto::walk::ObjectSource;
+use shelter_proto::walk::WalkError;
+use treat::axum::http::StatusCode;
+
+use crate::server::cache::ByteLru;
+use crate::server::error::ApiError;
+use crate::server::error::ApiResult;
+use crate::server::graph::CommitGraph;
+use crate::server::pack_file;
+use crate::server::pack_file::PackFile;
+use crate::server::storage::ProjectId;
+use crate::server::storage::ProjectPath;
+use crate::server::storage::Storage;
+use crate::server::storage::now_millis;
+
+/// Server-wide limits and tuning knobs.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// Largest accepted pack upload, in bytes.
+    pub max_pack_size: u64,
+    /// Largest pack accepted inline in a push request, in bytes.
+    pub max_inline_pack_size: u64,
+    /// Largest accepted decoded object, in bytes.
+    pub max_object_size: u64,
+    /// zstd level for the full frames the server writes when ingesting
+    /// objects that were uploaded as deltas.
+    pub compression_level: i32,
+    /// Packs up to this size are cached whole instead of range-read.
+    pub whole_pack_cache_limit: u64,
+    /// Total memory budget of the caches shared by all projects.
+    pub cache_bytes: usize,
+    /// Merge small packs once a project has more than this many. Every
+    /// push adds a pack; compaction keeps cold-start reads and per-pack
+    /// overhead bounded without any manual maintenance.
+    pub compact_min_packs: usize,
+    /// Packs at least this large are never merged.
+    pub compact_max_pack_size: u64,
+    /// Upper bound on the size of a merged pack.
+    pub compact_max_total: u64,
+    /// Full-clone responses up to this size are cached in storage, so
+    /// repeated clones cost a file copy (0 disables the cache).
+    pub clone_cache_max: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_pack_size: 1 << 30,
+            max_inline_pack_size: 8 << 20,
+            max_object_size: 512 << 20,
+            compression_level: shelter_proto::pack::DEFAULT_COMPRESSION_LEVEL,
+            whole_pack_cache_limit: 32 << 20,
+            cache_bytes: 512 << 20,
+            compact_min_packs: 32,
+            compact_max_pack_size: 64 << 20,
+            compact_max_total: 512 << 20,
+            clone_cache_max: 256 << 20,
+        }
+    }
+}
+
+/// A stored pack file.
+#[derive(Debug)]
+pub struct PackMeta {
+    pub id: String,
+    /// Size of the pack inside the file.
+    pub size: u64,
+    /// Where the pack starts inside the file, after the index.
+    pub data_offset: u64,
+}
+
+/// Where an object lives.
+#[derive(Clone, Debug)]
+pub struct ObjLoc {
+    pub pack: Arc<PackMeta>,
+    /// The self-contained (raw or zstd) frame.
+    pub offset: u64,
+    pub len: u32,
+    pub encoding: Encoding,
+    /// The delta frame the pusher sent, if any.
+    pub delta: Option<DeltaLoc>,
+}
+
+/// A stored delta frame, forwarded verbatim to receivers that have `base`.
+#[derive(Clone, Debug)]
+pub struct DeltaLoc {
+    pub base: Bytes,
+    pub offset: u64,
+    pub len: u32,
+}
+
+/// The storage format written by this version (see `ProjectConfig`): 2 keeps
+/// records in SQLite and pack files in Treat Assets.
+pub const STORAGE_VERSION: u32 = 2;
+
+/// The start of the description of the operation that records a move, followed by the old path.
+pub const MOVE_PREFIX: &str = "move project from ";
+
+pub type ObjKey = (ObjectKind, Bytes);
+
+/// Caches shared by every project in the process, so that memory use is
+/// bounded by one budget no matter how many projects are served.
+pub struct Caches {
+    /// Decoded object payloads.
+    payloads: ByteLru<(u64, ObjectKind, Bytes)>,
+    /// Whole small packs (saves one storage request per object on S3).
+    pack_bytes: ByteLru<(u64, String)>,
+    /// Decoded trees, used heavily by the planner.
+    trees: Mutex<LruCache<(u64, Bytes), Arc<pb::Tree>>>,
+}
+
+impl Caches {
+    pub fn new(budget: usize) -> Self {
+        // Assume ~1 KiB per decoded tree for the count-based tree cache.
+        let tree_entries = (budget / 4 / 1024).max(1024);
+        Self {
+            payloads: ByteLru::new(budget / 4),
+            pack_bytes: ByteLru::new(budget / 2),
+            trees: Mutex::new(LruCache::new(
+                std::num::NonZeroUsize::new(tree_entries).unwrap(),
+            )),
+        }
+    }
+}
+
+/// Objects and commits from packs that were uploaded but not yet published
+/// by a push.
+#[derive(Default)]
+pub struct Overlay {
+    pub objects: HashMap<ObjKey, ObjLoc>,
+    pub commits: HashMap<Bytes, Arc<pb::Commit>>,
+    pub packs: Vec<(Arc<PackMeta>, Arc<pb::PackIndex>)>,
+}
+
+impl Overlay {
+    /// Adds an unpublished pack (no-op if it is already part of the overlay).
+    fn add(&mut self, meta: Arc<PackMeta>, index: Arc<pb::PackIndex>) -> ApiResult<()> {
+        if self.contains_pack(&meta.id) {
+            return Ok(());
+        }
+        for (key, loc) in pack_locations(&meta, &index)? {
+            self.objects.entry(key).or_insert(loc);
+        }
+        for (id, commit) in pack_commits(&index) {
+            self.commits.insert(id, commit);
+        }
+        self.packs.push((meta, index));
+        Ok(())
+    }
+
+    fn contains_pack(&self, pack_id: &str) -> bool {
+        self.packs.iter().any(|(meta, _)| meta.id == pack_id)
+    }
+}
+
+/// The in-memory index of a set of live packs.
+struct PackSet {
+    objects: HashMap<ObjKey, ObjLoc>,
+    graph: CommitGraph,
+    packs: HashMap<String, Arc<PackMeta>>,
+}
+
+pub struct Project {
+    pub key: ProjectPath,
+    pub id: ProjectId,
+    pub config: pb::ProjectConfig,
+    pub(crate) storage: Arc<Storage>,
+    pub(crate) limits: Arc<Limits>,
+    objects: RwLock<HashMap<ObjKey, ObjLoc>>,
+    graph: RwLock<CommitGraph>,
+    op: RwLock<Arc<pb::StoredOperation>>,
+    /// Serializes pushes and op-log refreshes within this process.
+    pub(crate) write_lock: tokio::sync::Mutex<()>,
+    /// Ensures only one full-clone response is built at a time.
+    pub(crate) clone_lock: tokio::sync::Mutex<()>,
+    /// Process-unique number namespacing this project's cache entries.
+    /// Replaced whenever the index is rebuilt, which invalidates them.
+    cache_id: AtomicU64,
+    caches: Arc<Caches>,
+    /// Live packs by ID.
+    packs: RwLock<HashMap<String, Arc<PackMeta>>>,
+    /// When this project was last used (ms since the epoch), for idle
+    /// eviction by the registry.
+    last_used: AtomicI64,
+}
+
+fn next_cache_id() -> u64 {
+    static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(0);
+    NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Validates an object format sent by a client when creating a project.
+pub fn validate_object_format(format: &pb::ObjectFormat) -> ApiResult<()> {
+    let bad = |message: String| Err(ApiError::bad_request("bad_object_format", message));
+    if format.name != shelter_proto::git::FORMAT_NAME {
+        return bad(format!("unsupported object format {:?}", format.name));
+    }
+    let id_len = format.object_id_length as usize;
+    if id_len != 20 {
+        return bad(format!("unsupported object id length {id_len}"));
+    }
+    if format.change_id_length == 0 || format.change_id_length as usize > id_len {
+        return bad(format!("bad change id length {}", format.change_id_length));
+    }
+    if format.root_commit_id.len() != id_len || format.empty_tree_id.len() != id_len {
+        return bad("root commit / empty tree ids have the wrong length".into());
+    }
+    if format.root_change_id.len() != format.change_id_length as usize {
+        return bad("root change id has the wrong length".into());
+    }
+    let empty_tree = shelter_proto::git::object_id(ObjectKind::Tree, &[], id_len)
+        .map_err(|err| ApiError::bad_request("bad_object_format", err))?;
+    if format.empty_tree_id != empty_tree {
+        return bad("empty tree id is not the hash of the empty tree".into());
+    }
+    Ok(())
+}
+
+/// Validates a pack ID (lower-case hex SHA-256 of the stored pack).
+pub fn validate_pack_id(pack_id: &str) -> ApiResult<()> {
+    if pack_id.len() != 64
+        || !pack_id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(ApiError::bad_request(
+            "bad_pack_id",
+            format!("invalid pack id {pack_id:?}"),
+        ));
+    }
+    Ok(())
+}
+
+/// The object locations listed by a pack index.
+fn pack_locations(meta: &Arc<PackMeta>, index: &pb::PackIndex) -> ApiResult<Vec<(ObjKey, ObjLoc)>> {
+    index
+        .entries
+        .iter()
+        .map(|entry| {
+            let kind = ObjectKind::from_u32(entry.kind)
+                .ok_or_else(|| ApiError::internal("bad kind in pack index"))?;
+            let encoding = Encoding::from_u32(entry.encoding)
+                .filter(|e| *e != Encoding::ZstdDelta)
+                .ok_or_else(|| ApiError::internal("bad encoding in pack index"))?;
+            let delta = (!entry.delta_base_id.is_empty()).then(|| DeltaLoc {
+                base: entry.delta_base_id.clone(),
+                offset: entry.delta_offset,
+                len: entry.delta_length,
+            });
+            let loc = ObjLoc {
+                pack: meta.clone(),
+                offset: entry.offset,
+                len: entry.length,
+                encoding,
+                delta,
+            };
+            Ok(((kind, entry.id.clone()), loc))
+        })
+        .collect()
+}
+
+/// The decoded commits listed by a pack index.
+fn pack_commits(index: &pb::PackIndex) -> impl Iterator<Item = (Bytes, Arc<pb::Commit>)> + '_ {
+    index.commits.iter().filter_map(|c| {
+        c.commit
+            .as_ref()
+            .map(|commit| (c.id.clone(), Arc::new(commit.clone())))
+    })
+}
+
+impl Project {
+    fn new(
+        key: ProjectPath,
+        id: ProjectId,
+        config: pb::ProjectConfig,
+        op: pb::StoredOperation,
+        storage: Arc<Storage>,
+        limits: Arc<Limits>,
+        caches: Arc<Caches>,
+    ) -> Self {
+        let format = config.object_format.clone().unwrap_or_default();
+        Self {
+            key,
+            id,
+            config,
+            storage,
+            limits,
+            objects: RwLock::new(HashMap::new()),
+            graph: RwLock::new(CommitGraph::new(
+                format.root_commit_id,
+                format.empty_tree_id,
+            )),
+            op: RwLock::new(Arc::new(op)),
+            write_lock: tokio::sync::Mutex::new(()),
+            clone_lock: tokio::sync::Mutex::new(()),
+            cache_id: AtomicU64::new(next_cache_id()),
+            caches,
+            packs: RwLock::new(HashMap::new()),
+            last_used: AtomicI64::new(now_millis()),
+        }
+    }
+
+    /// Loads a project from storage. Returns `None` if it doesn't exist.
+    pub async fn load(
+        storage: Arc<Storage>,
+        key: ProjectPath,
+        limits: Arc<Limits>,
+        caches: Arc<Caches>,
+    ) -> ApiResult<Option<Self>> {
+        let Some(config) = storage.project(&key).await? else {
+            return Ok(None);
+        };
+        if config.storage_version != STORAGE_VERSION {
+            return Err(ApiError::internal(format!(
+                "project {key} has storage version {}; this server reads version \
+                 {STORAGE_VERSION}",
+                config.storage_version
+            )));
+        }
+        let id = ProjectId::from_bytes(&config.project_id)
+            .ok_or_else(|| ApiError::internal(format!("project {key} has a bad project_id")))?;
+        let Some(op) = storage.latest_op(id).await? else {
+            return Err(ApiError::internal(format!(
+                "project {key} has no readable operation"
+            )));
+        };
+        let project = Self::new(key, id, config, op, storage, limits, caches);
+        let packs = project.current_op().packs.clone();
+        project.install(project.load_pack_set(&packs).await?);
+        tracing::info!(
+            project = %project.key,
+            op = project.current_op().seq,
+            packs = packs.len(),
+            commits = project.graph.read().len() - 1,
+            "loaded project"
+        );
+        Ok(Some(project))
+    }
+
+    /// Creates a new, empty project.
+    pub async fn create(
+        storage: Arc<Storage>,
+        key: ProjectPath,
+        request: pb::CreateProjectRequest,
+        limits: Arc<Limits>,
+        caches: Arc<Caches>,
+    ) -> ApiResult<Self> {
+        let format = request
+            .object_format
+            .ok_or_else(|| ApiError::bad_request("bad_object_format", "missing object format"))?;
+        validate_object_format(&format)?;
+        let default_bookmark = validate_default_bookmark(request.default_bookmark)?;
+        let mut project_id = [0u8; 16];
+        getrandom::fill(&mut project_id).map_err(ApiError::internal)?;
+        let config = pb::ProjectConfig {
+            storage_version: STORAGE_VERSION,
+            object_format: Some(format),
+            default_bookmark,
+            description: request.description,
+            created_at_millis: now_millis(),
+            project_id: Bytes::copy_from_slice(&project_id),
+        };
+        let op = pb::StoredOperation {
+            seq: 0,
+            timestamp_millis: config.created_at_millis,
+            description: "create project".into(),
+            client: String::new(),
+            view: Some(pb::View::default()),
+            ..Default::default()
+        };
+        if !storage.create_project(&key, &config, &op).await? {
+            return Err(ApiError::conflict(
+                "project_exists",
+                format!("project {key} already exists"),
+            ));
+        }
+        let id = ProjectId::new(project_id);
+        Ok(Self::new(key, id, config, op, storage, limits, caches))
+    }
+
+    pub fn format(&self) -> &pb::ObjectFormat {
+        self.config
+            .object_format
+            .as_ref()
+            .expect("validated on load/create")
+    }
+
+    pub fn id_len(&self) -> usize {
+        self.format().object_id_length as usize
+    }
+
+    pub fn root_commit_id(&self) -> Bytes {
+        self.format().root_commit_id.clone()
+    }
+
+    pub fn empty_tree_id(&self) -> Bytes {
+        self.format().empty_tree_id.clone()
+    }
+
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    pub fn current_op(&self) -> Arc<pb::StoredOperation> {
+        self.op.read().clone()
+    }
+
+    pub fn current_view(&self) -> pb::View {
+        self.current_op().view.clone().unwrap_or_default()
+    }
+
+    pub fn info(&self) -> pb::ProjectInfo {
+        project_info(&self.key, &self.config, self.current_op().seq)
+    }
+
+    pub fn with_graph<T>(&self, f: impl FnOnce(&CommitGraph) -> T) -> T {
+        f(&self.graph.read())
+    }
+
+    fn cache_id(&self) -> u64 {
+        self.cache_id.load(Ordering::Relaxed)
+    }
+
+    /// Picks up operations written by other server processes. Skipped if
+    /// another task in this process is currently updating the project.
+    pub async fn refresh(&self) -> ApiResult<()> {
+        let Ok(_guard) = self.write_lock.try_lock() else {
+            return Ok(());
+        };
+        self.refresh_locked().await
+    }
+
+    /// Like [`Project::refresh`], but the caller must hold `write_lock`.
+    ///
+    /// Operations that only add packs are applied incrementally. An
+    /// operation that drops packs (compaction or prune by another process)
+    /// may remove objects and commits, so the index and graph are rebuilt
+    /// from its pack list and this project's cache entries are discarded.
+    pub(crate) async fn refresh_locked(&self) -> ApiResult<()> {
+        let mut rebuild = false;
+        let mut current = self.current_op();
+        let mut added: Vec<String> = Vec::new();
+        while let Some(op) = self.storage.read_op(self.id, current.seq + 1).await? {
+            if op.changes.is_empty() && op.description.starts_with(MOVE_PREFIX) {
+                // This state serves the old path, which no request may use after the move.
+                return Err(ApiError::not_found(
+                    "project_not_found",
+                    format!("project {} was moved", self.key),
+                ));
+            }
+            let live: HashSet<&String> = op.packs.iter().collect();
+            if current.packs.iter().any(|id| !live.contains(id)) {
+                rebuild = true;
+            }
+            added.extend(op.added_packs.iter().cloned());
+            current = Arc::new(op);
+        }
+        if Arc::ptr_eq(&current, &self.current_op()) {
+            return Ok(());
+        }
+        if rebuild {
+            let set = self.load_pack_set(&current.packs).await?;
+            self.install(set);
+            self.cache_id.store(next_cache_id(), Ordering::Relaxed);
+            tracing::info!(project = %self.key, op = current.seq, "rebuilt project index");
+        } else {
+            let mut packs = Vec::with_capacity(added.len());
+            for pack_id in &added {
+                packs.push(self.load_pack_index(pack_id).await?);
+            }
+            self.apply_packs(&packs)?;
+        }
+        *self.op.write() = current;
+        Ok(())
+    }
+
+    pub async fn read_op(&self, seq: u64) -> ApiResult<Option<pb::StoredOperation>> {
+        self.storage.read_op(self.id, seq).await
+    }
+
+    /// Reads the index of a stored pack (published or not).
+    pub async fn load_pack_index(
+        &self,
+        pack_id: &str,
+    ) -> ApiResult<(Arc<PackMeta>, Arc<pb::PackIndex>)> {
+        validate_pack_id(pack_id)?;
+        let Some((meta, index)) = pack_file::read_index(&self.storage, self.id, pack_id).await?
+        else {
+            return Err(
+                self.unless_deleted(ApiError::bad_request(
+                    "unknown_pack",
+                    format!("pack {pack_id} has not been uploaded"),
+                ))
+                .await,
+            );
+        };
+        Ok((Arc::new(meta), Arc::new(index)))
+    }
+
+    /// Gives `err`, the error of a read that found nothing, or `project_not_found` if the
+    /// project was deleted while this request was in flight (deleting releases its packs).
+    async fn unless_deleted(&self, err: ApiError) -> ApiError {
+        match self.storage.project_exists(self.id).await {
+            Ok(true) => err,
+            Ok(false) => ApiError::not_found(
+                "project_not_found",
+                format!("project {} was deleted", self.key),
+            ),
+            Err(check) => check,
+        }
+    }
+
+    /// Indexes a complete list of live packs from scratch.
+    async fn load_pack_set(&self, pack_ids: &[String]) -> ApiResult<PackSet> {
+        let format = self.format();
+        let mut set = PackSet {
+            objects: HashMap::new(),
+            graph: CommitGraph::new(format.root_commit_id.clone(), format.empty_tree_id.clone()),
+            packs: HashMap::new(),
+        };
+        let mut commits = Vec::new();
+        for pack_id in pack_ids {
+            let (meta, index) = self.load_pack_index(pack_id).await?;
+            for (key, loc) in pack_locations(&meta, &index)? {
+                set.objects.entry(key).or_insert(loc);
+            }
+            commits.extend(pack_commits(&index));
+            set.packs.insert(meta.id.clone(), meta);
+        }
+        // All commits at once: a pack may hold parents of commits in packs
+        // listed before it (compaction appends the merged pack).
+        set.graph
+            .add_commits(commits)
+            .map_err(|err| ApiError::internal(format!("corrupt project {}: {err}", self.key)))?;
+        Ok(set)
+    }
+
+    fn install(&self, set: PackSet) {
+        *self.graph.write() = set.graph;
+        *self.objects.write() = set.objects;
+        *self.packs.write() = set.packs;
+    }
+
+    /// Adds published packs to the in-memory indexes.
+    pub(crate) fn apply_packs(
+        &self,
+        packs: &[(Arc<PackMeta>, Arc<pb::PackIndex>)],
+    ) -> ApiResult<()> {
+        self.graph
+            .write()
+            .add_commits(packs.iter().flat_map(|(_, index)| pack_commits(index)))
+            .map_err(|err| ApiError::internal(format!("corrupt project {}: {err}", self.key)))?;
+        let mut objects = self.objects.write();
+        let mut live = self.packs.write();
+        for (meta, index) in packs {
+            for (key, loc) in pack_locations(meta, index)? {
+                objects.entry(key).or_insert(loc);
+            }
+            live.insert(meta.id.clone(), meta.clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn touch(&self) {
+        self.last_used.store(now_millis(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn idle_millis(&self) -> i64 {
+        now_millis() - self.last_used.load(Ordering::Relaxed)
+    }
+
+    /// Merges small packs into one if the project has accumulated too
+    /// many (see [`Limits::compact_min_packs`]). Returns the sequence number
+    /// of the compaction operation, if one was written.
+    ///
+    /// Compaction only rewrites the pack list; the view is unchanged. The
+    /// merged-away packs stay readable for the superseded grace period
+    /// (reads that started earlier can finish), then storage releases them.
+    pub async fn maybe_compact(&self) -> ApiResult<Option<u64>> {
+        let _guard = self.write_lock.lock().await;
+        self.refresh_locked().await?;
+        let current = self.current_op();
+        let limits = &self.limits;
+        if current.packs.len() <= limits.compact_min_packs {
+            return Ok(None);
+        }
+        let metas: Vec<Arc<PackMeta>> = {
+            let packs = self.packs.read();
+            current
+                .packs
+                .iter()
+                .filter_map(|id| packs.get(id).cloned())
+                .collect()
+        };
+        let mut candidates: Vec<Arc<PackMeta>> = metas
+            .into_iter()
+            .filter(|meta| meta.size < limits.compact_max_pack_size)
+            .collect();
+        candidates.sort_by_key(|meta| meta.size);
+        let mut total = 0;
+        candidates.retain(|meta| {
+            total += meta.size;
+            total <= limits.compact_max_total
+        });
+        if candidates.len() < 2 {
+            return Ok(None);
+        }
+
+        let mut writer = PackWriter::new();
+        let mut offset = HEADER_LEN as u64;
+        let mut entries = Vec::new();
+        let mut commits = Vec::new();
+        let mut seen = HashSet::new();
+        for meta in &candidates {
+            let Some((file, _)) = self.storage.read_pack(self.id, &meta.id, None).await? else {
+                return Err(self.unless_deleted(missing_pack(&meta.id)).await);
+            };
+            let (index, pack) = pack_file::split(&meta.id, file)?;
+            let slice = |start: u64, len: u32| {
+                pack.get(start as usize..(start + u64::from(len)) as usize)
+                    .ok_or_else(|| ApiError::internal(format!("pack {} is truncated", meta.id)))
+            };
+            for entry in &index.entries {
+                if !seen.insert((entry.kind, entry.id.clone())) {
+                    continue;
+                }
+                let mut entry = entry.clone();
+                writer.push_encoded_frame(slice(entry.offset, entry.length)?);
+                entry.offset = offset;
+                offset += u64::from(entry.length);
+                if !entry.delta_base_id.is_empty() {
+                    writer.push_encoded_frame(slice(entry.delta_offset, entry.delta_length)?);
+                    entry.delta_offset = offset;
+                    offset += u64::from(entry.delta_length);
+                }
+                entries.push(entry);
+            }
+            commits.extend(index.commits.iter().cloned());
+        }
+        let (bytes, _) = writer.finish_to_vec();
+        entries.sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
+        let index = pb::PackIndex {
+            version: 1,
+            pack_size: bytes.len() as u64,
+            entries,
+            commits,
+        };
+        let file = PackFile::new(&index, Bytes::from(bytes));
+        self.storage.put_pack(self.id, &file).await?;
+        let pack_id = file.id.clone();
+
+        let merged: HashSet<&str> = candidates.iter().map(|m| m.id.as_str()).collect();
+        let mut packs: Vec<String> = current
+            .packs
+            .iter()
+            .filter(|id| !merged.contains(id.as_str()))
+            .cloned()
+            .collect();
+        packs.push(pack_id.clone());
+        let seq = current.seq + 1;
+        let op = pb::StoredOperation {
+            seq,
+            timestamp_millis: now_millis(),
+            description: format!("compact {} packs", candidates.len()),
+            client: "shelter-server".into(),
+            view: current.view.clone().map(|view| pb::View {
+                op_seq: seq,
+                ..view
+            }),
+            packs,
+            changes: vec![],
+            added_packs: vec![pack_id.clone()],
+        };
+        if !self.storage.publish_op(self.id, &op).await? {
+            // Another server process wrote an operation; try again later.
+            return Ok(None);
+        }
+        // The merged pack holds exactly the objects of the packs it
+        // replaces, so point their index entries at it.
+        let meta = Arc::new(file.meta());
+        {
+            let mut objects = self.objects.write();
+            for (key, loc) in pack_locations(&meta, &index)? {
+                objects.insert(key, loc);
+            }
+            let mut live = self.packs.write();
+            live.retain(|id, _| !merged.contains(id.as_str()));
+            live.insert(pack_id.clone(), meta);
+        }
+        self.set_op(op);
+        tracing::info!(project = %self.key, seq, merged = candidates.len(), pack = %pack_id, "compacted packs");
+        Ok(Some(seq))
+    }
+
+    /// Loads uploaded-but-unpublished packs. Live packs are skipped (their
+    /// objects are already indexed); unknown packs are `unknown_pack`.
+    pub(crate) async fn load_overlay(&self, pack_ids: &[String]) -> ApiResult<Overlay> {
+        let mut overlay = Overlay::default();
+        for pack_id in pack_ids {
+            self.add_to_overlay(&mut overlay, pack_id).await?;
+        }
+        Ok(overlay)
+    }
+
+    pub(crate) async fn add_to_overlay(
+        &self,
+        overlay: &mut Overlay,
+        pack_id: &str,
+    ) -> ApiResult<()> {
+        if overlay.contains_pack(pack_id) || self.packs.read().contains_key(pack_id) {
+            return Ok(());
+        }
+        let (meta, index) = self.load_pack_index(pack_id).await?;
+        overlay.add(meta, index)
+    }
+
+    /// Adds an already loaded unpublished pack to an overlay.
+    pub(crate) fn add_loaded_to_overlay(
+        &self,
+        overlay: &mut Overlay,
+        meta: Arc<PackMeta>,
+        index: Arc<pb::PackIndex>,
+    ) -> ApiResult<()> {
+        if self.packs.read().contains_key(&meta.id) {
+            return Ok(());
+        }
+        overlay.add(meta, index)
+    }
+
+    /// Publishes an overlay after its operation has been committed.
+    pub(crate) fn apply_overlay(&self, overlay: &Overlay) -> ApiResult<()> {
+        self.apply_packs(&overlay.packs)
+    }
+
+    pub(crate) fn set_op(&self, op: pb::StoredOperation) {
+        *self.op.write() = Arc::new(op);
+    }
+
+    pub fn locate(&self, kind: ObjectKind, id: &[u8]) -> Option<ObjLoc> {
+        self.objects
+            .read()
+            .get(&(kind, Bytes::copy_from_slice(id)))
+            .cloned()
+    }
+
+    fn locate_in(&self, overlay: Option<&Overlay>, kind: ObjectKind, id: &[u8]) -> Option<ObjLoc> {
+        self.locate(kind, id).or_else(|| {
+            overlay.and_then(|overlay| {
+                overlay
+                    .objects
+                    .get(&(kind, Bytes::copy_from_slice(id)))
+                    .cloned()
+            })
+        })
+    }
+
+    /// True if the object is published (or implicitly present).
+    pub fn has_object(&self, kind: ObjectKind, id: &[u8]) -> bool {
+        self.has_object_in(None, kind, id)
+    }
+
+    pub fn has_object_in(&self, overlay: Option<&Overlay>, kind: ObjectKind, id: &[u8]) -> bool {
+        match kind {
+            ObjectKind::Tree if id == self.format().empty_tree_id => true,
+            ObjectKind::Commit if id == self.format().root_commit_id => true,
+            _ => self.locate_in(overlay, kind, id).is_some(),
+        }
+    }
+
+    /// Reads an object's full (self-contained) frame.
+    pub async fn read_frame_bytes(&self, loc: &ObjLoc) -> ApiResult<Bytes> {
+        self.read_pack_range(&loc.pack, loc.offset, loc.len).await
+    }
+
+    /// Reads bytes of a stored pack (`offset` is relative to the pack): from
+    /// the whole-pack cache for small packs, with a ranged read otherwise.
+    pub async fn read_pack_range(
+        &self,
+        pack: &PackMeta,
+        offset: u64,
+        len: u32,
+    ) -> ApiResult<Bytes> {
+        let start = offset as usize;
+        let end = start + len as usize;
+        if pack.size <= self.limits.whole_pack_cache_limit {
+            let cache_key = (self.cache_id(), pack.id.clone());
+            let bytes = match self.caches.pack_bytes.get(&cache_key) {
+                Some(bytes) => bytes,
+                None => {
+                    let bytes = self
+                        .read_stored(&pack.id, pack.data_offset..pack.data_offset + pack.size)
+                        .await?;
+                    self.caches.pack_bytes.insert(cache_key, bytes.clone());
+                    bytes
+                }
+            };
+            if end > bytes.len() {
+                return Err(ApiError::internal(format!("pack {} is truncated", pack.id)));
+            }
+            return Ok(bytes.slice(start..end));
+        }
+        let offset = pack.data_offset + offset;
+        self.read_stored(&pack.id, offset..offset + u64::from(len))
+            .await
+    }
+
+    /// Reads a byte range of a pack file, which must lie inside the file.
+    async fn read_stored(&self, pack_id: &str, range: std::ops::Range<u64>) -> ApiResult<Bytes> {
+        let len = range.end - range.start;
+        let Some((bytes, _)) = self.storage.read_pack(self.id, pack_id, Some(range)).await? else {
+            return Err(self.unless_deleted(missing_pack(pack_id)).await);
+        };
+        if bytes.len() as u64 != len {
+            return Err(ApiError::internal(format!("pack {pack_id} is truncated")));
+        }
+        Ok(bytes)
+    }
+
+    /// Reads and decodes an object's payload (the raw Git object body): one
+    /// read of its full frame and at most one decompression.
+    pub async fn read_payload(
+        &self,
+        overlay: Option<&Overlay>,
+        kind: ObjectKind,
+        id: &[u8],
+    ) -> ApiResult<Bytes> {
+        if kind == ObjectKind::Tree && id == self.format().empty_tree_id {
+            return Ok(Bytes::new());
+        }
+        let key = (self.cache_id(), kind, Bytes::copy_from_slice(id));
+        if let Some(payload) = self.caches.payloads.get(&key) {
+            return Ok(payload);
+        }
+        let loc = self.locate_in(overlay, kind, id).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "object_not_found",
+                format!("{kind} {} not found", to_hex(id)),
+            )
+        })?;
+        let frame_bytes = self.read_frame_bytes(&loc).await?;
+        let frame = parse_single_frame(&frame_bytes).map_err(ApiError::internal)?;
+        if frame.kind != kind || frame.id != id || frame.base.is_some() {
+            return Err(ApiError::internal(format!(
+                "pack {} has a bad index entry for {kind} {}",
+                loc.pack.id,
+                short_hex(id)
+            )));
+        }
+        let payload = frame
+            .decode(None, self.limits.max_object_size)
+            .map_err(ApiError::internal)?;
+        let payload = Bytes::from(payload);
+        self.caches.payloads.insert(key, payload.clone());
+        Ok(payload)
+    }
+
+    async fn read_tree(&self, overlay: Option<&Overlay>, id: &Bytes) -> ApiResult<Arc<pb::Tree>> {
+        if *id == self.format().empty_tree_id {
+            return Ok(Arc::new(pb::Tree::default()));
+        }
+        let key = (self.cache_id(), id.clone());
+        if let Some(tree) = self.caches.trees.lock().get(&key).cloned() {
+            return Ok(tree);
+        }
+        let payload = self.read_payload(overlay, ObjectKind::Tree, id).await?;
+        let tree = shelter_proto::git::decode_tree(&payload, self.id_len()).map_err(|err| {
+            ApiError::internal(format!("stored tree {} is malformed: {err}", to_hex(id)))
+        })?;
+        let tree = Arc::new(tree);
+        self.caches.trees.lock().put(key, tree.clone());
+        Ok(tree)
+    }
+}
+
+fn missing_pack(pack_id: &str) -> ApiError {
+    ApiError::internal(format!("pack {pack_id} is missing"))
+}
+
+fn project_not_found(key: &ProjectPath) -> ApiError {
+    ApiError::not_found("project_not_found", format!("project {key} not found"))
+}
+
+/// Validates the bookmark that clones check out; `""` means `main`.
+fn validate_default_bookmark(name: String) -> ApiResult<String> {
+    let name = if name.is_empty() {
+        "main".to_owned()
+    } else {
+        name
+    };
+    if shelter_proto::http::is_valid_ref_name(&name) {
+        Ok(name)
+    } else {
+        Err(ApiError::bad_request(
+            "bad_ref_name",
+            format!("invalid default bookmark {name:?}"),
+        ))
+    }
+}
+
+fn project_info(key: &ProjectPath, config: &pb::ProjectConfig, op_seq: u64) -> pb::ProjectInfo {
+    pb::ProjectInfo {
+        path: key.to_string(),
+        project_id: config.project_id.clone(),
+        object_format: config.object_format.clone(),
+        default_bookmark: config.default_bookmark.clone(),
+        description: config.description.clone(),
+        created_at_millis: config.created_at_millis,
+        op_seq,
+    }
+}
+
+/// [`ObjectSource`] over a project's published objects plus an optional
+/// overlay of unpublished packs.
+pub struct ProjectSource<'a> {
+    pub project: &'a Project,
+    pub overlay: Option<&'a Overlay>,
+}
+
+#[async_trait]
+impl ObjectSource for ProjectSource<'_> {
+    async fn commit(&self, id: &Bytes) -> Result<Arc<pb::Commit>, WalkError> {
+        if let Some(commit) = self.project.with_graph(|graph| graph.commit(id).cloned()) {
+            return Ok(commit);
+        }
+        self.overlay
+            .and_then(|overlay| overlay.commits.get(id).cloned())
+            .ok_or_else(|| WalkError::not_found(ObjectKind::Commit, id))
+    }
+
+    async fn tree(&self, _path: &str, id: &Bytes) -> Result<Arc<pb::Tree>, WalkError> {
+        if !self.project.has_object_in(self.overlay, ObjectKind::Tree, id) {
+            return Err(WalkError::not_found(ObjectKind::Tree, id));
+        }
+        self.project
+            .read_tree(self.overlay, id)
+            .await
+            .map_err(|err| WalkError::other(err.to_string()))
+    }
+}
+
+/// All projects known to this server process.
+pub struct Registry {
+    storage: Arc<Storage>,
+    limits: Arc<Limits>,
+    caches: Arc<Caches>,
+    projects: tokio::sync::Mutex<HashMap<ProjectPath, Arc<Project>>>,
+}
+
+impl Registry {
+    pub fn new(storage: Arc<Storage>, limits: Limits) -> Self {
+        Self {
+            storage,
+            caches: Arc::new(Caches::new(limits.cache_bytes)),
+            limits: Arc::new(limits),
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    pub fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
+    pub async fn get(&self, key: &ProjectPath) -> ApiResult<Arc<Project>> {
+        let mut projects = self.projects.lock().await;
+        if let Some(project) = projects.get(key) {
+            project.touch();
+            return Ok(project.clone());
+        }
+        let project = Project::load(
+            self.storage.clone(),
+            key.clone(),
+            self.limits.clone(),
+            self.caches.clone(),
+        )
+        .await?
+        .ok_or_else(|| project_not_found(key))?;
+        let project = Arc::new(project);
+        projects.insert(key.clone(), project.clone());
+        Ok(project)
+    }
+
+    pub async fn create(
+        &self,
+        key: &ProjectPath,
+        request: pb::CreateProjectRequest,
+    ) -> ApiResult<Arc<Project>> {
+        let mut projects = self.projects.lock().await;
+        let project = Project::create(
+            self.storage.clone(),
+            key.clone(),
+            request,
+            self.limits.clone(),
+            self.caches.clone(),
+        )
+        .await?;
+        let project = Arc::new(project);
+        projects.insert(key.clone(), project.clone());
+        Ok(project)
+    }
+
+    /// Edits the project at `key` and moves it to `request.path`, if set, and returns its new
+    /// info. `guard` is the parsed `project_id` guard; its error, and a mismatch, count only
+    /// once the project is known to exist (§5.13.1). Unset fields keep their value; a request
+    /// without any change writes nothing. A change is recorded as an operation: `move project
+    /// from {key}` for a move (with or without edits), `edit project` otherwise.
+    ///
+    /// The registry stays locked until `mirror` has written the live row (with the info and the
+    /// operation's timestamp), so edits, moves, deletes and creates of this process apply in one
+    /// order. The project's in-memory state is evicted; requests in flight keep using it, which
+    /// stays correct because storage is keyed by `project_id`, and a push through it after a
+    /// move fails (see [`Project::refresh_locked`]).
+    pub async fn update(
+        &self,
+        key: &ProjectPath,
+        guard: ApiResult<Option<ProjectId>>,
+        request: pb::UpdateProjectRequest,
+        mirror: impl AsyncFnOnce(&pb::ProjectInfo, i64),
+    ) -> ApiResult<pb::ProjectInfo> {
+        let mut projects = self.projects.lock().await;
+        // The stored configuration, not the loaded one: another process may have edited it.
+        let (id, mut config) = self.stored(key, guard).await?;
+        let target = match &request.path {
+            Some(path) => ProjectPath::parse(path).ok_or_else(|| {
+                ApiError::bad_request("bad_project_path", format!("invalid project path {path:?}"))
+            })?,
+            None => key.clone(),
+        };
+        let mut edited = false;
+        if let Some(bookmark) = request.default_bookmark {
+            let bookmark = validate_default_bookmark(bookmark)?;
+            edited |= bookmark != config.default_bookmark;
+            config.default_bookmark = bookmark;
+        }
+        if let Some(description) = request.description {
+            edited |= description != config.description;
+            config.description = description;
+        }
+        let moved = target != *key;
+        if !moved && !edited {
+            let op_seq = self.storage.latest_seq(id).await?.unwrap_or_default();
+            return Ok(project_info(key, &config, op_seq));
+        }
+        let description = if moved {
+            format!("{MOVE_PREFIX}{key}")
+        } else {
+            "edit project".to_owned()
+        };
+        let op = (self.storage)
+            .update_project(id, &target, &config, description)
+            .await?;
+        projects.remove(key);
+        projects.remove(&target);
+        if moved {
+            tracing::info!(project = %key, to = %target, op = op.seq, "moved project");
+        } else {
+            tracing::info!(project = %key, op = op.seq, "updated project");
+        }
+        let info = project_info(&target, &config, op.seq);
+        mirror(&info, op.timestamp_millis).await;
+        Ok(info)
+    }
+
+    /// Deletes the project at `key` with its operations, packs and clone snapshots. `guard` is
+    /// the parsed `project_id` guard, checked once the project is known to exist (§5.14). Like
+    /// [`Registry::update`], the registry stays locked until `mirror` has removed the live row.
+    ///
+    /// Requests in flight on the project keep their [`Project`]: their writes fail with
+    /// `project_not_found` (foreign keys), and so do their reads of a released pack.
+    pub async fn delete(
+        &self,
+        key: &ProjectPath,
+        guard: ApiResult<Option<ProjectId>>,
+        mirror: impl AsyncFnOnce(ProjectId),
+    ) -> ApiResult<()> {
+        let mut projects = self.projects.lock().await;
+        let (id, _) = self.stored(key, guard).await?;
+        if !self.storage.delete_project(id).await? {
+            return Err(project_not_found(key));
+        }
+        projects.remove(key);
+        tracing::info!(project = %key, "deleted project");
+        mirror(id).await;
+        Ok(())
+    }
+
+    /// The ID and stored configuration of the project at `key`, which must exist, then have a
+    /// well-formed `guard` naming it, if set.
+    async fn stored(
+        &self,
+        key: &ProjectPath,
+        guard: ApiResult<Option<ProjectId>>,
+    ) -> ApiResult<(ProjectId, pb::ProjectConfig)> {
+        let config = self
+            .storage
+            .project(key)
+            .await?
+            .ok_or_else(|| project_not_found(key))?;
+        let id = ProjectId::from_bytes(&config.project_id)
+            .ok_or_else(|| ApiError::internal(format!("project {key} has a bad project_id")))?;
+        if guard?.is_some_and(|guard| guard != id) {
+            return Err(ApiError::conflict(
+                "project_id_mismatch",
+                format!("project {key} has another project_id"),
+            ));
+        }
+        Ok((id, config))
+    }
+
+    /// Every minute: unloads projects that haven't been used for
+    /// `idle`, so memory tracks the set of *active* projects (unloading
+    /// is cheap: a project is reloaded from storage on its next request),
+    /// and releases the packs and clone snapshots whose grace period ended
+    /// (see [`Storage::release_expired`]).
+    pub fn spawn_janitor(self: &Arc<Self>, idle: std::time::Duration) {
+        let registry = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                let Some(registry) = registry.upgrade() else {
+                    return;
+                };
+                registry.projects.lock().await.retain(|key, project| {
+                    // Keep projects that are busy (referenced elsewhere).
+                    let keep = Arc::strong_count(project) > 1
+                        || project.idle_millis() < idle.as_millis() as i64;
+                    if !keep {
+                        tracing::info!(project = %key, "unloading idle project");
+                    }
+                    keep
+                });
+                match registry.storage.release_expired(now_millis()).await {
+                    Ok(released) if released != Default::default() => tracing::info!(
+                        packs = released.packs,
+                        clones = released.clones,
+                        "released expired packs and clone snapshots"
+                    ),
+                    Ok(_) => {}
+                    Err(err) => tracing::warn!("releasing expired packs failed: {err}"),
+                }
+            }
+        });
+    }
+
+    /// Lists up to `limit` projects whose path starts with `prefix`,
+    /// after `after` (see [`Storage::list_projects`] for the order). Returns
+    /// the page and the cursor of the next one ("" when done). Listing never
+    /// loads a project.
+    pub async fn list(
+        &self,
+        prefix: &str,
+        after: &str,
+        limit: usize,
+    ) -> ApiResult<(Vec<pb::ProjectInfo>, String)> {
+        let mut projects = self.storage.list_projects(prefix, after, limit + 1).await?;
+        let next_after = if projects.len() > limit {
+            projects.truncate(limit);
+            projects
+                .last()
+                .map(|(path, ..)| path.to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let infos = projects
+            .iter()
+            .map(|(path, config, op_seq)| project_info(path, config, *op_seq))
+            .collect();
+        Ok((infos, next_after))
+    }
+
+    /// Number of projects currently loaded in memory.
+    pub async fn loaded_count(&self) -> usize {
+        self.projects.lock().await.len()
+    }
+}

@@ -1,0 +1,1210 @@
+//! The Shelter pack format.
+//!
+//! A pack is a self-describing, streamable sequence of object frames:
+//!
+//! ```text
+//! pack    = header frame* end trailer
+//! header  = "SHPK" version:u8 flags:u8 reserved:u16      (8 bytes, version = 1)
+//! frame   = kind:u8 encoding:u8
+//!           varint(id_len) id
+//!           [varint(base_len) base_id]                  (only if encoding = zstd-delta)
+//!           varint(size)                                (decoded payload size)
+//!           varint(data_len) data
+//! end     = 0x00 varint(object_count)
+//! trailer = BLAKE3(header .. end)                       (32 bytes, the pack checksum)
+//! ```
+//!
+//! The trailer is the pack checksum. Pack IDs name the server's stored pack
+//! files and are not derived from the wire format. Payloads are defined by
+//! the repository's object format (raw Git object bodies for `git`).
+//! Encodings:
+//!
+//! * `raw` (0): `data` is the payload.
+//! * `zstd` (1): `data` is a single zstd frame.
+//! * `zstd-delta` (2): `data` is a single zstd frame compressed with the
+//!   payload of `base_id` (an object of the same kind) referenced as a
+//!   raw-content prefix, i.e. `ZSTD_CCtx_refPrefix` / `zstd --patch-from`.
+//!
+//! A fetch response may end with an *abort record*, `0xFF varint(len)
+//! Error`, in place of the end record and trailer, if the client listed the
+//! `abort-record` capability. Only [`PackDecoder::with_abort_records`]
+//! accepts it.
+//!
+//! [`PackReader`] reads a complete in-memory pack; [`PackDecoder`] decodes a
+//! pack incrementally as its bytes arrive.
+
+use bytes::Bytes;
+use prost::Message as _;
+use thiserror::Error;
+use zstd::zstd_safe;
+
+use crate::ids::ObjectKind;
+use crate::ids::short_hex;
+use crate::pb;
+use crate::varint;
+
+pub const MAGIC: &[u8; 4] = b"SHPK";
+pub const VERSION: u8 = 1;
+pub const HEADER_LEN: usize = 8;
+pub const CHECKSUM_LEN: usize = 32;
+const END_MARKER: u8 = 0;
+/// Starts an abort record (fetch responses with the `abort-record`
+/// capability only).
+pub const ABORT_MARKER: u8 = 0xff;
+/// Largest `Error` message an abort record may carry.
+const MAX_ABORT_LEN: u64 = 1 << 20;
+
+/// Default zstd level for newly encoded frames.
+pub const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
+/// Payloads smaller than this are always sent raw.
+pub const MIN_COMPRESS_SIZE: usize = 64;
+/// Largest window (log2) a delta frame may use. Receivers MUST support it.
+pub const MAX_WINDOW_LOG: u32 = 27;
+/// Delta compression is only attempted if base + payload fit in the window.
+pub const MAX_DELTA_INPUT: usize = 1 << MAX_WINDOW_LOG;
+/// Deltas of payloads up to this size are also compared with plain zstd.
+/// For larger payloads the base ID a delta frame carries is negligible.
+const DELTA_COMPARE_MAX: usize = 4096;
+
+/// How a frame's `data` encodes the object payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Encoding {
+    Raw = 0,
+    Zstd = 1,
+    ZstdDelta = 2,
+}
+
+impl Encoding {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Raw),
+            1 => Some(Self::Zstd),
+            2 => Some(Self::ZstdDelta),
+            _ => None,
+        }
+    }
+
+    pub fn from_u32(value: u32) -> Option<Self> {
+        u8::try_from(value).ok().and_then(Self::from_u8)
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum PackError {
+    #[error("not a Shelter pack (bad magic)")]
+    BadMagic,
+    #[error("unsupported pack version {0}")]
+    UnsupportedVersion(u8),
+    #[error("pack is truncated")]
+    Truncated,
+    #[error("malformed pack: {0}")]
+    Malformed(String),
+    #[error("pack checksum mismatch")]
+    ChecksumMismatch,
+    #[error("pack declares {declared} objects but contains {actual}")]
+    CountMismatch { declared: u64, actual: u64 },
+    #[error("{kind} {id} is too large ({size} bytes, limit {limit})")]
+    TooLarge {
+        kind: ObjectKind,
+        id: String,
+        size: u64,
+        limit: u64,
+    },
+    #[error("failed to decode {kind} {id}: {message}")]
+    Decode {
+        kind: ObjectKind,
+        id: String,
+        message: String,
+    },
+    #[error("compression failed: {0}")]
+    Compress(String),
+    #[error("the sender aborted the pack: {message} (error `{code}`)")]
+    Aborted { code: String, message: String },
+}
+
+/// A borrowed view of one object frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame<'a> {
+    pub kind: ObjectKind,
+    pub encoding: Encoding,
+    pub id: &'a [u8],
+    /// Delta base; present iff `encoding == ZstdDelta`.
+    pub base: Option<&'a [u8]>,
+    /// Size of the decoded payload.
+    pub size: u64,
+    pub data: &'a [u8],
+}
+
+/// A record in the frame sequence.
+#[derive(Clone, Debug)]
+pub enum Record<'a> {
+    Object(Frame<'a>),
+    End { object_count: u64 },
+}
+
+impl<'a> Frame<'a> {
+    /// Appends the encoded frame to `out`.
+    pub fn write_to(&self, out: &mut Vec<u8>) {
+        debug_assert_eq!(self.base.is_some(), self.encoding == Encoding::ZstdDelta);
+        out.push(self.kind as u8);
+        out.push(self.encoding as u8);
+        write_bytes(self.id, out);
+        if let Some(base) = self.base {
+            write_bytes(base, out);
+        }
+        varint::encode(self.size, out);
+        write_bytes(self.data, out);
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        let bytes_len = |b: &[u8]| varint::encoded_len(b.len() as u64) + b.len();
+        2 + bytes_len(self.id)
+            + self.base.map_or(0, bytes_len)
+            + varint::encoded_len(self.size)
+            + bytes_len(self.data)
+    }
+
+    /// Decodes this frame's payload. `base_payload` must be the payload of
+    /// `self.base` for delta frames.
+    pub fn decode(&self, base_payload: Option<&[u8]>, max_size: u64) -> Result<Vec<u8>, PackError> {
+        decode_payload(
+            self.kind,
+            self.id,
+            self.encoding,
+            self.data,
+            self.size,
+            base_payload,
+            max_size,
+        )
+    }
+}
+
+/// Parses one record from the start of `buf`. Returns the record and the
+/// number of bytes it occupies.
+pub fn parse_record(buf: &[u8]) -> Result<(Record<'_>, usize), PackError> {
+    let mut cursor = Cursor { buf, pos: 0 };
+    let kind_byte = cursor.byte()?;
+    if kind_byte == END_MARKER {
+        let object_count = cursor.varint()?;
+        return Ok((Record::End { object_count }, cursor.pos));
+    }
+    let kind = ObjectKind::from_u8(kind_byte)
+        .ok_or_else(|| PackError::Malformed(format!("unknown object kind {kind_byte}")))?;
+    let encoding_byte = cursor.byte()?;
+    let encoding = Encoding::from_u8(encoding_byte)
+        .ok_or_else(|| PackError::Malformed(format!("unknown encoding {encoding_byte}")))?;
+    let id = cursor.bytes()?;
+    if id.is_empty() {
+        return Err(PackError::Malformed("empty object id".into()));
+    }
+    let base = if encoding == Encoding::ZstdDelta {
+        let base = cursor.bytes()?;
+        if base.is_empty() || base == id {
+            return Err(PackError::Malformed(format!(
+                "invalid delta base for {kind} {}",
+                short_hex(id)
+            )));
+        }
+        Some(base)
+    } else {
+        None
+    };
+    let size = cursor.varint()?;
+    let data = cursor.bytes()?;
+    if encoding == Encoding::Raw && data.len() as u64 != size {
+        return Err(PackError::Malformed(format!(
+            "raw {kind} {} has size {size} but {} bytes of data",
+            short_hex(id),
+            data.len()
+        )));
+    }
+    let frame = Frame {
+        kind,
+        encoding,
+        id,
+        base,
+        size,
+        data,
+    };
+    Ok((Record::Object(frame), cursor.pos))
+}
+
+/// Parses a buffer that contains exactly one frame (e.g. a range read from a
+/// stored pack).
+pub fn parse_single_frame(buf: &[u8]) -> Result<Frame<'_>, PackError> {
+    match parse_record(buf)? {
+        (Record::Object(frame), len) if len == buf.len() => Ok(frame),
+        (Record::Object(_), _) => Err(PackError::Malformed("trailing bytes after frame".into())),
+        (Record::End { .. }, _) => Err(PackError::Malformed("expected frame, got end".into())),
+    }
+}
+
+fn write_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    varint::encode(bytes.len() as u64, out);
+    out.extend_from_slice(bytes);
+}
+
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn byte(&mut self) -> Result<u8, PackError> {
+        let byte = *self.buf.get(self.pos).ok_or(PackError::Truncated)?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn varint(&mut self) -> Result<u64, PackError> {
+        let rest = &self.buf[self.pos..];
+        match varint::decode(rest) {
+            Some((value, len)) => {
+                self.pos += len;
+                Ok(value)
+            }
+            None if rest.len() < varint::MAX_LEN && rest.iter().all(|b| b & 0x80 != 0) => {
+                Err(PackError::Truncated)
+            }
+            None => Err(PackError::Malformed("invalid varint".into())),
+        }
+    }
+
+    fn bytes(&mut self) -> Result<&'a [u8], PackError> {
+        let len = self.varint()?;
+        let len = usize::try_from(len).map_err(|_| PackError::Truncated)?;
+        let end = self.pos.checked_add(len).ok_or(PackError::Truncated)?;
+        let bytes = self.buf.get(self.pos..end).ok_or(PackError::Truncated)?;
+        self.pos = end;
+        Ok(bytes)
+    }
+}
+
+/// Incrementally builds a pack.
+///
+/// Frames are buffered; [`PackWriter::take_buffered`] drains the buffer so
+/// that the pack can be streamed while it is being produced.
+pub struct PackWriter {
+    buf: Vec<u8>,
+    hasher: blake3::Hasher,
+    object_count: u64,
+}
+
+impl Default for PackWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PackWriter {
+    pub fn new() -> Self {
+        let mut buf = Vec::with_capacity(64 * 1024);
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&[VERSION, 0, 0, 0]);
+        Self {
+            buf,
+            hasher: blake3::Hasher::new(),
+            object_count: 0,
+        }
+    }
+
+    pub fn push_frame(&mut self, frame: &Frame<'_>) {
+        frame.write_to(&mut self.buf);
+        self.object_count += 1;
+    }
+
+    /// Appends an already-encoded frame (e.g. copied out of a stored pack).
+    /// The caller is responsible for `bytes` containing exactly one valid
+    /// frame.
+    pub fn push_encoded_frame(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+        self.object_count += 1;
+    }
+
+    /// Encodes `payload` (choosing raw, zstd or zstd-delta) and appends it.
+    pub fn push_object(
+        &mut self,
+        kind: ObjectKind,
+        id: &[u8],
+        payload: &[u8],
+        base: Option<(&[u8], &[u8])>,
+        level: i32,
+    ) -> Result<(), PackError> {
+        let encoded = encode_payload(payload, base, level)?;
+        let frame = Frame {
+            kind,
+            encoding: encoded.encoding,
+            id,
+            base: match encoded.encoding {
+                Encoding::ZstdDelta => base.map(|(base_id, _)| base_id),
+                _ => None,
+            },
+            size: payload.len() as u64,
+            data: &encoded.data,
+        };
+        self.push_frame(&frame);
+        Ok(())
+    }
+
+    pub fn object_count(&self) -> u64 {
+        self.object_count
+    }
+
+    /// Number of bytes buffered but not yet taken.
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Returns (and hashes) the buffered bytes.
+    pub fn take_buffered(&mut self) -> Vec<u8> {
+        self.hasher.update(&self.buf);
+        std::mem::take(&mut self.buf)
+    }
+
+    /// Writes the end record and the trailer (pack checksum). Returns the
+    /// remaining bytes and the checksum.
+    pub fn finish(mut self) -> (Vec<u8>, [u8; CHECKSUM_LEN]) {
+        self.buf.push(END_MARKER);
+        varint::encode(self.object_count, &mut self.buf);
+        self.hasher.update(&self.buf);
+        let checksum: [u8; CHECKSUM_LEN] = self.hasher.finalize().into();
+        self.buf.extend_from_slice(&checksum);
+        (self.buf, checksum)
+    }
+
+    /// Convenience for non-streaming use: returns the complete pack.
+    pub fn finish_to_vec(mut self) -> (Vec<u8>, [u8; CHECKSUM_LEN]) {
+        let mut out = self.take_buffered();
+        let (rest, checksum) = self.finish();
+        out.extend_from_slice(&rest);
+        (out, checksum)
+    }
+}
+
+/// Reads a complete, in-memory pack.
+pub struct PackReader<'a> {
+    data: &'a [u8],
+    body_end: usize,
+    pos: usize,
+    seen: u64,
+    done: bool,
+    checksum: [u8; CHECKSUM_LEN],
+}
+
+/// A frame together with its location inside the pack.
+#[derive(Clone, Debug)]
+pub struct LocatedFrame<'a> {
+    pub offset: usize,
+    pub len: usize,
+    pub frame: Frame<'a>,
+}
+
+impl<'a> PackReader<'a> {
+    /// Validates the header and trailer checksum.
+    pub fn new(data: &'a [u8]) -> Result<Self, PackError> {
+        if data.len() < 4 || &data[..4] != MAGIC {
+            return Err(PackError::BadMagic);
+        }
+        if data.len() < HEADER_LEN + 2 + CHECKSUM_LEN {
+            return Err(PackError::Truncated);
+        }
+        check_header(&data[..HEADER_LEN])?;
+        let body_end = data.len() - CHECKSUM_LEN;
+        let checksum: [u8; CHECKSUM_LEN] = data[body_end..].try_into().unwrap();
+        if blake3::hash(&data[..body_end]).as_bytes() != &checksum {
+            return Err(PackError::ChecksumMismatch);
+        }
+        Ok(Self {
+            data,
+            body_end,
+            pos: HEADER_LEN,
+            seen: 0,
+            done: false,
+            checksum,
+        })
+    }
+
+    pub fn checksum(&self) -> [u8; CHECKSUM_LEN] {
+        self.checksum
+    }
+
+    /// Returns the next frame, or `None` after the end record (whose object
+    /// count has then been verified).
+    pub fn next_frame(&mut self) -> Result<Option<LocatedFrame<'a>>, PackError> {
+        if self.done {
+            return Ok(None);
+        }
+        let offset = self.pos;
+        let (record, len) = parse_record(&self.data[offset..self.body_end])?;
+        self.pos += len;
+        match record {
+            Record::Object(frame) => {
+                self.seen += 1;
+                Ok(Some(LocatedFrame { offset, len, frame }))
+            }
+            Record::End { object_count } => {
+                self.done = true;
+                if self.pos != self.body_end {
+                    return Err(PackError::Malformed("data after end record".into()));
+                }
+                if object_count != self.seen {
+                    return Err(PackError::CountMismatch {
+                        declared: object_count,
+                        actual: self.seen,
+                    });
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Validates the 8-byte pack header.
+fn check_header(header: &[u8]) -> Result<(), PackError> {
+    if &header[..4] != MAGIC {
+        return Err(PackError::BadMagic);
+    }
+    if header[4] != VERSION {
+        return Err(PackError::UnsupportedVersion(header[4]));
+    }
+    if header[5] != 0 {
+        // No flags are defined in version 1; a flag means a feature this
+        // reader doesn't understand.
+        return Err(PackError::Malformed(format!(
+            "unknown pack flags {:#04x}",
+            header[5]
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecoderState {
+    Header,
+    Frames,
+    Trailer,
+    Finished,
+}
+
+/// Decodes a pack incrementally, e.g. while it is being downloaded.
+///
+/// Feed received bytes with [`PackDecoder::push`] and drain complete frames
+/// with [`PackDecoder::next_frame`] until it returns `None`. The object count
+/// and the pack checksum are verified when the end record and trailer
+/// arrive; [`PackDecoder::finish`] reports a pack that ended early.
+pub struct PackDecoder {
+    buf: Vec<u8>,
+    pos: usize,
+    state: DecoderState,
+    hasher: blake3::Hasher,
+    seen: u64,
+    checksum: [u8; CHECKSUM_LEN],
+    accept_abort: bool,
+}
+
+impl Default for PackDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PackDecoder {
+    /// Buffered bytes that have been consumed are released once they exceed
+    /// this size (and half the buffer).
+    const COMPACT_THRESHOLD: usize = 64 * 1024;
+
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            pos: 0,
+            state: DecoderState::Header,
+            hasher: blake3::Hasher::new(),
+            seen: 0,
+            checksum: [0; CHECKSUM_LEN],
+            accept_abort: false,
+        }
+    }
+
+    /// A decoder that also accepts an abort record in place of the end
+    /// record, reported as [`PackError::Aborted`].
+    pub fn with_abort_records() -> Self {
+        Self {
+            accept_abort: true,
+            ..Self::new()
+        }
+    }
+
+    /// Appends received bytes.
+    pub fn push(&mut self, chunk: &[u8]) {
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos >= Self::COMPACT_THRESHOLD && self.pos * 2 >= self.buf.len() {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        self.buf.extend_from_slice(chunk);
+    }
+
+    /// Returns the next complete frame, or `None` if more data is needed or
+    /// the pack is finished (see [`PackDecoder::is_finished`]).
+    pub fn next_frame(&mut self) -> Result<Option<OwnedFrame>, PackError> {
+        loop {
+            let available = &self.buf[self.pos..];
+            match self.state {
+                DecoderState::Header => {
+                    let prefix = available.len().min(MAGIC.len());
+                    if available[..prefix] != MAGIC[..prefix] {
+                        return Err(PackError::BadMagic);
+                    }
+                    if available.len() < HEADER_LEN {
+                        return Ok(None);
+                    }
+                    check_header(&available[..HEADER_LEN])?;
+                    self.hasher.update(&available[..HEADER_LEN]);
+                    self.pos += HEADER_LEN;
+                    self.state = DecoderState::Frames;
+                }
+                DecoderState::Frames => {
+                    if self.accept_abort && available.first() == Some(&ABORT_MARKER) {
+                        return match parse_abort(&available[1..])? {
+                            Some(err) => Err(err),
+                            None => Ok(None),
+                        };
+                    }
+                    let (record, len) = match parse_record(available) {
+                        Ok(parsed) => parsed,
+                        Err(PackError::Truncated) => return Ok(None),
+                        Err(err) => return Err(err),
+                    };
+                    match record {
+                        Record::Object(frame) => {
+                            let frame = OwnedFrame::from(&frame);
+                            self.hasher.update(&available[..len]);
+                            self.pos += len;
+                            self.seen += 1;
+                            return Ok(Some(frame));
+                        }
+                        Record::End { object_count } => {
+                            if object_count != self.seen {
+                                return Err(PackError::CountMismatch {
+                                    declared: object_count,
+                                    actual: self.seen,
+                                });
+                            }
+                            self.hasher.update(&available[..len]);
+                            self.pos += len;
+                            self.state = DecoderState::Trailer;
+                        }
+                    }
+                }
+                DecoderState::Trailer => {
+                    if available.len() < CHECKSUM_LEN {
+                        return Ok(None);
+                    }
+                    let checksum: [u8; CHECKSUM_LEN] = self.hasher.finalize().into();
+                    if available[..CHECKSUM_LEN] != checksum {
+                        return Err(PackError::ChecksumMismatch);
+                    }
+                    self.checksum = checksum;
+                    self.pos += CHECKSUM_LEN;
+                    self.state = DecoderState::Finished;
+                }
+                DecoderState::Finished => {
+                    if !available.is_empty() {
+                        return Err(PackError::Malformed("data after pack trailer".into()));
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    /// True once the end record and a valid trailer have been consumed.
+    pub fn is_finished(&self) -> bool {
+        self.state == DecoderState::Finished
+    }
+
+    /// Returns the pack checksum (hex) and object count. Fails if the pack
+    /// is incomplete or followed by extra data; call after
+    /// [`PackDecoder::next_frame`] returned `None`.
+    pub fn finish(self) -> Result<(String, u64), PackError> {
+        if self.state != DecoderState::Finished {
+            return Err(PackError::Truncated);
+        }
+        if self.pos != self.buf.len() {
+            return Err(PackError::Malformed("data after pack trailer".into()));
+        }
+        Ok((hex::encode(self.checksum), self.seen))
+    }
+}
+
+/// Parses the body of an abort record (after the marker byte). Returns
+/// `None` if it is incomplete.
+fn parse_abort(buf: &[u8]) -> Result<Option<PackError>, PackError> {
+    let (len, prefix) = match varint::decode(buf) {
+        Some(decoded) => decoded,
+        None if buf.len() < varint::MAX_LEN && buf.iter().all(|b| b & 0x80 != 0) => {
+            return Ok(None);
+        }
+        None => return Err(PackError::Malformed("invalid varint".into())),
+    };
+    if len > MAX_ABORT_LEN {
+        return Err(PackError::Malformed(format!("{len}-byte abort record")));
+    }
+    let Some(body) = buf.get(prefix..prefix + len as usize) else {
+        return Ok(None);
+    };
+    let error = pb::Error::decode(body)
+        .map_err(|err| PackError::Malformed(format!("malformed abort record: {err}")))?;
+    Ok(Some(PackError::Aborted {
+        code: error.code,
+        message: error.message,
+    }))
+}
+
+/// Encodes an abort record carrying `code` and `message`.
+pub fn abort_record(code: &str, message: &str) -> Vec<u8> {
+    let error = pb::Error {
+        code: code.to_owned(),
+        message: message.to_owned(),
+    };
+    let mut out = vec![ABORT_MARKER];
+    varint::encode(error.encoded_len() as u64, &mut out);
+    error.encode(&mut out).expect("a Vec grows to fit the message");
+    out
+}
+
+/// The result of [`encode_payload`].
+pub struct EncodedPayload {
+    pub encoding: Encoding,
+    pub data: Vec<u8>,
+}
+
+/// Picks the cheapest encoding for `payload`: a zstd delta against `base`
+/// (its ID and payload) when one is given and the inputs fit the delta
+/// window, otherwise plain zstd, and raw if compression does not help. A
+/// delta frame also carries the base ID, which counts against small deltas.
+pub fn encode_payload(
+    payload: &[u8],
+    base: Option<(&[u8], &[u8])>,
+    level: i32,
+) -> Result<EncodedPayload, PackError> {
+    if payload.len() < MIN_COMPRESS_SIZE {
+        return Ok(EncodedPayload {
+            encoding: Encoding::Raw,
+            data: payload.to_vec(),
+        });
+    }
+    let mut delta = None;
+    if let Some((base_id, base_payload)) = base
+        && !base_payload.is_empty()
+        && base_payload.len() + payload.len() <= MAX_DELTA_INPUT
+    {
+        let data = compress_delta(payload, base_payload, level)?;
+        if data.len() < payload.len() {
+            if payload.len() > DELTA_COMPARE_MAX {
+                return Ok(EncodedPayload {
+                    encoding: Encoding::ZstdDelta,
+                    data,
+                });
+            }
+            let cost = data.len() + varint::encoded_len(base_id.len() as u64) + base_id.len();
+            delta = Some((data, cost));
+        }
+    }
+    let data =
+        zstd::bulk::compress(payload, level).map_err(|err| PackError::Compress(err.to_string()))?;
+    if let Some((delta, cost)) = delta
+        && cost < data.len().min(payload.len())
+    {
+        Ok(EncodedPayload {
+            encoding: Encoding::ZstdDelta,
+            data: delta,
+        })
+    } else if data.len() < payload.len() {
+        Ok(EncodedPayload {
+            encoding: Encoding::Zstd,
+            data,
+        })
+    } else {
+        Ok(EncodedPayload {
+            encoding: Encoding::Raw,
+            data: payload.to_vec(),
+        })
+    }
+}
+
+fn window_log_for(len: usize) -> u32 {
+    let bits = usize::BITS - len.saturating_sub(1).leading_zeros();
+    bits.clamp(10, MAX_WINDOW_LOG)
+}
+
+fn zstd_err(code: usize) -> String {
+    zstd_safe::get_error_name(code).to_owned()
+}
+
+/// Compresses `payload` using `base` as a raw-content prefix dictionary.
+pub fn compress_delta(payload: &[u8], base: &[u8], level: i32) -> Result<Vec<u8>, PackError> {
+    let mut cctx = zstd_safe::CCtx::create();
+    let err = |code| PackError::Compress(zstd_err(code));
+    cctx.set_parameter(zstd_safe::CParameter::CompressionLevel(level))
+        .map_err(err)?;
+    cctx.set_parameter(zstd_safe::CParameter::WindowLog(window_log_for(
+        base.len() + payload.len(),
+    )))
+    .map_err(err)?;
+    cctx.set_parameter(zstd_safe::CParameter::ChecksumFlag(true))
+        .map_err(err)?;
+    cctx.ref_prefix(base).map_err(err)?;
+    let mut out = Vec::with_capacity(zstd_safe::compress_bound(payload.len()));
+    cctx.compress2(&mut out, payload).map_err(err)?;
+    Ok(out)
+}
+
+/// Decodes a frame payload.
+pub fn decode_payload(
+    kind: ObjectKind,
+    id: &[u8],
+    encoding: Encoding,
+    data: &[u8],
+    size: u64,
+    base_payload: Option<&[u8]>,
+    max_size: u64,
+) -> Result<Vec<u8>, PackError> {
+    if size > max_size {
+        return Err(PackError::TooLarge {
+            kind,
+            id: short_hex(id),
+            size,
+            limit: max_size,
+        });
+    }
+    let decode_err = |message: String| PackError::Decode {
+        kind,
+        id: short_hex(id),
+        message,
+    };
+    let size = size as usize;
+    let out = match encoding {
+        Encoding::Raw => data.to_vec(),
+        Encoding::Zstd => decompress(data, size, None).map_err(decode_err)?,
+        Encoding::ZstdDelta => {
+            let base = base_payload.ok_or_else(|| decode_err("missing delta base".into()))?;
+            decompress(data, size, Some(base)).map_err(decode_err)?
+        }
+    };
+    if out.len() != size {
+        return Err(decode_err(format!(
+            "decoded {} bytes, frame declares {size}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+/// Decompresses exactly one zstd frame of at most `size` bytes, with a
+/// window of at most 2^[`MAX_WINDOW_LOG`] and an optional raw-content
+/// prefix.
+///
+/// zstd applies the window limit only to streaming decompression, so this
+/// uses `ZSTD_decompressStream` even though the whole frame is in memory.
+fn decompress(data: &[u8], size: usize, prefix: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    // Skippable frames carry no content: magic 0x184D2A50..=0x184D2A5F.
+    if data.len() >= 4 && data[0] & 0xf0 == 0x50 && data[1..4] == [0x2a, 0x4d, 0x18] {
+        return Err("data is a skippable zstd frame".into());
+    }
+    let frame_len = zstd_safe::find_frame_compressed_size(data).map_err(zstd_err)?;
+    if frame_len != data.len() {
+        return Err("data is not exactly one zstd frame".into());
+    }
+    let mut dctx = zstd_safe::DCtx::create();
+    dctx.set_parameter(zstd_safe::DParameter::WindowLogMax(MAX_WINDOW_LOG))
+        .map_err(zstd_err)?;
+    if let Some(prefix) = prefix {
+        dctx.ref_prefix(prefix).map_err(zstd_err)?;
+    }
+    let mut out = Vec::with_capacity(size);
+    let mut input = zstd_safe::InBuffer::around(data);
+    let mut output = zstd_safe::OutBuffer::around(&mut out);
+    loop {
+        let before = (input.pos(), output.pos());
+        if dctx
+            .decompress_stream(&mut output, &mut input)
+            .map_err(zstd_err)?
+            == 0
+        {
+            break;
+        }
+        if (input.pos(), output.pos()) == before {
+            return Err(if output.pos() >= size {
+                "decoded more than the declared size".into()
+            } else {
+                "truncated zstd frame".into()
+            });
+        }
+    }
+    drop(output);
+    Ok(out)
+}
+
+/// An owned copy of a frame, for callers that need to keep frames around.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedFrame {
+    pub kind: ObjectKind,
+    pub encoding: Encoding,
+    pub id: Bytes,
+    pub base: Option<Bytes>,
+    pub size: u64,
+    pub data: Bytes,
+}
+
+impl From<&Frame<'_>> for OwnedFrame {
+    fn from(frame: &Frame<'_>) -> Self {
+        Self {
+            kind: frame.kind,
+            encoding: frame.encoding,
+            id: Bytes::copy_from_slice(frame.id),
+            base: frame.base.map(Bytes::copy_from_slice),
+            size: frame.size,
+            data: Bytes::copy_from_slice(frame.data),
+        }
+    }
+}
+
+impl OwnedFrame {
+    pub fn as_frame(&self) -> Frame<'_> {
+        Frame {
+            kind: self.kind,
+            encoding: self.encoding,
+            id: &self.id,
+            base: self.base.as_deref(),
+            size: self.size,
+            data: &self.data,
+        }
+    }
+
+    /// Decodes this frame's payload; see [`Frame::decode`].
+    pub fn decode(&self, base_payload: Option<&[u8]>, max_size: u64) -> Result<Vec<u8>, PackError> {
+        self.as_frame().decode(base_payload, max_size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(n: usize, seed: u8) -> Vec<u8> {
+        (0..n)
+            .map(|i| b"abcdefghij klmnopqrstuvwxyz\n"[(i * 7 + seed as usize) % 28])
+            .collect()
+    }
+
+    #[test]
+    fn pack_roundtrip() {
+        let small = b"hi".to_vec();
+        let big = text(10_000, 1);
+        let mut edited = big.clone();
+        edited[5_000..5_010].copy_from_slice(b"0123456789");
+
+        let mut writer = PackWriter::new();
+        writer
+            .push_object(ObjectKind::File, &[1; 20], &small, None, 3)
+            .unwrap();
+        writer
+            .push_object(ObjectKind::File, &[2; 20], &big, None, 3)
+            .unwrap();
+        writer
+            .push_object(
+                ObjectKind::File,
+                &[3; 20],
+                &edited,
+                Some((&[2; 20], &big)),
+                3,
+            )
+            .unwrap();
+        let (pack, checksum) = writer.finish_to_vec();
+
+        let mut reader = PackReader::new(&pack).unwrap();
+        assert_eq!(reader.checksum(), checksum);
+        let f1 = reader.next_frame().unwrap().unwrap().frame;
+        assert_eq!(f1.encoding, Encoding::Raw);
+        assert_eq!(f1.decode(None, u64::MAX).unwrap(), small);
+        let f2 = reader.next_frame().unwrap().unwrap().frame;
+        assert_eq!(f2.encoding, Encoding::Zstd);
+        let f2_payload = f2.decode(None, u64::MAX).unwrap();
+        assert_eq!(f2_payload, big);
+        let f3 = reader.next_frame().unwrap().unwrap().frame;
+        assert_eq!(f3.encoding, Encoding::ZstdDelta);
+        assert_eq!(f3.base, Some(&[2u8; 20][..]));
+        assert!(f3.data.len() < 100, "delta is {} bytes", f3.data.len());
+        assert_eq!(f3.decode(Some(&f2_payload), u64::MAX).unwrap(), edited);
+        assert!(reader.next_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn streaming_writer_matches_buffered() {
+        let payload = text(5_000, 3);
+        let mut a = PackWriter::new();
+        let mut b = PackWriter::new();
+        let mut streamed = Vec::new();
+        for i in 0..10u8 {
+            a.push_object(ObjectKind::File, &[i; 20], &payload, None, 3)
+                .unwrap();
+            b.push_object(ObjectKind::File, &[i; 20], &payload, None, 3)
+                .unwrap();
+            streamed.extend(b.take_buffered());
+        }
+        let (whole, sum_a) = a.finish_to_vec();
+        let (rest, sum_b) = b.finish();
+        streamed.extend(rest);
+        assert_eq!(whole, streamed);
+        assert_eq!(sum_a, sum_b);
+    }
+
+    #[test]
+    fn detects_corruption() {
+        let mut writer = PackWriter::new();
+        writer
+            .push_object(ObjectKind::Tree, &[9; 20], &text(1_000, 0), None, 3)
+            .unwrap();
+        let (mut pack, _) = writer.finish_to_vec();
+        pack[20] ^= 0xff;
+        assert!(matches!(
+            PackReader::new(&pack),
+            Err(PackError::ChecksumMismatch)
+        ));
+        assert!(matches!(
+            PackReader::new(b"GIT!xxxx"),
+            Err(PackError::BadMagic)
+        ));
+    }
+
+    #[test]
+    fn delta_with_wrong_base_fails() {
+        let base = text(4_000, 1);
+        let other = text(4_000, 2);
+        let mut target = base.clone();
+        target.extend_from_slice(b"appended line\n");
+        let delta = compress_delta(&target, &base, 3).unwrap();
+        let result = decode_payload(
+            ObjectKind::File,
+            &[1; 20],
+            Encoding::ZstdDelta,
+            &delta,
+            target.len() as u64,
+            Some(&other),
+            u64::MAX,
+        );
+        assert!(result.is_err() || result.unwrap() != target);
+    }
+
+    #[test]
+    fn size_limit_is_enforced() {
+        let err = decode_payload(
+            ObjectKind::File,
+            &[1; 20],
+            Encoding::Raw,
+            b"abc",
+            3,
+            None,
+            2,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PackError::TooLarge { .. }));
+    }
+
+    /// A fixed pack. If this test fails, the wire format changed.
+    #[test]
+    fn golden_pack() {
+        let mut writer = PackWriter::new();
+        writer.push_frame(&Frame {
+            kind: ObjectKind::Symlink,
+            encoding: Encoding::Raw,
+            id: &[0xab; 20],
+            base: None,
+            size: 9,
+            data: b"README.md",
+        });
+        let (pack, checksum) = writer.finish_to_vec();
+        let body = "5348504b01000000\
+                    0400\
+                    14abababababababababababababababababababab\
+                    09\
+                    09524541444d452e6d64\
+                    0001";
+        assert_eq!(
+            hex::encode(&pack[..pack.len() - CHECKSUM_LEN]),
+            body.replace(' ', "")
+        );
+        assert_eq!(
+            hex::encode(checksum),
+            "7df827e726d9cad722b3abb24f949ec24e674d41031f3153e83adf38a5317283"
+        );
+        assert_eq!(&pack[pack.len() - CHECKSUM_LEN..], &checksum);
+    }
+
+    #[test]
+    fn single_frame_parse() {
+        let frame = Frame {
+            kind: ObjectKind::Symlink,
+            encoding: Encoding::Raw,
+            id: &[7; 20],
+            base: None,
+            size: 3,
+            data: b"a/b",
+        };
+        let mut buf = Vec::new();
+        frame.write_to(&mut buf);
+        assert_eq!(buf.len(), frame.encoded_len());
+        assert_eq!(parse_single_frame(&buf).unwrap(), frame);
+    }
+
+    fn sample_pack() -> Vec<u8> {
+        let big = text(10_000, 1);
+        let mut edited = big.clone();
+        edited[5_000..5_010].copy_from_slice(b"0123456789");
+        let mut writer = PackWriter::new();
+        writer
+            .push_object(ObjectKind::File, &[1; 20], b"hi", None, 3)
+            .unwrap();
+        writer
+            .push_object(ObjectKind::Tree, &[2; 20], &big, None, 3)
+            .unwrap();
+        writer
+            .push_object(
+                ObjectKind::Tree,
+                &[3; 20],
+                &edited,
+                Some((&[2; 20], &big)),
+                3,
+            )
+            .unwrap();
+        writer
+            .push_object(ObjectKind::Commit, &[4; 20], &[], None, 3)
+            .unwrap();
+        writer.finish_to_vec().0
+    }
+
+    fn reader_frames(pack: &[u8]) -> Vec<OwnedFrame> {
+        let mut reader = PackReader::new(pack).unwrap();
+        let mut frames = Vec::new();
+        while let Some(located) = reader.next_frame().unwrap() {
+            frames.push(OwnedFrame::from(&located.frame));
+        }
+        frames
+    }
+
+    /// Feeds `pack` in chunks of `chunk` bytes and drains frames after each.
+    fn decode_in_chunks(
+        pack: &[u8],
+        chunk: usize,
+    ) -> Result<(Vec<OwnedFrame>, String, u64), PackError> {
+        let mut decoder = PackDecoder::new();
+        let mut frames = Vec::new();
+        for piece in pack.chunks(chunk) {
+            decoder.push(piece);
+            while let Some(frame) = decoder.next_frame()? {
+                frames.push(frame);
+            }
+        }
+        let (checksum, count) = decoder.finish()?;
+        Ok((frames, checksum, count))
+    }
+
+    #[test]
+    fn decoder_matches_reader() {
+        let pack = sample_pack();
+        let expected = reader_frames(&pack);
+        let checksum = hex::encode(PackReader::new(&pack).unwrap().checksum());
+        for chunk in [1, 2, 7, 64, 4096, pack.len()] {
+            let (frames, decoded_checksum, count) = decode_in_chunks(&pack, chunk).unwrap();
+            assert_eq!(frames, expected, "chunk size {chunk}");
+            assert_eq!(decoded_checksum, checksum);
+            assert_eq!(count, 4);
+        }
+        let (frames, _, _) = decode_in_chunks(&pack, 1).unwrap();
+        let base = frames[1].decode(None, u64::MAX).unwrap();
+        let edited = frames[2].decode(Some(&base), u64::MAX).unwrap();
+        assert_eq!(edited.len(), 10_000);
+    }
+
+    #[test]
+    fn decoder_reports_finish_state() {
+        let pack = sample_pack();
+        let mut decoder = PackDecoder::default();
+        decoder.push(&pack);
+        let mut count = 0;
+        while decoder.next_frame().unwrap().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 4);
+        assert!(decoder.is_finished());
+        // Further calls keep returning `None`.
+        assert!(decoder.next_frame().unwrap().is_none());
+        assert!(decoder.finish().is_ok());
+    }
+
+    #[test]
+    fn decoder_rejects_truncated_streams() {
+        let pack = sample_pack();
+        for len in 0..pack.len() {
+            let mut decoder = PackDecoder::new();
+            decoder.push(&pack[..len]);
+            while let Some(_frame) = decoder.next_frame().unwrap() {}
+            assert!(!decoder.is_finished(), "{len}");
+            assert!(
+                matches!(decoder.finish(), Err(PackError::Truncated)),
+                "{len}"
+            );
+        }
+    }
+
+    #[test]
+    fn decoder_rejects_bad_streams() {
+        let pack = sample_pack();
+
+        let mut corrupt = pack.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 1;
+        assert!(matches!(
+            decode_in_chunks(&corrupt, 3),
+            Err(PackError::ChecksumMismatch)
+        ));
+
+        let mut trailing = pack.clone();
+        trailing.push(0);
+        assert!(matches!(
+            decode_in_chunks(&trailing, 5),
+            Err(PackError::Malformed(_))
+        ));
+
+        let mut decoder = PackDecoder::new();
+        decoder.push(b"GI");
+        assert!(matches!(decoder.next_frame(), Err(PackError::BadMagic)));
+
+        let mut version = pack.clone();
+        version[4] = 9;
+        assert!(matches!(
+            decode_in_chunks(&version, 1),
+            Err(PackError::UnsupportedVersion(9))
+        ));
+
+        // An end record declaring the wrong count.
+        let mut writer = PackWriter::new();
+        writer
+            .push_object(ObjectKind::File, &[1; 20], b"x", None, 3)
+            .unwrap();
+        let (mut miscounted, _) = writer.finish_to_vec();
+        let count_pos = miscounted.len() - CHECKSUM_LEN - 1;
+        miscounted[count_pos] = 2;
+        assert!(matches!(
+            decode_in_chunks(&miscounted, 1),
+            Err(PackError::CountMismatch {
+                declared: 2,
+                actual: 1
+            })
+        ));
+    }
+}
