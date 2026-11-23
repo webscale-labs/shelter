@@ -4748,6 +4748,7 @@ dependencies = [
  "parking_lot",
  "prost",
  "serde_json",
+ "sha1 0.11.0",
  "sha2 0.11.1",
  "shelter-proto",
  "tempfile",
@@ -4761,6 +4762,7 @@ dependencies = [
  "treat-build",
  "treat-rs",
  "uuid",
+ "zlib-rs",
  "zstd",
 ]
 

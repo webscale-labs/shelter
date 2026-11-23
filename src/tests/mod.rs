@@ -8,6 +8,7 @@
 mod api;
 mod conformance;
 mod crud;
+mod git_http;
 mod prune;
 mod projects;
 
@@ -38,6 +39,7 @@ use crate::server::api::project_get;
 use crate::server::api::project_patch;
 use crate::server::api::project_post;
 use crate::server::api::protobuf_errors;
+use crate::server::git_http::middleware as git_http_middleware;
 use crate::server::project::Limits;
 use crate::server::project::Registry;
 use crate::server::project::STORAGE_VERSION;
@@ -185,6 +187,10 @@ fn router(state: AppState) -> Router {
             ),
         )
         .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(treat::axum::middleware::from_fn_with_state(
+            state.registry.clone(),
+            git_http_middleware,
+        ))
         .layer(treat::axum::middleware::from_fn(protobuf_errors))
         .with_state(state)
 }

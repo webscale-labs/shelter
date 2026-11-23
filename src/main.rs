@@ -16,6 +16,7 @@ use treat::identity::System;
 use treat::live::LiveService;
 
 use crate::server::api;
+use crate::server::git_http;
 use crate::server::project::Limits;
 use crate::server::project::Registry;
 use crate::server::projects;
@@ -218,6 +219,7 @@ async fn serve(storage: Arc<Storage>, args: ServeArgs) -> anyhow::Result<()> {
         .parse()?;
     // SAFETY: setup copies the trusted checkout's published artifact and its fingerprint.
     let artifact = unsafe { treat::Artifact::load(Path::new(&path), fingerprint) }?;
+    let registry = state.registry.clone();
     let (router, app) = App::builder(state)
         .artifact(artifact)
         .workers(NonZeroUsize::MIN)
@@ -226,6 +228,10 @@ async fn serve(storage: Arc<Storage>, args: ServeArgs) -> anyhow::Result<()> {
         .start()
         .await?;
     let router = router
+        .layer(treat::axum::middleware::from_fn_with_state(
+            registry,
+            git_http::middleware,
+        ))
         .layer(treat::axum::middleware::from_fn(api::protobuf_errors))
         .layer(TraceLayer::new_for_http());
     let listener = treat::bind(args.listen)

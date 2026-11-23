@@ -35,6 +35,20 @@ pub struct CloneArgs {
     /// Name of the Shelter remote
     #[arg(long = "remote", default_value = "origin")]
     remote_name: String,
+    /// Colocate the Jujutsu repo with the Git repo
+    ///
+    /// Places `.git` in the workspace root so Git-aware tools (editors, Nix,
+    /// Cargo) can inspect the repository. Shelter remotes stay in
+    /// `.jj/repo/shelter/remotes.toml` and are not written to `.git/config`.
+    ///
+    /// Follows jj's `git.colocate` setting when neither flag is passed.
+    #[arg(long)]
+    colocate: bool,
+    /// Disable colocation of the Jujutsu repo with the Git repo
+    ///
+    /// Keeps the backing Git repository inside `.jj/repo/store/git`.
+    #[arg(long, conflicts_with = "colocate")]
+    no_colocate: bool,
 }
 
 pub async fn cmd_clone(
@@ -51,6 +65,7 @@ pub async fn cmd_clone(
             args.remote_name
         )));
     }
+    let colocate = crate::resolve_colocate(command, args.colocate, args.no_colocate)?;
     let (_, entry) = remotes::discover_project(&args.project)
         .await
         .map_err(user_err)?;
@@ -77,14 +92,25 @@ pub async fn cmd_clone(
     let canonical_wc_path = dunce::canonicalize(&wc_path)
         .map_err(|err| user_error_with_message(format!("Failed to create {destination}"), err))?;
 
-    let result = clone_into(ui, command, &canonical_wc_path, &entry, &args.remote_name).await;
+    let result = clone_into(
+        ui,
+        command,
+        &canonical_wc_path,
+        &entry,
+        &args.remote_name,
+        colocate,
+    )
+    .await;
     let mut workspace_command = match result {
         Ok(workspace_command) => workspace_command,
         Err(err) => {
             let clean_up = || -> std::io::Result<()> {
-                match std::fs::remove_dir_all(canonical_wc_path.join(".jj")) {
-                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
-                    _ => {}
+                let sub_dirs = [Some(".jj"), colocate.then_some(".git")];
+                for &name in sub_dirs.iter().flatten() {
+                    match std::fs::remove_dir_all(canonical_wc_path.join(name)) {
+                        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+                        _ => {}
+                    }
                 }
                 if !wc_path_existed {
                     std::fs::remove_dir(&canonical_wc_path)?;
@@ -140,11 +166,16 @@ async fn clone_into(
     wc_path: &std::path::Path,
     entry: &RemoteEntry,
     remote_name: &str,
+    colocate: bool,
 ) -> Result<WorkspaceCommandHelper, CommandError> {
     let (settings, _) = command.settings_for_new_workspace(ui, wc_path)?;
-    let (workspace, repo) =
-        Workspace::init_internal_git(&settings, wc_path, gix::hash::Kind::Sha1).await?;
+    let (workspace, repo) = if colocate {
+        Workspace::init_colocated_git(&settings, wc_path, gix::hash::Kind::Sha1).await?
+    } else {
+        Workspace::init_internal_git(&settings, wc_path, gix::hash::Kind::Sha1).await?
+    };
     let mut workspace_command = command.for_workable_repo(ui, workspace, repo)?;
+    crate::maybe_add_gitignore(&workspace_command)?;
     remotes::check_object_format(workspace_command.repo().store(), entry).map_err(user_err)?;
     let mut remotes_file = RemotesFile::default();
     remotes_file

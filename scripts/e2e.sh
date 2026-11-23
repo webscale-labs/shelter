@@ -300,6 +300,42 @@ if "$SH" project info scratch 2>/dev/null; then fail "deleted project still exis
 if "$SH" project list local:alice | contains scratch; then fail "deleted project still listed"; fi
 "$SH" remote remove scratch
 
+step "shl init and shl clone honor git.colocate and keep remotes.toml separate from .git/config"
+cd "$TMP"
+# Default jj config has git.colocate = true, so alice and bob are colocated.
+[[ -d "$TMP/alice/.git" ]] || fail "shl init should colocate by default"
+[[ -d "$TMP/bob/.git" ]] || fail "shl clone should colocate by default"
+[[ -f "$TMP/bob/.jj/.gitignore" ]] || fail "colocated shl clone missing .jj/.gitignore"
+[[ -z "$(git -C "$TMP/bob" remote)" ]] || fail "shl clone wrote a remote to .git/config"
+[[ -f "$TMP/bob/.jj/repo/shelter/remotes.toml" ]] || fail "missing remotes.toml"
+[[ -z "$(git -C "$TMP/bob" status --porcelain)" ]] || fail "colocated bob git status not clean"
+[[ "$(git -C "$TMP/bob" rev-parse HEAD)" == "$(cd "$TMP/bob" && commit_id main@origin)" ]] \
+  || fail "colocated bob Git HEAD does not match checked-out main"
+"$SH" clone --no-colocate local:alice/demo bob-nocoloc
+[[ ! -e "$TMP/bob-nocoloc/.git" ]] || fail "shl clone --no-colocate created .git"
+printf '[git]\ncolocate = false\n' > "$TMP/jjconfig-nocoloc.toml"
+JJ_CONFIG="$TMP/jjconfig-nocoloc.toml" "$SH" clone local:alice/demo bob-cfg-false
+[[ ! -e "$TMP/bob-cfg-false/.git" ]] || fail "shl clone did not honor git.colocate = false"
+JJ_CONFIG="$TMP/jjconfig-nocoloc.toml" "$SH" clone --colocate local:alice/demo bob-cfg-override
+[[ -d "$TMP/bob-cfg-override/.git" ]] || fail "shl clone --colocate did not override git.colocate = false"
+
+step "read-only Git Smart HTTP"
+cd "$TMP"
+git clone -q "$BASE/alice/demo.git" git-clone-v2
+[[ "$(git -C git-clone-v2 rev-parse HEAD)" == "$(cd "$TMP/alice" && commit_id main)" ]] \
+  || fail "git clone HEAD mismatch"
+git -C git-clone-v2 fsck --full --strict --quiet
+git -c protocol.version=1 clone -q "$BASE/alice/demo" git-clone-v1
+[[ "$(git -C git-clone-v1 rev-parse HEAD)" == "$(cd "$TMP/alice" && commit_id main)" ]] \
+  || fail "git clone v1 HEAD mismatch"
+git clone -q --depth 1 "$BASE/alice/demo.git" git-clone-shallow
+[[ "$(git -C git-clone-shallow rev-list --count HEAD)" == 1 ]] || fail "git clone --depth 1 is not shallow"
+git -C git-clone-shallow fetch -q --unshallow
+git -C git-clone-shallow fsck --full --strict --quiet
+if git -C git-clone-v2 push origin main 2>/dev/null; then
+  fail "git push over read-only Git HTTP succeeded"
+fi
+
 step "server state survives a restart"
 cd "$TMP/alice"
 stop_server

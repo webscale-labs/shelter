@@ -21,16 +21,27 @@ mod runtime;
 mod servers;
 
 use std::io::Write as _;
+use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use jj_cli::cli_util::CliRunner;
 use jj_cli::cli_util::CommandHelper;
 use jj_cli::cli_util::WorkspaceCommandHelper;
+use jj_cli::cli_util::start_repo_transaction;
 use jj_cli::command_error::CommandError;
 use jj_cli::command_error::cli_error;
 use jj_cli::command_error::user_error;
 use jj_cli::command_error::user_error_with_message;
+use jj_cli::git_util::is_colocated_git_workspace;
+use jj_cli::git_util::load_git_import_options;
+use jj_cli::git_util::print_git_export_stats;
+use jj_cli::git_util::print_git_import_stats_summary;
 use jj_cli::ui::Ui;
+use jj_lib::git;
+use jj_lib::git::GitImportOptions;
+use jj_lib::git::GitSettings;
+use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
 use jj_lib::workspace::Workspace;
 
@@ -54,7 +65,8 @@ fn user_err(err: anyhow::Error) -> CommandError {
 enum ShelterCommand {
     /// Create a new jj repository for use with Shelter
     ///
-    /// The repository uses jj's Git backend (SHA-1, not colocated).
+    /// Uses jj's Git backend (SHA-1) and honors jj's `git.colocate` setting
+    /// (plus `--colocate` / `--no-colocate`).
     Init(InitArgs),
     /// Clone a project from a Shelter server
     Clone(clone::CloneArgs),
@@ -81,6 +93,94 @@ struct InitArgs {
     /// The destination directory
     #[arg(default_value = ".", value_hint = clap::ValueHint::DirPath)]
     destination: PathBuf,
+    /// Colocate the Jujutsu repo with the Git repo
+    ///
+    /// Places `.git` in the workspace root so Git-aware tools (editors, Nix,
+    /// Cargo) can inspect the repository. Shelter remotes stay in
+    /// `.jj/repo/shelter/remotes.toml` and are not written to `.git/config`.
+    ///
+    /// Follows jj's `git.colocate` setting when neither flag is passed.
+    #[arg(long)]
+    colocate: bool,
+    /// Disable colocation of the Jujutsu repo with the Git repo
+    ///
+    /// Keeps the backing Git repository inside `.jj/repo/store/git`.
+    #[arg(long, conflicts_with = "colocate")]
+    no_colocate: bool,
+}
+
+/// Resolves whether a new repository should be colocated with Git, honoring
+/// jj's `git.colocate` setting and `--colocate` / `--no-colocate`.
+pub(crate) fn resolve_colocate(
+    command: &CommandHelper,
+    colocate: bool,
+    no_colocate: bool,
+) -> Result<bool, CommandError> {
+    if command.settings().get_bool("git.colocate")? {
+        Ok(!no_colocate)
+    } else {
+        Ok(colocate)
+    }
+}
+
+/// Writes `.jj/.gitignore` in a colocated workspace so Git (and editors, Nix,
+/// and Cargo) ignores `.jj/`.
+pub(crate) fn maybe_add_gitignore(
+    workspace_command: &WorkspaceCommandHelper,
+) -> Result<(), CommandError> {
+    if workspace_command.working_copy_shared_with_git() {
+        std::fs::write(
+            workspace_command
+                .workspace_root()
+                .join(".jj")
+                .join(".gitignore"),
+            "/*\n",
+        )
+        .map_err(|err| user_error_with_message("Failed to write .jj/.gitignore file", err))
+    } else {
+        Ok(())
+    }
+}
+
+/// Returns `true` if `workspace_root` is a linked Git worktree.
+fn is_linked_git_worktree(workspace_root: &Path) -> bool {
+    let Ok(repo) = gix::open(workspace_root) else {
+        return false;
+    };
+    repo.git_dir() != repo.common_dir()
+}
+
+/// Imports branches and tags from an existing colocated Git repository.
+async fn init_git_refs(
+    ui: &mut Ui,
+    repo: Arc<ReadonlyRepo>,
+    string_args: &[String],
+    workspace: &Workspace,
+    colocated: bool,
+) -> Result<Arc<ReadonlyRepo>, CommandError> {
+    let git_settings = GitSettings::from_settings(repo.settings())?;
+    let remote_settings = repo.settings().remote_settings()?;
+    let import_options = GitImportOptions {
+        abandon_unreachable_commits: false,
+        record_synthetic_predecessors: false,
+        ..load_git_import_options(ui, &git_settings, &remote_settings)?
+    };
+    let mut tx = start_repo_transaction(&repo, workspace.workspace_name(), string_args);
+    let stats = git::import_refs(tx.repo_mut(), &import_options).await?;
+    print_git_import_stats_summary(ui, &stats)?;
+    if !tx.repo().has_changes() {
+        return Ok(repo);
+    }
+    if colocated {
+        let stats = git::export_refs(tx.repo_mut())?;
+        print_git_export_stats(ui, &stats)?;
+    }
+    let repo = tx.commit("import git refs").await?;
+    writeln!(
+        ui.status(),
+        "Done importing changes from the underlying Git repo."
+    )?;
+    Ok(repo)
 }
 
 async fn run_shelter_command(
@@ -105,6 +205,9 @@ async fn cmd_init(
     command: &CommandHelper,
     args: &InitArgs,
 ) -> Result<(), CommandError> {
+    if command.global_args().no_integrate_operation {
+        return Err(cli_error("--no-integrate-operation is not respected"));
+    }
     if command.global_args().ignore_working_copy {
         return Err(cli_error("--ignore-working-copy is not respected"));
     }
@@ -116,8 +219,45 @@ async fn cmd_init(
     let wc_path = jj_lib::file_util::create_or_reuse_dir(&wc_path)
         .and_then(|()| dunce::canonicalize(&wc_path))
         .map_err(|err| user_error_with_message("Failed to create workspace", err))?;
+    let colocate = resolve_colocate(command, args.colocate, args.no_colocate)?;
+    let colocated_git_repo_path = wc_path.join(".git");
     let (settings, _) = command.settings_for_new_workspace(ui, &wc_path)?;
-    Workspace::init_internal_git(&settings, &wc_path, gix::hash::Kind::Sha1).await?;
+    if colocate {
+        if colocated_git_repo_path.exists() {
+            if is_linked_git_worktree(&wc_path) {
+                return Err(
+                    user_error("Cannot create a colocated jj repo inside a Git worktree.").hinted(
+                        "Run `shl init` in the main Git repository instead, or use `jj \
+                         workspace add` to create additional jj workspaces.",
+                    ),
+                );
+            }
+            let (workspace, repo) =
+                Workspace::init_external_git(&settings, &wc_path, &colocated_git_repo_path).await?;
+            let colocated = is_colocated_git_workspace(&workspace);
+            let repo =
+                init_git_refs(ui, repo, command.string_args(), &workspace, colocated).await?;
+            let mut workspace_command = command.for_workable_repo(ui, workspace, repo)?;
+            maybe_add_gitignore(&workspace_command)?;
+            workspace_command.maybe_snapshot(ui).await?;
+        } else {
+            let (workspace, repo) =
+                Workspace::init_colocated_git(&settings, &wc_path, gix::hash::Kind::Sha1).await?;
+            let workspace_command = command.for_workable_repo(ui, workspace, repo)?;
+            maybe_add_gitignore(&workspace_command)?;
+        }
+    } else {
+        if colocated_git_repo_path.exists() {
+            return Err(user_error(
+                "Did not create a jj repo because there is an existing Git repo in this directory.",
+            )
+            .hinted(
+                "To create a repo backed by the existing Git repo, run `shl init --colocate` \
+                 instead.",
+            ));
+        }
+        Workspace::init_internal_git(&settings, &wc_path, gix::hash::Kind::Sha1).await?;
+    }
     writeln!(
         ui.status(),
         r#"Initialized repo in "{}""#,

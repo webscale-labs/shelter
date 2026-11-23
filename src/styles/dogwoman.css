@@ -1,0 +1,1212 @@
+/*
+ * Dogwoman design tokens for Tailwind v4.
+ *
+ * Import after `tailwindcss` and `tw-animate-css` in your main stylesheet.
+ * The light palette comes from the Dogwoman Figma design system.
+ */
+
+@import "@fontsource/inika/400.css";
+@import "@fontsource/inika/700.css";
+@import "@fontsource-variable/roboto-slab/wght.css";
+@import "@fontsource-variable/roboto-mono/wght.css";
+
+:root {
+  color-scheme: light;
+
+  /* Scales */
+  --sand-50: #fdf9f3;
+  --sand-100: #f8eee3;
+  --sand-200: #eeded3;
+  --sand-300: #d7c3b5;
+  --sand-400: #b5a091;
+  --sand-500: #9e8778;
+  --sand-600: #897465;
+  --sand-700: #736053;
+  --sand-800: #605045;
+  --sand-900: #504238;
+  --sand-950: #302720;
+
+  --plum-50: #fff3f7;
+  --plum-100: #ffe5ec;
+  --plum-200: #f8d0dc;
+  --plum-300: #e9b8c7;
+  --plum-400: #c993a4;
+  --plum-500: #b17a8c;
+  --plum-600: #986475;
+  --plum-700: #805564;
+  --plum-800: #694858;
+  --plum-900: #503847;
+  --plum-950: #33232d;
+
+  --persimmon-50: #fff4f0;
+  --persimmon-100: #fce8e0;
+  --persimmon-200: #f3d6ca;
+  --persimmon-300: #e6b4a5;
+  --persimmon-400: #ef8357;
+  --persimmon-500: #d76637;
+  --persimmon-600: #c85c2e;
+  --persimmon-700: #a94620;
+  --persimmon-800: #8a3514;
+  --persimmon-900: #732b0f;
+  --persimmon-950: #471806;
+
+  /* Roles */
+  --background: var(--sand-100);
+  --background-hero: var(--sand-100);
+  --foreground: var(--plum-900);
+
+  --card: var(--sand-100);
+  --card-muted: var(--sand-200);
+  --card-foreground: var(--plum-900);
+  --popover: var(--sand-100);
+  --popover-foreground: var(--plum-900);
+
+  --primary: var(--plum-900);
+  --primary-hover: var(--plum-950);
+  --primary-foreground: var(--sand-100);
+
+  --secondary: var(--sand-200);
+  --secondary-hover: var(--sand-300);
+  --secondary-foreground: var(--plum-900);
+
+  --muted: var(--sand-200);
+  --muted-foreground: var(--plum-600);
+
+  /* Persimmon. Dogwoman's accent is a brand color, not shadcn's neutral hover surface. */
+  --accent: var(--persimmon-700);
+  --accent-hover: var(--persimmon-800);
+  --accent-foreground: var(--sand-100);
+  --accent-subtle: var(--persimmon-200);
+  --flash: var(--persimmon-300); /* tint that marks just-copied text and just-touched rows */
+
+  --destructive: #af3c40;
+  --destructive-hover: #9b3337;
+  --destructive-foreground: var(--sand-100);
+  --success: #428252;
+  --success-foreground: var(--sand-100);
+  --warning: #d18e35;
+  --warning-foreground: var(--plum-900);
+  /* Warning hue darkened to 5.2:1 on sand-100, for warning-toned text. */
+  --warning-text: #8a5a17;
+
+  --border: var(--sand-300);
+  --input: var(--sand-300);
+  --disabled: var(--sand-300);
+  --disabled-foreground: var(--sand-700);
+
+  /* Focus stays in the color family of the control it sits on. */
+  --ring: var(--plum-400);
+  --ring-primary: var(--plum-500);
+  --ring-accent: var(--persimmon-950);
+  --ring-destructive: #70272f;
+  --tooltip-muted-foreground: var(--plum-300);
+
+  /*
+   * Code. Syntax colors stay at 4.5:1 or better on the card and on every diff background below,
+   * including word highlights. The Dogwoman Shiki theme and the markdown editor read them.
+   */
+  --syntax-comment: #6e4959;
+  --syntax-keyword: #8f3a17;
+  --syntax-string: #2b5c3b;
+  --syntax-constant: #962f33;
+  --syntax-function: var(--plum-800);
+  --syntax-type: #704710;
+  --syntax-punctuation: var(--syntax-comment);
+  /* Diff lines, tinted from success and destructive over the card the diff sits on. */
+  --diff-add: color-mix(in oklab, var(--success) 7%, var(--card));
+  --diff-add-word: color-mix(in oklab, var(--success) 25%, var(--card));
+  --diff-remove: color-mix(in oklab, var(--destructive) 6%, var(--card));
+  --diff-remove-word: color-mix(in oklab, var(--destructive) 21%, var(--card));
+  --diff-gutter: color-mix(in oklab, var(--foreground) 4%, var(--card)); /* hunk separators and unchanged gutters */
+  /* Frames conflicted regions. The warning hue darkened to 3.5:1 on sand, enough for a 2px frame. */
+  --conflict: color-mix(in oklab, var(--warning) 50%, var(--warning-text));
+
+  --radius: 7px;
+
+  /* Motion. Exits use fast; enters use base, or slow and slower for large surfaces. */
+  --duration-fast: 100ms;
+  --duration-base: 150ms;
+  --duration-slow: 200ms;
+  --duration-slower: 260ms;
+  --theme-color-properties: color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, stop-color, box-shadow;
+  --theme-color-duration: 0s;
+  /* A negative delay that starts an ease-out fade over --duration-slow halfway through its change. */
+  --theme-change-head-start: calc(var(--duration-slow) * -0.13);
+  /* The head start as an inherited value, for shadow roots that can't match :root[data-theme-changing]. */
+  --theme-color-delay: 0s;
+
+  /* Purpose-specific timings. */
+  --duration-draw: 180ms; /* checkmark strokes */
+  --delay-draw: 75ms; /* lets a fill land before its mark draws */
+  --duration-progress: 500ms;
+  --delay-progress-success: calc(var(--duration-progress) / 2); /* lets a finishing bar mostly fill before it turns green */
+  --duration-progress-hold: 600ms; /* a finished bar stays green this long before it fades away */
+  --delay-progress-hide: calc(var(--delay-progress-success) + var(--duration-progress) + var(--duration-progress-hold));
+  --duration-shake: 320ms;
+  --duration-shimmer: 1.6s;
+  --duration-hold: 1000ms; /* press-and-hold before a destructive confirm fires */
+  --duration-indeterminate: 1.4s; /* one pass of an indeterminate progress segment */
+  --duration-status-pulse: 1.8s; /* one ring of a live status dot */
+  --duration-flash: 700ms; /* tint fading out on copied text and touched file rows */
+  --delay-reveal: 150ms; /* hover intent before a short change ID widens to its full length */
+  --duration-bump: 240ms; /* one pulse of a dialog that refuses to close */
+  --delay-toast-icon: 200ms; /* lets a toast slide most of the way in before its icon animates */
+  --duration-gesture: 420ms; /* one hop, tilt, or shake of a status icon */
+
+  /*
+   * Charts. Series alternate plum and persimmon as they lighten, so neighbours stay apart.
+   * The scale runs light to dark for heatmaps and choropleths.
+   */
+  --chart-1: var(--plum-900);
+  --chart-2: var(--persimmon-600);
+  --chart-3: var(--plum-500);
+  --chart-4: var(--persimmon-400);
+  --chart-5: var(--sand-500);
+
+  --chart-scale-01: var(--sand-200);
+  --chart-scale-02: var(--persimmon-200);
+  --chart-scale-03: var(--persimmon-300);
+  --chart-scale-04: var(--persimmon-500);
+  --chart-scale-05: var(--persimmon-700);
+  --chart-scale-pattern-color: var(--sand-300);
+
+  --chart-background: var(--background);
+  --chart-foreground: var(--plum-600);
+  --chart-foreground-muted: var(--sand-400);
+  --chart-label: var(--muted-foreground);
+  --chart-line-primary: var(--chart-1);
+  --chart-line-secondary: var(--chart-2);
+  --chart-crosshair: var(--plum-400);
+  --chart-grid: var(--sand-300);
+  --chart-brush-border: var(--chart-grid);
+  --chart-tooltip-background: var(--popover);
+  --chart-tooltip-foreground: var(--popover-foreground);
+  --chart-tooltip-muted: var(--muted-foreground);
+  --chart-indicator-color: var(--plum-900);
+  --chart-indicator-secondary-color: var(--sand-100);
+  --chart-marker-background: var(--sand-200);
+  --chart-marker-border: var(--sand-300);
+  --chart-marker-foreground: var(--plum-900);
+  --chart-marker-badge-background: var(--plum-900);
+  --chart-marker-badge-foreground: var(--sand-100);
+  --chart-segment-background: rgb(80 56 71 / 0.05);
+  --chart-segment-line: rgb(80 56 71 / 0.25);
+
+  --legend-foreground: var(--foreground);
+  --legend-muted: var(--muted);
+  --legend-muted-foreground: var(--muted-foreground);
+  --legend-track: var(--secondary-hover);
+
+  --floating-shadow: 0 4px 12px rgb(80 56 71 / 0.1);
+  /* Shelter Figma brand & illustration tokens */
+  --blob: var(--persimmon-200);
+  --kennel: var(--persimmon-300);
+  --kennel-interior: var(--persimmon-200);
+  --kennel-frame: var(--plum-600);
+
+  /* Shelter Figma dimension tokens */
+  --border-hairline: 1px;
+  --border-indicator: 2px;
+  --border-bar: 3px;
+  --border-kennel: 6px;
+  --kennel-shadow: 0 15px 25px rgb(105 72 88 / 0.15);
+}
+
+:root[data-theme="dark"] {
+  --theme-950: #181419;
+  --theme-900: #211a21;
+  --theme-800: #302630;
+  --theme-700: #423342;
+  --theme-600: #5b4858;
+  --theme-500: #7a6475;
+  --theme-400: #a28b9b;
+  --theme-300: #c4b0bd;
+  --theme-200: #e0ced8;
+  --theme-100: #eee2e8;
+  --theme-50: #f7eff3;
+
+  color-scheme: dark;
+
+  --background: var(--theme-950);
+  --background-hero: var(--theme-900);
+  --foreground: var(--sand-100);
+  --card: var(--theme-900);
+  --card-muted: var(--theme-800);
+  --card-foreground: var(--foreground);
+  --popover: var(--theme-900);
+  --popover-foreground: var(--foreground);
+
+  --primary: var(--plum-300);
+  --primary-hover: var(--plum-200);
+  --primary-foreground: var(--theme-950);
+  --secondary: var(--theme-800);
+  --secondary-hover: var(--theme-700);
+  --secondary-foreground: var(--foreground);
+  --muted: var(--theme-800);
+  --muted-foreground: var(--theme-400);
+
+  --accent: var(--persimmon-300);
+  --accent-hover: var(--persimmon-200);
+  --accent-foreground: var(--theme-950);
+  --accent-subtle: color-mix(in oklab, var(--accent) 18%, var(--background));
+  --flash: color-mix(in oklab, var(--accent) 25%, var(--background));
+
+  --destructive: #e58b90;
+  --destructive-hover: #f0a7ab;
+  --destructive-foreground: var(--theme-950);
+  --success: #88bc92;
+  --success-foreground: var(--theme-950);
+  --warning: #dfb36d;
+  --warning-foreground: var(--theme-950);
+  --warning-text: var(--warning);
+
+  --border: var(--theme-700);
+  --input: var(--theme-500);
+  --disabled: var(--theme-800);
+  --disabled-foreground: var(--theme-500);
+  --ring: var(--plum-400);
+  --ring-primary: var(--plum-700);
+  --ring-accent: var(--persimmon-800);
+  --ring-destructive: #70272f;
+  --tooltip-muted-foreground: color-mix(in oklab, var(--primary-foreground) 80%, var(--primary));
+
+  --syntax-comment: var(--theme-300);
+  --syntax-keyword: var(--persimmon-300);
+  --syntax-string: #a3d1ad;
+  --syntax-constant: #f4aca1;
+  --syntax-function: var(--plum-300);
+  --syntax-type: #e8c286;
+  --syntax-punctuation: var(--syntax-comment);
+  --diff-add: color-mix(in oklab, var(--success) 6%, var(--card));
+  --diff-add-word: color-mix(in oklab, var(--success) 32%, var(--card));
+  --diff-remove: color-mix(in oklab, var(--destructive) 6%, var(--card));
+  --diff-remove-word: color-mix(in oklab, var(--destructive) 28%, var(--card));
+  --diff-gutter: color-mix(in oklab, var(--foreground) 5%, var(--card));
+  --conflict: var(--warning);
+
+  --chart-1: var(--plum-300);
+  --chart-2: var(--persimmon-400);
+  --chart-3: var(--plum-500);
+  --chart-4: var(--persimmon-200);
+  --chart-5: var(--theme-400);
+  --chart-scale-01: var(--theme-800);
+  --chart-scale-02: #674538;
+  --chart-scale-03: var(--persimmon-600);
+  --chart-scale-04: var(--persimmon-400);
+  --chart-scale-05: var(--persimmon-200);
+  --chart-scale-pattern-color: var(--theme-500);
+  --chart-foreground: var(--muted-foreground);
+  --chart-foreground-muted: var(--theme-500);
+  --chart-crosshair: var(--plum-400);
+  --chart-grid: var(--border);
+  --chart-indicator-color: var(--primary);
+  --chart-indicator-secondary-color: var(--primary-foreground);
+  --chart-marker-background: var(--secondary);
+  --chart-marker-border: var(--border);
+  --chart-marker-foreground: var(--foreground);
+  --chart-marker-badge-background: var(--primary);
+  --chart-marker-badge-foreground: var(--primary-foreground);
+  --chart-segment-background: color-mix(in oklab, var(--foreground) 5%, transparent);
+  --chart-segment-line: color-mix(in oklab, var(--foreground) 25%, transparent);
+  --floating-shadow: 0 4px 12px rgb(0 0 0 / 0.35);
+  --kennel-shadow: 0 15px 25px rgb(0 0 0 / 0.4);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --theme-950: #181419;
+    --theme-900: #211a21;
+    --theme-800: #302630;
+    --theme-700: #423342;
+    --theme-600: #5b4858;
+    --theme-500: #7a6475;
+    --theme-400: #a28b9b;
+    --theme-300: #c4b0bd;
+    --theme-200: #e0ced8;
+    --theme-100: #eee2e8;
+    --theme-50: #f7eff3;
+
+    color-scheme: dark;
+
+    --background: var(--theme-950);
+    --background-hero: var(--theme-900);
+    --foreground: var(--sand-100);
+    --card: var(--theme-900);
+    --card-muted: var(--theme-800);
+    --card-foreground: var(--foreground);
+    --popover: var(--theme-900);
+    --popover-foreground: var(--foreground);
+
+    --primary: var(--plum-300);
+    --primary-hover: var(--plum-200);
+    --primary-foreground: var(--theme-950);
+    --secondary: var(--theme-800);
+    --secondary-hover: var(--theme-700);
+    --secondary-foreground: var(--foreground);
+    --muted: var(--theme-800);
+    --muted-foreground: var(--theme-400);
+
+    --accent: var(--persimmon-300);
+    --accent-hover: var(--persimmon-200);
+    --accent-foreground: var(--theme-950);
+    --accent-subtle: color-mix(in oklab, var(--accent) 18%, var(--background));
+    --flash: color-mix(in oklab, var(--accent) 25%, var(--background));
+
+    --destructive: #e58b90;
+    --destructive-hover: #f0a7ab;
+    --destructive-foreground: var(--theme-950);
+    --success: #88bc92;
+    --success-foreground: var(--theme-950);
+    --warning: #dfb36d;
+    --warning-foreground: var(--theme-950);
+    --warning-text: var(--warning);
+
+    --border: var(--theme-700);
+    --input: var(--theme-500);
+    --disabled: var(--theme-800);
+    --disabled-foreground: var(--theme-500);
+    --ring: var(--plum-400);
+    --ring-primary: var(--plum-700);
+    --ring-accent: var(--persimmon-800);
+    --ring-destructive: #70272f;
+    --tooltip-muted-foreground: color-mix(in oklab, var(--primary-foreground) 80%, var(--primary));
+
+    --syntax-comment: var(--theme-300);
+    --syntax-keyword: var(--persimmon-300);
+    --syntax-string: #a3d1ad;
+    --syntax-constant: #f4aca1;
+    --syntax-function: var(--plum-300);
+    --syntax-type: #e8c286;
+    --syntax-punctuation: var(--syntax-comment);
+    --diff-add: color-mix(in oklab, var(--success) 6%, var(--card));
+    --diff-add-word: color-mix(in oklab, var(--success) 32%, var(--card));
+    --diff-remove: color-mix(in oklab, var(--destructive) 6%, var(--card));
+    --diff-remove-word: color-mix(in oklab, var(--destructive) 28%, var(--card));
+    --diff-gutter: color-mix(in oklab, var(--foreground) 5%, var(--card));
+    --conflict: var(--warning);
+
+    --chart-1: var(--plum-300);
+    --chart-2: var(--persimmon-400);
+    --chart-3: var(--plum-500);
+    --chart-4: var(--persimmon-200);
+    --chart-5: var(--theme-400);
+    --chart-scale-01: var(--theme-800);
+    --chart-scale-02: #674538;
+    --chart-scale-03: var(--persimmon-600);
+    --chart-scale-04: var(--persimmon-400);
+    --chart-scale-05: var(--persimmon-200);
+    --chart-scale-pattern-color: var(--theme-500);
+    --chart-foreground: var(--muted-foreground);
+    --chart-foreground-muted: var(--theme-500);
+    --chart-crosshair: var(--plum-400);
+    --chart-grid: var(--border);
+    --chart-indicator-color: var(--primary);
+    --chart-indicator-secondary-color: var(--primary-foreground);
+    --chart-marker-background: var(--secondary);
+    --chart-marker-border: var(--border);
+    --chart-marker-foreground: var(--foreground);
+    --chart-marker-badge-background: var(--primary);
+    --chart-marker-badge-foreground: var(--primary-foreground);
+    --chart-segment-background: color-mix(in oklab, var(--foreground) 5%, transparent);
+    --chart-segment-line: color-mix(in oklab, var(--foreground) 25%, transparent);
+    --floating-shadow: 0 4px 12px rgb(0 0 0 / 0.35);
+    --kennel-shadow: 0 15px 25px rgb(0 0 0 / 0.4);
+  }
+}
+
+:root[data-theme-ready] {
+  --theme-color-duration: var(--duration-slow);
+}
+
+/*
+ * While the theme changes, text switches at once instead of fading. Faded text would pass
+ * through its background's color halfway. Transitions that list the theme colors through
+ * `--theme-color-properties` drop `color` for the change, and their other properties keep moving.
+ */
+:root[data-theme-changing] {
+  --theme-color-properties: background-color, border-color, outline-color, text-decoration-color, fill, stroke, stop-color, box-shadow;
+  --theme-color-delay: var(--theme-change-head-start);
+}
+
+@property --shimmer-base-color {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+
+@property --shimmer-peak-color {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+
+[data-slot="theme-switcher"] [data-slot="theme-icon"] {
+  transition: rotate var(--duration-slow) var(--ease-out);
+}
+
+[data-slot="theme-switcher"]:hover [data-slot="theme-icon"] {
+  rotate: 12deg;
+}
+
+[data-slot="theme-switcher"] [data-slot="theme-sun"],
+[data-slot="theme-switcher"] [data-slot="theme-moon"] {
+  transition:
+    opacity var(--duration-base) var(--ease-out),
+    scale var(--duration-slow) var(--ease-out),
+    rotate var(--duration-slow) var(--ease-out),
+    filter var(--duration-base) var(--ease-out);
+}
+
+[data-slot="theme-switcher"][data-theme="dark"] [data-slot="theme-sun"],
+:root[data-theme="dark"] [data-slot="theme-switcher"]:not([data-theme]) [data-slot="theme-sun"] {
+  opacity: 0;
+  scale: 0.6;
+  rotate: 90deg;
+  filter: blur(2px);
+}
+
+[data-slot="theme-switcher"] [data-slot="theme-moon"] {
+  opacity: 0;
+  scale: 0.6;
+  rotate: -45deg;
+  filter: blur(2px);
+}
+
+[data-slot="theme-switcher"][data-theme="dark"] [data-slot="theme-moon"],
+:root[data-theme="dark"] [data-slot="theme-switcher"]:not([data-theme]) [data-slot="theme-moon"] {
+  opacity: 1;
+  scale: 1;
+  rotate: 0deg;
+  filter: blur(0px);
+}
+
+@theme inline {
+  --font-sans: "Inika", ui-serif, Georgia, serif;
+  --font-serif: "Inika", ui-serif, Georgia, serif;
+  --font-display: "Roboto Slab Variable", "Roboto Slab", ui-serif, Georgia, serif;
+  --font-mono: "Roboto Mono Variable", "Roboto Mono", ui-monospace, monospace;
+
+  --color-sand-50: var(--sand-50);
+  --color-sand-100: var(--sand-100);
+  --color-sand-200: var(--sand-200);
+  --color-sand-300: var(--sand-300);
+  --color-sand-400: var(--sand-400);
+  --color-sand-500: var(--sand-500);
+  --color-sand-600: var(--sand-600);
+  --color-sand-700: var(--sand-700);
+  --color-sand-800: var(--sand-800);
+  --color-sand-900: var(--sand-900);
+  --color-sand-950: var(--sand-950);
+
+  --color-plum-50: var(--plum-50);
+  --color-plum-100: var(--plum-100);
+  --color-plum-200: var(--plum-200);
+  --color-plum-300: var(--plum-300);
+  --color-plum-400: var(--plum-400);
+  --color-plum-500: var(--plum-500);
+  --color-plum-600: var(--plum-600);
+  --color-plum-700: var(--plum-700);
+  --color-plum-800: var(--plum-800);
+  --color-plum-900: var(--plum-900);
+  --color-plum-950: var(--plum-950);
+
+  --color-persimmon-50: var(--persimmon-50);
+  --color-persimmon-100: var(--persimmon-100);
+  --color-persimmon-200: var(--persimmon-200);
+  --color-persimmon-300: var(--persimmon-300);
+  --color-persimmon-400: var(--persimmon-400);
+  --color-persimmon-500: var(--persimmon-500);
+  --color-persimmon-600: var(--persimmon-600);
+  --color-persimmon-700: var(--persimmon-700);
+  --color-persimmon-800: var(--persimmon-800);
+  --color-persimmon-900: var(--persimmon-900);
+  --color-persimmon-950: var(--persimmon-950);
+
+  --color-background: var(--background);
+  --color-background-hero: var(--background-hero);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-muted: var(--card-muted);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-hover: var(--secondary-hover);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent-subtle: var(--accent-subtle);
+  --color-blob: var(--blob);
+  --color-kennel: var(--kennel);
+  --color-kennel-interior: var(--kennel-interior);
+  --color-kennel-frame: var(--kennel-frame);
+  --color-flash: var(--flash);
+  --color-destructive: var(--destructive);
+  --color-destructive-hover: var(--destructive-hover);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-warning-text: var(--warning-text);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-disabled: var(--disabled);
+  --color-disabled-foreground: var(--disabled-foreground);
+  --color-ring: var(--ring);
+  --color-ring-primary: var(--ring-primary);
+  --color-ring-accent: var(--ring-accent);
+  --color-ring-destructive: var(--ring-destructive);
+  --color-conflict: var(--conflict);
+  --color-diff-add: var(--diff-add);
+  --color-diff-add-word: var(--diff-add-word);
+  --color-diff-remove: var(--diff-remove);
+  --color-diff-remove-word: var(--diff-remove-word);
+  --color-diff-gutter: var(--diff-gutter);
+  --color-syntax-comment: var(--syntax-comment);
+  --color-syntax-keyword: var(--syntax-keyword);
+  --color-syntax-string: var(--syntax-string);
+  --color-syntax-constant: var(--syntax-constant);
+  --color-syntax-function: var(--syntax-function);
+  --color-syntax-type: var(--syntax-type);
+  --color-syntax-punctuation: var(--syntax-punctuation);
+
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-chart-label: var(--chart-label);
+  --color-chart-grid: var(--chart-grid);
+  --color-chart-tooltip-background: var(--chart-tooltip-background);
+  --color-chart-tooltip-foreground: var(--chart-tooltip-foreground);
+  --color-chart-tooltip-muted: var(--chart-tooltip-muted);
+  --color-legend-foreground: var(--legend-foreground);
+  --color-legend-muted: var(--legend-muted);
+  --color-legend-muted-foreground: var(--legend-muted-foreground);
+  --color-legend-track: var(--legend-track);
+
+  /* Radii: sm for controls, md for cards and menus, lg for dialogs and sheets. */
+  --radius-sm: 4px;
+  --radius-md: 7px;
+  --radius-lg: 10px;
+  --radius-kennel: 17px;
+
+  --shadow-floating: var(--floating-shadow);
+  --shadow-kennel: var(--kennel-shadow);
+
+  /* Type ramp */
+  --text-display: 13rem;
+  --text-display--line-height: 0.95;
+  --text-display--letter-spacing: -0.07em;
+  --text-display--font-weight: 350;
+  --text-title: 3.5rem;
+  --text-title--line-height: 4rem;
+  --text-title--letter-spacing: -0.03em;
+  --text-tagline-xl: 2.5rem;
+  --text-tagline-xl--line-height: 3.5rem;
+  --text-tagline: 2rem;
+  --text-tagline--line-height: 3rem;
+  --text-lead: 1.25rem;
+  --text-lead--line-height: 1.75rem;
+  --text-tab: 1.125rem;
+  --text-tab--line-height: 1.5rem;
+  --text-body: 1rem;
+  --text-body--line-height: 1.375rem;
+  --text-label: 0.875rem;
+  --text-label--line-height: 1.125rem;
+  --text-caption: 0.75rem;
+  --text-caption--line-height: 1rem;
+  --text-code: 0.75rem;
+  --text-code--line-height: 1.25rem;
+
+  /* Motion */
+  --transition-duration-fast: var(--duration-fast);
+  --transition-duration-base: var(--duration-base);
+  --transition-duration-slow: var(--duration-slow);
+  --transition-duration-slower: var(--duration-slower);
+  --transition-duration-draw: var(--duration-draw);
+  --transition-duration-progress: var(--duration-progress);
+  --transition-duration-flash: var(--duration-flash);
+  --transition-delay-draw: var(--delay-draw);
+  --transition-delay-progress-hide: var(--delay-progress-hide);
+  --transition-delay-reveal: var(--delay-reveal);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-in: cubic-bezier(0.55, 0, 1, 0.45);
+  --animate-shimmer: dogwoman-shimmer var(--duration-shimmer) var(--ease-in-out) infinite;
+  --animate-shake: dogwoman-shake var(--duration-shake) var(--ease-out);
+  --animate-pop-in: dogwoman-pop-in var(--duration-base) var(--ease-out) both;
+  --animate-draw: dogwoman-draw var(--duration-draw) var(--ease-out) var(--delay-draw) both;
+  --animate-indeterminate: dogwoman-indeterminate var(--duration-indeterminate) var(--ease-in-out) infinite;
+  --animate-status-pulse: dogwoman-status-pulse var(--duration-status-pulse) var(--ease-out) infinite;
+}
+
+@keyframes dogwoman-shimmer {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+/*
+ * Four shrinking swings. Uses `translate` so it composes with `scale` and `transform`.
+ * Small marks set `--shake-distance` to swing less than a control does.
+ */
+@keyframes dogwoman-shake {
+  0%,
+  100% {
+    translate: 0;
+  }
+  20% {
+    translate: calc(var(--shake-distance, 4px) * -1);
+  }
+  40% {
+    translate: calc(var(--shake-distance, 4px) * 0.75);
+  }
+  60% {
+    translate: calc(var(--shake-distance, 4px) * -0.5);
+  }
+  80% {
+    translate: calc(var(--shake-distance, 4px) * 0.25);
+  }
+}
+
+/* Fades a mark in from a smaller scale. Uses `scale` so it composes with `transform`. */
+@keyframes dogwoman-pop-in {
+  from {
+    scale: 0.6;
+    opacity: 0;
+  }
+}
+
+@keyframes dogwoman-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* Fades in while rising 3px into place. */
+@keyframes dogwoman-rise-in {
+  from {
+    opacity: 0;
+    translate: 0 3px;
+  }
+}
+
+/* A hop and a smaller rebound. Uses `translate` so it composes with `scale` and `transform`. */
+@keyframes dogwoman-hop {
+  0%,
+  100% {
+    translate: 0 0;
+  }
+  30% {
+    translate: 0 -3px;
+  }
+  60% {
+    translate: 0 0;
+  }
+  80% {
+    translate: 0 -1px;
+  }
+}
+
+/* Rocks left, then right, then settles. */
+@keyframes dogwoman-tilt {
+  0%,
+  100% {
+    rotate: 0deg;
+  }
+  25% {
+    rotate: -10deg;
+  }
+  55% {
+    rotate: 7deg;
+  }
+  80% {
+    rotate: -3deg;
+  }
+}
+
+/* Grows a bar down from its top edge. */
+@keyframes dogwoman-grow-y {
+  from {
+    scale: 1 0;
+  }
+}
+
+/* Draws a stroke normalised to `pathLength="1"` that sets `stroke-dasharray: 1`. */
+@keyframes dogwoman-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+/*
+ * Slides a segment from just off the track's start to just past its end.
+ * The track is an inline-size container, so `100cqw` is its full width.
+ */
+@keyframes dogwoman-indeterminate {
+  from {
+    translate: -100%;
+  }
+  to {
+    translate: 100cqw;
+  }
+}
+
+/* Grows a ring out of a status dot while it fades. */
+@keyframes dogwoman-status-pulse {
+  from {
+    scale: 1;
+    opacity: 0.6;
+  }
+  to {
+    scale: 2.4;
+    opacity: 0;
+  }
+}
+
+/* Sizes of the edge fades on `scroll-fade-x` and `scroll-fade-y` scrollers. */
+@property --scroll-fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --scroll-fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+/* Grows the start fade to `--scroll-fade-size` over the first stretch of scroll. */
+@keyframes dogwoman-scroll-fade-start {
+  from {
+    --scroll-fade-start: 0px;
+  }
+  to {
+    --scroll-fade-start: var(--scroll-fade-size);
+  }
+}
+
+/* Shrinks the end fade from `--scroll-fade-size` over the last stretch of scroll. */
+@keyframes dogwoman-scroll-fade-end {
+  from {
+    --scroll-fade-end: var(--scroll-fade-size);
+  }
+  to {
+    --scroll-fade-end: 0px;
+  }
+}
+
+/* Ends of the `link-underline` stroke along its text run. */
+@property --link-underline-start {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 0%;
+}
+
+@property --link-underline-end {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 0%;
+}
+
+/*
+ * A 2px inset ring that grows inward from the control's edge on focus, invalid, or open.
+ * Components set the color and list `outline-color,outline-width,outline-offset` in their transition.
+ */
+@utility focus-ring {
+  outline-style: solid;
+  outline-width: 0;
+  outline-offset: 0;
+
+  &:focus-visible,
+  &[aria-invalid="true"],
+  &[data-popup-open] {
+    outline-width: 2px;
+    outline-offset: -2px;
+  }
+}
+
+/* A slim sand scrollbar for menus and lists that scroll. */
+@utility scrollbar-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--sand-400) transparent;
+}
+
+/*
+ * Fades the left and right edges of a horizontal scroller where content is hidden.
+ * The scroll position drives the fade widths, and content that fits gets no fade.
+ * The outer half of the fade stays mostly hidden, so the cut-off reads at a glance.
+ * Browsers without scroll-driven animations keep hard edges.
+ */
+@utility scroll-fade-x {
+  --scroll-fade-size: 48px;
+
+  @supports (animation-timeline: scroll()) {
+    mask-image: linear-gradient(
+      to right,
+      transparent,
+      rgb(0 0 0 / 0.3) calc(var(--scroll-fade-start) * 0.5),
+      #000 var(--scroll-fade-start),
+      #000 calc(100% - var(--scroll-fade-end)),
+      rgb(0 0 0 / 0.3) calc(100% - var(--scroll-fade-end) * 0.5),
+      transparent
+    );
+    animation:
+      dogwoman-scroll-fade-start linear both,
+      dogwoman-scroll-fade-end linear both;
+    animation-timeline: scroll(x self);
+    animation-range:
+      0 var(--scroll-fade-size),
+      calc(100% - var(--scroll-fade-size)) 100%;
+  }
+}
+
+/*
+ * Underlines `[data-slot="link-underline-text"]` runs inside a hovered link in 40% of the text color.
+ * The stroke draws in from the left over `duration-base` and retracts to the right over `duration-fast`.
+ * The runs must stay inline, so the stroke follows wrapped lines in reading order.
+ * A transparent bottom border holds the stroke's place, and under reduced motion that border fades in.
+ */
+@utility link-underline {
+  & [data-slot="link-underline-text"] {
+    border-bottom: 1px solid transparent;
+    transition: border-bottom-color var(--duration-fast) var(--ease-out);
+  }
+
+  @media (hover: hover) {
+    &:hover [data-slot="link-underline-text"] {
+      border-bottom-color: color-mix(in oklab, currentColor 40%, transparent);
+      transition-duration: var(--duration-base);
+    }
+  }
+
+  /*
+   * The end grows on hover while the start sits at 0%. On leave the start chases the end to 100%,
+   * and the end drops back to 0% once the stroke is gone. The stroke runs along the reading
+   * direction, so in right-to-left text it draws in from the right.
+   */
+  @media (prefers-reduced-motion: no-preference) {
+    & [data-slot="link-underline-text"] {
+      --link-underline-start: 100%;
+      --link-underline-direction: to right;
+      background: linear-gradient(
+          var(--link-underline-direction),
+          transparent var(--link-underline-start),
+          color-mix(in oklab, currentColor 40%, transparent) var(--link-underline-start),
+          color-mix(in oklab, currentColor 40%, transparent) var(--link-underline-end),
+          transparent var(--link-underline-end)
+        )
+        left bottom / 100% 1px no-repeat border-box;
+      transition:
+        --link-underline-start var(--duration-fast) var(--ease-out),
+        --link-underline-end 0s linear var(--duration-fast);
+
+      &:dir(rtl) {
+        --link-underline-direction: to left;
+      }
+    }
+  }
+
+  @media (hover: hover) and (prefers-reduced-motion: no-preference) {
+    &:hover [data-slot="link-underline-text"] {
+      --link-underline-start: 0%;
+      --link-underline-end: 100%;
+      border-bottom-color: transparent;
+      transition: --link-underline-end var(--duration-base) var(--ease-out);
+    }
+  }
+}
+
+/*
+ * Fades the top and bottom edges of a vertical scroller where rows are hidden.
+ * The scroll position drives the fade heights, and content that fits gets no fade.
+ * Scroll padding keeps a row that keyboard navigation scrolls to clear of the fade.
+ * The mask also hides borders and shadows, so put it on a scroller inside the bordered surface.
+ */
+@utility scroll-fade-y {
+  --scroll-fade-size: 36px;
+  scroll-padding-block: var(--scroll-fade-size);
+
+  @supports (animation-timeline: scroll()) {
+    mask-image: linear-gradient(
+      to bottom,
+      transparent,
+      rgb(0 0 0 / 0.3) calc(var(--scroll-fade-start) * 0.5),
+      #000 var(--scroll-fade-start),
+      #000 calc(100% - var(--scroll-fade-end)),
+      rgb(0 0 0 / 0.3) calc(100% - var(--scroll-fade-end) * 0.5),
+      transparent
+    );
+    animation:
+      dogwoman-scroll-fade-start linear both,
+      dogwoman-scroll-fade-end linear both;
+    animation-timeline: scroll(y self);
+    animation-range:
+      0 var(--scroll-fade-size),
+      calc(100% - var(--scroll-fade-size)) 100%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    @apply bg-background font-sans text-body text-foreground;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    :root[data-theme-ready],
+    :root[data-theme-ready] *,
+    :root[data-theme-ready] *::before,
+    :root[data-theme-ready] *::after,
+    :root[data-theme-ready] *::placeholder,
+    :root[data-theme-ready] *::file-selector-button {
+      transition-property: var(--theme-color-properties);
+      transition-duration: var(--theme-color-duration);
+      transition-timing-function: var(--ease-out);
+    }
+
+    /*
+     * Surfaces that fade for a theme change start halfway, so text that has already switched
+     * stands out from its background in the first frame.
+     */
+    :root[data-theme-changing] *,
+    :root[data-theme-changing] *::before,
+    :root[data-theme-changing] *::after,
+    :root[data-theme-changing] *::placeholder,
+    :root[data-theme-changing] *::file-selector-button {
+      transition-delay: var(--theme-change-head-start) !important;
+    }
+  }
+
+  ::selection {
+    @apply bg-accent-subtle text-foreground;
+  }
+
+  /*
+   * Movement and theme colors snap into place while opacity still fades. Spinners keep turning and
+   * indeterminate progress keeps sliding, because they show that work is still running.
+   */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after,
+    *::placeholder,
+    *::file-selector-button {
+      transition-property: opacity !important;
+    }
+
+    [data-slot]:not([data-slot="spinner"], [data-slot="progress-indicator"][data-indeterminate]),
+    [data-slot]:not([data-slot="spinner"])
+      *:not([data-slot="spinner"], [data-slot="progress-indicator"][data-indeterminate]) {
+      animation-duration: 0.01ms !important;
+    }
+  }
+}
+
+/* Slider: the value bubble opens while its thumb is keyboard-focused or dragged. */
+@custom-variant slider-bubble-open {
+  [data-slot="slider-thumb"]:is(:has(input:focus-visible), [data-dragging]:has(input:focus)) & {
+    @slot;
+  }
+}
+
+/* Input OTP. The empty active cell's caret blinks, and a cell lights green when the code checks out. */
+@keyframes dogwoman-caret-blink {
+  0%,
+  70%,
+  100% {
+    opacity: 1;
+  }
+  20%,
+  50% {
+    opacity: 0;
+  }
+}
+
+@keyframes dogwoman-input-otp-flash {
+  from {
+    background-color: color-mix(in oklab, var(--success) 30%, var(--background));
+  }
+}
+
+/*
+ * Scroll Area: fades each edge of the viewport where content is hidden. Base UI writes the
+ * distance to each edge into `--scroll-area-overflow-*`, so a fade grows over the first
+ * `--scroll-fade-size` of scroll toward that edge, and content that fits gets no fade.
+ * Unlike `scroll-fade-y`, it needs no scroll-driven animations and covers both axes.
+ */
+@utility scroll-area-fade {
+  --scroll-fade-size: 36px;
+  --scroll-area-fade-top: min(var(--scroll-area-overflow-y-start, 0px), var(--scroll-fade-size));
+  --scroll-area-fade-bottom: min(var(--scroll-area-overflow-y-end, 0px), var(--scroll-fade-size));
+  --scroll-area-fade-inline-start: min(var(--scroll-area-overflow-x-start, 0px), var(--scroll-fade-size));
+  --scroll-area-fade-inline-end: min(var(--scroll-area-overflow-x-end, 0px), var(--scroll-fade-size));
+  --scroll-area-fade-x: to right;
+  scroll-padding-block: var(--scroll-fade-size);
+  mask-image:
+    linear-gradient(
+      to bottom,
+      transparent,
+      rgb(0 0 0 / 0.3) calc(var(--scroll-area-fade-top) * 0.5),
+      #000 var(--scroll-area-fade-top),
+      #000 calc(100% - var(--scroll-area-fade-bottom)),
+      rgb(0 0 0 / 0.3) calc(100% - var(--scroll-area-fade-bottom) * 0.5),
+      transparent
+    ),
+    linear-gradient(
+      var(--scroll-area-fade-x),
+      transparent,
+      rgb(0 0 0 / 0.3) calc(var(--scroll-area-fade-inline-start) * 0.5),
+      #000 var(--scroll-area-fade-inline-start),
+      #000 calc(100% - var(--scroll-area-fade-inline-end)),
+      rgb(0 0 0 / 0.3) calc(100% - var(--scroll-area-fade-inline-end) * 0.5),
+      transparent
+    );
+  mask-composite: intersect;
+
+  &:dir(rtl) {
+    --scroll-area-fade-x: to left;
+  }
+}
+
+/*
+ * Code Block: `scroll-fade-xy` fades every edge of a scroller where code is hidden, like
+ * `scroll-fade-x` and `scroll-fade-y` together. Code always reads left to right, so the
+ * horizontal fades never flip.
+ */
+@property --scroll-fade-top {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --scroll-fade-bottom {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes dogwoman-scroll-fade-top {
+  from {
+    --scroll-fade-top: 0px;
+  }
+  to {
+    --scroll-fade-top: var(--scroll-fade-size);
+  }
+}
+
+@keyframes dogwoman-scroll-fade-bottom {
+  from {
+    --scroll-fade-bottom: var(--scroll-fade-size);
+  }
+  to {
+    --scroll-fade-bottom: 0px;
+  }
+}
+
+@utility scroll-fade-xy {
+  --scroll-fade-size: 36px;
+
+  @supports (animation-timeline: scroll()) {
+    mask-image:
+      linear-gradient(
+        to right,
+        transparent,
+        rgb(0 0 0 / 0.3) calc(var(--scroll-fade-start) * 0.5),
+        #000 var(--scroll-fade-start),
+        #000 calc(100% - var(--scroll-fade-end)),
+        rgb(0 0 0 / 0.3) calc(100% - var(--scroll-fade-end) * 0.5),
+        transparent
+      ),
+      linear-gradient(
+        to bottom,
+        transparent,
+        rgb(0 0 0 / 0.3) calc(var(--scroll-fade-top) * 0.5),
+        #000 var(--scroll-fade-top),
+        #000 calc(100% - var(--scroll-fade-bottom)),
+        rgb(0 0 0 / 0.3) calc(100% - var(--scroll-fade-bottom) * 0.5),
+        transparent
+      );
+    mask-composite: intersect;
+    animation:
+      dogwoman-scroll-fade-start linear both,
+      dogwoman-scroll-fade-end linear both,
+      dogwoman-scroll-fade-top linear both,
+      dogwoman-scroll-fade-bottom linear both;
+    animation-timeline: scroll(x self), scroll(x self), scroll(y self), scroll(y self);
+    animation-range:
+      0 var(--scroll-fade-size),
+      calc(100% - var(--scroll-fade-size)) 100%,
+      0 var(--scroll-fade-size),
+      calc(100% - var(--scroll-fade-size)) 100%;
+  }
+}
+
+/*
+ * Trace: a highlight sweeps across a running title. The text keeps its color for the sweep's
+ * base, and under reduced motion the title stays plain.
+ */
+@keyframes dogwoman-text-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0% 0;
+  }
+}
+
+@utility text-shimmer {
+  @media (prefers-reduced-motion: no-preference) {
+    background-image: linear-gradient(90deg, currentColor 40%, var(--foreground) 50%, currentColor 60%);
+    background-size: 300% 100%;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: dogwoman-text-shimmer var(--duration-shimmer) var(--ease-in-out) infinite;
+  }
+}
+
+/* Questionnaire: the next question slides in from the side it came from while it fades in. */
+@keyframes dogwoman-slide-in {
+  from {
+    opacity: 0;
+    translate: var(--slide-in-from, 0) 0;
+  }
+}
+
+/* Bubble and Marker: a new bubble grows from its sender's corner, and a separator's rules draw out from the label. */
+@keyframes dogwoman-grow-in {
+  from {
+    opacity: 0;
+    scale: 0.9;
+  }
+}
+
+@keyframes dogwoman-grow-x {
+  from {
+    scale: 0 1;
+  }
+}

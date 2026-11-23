@@ -114,6 +114,17 @@ shl = ["util", "exec", "--", "sh", "-c", 'if [ -n "$JJ_WORKSPACE_ROOT" ]; then e
 shelter = ["shl"]
 ```
 
+## Plain Git access
+
+Every project is also a read-only Git repository over Smart HTTP (protocol v1 and v2), for CI checkouts, package managers, mirrors and anyone without `shl`. Bookmarks are its branches, tags its tags, and the default bookmark its `HEAD`; conflicted bookmarks and tags have no single target and are left out.
+
+```sh
+git clone http://127.0.0.1:3000/alice/demo.git   # or …/alice/demo
+git clone --depth 1 http://127.0.0.1:3000/alice/demo.git
+```
+
+Shallow clones and fetches (`--depth`, `--unshallow`) work; `--shallow-since`, `--shallow-exclude`, `--deepen` and partial clones (`--filter`) are refused. `git push` is refused: push with `shl push`. Packs carry deltas against the previous version of each file, and full clones are cached per view like `shl clone`'s, within `--clone-cache-mib`.
+
 ## Application files
 
 - `src/main.rs`: application state, command line, trusted local runtime loading, and HTTP serving with the API layer.
@@ -126,5 +137,6 @@ shelter = ["shl"]
 - `src/server/projects.rs`: the live table `projects`, its scope resolver, and the server function the home page reads it with.
 - `src/server/storage.rs`: the SQLite records and the Treat Assets of each project, and the release of expired packs.
 - `src/server/{project,ingest,pack_file,push,fetch,graph,cache}.rs`: the per-project index and commit graph, pack uploads, push, and fetch.
+- `src/server/git_http.rs`, `git_pack.rs`: read-only Git Smart HTTP, and the Git packs it sends.
 - `src/server/prune.rs`: the `prune` command.
 - `src/tests`: API, conformance, prune and release, and live table tests on a temporary store.

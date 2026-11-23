@@ -77,12 +77,14 @@ http-body-util = "0.1"
 lru.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
+sha1 = "0.11"
 sha2 = "0.11"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zlib-rs = "0.6"
 zstd.workspace = true
 tower-http = { version = "0.6", features = ["trace"] }
 uuid = { version = "1", default-features = false }

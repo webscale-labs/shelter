@@ -55,6 +55,24 @@ pub const PACKS: &str = "packs";
 /// The referrer of the clone snapshots of a project.
 pub const CLONES: &str = "clones";
 
+/// The protocol a clone snapshot answers. Each kind keeps its own snapshot of the latest view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloneKind {
+    /// A Shelter fetch response.
+    Shelter,
+    /// A Git packfile (`git-upload-pack`), stored with the view key prefixed by `git:`.
+    Git,
+}
+
+impl CloneKind {
+    fn key(self, view_key: &str) -> String {
+        match self {
+            Self::Shelter => view_key.to_owned(),
+            Self::Git => format!("git:{view_key}"),
+        }
+    }
+}
+
 /// How long an uploaded pack stays readable without an operation that lists it, so clients can
 /// push packs they uploaded earlier (the CLI reuses pending uploads for 24 hours).
 pub const UPLOAD_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -599,23 +617,26 @@ impl Storage {
     pub async fn clone_for_view(
         &self,
         project: ProjectId,
+        kind: CloneKind,
         view_key: &str,
     ) -> ApiResult<Option<String>> {
         Ok(sqlx::query_scalar(
             "SELECT clone_id FROM shelter_clones WHERE project_id = ? AND view_key = ?",
         )
         .bind(project.as_bytes())
-        .bind(view_key)
+        .bind(kind.key(view_key))
         .fetch_optional(&self.pool)
         .await?)
     }
 
     /// Stores a full-clone response for a view and returns its ID, the SHA-256 of its bytes.
-    /// The snapshots of other views are retired: they stay readable for [`SUPERSEDED_GRACE`], so
-    /// clients redirected to them just before a push can still download them.
+    /// The snapshots of the same kind for other views are retired: they stay readable for
+    /// [`SUPERSEDED_GRACE`], so clients redirected to them just before a push can still
+    /// download them.
     pub async fn put_clone(
         &self,
         project: ProjectId,
+        kind: CloneKind,
         view_key: &str,
         body: Bytes,
     ) -> ApiResult<String> {
@@ -625,11 +646,13 @@ impl Storage {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "UPDATE shelter_clones SET view_key = NULL, retired_at = ? \
-             WHERE project_id = ? AND view_key IS NOT NULL AND clone_id != ?",
+             WHERE project_id = ? AND view_key IS NOT NULL AND clone_id != ? \
+               AND (view_key GLOB 'git:*') = ?",
         )
         .bind(now_millis())
         .bind(project.as_bytes())
         .bind(&clone_id)
+        .bind(kind == CloneKind::Git)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
@@ -639,7 +662,7 @@ impl Storage {
         )
         .bind(project.as_bytes())
         .bind(&clone_id)
-        .bind(view_key)
+        .bind(kind.key(view_key))
         .execute(&mut *tx)
         .await
         .map_err(|err| written(err, project))?;

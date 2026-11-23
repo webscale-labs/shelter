@@ -151,6 +151,18 @@ impl CommitGraph {
     /// Returns the commits reachable from `wants` but not from `haves`, in
     /// topological order (parents first). The root commit is never returned.
     pub fn missing(&self, wants: &[NodeIndex], haves: &[NodeIndex]) -> Vec<NodeIndex> {
+        self.missing_shallow(wants, haves, &HashSet::new())
+    }
+
+    /// Like [`CommitGraph::missing`], with Git's shallow grafts: the commits
+    /// in `shallow` count as having no parents, so neither the wanted nor
+    /// the common history continues past them.
+    pub fn missing_shallow(
+        &self,
+        wants: &[NodeIndex],
+        haves: &[NodeIndex],
+        shallow: &HashSet<NodeIndex>,
+    ) -> Vec<NodeIndex> {
         const WANT: u8 = 1;
         const HAVE: u8 = 2;
         let mut flags: HashMap<NodeIndex, u8> = HashMap::new();
@@ -218,6 +230,9 @@ impl CommitGraph {
                     result.push(node);
                 }
             }
+            if shallow.contains(&node) {
+                continue;
+            }
             for &parent in &self.nodes[node as usize].parents {
                 mark(
                     parent,
@@ -231,6 +246,88 @@ impl CommitGraph {
         }
         result.sort_by_key(|&node| (self.nodes[node as usize].generation, node));
         result
+    }
+
+    /// The parents of `node`, without the root commit.
+    pub fn parents(&self, node: NodeIndex) -> impl Iterator<Item = NodeIndex> + '_ {
+        self.nodes[node as usize]
+            .parents
+            .iter()
+            .copied()
+            .filter(|&parent| parent != 0)
+    }
+
+    /// The history of `wants` cut at `depth` commits (Git's `deepen`; the
+    /// wants themselves are at depth 1). Returns the *boundary*, the commits
+    /// at exactly `depth` that have parents, and the commits less deep than
+    /// that, whose parents are all inside the history.
+    pub fn deepen(&self, wants: &[NodeIndex], depth: u32) -> (Vec<NodeIndex>, HashSet<NodeIndex>) {
+        let mut boundary = Vec::new();
+        let mut inside = HashSet::new();
+        let mut seen: HashSet<NodeIndex> = HashSet::new();
+        // Breadth first, so each commit is reached at its smallest depth.
+        let mut queue: std::collections::VecDeque<(NodeIndex, u32)> = wants
+            .iter()
+            .filter(|&&node| node != 0 && seen.insert(node))
+            .map(|&node| (node, 1))
+            .collect();
+        while let Some((node, node_depth)) = queue.pop_front() {
+            if node_depth >= depth {
+                if self.parents(node).next().is_some() {
+                    boundary.push(node);
+                }
+                continue;
+            }
+            inside.insert(node);
+            for parent in self.parents(node) {
+                if seen.insert(parent) {
+                    queue.push_back((parent, node_depth + 1));
+                }
+            }
+        }
+        (boundary, inside)
+    }
+
+    /// Whether each of `from` has one of `targets` among its ancestors
+    /// (itself included): Git's test for when negotiation has found enough
+    /// common commits. Gives up with `false` after visiting `budget`
+    /// commits.
+    pub fn all_reach(
+        &self,
+        from: &[NodeIndex],
+        targets: &HashSet<NodeIndex>,
+        budget: usize,
+    ) -> bool {
+        let Some(min_generation) = targets
+            .iter()
+            .map(|&node| self.nodes[node as usize].generation)
+            .min()
+        else {
+            return false;
+        };
+        let mut visits = 0usize;
+        'starts: for &start in from {
+            let mut seen = HashSet::from([start]);
+            let mut stack = vec![start];
+            while let Some(node) = stack.pop() {
+                if targets.contains(&node) {
+                    continue 'starts;
+                }
+                visits += 1;
+                if visits > budget {
+                    return false;
+                }
+                for parent in self.parents(node) {
+                    if self.nodes[parent as usize].generation >= min_generation
+                        && seen.insert(parent)
+                    {
+                        stack.push(parent);
+                    }
+                }
+            }
+            return false;
+        }
+        true
     }
 }
 
@@ -301,5 +398,44 @@ mod tests {
         let err = g.add_commits([(id(9), commit(&[8]))]).unwrap_err();
         assert!(err.parent.starts_with("0808"));
         assert!(!g.contains(&id(9)));
+    }
+
+    #[test]
+    fn shallow_walks() {
+        let g = graph();
+        let n = |x: u8| g.lookup(&id(x)).unwrap();
+        let set = |xs: &[u8]| xs.iter().map(|&x| n(x)).collect::<HashSet<_>>();
+        let sorted = |nodes: Vec<NodeIndex>| {
+            let mut ids: Vec<u8> = nodes.into_iter().map(|node| g.id(node)[0]).collect();
+            ids.sort();
+            ids
+        };
+
+        // Depth counts the wants as 1; 2 is at depth 3 through both 3 and 4,
+        // and 1 has no parents but the root, so it is never a boundary.
+        let (boundary, inside) = g.deepen(&[n(5)], 1);
+        assert_eq!((sorted(boundary), inside), (vec![5], set(&[])));
+        let (boundary, inside) = g.deepen(&[n(5)], 2);
+        assert_eq!((sorted(boundary), inside), (vec![3, 4], set(&[5])));
+        let (boundary, inside) = g.deepen(&[n(5)], 3);
+        assert_eq!((sorted(boundary), inside), (vec![2], set(&[5, 3, 4])));
+        let (boundary, inside) = g.deepen(&[n(5)], 100);
+        assert_eq!((sorted(boundary), inside), (vec![], set(&[5, 4, 3, 2, 1])));
+
+        // A boundary stops the wanted history.
+        assert_eq!(
+            ids(&g, g.missing_shallow(&[n(5)], &[], &set(&[3, 4]))),
+            vec![3, 4, 5]
+        );
+        // A shallow have stops the common history: a client whose history
+        // ends at 3 lacks 2 and 1, which 4 needs.
+        assert_eq!(
+            ids(&g, g.missing_shallow(&[n(5)], &[n(3)], &set(&[3]))),
+            vec![1, 2, 4, 5]
+        );
+
+        assert!(g.all_reach(&[n(5)], &set(&[3]), 100));
+        assert!(!g.all_reach(&[n(5), n(4)], &set(&[3]), 100));
+        assert!(!g.all_reach(&[n(5)], &set(&[1]), 1), "gives up over budget");
     }
 }

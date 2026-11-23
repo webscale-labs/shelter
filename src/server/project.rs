@@ -865,15 +865,87 @@ impl Project {
         if let Some(payload) = self.caches.payloads.get(&key) {
             return Ok(payload);
         }
-        let loc = self.locate_in(overlay, kind, id).ok_or_else(|| {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "object_not_found",
-                format!("{kind} {} not found", to_hex(id)),
-            )
-        })?;
+        let loc = self
+            .locate_in(overlay, kind, id)
+            .ok_or_else(|| object_not_found(kind, id))?;
         let frame_bytes = self.read_frame_bytes(&loc).await?;
-        let frame = parse_single_frame(&frame_bytes).map_err(ApiError::internal)?;
+        let payload = self.decode_full_frame(&frame_bytes, &loc, kind, id)?;
+        self.caches.payloads.insert(key, payload.clone());
+        Ok(payload)
+    }
+
+    /// Reads and decodes the payloads of published objects for a bulk
+    /// transfer, in the order of `objects`. Cached payloads are used; the
+    /// others are read in storage order, with frames close together in a
+    /// pack fetched in one read, and are not cached (a transfer would only
+    /// evict the working set).
+    pub async fn read_payloads(&self, objects: &[ObjKey]) -> ApiResult<Vec<Bytes>> {
+        /// Frames this close are read together, gap included.
+        const MAX_GAP: u64 = 64 << 10;
+        /// Largest combined read.
+        const MAX_RUN: u64 = 8 << 20;
+
+        let mut payloads = vec![Bytes::new(); objects.len()];
+        let mut reads: Vec<(usize, ObjLoc)> = Vec::new();
+        for (i, (kind, id)) in objects.iter().enumerate() {
+            if *kind == ObjectKind::Tree && *id == self.format().empty_tree_id {
+                continue;
+            }
+            if let Some(payload) = self
+                .caches
+                .payloads
+                .get(&(self.cache_id(), *kind, id.clone()))
+            {
+                payloads[i] = payload;
+                continue;
+            }
+            let loc = self
+                .locate(*kind, id)
+                .ok_or_else(|| object_not_found(*kind, id))?;
+            reads.push((i, loc));
+        }
+        reads.sort_by_key(|(_, loc)| (Arc::as_ptr(&loc.pack), loc.offset));
+
+        let mut start = 0;
+        while start < reads.len() {
+            let pack = &reads[start].1.pack;
+            let run_start = reads[start].1.offset;
+            let mut run_end = run_start + u64::from(reads[start].1.len);
+            let mut end = start + 1;
+            while let Some((_, loc)) = reads.get(end) {
+                let loc_end = loc.offset + u64::from(loc.len);
+                if !Arc::ptr_eq(&loc.pack, pack)
+                    || loc.offset > run_end + MAX_GAP
+                    || loc_end - run_start > MAX_RUN
+                {
+                    break;
+                }
+                run_end = run_end.max(loc_end);
+                end += 1;
+            }
+            let run = self
+                .read_pack_range(pack, run_start, (run_end - run_start) as u32)
+                .await?;
+            for (i, loc) in &reads[start..end] {
+                let at = (loc.offset - run_start) as usize;
+                let (kind, id) = &objects[*i];
+                payloads[*i] =
+                    self.decode_full_frame(&run[at..at + loc.len as usize], loc, *kind, id)?;
+            }
+            start = end;
+        }
+        Ok(payloads)
+    }
+
+    /// Decodes the self-contained frame of an object.
+    fn decode_full_frame(
+        &self,
+        frame_bytes: &[u8],
+        loc: &ObjLoc,
+        kind: ObjectKind,
+        id: &[u8],
+    ) -> ApiResult<Bytes> {
+        let frame = parse_single_frame(frame_bytes).map_err(ApiError::internal)?;
         if frame.kind != kind || frame.id != id || frame.base.is_some() {
             return Err(ApiError::internal(format!(
                 "pack {} has a bad index entry for {kind} {}",
@@ -884,9 +956,7 @@ impl Project {
         let payload = frame
             .decode(None, self.limits.max_object_size)
             .map_err(ApiError::internal)?;
-        let payload = Bytes::from(payload);
-        self.caches.payloads.insert(key, payload.clone());
-        Ok(payload)
+        Ok(Bytes::from(payload))
     }
 
     async fn read_tree(&self, overlay: Option<&Overlay>, id: &Bytes) -> ApiResult<Arc<pb::Tree>> {
@@ -909,6 +979,14 @@ impl Project {
 
 fn missing_pack(pack_id: &str) -> ApiError {
     ApiError::internal(format!("pack {pack_id} is missing"))
+}
+
+fn object_not_found(kind: ObjectKind, id: &[u8]) -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "object_not_found",
+        format!("{kind} {} not found", to_hex(id)),
+    )
 }
 
 fn project_not_found(key: &ProjectPath) -> ApiError {

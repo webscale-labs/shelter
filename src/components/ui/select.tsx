@@ -1,0 +1,335 @@
+"use client"
+
+import * as React from "react"
+import { Select as SelectPrimitive } from "@base-ui/react/select"
+import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon"
+import { HugeiconsIcon } from "@hugeicons/react"
+
+import { Highlight } from "@/components/ui/highlight"
+import { naturalWidth, textStyleOf, useFontsVersion } from "@/lib/text-layout"
+import { cn } from "@/lib/utils"
+
+/* Wrappers take plain class strings so they compose with `cn`. */
+type WithClassName<T> = Omit<T, "className"> & { className?: string }
+
+/*
+ * The tick is one stroke normalised to `pathLength="1"`, as in Checkbox. Selecting draws it
+ * after a short delay; deselecting retracts and fades it. A popup mounts its items already
+ * selected, so ticks present on open render without a draw.
+ */
+const tickClassName = [
+  "[stroke-dasharray:1] [stroke-dashoffset:1] opacity-0 transition-[stroke-dashoffset,opacity,var(--theme-color-properties)] duration-fast ease-out",
+  "group-data-selected/select-item:[stroke-dashoffset:0] group-data-selected/select-item:opacity-100",
+  "group-data-selected/select-item:delay-draw group-data-selected/select-item:duration-[var(--duration-draw),calc(var(--duration-draw)/3)]",
+]
+
+/* Text labels the trigger can show, so `fit="widest"` can size it without opening the popup. */
+const SelectLabelsContext = React.createContext<{
+  labels: string[]
+  placeholder: string | null
+  setPlaceholder: (placeholder: string | null) => void
+} | null>(null)
+
+function textLabels(items: SelectPrimitive.Root.Props<unknown>["items"]): string[] {
+  if (!items) return []
+  const labels = Array.isArray(items)
+    ? items.flatMap((item) => (Array.isArray(item?.items) ? item.items : [item])).map((item) => item?.label)
+    : Object.values(items)
+  return labels.filter((label) => typeof label === "string" || typeof label === "number").map(String)
+}
+
+/* Pass `items` (value → label) when labels differ from values so the trigger shows the label. */
+function Select<Value, Multiple extends boolean | undefined = false>(
+  props: SelectPrimitive.Root.Props<Value, Multiple>
+) {
+  const [placeholder, setPlaceholder] = React.useState<string | null>(null)
+  const labels = React.useMemo(() => textLabels(props.items), [props.items])
+  const context = React.useMemo(() => ({ labels, placeholder, setPlaceholder }), [labels, placeholder])
+
+  return (
+    <SelectLabelsContext.Provider value={context}>
+      <SelectPrimitive.Root {...props} />
+    </SelectLabelsContext.Provider>
+  )
+}
+
+function SelectGroup({ ...props }: React.ComponentProps<typeof SelectPrimitive.Group>) {
+  return <SelectPrimitive.Group data-slot="select-group" {...props} />
+}
+
+function valueKey(value: unknown) {
+  try {
+    return JSON.stringify(value) ?? String(value)
+  } catch {
+    return String(value)
+  }
+}
+
+/*
+ * Each new value remounts the label, so it rises in as the popup closes. Only the value shown
+ * on first render stays still; once the value changes, every later value rises in, including
+ * the initial one.
+ */
+function SelectValue({ ...props }: React.ComponentProps<typeof SelectPrimitive.Value>) {
+  const initialKey = React.useRef<string | null>(null)
+  const changed = React.useRef(false)
+  const setPlaceholder = React.useContext(SelectLabelsContext)?.setPlaceholder
+  const placeholder = typeof props.placeholder === "string" ? props.placeholder : null
+
+  React.useLayoutEffect(() => {
+    setPlaceholder?.(placeholder)
+    return () => setPlaceholder?.(null)
+  }, [setPlaceholder, placeholder])
+
+  return (
+    <SelectPrimitive.Value
+      data-slot="select-value"
+      render={(renderProps, state) => {
+        const key = valueKey(state.value)
+        initialKey.current ??= key
+        if (key !== initialKey.current) changed.current = true
+        return (
+          <span
+            {...renderProps}
+            key={key}
+            data-changed={changed.current || undefined}
+            className={cn(
+              renderProps.className,
+              "data-changed:[animation:dogwoman-rise-in_var(--duration-base)_var(--ease-out)_both]"
+            )}
+          />
+        )
+      }}
+      {...props}
+    />
+  )
+}
+
+/*
+ * `fit="widest"` sizes the trigger to its widest text label from the root's `items`, or the
+ * placeholder, so picking an option never resizes it. The container's width still caps it;
+ * below that the value truncates. Multiple selection joins labels and can still truncate.
+ */
+function SelectTrigger({
+  className,
+  size = "default",
+  fit,
+  style,
+  children,
+  ...props
+}: WithClassName<React.ComponentProps<typeof SelectPrimitive.Trigger>> & {
+  size?: "sm" | "default"
+  fit?: "widest"
+}) {
+  const labelsContext = React.useContext(SelectLabelsContext)
+  const iconRef = React.useRef<SVGSVGElement>(null)
+  const fontsVersion = useFontsVersion()
+  const [fitWidth, setFitWidth] = React.useState<number | null>(null)
+
+  const texts = React.useMemo(() => {
+    if (fit !== "widest" || !labelsContext) return []
+    const { labels, placeholder } = labelsContext
+    return placeholder === null ? labels : [...labels, placeholder]
+  }, [fit, labelsContext])
+
+  React.useLayoutEffect(() => {
+    const icon = iconRef.current
+    const trigger = icon?.parentElement
+    if (!icon || !trigger || texts.length === 0) {
+      setFitWidth(null)
+      return
+    }
+
+    /* The value inherits its font from the trigger unless it sets its own. */
+    const textStyle = textStyleOf(trigger.querySelector("[data-slot=select-value]") ?? trigger)
+    const widest = Math.max(...texts.map((text) => naturalWidth(text, textStyle)))
+    const box = getComputedStyle(trigger)
+    const chrome = [
+      box.paddingLeft,
+      box.paddingRight,
+      box.borderLeftWidth,
+      box.borderRightWidth,
+      box.columnGap,
+      getComputedStyle(icon).width,
+    ].reduce((sum, length) => sum + (parseFloat(length) || 0), 0)
+    setFitWidth(Math.ceil(widest + chrome))
+  }, [texts, size, className, fontsVersion])
+
+  return (
+    <SelectPrimitive.Trigger
+      data-slot="select-trigger"
+      data-size={size}
+      data-fit={fit}
+      className={cn(
+        "group/select-trigger flex w-fit items-center justify-between gap-2 rounded-sm border border-input bg-background font-sans text-label whitespace-nowrap text-foreground select-none",
+        "data-[size=default]:h-8 data-[size=default]:pe-2 data-[size=default]:ps-2.5 data-[size=sm]:h-7 data-[size=sm]:pe-1.5 data-[size=sm]:ps-2",
+        "data-fit:max-w-full",
+        "data-placeholder:text-muted-foreground",
+        "focus-ring outline-transparent focus-visible:outline-ring data-popup-open:outline-ring",
+        "transition-[var(--theme-color-properties),outline-width,outline-offset] duration-base ease-out",
+        "aria-invalid:outline-destructive aria-invalid:animate-shake",
+        "data-disabled:cursor-not-allowed data-disabled:bg-disabled data-disabled:text-disabled-foreground",
+        "*:data-[slot=select-value]:line-clamp-1 *:data-[slot=select-value]:flex *:data-[slot=select-value]:items-center *:data-[slot=select-value]:gap-2",
+        "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+        className
+      )}
+      style={
+        fitWidth === null
+          ? style
+          : (state) => ({ ...(typeof style === "function" ? style(state) : style), width: fitWidth })
+      }
+      {...props}
+    >
+      {children}
+      <SelectPrimitive.Icon
+        render={<HugeiconsIcon ref={iconRef} icon={ArrowDown01Icon} strokeWidth={2} />}
+        className={cn(
+          "text-muted-foreground transition-[transform,translate,scale,rotate,var(--theme-color-properties)] duration-slow ease-out",
+          "group-data-popup-open/select-trigger:rotate-180 group-data-disabled/select-trigger:text-disabled-foreground"
+        )}
+      />
+    </SelectPrimitive.Trigger>
+  )
+}
+
+/*
+ * `position="popper"` opens the list below the trigger; `"item-aligned"` lays it over the
+ * trigger so the selected item sits on the value. Side and align apply to popper mode and
+ * to the fallback when item alignment lacks room.
+ */
+function SelectContent({
+  className,
+  children,
+  position = "popper",
+  side,
+  sideOffset = 4,
+  align = "start",
+  alignOffset,
+  collisionPadding,
+  ...props
+}: WithClassName<React.ComponentProps<typeof SelectPrimitive.Popup>> &
+  Pick<
+    React.ComponentProps<typeof SelectPrimitive.Positioner>,
+    "side" | "sideOffset" | "align" | "alignOffset" | "collisionPadding"
+  > & {
+    position?: "popper" | "item-aligned"
+  }) {
+  return (
+    <SelectPrimitive.Portal>
+      <SelectPrimitive.Positioner
+        className="z-50 outline-hidden"
+        alignItemWithTrigger={position === "item-aligned"}
+        side={side}
+        sideOffset={sideOffset}
+        align={align}
+        alignOffset={alignOffset}
+        collisionPadding={collisionPadding}
+      >
+        <SelectPrimitive.Popup
+          data-slot="select-content"
+          className={cn(
+            "flex max-h-(--available-height) min-w-[max(8rem,var(--anchor-width))] flex-col overflow-hidden origin-(--transform-origin)",
+            "rounded-md border border-border bg-popover font-sans text-label text-popover-foreground shadow-floating outline-hidden",
+            /* Grows in from 4px toward the trigger; closing fades and shrinks back. */
+            "transition-[opacity,scale,translate,var(--theme-color-properties)] duration-base ease-out data-ending-style:duration-fast",
+            "data-starting-style:scale-[0.97] data-starting-style:opacity-0",
+            "data-ending-style:scale-[0.97] data-ending-style:opacity-0",
+            "data-starting-style:data-[side=bottom]:-translate-y-1 data-starting-style:data-[side=top]:translate-y-1",
+            "data-starting-style:data-[side=left]:translate-x-1 data-starting-style:data-[side=right]:-translate-x-1",
+            "data-starting-style:data-[side=inline-start]:translate-x-1 data-starting-style:data-[side=inline-end]:-translate-x-1",
+            "rtl:data-starting-style:data-[side=inline-start]:-translate-x-1 rtl:data-starting-style:data-[side=inline-end]:translate-x-1",
+            className
+          )}
+          {...props}
+        >
+          {/* The list scrolls inside the surface, so the edge fade leaves its border and shadow whole. */}
+          <SelectPrimitive.List
+            data-slot="select-list"
+            className="relative isolate min-h-0 overflow-x-hidden overflow-y-auto p-1 scrollbar-thin scroll-fade-y"
+          >
+            {children}
+            <Highlight itemSelector="[role=option]" activeSelector="[data-highlighted]" />
+          </SelectPrimitive.List>
+        </SelectPrimitive.Popup>
+      </SelectPrimitive.Positioner>
+    </SelectPrimitive.Portal>
+  )
+}
+
+/* Labels its parent `SelectGroup`; render it inside one. */
+function SelectLabel({
+  className,
+  ...props
+}: WithClassName<React.ComponentProps<typeof SelectPrimitive.GroupLabel>>) {
+  return (
+    <SelectPrimitive.GroupLabel
+      data-slot="select-label"
+      className={cn("px-2 py-1 text-caption tracking-wide text-muted-foreground uppercase", className)}
+      {...props}
+    />
+  )
+}
+
+function SelectItem({
+  className,
+  children,
+  ...props
+}: WithClassName<React.ComponentProps<typeof SelectPrimitive.Item>>) {
+  return (
+    <SelectPrimitive.Item
+      data-slot="select-item"
+      className={cn(
+        "group/select-item relative flex h-7 w-full cursor-default items-center gap-2 rounded-sm ps-2 pe-8 text-label outline-none select-none",
+        "data-disabled:pointer-events-none data-disabled:text-disabled-foreground",
+        "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+        className
+      )}
+      {...props}
+    >
+      <span data-slot="select-item-indicator" className="absolute end-2 flex size-4 items-center justify-center">
+        {/* Always mounted so the tick can animate out as well as in. */}
+        <SelectPrimitive.ItemIndicator keepMounted className="grid place-items-center">
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className="size-4"
+          >
+            {/* Tick02 geometry from HugeIcons. */}
+            <path d="M5 14L8.5 17.5L19 6.5" pathLength={1} className={cn(tickClassName)} />
+          </svg>
+        </SelectPrimitive.ItemIndicator>
+      </span>
+      <SelectPrimitive.ItemText data-slot="select-item-text" className="flex items-center gap-2">
+        {children}
+      </SelectPrimitive.ItemText>
+    </SelectPrimitive.Item>
+  )
+}
+
+function SelectSeparator({
+  className,
+  ...props
+}: WithClassName<React.ComponentProps<typeof SelectPrimitive.Separator>>) {
+  return (
+    <SelectPrimitive.Separator
+      data-slot="select-separator"
+      className={cn("pointer-events-none -mx-1 my-1 h-px bg-border", className)}
+      {...props}
+    />
+  )
+}
+
+export {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+}

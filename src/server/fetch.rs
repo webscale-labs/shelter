@@ -53,6 +53,7 @@ use crate::server::error::ApiResult;
 use crate::server::project::PackMeta;
 use crate::server::project::Project;
 use crate::server::project::ProjectSource;
+use crate::server::storage::CloneKind;
 
 /// Change ID -> commits the client has with that change ID.
 type PredecessorHints = HashMap<Bytes, Vec<Bytes>>;
@@ -349,11 +350,18 @@ fn stream_response(project: Arc<Project>, selection: Selection, abort_record: bo
 /// downloadable for the superseded grace period.
 async fn cached_clone(project: Arc<Project>, request: pb::FetchRequest) -> ApiResult<Response> {
     let view_key = view_key(&project.current_view());
-    if let Some(hash) = project.storage.clone_for_view(project.id, &view_key).await? {
+    let storage = &project.storage;
+    if let Some(hash) = storage
+        .clone_for_view(project.id, CloneKind::Shelter, &view_key)
+        .await?
+    {
         return Ok(redirect_to_clone(&hash));
     }
     let _guard = project.clone_lock.lock().await;
-    if let Some(hash) = project.storage.clone_for_view(project.id, &view_key).await? {
+    if let Some(hash) = storage
+        .clone_for_view(project.id, CloneKind::Shelter, &view_key)
+        .await?
+    {
         return Ok(redirect_to_clone(&hash));
     }
     let selection = select(&project, &request)?;
@@ -375,7 +383,10 @@ async fn cached_clone(project: Arc<Project>, request: pb::FetchRequest) -> ApiRe
         }
     }
     let body = Bytes::from(chunks.concat());
-    let hash = project.storage.put_clone(project.id, &view_key, body).await?;
+    let hash = project
+        .storage
+        .put_clone(project.id, CloneKind::Shelter, &view_key, body)
+        .await?;
     tracing::info!(project = %project.key, clone = %hash, "cached full clone");
     Ok(redirect_to_clone(&hash))
 }
@@ -431,7 +442,7 @@ fn clone_expired() -> ApiError {
 /// A stable name for the refs of a view (the op sequence number is left out
 /// so that operations that don't change refs, like compaction, keep the
 /// cache warm).
-fn view_key(view: &pb::View) -> String {
+pub(crate) fn view_key(view: &pb::View) -> String {
     let refs = pb::View {
         op_seq: 0,
         bookmarks: view.bookmarks.clone(),
