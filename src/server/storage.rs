@@ -169,7 +169,7 @@ impl ProjectId {
         &self.0
     }
 
-    /// The ID of the project's row in the live table `projects`.
+    /// The UUID embedded in this project ID.
     pub fn uuid(&self) -> Uuid {
         Uuid::from_bytes(self.0)
     }
@@ -266,7 +266,7 @@ impl Storage {
         &self.description
     }
 
-    /// The database, which the live store shares.
+    /// The database, which SeaORM shares.
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
@@ -351,10 +351,9 @@ impl Storage {
         .execute(&mut *tx)
         .await
         .map_err(|err| match err.as_database_error() {
-            Some(db) if db.is_unique_violation() => ApiError::conflict(
-                "project_exists",
-                format!("project {path} already exists"),
-            ),
+            Some(db) if db.is_unique_violation() => {
+                ApiError::conflict("project_exists", format!("project {path} already exists"))
+            }
             _ => err.into(),
         })?
         .rows_affected();
@@ -399,11 +398,12 @@ impl Storage {
     pub async fn delete_project(&self, project: ProjectId) -> ApiResult<bool> {
         let namespace = project.namespace();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let clones: Vec<String> =
-            sqlx::query_scalar("DELETE FROM shelter_clones WHERE project_id = ? RETURNING clone_id")
-                .bind(project.as_bytes())
-                .fetch_all(&mut *tx)
-                .await?;
+        let clones: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM shelter_clones WHERE project_id = ? RETURNING clone_id",
+        )
+        .bind(project.as_bytes())
+        .fetch_all(&mut *tx)
+        .await?;
         let packs: Vec<String> =
             sqlx::query_scalar("DELETE FROM shelter_packs WHERE project_id = ? RETURNING pack_id")
                 .bind(project.as_bytes())
@@ -693,11 +693,12 @@ impl Storage {
     pub async fn drop_clones(&self, project: ProjectId) -> ApiResult<u64> {
         let namespace = project.namespace();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let clones: Vec<String> =
-            sqlx::query_scalar("DELETE FROM shelter_clones WHERE project_id = ? RETURNING clone_id")
-                .bind(project.as_bytes())
-                .fetch_all(&mut *tx)
-                .await?;
+        let clones: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM shelter_clones WHERE project_id = ? RETURNING clone_id",
+        )
+        .bind(project.as_bytes())
+        .fetch_all(&mut *tx)
+        .await?;
         for clone_id in &clones {
             let id: AssetId = clone_id.parse().map_err(ApiError::internal)?;
             self.assets

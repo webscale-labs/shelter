@@ -3,19 +3,18 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::Args;
 use clap::Parser;
 use clap::Subcommand;
+use sea_orm::DatabaseConnection;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
-use treat::identity::System;
-use treat::live::LiveService;
 
 use crate::server::api;
+use crate::server::db;
 use crate::server::git_http;
 use crate::server::project::Limits;
 use crate::server::project::Registry;
@@ -28,13 +27,11 @@ treat::modules!();
 #[cfg(test)]
 mod tests;
 
-/// The state of the server: the projects of its store and the live table that mirrors them.
+/// The state of the server: the projects of its store and the SeaORM database connection.
 #[derive(Clone)]
 pub struct AppState {
     pub registry: Arc<Registry>,
-    pub live: LiveService,
-    /// The system actor that writes the live table, kept by the setup of the live service.
-    pub system: Arc<OnceLock<System>>,
+    pub db: DatabaseConnection,
 }
 
 #[treat::treat(AppState)]
@@ -203,13 +200,10 @@ async fn serve(storage: Arc<Storage>, args: ServeArgs) -> anyhow::Result<()> {
     };
     let registry = Arc::new(Registry::new(storage.clone(), limits));
     registry.spawn_janitor(Duration::from_secs(args.project_idle_secs));
-    let live = projects::live_service(&storage)?;
-    let state = AppState {
-        registry,
-        live: live.clone(),
-        system: Arc::default(),
-    };
-    live.migrate(&state).await?;
+    let db = db::connect_sqlite(storage.pool().clone());
+    db::sync_schema(&db).await?;
+    let state = AppState { registry, db };
+    projects::reconcile(&state).await?;
 
     // Before Treat's release packaging, the local launcher supplies the verified artifact.
     let path = std::env::var("TREAT_TEST_BUN_ARTIFACT")
@@ -224,7 +218,6 @@ async fn serve(storage: Arc<Storage>, args: ServeArgs) -> anyhow::Result<()> {
         .artifact(artifact)
         .workers(NonZeroUsize::MIN)
         .assets(storage.assets())
-        .live(&live)
         .start()
         .await?;
     let router = router

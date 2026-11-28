@@ -103,8 +103,14 @@ pub async fn push(project: &Project, request: pb::PushRequest) -> ApiResult<pb::
         for (is_tag, update) in all_updates(&request) {
             let refs = if is_tag { &tags } else { &bookmarks };
             let actual = refs.get(&update.name).cloned();
-            let (outcome, message) =
-                check_update(project, &overlay, update, actual.as_ref(), &mut seen, is_tag);
+            let (outcome, message) = check_update(
+                project,
+                &overlay,
+                update,
+                actual.as_ref(),
+                &mut seen,
+                is_tag,
+            );
             if outcome == Outcome::Updated {
                 changes.push(pb::RefChange {
                     name: update.name.clone(),

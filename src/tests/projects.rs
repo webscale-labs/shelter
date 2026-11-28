@@ -1,7 +1,8 @@
-//! The live table `projects` follows creates, pushes, edits, moves and deletes, and reconciles
+//! The SeaORM `projects` table follows creates, pushes, edits, moves and deletes, and reconciles
 //! with the records at start.
 
 use prost::Message as _;
+use sea_orm::{EntityTrait, QueryOrder};
 use shelter_proto::pb;
 use treat::axum::http::StatusCode;
 
@@ -12,16 +13,21 @@ use super::prune::create;
 use super::prune::push;
 use super::temp_project;
 use crate::AppState;
+use crate::server::entities::project;
 use crate::server::project::Limits;
-use crate::server::projects::Project;
 use crate::server::storage::ProjectPath;
+use crate::server::typeid::ProjectId;
 
 /// The rows of the table as the home page reads them: `(path, op_seq)` by path.
 async fn rows(state: &AppState) -> Vec<(String, i64)> {
-    let query = Project::query().order_by(Project::PATH.asc());
-    let live = state.live.public().live(&query).await.unwrap();
-    live.rows()
-        .map(|row| (row.path.clone(), row.op_seq))
+    let projects = project::Entity::find()
+        .order_by_asc(project::Column::Path)
+        .all(&state.db)
+        .await
+        .unwrap();
+    projects
+        .into_iter()
+        .map(|row| (row.path, row.op_seq))
         .collect()
 }
 
@@ -32,19 +38,26 @@ async fn the_table_follows_creates_and_pushes_and_catches_up_at_start() {
     let app = super::router(state.clone());
     assert!(rows(&state).await.is_empty());
 
-    let project = create(&app).await;
+    let project_id = create(&app).await;
+    let id = ProjectId::from_uuid(project_id.uuid());
     assert_eq!(rows(&state).await, [("alice/demo".to_owned(), 0)]);
-    let query = Project::query().filter(Project::ID.eq(project.uuid()));
-    let created = state.live.public().live(&query).await.unwrap();
-    let created = created.rows().next().unwrap();
+    let created = project::Entity::find_by_id(id.clone())
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(created.default_bookmark, "main");
     assert_eq!(created.updated_at, created.created_at);
 
     let (pack, commit) = Commit::new("first").file("a.txt", b"a\n", None).pack();
     push(&app, pack, None, &commit).await;
     assert_eq!(rows(&state).await, [("alice/demo".to_owned(), 1)]);
-    let pushed = state.live.public().live(&query).await.unwrap();
-    assert!(pushed.rows().next().unwrap().updated_at >= created.created_at);
+    let pushed = project::Entity::find_by_id(id)
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pushed.updated_at >= created.created_at);
 
     // A project whose row was never written, as after a crash between
     // its record and its row, appears when the next process starts.
@@ -59,17 +72,14 @@ async fn the_table_follows_creates_and_pushes_and_catches_up_at_start() {
 
 /// The rows of the table: `(path, description, default_bookmark, op_seq)` by path.
 async fn full_rows(state: &AppState) -> Vec<(String, String, String, i64)> {
-    let query = Project::query().order_by(Project::PATH.asc());
-    let live = state.live.public().live(&query).await.unwrap();
-    live.rows()
-        .map(|row| {
-            (
-                row.path.clone(),
-                row.description.clone(),
-                row.default_bookmark.clone(),
-                row.op_seq,
-            )
-        })
+    let projects = project::Entity::find()
+        .order_by_asc(project::Column::Path)
+        .all(&state.db)
+        .await
+        .unwrap();
+    projects
+        .into_iter()
+        .map(|row| (row.path, row.description, row.default_bookmark, row.op_seq))
         .collect()
 }
 
@@ -120,8 +130,14 @@ async fn the_table_follows_edits_moves_and_deletes_and_reconciles_at_start() {
     )
     .await;
     assert_eq!(full_rows(&state).await, [row("carol/moved", "a demo", "trunk", 3)]);
-    let query = Project::query().filter(Project::ID.eq(demo.uuid()));
-    assert_eq!(state.live.public().live(&query).await.unwrap().rows().count(), 1);
+    let demo_id = ProjectId::from_uuid(demo.uuid());
+    assert!(
+        project::Entity::find_by_id(demo_id)
+            .one(&state.db)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     let (status, _) = call(&app, "DELETE", "/api/v1/projects/carol/moved", vec![]).await;
     assert_eq!(status, StatusCode::NO_CONTENT);

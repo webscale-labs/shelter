@@ -2,8 +2,7 @@
 
 import Folder01Icon from "@hugeicons/core-free-icons/Folder01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { type LiveValue, useLive } from "@treatjs/live";
-import type { Project } from "$/projects";
+import type { ProjectSummary } from "$/projects";
 import { Badge } from "@/components/ui/badge";
 import {
   Empty,
@@ -24,13 +23,10 @@ import {
 import { Snippet } from "@/components/ui/snippet";
 
 /**
- * The hosted projects. It shows the rows of the server render during hydration, then the rows of
- * the live table, so a project created or pushed elsewhere appears without a reload.
+ * The hosted projects listed from the server's SeaORM `projects` table.
  */
-export function ProjectList({ value }: { value: LiveValue<Project> }) {
-  const { rows } = useLive(value);
-
-  if (rows.length === 0) {
+export function ProjectList({ projects }: { projects: ProjectSummary[] }) {
+  if (projects.length === 0) {
     return (
       <Empty className="border border-dashed border-border bg-card">
         <EmptyHeader>
@@ -53,7 +49,7 @@ export function ProjectList({ value }: { value: LiveValue<Project> }) {
 
   return (
     <ItemGroup variant="outline" className="bg-card">
-      {rows.map((project) => (
+      {projects.map((project) => (
         <Item key={project.id}>
           <ItemContent>
             <ItemTitle className="font-mono">{project.path}</ItemTitle>

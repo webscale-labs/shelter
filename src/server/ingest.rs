@@ -82,7 +82,10 @@ impl Ingest<'_> {
                         format!("delta base {kind} {} not found", short_hex(&key.1)),
                     ));
                 }
-                return self.project.read_payload(Some(self.bases), kind, &key.1).await;
+                return self
+                    .project
+                    .read_payload(Some(self.bases), kind, &key.1)
+                    .await;
             };
             // Evicted from the cache: decode it again from the upload.
             let frame = parse_single_frame(&self.body[local.offset..local.offset + local.len])?;
@@ -150,11 +153,7 @@ pub struct Ingested {
 
 /// Validates and stores an uploaded pack. `bases` names earlier uploads
 /// whose objects may serve as delta bases.
-pub async fn ingest_pack(
-    project: &Project,
-    body: Bytes,
-    bases: &[String],
-) -> ApiResult<Ingested> {
+pub async fn ingest_pack(project: &Project, body: Bytes, bases: &[String]) -> ApiResult<Ingested> {
     let id_len = project.id_len();
     let limits = project.limits().clone();
     let base_overlay = project.load_overlay(bases).await?;

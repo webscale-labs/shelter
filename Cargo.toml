@@ -60,9 +60,8 @@ publish.workspace = true
 
 [dependencies]
 # Treat Assets keep the pack files and clone snapshots, in a directory or an S3 bucket, with their
-# rows in the SQLite database of the server. The live table of the projects shares that
-# database.
-treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0", features = ["assets-s3", "assets-sqlite", "live-sqlite"] }
+# rows in the SQLite database of the server. Shelter's SeaORM entities share that database.
+treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0", features = ["assets-s3", "assets-sqlite", "chrono"] }
 shelter-proto.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
@@ -77,6 +76,18 @@ http-body-util = "0.1"
 lru.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
+sea-orm = { version = "2.0", features = [
+    "sqlx-sqlite",
+    "sqlx-postgres",
+    "runtime-tokio-rustls",
+    "macros",
+    "with-chrono",
+    "with-json",
+    "entity-registry",
+    "schema-sync",
+] }
+serde.workspace = true
+serde_json.workspace = true
 sha1 = "0.11"
 sha2 = "0.11"
 thiserror.workspace = true
@@ -87,10 +98,9 @@ tracing-subscriber.workspace = true
 zlib-rs = "0.6"
 zstd.workspace = true
 tower-http = { version = "0.6", features = ["trace"] }
-uuid = { version = "1", default-features = false }
+uuid = { version = "1", default-features = false, features = ["v7"] }
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 

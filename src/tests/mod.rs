@@ -8,6 +8,7 @@
 mod api;
 mod conformance;
 mod crud;
+mod entities;
 mod git_http;
 mod prune;
 mod projects;
@@ -73,13 +74,13 @@ impl TestStore {
 
     /// The state of a new server process on this store.
     pub async fn state(&self, limits: Limits) -> AppState {
-        let live = crate::server::projects::live_service(&self.storage).unwrap();
+        let db = crate::server::db::connect_sqlite(self.storage.pool().clone());
+        crate::server::db::sync_schema(&db).await.unwrap();
         let state = AppState {
             registry: Arc::new(Registry::new(self.storage.clone(), limits)),
-            live: live.clone(),
-            system: Arc::default(),
+            db,
         };
-        live.migrate(&state).await.unwrap();
+        crate::server::projects::reconcile(&state).await.unwrap();
         state
     }
 

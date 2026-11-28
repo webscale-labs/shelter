@@ -39,10 +39,10 @@ use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::fetch;
 use crate::server::ingest;
-use crate::server::push;
 use crate::server::project::Project;
 use crate::server::project::Registry;
 use crate::server::projects;
+use crate::server::push;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
 
@@ -271,8 +271,13 @@ pub async fn project_post(
             let request: pb::CreateProjectRequest = decode(body)?;
             let project = registry.create(&key, request).await?;
             tracing::info!(project = %key, "created project");
-            mirror(state, &project.info(), project.config.created_at_millis, projects::insert)
-                .await;
+            mirror(
+                state,
+                &project.info(),
+                project.config.created_at_millis,
+                projects::insert,
+            )
+            .await;
             Ok((StatusCode::CREATED, Proto(project.info())).into_response())
         }
         "fetch" => {
@@ -339,7 +344,9 @@ pub async fn project_delete(
     let guard = match param(params, "project_id") {
         Some(hex)
             if hex.len() == 32
-                && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
         {
             hex::decode(hex)
                 .ok()
@@ -378,17 +385,17 @@ fn bad_project_id() -> ApiError {
     )
 }
 
-/// Writes the row of a project to the live table of the home page with `write`. Its records
+/// Writes the row of a project to the SeaORM `projects` table with `write`. Its records
 /// are already committed, so a failure only delays the row until the next push or start.
 async fn mirror<F>(
     state: &AppState,
     info: &pb::ProjectInfo,
     updated_at_millis: i64,
-    write: impl AsyncFnOnce(&AppState, projects::Project) -> Result<(), F>,
+    write: impl AsyncFnOnce(&AppState, crate::server::entities::project::Model) -> Result<(), F>,
 ) where
     F: std::fmt::Display,
 {
-    let Some(row) = projects::Project::new(info, updated_at_millis) else {
+    let Some(row) = projects::from_info(info, updated_at_millis) else {
         return;
     };
     if let Err(err) = write(state, row).await {
@@ -445,8 +452,7 @@ async fn has(project: &Project, request: pb::HasRequest) -> ApiResult<pb::HasRes
 
 async fn push(project: Arc<Project>, request: pb::PushRequest) -> ApiResult<pb::PushResponse> {
     let response = push::push(&project, request).await?;
-    if response.accepted && project.current_op().packs.len() > project.limits().compact_min_packs
-    {
+    if response.accepted && project.current_op().packs.len() > project.limits().compact_min_packs {
         // Merge small packs in the background, off the push's latency path.
         tokio::spawn(async move {
             if let Err(err) = project.maybe_compact().await {

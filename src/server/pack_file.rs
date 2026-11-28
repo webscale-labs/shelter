@@ -195,7 +195,10 @@ mod tests {
             );
             storage.put_pack(project, &file).await.unwrap();
 
-            let (meta, read) = read_index(storage, project, &file.id).await.unwrap().unwrap();
+            let (meta, read) = read_index(storage, project, &file.id)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(read, index);
             assert_eq!(meta.data_offset, file.head.len() as u64);
             assert_eq!(meta.size, 5);

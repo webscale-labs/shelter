@@ -7,7 +7,7 @@ import { Separator } from "@/components/ui/separator";
 import { ThemeSwitcher } from "@/components/ui/theme-switcher";
 
 export default async function Home() {
-  const [{ version, store }, live] = await Promise.all([overview(), allProjects()]);
+  const [{ version, store }, projects] = await Promise.all([overview(), allProjects()]);
 
   return (
     <div className="min-h-dvh bg-background text-foreground">
@@ -54,7 +54,7 @@ export default async function Home() {
             <h2 className="font-display text-tab text-foreground">Projects</h2>
           </div>
           <Separator />
-          <ProjectList value={live} />
+          <ProjectList projects={projects} />
         </section>
       </main>
     </div>

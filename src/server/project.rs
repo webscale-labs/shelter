@@ -520,13 +520,12 @@ impl Project {
         validate_pack_id(pack_id)?;
         let Some((meta, index)) = pack_file::read_index(&self.storage, self.id, pack_id).await?
         else {
-            return Err(
-                self.unless_deleted(ApiError::bad_request(
+            return Err(self
+                .unless_deleted(ApiError::bad_request(
                     "unknown_pack",
                     format!("pack {pack_id} has not been uploaded"),
                 ))
-                .await,
-            );
+                .await);
         };
         Ok((Arc::new(meta), Arc::new(index)))
     }
@@ -841,7 +840,11 @@ impl Project {
     /// Reads a byte range of a pack file, which must lie inside the file.
     async fn read_stored(&self, pack_id: &str, range: std::ops::Range<u64>) -> ApiResult<Bytes> {
         let len = range.end - range.start;
-        let Some((bytes, _)) = self.storage.read_pack(self.id, pack_id, Some(range)).await? else {
+        let Some((bytes, _)) = self
+            .storage
+            .read_pack(self.id, pack_id, Some(range))
+            .await?
+        else {
             return Err(self.unless_deleted(missing_pack(pack_id)).await);
         };
         if bytes.len() as u64 != len {
@@ -1041,7 +1044,10 @@ impl ObjectSource for ProjectSource<'_> {
     }
 
     async fn tree(&self, _path: &str, id: &Bytes) -> Result<Arc<pb::Tree>, WalkError> {
-        if !self.project.has_object_in(self.overlay, ObjectKind::Tree, id) {
+        if !self
+            .project
+            .has_object_in(self.overlay, ObjectKind::Tree, id)
+        {
             return Err(WalkError::not_found(ObjectKind::Tree, id));
         }
         self.project
