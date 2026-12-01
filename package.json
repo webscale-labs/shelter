@@ -34,7 +34,7 @@
     "@tanstack/react-table": "^9.2.6",
     "@treatjs/live": "file:.treat-local/packages/treatjs-live-0.1.0-e0ee3507234d0ce20852f26161c1013b33c29ea1d93ebf20cf537f89e932b6d9.tgz",
     "@treatjs/schema": "file:.treat-local/packages/treatjs-schema-0.1.0-63425c6e40e860a45eed6afc774821b9186a8e870fafb564e1c5d40fe923b352.tgz",
-    "@treatjs/vite": "file:.treat-local/packages/treatjs-vite-0.1.0-15751c92fabc5fecbac14438116a82f92031f7d0e6f3025487bf7a6e8643d676.tgz",
+    "@treatjs/vite": "file:.treat-local/packages/treatjs-vite-0.1.0-f4804d7433fadceaf71f46f657624d26f138fbc6b22c4d6fe120e2b3bcd9c51f.tgz",
     "class-variance-authority": "^0.7.1",
     "cmdk": "^1.1.1",
     "cn": "^0.4.0",
@@ -63,7 +63,7 @@
     "react-server-dom-webpack": "19.2.8",
     "vite": "8.1.3",
     "@treatjs/schema": "file:.treat-local/packages/treatjs-schema-0.1.0-63425c6e40e860a45eed6afc774821b9186a8e870fafb564e1c5d40fe923b352.tgz",
-    "@treatjs/vite": "file:.treat-local/packages/treatjs-vite-0.1.0-15751c92fabc5fecbac14438116a82f92031f7d0e6f3025487bf7a6e8643d676.tgz",
+    "@treatjs/vite": "file:.treat-local/packages/treatjs-vite-0.1.0-f4804d7433fadceaf71f46f657624d26f138fbc6b22c4d6fe120e2b3bcd9c51f.tgz",
     "@treatjs/live": "file:.treat-local/packages/treatjs-live-0.1.0-e0ee3507234d0ce20852f26161c1013b33c29ea1d93ebf20cf537f89e932b6d9.tgz"
   }
 }

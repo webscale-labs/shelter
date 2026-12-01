@@ -26,7 +26,7 @@
         "@tanstack/react-table": "^9.2.6",
         "@treatjs/live": "file:.treat-local/packages/treatjs-live-0.1.0-e0ee3507234d0ce20852f26161c1013b33c29ea1d93ebf20cf537f89e932b6d9.tgz",
         "@treatjs/schema": "file:.treat-local/packages/treatjs-schema-0.1.0-63425c6e40e860a45eed6afc774821b9186a8e870fafb564e1c5d40fe923b352.tgz",
-        "@treatjs/vite": "file:.treat-local/packages/treatjs-vite-0.1.0-15751c92fabc5fecbac14438116a82f92031f7d0e6f3025487bf7a6e8643d676.tgz",
+        "@treatjs/vite": "file:.treat-local/packages/treatjs-vite-0.1.0-f4804d7433fadceaf71f46f657624d26f138fbc6b22c4d6fe120e2b3bcd9c51f.tgz",
         "class-variance-authority": "^0.7.1",
         "cmdk": "^1.1.1",
         "cn": "^0.4.0",
@@ -54,7 +54,7 @@
   "overrides": {
     "@treatjs/live": "file:.treat-local/packages/treatjs-live-0.1.0-e0ee3507234d0ce20852f26161c1013b33c29ea1d93ebf20cf537f89e932b6d9.tgz",
     "@treatjs/schema": "file:.treat-local/packages/treatjs-schema-0.1.0-63425c6e40e860a45eed6afc774821b9186a8e870fafb564e1c5d40fe923b352.tgz",
-    "@treatjs/vite": "file:.treat-local/packages/treatjs-vite-0.1.0-15751c92fabc5fecbac14438116a82f92031f7d0e6f3025487bf7a6e8643d676.tgz",
+    "@treatjs/vite": "file:.treat-local/packages/treatjs-vite-0.1.0-f4804d7433fadceaf71f46f657624d26f138fbc6b22c4d6fe120e2b3bcd9c51f.tgz",
     "react": "19.2.8",
     "react-dom": "19.2.8",
     "react-server-dom-webpack": "19.2.8",
@@ -339,7 +339,7 @@
 
     "@treatjs/schema": ["@treatjs/schema@.treat-local/packages/treatjs-schema-0.1.0-63425c6e40e860a45eed6afc774821b9186a8e870fafb564e1c5d40fe923b352.tgz", {}, "sha512-eIBlrZv5xMM8jeMB5Hz0FosYxcogR9KFCi2KEaX6E1tg/OpWpH2DhvSl1mLkQz/kb9Q0O3Tak+ZzqGloY1R+QA=="],
 
-    "@treatjs/vite": ["@treatjs/vite@.treat-local/packages/treatjs-vite-0.1.0-15751c92fabc5fecbac14438116a82f92031f7d0e6f3025487bf7a6e8643d676.tgz", { "dependencies": { "@treatjs/schema": "0.1.0", "@vitejs/plugin-react": "6.1.1", "@vitejs/plugin-rsc": "0.5.35", "magic-string": "1.4.2" }, "peerDependencies": { "react": "19.2.8", "react-dom": "19.2.8", "react-server-dom-webpack": "19.2.8", "vite": "8.1.3" } }, "sha512-sQoUyvE69dnq4PhtIdkvxHUte5iWk+1zZMhDAdf4htsysVsCr8wQ6sKK285kBJv/gWYgcGSUjBAi8UAOATftww=="],
+    "@treatjs/vite": ["@treatjs/vite@.treat-local/packages/treatjs-vite-0.1.0-f4804d7433fadceaf71f46f657624d26f138fbc6b22c4d6fe120e2b3bcd9c51f.tgz", { "dependencies": { "@treatjs/schema": "0.1.0", "@vitejs/plugin-react": "6.1.1", "@vitejs/plugin-rsc": "0.5.35", "magic-string": "1.4.2" }, "peerDependencies": { "react": "19.2.8", "react-dom": "19.2.8", "react-server-dom-webpack": "19.2.8", "vite": "8.1.3" } }, "sha512-ekF2r1qsq28lqzOCfF4wrWol15yxo/v9dV2sJc5Rvuc0onIPXp4NEbeduqENFH9hJL4IqP/RNUGByK3cyucL/A=="],
 
     "@tybys/wasm-util": ["@tybys/wasm-util@0.10.4", "", { "dependencies": { "tslib": "^2.4.0" } }, "sha512-W3c4gRigFS0T/Ma4qIYF3GDAc5AQdHb1yL5znJT1Zv1YaD9Kitx656wBjvr19qbiosmZT8lWDM5BEMynUqX65A=="],
 
