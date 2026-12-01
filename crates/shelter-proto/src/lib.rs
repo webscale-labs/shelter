@@ -27,6 +27,10 @@ pub mod walk;
 #[allow(clippy::all, missing_docs)]
 pub mod pb {
     include!(concat!(env!("OUT_DIR"), "/shelter.v1.rs"));
+
+    /// The encoded `FileDescriptorSet` of these messages, for reflection.
+    pub const FILE_DESCRIPTOR_SET: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/file_descriptor_set.bin"));
 }
 
 pub use ids::ObjectKind;

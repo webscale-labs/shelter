@@ -15,6 +15,8 @@ use treat::axum::http::header;
 use treat::axum::response::IntoResponse;
 use treat::axum::response::Response;
 
+use crate::server::api::MessageName;
+
 #[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
@@ -73,7 +75,7 @@ impl IntoResponse for ApiError {
             code: self.code.to_owned(),
             message: self.message,
         };
-        (
+        let mut response = (
             self.status,
             [
                 (header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF),
@@ -84,7 +86,11 @@ impl IntoResponse for ApiError {
             ],
             body.encode_to_vec(),
         )
-            .into_response()
+            .into_response();
+        response
+            .extensions_mut()
+            .insert(MessageName::of::<pb::Error>());
+        response
     }
 }
 

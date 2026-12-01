@@ -1045,6 +1045,45 @@ async fn errors_are_protobuf() {
 }
 
 #[tokio::test]
+async fn browsers_get_protobuf_bodies_as_json_text() {
+    let store = TestStore::new().await;
+    let app = app(&store).await;
+    let browser = |uri: &str| {
+        Request::builder()
+            .uri(uri)
+            .header("accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let response = app.clone().oneshot(browser("/api/v1/info")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(response.headers()["vary"], "accept");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(info["api_versions"], serde_json::json!([1]));
+    assert_eq!(info["max_inline_pack_size"], 8 << 20);
+
+    let response = app
+        .clone()
+        .oneshot(browser("/api/v1/projects/nobody/nothing"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(response.headers()["shelter-error-code"], "project_not_found");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["code"], "project_not_found");
+
+    // Other clients still get protobuf.
+    let (status, body) = call(&app, "GET", "/api/v1/info", vec![]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pb::ServerInfo::decode(body).unwrap().api_versions, [1]);
+}
+
+#[tokio::test]
 async fn uploads_validate_known_objects_has_is_capped_and_etags_match_loosely() {
     let store = TestStore::new().await;
     let app = app(&store).await;

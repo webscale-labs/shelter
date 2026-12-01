@@ -77,6 +77,8 @@ http-body-util = "0.1"
 lru.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
+# Renders protobuf responses as JSON for browsers.
+prost-reflect = { version = "0.16", features = ["serde"] }
 sea-orm = { version = "2.0", features = [
     "sqlx-sqlite",
     "sqlx-postgres",

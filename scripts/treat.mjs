@@ -2,6 +2,49 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { inShell, json, local, project, report, run } from "./local.mjs";
 
+// `treat dev` starts the server without arguments, so `dev` hands the server's own options to it
+// as the environment variables that each one also reads (`Cli` in src/main.rs). `--listen` is
+// not among them: `treat dev` gives the server its address, and `--address` sets the browser's.
+const SERVER_OPTIONS = {
+  "--data": "SHELTER_DATA",
+  "--s3-bucket": "SHELTER_S3_BUCKET",
+  "--s3-endpoint": "SHELTER_S3_ENDPOINT",
+  "--s3-region": "SHELTER_S3_REGION",
+  "--s3-access-key": "AWS_ACCESS_KEY_ID",
+  "--s3-secret-key": "AWS_SECRET_ACCESS_KEY",
+  "--max-pack-mib": "SHELTER_MAX_PACK_MIB",
+  "--max-inline-pack-mib": "SHELTER_MAX_INLINE_PACK_MIB",
+  "--clone-cache-mib": "SHELTER_CLONE_CACHE_MIB",
+  "--project-idle-secs": "SHELTER_PROJECT_IDLE_SECS",
+  "--compact-min-packs": "SHELTER_COMPACT_MIN_PACKS",
+  "--cache-mib": "SHELTER_CACHE_MIB",
+  "--origin": "SHELTER_ORIGIN",
+  "--auth-key": "SHELTER_AUTH_KEY",
+  "--github-client-id": "GITHUB_CLIENT_ID",
+  "--github-client-secret": "GITHUB_CLIENT_SECRET",
+  "--admin-github-logins": "SHELTER_ADMIN_GITHUB_LOGINS",
+};
+
+/** Splits the server options, as `--name value` or `--name=value`, from the `treat dev` options. */
+function splitServerOptions(args) {
+  const treat = [];
+  const env = {};
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    const equals = arg.indexOf("=");
+    const flag = equals === -1 ? arg : arg.slice(0, equals);
+    const name = SERVER_OPTIONS[flag];
+    if (name === undefined) {
+      treat.push(arg);
+      continue;
+    }
+    const value = equals === -1 ? args[(index += 1)] : arg.slice(equals + 1);
+    if (value === undefined) throw new Error(`${flag} needs a value`);
+    env[name] = value;
+  }
+  return { treat, env };
+}
+
 /**
  * Loads key/value pairs from `<project>/.env` (supporting both regular files
  * and 1Password Environments named pipes/FIFOs) without overriding variables
@@ -66,6 +109,10 @@ try {
       run("bun", ["x", "--bun", "tsc", "--noEmit"], { env });
     } else if (args[0] === "start") {
       run(join(project, "target/release/shelter-server"), args.slice(1), { env });
+    } else if (args[0] === "dev") {
+      // Server options given on the command line win over the environment and `.env`.
+      const server = splitServerOptions(args.slice(1));
+      run(cli, ["dev", ...server.treat], { env: { ...env, ...server.env } });
     } else {
       run(cli, args, { env });
     }

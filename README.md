@@ -25,6 +25,8 @@ Open http://127.0.0.1:3000 for the home page; the API is under `/api/v1` at the 
 npm run dev -- --address 127.0.0.1:3100
 ```
 
+`npm run dev` (or `bun dev`) also takes the server options of the table below, except `--listen`, such as `npm run dev -- --data /tmp/shelter-data`. `treat dev` starts the server without arguments, so `scripts/treat.mjs` hands them to it as their environment variables; it passes every other option to `treat dev`.
+
 Do not run `npm install` or `bun install` before setup on a new computer: the manifest references local tarballs that setup creates. Setup needs network access for Nix, Cargo, and non-Treat npm dependencies. The first embedded Bun build needs substantial disk space and can take a long time.
 
 ## What setup owns
@@ -54,7 +56,7 @@ scripts/e2e.sh           # the CLI, stock jj, and git against a real release ser
 
 Before D is complete, `build`/`start` are local-machine workflows, not distributable deployment artifacts. Move this checkout to another computer by rerunning setup on the destination, not by copying binaries.
 
-`npm start` passes its arguments to the server. Without a subcommand it serves. `prune <project-path>` removes content no bookmark or tag reaches; it needs no Treat runtime, so `cargo run -- prune <project-path>` works too. Each option also reads its environment variable:
+`npm start` passes its arguments to the server. Without a subcommand it serves. `prune <project-path>` removes content no bookmark or tag reaches; it needs no Treat runtime, so `cargo run -- prune <project-path>` works too. Each option also reads its environment variable; a new option also needs its entry in `SERVER_OPTIONS` of `scripts/treat.mjs` for `npm run dev`:
 
 | Option | Variable | Default |
 | --- | --- | --- |
@@ -132,7 +134,7 @@ Shallow clones and fetches (`--depth`, `--unshallow`) work; `--shallow-since`, `
 - `src/routes/healthz/get.rs`: liveness probe.
 - `src/routes/page.tsx`, `layout.tsx`, `layout.css`: the home page, which shows the server facts through `$/overview` and the projects through `$/projects`.
 - `src/components/project-list.tsx`: the client component that keeps the project list current with `useLive`.
-- `src/server/api.rs`: the protocol's HTTP layer, which the native method files call, and `protobuf_errors`, the layer that gives each `/api` error its protobuf body.
+- `src/server/api.rs`: the protocol's HTTP layer, which the native method files call, and `protobuf_errors`, the layer that gives each `/api` error its protobuf body and serves protobuf bodies as pretty-printed JSON in `text/plain` to requests that accept `text/html`, so API routes open in a browser.
 - `src/server/overview.rs`: the server facts of the home page.
 - `src/server/projects.rs`: the live table `projects`, its scope resolver, and the server function the home page reads it with.
 - `src/server/storage.rs`: the SQLite records and the Treat Assets of each project, and the release of expired packs.

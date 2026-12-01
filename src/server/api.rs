@@ -1,6 +1,6 @@
 //! The HTTP layer of the Shelter protocol (specification §4–5). The native method files under
 //! `src/routes/api/v1` hand their requests to these functions, and [`protobuf_errors`] gives every
-//! API error response its protobuf body.
+//! API error response its protobuf body and shows protobuf responses to browsers as JSON text.
 //!
 //! Project paths have a variable number of segments, so every project endpoint is served by the
 //! catch-all route `/api/v1/projects/[...rest]`, which splits its path at the first `/-/`:
@@ -8,8 +8,14 @@
 //! endpoints.
 
 use std::sync::Arc;
+use std::sync::LazyLock;
 
+use anyhow::Context as _;
 use prost::Message;
+use prost::Name;
+use prost_reflect::DescriptorPool;
+use prost_reflect::DynamicMessage;
+use prost_reflect::SerializeOptions;
 use shelter_proto::ObjectKind;
 use shelter_proto::PROTOCOL_VERSION;
 use shelter_proto::http::API_PREFIX;
@@ -56,15 +62,33 @@ const MAX_LIST_LIMIT: usize = 1000;
 /// Protobuf response wrapper.
 pub struct Proto<T>(pub T);
 
-impl<T: Message> IntoResponse for Proto<T> {
+impl<T: Message + Name> IntoResponse for Proto<T> {
     fn into_response(self) -> Response {
-        (
+        let mut response = (
             [(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)],
             self.0.encode_to_vec(),
         )
-            .into_response()
+            .into_response();
+        response.extensions_mut().insert(MessageName::of::<T>());
+        response
     }
 }
+
+/// Response extension naming the protobuf message of the body, which [`protobuf_errors`] renders
+/// as JSON for browsers.
+#[derive(Clone, Copy)]
+pub struct MessageName(fn() -> String);
+
+impl MessageName {
+    pub fn of<T: Name>() -> Self {
+        Self(T::full_name)
+    }
+}
+
+/// The descriptors of every protobuf message, to render bodies as JSON.
+static DESCRIPTORS: LazyLock<DescriptorPool> = LazyLock::new(|| {
+    DescriptorPool::decode(pb::FILE_DESCRIPTOR_SET).expect("the embedded descriptor set is valid")
+});
 
 fn decode<T: Message + Default>(body: Bytes) -> ApiResult<T> {
     Ok(T::decode(body)?)
@@ -82,15 +106,78 @@ pub type QueryPairs = Vec<(String, String)>;
 /// route. The protocol makes such a project path invalid (§4.7), so this layer answers it first:
 /// `400 bad_project_path` for a project path with an empty segment, `404 not_found` for each
 /// other API path with one.
+///
+/// Browsers download `application/x-protobuf` instead of showing it, so a request that accepts
+/// `text/html` gets each protobuf body, errors included, as pretty-printed JSON in `text/plain`.
 pub async fn protobuf_errors(request: Request, next: Next) -> Response {
     let path = request.uri().path();
     if path != "/api" && !path.starts_with("/api/") {
         return next.run(request).await;
     }
-    if path.split('/').skip(1).any(str::is_empty) {
-        return empty_segment_error(path).into_response();
+    let as_text = accepts_html(request.headers());
+    let response = if path.split('/').skip(1).any(str::is_empty) {
+        empty_segment_error(path).into_response()
+    } else {
+        with_error_body(next.run(request).await).await
+    };
+    negotiate(response, as_text).await
+}
+
+/// Whether the request is a browser navigation.
+fn accepts_html(headers: &HeaderMap) -> bool {
+    headers.get_all(header::ACCEPT).iter().any(|value| {
+        value
+            .to_str()
+            .is_ok_and(|value| value.contains("text/html"))
+    })
+}
+
+/// Marks a protobuf response as varying on `Accept`, and replaces its body with the JSON
+/// rendering when `as_text` is set.
+async fn negotiate(response: Response, as_text: bool) -> Response {
+    let Some(&MessageName(full_name)) = response.extensions().get::<MessageName>() else {
+        return response;
+    };
+    let (mut parts, body) = response.into_parts();
+    parts
+        .headers
+        .append(header::VARY, HeaderValue::from_static("accept"));
+    if !as_text {
+        return Response::from_parts(parts, body);
     }
-    with_error_body(next.run(request).await).await
+    let json = match treat::axum::body::to_bytes(body, usize::MAX).await {
+        Ok(body) => to_json(&full_name(), &body),
+        Err(err) => Err(anyhow::Error::new(err).context("failed to read the response body")),
+    };
+    let json = match json {
+        Ok(json) => json,
+        Err(err) => return ApiError::from(err).into_response(),
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    Response::from_parts(parts, Body::from(json))
+}
+
+/// Renders the protobuf message `full_name` encoded in `body` as pretty-printed JSON. It keeps
+/// the field names of the `.proto` files, shows fields with default values, and writes 64-bit
+/// integers as numbers; `bytes` fields are base64 as in the canonical JSON mapping.
+fn to_json(full_name: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let descriptor = DESCRIPTORS
+        .get_message_by_name(full_name)
+        .with_context(|| format!("no descriptor for {full_name}"))?;
+    let message = DynamicMessage::decode(descriptor, body)?;
+    let options = SerializeOptions::new()
+        .use_proto_field_name(true)
+        .skip_default_fields(false)
+        .stringify_64_bit_integers(false);
+    let mut json = serde_json::Serializer::pretty(Vec::new());
+    message.serialize_with_options(&mut json, &options)?;
+    let mut json = json.into_inner();
+    json.push(b'\n');
+    Ok(json)
 }
 
 /// The error of the API path `path` that has an empty segment.

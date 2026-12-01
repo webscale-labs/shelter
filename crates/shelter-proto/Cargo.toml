@@ -22,5 +22,6 @@ serde_json.workspace = true
 tokio = { workspace = true }
 
 [build-dependencies]
+prost.workspace = true
 prost-build.workspace = true
 protox.workspace = true
