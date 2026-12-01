@@ -1,6 +1,45 @@
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { existsSync } from "node:fs";
 import { inShell, json, local, project, report, run } from "./local.mjs";
+
+/**
+ * Loads key/value pairs from `<project>/.env` (supporting both regular files
+ * and 1Password Environments named pipes/FIFOs) without overriding variables
+ * already present in `baseEnv`.
+ */
+function loadDotEnv(baseEnv) {
+  const envPath = join(project, ".env");
+  if (!existsSync(envPath)) return {};
+  const loaded = {};
+  const raw = readFileSync(envPath, "utf8");
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const stripped = line.startsWith("export ") ? line.slice(7).trim() : line;
+    const eq = stripped.indexOf("=");
+    if (eq <= 0) continue;
+    const key = stripped.slice(0, eq).trim();
+    if (!key || Object.hasOwn(baseEnv, key)) continue;
+    let value = stripped.slice(eq + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      const quote = value[0];
+      value = value.slice(1, -1);
+      if (quote === '"') {
+        value = value
+          .replaceAll("\\n", "\n")
+          .replaceAll("\\r", "\r")
+          .replaceAll("\\t", "\t")
+          .replaceAll('\\"', '"')
+          .replaceAll("\\\\", "\\");
+      }
+    }
+    loaded[key] = value;
+  }
+  return loaded;
+}
 
 try {
   const args = process.argv.slice(2);
@@ -13,7 +52,9 @@ try {
   if (!inside) {
     inShell(config.source, "treat.mjs", args);
   } else {
+    const dotEnv = args[0] === "dev" || args[0] === "start" ? loadDotEnv(process.env) : {};
     const env = {
+      ...dotEnv,
       ...process.env,
       CARGO_TARGET_DIR: join(project, "target"),
       TREAT_TEST_BUN_ARTIFACT: config.artifact,
