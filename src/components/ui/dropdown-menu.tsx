@@ -106,6 +106,17 @@ function DropdownMenuGroup({ ...props }: React.ComponentProps<typeof MenuPrimiti
   return <MenuPrimitive.Group data-slot="dropdown-menu-group" {...props} />
 }
 
+/* Shared by action and link items, so a link row looks like any other row. */
+const menuItemClassName = [
+  "group/dropdown-menu-item",
+  menuRow,
+  "data-inset:ps-8",
+  "data-[variant=default]:[&_svg:not([class*='text-'])]:text-muted-foreground",
+  "data-[variant=destructive]:text-destructive",
+  "has-data-[slot=dropdown-menu-item-description]:items-start has-data-[slot=dropdown-menu-item-description]:py-1.5",
+  "has-data-[slot=dropdown-menu-item-description]:[&>svg]:mt-px",
+]
+
 function DropdownMenuItem({
   className,
   inset,
@@ -120,16 +131,31 @@ function DropdownMenuItem({
       data-slot="dropdown-menu-item"
       data-inset={inset}
       data-variant={variant}
-      className={cn(
-        "group/dropdown-menu-item",
-        menuRow,
-        "data-inset:ps-8",
-        "data-[variant=default]:[&_svg:not([class*='text-'])]:text-muted-foreground",
-        "data-[variant=destructive]:text-destructive",
-        "has-data-[slot=dropdown-menu-item-description]:items-start has-data-[slot=dropdown-menu-item-description]:py-1.5",
-        "has-data-[slot=dropdown-menu-item-description]:[&>svg]:mt-px",
-        className
-      )}
+      className={cn(menuItemClassName, className)}
+      {...props}
+    />
+  )
+}
+
+/*
+ * A row that is an `<a>`. Client navigation keeps the page, so the menu closes on click by
+ * default, as an action item does.
+ */
+function DropdownMenuLinkItem({
+  className,
+  inset,
+  closeOnClick = true,
+  ...props
+}: WithClassName<React.ComponentProps<typeof MenuPrimitive.LinkItem>> & {
+  inset?: boolean
+}) {
+  return (
+    <MenuPrimitive.LinkItem
+      data-slot="dropdown-menu-link-item"
+      data-inset={inset}
+      data-variant="default"
+      closeOnClick={closeOnClick}
+      className={cn(menuItemClassName, className)}
       {...props}
     />
   )
@@ -498,6 +524,7 @@ export {
   DropdownMenuGroup,
   DropdownMenuLabel,
   DropdownMenuItem,
+  DropdownMenuLinkItem,
   DropdownMenuItemDescription,
   DropdownMenuCheckboxItem,
   DropdownMenuRadioGroup,

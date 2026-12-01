@@ -72,9 +72,11 @@ const buttonVariants = cva(
         sm: ["h-7 px-2.5 text-caption [&_svg:not([class*='size-'])]:size-3.5", pressScale],
         default: ["h-8 px-3", pressScale],
         lg: ["h-9 px-4 text-body", pressScale],
+        xl: ["h-10 px-4", pressScale],
         "icon-sm": "size-7 [&_svg:not([class*='size-'])]:size-3.5",
         icon: "size-8",
         "icon-lg": "size-9 [&_svg:not([class*='size-'])]:size-5",
+        "icon-xl": "size-10 [&_svg:not([class*='size-'])]:size-5",
       },
     },
     defaultVariants: {

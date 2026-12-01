@@ -8,21 +8,37 @@ import { AnimatedNumber } from "@/components/ui/animated-number"
 import { cn } from "@/lib/utils"
 
 type TabsVariant = "line" | "segmented"
+type TabsSize = "default" | "lg" | "xl"
 
 // Our parts merge classes with `cn`, so they take string classNames only.
 type WithClassName<Props> = Omit<Props, "className"> & { className?: string }
 
-const TabsListContext = React.createContext<TabsVariant>("line")
+const TabsListContext = React.createContext<{ variant: TabsVariant; size: TabsSize }>({
+  variant: "line",
+  size: "default",
+})
 
+// `size` steps the segmented pill up: `lg` (32px tabs) and `xl` (40px tabs). Line tabs keep one size.
 const tabsListVariants = cva("relative flex", {
   variants: {
     variant: {
       line: "w-full items-stretch gap-4 border-b",
-      segmented: "isolate w-fit items-center gap-0.5 rounded-md bg-secondary p-0.5",
+      segmented: "isolate w-fit items-center rounded-md bg-secondary",
+    },
+    size: {
+      default: "",
+      lg: "",
+      xl: "",
     },
   },
+  compoundVariants: [
+    { variant: "segmented", size: "default", className: "gap-0.5 p-0.5" },
+    { variant: "segmented", size: "lg", className: "gap-0.5 p-1" },
+    { variant: "segmented", size: "xl", className: "gap-1 p-1" },
+  ],
   defaultVariants: {
     variant: "line",
+    size: "default",
   },
 })
 
@@ -39,11 +55,22 @@ const tabsTriggerVariants = cva(
     variants: {
       variant: {
         line: "h-9 px-1.5 font-display",
-        segmented: "h-7 px-3 font-sans",
+        segmented: "font-sans",
+      },
+      size: {
+        default: "",
+        lg: "",
+        xl: "",
       },
     },
+    compoundVariants: [
+      { variant: "segmented", size: "default", className: "h-7 px-3" },
+      { variant: "segmented", size: "lg", className: "h-8 px-3" },
+      { variant: "segmented", size: "xl", className: "h-10 px-4" },
+    ],
     defaultVariants: {
       variant: "line",
+      size: "default",
     },
   }
 )
@@ -108,17 +135,24 @@ function Tabs({
 function TabsList({
   className,
   variant = "line",
+  size = "default",
   children,
   ...props
 }: WithClassName<TabsPrimitive.List.Props> & VariantProps<typeof tabsListVariants>) {
   const resolvedVariant = variant ?? "line"
+  const resolvedSize = size ?? "default"
+  const context = React.useMemo(
+    () => ({ variant: resolvedVariant, size: resolvedSize }),
+    [resolvedVariant, resolvedSize]
+  )
 
   return (
-    <TabsListContext value={resolvedVariant}>
+    <TabsListContext value={context}>
       <TabsPrimitive.List
         data-slot="tabs-list"
         data-variant={resolvedVariant}
-        className={cn(tabsListVariants({ variant: resolvedVariant }), className)}
+        data-size={resolvedSize}
+        className={cn(tabsListVariants({ variant: resolvedVariant, size: resolvedSize }), className)}
         {...props}
       >
         {children}
@@ -133,12 +167,12 @@ function TabsList({
 }
 
 function TabsTrigger({ className, ...props }: WithClassName<TabsPrimitive.Tab.Props>) {
-  const variant = React.useContext(TabsListContext)
+  const { variant, size } = React.useContext(TabsListContext)
 
   return (
     <TabsPrimitive.Tab
       data-slot="tabs-trigger"
-      className={cn(tabsTriggerVariants({ variant }), className)}
+      className={cn(tabsTriggerVariants({ variant, size }), className)}
       {...props}
     />
   )
@@ -153,7 +187,7 @@ function TabsCount({
   ...props
 }: Omit<React.ComponentProps<"span">, "children"> &
   Pick<React.ComponentProps<typeof AnimatedNumber>, "value" | "format">) {
-  const variant = React.useContext(TabsListContext)
+  const { variant } = React.useContext(TabsListContext)
 
   return (
     <span data-slot="tabs-count" className={cn(tabsCountVariants({ variant }), className)} {...props}>
@@ -191,4 +225,14 @@ function TabsContent({ className, ...props }: WithClassName<TabsPrimitive.Panel.
   )
 }
 
-export { Tabs, TabsList, TabsTrigger, TabsCount, TabsContent, tabsListVariants, tabsTriggerVariants }
+export {
+  Tabs,
+  TabsList,
+  TabsTrigger,
+  TabsCount,
+  TabsContent,
+  tabsListVariants,
+  tabsTriggerVariants,
+  tabsIndicatorVariants,
+  tabsCountVariants,
+}

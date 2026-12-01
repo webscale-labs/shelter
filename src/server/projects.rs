@@ -9,15 +9,15 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, DbErr, EntityTrait, IntoActiveModel, QueryOrder,
-    TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
+    IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
 };
 use shelter_proto::pb;
 
 use crate::AppState;
 use crate::server::auth::SignedIn;
-use crate::server::entities::project;
-use crate::server::enums::ProjectRole;
+use crate::server::entities::{issue, project, project_collaborator, proposal, user, work_item};
+use crate::server::enums::{IssueState, ProjectRole, ProposalState};
 use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::typeid::ProjectId;
 
@@ -60,6 +60,75 @@ pub async fn all_projects(
         .all(&state.db)
         .await?;
     Ok(rows.into_iter().map(ProjectSummary::from).collect())
+}
+
+/// What the project header shows: the project, the counts on its section tabs, and whether the
+/// viewer may open its settings.
+#[treat::schema]
+pub struct ProjectHeader {
+    pub path: String,
+    pub description: String,
+    /// Issues in the `open` state.
+    pub open_issues: i64,
+    /// Proposals that are drafts or open, so not yet merged or closed.
+    pub open_proposals: i64,
+    /// The viewer is a server admin, the owner, or an admin or maintainer collaborator.
+    pub can_maintain: bool,
+}
+
+/// The header of the project at `path` for the signed-in viewer, or `None` when no project has
+/// that path.
+#[treat::rpc]
+pub async fn project_header(
+    state: &AppState,
+    signed_in: treat::extract::Extract<SignedIn>,
+    path: String,
+) -> treat::Result<Option<ProjectHeader>> {
+    Ok(read_project_header(&state.db, signed_in.0.0.user(), &path).await?)
+}
+
+/// The query of [`project_header`] for `viewer`.
+pub async fn read_project_header<C: ConnectionTrait>(
+    db: &C,
+    viewer: &user::Model,
+    path: &str,
+) -> Result<Option<ProjectHeader>, DbErr> {
+    let Some(row) = project::Entity::find()
+        .filter(project::Column::Path.eq(path))
+        .one(db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let open_issues = issue::Entity::find()
+        .inner_join(work_item::Entity)
+        .filter(work_item::Column::ProjectId.eq(row.id.clone()))
+        .filter(issue::Column::State.eq(IssueState::Open))
+        .count(db)
+        .await?;
+    let open_proposals = proposal::Entity::find()
+        .inner_join(work_item::Entity)
+        .filter(work_item::Column::ProjectId.eq(row.id.clone()))
+        .filter(proposal::Column::State.is_in([ProposalState::Draft, ProposalState::Open]))
+        .count(db)
+        .await?;
+    let maintains = project_collaborator::Entity::find()
+        .filter(project_collaborator::Column::ProjectId.eq(row.id.clone()))
+        .filter(project_collaborator::Column::UserId.eq(viewer.id.clone()))
+        .filter(project_collaborator::Column::PendingInvite.eq(false))
+        .filter(
+            project_collaborator::Column::Role.is_in([ProjectRole::Admin, ProjectRole::Maintainer]),
+        )
+        .count(db)
+        .await?
+        > 0;
+    Ok(Some(ProjectHeader {
+        can_maintain: viewer.is_admin || row.owner_id.as_ref() == Some(&viewer.id) || maintains,
+        path: row.path,
+        description: row.description,
+        open_issues: i64::try_from(open_issues).unwrap_or(i64::MAX),
+        open_proposals: i64::try_from(open_proposals).unwrap_or(i64::MAX),
+    }))
 }
 
 /// Converts a [`pb::ProjectInfo`] record into a [`project::Model`] with default ERD settings.

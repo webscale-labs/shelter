@@ -34,12 +34,12 @@ Shelter authenticates web users with `treat-auth` using **GitHub OAuth2** (`Prov
 
 All protected web RPCs (`overview`, `all_projects`, `current_user`, etc.) take `Extract<SignedIn>` or `Extract<Admin>` directly (per Treat DR-20). `/healthz`, `/sign-in`, `/sign-in/github/callback`, `/api/v1/*`, and Git HTTP routes remain accessible without a browser session until CLI token auth is wired up.
 
-## Shared UI Shell Follow-Up (`TODO(shared-ui-shell)`)
+## App Shell
 
-The current auth/admin pages use temporary inline `<header>` chrome and Dogwoman UI primitives from `src/components/ui/`. When the shared app shell / header component library is added, grep for `TODO(shared-ui-shell)` to swap them cleanly:
+Signed-in pages render inside the app shell (`src/components/shell`), which takes the viewer from `$/viewer` (`shell_viewer`, `SignedIn`-guarded: name, avatar, `is_admin`, and the counts of the viewer's open proposals and assigned issues):
 
-- `src/routes/page.tsx` — replace placeholder `<header>` with shared site header (user avatar dropdown + admin invites link + sign-out).
-- `src/routes/admin/invites/page.tsx` — replace placeholder `<header>` with shared site header.
-- `src/routes/sign-in/page.tsx` — standalone centered card (no site header per Figma `165:1642`); update if shared auth/brand primitives are added.
-- `src/components/sign-out-button.tsx`, `src/components/github-sign-in-form.tsx`, `src/components/admin-invites.tsx` — form components using `@/components/ui/*`.
+- `src/routes/layout.tsx` wraps every page except `/sign-in` and the project pages in the site shell; `src/routes/[...rest]/layout.tsx` wraps the project pages in the project shell. Both read the viewer, so a signed-out visitor goes to `/sign-in`. The 404 pages render inside a shell too: the project shell for an unknown page of a project, the site shell otherwise (`src/routes/not-found.tsx` adds it for a path that names no project).
+- The avatar menu (and the ☰ sheet on phones) holds the account links, **Invite contributors** (`/admin/invites`) for server admins, and **Sign out**, which submits `sign_out` through one form that `AccountProvider` keeps mounted.
+- `project_header` (`SignedIn`) also gives `can_maintain`: a server admin, the project's owner, or an `admin`/`maintainer` collaborator whose invite is accepted. It shows **Project settings** in the ••• menu.
+- `src/routes/sign-in/page.tsx` stays a standalone centered card without a header (Figma `165:1642`).
 

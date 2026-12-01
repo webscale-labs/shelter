@@ -18,7 +18,8 @@ use treat::axum::http::{Request, StatusCode, header};
 use uuid::{Uuid, Version};
 
 use super::{TestStore, prune, router};
-use crate::server::db;
+use crate::AppState;
+use crate::server::{db, projects, viewer};
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
     label, project, project_collaborator, proposal, proposal_issue, proposal_review,
@@ -1099,4 +1100,166 @@ async fn work_items_composite_pks_constraints_and_relations() {
             .unwrap()
             .is_some()
     );
+}
+
+async fn insert_work_item(state: &AppState, project_id: &ProjectId, kind: WorkItemKind) -> WorkItemId {
+    let id = WorkItemId::new();
+    let scoped_id = db::next_work_item_scoped_id(&state.db, project_id)
+        .await
+        .unwrap();
+    work_item::ActiveModel {
+        id: Set(id.clone()),
+        project_id: Set(project_id.clone()),
+        scoped_id: Set(scoped_id),
+        kind: Set(kind),
+        created_at: Set(Utc::now()),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn shell_reads_count_open_work_and_who_maintains() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let now = Utc::now();
+    let alpha = ProjectId::new();
+    let beta = ProjectId::new();
+
+    let alice = active_user(UserId::new(), "alice", "Alice", "alice@example.org", None)
+        .insert(&state.db)
+        .await
+        .unwrap();
+    let bob = active_user(UserId::new(), "bob", "Bob", "bob@example.org", None)
+        .insert(&state.db)
+        .await
+        .unwrap();
+    let carol = active_user(UserId::new(), "carol", "Carol", "carol@example.org", None)
+        .insert(&state.db)
+        .await
+        .unwrap();
+    for (id, path, name) in [(&alpha, "alice/alpha", "alpha"), (&beta, "alice/beta", "beta")] {
+        active_project(id.clone(), Some(alice.id.clone()), path, name)
+            .insert(&state.db)
+            .await
+            .unwrap();
+    }
+    project_collaborator::ActiveModel {
+        id: Set(ProjectCollaboratorId::new()),
+        project_id: Set(alpha.clone()),
+        user_id: Set(carol.id.clone()),
+        role: Set(ProjectRole::Maintainer),
+        pending_invite: Set(false),
+        created_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+
+    // Bob is assigned to every issue; three of them are open.
+    for (project_id, issue_state) in [
+        (&alpha, IssueState::Open),
+        (&alpha, IssueState::Open),
+        (&alpha, IssueState::Closed),
+        (&beta, IssueState::Open),
+    ] {
+        let work_item_id = insert_work_item(&state, project_id, WorkItemKind::Issue).await;
+        let issue_id = IssueId::new();
+        issue::ActiveModel {
+            id: Set(issue_id.clone()),
+            work_item_id: Set(work_item_id),
+            author_id: Set(alice.id.clone()),
+            issue_type_id: Set(None),
+            name: Set("An issue".to_owned()),
+            body: Set(String::new()),
+            form_values: Set(None),
+            state: Set(issue_state),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        issue_assignee::ActiveModel {
+            issue_id: Set(issue_id),
+            user_id: Set(bob.id.clone()),
+            created_at: Set(now),
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+    }
+
+    // Alice authors every proposal; the listed users review it.
+    for (project_id, proposal_state, reviewers) in [
+        (&alpha, ProposalState::Draft, vec![&bob, &bob]),
+        (&alpha, ProposalState::Open, vec![&alice]),
+        (&alpha, ProposalState::Merged, vec![&bob]),
+        (&alpha, ProposalState::Closed, vec![]),
+        (&beta, ProposalState::Open, vec![&bob]),
+    ] {
+        let work_item_id = insert_work_item(&state, project_id, WorkItemKind::Proposal).await;
+        let proposal_id = ProposalId::new();
+        proposal::ActiveModel {
+            id: Set(proposal_id.clone()),
+            work_item_id: Set(work_item_id),
+            author_id: Set(alice.id.clone()),
+            name: Set("A proposal".to_owned()),
+            body: Set(String::new()),
+            state: Set(proposal_state),
+            from_bookmark: Set("feature".to_owned()),
+            to_bookmark: Set("main".to_owned()),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        for reviewer in reviewers {
+            proposal_review::ActiveModel {
+                id: Set(ProposalReviewId::new()),
+                proposal_id: Set(proposal_id.clone()),
+                user_id: Set(reviewer.id.clone()),
+                state: Set(ProposalReviewState::Commented),
+                content: Set(None),
+                created_at: Set(now),
+            }
+            .insert(&state.db)
+            .await
+            .unwrap();
+        }
+    }
+
+    let header = |viewer: &user::Model| {
+        let db = state.db.clone();
+        let viewer = viewer.clone();
+        async move {
+            projects::read_project_header(&db, &viewer, "alice/alpha")
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    let for_bob = header(&bob).await;
+    assert_eq!(for_bob.path, "alice/alpha");
+    assert_eq!((for_bob.open_issues, for_bob.open_proposals), (2, 2));
+    assert!(!for_bob.can_maintain);
+    assert!(header(&alice).await.can_maintain, "the owner maintains");
+    assert!(header(&carol).await.can_maintain, "a maintainer collaborator maintains");
+    assert!(
+        projects::read_project_header(&state.db, &bob, "alice/missing")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Alice authored three draft or open proposals; her review of her own counts once.
+    let alice_viewer = viewer::read_shell_viewer(&state.db, &alice).await.unwrap();
+    assert_eq!((alice_viewer.open_proposals, alice_viewer.assigned_issues), (3, 0));
+    // Bob reviews two open proposals, one of them twice, and is assigned three open issues.
+    let bob_viewer = viewer::read_shell_viewer(&state.db, &bob).await.unwrap();
+    assert_eq!((bob_viewer.open_proposals, bob_viewer.assigned_issues), (2, 3));
+    assert_eq!(bob_viewer.username, "bob");
 }

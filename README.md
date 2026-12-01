@@ -132,11 +132,14 @@ Shallow clones and fetches (`--depth`, `--unshallow`) work; `--shallow-since`, `
 - `src/main.rs`: application state, command line, trusted local runtime loading, and HTTP serving with the API layer.
 - `src/routes/api/v1`: native method files of the protocol endpoints. `projects/[...rest]` takes every `/api/v1/projects/{path}[/-/{endpoint}]` request: `GET`/`POST` for the project and its endpoints, `PATCH` to update or move a project, `DELETE` to delete it.
 - `src/routes/healthz/get.rs`: liveness probe.
-- `src/routes/page.tsx`, `layout.tsx`, `layout.css`: the home page, which shows the server facts through `$/overview` and the projects through `$/projects`.
-- `src/components/project-list.tsx`: the client component that keeps the project list current with `useLive`.
+- `src/routes/page.tsx`, `layout.tsx`, `layout.css`, `not-found.tsx`: the home page, which shows the server facts through `$/overview` and the projects through `$/projects`, the document, and the 404 page. The root layout wraps every page except a project page in the site shell; `not-found.tsx` brings the site shell itself for a path that names no project.
+- `src/routes/[...rest]`: the project pages, `/{path}` (the overview) and `/{path}/-/{section}[/…]`. The layout reads the header through `$/projects` (`projectHeader`) and wraps the sections in the project shell, so the shell stays mounted while the section changes. A project URL that names no section gets `[...rest]/not-found.tsx` inside the project shell. Keep `loading.tsx` out of `src/routes`: a loading boundary there remounts this layout on each section change.
+- `src/components/shell`: the app shell: the site and project headers at phone, `md` and `xl` widths, the section nav with its sliding pill, the Clone, •••, and account menus, the ☰ sheets of phones, and the ⌘K command palette. The account controls show the signed-in viewer of `$/viewer`.
+- `src/components/project-list.tsx`: the project list of the home page, from the `allProjects` read of the page render.
 - `src/server/api.rs`: the protocol's HTTP layer, which the native method files call, and `protobuf_errors`, the layer that gives each `/api` error its protobuf body and serves protobuf bodies as pretty-printed JSON in `text/plain` to requests that accept `text/html`, so API routes open in a browser.
 - `src/server/overview.rs`: the server facts of the home page.
-- `src/server/projects.rs`: the live table `projects`, its scope resolver, and the server function the home page reads it with.
+- `src/server/projects.rs`: the live table `projects`, its scope resolver, the server function the home page reads it with, and `project_header`, the project, its open issue and proposal counts, and whether the viewer maintains it.
+- `src/server/viewer.rs`: `shell_viewer`, the signed-in user of the app shell and the counts of their open proposals and assigned issues.
 - `src/server/storage.rs`: the SQLite records and the Treat Assets of each project, and the release of expired packs.
 - `src/server/{project,ingest,pack_file,push,fetch,graph,cache}.rs`: the per-project index and commit graph, pack uploads, push, and fetch.
 - `src/server/git_http.rs`, `git_pack.rs`: read-only Git Smart HTTP, and the Git packs it sends.

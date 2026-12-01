@@ -21,6 +21,7 @@ import {
   ItemTitle,
 } from "@/components/ui/item";
 import { Snippet } from "@/components/ui/snippet";
+import { projectHref } from "@/lib/project-route";
 
 /**
  * The hosted projects listed from the server's SeaORM `projects` table.
@@ -50,7 +51,7 @@ export function ProjectList({ projects }: { projects: ProjectSummary[] }) {
   return (
     <ItemGroup variant="outline" className="bg-card">
       {projects.map((project) => (
-        <Item key={project.id}>
+        <Item key={project.id} render={<a href={projectHref(project.path)} />}>
           <ItemContent>
             <ItemTitle className="font-mono">{project.path}</ItemTitle>
             {project.description && <ItemDescription>{project.description}</ItemDescription>}
