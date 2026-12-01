@@ -62,6 +62,7 @@ publish.workspace = true
 # Treat Assets keep the pack files and clone snapshots, in a directory or an S3 bucket, with their
 # rows in the SQLite database of the server. Shelter's SeaORM entities share that database.
 treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0", features = ["assets-s3", "assets-sqlite", "chrono"] }
+treat-auth = { path = ".treat-local/source/crates/treat-auth", version = "=0.1.0", features = ["oidc", "sqlite", "token"] }
 shelter-proto.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
@@ -103,6 +104,7 @@ uuid = { version = "1", default-features = false, features = ["v7"] }
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0", features = ["test-util"] }
 
 [build-dependencies]
 treat-build = { path = ".treat-local/source/crates/treat-build", version = "=0.1.0" }

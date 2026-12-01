@@ -8,7 +8,7 @@ use treat::assets::sqlx::SqlitePool;
 
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
-    label, project, project_collaborator, proposal, proposal_issue, proposal_review,
+    label, project, project_collaborator, proposal, proposal_issue, proposal_review, server_invite,
     thread_comment, thread_comment_revision, user, work_item, work_item_label,
 };
 use crate::server::typeid::ProjectId;
@@ -24,6 +24,7 @@ pub fn connect_sqlite(pool: SqlitePool) -> DatabaseConnection {
 pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     db.get_schema_builder()
         .register(user::Entity)
+        .register(server_invite::Entity)
         .register(project::Entity)
         .register(project_collaborator::Entity)
         .register(work_item::Entity)

@@ -1,0 +1,727 @@
+//! GitHub OAuth2 authentication, `treat-auth` sessions, guards, and admin invites.
+//!
+//! Shelter uses `treat-auth` with:
+//! - GitHub OAuth2 (`Provider::oauth2`) requesting `read:user` and `user:email`
+//! - `ServerSessions` backed by `SqlStore` on Shelter's shared SQLite pool
+//! - Invite-only sign-up enforced by [`ShelterUsers::allow`] against
+//!   `SHELTER_ADMIN_GITHUB_LOGINS` and the SeaORM `server_invites` table
+//! - Automatic GitHub profile & email syncing (with `{id}+{login}@users.noreply.github.com`
+//!   fallback) in the OAuth callback
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
+    IntoActiveModel, QueryFilter, QueryOrder,
+};
+use serde::Deserialize;
+use treat::axum::response::Response;
+use treat::extract::{Extract, FromRequestContext, FromTreatRequest, Guard, Run};
+use treat::form::{ActionResult, ValidatedForm};
+use treat::{FailureStatus, RequestContext, ResponseHeaders};
+use treat_auth::{
+    Action, Auth, BuildError, Callback, Caller, ClientAddress, Decision, Event, Identity, Mail,
+    Mailer, MaybeSignedIn, NativeResponse, NewUser, Provider, ServerSessions, Session, SignedOut,
+    SqlStore, Users, codes,
+};
+
+use crate::AppState;
+use crate::server::entities::{server_invite, user};
+use crate::server::typeid::{ServerInviteId, UserId};
+
+/// Name of the GitHub OAuth2 provider registered with `treat-auth`.
+pub const GITHUB_PROVIDER: &str = "github";
+
+/// Callback path for GitHub OAuth2.
+pub const GITHUB_CALLBACK_PATH: &str = "/sign-in/github/callback";
+
+/// Endpoints for GitHub OAuth2 and the GitHub REST API (overridable in tests).
+#[derive(Clone, Debug)]
+pub struct GitHubEndpoints {
+    pub authorization_url: String,
+    pub token_url: String,
+    pub api_base: String,
+}
+
+impl Default for GitHubEndpoints {
+    fn default() -> Self {
+        Self {
+            authorization_url: "https://github.com/login/oauth/authorize".to_owned(),
+            token_url: "https://github.com/login/oauth/access_token".to_owned(),
+            api_base: "https://api.github.com".to_owned(),
+        }
+    }
+}
+
+/// Configuration for building Shelter's [`Auth`] service.
+#[derive(Clone, Debug)]
+pub struct AuthConfig {
+    pub origin: String,
+    pub auth_key: Vec<u8>,
+    pub github_client_id: Option<String>,
+    pub github_client_secret: Option<String>,
+    pub admin_github_logins: BTreeSet<String>,
+    pub github_endpoints: GitHubEndpoints,
+}
+
+/// Normalizes a GitHub username (`login`): trims whitespace, strips a leading `@`, and lowercases.
+pub fn normalize_github_login(raw: &str) -> String {
+    raw.trim().trim_start_matches('@').to_ascii_lowercase()
+}
+
+/// Parses a comma-separated list of GitHub usernames into a normalized set.
+pub fn parse_github_logins(raw: &str) -> BTreeSet<String> {
+    raw.split(',')
+        .map(normalize_github_login)
+        .filter(|login| !login.is_empty())
+        .collect()
+}
+
+/// Builds the `reqwest::Client` used by `treat-auth` and GitHub profile lookups.
+pub fn build_http_client() -> Result<treat_auth::reqwest::Client, treat_auth::reqwest::Error> {
+    treat_auth::reqwest::Client::builder()
+        .user_agent(concat!("shelter-server/", env!("CARGO_PKG_VERSION")))
+        .build()
+}
+
+/// Shelter's [`Users`] implementation backed by SeaORM `users` and `server_invites`.
+#[derive(Clone)]
+pub struct ShelterUsers {
+    db: DatabaseConnection,
+    http: treat_auth::reqwest::Client,
+    github_api_base: String,
+    admin_github_logins: Arc<BTreeSet<String>>,
+}
+
+impl ShelterUsers {
+    pub fn new(
+        db: DatabaseConnection,
+        http: treat_auth::reqwest::Client,
+        github_api_base: String,
+        admin_github_logins: Arc<BTreeSet<String>>,
+    ) -> Self {
+        Self {
+            db,
+            http,
+            github_api_base: github_api_base.trim_end_matches('/').to_owned(),
+            admin_github_logins,
+        }
+    }
+
+    async fn fetch_github_login_by_id(&self, subject: &str) -> treat::Result<Option<String>> {
+        let url = format!("{}/user/{subject}", self.github_api_base);
+        let response = self
+            .http
+            .get(&url)
+            .header(
+                treat_auth::reqwest::header::ACCEPT,
+                "application/vnd.github+json",
+            )
+            .send()
+            .await
+            .map_err(|err| {
+                treat::Error::internal(format!(
+                    "failed to query GitHub user by id: {}",
+                    err.without_url()
+                ))
+            })?;
+        if response.status() == treat_auth::reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let response = response.error_for_status().map_err(|err| {
+            treat::Error::internal(format!("GitHub user lookup failed: {}", err.without_url()))
+        })?;
+        let payload: GitHubUserLogin = response.json().await.map_err(|err| {
+            treat::Error::internal(format!("invalid GitHub user lookup response: {err}"))
+        })?;
+        Ok(Some(normalize_github_login(&payload.login)))
+    }
+}
+
+impl Users for ShelterUsers {
+    type User = user::Model;
+    type Id = UserId;
+
+    fn id(user: &user::Model) -> UserId {
+        user.id.clone()
+    }
+
+    async fn load(&self, id: &UserId) -> treat::Result<Option<user::Model>> {
+        user::Entity::find_by_id(id.clone())
+            .one(&self.db)
+            .await
+            .map_err(|err| treat::Error::internal(format!("failed to load user: {err}")))
+    }
+
+    async fn create(&self, new: NewUser<'_>) -> treat::Result<user::Model> {
+        let id = UserId::new();
+        let placeholder_username = format!("gh_{id}");
+        let placeholder_email = new
+            .email
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{id}@users.noreply.github.com"));
+        let model = user::ActiveModel {
+            id: Set(id),
+            display_name: Set("GitHub User".to_owned()),
+            username: Set(placeholder_username),
+            email: Set(placeholder_email),
+            bio: Set(String::new()),
+            avatar_url: Set(None),
+            is_admin: Set(false),
+            created_at: Set(Utc::now()),
+        };
+        model
+            .insert(&self.db)
+            .await
+            .map_err(|err| treat::Error::internal(format!("failed to create user: {err}")))
+    }
+
+    async fn delete(&self, id: &UserId) -> treat::Result<()> {
+        user::Entity::delete_by_id(id.clone())
+            .exec(&self.db)
+            .await
+            .map(drop)
+            .map_err(|err| treat::Error::internal(format!("failed to delete user: {err}")))
+    }
+
+    async fn allow(&self, event: Event<'_, UserId>) -> treat::Result<Decision> {
+        match event.action {
+            Action::AutoLink => Ok(Decision::Refuse),
+            Action::SignUp => {
+                let Identity::External {
+                    provider, subject, ..
+                } = event.identity
+                else {
+                    return Ok(Decision::Refuse);
+                };
+                if provider != GITHUB_PROVIDER {
+                    return Ok(Decision::Refuse);
+                }
+                let Some(login) = self.fetch_github_login_by_id(subject).await? else {
+                    return Ok(Decision::Refuse);
+                };
+                if self.admin_github_logins.contains(&login) {
+                    return Ok(Decision::Allow);
+                }
+                let invited = server_invite::Entity::find()
+                    .filter(server_invite::Column::GithubLogin.eq(&login))
+                    .filter(server_invite::Column::AcceptedAt.is_null())
+                    .one(&self.db)
+                    .await
+                    .map_err(|err| {
+                        treat::Error::internal(format!("failed to check server invite: {err}"))
+                    })?;
+                if invited.is_some() {
+                    Ok(Decision::Allow)
+                } else {
+                    tracing::info!(github_login = %login, "refusing uninvited GitHub sign-up");
+                    Ok(Decision::Refuse)
+                }
+            }
+            _ => Ok(Decision::Allow),
+        }
+    }
+}
+
+/// Mailer for `treat-auth` security notices (logged via `tracing`; email delivery is post-MVP).
+#[derive(Clone, Copy, Debug, Default)]
+struct LoggingMailer;
+
+impl Mailer for LoggingMailer {
+    async fn send(&self, mail: Mail) -> treat::Result<()> {
+        tracing::info!(?mail, "treat-auth mailer notice (delivery disabled in MVP)");
+        Ok(())
+    }
+}
+
+/// Runtime metadata shared with the GitHub OAuth callback and profile sync.
+#[derive(Clone, Debug)]
+pub struct AuthRuntime {
+    pub http: treat_auth::reqwest::Client,
+    pub github_api_base: String,
+    pub admin_github_logins: Arc<BTreeSet<String>>,
+    pub github_enabled: bool,
+}
+
+/// Builds Shelter's [`Auth`] service and [`AuthRuntime`] from [`AuthConfig`].
+pub fn build_auth(
+    db: DatabaseConnection,
+    pool: treat::assets::sqlx::SqlitePool,
+    config: AuthConfig,
+) -> Result<(Auth<ShelterUsers>, AuthRuntime), BuildError> {
+    let http = build_http_client().expect("default reqwest client builds");
+    let admin_logins = Arc::new(config.admin_github_logins);
+    let github_api_base = config
+        .github_endpoints
+        .api_base
+        .trim_end_matches('/')
+        .to_owned();
+    let users = ShelterUsers::new(
+        db,
+        http.clone(),
+        github_api_base.clone(),
+        admin_logins.clone(),
+    );
+    let mut builder = Auth::builder(users, SqlStore::new(pool))
+        .origin(&config.origin)
+        .key(&config.auth_key)
+        .mailer(LoggingMailer)
+        .sessions(ServerSessions::new())
+        .on_signed_out(SignedOut::Redirect("/sign-in".to_owned()))
+        .client_address(ClientAddress::peer())
+        .http_client(http.clone());
+
+    let github_enabled = if let Some(client_id) = config
+        .github_client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let user_info_url = format!("{github_api_base}/user");
+        let mut provider = Provider::oauth2(
+            GITHUB_PROVIDER,
+            client_id,
+            &config.github_endpoints.authorization_url,
+            &config.github_endpoints.token_url,
+            &user_info_url,
+            "id",
+            GITHUB_CALLBACK_PATH,
+        )
+        .scopes(["read:user", "user:email"])
+        .store_tokens();
+        if let Some(secret) = config
+            .github_client_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            provider = provider.client_secret(secret);
+        }
+        builder = builder.provider(provider);
+        true
+    } else {
+        false
+    };
+
+    let auth = builder.build()?;
+    let runtime = AuthRuntime {
+        http,
+        github_api_base,
+        admin_github_logins: admin_logins,
+        github_enabled,
+    };
+    Ok((auth, runtime))
+}
+
+/// Guard proof of a signed-in user session.
+#[derive(Clone)]
+pub struct SignedIn(pub Session<ShelterUsers>);
+
+impl Guard for SignedIn {}
+
+treat_auth::guard!(SignedIn, Session<ShelterUsers>, AppState);
+
+/// Optional signed-in user; never rejects.
+#[derive(Clone)]
+pub struct Visitor(pub MaybeSignedIn<ShelterUsers>);
+
+treat_auth::guard!(Visitor, MaybeSignedIn<ShelterUsers>, AppState);
+
+/// Guard proof of a native-route caller (either cookie session or bearer API token).
+#[derive(Clone)]
+pub struct ApiCaller(pub Caller<ShelterUsers>);
+
+impl Guard for ApiCaller {}
+
+treat_auth::guard!(ApiCaller, Caller<ShelterUsers>, AppState);
+
+/// Guard proof of a signed-in server administrator (`user.is_admin == true`).
+#[derive(Clone, Debug)]
+pub struct Admin(pub Session<ShelterUsers>);
+
+impl Guard for Admin {}
+
+impl FromTreatRequest<AppState> for Admin {
+    type Rejection = treat::Error;
+
+    const RUN: Run<Self> = Run::per_request();
+
+    async fn from_treat_request(
+        context: &RequestContext,
+        _state: &AppState,
+    ) -> treat::Result<Self> {
+        let session = Session::<ShelterUsers>::from_request_context(context).await?;
+        if !session.user().is_admin {
+            return Err(treat::Error::public("admin access required")
+                .with_code(codes::REFUSED)
+                .with_status(FailureStatus::FORBIDDEN));
+        }
+        Ok(Self(session))
+    }
+}
+
+#[derive(Deserialize)]
+struct GitHubUserLogin {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct GitHubUserProfile {
+    id: u64,
+    login: String,
+    name: Option<String>,
+    avatar_url: Option<String>,
+    bio: Option<String>,
+    email: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitHubUserEmail {
+    email: String,
+    primary: bool,
+    verified: bool,
+}
+
+/// Fetches the signed-in user's GitHub profile & email using their stored OAuth access token,
+/// updates their SeaORM `users` row, grants `is_admin` if listed in `SHELTER_ADMIN_GITHUB_LOGINS`,
+/// and marks any matching `server_invites` row as accepted.
+pub async fn sync_github_profile(
+    state: &AppState,
+    existing: &user::Model,
+) -> treat::Result<user::Model> {
+    let token = state.auth.provider_token(existing, GITHUB_PROVIDER).await?;
+    let api_base = &state.auth_runtime.github_api_base;
+
+    let profile: GitHubUserProfile = state
+        .auth_runtime
+        .http
+        .get(format!("{api_base}/user"))
+        .bearer_auth(token.access_token())
+        .header(
+            treat_auth::reqwest::header::ACCEPT,
+            "application/vnd.github+json",
+        )
+        .send()
+        .await
+        .and_then(treat_auth::reqwest::Response::error_for_status)
+        .map_err(|err| {
+            treat::Error::internal(format!(
+                "failed to fetch GitHub profile: {}",
+                err.without_url()
+            ))
+        })?
+        .json()
+        .await
+        .map_err(|err| treat::Error::internal(format!("invalid GitHub profile JSON: {err}")))?;
+
+    let login_lower = normalize_github_login(&profile.login);
+    let email = resolve_github_email(state, token.access_token(), &profile, &login_lower).await;
+    let display_name = profile
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&profile.login)
+        .to_owned();
+    let is_admin = existing.is_admin
+        || state
+            .auth_runtime
+            .admin_github_logins
+            .contains(&login_lower);
+
+    let mut active = existing.clone().into_active_model();
+    active.username = Set(profile.login.clone());
+    active.display_name = Set(display_name);
+    active.email = Set(email);
+    active.avatar_url = Set(profile.avatar_url.filter(|url| !url.trim().is_empty()));
+    active.bio = Set(profile.bio.unwrap_or_default());
+    active.is_admin = Set(is_admin);
+    let updated = active
+        .update(&state.db)
+        .await
+        .map_err(|err| treat::Error::internal(format!("failed to update user profile: {err}")))?;
+
+    if let Some(invite) = server_invite::Entity::find()
+        .filter(server_invite::Column::GithubLogin.eq(&login_lower))
+        .filter(server_invite::Column::AcceptedAt.is_null())
+        .one(&state.db)
+        .await
+        .map_err(|err| treat::Error::internal(format!("failed to query server invite: {err}")))?
+    {
+        let mut invite = invite.into_active_model();
+        invite.accepted_user_id = Set(Some(updated.id.clone()));
+        invite.accepted_at = Set(Some(Utc::now()));
+        invite.update(&state.db).await.map_err(|err| {
+            treat::Error::internal(format!("failed to mark invite accepted: {err}"))
+        })?;
+    }
+
+    Ok(updated)
+}
+
+async fn resolve_github_email(
+    state: &AppState,
+    access_token: &str,
+    profile: &GitHubUserProfile,
+    login_lower: &str,
+) -> String {
+    if let Some(email) = profile
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+    {
+        return email.to_ascii_lowercase();
+    }
+
+    let emails_url = format!("{}/user/emails", state.auth_runtime.github_api_base);
+    if let Ok(resp) = state
+        .auth_runtime
+        .http
+        .get(&emails_url)
+        .bearer_auth(access_token)
+        .header(
+            treat_auth::reqwest::header::ACCEPT,
+            "application/vnd.github+json",
+        )
+        .send()
+        .await
+        && let Ok(resp) = resp.error_for_status()
+        && let Ok(emails) = resp.json::<Vec<GitHubUserEmail>>().await
+    {
+        let picked = emails
+            .iter()
+            .find(|e| e.primary && e.verified)
+            .or_else(|| emails.iter().find(|e| e.verified))
+            .or_else(|| emails.iter().find(|e| e.primary))
+            .or_else(|| emails.first());
+        if let Some(entry) = picked {
+            let trimmed = entry.email.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_ascii_lowercase();
+            }
+        }
+    }
+
+    format!("{}+{login_lower}@users.noreply.github.com", profile.id)
+}
+
+/// Handles `GET /sign-in/github/callback`.
+pub async fn github_callback(
+    state: &AppState,
+    context: &RequestContext,
+    query: &Callback,
+) -> Response {
+    let response = NativeResponse::new();
+    let result = match state.auth.provider(GITHUB_PROVIDER) {
+        Ok(provider) => provider.callback(context, &response, query).await,
+        Err(error) => Err(error),
+    };
+    let answer = match result {
+        Ok(signed_in) => match sync_github_profile(state, &signed_in.user).await {
+            Ok(_) => treat::redirect_local(signed_in.next),
+            Err(error) => error,
+        },
+        Err(error) => error,
+    };
+    response.into_response(answer)
+}
+
+/// Public profile summary of the currently signed-in user.
+#[treat::schema]
+#[derive(Clone, Debug)]
+pub struct CurrentUser {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub email: String,
+    pub avatar_url: Option<String>,
+    pub is_admin: bool,
+}
+
+impl From<&user::Model> for CurrentUser {
+    fn from(model: &user::Model) -> Self {
+        Self {
+            id: model.id.as_str().to_owned(),
+            username: model.username.clone(),
+            display_name: model.display_name.clone(),
+            email: model.email.clone(),
+            avatar_url: model.avatar_url.clone(),
+            is_admin: model.is_admin,
+        }
+    }
+}
+
+/// Form payload for starting GitHub OAuth sign-in.
+#[treat::schema]
+#[derive(Clone, Debug)]
+pub struct GitHubSignInStart {
+    pub next: String,
+}
+
+/// Starts a GitHub OAuth2 sign-in flow and redirects the browser to GitHub.
+#[treat::rpc(browser)]
+pub async fn start_github_sign_in(
+    state: &AppState,
+    request: &RequestContext,
+    response: &ResponseHeaders,
+    form: ValidatedForm<GitHubSignInStart>,
+) -> ActionResult<()> {
+    let form = form.into_inner();
+    let next = if form.next.is_empty() {
+        "/".to_owned()
+    } else {
+        form.next
+    };
+    let location = state
+        .auth
+        .provider(GITHUB_PROVIDER)?
+        .start(request, response, &next, None, &[])
+        .await?;
+    Err(treat::redirect(location).into())
+}
+
+/// Empty form payload for no-field form actions such as [`sign_out`].
+#[treat::schema]
+#[derive(Clone, Debug)]
+pub struct EmptyForm {}
+
+/// Signs out the current browser session and redirects to `/sign-in`.
+#[treat::rpc(browser)]
+pub async fn sign_out(
+    state: &AppState,
+    request: &RequestContext,
+    response: &ResponseHeaders,
+    _signed_in: Extract<SignedIn>,
+    _form: ValidatedForm<EmptyForm>,
+) -> ActionResult<()> {
+    state.auth.sign_out(request, response).await?;
+    Err(treat::redirect_local("/sign-in").into())
+}
+
+/// Returns the currently signed-in user (protected by [`SignedIn`]).
+#[treat::rpc]
+pub async fn current_user(signed_in: Extract<SignedIn>) -> CurrentUser {
+    CurrentUser::from(signed_in.0.0.user())
+}
+
+/// Returns the current visitor's user if signed in, or `None` (used on `/sign-in`).
+#[treat::rpc]
+pub async fn visitor_user(visitor: Extract<Visitor>) -> Option<CurrentUser> {
+    visitor
+        .0
+        .0
+        .0
+        .as_ref()
+        .map(|session| CurrentUser::from(session.user()))
+}
+
+/// Returns whether GitHub OAuth is configured on this server.
+#[treat::rpc]
+pub fn github_auth_enabled(state: &AppState) -> bool {
+    state.auth_runtime.github_enabled
+}
+
+/// Summary of an admin-created server invite.
+#[treat::schema]
+#[derive(Clone, Debug)]
+pub struct ServerInviteSummary {
+    pub id: String,
+    pub github_login: String,
+    pub created_at: DateTime<Utc>,
+    pub accepted_at: Option<DateTime<Utc>>,
+}
+
+impl From<server_invite::Model> for ServerInviteSummary {
+    fn from(model: server_invite::Model) -> Self {
+        Self {
+            id: model.id.into_string(),
+            github_login: model.github_login,
+            created_at: model.created_at,
+            accepted_at: model.accepted_at,
+        }
+    }
+}
+
+/// Form payload for inviting a contributor by GitHub username.
+#[treat::schema]
+#[derive(Clone, Debug)]
+pub struct CreateInviteForm {
+    #[check(min_length(1))]
+    pub github_login: String,
+}
+
+/// Form payload for revoking a pending server invite.
+#[treat::schema]
+#[derive(Clone, Debug)]
+pub struct RevokeInviteForm {
+    #[check(min_length(1))]
+    pub invite_id: String,
+}
+
+/// Lists all server invites (admin only).
+#[treat::rpc(browser)]
+pub async fn list_invites(
+    state: &AppState,
+    _admin: Extract<Admin>,
+) -> treat::Result<Vec<ServerInviteSummary>> {
+    let rows = server_invite::Entity::find()
+        .order_by_desc(server_invite::Column::CreatedAt)
+        .all(&state.db)
+        .await?;
+    Ok(rows.into_iter().map(ServerInviteSummary::from).collect())
+}
+
+/// Creates a new server invite for a GitHub username (admin only) and redirects back to `/admin/invites`.
+#[treat::rpc(browser)]
+pub async fn create_invite(
+    state: &AppState,
+    admin: Extract<Admin>,
+    form: ValidatedForm<CreateInviteForm>,
+) -> ActionResult<()> {
+    let login = normalize_github_login(&form.into_inner().github_login);
+    if login.is_empty() {
+        return Err(treat::Error::public("GitHub username cannot be empty")
+            .with_status(FailureStatus::BAD_REQUEST)
+            .into());
+    }
+    if server_invite::Entity::find()
+        .filter(server_invite::Column::GithubLogin.eq(&login))
+        .one(&state.db)
+        .await
+        .map_err(|err| treat::Error::internal(format!("failed to check invite: {err}")))?
+        .is_none()
+    {
+        server_invite::ActiveModel {
+            id: Set(ServerInviteId::new()),
+            github_login: Set(login),
+            invited_by_user_id: Set(Some(admin.0.0.user().id.clone())),
+            accepted_user_id: Set(None),
+            created_at: Set(Utc::now()),
+            accepted_at: Set(None),
+        }
+        .insert(&state.db)
+        .await
+        .map_err(|err| treat::Error::internal(format!("failed to create invite: {err}")))?;
+    }
+    Err(treat::redirect_local("/admin/invites").into())
+}
+
+/// Revokes a server invite by ID (admin only) and redirects back to `/admin/invites`.
+#[treat::rpc(browser)]
+pub async fn revoke_invite(
+    state: &AppState,
+    _admin: Extract<Admin>,
+    form: ValidatedForm<RevokeInviteForm>,
+) -> ActionResult<()> {
+    let id = ServerInviteId::parse(form.into_inner().invite_id.trim()).map_err(|_| {
+        treat::Error::public("invalid invite id").with_status(FailureStatus::BAD_REQUEST)
+    })?;
+    server_invite::Entity::delete_by_id(id)
+        .exec(&state.db)
+        .await
+        .map_err(|err| treat::Error::internal(format!("failed to revoke invite: {err}")))?;
+    Err(treat::redirect_local("/admin/invites").into())
+}

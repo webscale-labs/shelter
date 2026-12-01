@@ -15,6 +15,7 @@ use sea_orm::{
 use shelter_proto::pb;
 
 use crate::AppState;
+use crate::server::auth::SignedIn;
 use crate::server::entities::project;
 use crate::server::enums::ProjectRole;
 use crate::server::storage::ProjectId as StorageProjectId;
@@ -50,7 +51,10 @@ impl From<project::Model> for ProjectSummary {
 
 /// Every project, ordered by path, for the home page.
 #[treat::rpc]
-pub async fn all_projects(state: &AppState) -> treat::Result<Vec<ProjectSummary>> {
+pub async fn all_projects(
+    state: &AppState,
+    _signed_in: treat::extract::Extract<SignedIn>,
+) -> treat::Result<Vec<ProjectSummary>> {
     let rows = project::Entity::find()
         .order_by_asc(project::Column::Path)
         .all(&state.db)

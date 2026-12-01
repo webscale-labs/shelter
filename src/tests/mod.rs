@@ -6,6 +6,7 @@
 //! the Treat application needs to start.
 
 mod api;
+mod auth;
 mod conformance;
 mod crud;
 mod entities;
@@ -74,11 +75,39 @@ impl TestStore {
 
     /// The state of a new server process on this store.
     pub async fn state(&self, limits: Limits) -> AppState {
+        self.state_with_auth(
+            limits,
+            crate::server::auth::AuthConfig {
+                origin: "http://localhost:7070".to_owned(),
+                auth_key: vec![0x42; 32],
+                github_client_id: None,
+                github_client_secret: None,
+                admin_github_logins: std::collections::BTreeSet::new(),
+                github_endpoints: crate::server::auth::GitHubEndpoints::default(),
+            },
+        )
+        .await
+    }
+
+    /// The state of a new server process on this store with custom [`AuthConfig`].
+    pub async fn state_with_auth(
+        &self,
+        limits: Limits,
+        auth_config: crate::server::auth::AuthConfig,
+    ) -> AppState {
         let db = crate::server::db::connect_sqlite(self.storage.pool().clone());
         crate::server::db::sync_schema(&db).await.unwrap();
+        treat_auth::Auth::<crate::server::auth::ShelterUsers>::migrate(self.storage.pool())
+            .await
+            .unwrap();
+        let (auth, auth_runtime) =
+            crate::server::auth::build_auth(db.clone(), self.storage.pool().clone(), auth_config)
+                .unwrap();
         let state = AppState {
             registry: Arc::new(Registry::new(self.storage.clone(), limits)),
             db,
+            auth,
+            auth_runtime,
         };
         crate::server::projects::reconcile(&state).await.unwrap();
         state

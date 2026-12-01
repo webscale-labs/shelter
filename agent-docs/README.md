@@ -4,7 +4,8 @@ This directory documents Shelter's SeaORM database architecture, entity relation
 
 ## Index
 
-- [database-schemas.md](database-schemas.md) — Architecture and inventory of all 17 SeaORM 2.0 entities, composite primary keys, TypeID `DeriveValueType` newtypes, native `DeriveActiveEnum` enums, SQL foreign keys/unique constraints, `db::sync_schema` startup synchronization, and Treat-module discovery rules.
+- [database-schemas.md](database-schemas.md) — Architecture and inventory of all SeaORM 2.0 entities (17 ERD entities + `server_invites`), composite primary keys, TypeID `DeriveValueType` newtypes, native `DeriveActiveEnum` enums, SQL foreign keys/unique constraints, `db::sync_schema` startup synchronization, and Treat-module discovery rules.
+- [authentication.md](authentication.md) — `treat-auth` GitHub OAuth2 integration, server-backed sessions, `SHELTER_ADMIN_GITHUB_LOGINS` bootstrap, `server_invites` allowlist, GitHub profile/email sync, and `SignedIn`/`Admin`/`Visitor`/`ApiCaller` guards.
 
 ## Database & Treat Sync Workflow
 

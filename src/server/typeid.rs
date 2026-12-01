@@ -27,6 +27,7 @@ pub const PREFIX_PROPOSAL_REVIEW: &str = "proposal_review";
 pub const PREFIX_THREAD_COMMENT: &str = "thread_comment";
 pub const PREFIX_THREAD_COMMENT_REVISION: &str = "thread_comment_revision";
 pub const PREFIX_ISSUE_TYPE: &str = "issue_type";
+pub const PREFIX_SERVER_INVITE: &str = "server_invite";
 
 /// Errors returned when parsing a TypeID string.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -246,4 +247,9 @@ define_typeid!(
     IssueTypeId,
     PREFIX_ISSUE_TYPE,
     "Typed TypeID (`issue_type_...`) for `issue_types`."
+);
+define_typeid!(
+    ServerInviteId,
+    PREFIX_SERVER_INVITE,
+    "Typed TypeID (`server_invite_...`) for `server_invites`."
 );

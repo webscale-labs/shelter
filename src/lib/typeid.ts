@@ -21,6 +21,7 @@ export const TYPEID_PREFIX = {
   threadComment: "thread_comment",
   threadCommentRevision: "thread_comment_revision",
   issueType: "issue_type",
+  serverInvite: "server_invite",
 } as const;
 
 const DECODE_TABLE = new Map<string, number>(

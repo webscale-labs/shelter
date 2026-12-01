@@ -18,6 +18,8 @@ pub struct Model {
     #[sea_orm(default_value = "")]
     pub bio: String,
     pub avatar_url: Option<String>,
+    #[sea_orm(default_value = false)]
+    pub is_admin: bool,
     pub created_at: DateTimeUtc,
     #[sea_orm(has_many)]
     pub projects: HasMany<super::project::Entity>,

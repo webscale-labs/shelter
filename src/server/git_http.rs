@@ -63,8 +63,7 @@ use crate::server::storage::ProjectPath;
 const SERVICE_UPLOAD_PACK: &str = "git-upload-pack";
 const SERVICE_RECEIVE_PACK: &str = "git-receive-pack";
 
-const CONTENT_TYPE_UPLOAD_PACK_ADVERTISEMENT: &str =
-    "application/x-git-upload-pack-advertisement";
+const CONTENT_TYPE_UPLOAD_PACK_ADVERTISEMENT: &str = "application/x-git-upload-pack-advertisement";
 const CONTENT_TYPE_UPLOAD_PACK_REQUEST: &str = "application/x-git-upload-pack-request";
 const CONTENT_TYPE_UPLOAD_PACK_RESULT: &str = "application/x-git-upload-pack-result";
 const CONTENT_TYPE_RECEIVE_PACK_REQUEST: &str = "application/x-git-receive-pack-request";
@@ -232,7 +231,10 @@ fn map_api_error(err: ApiError) -> Response {
     plain_error(err.status, format!("{}\n", err.message))
 }
 
-async fn load_git_project(registry: &Registry, key: &ProjectPath) -> Result<Arc<Project>, Response> {
+async fn load_git_project(
+    registry: &Registry,
+    key: &ProjectPath,
+) -> Result<Arc<Project>, Response> {
     let project = registry.get(key).await.map_err(map_api_error)?;
     project.refresh().await.map_err(map_api_error)?;
     let format = project.format();
@@ -436,7 +438,12 @@ async fn read_upload_pack_body(headers: &HeaderMap, body: Body) -> Result<Bytes,
     }
     gunzip(&bytes, MAX_REQUEST_BYTES)
         .map(Bytes::from)
-        .map_err(|err| plain_error(StatusCode::BAD_REQUEST, format!("invalid gzip body: {err}\n")))
+        .map_err(|err| {
+            plain_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid gzip body: {err}\n"),
+            )
+        })
 }
 
 /// Decompresses a gzip-encoded request body up to `max_bytes`.
@@ -1344,7 +1351,11 @@ fn push_sideband(out: &mut Vec<u8>, channel: u8, data: &[u8], max_chunk: usize) 
 }
 
 fn decode_sha1_hex(hex_oid: &str) -> Result<Bytes, String> {
-    if hex_oid.len() != 40 || !hex_oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if hex_oid.len() != 40
+        || !hex_oid
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(format!("invalid object id {hex_oid:?}"));
     }
     hex::decode(hex_oid)
@@ -1384,25 +1395,30 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_route(
-                &Method::GET,
-                "/acme/tools/demo.git/info/refs",
-                None,
-                &empty
-            ),
+            parse_route(&Method::GET, "/acme/tools/demo.git/info/refs", None, &empty),
             Some(GitRoute::InfoRefs {
                 key: ProjectPath::parse("acme/tools/demo").unwrap(),
                 service: None,
             })
         );
         assert_eq!(
-            parse_route(&Method::POST, "/alice/demo.git/git-upload-pack", None, &empty),
+            parse_route(
+                &Method::POST,
+                "/alice/demo.git/git-upload-pack",
+                None,
+                &empty
+            ),
             Some(GitRoute::UploadPack {
                 key: ProjectPath::parse("alice/demo").unwrap(),
             })
         );
         assert_eq!(
-            parse_route(&Method::POST, "/alice/demo.git/git-receive-pack", None, &empty),
+            parse_route(
+                &Method::POST,
+                "/alice/demo.git/git-receive-pack",
+                None,
+                &empty
+            ),
             Some(GitRoute::ReceivePack)
         );
 
@@ -1424,7 +1440,12 @@ mod tests {
             None
         );
         assert_eq!(
-            parse_route(&Method::POST, "/alice/demo/git-upload-pack", None, &upload_ct),
+            parse_route(
+                &Method::POST,
+                "/alice/demo/git-upload-pack",
+                None,
+                &upload_ct
+            ),
             Some(GitRoute::UploadPack {
                 key: ProjectPath::parse("alice/demo").unwrap(),
             })

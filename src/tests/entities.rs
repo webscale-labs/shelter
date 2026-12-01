@@ -62,6 +62,7 @@ fn active_user(
         email: Set(email.to_owned()),
         bio: Set(String::new()),
         avatar_url: Set(avatar_url.map(str::to_owned)),
+        is_admin: Set(false),
         created_at: Set(Utc::now()),
     }
 }

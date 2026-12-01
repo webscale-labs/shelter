@@ -14,6 +14,7 @@ use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
 use crate::server::api;
+use crate::server::auth::{self, AuthConfig, AuthRuntime, GitHubEndpoints, ShelterUsers};
 use crate::server::db;
 use crate::server::git_http;
 use crate::server::project::Limits;
@@ -27,11 +28,14 @@ treat::modules!();
 #[cfg(test)]
 mod tests;
 
-/// The state of the server: the projects of its store and the SeaORM database connection.
+/// The state of the server: the projects of its store, the SeaORM database connection, and
+/// `treat-auth` authentication service.
 #[derive(Clone)]
 pub struct AppState {
     pub registry: Arc<Registry>,
     pub db: DatabaseConnection,
+    pub auth: treat_auth::Auth<ShelterUsers>,
+    pub auth_runtime: AuthRuntime,
 }
 
 #[treat::treat(AppState)]
@@ -169,6 +173,78 @@ struct ServeArgs {
     /// Total memory use is roughly this plus the per-project indexes.
     #[arg(long, env = "SHELTER_CACHE_MIB", default_value_t = 512)]
     cache_mib: usize,
+
+    #[command(flatten)]
+    auth: AuthArgs,
+}
+
+/// Authentication configuration for `treat-auth` and GitHub OAuth2.
+#[derive(Args, Debug)]
+struct AuthArgs {
+    /// Public origin of the Shelter web server (used to build OAuth redirect URIs).
+    #[arg(long, env = "SHELTER_ORIGIN", default_value = "http://127.0.0.1:7070")]
+    origin: String,
+
+    /// 64-character hex-encoded 32-byte master key for `treat-auth`.
+    /// When omitted, a persistent key is created in `<data>/auth.key`.
+    #[arg(long, env = "SHELTER_AUTH_KEY", hide_env_values = true)]
+    auth_key: Option<String>,
+
+    /// GitHub OAuth App client ID.
+    #[arg(long, env = "GITHUB_CLIENT_ID")]
+    github_client_id: Option<String>,
+
+    /// GitHub OAuth App client secret.
+    #[arg(long, env = "GITHUB_CLIENT_SECRET", hide_env_values = true)]
+    github_client_secret: Option<String>,
+
+    /// Comma-separated GitHub usernames granted initial server admin access.
+    #[arg(long, env = "SHELTER_ADMIN_GITHUB_LOGINS", default_value = "")]
+    admin_github_logins: String,
+}
+
+fn load_or_create_auth_key(data_dir: &Path, explicit: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    if let Some(hex_key) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let bytes = hex::decode(hex_key)
+            .context("SHELTER_AUTH_KEY must be valid hexadecimal (64 hex chars / 32 bytes)")?;
+        anyhow::ensure!(
+            bytes.len() == 32,
+            "SHELTER_AUTH_KEY must be exactly 32 bytes (64 hex chars), got {} bytes",
+            bytes.len()
+        );
+        return Ok(bytes);
+    }
+
+    let key_path = data_dir.join("auth.key");
+    if key_path.exists() {
+        let raw = std::fs::read_to_string(&key_path)
+            .with_context(|| format!("failed to read {}", key_path.display()))?;
+        let bytes = hex::decode(raw.trim())
+            .with_context(|| format!("invalid hex in {}", key_path.display()))?;
+        anyhow::ensure!(
+            bytes.len() == 32,
+            "{} must contain 32 bytes (64 hex chars)",
+            key_path.display()
+        );
+        return Ok(bytes);
+    }
+
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|err| anyhow::anyhow!("random key failed: {err}"))?;
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("failed to create {}", data_dir.display()))?;
+    std::fs::write(&key_path, format!("{}\n", hex::encode(bytes)))
+        .with_context(|| format!("failed to write {}", key_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    }
+    tracing::warn!(
+        path = %key_path.display(),
+        "SHELTER_AUTH_KEY not set; generated persistent auth key on disk"
+    );
+    Ok(bytes.to_vec())
 }
 
 #[tokio::main]
@@ -184,12 +260,12 @@ async fn main() -> anyhow::Result<()> {
     // Only the serving process removes unreferenced Assets.
     let storage = cli.storage(cli.command.is_none()).await?;
     match cli.command {
-        None => serve(storage, cli.serve).await,
+        None => serve(storage, &cli.data, cli.serve).await,
         Some(Command::Prune(args)) => server::prune::run(storage, args).await,
     }
 }
 
-async fn serve(storage: Arc<Storage>, args: ServeArgs) -> anyhow::Result<()> {
+async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyhow::Result<()> {
     let limits = Limits {
         max_pack_size: args.max_pack_mib << 20,
         max_inline_pack_size: args.max_inline_pack_mib << 20,
@@ -202,7 +278,30 @@ async fn serve(storage: Arc<Storage>, args: ServeArgs) -> anyhow::Result<()> {
     registry.spawn_janitor(Duration::from_secs(args.project_idle_secs));
     let db = db::connect_sqlite(storage.pool().clone());
     db::sync_schema(&db).await?;
-    let state = AppState { registry, db };
+    treat_auth::Auth::<ShelterUsers>::migrate(storage.pool()).await?;
+
+    let auth_key = load_or_create_auth_key(data_dir, args.auth.auth_key.as_deref())?;
+    let auth_config = AuthConfig {
+        origin: args.auth.origin.clone(),
+        auth_key,
+        github_client_id: args.auth.github_client_id.clone(),
+        github_client_secret: args.auth.github_client_secret.clone(),
+        admin_github_logins: auth::parse_github_logins(&args.auth.admin_github_logins),
+        github_endpoints: GitHubEndpoints::default(),
+    };
+    let (auth_service, auth_runtime) =
+        auth::build_auth(db.clone(), storage.pool().clone(), auth_config)
+            .context("failed to build treat-auth service")?;
+    if !auth_runtime.github_enabled {
+        tracing::warn!("GITHUB_CLIENT_ID is not set; GitHub OAuth sign-in is disabled");
+    }
+
+    let state = AppState {
+        registry,
+        db,
+        auth: auth_service,
+        auth_runtime,
+    };
     projects::reconcile(&state).await?;
 
     // Before Treat's release packaging, the local launcher supplies the verified artifact.
@@ -214,6 +313,7 @@ async fn serve(storage: Arc<Storage>, args: ServeArgs) -> anyhow::Result<()> {
     // SAFETY: setup copies the trusted checkout's published artifact and its fingerprint.
     let artifact = unsafe { treat::Artifact::load(Path::new(&path), fingerprint) }?;
     let registry = state.registry.clone();
+    let auth_layer_service = state.auth.clone();
     let (router, app) = App::builder(state)
         .artifact(artifact)
         .workers(NonZeroUsize::MIN)
@@ -221,6 +321,7 @@ async fn serve(storage: Arc<Storage>, args: ServeArgs) -> anyhow::Result<()> {
         .start()
         .await?;
     let router = router
+        .layer(auth_layer_service.layer(&app))
         .layer(treat::axum::middleware::from_fn_with_state(
             registry,
             git_http::middleware,
