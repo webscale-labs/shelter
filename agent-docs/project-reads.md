@@ -1,0 +1,161 @@
+# Project Read APIs (plan)
+
+Status: planned, nothing implemented. This document is the plan for the read side of hosted projects: refs, revisions, commits, files, diffs, conflicts, and `flake.nix` data, for Shelter's own code (proposals, merge checks, pages) and for the web UI.
+
+## Decisions
+
+| Topic | Decision |
+| --- | --- |
+| jj semantics | The server depends on `jj-lib` (`=0.44.0`, the CLI's pin). Diffs, tree merges, conflict materialization, revsets, change-ID resolution, and rebases come from jj itself, not from ports. The proposal design needs `jj-lib` too. |
+| Flake data | F1 only: a static read of `flake.lock` and the literal parts of `flake.nix`. Evaluation (F2) waits for the planned sandbox. |
+| HTTP surface | A new REST prefix `/api/rest/v1`, outside the protocol. `/api/v1` stays the protocol's and is unchanged. |
+| Reads at an older operation | Supported by the internal API (`at_op`). They are not exposed through RPCs, REST, or the UI yet. |
+| Rename detection | Later. Until then a move shows as a deletion plus an addition. |
+
+## What exists today
+
+- `Project` (`src/server/project.rs`) indexes every live object (`(kind, id)` → pack location) and reads them through `read_payload` (public) and `read_tree` (private). Both are cached in `Caches`.
+- `CommitGraph` (`src/server/graph.rs`) holds every commit decoded (`pb::Commit`) with generation numbers. It serves fetch negotiation and stays as it is.
+- `pb::Commit.root_tree` is jj's `Merge<TreeId>`, with `conflict_labels` and `change_id`. Ref targets in `pb::View` are merges too. `Project::read_op(seq)` gives the view of any stored operation.
+- `shelter_proto::git` decodes raw Git commits and trees the way jj's Git backend does. `shelter-proto` stays independent of `jj-lib`.
+- The UI is ready for the data: `DiffView` wants a unified `patch` per file and a status `added | modified | deleted | renamed | binary`; `ConflictView` takes `ConflictFile { fileConflict?, regions }` with `resolved` regions and `conflict` regions of `sides`/`bases`. The `files`, `flake`, and `proposals` sections are stubs.
+- `projects.trunk_merge_no_conflicts`, `trunk_merge_changes_signed`, and `proposals.from_bookmark`/`to_bookmark` need conflict, signature, and range queries.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  subgraph store["Shelter storage (authoritative)"]
+    P[Project: object index, packs, op log]
+  end
+  subgraph jj["Per-project jj repo (derived cache)"]
+    B[ShelterBackend: jj Backend over Project]
+    R[ReadonlyRepo: simple op store, default index]
+  end
+  P --> B --> R
+  R --> S[Snapshot: src/server/repo/]
+  S --> RPC[Treat RPCs: web UI]
+  S --> REST["/api/rest/v1"]
+  S --> INT[proposals, merge checks, flake, overview]
+```
+
+### `ShelterBackend` (`src/server/repo/backend.rs`)
+
+A `jj_lib::backend::Backend` over one `Project`:
+
+- `read_commit`: converts the graph's `pb::Commit` to `backend::Commit` (parents, `Merge<TreeId>` root tree, conflict labels, change ID, description, signatures). `secure_sig` comes from the raw commit payload (`read_payload`), because `pb::Commit` keeps only `signed: bool`.
+- `read_tree`: `shelter_proto::git::decode_tree`, re-sorted from Git order into jj's path order.
+- `read_file` / `read_symlink`: `read_payload` behind an `AsyncRead`.
+- `root_commit_id`, `empty_tree_id`, ID and change-ID lengths: from the project's `ObjectFormat`.
+- Writes (`write_file`, `write_symlink`, `write_tree`, `write_commit`): jj writes merged trees and files while it resolves, and rebased commits when the proposal code simulates a land. They go to a bounded in-memory scratch store keyed by the Git object ID of their encoding. They are never published to packs. This needs Git encoders (`encode_tree`, `encode_commit` with the `jj:trees`, `jj:conflict-labels`, and `change-id` headers) in `shelter_proto::git`, next to the decoders.
+- `get_copy_records`: empty until rename detection.
+- Copies (`read_copy`, `write_copy`, `get_related_copies`): unsupported, as in jj's Git backend.
+
+### Per-project jj repo (`src/server/repo/jj_repo.rs`)
+
+- A `ReadonlyRepo` per project in `<data>/jj/<project id>/`: `ShelterBackend`, jj's `SimpleOpStore`, `SimpleOpHeadsStore`, `DefaultIndexStore`, and `DefaultSubmoduleStore`. The directory is a cache: deleting it loses nothing, and the next read rebuilds it. With S3 storage it stays on the local data directory, like the SQLite database.
+- Operation mirroring: a Shelter operation becomes a jj operation whose view holds the bookmarks and tags (`RefTarget` merges) and whose heads are their terms. Its metadata attribute (`OperationMetadata::attributes`) `shelter.op_seq` maps it back to the Shelter operation. The current operation is mirrored on the first read after a push. An older one is mirrored on demand when the internal API asks for it.
+- An operation that drops packs (compaction, `prune`) can remove commits that the jj index still lists. Such an operation clears and rebuilds the cache directory.
+- A small per-project LRU of loaded repos, keyed by `op_seq`.
+- `UserSettings` is built in: user name and email `Shelter`, default merge options, no signing.
+- Indexing and revset evaluation are synchronous and run on blocking threads (`treat::blocking`).
+
+### `Snapshot` (`src/server/repo/`)
+
+The API the rest of Shelter uses. A snapshot pins one Shelter operation, so every query in a request sees one view.
+
+```rust
+impl Registry {
+    /// `at_op: None` is the current operation. Older operations are internal-only for now.
+    pub async fn snapshot(&self, path: &ProjectPath, at_op: Option<u64>) -> ApiResult<Snapshot>;
+}
+
+impl Snapshot {
+    fn op_seq(&self) -> u64;
+    fn repo(&self) -> &Arc<ReadonlyRepo>;            // for code that needs jj directly (proposals)
+
+    // refs and revisions
+    fn refs(&self) -> Refs;                           // bookmarks and tags, conflicted targets kept as merges
+    async fn resolve(&self, rev: &str) -> Result<CommitId, ResolveError>;
+        // a revset that must yield one commit; errors: NotFound, Ambiguous, Divergent, ConflictedRef, TooMany
+    async fn evaluate(&self, revset: &str, limit: usize) -> Result<Page<CommitInfo>, ResolveError>;
+    fn commit(&self, id: &CommitId) -> ApiResult<CommitInfo>; // with shortest unique change/commit prefixes
+
+    // files
+    async fn tree(&self, commit: &CommitId, dir: &RepoPath) -> ApiResult<Vec<MergedEntry>>;
+    async fn read_file(&self, commit: &CommitId, path: &RepoPath, cap: usize) -> ApiResult<FileContent>;
+
+    // diffs
+    async fn commit_diff(&self, commit: &CommitId, opts: DiffOptions) -> ApiResult<Diff>;
+    async fn compare(&self, from: &CommitId, to: &CommitId, opts: DiffOptions) -> ApiResult<Diff>;
+
+    // conflicts
+    async fn conflicted_paths(&self, commit: &CommitId) -> ApiResult<Vec<ConflictSummary>>;
+    async fn conflict_file(&self, commit: &CommitId, path: &RepoPath) -> ApiResult<ConflictFile>;
+    async fn conflicted_commits(&self, revset: &str) -> ApiResult<Vec<CommitId>>;
+
+    // flake (F1)
+    async fn flake(&self, commit: &CommitId) -> ApiResult<Option<FlakeInfo>>;
+}
+```
+
+### Semantics (all from jj)
+
+- **Revisions**: jj's revset language and symbol resolution (bookmarks, tags, commit-ID and change-ID prefixes), with shortest prefixes from `IdPrefixContext`. Visibility is the view's heads, as in jj. `trunk()` is not a `jj-lib` builtin: Shelter defines it in its `RevsetAliasesMap` as the project's default bookmark.
+- **Commit diff** = `jj diff -r X`: from `rewrite::merge_commit_trees(repo, parents)` to the commit's tree, through `MergedTree::diff_stream` and `conflicts::materialized_diff_stream`. Hunks come from `diff_presentation::unified::unified_diff_hunks`, rendered as a unified patch per file for `DiffView`.
+- **Conflicted files**: a `MergedTreeValue` with more than one term. The file conflict kind (`content`, `modify-delete`, `add-add`, `binary`, `executable`, `type`) is read from its terms. Content regions come from `files::merge_hunks`: a resolved hunk becomes a `resolved` region and a conflicted hunk a `conflict` region with its sides and bases. Labels come from the commit's `ConflictLabels`. The conflict in a diff file replaces its patch, which `DiffView` already handles.
+- **Conflicted refs**: bookmarks and tags with more than one term are reported in `refs()`.
+
+### Limits
+
+Constants in `Limits::default()`, not new server options: files per diff, patch bytes per file, bytes per read file (the frame header's size is checked before decompression), rows per revset page, and a revset evaluation timeout. Every truncation is a field of the result. A file is binary when its first 8000 bytes hold a NUL or it is not UTF-8.
+
+## Flake data (F1)
+
+`src/server/repo/flake.rs`, reading `flake.nix` and `flake.lock` from the commit's root:
+
+- `flake.lock` (JSON, `serde_json`): the input graph from `root`, `follows` edges, and each node's `original` and `locked` (`type`, `owner`, `repo`, `url`, `rev`, `ref`, `narHash`, `lastModified`).
+- `flake.nix` through `rnix` (a concrete syntax tree, no evaluation): literal `description`, `inputs.<name>.url`, `inputs.<name>.follows`, `inputs.<name>.flake`, and `nixConfig`. An attribute with a computed value is reported as `dynamic`, never guessed.
+- A conflicted `flake.nix` or `flake.lock` yields the conflict, not a parse.
+
+## HTTP surface
+
+- **Treat RPCs** (`src/server/project_reads.rs`), for the web UI, through `SignedIn` like the existing RPCs: `project_refs`, `resolve_rev`, `project_log`, `commit_detail`, `tree_listing`, `file_content`, `commit_diff`, `compare`, `commit_conflicts`, `conflict_file`, `flake_info`. Commit IDs travel as hex, change IDs as jj's reverse hex, each with its shortest unique prefix length. The DTOs use `#[treat::schema]` and follow `DiffFileData`, `ConflictFile`, `Region`, and `Term`; the pages map them onto the components' types.
+- **REST** under `/api/rest/v1`, as native method files in `src/routes/api/rest/v1/`, JSON, for agents, scripts, and other integrations:
+  - `/api/rest/v1/projects/{path}/-/{resource}`, split at the first `/-/` like the protocol's routes. Resources mirror the RPCs (`refs`, `revisions/{rev}`, `log`, `tree/{rev}/{dir…}`, `files/{rev}/{file…}`, `diff/{rev}`, `compare/{from}...{to}`, `conflicts/{rev}`, `flake/{rev}`).
+  - `raw/{rev}/{file…}` returns the bytes, with `Content-Type` sniffed safely (never HTML), and `Cache-Control: immutable` when `rev` is a full commit ID. The web UI uses it for images and downloads.
+  - `/api/` is already a reserved prefix in `git_http::is_reserved_prefix`, so no project path can collide. The protocol specification defines only `/api/v1` ("All API paths start with `/api/v1`"), so `/api/rest/v1` needs no protocol change and has its own version.
+  - Errors use one JSON body (`{ "code", "message" }`), separate from the protocol's protobuf `Error` and its `protobuf_errors` layer.
+  - Access goes through one `authorize_read(caller, project)` shared with the RPCs. Callers are `SignedIn` sessions or `ApiCaller` tokens. Private projects later change only that function.
+- No RPC or REST endpoint takes `at_op`.
+
+## Milestones
+
+| # | Scope | Depends on |
+| --- | --- | --- |
+| M0 | `jj-lib` server dependency; Git encoders in `shelter_proto::git`; `ShelterBackend`; per-project jj repo with operation mirroring and `at_op`; `Snapshot::resolve`, `evaluate`, `commit`, `refs` | — |
+| M1 | `/api/rest/v1` scaffolding, its error body, and `authorize_read`; RPCs and REST for refs, revisions, log, and commit detail | M0 |
+| M2 | Files: `tree`, `read_file`, `raw`, README on the overview page | M1 |
+| M3 | Diffs: `commit_diff`, `compare`, stats, unified patches | M2 |
+| M4 | Conflicts: conflicted paths, structured regions, `conflicted_commits` for the merge checks, conflicted refs | M3 |
+| M5 | Flake F1 and the Flake page | M2 |
+| Later | Rename detection (`get_copy_records`), file history, `jj_lib::annotate` blame, signature verification for `trunk_merge_changes_signed`, flake evaluation (F2) in the sandbox | — |
+
+## Testing
+
+- `shelter_proto::git` encoders: round trips through the decoders, and in `crates/shelter-cli/tests` the IDs of commits and trees written by jj's `GitBackend` against our encodings of the same `backend::Commit`/`Tree`.
+- `ShelterBackend`: the same commits and trees read through it and through jj's `GitBackend` must be equal.
+- `src/tests/`: snapshots on `TestStore` with pushed fixtures, including conflicted commits, divergent changes, conflicted bookmarks, merge commits, a prune that drops commits, and `at_op` reads of an older operation.
+- `npm run check` for the generated RPC types.
+
+## Risks
+
+- `jj-lib`'s API is unstable. The server and the CLI share the `=0.44.0` pin and upgrade together; the backend and mirroring code are where an upgrade breaks.
+- The first read of a large project builds the jj index from every commit. The commits come from memory (`CommitGraph`), but the index files are written to disk.
+- Revsets from REST and RPC callers can be expensive. They run on blocking threads with a timeout and a result cap.
+
+## Documentation to update when implemented
+
+- `README.md`: the application files (`src/server/repo/`, `src/routes/api/rest/`), the `<data>/jj` cache in Storage, and the REST prefix.
+- `crates/shelter-proto/src/lib.rs`: its reason for avoiding `jj-lib` ("so that the server does not need to track jj's library API") no longer holds. The crate stays independent for the protocol's sake.
+- `Cargo.toml`: move `jj-lib` out of the "CLI-only" group.
