@@ -199,10 +199,17 @@ function refLabel(ref: LockRef): string {
   }
 }
 
+/** The date of `lastModified` (seconds since the Unix epoch), unless it is negative or past what a `Date` holds. */
+function modifiedDate(lastModified: number | null): Date | null {
+  if (lastModified === null || lastModified < 0) return null;
+  const date = new Date(lastModified * 1000);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
 /** The locked revision, short, with the date of its last modification. */
 function Locked({ locked }: { locked: LockRef }) {
   const rev = locked.rev?.slice(0, 12);
-  const date = locked.lastModified === null ? null : new Date(locked.lastModified * 1000);
+  const date = modifiedDate(locked.lastModified);
   const revText =
     rev && locked.kind === "github" && locked.owner && locked.repo ? (
       <a

@@ -2450,3 +2450,57 @@ async fn rest_takes_decoded_segments_guards_callers_and_sandboxes_raw_files() {
     };
     assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn crafted_flakes_are_problems_not_crashes() {
+    use crate::server::reads;
+
+    const DEEP: usize = 100_000;
+    const HOPS: usize = 20_000;
+    let fixture = Fixture::new().await;
+    let nix = format!(
+        "{{ description = \"deep\"; inputs.x = {{ }}; x = {}{}; }}",
+        "[".repeat(DEEP),
+        "]".repeat(DEEP)
+    );
+    let mut inputs: Vec<String> = (0..HOPS)
+        .map(|i| format!("\"a{i}\": [\"a{}\"]", i + 1))
+        .collect();
+    inputs.push(format!("\"a{HOPS}\": \"n\""));
+    let lock = format!(
+        r#"{{"version": 7, "root": "root", "nodes": {{
+            "root": {{"inputs": {{{}}}}},
+            "n": {{"locked": {{"type": "path", "path": "/n"}}}}}}}}"#,
+        inputs.join(",")
+    );
+    let mut objects = Objects::new();
+    let tree = files_tree(&mut objects, &[
+        ("flake.lock", lock.as_bytes()),
+        ("flake.nix", nix.as_bytes()),
+    ]);
+    let commit = objects.commit(1, &ROOT, &tree, "crafted flake");
+    fixture.push(objects, &[("main", &commit)], &[]).await;
+
+    let started = std::time::Instant::now();
+    let view = reads::flake(&fixture.state, &Fixture::path(), Some("main"))
+        .await
+        .unwrap()
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    assert_eq!(view.problems, [
+        "flake.nix nests deeper than 128 levels at line 1, so it is read only up to there"
+    ]);
+    let nix = view.nix.unwrap();
+    assert_eq!(nix.description.unwrap().string.as_deref(), Some("deep"));
+    let names: Vec<&str> = nix.inputs.iter().map(|input| input.name.as_str()).collect();
+    assert_eq!(names, ["x"]);
+    let lock = view.lock.unwrap();
+    assert_eq!(lock.nodes[0].inputs.len(), HOPS + 1);
+    assert!(
+        lock.nodes[0]
+            .inputs
+            .iter()
+            .all(|input| input.target.as_deref() == Some("n"))
+    );
+}

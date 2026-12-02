@@ -941,7 +941,8 @@ async fn flake_file(
 }
 
 /// The flake of the one commit `rev` (default [`DEFAULT_FILES_REV`]) names; `None` when its root
-/// directory has neither `flake.nix` nor `flake.lock`.
+/// directory has neither `flake.nix` nor `flake.lock`. Both files are parsed as a job of the
+/// project, within its revset timeout, off the async workers.
 pub async fn flake(
     state: &AppState,
     path: &ProjectPath,
@@ -964,35 +965,42 @@ pub async fn flake(
     if matches!(nix_file, FlakeFile::Missing) {
         problems.push("flake.lock has no flake.nix beside it".to_owned());
     }
-    let nix = match nix_file {
-        FlakeFile::Text(text) => {
-            let (nix, found) = flake::parse_nix(&text);
-            problems.extend(
-                found
+    let text = |file: FlakeFile| match file {
+        FlakeFile::Text(text) => Some(text),
+        FlakeFile::Missing | FlakeFile::Unreadable => None,
+    };
+    let (nix_text, lock_text) = (text(nix_file), text(lock_file));
+    let project = state.registry.get(path).await?;
+    let timeout = project.limits().revset_timeout;
+    let (nix, lock, found) = crate::server::repo::job::run(&project, Some(timeout), move || {
+        let mut found = Vec::new();
+        let nix = nix_text.map(|text| {
+            let (nix, problems) = flake::parse_nix(&text);
+            found.extend(
+                problems
                     .into_iter()
                     .map(|problem| format!("flake.nix {problem}")),
             );
-            Some(nix)
-        }
-        FlakeFile::Missing | FlakeFile::Unreadable => None,
-    };
-    let lock = match lock_file {
-        FlakeFile::Text(text) => match flake::parse_lock(&text) {
-            Ok((lock, found)) => {
-                problems.extend(
-                    found
+            nix
+        });
+        let lock = lock_text.and_then(|text| match flake::parse_lock(&text) {
+            Ok((lock, problems)) => {
+                found.extend(
+                    problems
                         .into_iter()
                         .map(|problem| format!("flake.lock {problem}")),
                 );
                 Some(lock)
             }
             Err(err) => {
-                problems.push(format!("flake.lock {err}"));
+                found.push(format!("flake.lock {err}"));
                 None
             }
-        },
-        FlakeFile::Missing | FlakeFile::Unreadable => None,
-    };
+        });
+        Ok::<_, ApiError>((nix, lock, found))
+    })
+    .await?;
+    problems.extend(found);
     let info = snapshot.commit(&id).await?;
     Ok(Some(FlakeView {
         op_seq: op_seq(snapshot.op_seq()),
