@@ -1,0 +1,573 @@
+//! The per-project jj repository: a cache on the local disk, in `<data>/jj/<project id>/`.
+//!
+//! It holds jj's operation store, operation heads, index and submodule store; commits, trees and
+//! files come from the project through [`ShelterBackend`]. Deleting the directory loses nothing:
+//! the next read rebuilds it.
+//!
+//! Each Shelter operation that a read asks for is mirrored into one jj operation. Its view holds
+//! the bookmarks and tags (`RefTarget` merges), its heads are their added terms (the root commit
+//! when there are none), and its metadata attribute [`OP_SEQ_ATTRIBUTE`] names the Shelter
+//! operation. Before each mirrored operation, every commit of the project's commit graph is
+//! indexed, so commits that no ref reaches are known to jj as hidden commits whatever reads came
+//! before. Operations are mirrored in the order they are asked for, each on top of the last one.
+//! `repo/shelter/ops/<seq>` maps a Shelter operation to its jj operation and the number of graph
+//! commits its index has; an operation mirrored before later pushes is mirrored again when read,
+//! so every operation knows every stored commit.
+//!
+//! An operation that dropped commits (`prune`) leaves the index listing commits the project no
+//! longer has. Each [`Project`] instance checks the index against its commit graph before its
+//! first read and after each rebuild of its index, and clears the directory if a commit is gone.
+//!
+//! jj work runs as [jobs](super::job). Mirroring holds the project's mirror lock (moved into the
+//! job, so an abandoned request does not release it early) and a file lock, `<project id>.lock`,
+//! which also orders it with other processes and with [`delete_cache`]. Repositories already
+//! loaded are served without waiting for a running mirror.
+
+use std::collections::BTreeMap;
+use std::collections::HashSet;
+use std::num::NonZeroUsize;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use jj_lib::backend::BackendError;
+use jj_lib::backend::CommitId;
+use jj_lib::config::ConfigLayer;
+use jj_lib::config::ConfigSource;
+use jj_lib::config::StackedConfig;
+use jj_lib::default_index::DefaultIndexStore;
+use jj_lib::default_submodule_store::DefaultSubmoduleStore;
+use jj_lib::lock::FileLock;
+use jj_lib::merge::Merge;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store;
+use jj_lib::op_store::OperationId;
+use jj_lib::op_store::RefTarget;
+use jj_lib::ref_name::RefNameBuf;
+use jj_lib::repo::ReadonlyRepo;
+use jj_lib::repo::Repo as _;
+use jj_lib::repo::RepoLoader;
+use jj_lib::repo::StoreFactories;
+use jj_lib::settings::UserSettings;
+use jj_lib::signing::Signer;
+use jj_lib::simple_op_heads_store::SimpleOpHeadsStore;
+use jj_lib::simple_op_store::SimpleOpStore;
+use jj_lib::transaction::Transaction;
+use lru::LruCache;
+use parking_lot::Mutex;
+use shelter_proto::pb;
+use tokio::sync::Semaphore;
+
+use crate::server::error::ApiError;
+use crate::server::error::ApiResult;
+use crate::server::project::Project;
+use crate::server::repo::backend::BACKEND_NAME;
+use crate::server::repo::backend::ShelterBackend;
+use crate::server::repo::job;
+use crate::server::repo::snapshot::RevsetContext;
+
+/// The operation metadata attribute that names the mirrored Shelter operation.
+pub const OP_SEQ_ATTRIBUTE: &str = "shelter.op_seq";
+
+/// The email of jj's settings on the server. It matches no commit, so `mine()` is empty.
+pub const USER_EMAIL: &str = "shelter@invalid";
+
+/// Commits indexed in one step, with their signatures prefetched together.
+const INDEX_BATCH: usize = 1024;
+
+/// The jj repository of one [`Project`] instance: the directory, the repositories loaded lately,
+/// and the limit of the project's jj jobs.
+pub struct JjCache {
+    dir: PathBuf,
+    state: Mutex<State>,
+    mirror: Arc<tokio::sync::Mutex<()>>,
+    jobs: Arc<Semaphore>,
+}
+
+struct State {
+    /// The project's index generation that the directory was last checked against.
+    checked: Option<u64>,
+    /// Loaded repositories by Shelter operation.
+    repos: LruCache<u64, Arc<JjRepo>>,
+}
+
+/// A jj repository at a mirrored Shelter operation.
+pub struct JjRepo {
+    pub op_seq: u64,
+    pub repo: Arc<ReadonlyRepo>,
+    /// Revset aliases and the ID prefix index of this operation.
+    pub revsets: RevsetContext,
+    /// Commits of the project's graph when the operation was mirrored, all of them indexed.
+    commits: usize,
+}
+
+impl JjCache {
+    pub fn new(dir: PathBuf, loaded_ops: usize, jobs: usize) -> Self {
+        Self {
+            dir,
+            state: Mutex::new(State {
+                checked: None,
+                repos: LruCache::new(NonZeroUsize::new(loaded_ops).unwrap_or(NonZeroUsize::MIN)),
+            }),
+            mirror: Arc::new(tokio::sync::Mutex::new(())),
+            jobs: Arc::new(Semaphore::new(jobs.max(1))),
+        }
+    }
+
+    /// The permits of the project's jj jobs.
+    pub fn jobs(&self) -> Arc<Semaphore> {
+        self.jobs.clone()
+    }
+
+    /// A loaded repository, if the directory was checked against this index generation and the
+    /// repository's index has every commit of the graph (`commits` long).
+    fn loaded(&self, generation: u64, commits: usize, seq: u64) -> Option<Arc<JjRepo>> {
+        let mut state = self.state.lock();
+        if state.checked != Some(generation) {
+            return None;
+        }
+        state
+            .repos
+            .get(&seq)
+            .filter(|repo| repo.commits >= commits)
+            .cloned()
+    }
+}
+
+/// The lock file of a project's jj directory.
+fn lock_path(dir: &Path) -> PathBuf {
+    dir.with_extension("lock")
+}
+
+/// The message of `err` followed by its causes.
+pub fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut message = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
+}
+
+/// An internal error from jj, with its causes.
+pub fn jj_err(err: impl std::error::Error) -> ApiError {
+    ApiError::internal(format!("jj: {}", error_chain(&err)))
+}
+
+/// A backend error: `object_not_found` for a missing object, internal otherwise.
+pub fn backend_err(err: BackendError) -> ApiError {
+    match &err {
+        BackendError::ObjectNotFound {
+            object_type, hash, ..
+        } => ApiError::not_found(
+            "object_not_found",
+            format!("{object_type} {hash} not found"),
+        ),
+        _ => jj_err(err),
+    }
+}
+
+/// The jj repository of `project` at Shelter operation `seq`, whose view is `view`. Mirrors the
+/// operation first if needed.
+pub async fn repo_at(project: &Arc<Project>, seq: u64, view: &pb::View) -> ApiResult<Arc<JjRepo>> {
+    let cache = &project.jj;
+    let generation = project.index_generation();
+    let commits = project.with_graph(|graph| graph.len());
+    if let Some(repo) = cache.loaded(generation, commits, seq) {
+        return Ok(repo);
+    }
+    let guard = cache.mirror.clone().lock_owned().await;
+    if let Some(repo) = cache.loaded(generation, commits, seq) {
+        return Ok(repo);
+    }
+    let check = cache.state.lock().checked != Some(generation);
+    let mirror = Mirror {
+        project: project.clone(),
+        dir: cache.dir.clone(),
+        seq,
+        view: view.clone(),
+        check,
+    };
+    let (repo, commits) = job::run(project, None, move || {
+        let _guard = guard;
+        mirror.run()
+    })
+    .await?;
+    let repo = Arc::new(JjRepo {
+        op_seq: seq,
+        repo,
+        revsets: RevsetContext::new(&project.config.default_bookmark),
+        commits,
+    });
+    let mut state = cache.state.lock();
+    if state.checked != Some(generation) {
+        state.repos.clear();
+        state.checked = Some(generation);
+    }
+    state.repos.put(seq, repo.clone());
+    Ok(repo)
+}
+
+/// Deletes the jj directory of a deleted project. It is moved aside under the file lock, so
+/// mirrors in flight finish first (and then find the project gone), and removed after the lock
+/// is released.
+pub async fn delete_cache(dir: PathBuf) {
+    let deleted = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let Some(root) = dir.parent() else {
+            return Ok(());
+        };
+        if !root.exists() {
+            return Ok(());
+        }
+        let trash = {
+            let _lock = FileLock::lock(lock_path(&dir)).map_err(std::io::Error::other)?;
+            if !dir.exists() {
+                return Ok(());
+            }
+            let name = dir.file_name().unwrap_or_default().to_string_lossy();
+            let trash = root.join(format!("trash-{name}-{}", unique()));
+            std::fs::rename(&dir, &trash)?;
+            trash
+        };
+        std::fs::remove_dir_all(trash)
+    })
+    .await;
+    match deleted {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!("deleting a jj cache failed: {err}"),
+        Err(err) => tracing::warn!("deleting a jj cache failed: {err}"),
+    }
+}
+
+fn unique() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+/// The settings of every jj repository of the server.
+pub fn settings() -> ApiResult<UserSettings> {
+    let mut config = StackedConfig::with_defaults();
+    let layer = ConfigLayer::parse(
+        ConfigSource::User,
+        &format!(
+            r#"
+user.name = "Shelter"
+user.email = "{USER_EMAIL}"
+operation.hostname = "shelter-server"
+operation.username = "shelter-server"
+"#
+        ),
+    )
+    .map_err(jj_err)?;
+    config.add_layer(layer);
+    UserSettings::from_config(config).map_err(jj_err)
+}
+
+/// Loads (and mirrors if needed) one operation, under the directory's file lock.
+struct Mirror {
+    project: Arc<Project>,
+    dir: PathBuf,
+    seq: u64,
+    view: pb::View,
+    /// Whether to check the index against the project's commit graph first.
+    check: bool,
+}
+
+impl Mirror {
+    /// Returns the repository and the commits of the graph its index has.
+    fn run(self) -> ApiResult<(Arc<ReadonlyRepo>, usize)> {
+        let root = self
+            .dir
+            .parent()
+            .expect("the jj directory is in the jj root");
+        std::fs::create_dir_all(root).map_err(io_err(root))?;
+        let _lock = FileLock::lock(lock_path(&self.dir)).map_err(jj_err)?;
+        futures::executor::block_on(async {
+            // A delete that took the lock first moved the directory away; don't recreate it.
+            if !self.project.storage.project_exists(self.project.id).await? {
+                return Err(ApiError::not_found(
+                    "project_not_found",
+                    format!("project {} was deleted", self.project.key),
+                ));
+            }
+            self.run_locked().await
+        })
+    }
+
+    fn repo_dir(&self) -> PathBuf {
+        self.dir.join("repo")
+    }
+
+    fn op_file(&self) -> PathBuf {
+        self.repo_dir()
+            .join("shelter")
+            .join("ops")
+            .join(self.seq.to_string())
+    }
+
+    async fn run_locked(&self) -> ApiResult<(Arc<ReadonlyRepo>, usize)> {
+        let settings = settings()?;
+        let commits = self.project.with_graph(|graph| graph.len());
+        let mut loader = self.open(&settings).await?;
+        let mut head = loader.load_at_head().await.map_err(jj_err)?;
+        if self.check && !self.index_is_live(&head)? {
+            tracing::info!(
+                project = %self.project.key,
+                "the jj cache lists commits the project dropped; rebuilding it"
+            );
+            self.clear()?;
+            loader = self.open(&settings).await?;
+            head = loader.load_at_head().await.map_err(jj_err)?;
+        }
+        // An operation mirrored before later pushes lacks their commits; it is mirrored again,
+        // so that every operation knows every stored commit.
+        if let Some((op_id, mirrored)) = self.mirrored_op()?
+            && mirrored >= commits
+        {
+            match loader.load_operation(&op_id).await {
+                Ok(op) => return Ok((loader.load_at(&op).await.map_err(jj_err)?, mirrored)),
+                Err(err) => tracing::warn!(
+                    project = %self.project.key,
+                    seq = self.seq,
+                    "mirrored jj operation is unreadable, mirroring again: {err}"
+                ),
+            }
+        }
+        let repo = self.mirror(head).await?;
+        let mapping = format!("{} {commits}", repo.op_id().hex());
+        write_file(&self.op_file(), mapping.as_bytes())?;
+        Ok((repo, commits))
+    }
+
+    /// Store factories whose backend reads this project.
+    fn factories(&self) -> StoreFactories {
+        let mut factories = StoreFactories::empty();
+        let project = self.project.clone();
+        factories.add_backend(
+            BACKEND_NAME,
+            Box::new(move |_settings, _path| Ok(Box::new(ShelterBackend::new(&project)))),
+        );
+        factories.add_op_store(
+            SimpleOpStore::name(),
+            Box::new(|_settings, path, root_data| {
+                Ok(Box::new(SimpleOpStore::load(path, root_data)))
+            }),
+        );
+        factories.add_op_heads_store(
+            SimpleOpHeadsStore::name(),
+            Box::new(|_settings, path| Ok(Box::new(SimpleOpHeadsStore::load(path)))),
+        );
+        factories.add_index_store(
+            DefaultIndexStore::name(),
+            Box::new(|_settings, path| Ok(Box::new(DefaultIndexStore::load(path)))),
+        );
+        factories.add_submodule_store(
+            DefaultSubmoduleStore::name(),
+            Box::new(|_settings, path| Ok(Box::new(DefaultSubmoduleStore::load(path)))),
+        );
+        factories
+    }
+
+    /// Opens the repository, creating it first if it is missing or was left half created.
+    /// Removes what earlier clears and deletes could not.
+    async fn open(&self, settings: &UserSettings) -> ApiResult<RepoLoader> {
+        sweep_trash(&self.dir);
+        if let Some(root) = self.dir.parent() {
+            sweep_trash(root);
+        }
+        let repo_dir = self.repo_dir();
+        let ready = repo_dir.join("shelter").join("ready");
+        if !ready.exists() {
+            if repo_dir.exists() {
+                self.clear()?;
+            }
+            std::fs::create_dir_all(&repo_dir).map_err(io_err(&repo_dir))?;
+            let signer = Signer::from_settings(settings).map_err(jj_err)?;
+            ReadonlyRepo::init(
+                settings,
+                &repo_dir,
+                &|_settings, _path| Ok(Box::new(ShelterBackend::new(&self.project))),
+                signer,
+                ReadonlyRepo::default_op_store_initializer(),
+                ReadonlyRepo::default_op_heads_store_initializer(),
+                ReadonlyRepo::default_index_store_initializer(),
+                ReadonlyRepo::default_submodule_store_initializer(),
+            )
+            .await
+            .map_err(jj_err)?;
+            write_file(&ready, b"")?;
+        }
+        RepoLoader::init_from_file_system(settings, &repo_dir, &self.factories()).map_err(jj_err)
+    }
+
+    /// Moves the repository aside and deletes it. Repositories loaded from it keep their open
+    /// files.
+    fn clear(&self) -> ApiResult<()> {
+        let repo_dir = self.repo_dir();
+        let trash = self.dir.join(format!("trash-{}", unique()));
+        std::fs::rename(&repo_dir, &trash).map_err(io_err(&repo_dir))?;
+        if let Err(err) = std::fs::remove_dir_all(&trash) {
+            tracing::warn!(path = %trash.display(), "removing an old jj cache failed: {err}");
+        }
+        Ok(())
+    }
+
+    /// True if every commit of the index is still in the project. Index heads suffice: the
+    /// project keeps the ancestors of each commit it keeps.
+    fn index_is_live(&self, head: &ReadonlyRepo) -> ApiResult<bool> {
+        let heads: Vec<CommitId> = head
+            .readonly_index()
+            .as_index()
+            .all_heads_for_gc()
+            .map_err(jj_err)?
+            .collect();
+        Ok(self
+            .project
+            .with_graph(|graph| heads.iter().all(|id| graph.contains(id.as_bytes()))))
+    }
+
+    /// The jj operation this Shelter operation was mirrored to, if it was, with the number of
+    /// graph commits its index has (`<operation id> <commits>`).
+    fn mirrored_op(&self) -> ApiResult<Option<(OperationId, usize)>> {
+        let file = self.op_file();
+        match std::fs::read_to_string(&file) {
+            Ok(text) => Ok(text.split_once(' ').and_then(|(hex, commits)| {
+                Some((
+                    OperationId::try_from_hex(hex)?,
+                    commits.trim().parse().ok()?,
+                ))
+            })),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(io_err(&file)(err)),
+        }
+    }
+
+    /// Indexes every commit of the project's graph that the index lacks, in batches, parents
+    /// first, with the signatures of each batch read together.
+    async fn index_graph(&self, tx: &mut Transaction) -> ApiResult<()> {
+        let candidates: Vec<Bytes> = self
+            .project
+            .with_graph(|graph| graph.commits().skip(1).map(|(id, _)| id.clone()).collect());
+        let index = tx.base_repo().readonly_index().as_index();
+        let mut pending = Vec::new();
+        for id in candidates {
+            if !index.has_id(&CommitId::from_bytes(&id)).map_err(jj_err)? {
+                pending.push(id);
+            }
+        }
+        let store = tx.base_repo().store().clone();
+        let job = job::current();
+        for batch in pending.chunks(INDEX_BATCH) {
+            job::check().map_err(|_| ApiError::from(job::JobError::TimedOut))?;
+            job::prefetch_signatures(&self.project, batch).await?;
+            let mut commits = Vec::with_capacity(batch.len());
+            for id in batch {
+                let id = CommitId::from_bytes(id);
+                commits.push(store.get_commit_async(&id).await.map_err(backend_err)?);
+            }
+            tx.repo_mut()
+                .index_commits(&commits)
+                .await
+                .map_err(backend_err)?;
+            if let Some(job) = &job {
+                job.clear_signatures();
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the jj operation of this Shelter operation on top of `base`.
+    async fn mirror(&self, base: Arc<ReadonlyRepo>) -> ApiResult<Arc<ReadonlyRepo>> {
+        let store = base.store().clone();
+        let bookmarks = ref_targets(&self.view.bookmarks);
+        let tags = ref_targets(&self.view.tags);
+        let targets = || bookmarks.values().chain(tags.values());
+        // Every term must be in the project: a prune may have dropped an older view's commits.
+        let terms: Vec<&CommitId> = targets()
+            .flat_map(|target| target.as_merge().iter().flatten())
+            .collect();
+        let missing = self
+            .project
+            .with_graph(|graph| terms.iter().any(|id| !graph.contains(id.as_bytes())));
+        if missing {
+            return Err(ApiError::not_found(
+                "operation_not_found",
+                format!(
+                    "operation {} of project {} refers to commits the project no longer has",
+                    self.seq, self.project.key
+                ),
+            ));
+        }
+        let mut head_ids: HashSet<CommitId> = targets()
+            .flat_map(|target| target.added_ids().cloned())
+            .collect();
+        if head_ids.is_empty() {
+            head_ids.insert(store.root_commit_id().clone());
+        }
+
+        let mut tx = base.start_transaction();
+        self.index_graph(&mut tx).await?;
+        let mut view = op_store::View::make_root(store.root_commit_id().clone());
+        view.head_ids = head_ids;
+        view.local_bookmarks = bookmarks;
+        view.local_tags = tags;
+        tx.repo_mut().set_view(view);
+        tx.set_attribute(OP_SEQ_ATTRIBUTE.to_owned(), self.seq.to_string());
+        tx.commit(format!("mirror Shelter operation {}", self.seq))
+            .await
+            .map_err(jj_err)
+    }
+}
+
+/// Removes the `trash-*` entries of `dir` that earlier clears and deletes left behind.
+fn sweep_trash(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with("trash-")
+            && let Err(err) = std::fs::remove_dir_all(entry.path())
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %entry.path().display(), "removing an old jj cache failed: {err}");
+        }
+    }
+}
+
+/// jj's targets of the refs of a Shelter view; empty terms are absent.
+fn ref_targets(refs: &[pb::Ref]) -> BTreeMap<RefNameBuf, RefTarget> {
+    refs.iter()
+        .filter_map(|named| {
+            let terms: Vec<Option<CommitId>> = named
+                .target
+                .as_ref()?
+                .terms
+                .iter()
+                .map(|id| (!id.is_empty()).then(|| CommitId::from_bytes(id)))
+                .collect();
+            if terms.len() % 2 == 0 {
+                return None;
+            }
+            let target = RefTarget::from_merge(Merge::from_vec(terms));
+            Some((RefNameBuf::from(named.name.clone()), target))
+        })
+        .collect()
+}
+
+fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> ApiError + '_ {
+    move |err| ApiError::internal(format!("{}: {err}", path.display()))
+}
+
+/// Writes a file atomically.
+fn write_file(path: &Path, contents: &[u8]) -> ApiResult<()> {
+    let dir = path.parent().expect("a file in a directory");
+    std::fs::create_dir_all(dir).map_err(io_err(dir))?;
+    let temp = path.with_extension("tmp");
+    std::fs::write(&temp, contents).map_err(io_err(&temp))?;
+    std::fs::rename(&temp, path).map_err(io_err(path))
+}

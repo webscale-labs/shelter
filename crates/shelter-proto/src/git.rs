@@ -20,6 +20,10 @@
 //!
 //! Unknown headers are ignored; they survive transfer because payloads are
 //! raw objects.
+//!
+//! [`encode_tree`] and [`encode_commit`] write trees and commits the way
+//! jj-lib 0.44's Git backend writes them (`write_tree`, `write_commit`), and
+//! [`commit_signature`] extracts a commit's signature like its `SecureSig`.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -160,6 +164,8 @@ struct Header<'a> {
     name: &'a [u8],
     value: Cow<'a, [u8]>,
     multi_line: bool,
+    /// The header's bytes in the payload, including the final newline.
+    range: std::ops::Range<usize>,
 }
 
 /// Splits a raw commit into headers and message.
@@ -180,6 +186,7 @@ fn split_commit(payload: &[u8]) -> Result<(Vec<Header<'_>>, &[u8]), String> {
                 .map(|n| from + n)
                 .ok_or("truncated commit header")
         };
+        let start = pos;
         let end = line_end(pos)?;
         let line = &payload[pos..end];
         let name_len = line
@@ -200,6 +207,7 @@ fn split_commit(payload: &[u8]) -> Result<(Vec<Header<'_>>, &[u8]), String> {
                 name,
                 value: Cow::Borrowed(first),
                 multi_line: false,
+                range: start..pos,
             });
             continue;
         }
@@ -214,6 +222,7 @@ fn split_commit(payload: &[u8]) -> Result<(Vec<Header<'_>>, &[u8]), String> {
             name,
             value: Cow::Owned(value),
             multi_line: true,
+            range: start..pos,
         });
     }
 }
@@ -513,6 +522,365 @@ fn expect_header<'a>(
     }
 }
 
+/// Git tree entry modes as jj's Git backend (through gitoxide) writes them.
+const MODE_FILE: &[u8] = b"100644";
+const MODE_EXECUTABLE: &[u8] = b"100755";
+const MODE_SYMLINK: &[u8] = b"120000";
+const MODE_TREE: &[u8] = b"40000";
+const MODE_SUBMODULE: &[u8] = b"160000";
+
+/// Name of the file jj adds to the synthesized tree of a conflicted commit.
+const CONFLICT_README_NAME: &str = "JJ-CONFLICT-README";
+/// Content of that file, as written by jj-lib 0.44's `write_tree_conflict`.
+const CONFLICT_README: &[u8] = b"This commit was made by jj, https://jj-vcs.dev/.
+The commit contains file conflicts, and therefore looks wrong when used with
+plain Git or other tools that are unfamiliar with jj.
+
+The .jjconflict-* directories represent the different inputs to the conflict.
+For details, see
+https://docs.jj-vcs.dev/latest/git-compatibility/#format-mapping-details
+
+If you see this file in your working copy, it probably means that you used a
+regular `git` command to check out a conflicted commit. Use `jj abandon` to
+recover.
+";
+
+/// One tree entry ready to be written.
+struct RawEntry<'a> {
+    mode: &'static [u8],
+    name: Cow<'a, str>,
+    id: &'a [u8],
+}
+
+impl<'a> RawEntry<'a> {
+    fn new(entry: &'a pb::TreeEntry) -> Result<Self, String> {
+        let name = entry.name.as_str();
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+            return Err(format!("invalid tree entry name {name:?}"));
+        }
+        let (mode, id) = match &entry.value {
+            Some(Value::File(file)) if file.executable => (MODE_EXECUTABLE, &file.id),
+            Some(Value::File(file)) => (MODE_FILE, &file.id),
+            Some(Value::SymlinkId(id)) => (MODE_SYMLINK, id),
+            Some(Value::TreeId(id)) => (MODE_TREE, id),
+            Some(Value::SubmoduleId(id)) => (MODE_SUBMODULE, id),
+            None => return Err(format!("tree entry {name:?} has no value")),
+        };
+        Ok(Self {
+            mode,
+            name: Cow::Borrowed(name),
+            id,
+        })
+    }
+
+    fn is_tree(&self) -> bool {
+        self.mode == MODE_TREE
+    }
+}
+
+/// Sorts `entries` in Git order and writes them as a tree body.
+fn write_tree_entries(mut entries: Vec<RawEntry<'_>>) -> Result<Vec<u8>, String> {
+    let mut names = HashSet::new();
+    for entry in &entries {
+        if !names.insert(entry.name.as_ref()) {
+            return Err(format!("duplicate tree entry {:?}", entry.name));
+        }
+    }
+    if let Some(first) = entries.first() {
+        let id_len = first.id.len();
+        if id_len != 20 && id_len != 32 {
+            return Err(format!("tree entry id has {id_len} bytes"));
+        }
+        if let Some(entry) = entries.iter().find(|entry| entry.id.len() != id_len) {
+            return Err(format!(
+                "tree entry {:?} has a {}-byte id, expected {id_len}",
+                entry.name,
+                entry.id.len()
+            ));
+        }
+    }
+    entries.sort_unstable_by(|a, b| {
+        git_name_cmp(a.name.as_bytes(), a.is_tree(), b.name.as_bytes(), b.is_tree())
+    });
+    let mut out = Vec::new();
+    for entry in &entries {
+        out.extend_from_slice(entry.mode);
+        out.push(b' ');
+        out.extend_from_slice(entry.name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(entry.id);
+    }
+    Ok(out)
+}
+
+/// Encodes a tree body (the bytes Git hashes after `"tree <len>\0"`), as
+/// jj's Git backend writes it.
+///
+/// Entries may be in any order; they are written in Git order. Names that
+/// [`decode_tree`] rejects (or that contain NUL), duplicate names, entries
+/// without a value and IDs of mixed or unsupported lengths are rejected.
+/// Non-executable files are written with mode `100644` and trees with
+/// `40000`.
+pub fn encode_tree(tree: &pb::Tree) -> Result<Vec<u8>, String> {
+    let entries = tree
+        .entries
+        .iter()
+        .map(RawEntry::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    write_tree_entries(entries)
+}
+
+/// A raw commit body plus objects it references that the caller must store
+/// with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedCommit {
+    /// The commit body (the bytes Git hashes after `"commit <len>\0"`).
+    pub payload: Vec<u8>,
+    /// Objects jj-lib's `GitBackend::write_commit` writes along with the
+    /// commit, in dependency order (blobs, then trees): for a conflicted
+    /// commit the `JJ-CONFLICT-README` blob, then the empty tree if a term of
+    /// the root tree is the empty tree, then the synthesized `.jjconflict-*`
+    /// tree.
+    pub extra_objects: Vec<(ObjectKind, Vec<u8>)>,
+}
+
+/// Encodes `commit` as jj-lib 0.44's Git backend writes it unsigned (with the
+/// default `git.write-change-id-header = true`).
+///
+/// Headers, in order: `tree` (the root tree, or for a conflicted commit the
+/// synthesized `.jjconflict-*` tree), `parent` (none when the only parent is
+/// the format's root commit), `author`, `committer`, `jj:conflict-labels`
+/// (when there is more than one label), `jj:trees` (when conflicted) and
+/// `change-id` (reverse hex). The description follows verbatim. Timestamps
+/// are written in whole seconds (`timestamp_millis.div_euclid(1000)`), and
+/// an empty name or email as `JJ_EMPTY_STRING`.
+///
+/// jj builds the synthesized tree of a conflicted commit from the conflict's
+/// terms (`.jjconflict-base-N` for the removed terms, `.jjconflict-side-N`
+/// for the added ones), a `JJ-CONFLICT-README` blob, and every entry of the
+/// first term's tree except `.jjconflict*` and `JJ-CONFLICT-README` entries.
+/// `first_tree` must therefore be the decoded tree of `commit.root_tree[0]`
+/// (an empty tree when that term is the empty tree) when the commit is
+/// conflicted; it is ignored otherwise. Its entries are re-encoded like
+/// [`encode_tree`] does, so a first tree with non-canonical modes (`100664`,
+/// `040000`) yields a different synthesized tree than jj's raw copy.
+///
+/// [`decode_commit`] of the payload returns `commit` with `extra_trees` set
+/// to the synthesized tree and `signed` false. Commits jj refuses to write
+/// (no parents, the root commit next to other parents, labels containing a
+/// newline) and commits it cannot represent (an even number of root trees,
+/// labels not matching the trees, IDs of the wrong length, names or emails
+/// containing `<`, `>` or a newline, time zone offsets of 100 hours or more)
+/// are rejected.
+pub fn encode_commit(
+    commit: &pb::Commit,
+    format: &pb::ObjectFormat,
+    first_tree: Option<&pb::Tree>,
+) -> Result<EncodedCommit, String> {
+    let id_len = format.object_id_length as usize;
+    let check_id = |what: &str, id: &[u8]| {
+        if id.len() == id_len {
+            Ok(())
+        } else {
+            Err(format!(
+                "{what} id has {} bytes, expected {id_len}",
+                id.len()
+            ))
+        }
+    };
+    let terms = &commit.root_tree;
+    if terms.is_empty() || terms.len().is_multiple_of(2) {
+        return Err(format!("root tree has {} terms", terms.len()));
+    }
+    for term in terms {
+        check_id("root tree", term)?;
+    }
+
+    let mut extra_objects = Vec::new();
+    let (tree_id, conflict_tree) = if let [tree] = terms.as_slice() {
+        (tree.to_vec(), None)
+    } else {
+        let first_tree = first_tree.ok_or("conflicted commit needs its first tree")?;
+        let readme_id = object_id(ObjectKind::File, CONFLICT_README, id_len)?;
+        let mut entries: Vec<RawEntry<'_>> = Vec::new();
+        for (i, id) in terms.iter().skip(1).step_by(2).enumerate() {
+            entries.push(RawEntry {
+                mode: MODE_TREE,
+                name: Cow::Owned(format!(".jjconflict-base-{i}")),
+                id,
+            });
+        }
+        for (i, id) in terms.iter().step_by(2).enumerate() {
+            entries.push(RawEntry {
+                mode: MODE_TREE,
+                name: Cow::Owned(format!(".jjconflict-side-{i}")),
+                id,
+            });
+        }
+        entries.push(RawEntry {
+            mode: MODE_FILE,
+            name: Cow::Borrowed(CONFLICT_README_NAME),
+            id: &readme_id,
+        });
+        for entry in &first_tree.entries {
+            if !entry.name.starts_with(".jjconflict") && entry.name != CONFLICT_README_NAME {
+                entries.push(RawEntry::new(entry)?);
+            }
+        }
+        let payload = write_tree_entries(entries)?;
+        extra_objects.push((ObjectKind::File, CONFLICT_README.to_vec()));
+        (object_id(ObjectKind::Tree, &payload, id_len)?, Some(payload))
+    };
+    if terms.contains(&format.empty_tree_id) {
+        extra_objects.push((ObjectKind::Tree, Vec::new()));
+    }
+    if let Some(payload) = conflict_tree {
+        extra_objects.push((ObjectKind::Tree, payload));
+    }
+
+    if commit.parents.is_empty() {
+        return Err("cannot write a commit with no parents".into());
+    }
+    let mut parents = Vec::new();
+    for parent in &commit.parents {
+        if *parent == format.root_commit_id {
+            if commit.parents.len() > 1 {
+                return Err("the root commit cannot be a parent of a merge commit".into());
+            }
+        } else {
+            check_id("parent", parent)?;
+            parents.push(parent);
+        }
+    }
+
+    let labels = &commit.conflict_labels;
+    if labels.len() > 1 {
+        if labels.len() != terms.len() {
+            return Err(format!(
+                "{} conflict labels for {} trees",
+                labels.len(),
+                terms.len()
+            ));
+        }
+        if labels.iter().any(|label| label.contains('\n')) {
+            return Err("conflict labels cannot contain newlines".into());
+        }
+    }
+
+    let mut out = Vec::new();
+    write_header(&mut out, b"tree", hex::encode(&tree_id).as_bytes());
+    for parent in parents {
+        write_header(&mut out, b"parent", hex::encode(parent).as_bytes());
+    }
+    write_signature(&mut out, b"author", commit.author.as_ref())?;
+    write_signature(&mut out, b"committer", commit.committer.as_ref())?;
+    if labels.len() > 1 {
+        let mut value = labels.join("\n");
+        value.push('\n');
+        write_header(&mut out, JJ_CONFLICT_LABELS_HEADER, value.as_bytes());
+    }
+    if terms.len() > 1 {
+        let value = terms.iter().map(hex::encode).collect::<Vec<_>>().join(" ");
+        write_header(&mut out, JJ_TREES_HEADER, value.as_bytes());
+    }
+    write_header(
+        &mut out,
+        CHANGE_ID_HEADER,
+        encode_reverse_hex(&commit.change_id).as_bytes(),
+    );
+    out.push(b'\n');
+    out.extend_from_slice(commit.description.as_bytes());
+    Ok(EncodedCommit {
+        payload: out,
+        extra_objects,
+    })
+}
+
+/// Writes a header the way gitoxide does: continuation lines start with a
+/// space, and a newline ends the header unless the value ends with one.
+fn write_header(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    out.extend_from_slice(name);
+    out.push(b' ');
+    for (i, line) in value.split_inclusive(|&b| b == b'\n').enumerate() {
+        if i > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(line);
+    }
+    if !value.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+}
+
+/// Writes an `author`/`committer` header like jj's `signature_to_git` and
+/// gitoxide's signature writer.
+fn write_signature(
+    out: &mut Vec<u8>,
+    name: &[u8],
+    signature: Option<&pb::Signature>,
+) -> Result<(), String> {
+    let what = String::from_utf8_lossy(name);
+    let signature = signature.ok_or_else(|| format!("missing {what}"))?;
+    fn token<'a>(what: &str, value: &'a str) -> Result<&'a [u8], String> {
+        if value.contains(['<', '>', '\n']) {
+            Err(format!(
+                "{what} name or email {value:?} contains '<', '>' or a newline"
+            ))
+        } else if value.is_empty() {
+            Ok(EMPTY_STRING_PLACEHOLDER)
+        } else {
+            Ok(value.as_bytes())
+        }
+    }
+    let seconds = signature.timestamp_millis.div_euclid(1000);
+    let offset = signature
+        .tz_offset_minutes
+        .checked_mul(60)
+        .ok_or_else(|| format!("{what} time zone offset out of range"))?;
+    let offset_abs = offset.unsigned_abs();
+    let hours = offset_abs / 3600;
+    let minutes = (offset_abs - hours * 3600) / 60;
+    if hours > 99 {
+        return Err(format!("{what} time zone offset out of range"));
+    }
+    let sign = if offset < 0 { '-' } else { '+' };
+    out.extend_from_slice(name);
+    out.push(b' ');
+    out.extend_from_slice(token(&what, &signature.name)?);
+    out.extend_from_slice(b" <");
+    out.extend_from_slice(token(&what, &signature.email)?);
+    out.extend_from_slice(format!("> {seconds} {sign}{hours:02}{minutes:02}\n").as_bytes());
+    Ok(())
+}
+
+/// Encodes bytes as jj's "reverse hex" (digits `z` to `k` for 0 to 15).
+pub fn encode_reverse_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"zyxwvutsrqponmlk";
+    bytes
+        .iter()
+        .flat_map(|b| [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 15)]])
+        .map(char::from)
+        .collect()
+}
+
+/// The signature of a raw commit as jj-lib's Git backend reports it in
+/// `backend::SecureSig`: `Some((data, sig))` where `data` is the commit
+/// without its first `gpgsig` header and `sig` that header's value (with the
+/// continuation lines' leading spaces removed and their newlines kept).
+///
+/// Like jj (through gitoxide's `CommitRefIter::signature`), only a `gpgsig`
+/// header counts: a commit signed only with `gpgsig-sha256` yields `None`,
+/// even though [`decode_commit`] reports it as signed.
+pub fn commit_signature(payload: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+    let (headers, _) = split_commit(payload)?;
+    let Some(header) = headers.iter().find(|header| header.name == b"gpgsig") else {
+        return Ok(None);
+    };
+    let mut data = payload[..header.range.start].to_vec();
+    data.extend_from_slice(&payload[header.range.end..]);
+    Ok(Some((data, header.value.to_vec())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,15 +909,6 @@ mod tests {
             root_change_id: Bytes::from(vec![0; 16]),
             empty_tree_id: id("4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
         }
-    }
-
-    fn encode_reverse_hex(bytes: &[u8]) -> String {
-        const DIGITS: &[u8; 16] = b"zyxwvutsrqponmlk";
-        bytes
-            .iter()
-            .flat_map(|b| [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 15)]])
-            .map(char::from)
-            .collect()
     }
 
     fn decode(payload: &[u8], hex: &str) -> pb::Commit {
@@ -969,5 +1328,508 @@ mod tests {
         for len in 0..COMMIT_CONFLICT.len() {
             let _ = decode(&COMMIT_CONFLICT[..len]);
         }
+    }
+
+    fn sig(name: &str, email: &str, timestamp_millis: i64, tz: i32) -> Option<pb::Signature> {
+        Some(pb::Signature {
+            name: name.into(),
+            email: email.into(),
+            timestamp_millis,
+            tz_offset_minutes: tz,
+        })
+    }
+
+    fn base_commit() -> pb::Commit {
+        pb::Commit {
+            parents: vec![id("d6052a112354a3ba91aa30c63c2a75bd4764f778")],
+            root_tree: vec![id("ade4496f7829947054a03060127e2eeb3e4286a4")],
+            extra_trees: Vec::new(),
+            conflict_labels: Vec::new(),
+            change_id: Bytes::from(vec![0x0f; 16]),
+            description: "message\n".into(),
+            author: sig("Alice", "alice@example.com", 1_700_000_000_000, 90),
+            committer: sig("Bob", "bob@example.com", 1_700_000_100_000, -420),
+            signed: false,
+        }
+    }
+
+    /// Encodes `commit` and checks that decoding returns it, with the
+    /// synthesized tree (the last extra object) as its extra tree.
+    fn round_trip(commit: &pb::Commit, first_tree: Option<&pb::Tree>) -> EncodedCommit {
+        let encoded = encode_commit(commit, &format(), first_tree).unwrap();
+        let commit_id = object_id(ObjectKind::Commit, &encoded.payload, 20).unwrap();
+        let decoded = decode_commit(&commit_id, &encoded.payload, &format()).unwrap();
+        let mut expected = commit.clone();
+        if commit.root_tree.len() > 1 {
+            let (kind, tree) = encoded.extra_objects.last().unwrap();
+            assert_eq!(*kind, ObjectKind::Tree);
+            expected.extra_trees = vec![Bytes::from(
+                object_id(ObjectKind::Tree, tree, 20).unwrap(),
+            )];
+        }
+        assert_eq!(decoded, expected);
+        encoded
+    }
+
+    fn file_entry(name: &str, id: Bytes) -> pb::TreeEntry {
+        pb::TreeEntry {
+            name: name.into(),
+            value: Some(Value::File(pb::File {
+                id,
+                executable: false,
+            })),
+        }
+    }
+
+    fn tree_entry(name: &str, id: Bytes) -> pb::TreeEntry {
+        pb::TreeEntry {
+            name: name.into(),
+            value: Some(Value::TreeId(id)),
+        }
+    }
+
+    #[test]
+    fn encode_resolved_commits() {
+        let commit = base_commit();
+        let encoded = round_trip(&commit, None);
+        assert_eq!(
+            String::from_utf8(encoded.payload).unwrap(),
+            "tree ade4496f7829947054a03060127e2eeb3e4286a4\n\
+             parent d6052a112354a3ba91aa30c63c2a75bd4764f778\n\
+             author Alice <alice@example.com> 1700000000 +0130\n\
+             committer Bob <bob@example.com> 1700000100 -0700\n\
+             change-id zkzkzkzkzkzkzkzkzkzkzkzkzkzkzkzk\n\
+             \n\
+             message\n"
+        );
+        assert!(encoded.extra_objects.is_empty());
+        // The first tree is ignored for resolved commits.
+        let tree = pb::Tree {
+            entries: vec![file_entry("x", id("ce013625030ba8dba906f756967f9e9ca394464a"))],
+        };
+        assert_eq!(
+            encode_commit(&commit, &format(), Some(&tree)).unwrap(),
+            encode_commit(&commit, &format(), None).unwrap()
+        );
+
+        // A root parent is not written.
+        let root_child = pb::Commit {
+            parents: vec![format().root_commit_id],
+            ..base_commit()
+        };
+        let encoded = round_trip(&root_child, None);
+        assert!(!encoded.payload.windows(7).any(|w| w == b"parent "));
+
+        // Merge parents keep their order.
+        let merge = pb::Commit {
+            parents: vec![
+                id("d6052a112354a3ba91aa30c63c2a75bd4764f778"),
+                id("d7e5a327fb4cb5bbd1734da944ba7666d24c069f"),
+                id("81bb3e6d835865a6e8117971a6e7696a7e27c431"),
+            ],
+            ..base_commit()
+        };
+        round_trip(&merge, None);
+
+        // Empty description: the payload ends with the blank line.
+        let empty = pb::Commit {
+            description: String::new(),
+            ..base_commit()
+        };
+        let encoded = round_trip(&empty, None);
+        assert!(encoded.payload.ends_with(b"zk\n\n"));
+
+        // Descriptions are written verbatim.
+        for description in ["no newline", "\n\nleading\n\n\n", "ünïcödé 🦀\r\n"] {
+            round_trip(
+                &pb::Commit {
+                    description: description.into(),
+                    ..base_commit()
+                },
+                None,
+            );
+        }
+
+        // Unicode identities, negative offsets and timestamps, empty identities.
+        let encoded = round_trip(
+            &pb::Commit {
+                author: sig("Zoë Ünïcode", "zoë@exämple.org", -5_000, -330),
+                committer: sig("", "", 0, -1),
+                ..base_commit()
+            },
+            None,
+        );
+        let text = String::from_utf8(encoded.payload).unwrap();
+        assert!(text.contains("\nauthor Zoë Ünïcode <zoë@exämple.org> -5 -0530\n"));
+        assert!(text.contains("\ncommitter JJ_EMPTY_STRING <JJ_EMPTY_STRING> 0 -0001\n"));
+        round_trip(
+            &pb::Commit {
+                author: sig("A", "a@b", 1_000, 5999),
+                committer: sig("A", "a@b", 1_000, -5999),
+                ..base_commit()
+            },
+            None,
+        );
+
+        // Sub-second timestamps are truncated toward negative infinity, like jj.
+        let encoded = encode_commit(
+            &pb::Commit {
+                author: sig("A", "a@b", -1, 0),
+                committer: sig("A", "a@b", 1_999, 0),
+                ..base_commit()
+            },
+            &format(),
+            None,
+        )
+        .unwrap();
+        let text = String::from_utf8(encoded.payload).unwrap();
+        assert!(text.contains("\nauthor A <a@b> -1 +0000\n"));
+        assert!(text.contains("\ncommitter A <a@b> 1 +0000\n"));
+    }
+
+    #[test]
+    fn encode_jj_fixtures() {
+        let commit = decode(
+            COMMIT_EMPTY_IDENTITY,
+            "4bde35e75cdb4e4d052b87210978d4748ba9f7f9",
+        );
+        let encoded = encode_commit(&commit, &format(), None).unwrap();
+        assert_eq!(encoded.payload, COMMIT_EMPTY_IDENTITY);
+        assert!(encoded.extra_objects.is_empty());
+
+        // The synthesized tree copies the first tree's entries except
+        // `.jjconflict*` and the README, so the synthesized tree itself can
+        // stand in for the first tree.
+        let commit = decode(COMMIT_CONFLICT, "e19cc81f90caf568e9844f59d6e753fda11954e1");
+        let first_tree = decode_tree(TREE_CONFLICT, 20).unwrap();
+        let encoded = encode_commit(&commit, &format(), Some(&first_tree)).unwrap();
+        assert_eq!(encoded.payload, COMMIT_CONFLICT);
+        assert_eq!(
+            encoded.extra_objects,
+            vec![
+                (ObjectKind::File, CONFLICT_README.to_vec()),
+                (ObjectKind::Tree, TREE_CONFLICT.to_vec()),
+            ]
+        );
+        let only_f = pb::Tree {
+            entries: vec![
+                first_tree
+                    .entries
+                    .iter()
+                    .find(|entry| entry.name == "f")
+                    .unwrap()
+                    .clone(),
+            ],
+        };
+        assert_eq!(
+            encode_commit(&commit, &format(), Some(&only_f)).unwrap(),
+            encoded
+        );
+    }
+
+    #[test]
+    fn encode_conflicted_commits() {
+        let t = |n: u8| Bytes::from(vec![n; 20]);
+        let first_tree = pb::Tree {
+            entries: vec![
+                file_entry("f", id("ce013625030ba8dba906f756967f9e9ca394464a")),
+                tree_entry("dir", t(9)),
+                tree_entry(".jjconflict-side-7", t(8)),
+                file_entry(".jjconflict", t(8)),
+                file_entry(CONFLICT_README_NAME, t(8)),
+            ],
+        };
+        let three = pb::Commit {
+            root_tree: vec![t(1), t(2), t(3)],
+            ..base_commit()
+        };
+        let encoded = round_trip(&three, Some(&first_tree));
+        let text = String::from_utf8_lossy(&encoded.payload).into_owned();
+        assert!(text.contains(&format!(
+            "\njj:trees {} {} {}\nchange-id ",
+            "01".repeat(20),
+            "02".repeat(20),
+            "03".repeat(20)
+        )));
+        assert!(!text.contains("jj:conflict-labels"));
+        let (_, tree) = encoded.extra_objects.last().unwrap();
+        let names: Vec<(String, Value)> = decode_tree(tree, 20)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| (entry.name, entry.value.unwrap()))
+            .collect();
+        let readme_id = Bytes::from(object_id(ObjectKind::File, CONFLICT_README, 20).unwrap());
+        assert_eq!(
+            names,
+            vec![
+                (".jjconflict-base-0".into(), Value::TreeId(t(2))),
+                (".jjconflict-side-0".into(), Value::TreeId(t(1))),
+                (".jjconflict-side-1".into(), Value::TreeId(t(3))),
+                (
+                    CONFLICT_README_NAME.into(),
+                    Value::File(pb::File {
+                        id: readme_id,
+                        executable: false
+                    })
+                ),
+                ("dir".into(), Value::TreeId(t(9))),
+                (
+                    "f".into(),
+                    Value::File(pb::File {
+                        id: id("ce013625030ba8dba906f756967f9e9ca394464a"),
+                        executable: false
+                    })
+                ),
+            ]
+        );
+        assert_eq!(encoded.extra_objects.len(), 2);
+        assert_eq!(
+            encoded.extra_objects[0],
+            (ObjectKind::File, CONFLICT_README.to_vec())
+        );
+
+        // Labels, written as a multi-line header.
+        let labeled = pb::Commit {
+            conflict_labels: vec!["side 1".into(), "base".into(), "side 2".into()],
+            ..three.clone()
+        };
+        let encoded = round_trip(&labeled, Some(&first_tree));
+        let text = String::from_utf8_lossy(&encoded.payload).into_owned();
+        assert!(text.contains("\njj:conflict-labels side 1\n base\n side 2\njj:trees "));
+        // Empty labels survive, including a leading one and all-empty labels.
+        for labels in [["", "base", ""], ["", "", ""]] {
+            round_trip(
+                &pb::Commit {
+                    conflict_labels: labels.iter().map(|&label| label.into()).collect(),
+                    ..three.clone()
+                },
+                Some(&first_tree),
+            );
+        }
+
+        // Five terms, with and without labels, with the empty tree as a term
+        // and an empty first tree.
+        let empty_tree = format().empty_tree_id;
+        let five = pb::Commit {
+            root_tree: vec![empty_tree.clone(), t(2), t(3), t(4), empty_tree],
+            ..base_commit()
+        };
+        let encoded = round_trip(&five, Some(&pb::Tree::default()));
+        let kinds: Vec<(ObjectKind, usize)> = encoded
+            .extra_objects
+            .iter()
+            .map(|(kind, payload)| (*kind, payload.len()))
+            .collect();
+        assert_eq!(
+            kinds[..2],
+            [
+                (ObjectKind::File, CONFLICT_README.len()),
+                (ObjectKind::Tree, 0)
+            ]
+        );
+        assert_eq!(kinds.len(), 3);
+        let (_, tree) = &encoded.extra_objects[2];
+        let names: Vec<String> = decode_tree(tree, 20)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ".jjconflict-base-0",
+                ".jjconflict-base-1",
+                ".jjconflict-side-0",
+                ".jjconflict-side-1",
+                ".jjconflict-side-2",
+                CONFLICT_README_NAME
+            ]
+        );
+        round_trip(
+            &pb::Commit {
+                conflict_labels: ["a", "b", "c", "d", "e"].map(String::from).to_vec(),
+                ..five.clone()
+            },
+            Some(&pb::Tree::default()),
+        );
+
+        // A resolved empty tree is written along with the commit too.
+        let encoded = round_trip(
+            &pb::Commit {
+                root_tree: vec![format().empty_tree_id],
+                ..base_commit()
+            },
+            None,
+        );
+        assert_eq!(encoded.extra_objects, vec![(ObjectKind::Tree, Vec::new())]);
+    }
+
+    #[test]
+    fn encode_commit_errors() {
+        let encode = |commit: pb::Commit| encode_commit(&commit, &format(), Some(&pb::Tree::default()));
+        let three = vec![id(&"01".repeat(20)), id(&"02".repeat(20)), id(&"03".repeat(20))];
+        assert!(encode(base_commit()).is_ok());
+        assert!(encode(pb::Commit { parents: vec![], ..base_commit() }).is_err());
+        assert!(
+            encode(pb::Commit {
+                parents: vec![format().root_commit_id, id(&"01".repeat(20))],
+                ..base_commit()
+            })
+            .is_err()
+        );
+        assert!(encode(pb::Commit { parents: vec![id("01")], ..base_commit() }).is_err());
+        for root_tree in [vec![], three[..2].to_vec(), vec![id("01")]] {
+            assert!(encode(pb::Commit { root_tree, ..base_commit() }).is_err());
+        }
+        assert!(
+            encode_commit(
+                &pb::Commit { root_tree: three.clone(), ..base_commit() },
+                &format(),
+                None
+            )
+            .is_err()
+        );
+        let labels = |labels: &[&str]| pb::Commit {
+            root_tree: three.clone(),
+            conflict_labels: labels.iter().map(|&l| l.into()).collect(),
+            ..base_commit()
+        };
+        assert!(encode(labels(&["a", "b", "c"])).is_ok());
+        assert!(encode(labels(&["a", "b", "c", "d", "e"])).is_err());
+        assert!(encode(labels(&["a", "b\n", "c"])).is_err());
+        // A single label is a resolved merge, which jj does not write.
+        let encoded = encode(labels(&["only"])).unwrap();
+        assert!(!encoded.payload.windows(8).any(|w| w == b"jj:confl"));
+        for (name, email) in [("a<b", "e"), ("n", "a>b"), ("a\nb", "e")] {
+            assert!(
+                encode(pb::Commit {
+                    author: sig(name, email, 0, 0),
+                    ..base_commit()
+                })
+                .is_err()
+            );
+        }
+        for tz in [6000, -6000, i32::MAX] {
+            assert!(
+                encode(pb::Commit {
+                    committer: sig("a", "b", 0, tz),
+                    ..base_commit()
+                })
+                .is_err()
+            );
+        }
+        assert!(encode(pb::Commit { author: None, ..base_commit() }).is_err());
+    }
+
+    #[test]
+    fn encode_trees() {
+        let tree = decode_tree(TREE_MODES, 20).unwrap();
+        assert_eq!(encode_tree(&tree).unwrap(), TREE_MODES);
+        let mut reversed = tree.clone();
+        reversed.entries.reverse();
+        assert_eq!(encode_tree(&reversed).unwrap(), TREE_MODES);
+        assert_eq!(encode_tree(&pb::Tree::default()).unwrap(), b"");
+
+        // Git order: a file "a" sorts before "a.b", a tree "a" (as "a/")
+        // after it and before "a0".
+        let x = id("ce013625030ba8dba906f756967f9e9ca394464a");
+        let order = |entries: Vec<pb::TreeEntry>| -> Vec<String> {
+            let payload = encode_tree(&pb::Tree { entries }).unwrap();
+            decode_tree(&payload, 20)
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect()
+        };
+        assert_eq!(
+            order(vec![
+                file_entry("a0", x.clone()),
+                tree_entry("a", x.clone()),
+                file_entry("a.b", x.clone()),
+                file_entry("a-b", x.clone()),
+            ]),
+            ["a-b", "a.b", "a", "a0"]
+        );
+        assert_eq!(
+            order(vec![file_entry("a.b", x.clone()), file_entry("a", x.clone())]),
+            ["a", "a.b"]
+        );
+
+        // Invalid trees.
+        let reject = |entries: Vec<pb::TreeEntry>| encode_tree(&pb::Tree { entries }).is_err();
+        assert!(reject(vec![file_entry("a", x.clone()), tree_entry("a", x.clone())]));
+        for name in ["", ".", "..", "a/b", "a\0b"] {
+            assert!(reject(vec![file_entry(name, x.clone())]), "{name:?}");
+        }
+        assert!(reject(vec![pb::TreeEntry {
+            name: "a".into(),
+            value: None
+        }]));
+        assert!(reject(vec![file_entry("a", id("0102"))]));
+        assert!(reject(vec![
+            file_entry("a", x.clone()),
+            file_entry("b", Bytes::from(vec![1; 32]))
+        ]));
+    }
+
+    #[test]
+    fn commit_signatures() {
+        let start = COMMIT_SIGNED
+            .windows(7)
+            .position(|w| w == b"gpgsig ")
+            .unwrap();
+        let end_marker = b"-----END SSH SIGNATURE-----\n";
+        let end = COMMIT_SIGNED
+            .windows(end_marker.len())
+            .position(|w| w == end_marker)
+            .unwrap()
+            + end_marker.len();
+        let mut data = COMMIT_SIGNED[..start].to_vec();
+        data.extend_from_slice(&COMMIT_SIGNED[end..]);
+        let sig: Vec<u8> = String::from_utf8(COMMIT_SIGNED[start + 7..end].to_vec())
+            .unwrap()
+            .replace("\n ", "\n")
+            .into_bytes();
+        assert!(sig.starts_with(b"-----BEGIN SSH SIGNATURE-----\nU1NI"));
+        assert!(sig.ends_with(b"\n-----END SSH SIGNATURE-----\n"));
+        assert_eq!(commit_signature(COMMIT_SIGNED).unwrap(), Some((data, sig)));
+
+        assert_eq!(commit_signature(COMMIT_ROOT).unwrap(), None);
+        assert_eq!(commit_signature(COMMIT_CONFLICT).unwrap(), None);
+        // Like gitoxide, only `gpgsig` counts.
+        assert_eq!(
+            commit_signature(&commit_with("gpgsig-sha256 x\n y\n")).unwrap(),
+            None
+        );
+        // A single-line signature excludes its newline.
+        assert_eq!(
+            commit_signature(&commit_with("gpgsig abc\n")).unwrap(),
+            Some((commit_with(""), b"abc".to_vec()))
+        );
+
+        // A signature added the way jj signs: appended to the headers of the
+        // unsigned commit, which is the signed data.
+        let unsigned = encode_commit(&base_commit(), &format(), None).unwrap().payload;
+        let signature = b"--- JJ-TEST-SIGNATURE ---\nKEY: \nabc\n".to_vec();
+        let split = unsigned.windows(2).position(|w| w == b"\n\n").unwrap() + 1;
+        let mut signed = unsigned[..split].to_vec();
+        write_header(&mut signed, b"gpgsig", &signature);
+        signed.extend_from_slice(&unsigned[split..]);
+        assert!(
+            signed
+                .windows(42)
+                .any(|w| w == b"gpgsig --- JJ-TEST-SIGNATURE ---\n KEY: \n a")
+        );
+        assert_eq!(
+            commit_signature(&signed).unwrap(),
+            Some((unsigned, signature))
+        );
+        let commit_id = object_id(ObjectKind::Commit, &signed, 20).unwrap();
+        assert!(decode_commit(&commit_id, &signed, &format()).unwrap().signed);
+
+        assert!(commit_signature(b"tree x").is_err());
     }
 }

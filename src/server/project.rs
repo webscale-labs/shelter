@@ -42,6 +42,9 @@ use crate::server::error::ApiResult;
 use crate::server::graph::CommitGraph;
 use crate::server::pack_file;
 use crate::server::pack_file::PackFile;
+use crate::server::repo::jj_repo;
+use crate::server::repo::jj_repo::JjCache;
+use crate::server::repo::job::ScratchBudget;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
 use crate::server::storage::Storage;
@@ -74,6 +77,20 @@ pub struct Limits {
     /// Full-clone responses up to this size are cached in storage, so
     /// repeated clones cost a file copy (0 disables the cache).
     pub clone_cache_max: u64,
+    /// Bytes of objects that jj writes while it merges or rebases (see
+    /// `crate::server::repo::job`), for all jobs of the process together. They are never
+    /// published, and each job's objects are freed when it ends.
+    pub jj_scratch_bytes: usize,
+    /// jj repositories kept loaded per project, one per operation.
+    pub jj_loaded_ops: usize,
+    /// jj jobs (blocking threads) running at once in the process.
+    pub jj_jobs: usize,
+    /// jj jobs running at once for one project.
+    pub jj_project_jobs: usize,
+    /// Largest page of a revset evaluation.
+    pub revset_page_rows: usize,
+    /// How long a revset resolution or evaluation may run.
+    pub revset_timeout: std::time::Duration,
 }
 
 impl Default for Limits {
@@ -89,6 +106,12 @@ impl Default for Limits {
             compact_max_pack_size: 64 << 20,
             compact_max_total: 512 << 20,
             clone_cache_max: 256 << 20,
+            jj_scratch_bytes: 64 << 20,
+            jj_loaded_ops: 4,
+            jj_jobs: 32,
+            jj_project_jobs: 4,
+            revset_page_rows: 1000,
+            revset_timeout: std::time::Duration::from_secs(10),
         }
     }
 }
@@ -141,10 +164,15 @@ pub struct Caches {
     pack_bytes: ByteLru<(u64, String)>,
     /// Decoded trees, used heavily by the planner.
     trees: Mutex<LruCache<(u64, Bytes), Arc<pb::Tree>>>,
+    /// The budget of the jj scratch sessions.
+    pub(crate) scratch: Arc<ScratchBudget>,
+    /// Permits of the jj jobs of the process.
+    pub(crate) jj_jobs: Arc<tokio::sync::Semaphore>,
 }
 
 impl Caches {
-    pub fn new(budget: usize) -> Self {
+    pub fn new(limits: &Limits) -> Self {
+        let budget = limits.cache_bytes;
         // Assume ~1 KiB per decoded tree for the count-based tree cache.
         let tree_entries = (budget / 4 / 1024).max(1024);
         Self {
@@ -153,6 +181,8 @@ impl Caches {
             trees: Mutex::new(LruCache::new(
                 std::num::NonZeroUsize::new(tree_entries).unwrap(),
             )),
+            scratch: Arc::new(ScratchBudget::new(limits.jj_scratch_bytes)),
+            jj_jobs: Arc::new(tokio::sync::Semaphore::new(limits.jj_jobs.max(1))),
         }
     }
 }
@@ -216,6 +246,8 @@ pub struct Project {
     /// When this project was last used (ms since the epoch), for idle
     /// eviction by the registry.
     last_used: AtomicI64,
+    /// The project's jj repository, a cache on the local disk.
+    pub(crate) jj: JjCache,
 }
 
 fn next_cache_id() -> u64 {
@@ -313,6 +345,11 @@ impl Project {
         caches: Arc<Caches>,
     ) -> Self {
         let format = config.object_format.clone().unwrap_or_default();
+        let jj = JjCache::new(
+            storage.jj_dir(id),
+            limits.jj_loaded_ops,
+            limits.jj_project_jobs,
+        );
         Self {
             key,
             id,
@@ -331,6 +368,7 @@ impl Project {
             caches,
             packs: RwLock::new(HashMap::new()),
             last_used: AtomicI64::new(now_millis()),
+            jj,
         }
     }
 
@@ -435,6 +473,11 @@ impl Project {
         &self.limits
     }
 
+    /// The caches and jj limits shared by every project of the process.
+    pub(crate) fn caches(&self) -> &Arc<Caches> {
+        &self.caches
+    }
+
     pub fn current_op(&self) -> Arc<pb::StoredOperation> {
         self.op.read().clone()
     }
@@ -453,6 +496,12 @@ impl Project {
 
     fn cache_id(&self) -> u64 {
         self.cache_id.load(Ordering::Relaxed)
+    }
+
+    /// Changes when the index and graph are rebuilt from a pack list that dropped packs, which
+    /// may have removed commits.
+    pub(crate) fn index_generation(&self) -> u64 {
+        self.cache_id()
     }
 
     /// Picks up operations written by other server processes. Skipped if
@@ -962,7 +1011,11 @@ impl Project {
         Ok(Bytes::from(payload))
     }
 
-    async fn read_tree(&self, overlay: Option<&Overlay>, id: &Bytes) -> ApiResult<Arc<pb::Tree>> {
+    pub(crate) async fn read_tree(
+        &self,
+        overlay: Option<&Overlay>,
+        id: &Bytes,
+    ) -> ApiResult<Arc<pb::Tree>> {
         if *id == self.format().empty_tree_id {
             return Ok(Arc::new(pb::Tree::default()));
         }
@@ -1069,7 +1122,7 @@ impl Registry {
     pub fn new(storage: Arc<Storage>, limits: Limits) -> Self {
         Self {
             storage,
-            caches: Arc::new(Caches::new(limits.cache_bytes)),
+            caches: Arc::new(Caches::new(&limits)),
             limits: Arc::new(limits),
             projects: tokio::sync::Mutex::new(HashMap::new()),
         }
@@ -1203,6 +1256,10 @@ impl Registry {
         projects.remove(key);
         tracing::info!(project = %key, "deleted project");
         mirror(id).await;
+        drop(projects);
+        // After the registry is unlocked: the jj cache is derived data, and in-flight reads of
+        // the project may still hold its lock.
+        jj_repo::delete_cache(self.storage.jj_dir(id)).await;
         Ok(())
     }
 

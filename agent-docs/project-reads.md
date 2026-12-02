@@ -1,6 +1,6 @@
 # Project Read APIs (plan)
 
-Status: planned, nothing implemented. This document is the plan for the read side of hosted projects: refs, revisions, commits, files, diffs, conflicts, and `flake.nix` data, for Shelter's own code (proposals, merge checks, pages) and for the web UI.
+Status: M0 is implemented (`src/server/repo/`: `ShelterBackend`, the per-project jj repository with operation mirroring and `at_op`, and `Snapshot::{resolve, evaluate, commit, refs}`); the later milestones are planned. This document is the plan for the read side of hosted projects: refs, revisions, commits, files, diffs, conflicts, and `flake.nix` data, for Shelter's own code (proposals, merge checks, pages) and for the web UI.
 
 ## Decisions
 
@@ -54,11 +54,11 @@ A `jj_lib::backend::Backend` over one `Project`:
 ### Per-project jj repo (`src/server/repo/jj_repo.rs`)
 
 - A `ReadonlyRepo` per project in `<data>/jj/<project id>/`: `ShelterBackend`, jj's `SimpleOpStore`, `SimpleOpHeadsStore`, `DefaultIndexStore`, and `DefaultSubmoduleStore`. The directory is a cache: deleting it loses nothing, and the next read rebuilds it. With S3 storage it stays on the local data directory, like the SQLite database.
-- Operation mirroring: a Shelter operation becomes a jj operation whose view holds the bookmarks and tags (`RefTarget` merges) and whose heads are their terms. Its metadata attribute (`OperationMetadata::attributes`) `shelter.op_seq` maps it back to the Shelter operation. The current operation is mirrored on the first read after a push. An older one is mirrored on demand when the internal API asks for it.
-- An operation that drops packs (compaction, `prune`) can remove commits that the jj index still lists. Such an operation clears and rebuilds the cache directory.
+- Operation mirroring: a Shelter operation becomes a jj operation whose view holds the bookmarks and tags (`RefTarget` merges) and whose heads are their added terms. Every commit of the project's graph is indexed first, so commits no ref reaches are hidden commits, also at older operations. Its metadata attribute (`OperationMetadata::attributes`) `shelter.op_seq` maps it back to the Shelter operation. The current operation is mirrored on the first read after a push. An older one is mirrored on demand when the internal API asks for it.
+- An operation that drops commits (`prune`) leaves the jj index listing commits the project no longer has. The next read finds them missing and clears and rebuilds the cache directory. Compaction drops no commits.
 - A small per-project LRU of loaded repos, keyed by `op_seq`.
-- `UserSettings` is built in: user name and email `Shelter`, default merge options, no signing.
-- Indexing and revset evaluation are synchronous and run on blocking threads (`treat::blocking`).
+- `UserSettings` is built in: user name `Shelter`, email `shelter@invalid`, default merge options, no signing.
+- Indexing and revset evaluation are synchronous. They run as jobs on blocking threads (`src/server/repo/job.rs`, not `treat::blocking`, which serves Treat's call wrappers): within a process-wide and a per-project limit, with the caller's tracing span, a deadline and a cancel flag that backend reads and revset rows check, and a scratch session for jj's writes within one process-wide budget.
 
 ### `Snapshot` (`src/server/repo/`)
 
@@ -78,8 +78,8 @@ impl Snapshot {
     fn refs(&self) -> Refs;                           // bookmarks and tags, conflicted targets kept as merges
     async fn resolve(&self, rev: &str) -> Result<CommitId, ResolveError>;
         // a revset that must yield one commit; errors: NotFound, Ambiguous, Divergent, ConflictedRef, TooMany
-    async fn evaluate(&self, revset: &str, limit: usize) -> Result<Page<CommitInfo>, ResolveError>;
-    fn commit(&self, id: &CommitId) -> ApiResult<CommitInfo>; // with shortest unique change/commit prefixes
+    async fn evaluate(&self, revset: &str, offset: usize, limit: usize) -> Result<Page<CommitInfo>, ResolveError>;
+    async fn commit(&self, id: &CommitId) -> ApiResult<CommitInfo>; // with shortest unique change/commit prefixes
 
     // files
     async fn tree(&self, commit: &CommitId, dir: &RepoPath) -> ApiResult<Vec<MergedEntry>>;
@@ -101,7 +101,7 @@ impl Snapshot {
 
 ### Semantics (all from jj)
 
-- **Revisions**: jj's revset language and symbol resolution (bookmarks, tags, commit-ID and change-ID prefixes), with shortest prefixes from `IdPrefixContext`. Visibility is the view's heads, as in jj. `trunk()` is not a `jj-lib` builtin: Shelter defines it in its `RevsetAliasesMap` as the project's default bookmark.
+- **Revisions**: jj's revset language and symbol resolution (bookmarks, tags, commit-ID and change-ID prefixes), with shortest prefixes from `IdPrefixContext`. Visibility is the view's heads, as in jj. `trunk()` is not a `jj-lib` builtin: Shelter defines it in its `RevsetAliasesMap` as `latest(bookmarks(exact:<default bookmark>) | root())`, next to jj-cli's aliases that need no working copy (`immutable_heads()`, `immutable()`, `mutable()`, `visible()`, `hidden()`).
 - **Commit diff** = `jj diff -r X`: from `rewrite::merge_commit_trees(repo, parents)` to the commit's tree, through `MergedTree::diff_stream` and `conflicts::materialized_diff_stream`. Hunks come from `diff_presentation::unified::unified_diff_hunks`, rendered as a unified patch per file for `DiffView`.
 - **Conflicted files**: a `MergedTreeValue` with more than one term. The file conflict kind (`content`, `modify-delete`, `add-add`, `binary`, `executable`, `type`) is read from its terms. Content regions come from `files::merge_hunks`: a resolved hunk becomes a `resolved` region and a conflicted hunk a `conflict` region with its sides and bases. Labels come from the commit's `ConflictLabels`. The conflict in a diff file replaces its patch, which `DiffView` already handles.
 - **Conflicted refs**: bookmarks and tags with more than one term are reported in `refs()`.
@@ -161,8 +161,9 @@ The protocol is a special-purpose sync interface; the general JSON API belongs a
 ## Risks
 
 - `jj-lib`'s API is unstable. The server and the CLI share the `=0.44.0` pin and upgrade together; the backend and mirroring code are where an upgrade breaks.
-- The first read of a large project builds the jj index from every commit. The commits come from memory (`CommitGraph`), but the index files are written to disk.
+- The first read of a large project builds the jj index from every commit. The commits come from memory (`CommitGraph`), except the signatures of signed commits, which are read in batches of nearby reads (`Project::read_payloads`); the index files are written to disk.
 - Revsets from REST and RPC callers can be expensive. They run on blocking threads with a timeout and a result cap.
+- Each mirror and each load of an older operation reads the whole jj index from disk, and each cached repo keeps its own index, change-ID index, and prefix index (about 130 bytes per commit for the latter). The jj operation store is never garbage-collected, and each stored view holds every bookmark and tag. Keeping the head repo in memory to mirror on, and rebuilding the cache now and then, would bound both.
 
 ## Documentation to update when implemented
 

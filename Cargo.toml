@@ -36,8 +36,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 zstd = "0.14"
 
+# The server and the CLI upgrade jj together. Without default features: the server reads
+# through its own backend and needs no Git backend; the CLI enables jj-lib's `git` feature.
+jj-lib = { version = "=0.44.0", default-features = false }
+
 # CLI-only
-jj-lib = "=0.44.0"
 jj-cli = { version = "=0.44.0", default-features = false, features = ["git"] }
 dunce = "1"
 gix = { version = "0.85", default-features = false }
@@ -74,6 +77,8 @@ futures.workspace = true
 getrandom = "0.4"
 hex.workspace = true
 http-body-util = "0.1"
+# jj semantics for project reads (revsets, diffs, conflicts), through `src/server/repo/`.
+jj-lib.workspace = true
 lru.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
@@ -104,6 +109,9 @@ tower-http = { version = "0.6", features = ["trace"] }
 uuid = { version = "1", default-features = false, features = ["v7"] }
 
 [dev-dependencies]
+# Tests compare `ShelterBackend` with jj's Git backend on the same objects.
+gix.workspace = true
+jj-lib = { workspace = true, features = ["git"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0", features = ["test-util"] }

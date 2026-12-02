@@ -205,6 +205,8 @@ pub struct Storage {
     pool: SqlitePool,
     assets: AssetService,
     description: String,
+    /// The local directory of the database, which also holds the jj caches (`jj/`).
+    local_dir: PathBuf,
 }
 
 impl Storage {
@@ -255,15 +257,29 @@ impl Storage {
         sqlx::raw_sql(TABLES).execute(&pool).await?;
         assets.migrate().await?;
         let description = format!("{location} (records in {})", database.display());
+        let local_dir = match database.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
         Ok(Self {
             pool,
             assets,
             description,
+            local_dir,
         })
     }
 
     pub fn description(&self) -> &str {
         &self.description
+    }
+
+    /// The directory of a project's jj repository, a cache of derived data (see
+    /// `crate::server::repo::jj_repo`). It stays local, next to the database, also when the
+    /// packs are in S3.
+    pub fn jj_dir(&self, project: ProjectId) -> PathBuf {
+        self.local_dir
+            .join("jj")
+            .join(hex::encode(project.as_bytes()))
     }
 
     /// The database, which SeaORM shares.

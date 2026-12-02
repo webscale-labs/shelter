@@ -26,7 +26,7 @@ hex.workspace = true
 indexmap.workspace = true
 itertools.workspace = true
 jj-cli.workspace = true
-jj-lib.workspace = true
+jj-lib = { workspace = true, features = ["git"] }
 lru.workspace = true
 parking_lot.workspace = true
 prost.workspace = true

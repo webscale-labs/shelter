@@ -13,6 +13,7 @@ mod entities;
 mod git_http;
 mod prune;
 mod projects;
+mod reads;
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -12,8 +12,9 @@
 //!   transmit for a set of commits, and which delta base to use for each.
 //! * [`refs`] and [`http`]: small helpers and constants.
 //!
-//! It deliberately does not depend on jj-lib, so that the server does not
-//! need to track jj's (unstable) library API.
+//! It does not depend on jj-lib: the protocol is defined by its own messages and
+//! object formats, not by jj's (unstable) library API. The server uses jj-lib
+//! for project reads; this crate stays independent for the protocol's sake.
 
 pub mod git;
 pub mod http;

@@ -83,6 +83,11 @@ impl CommitGraph {
             .map(|node| &self.nodes[node as usize].commit)
     }
 
+    /// Every commit with its ID, parents before children, starting with the root commit.
+    pub fn commits(&self) -> impl Iterator<Item = (&Bytes, &Arc<pb::Commit>)> {
+        self.nodes.iter().map(|node| (&node.id, &node.commit))
+    }
+
     /// Adds a batch of commits. Every parent must already be in the graph or
     /// in the batch. On error the graph is left unchanged.
     pub fn add_commits(

@@ -1,0 +1,1098 @@
+//! Project reads through jj: [`Snapshot`](crate::server::repo::snapshot::Snapshot) and
+//! `ShelterBackend` on pushed fixtures.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::AsyncReadExt as _;
+use jj_lib::backend;
+use jj_lib::backend::Backend as _;
+use jj_lib::backend::ChangeId;
+use jj_lib::backend::CommitId;
+use jj_lib::backend::CopyId;
+use jj_lib::backend::MillisSinceEpoch;
+use jj_lib::backend::Signature;
+use jj_lib::backend::Timestamp;
+use jj_lib::backend::TreeId;
+use jj_lib::backend::TreeValue;
+use jj_lib::merge::Merge;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::ReadonlyRepo;
+use jj_lib::repo::Repo as _;
+use jj_lib::repo_path::RepoPath;
+use jj_lib::repo_path::RepoPathComponentBuf;
+use prost::Message as _;
+use shelter_proto::ObjectKind;
+use shelter_proto::git;
+use shelter_proto::pack::PackWriter;
+use shelter_proto::pb;
+use shelter_proto::pb::ref_update_result::Outcome;
+use treat::axum::Router;
+use treat::axum::http::StatusCode;
+
+use super::TestStore;
+use super::api::call;
+use super::api::create_project;
+use crate::AppState;
+use crate::server::error::ApiError;
+use crate::server::project::Limits;
+use crate::server::project::Project;
+use crate::server::repo::backend::ShelterBackend;
+use crate::server::repo::jj_repo;
+use crate::server::repo::job;
+use crate::server::repo::job::JobError;
+use crate::server::repo::snapshot::ResolveError;
+use crate::server::repo::snapshot::Snapshot;
+use crate::server::storage::ProjectPath;
+use crate::server::storage::now_millis;
+
+const PATH: &str = "alice/reads";
+const PROJECT: &str = "/api/shelter/v1/projects/alice/reads";
+const ROOT: [u8; 20] = [0; 20];
+
+/// A server process on a fresh store with an empty project.
+struct Fixture {
+    store: TestStore,
+    state: AppState,
+    app: Router,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        Self::with_limits(Limits::default()).await
+    }
+
+    async fn with_limits(limits: Limits) -> Self {
+        let store = TestStore::new().await;
+        let state = store.state(limits).await;
+        let app = super::router(state.clone());
+        create_project(&app, PROJECT).await;
+        Self { store, state, app }
+    }
+
+    fn path() -> ProjectPath {
+        ProjectPath::parse(PATH).unwrap()
+    }
+
+    async fn project(&self) -> Arc<Project> {
+        self.state.registry.get(&Self::path()).await.unwrap()
+    }
+
+    /// Publishes an operation that sets the bookmark `name` to the merge `terms`, which pushes
+    /// cannot write; another jj client's view can hold one.
+    async fn set_conflicted_bookmark(&self, name: &str, terms: Vec<Bytes>) {
+        let project = self.project().await;
+        project.refresh().await.unwrap();
+        let current = project.current_op();
+        let seq = current.seq + 1;
+        let mut view = current.view.clone().unwrap();
+        view.op_seq = seq;
+        view.bookmarks.retain(|named| named.name != name);
+        view.bookmarks.push(pb::Ref {
+            name: name.to_owned(),
+            target: Some(pb::RefTarget { terms }),
+        });
+        view.bookmarks.sort_by(|a, b| a.name.cmp(&b.name));
+        let op = pb::StoredOperation {
+            seq,
+            timestamp_millis: now_millis(),
+            description: format!("conflicted {name}"),
+            client: "test".into(),
+            view: Some(view),
+            packs: current.packs.clone(),
+            changes: vec![],
+            added_packs: vec![],
+        };
+        assert!(self.store.storage.publish_op(project.id, &op).await.unwrap());
+    }
+
+    async fn snapshot(&self, at_op: Option<u64>) -> Snapshot {
+        self.state
+            .registry
+            .snapshot(&Self::path(), at_op)
+            .await
+            .unwrap()
+    }
+
+    /// Pushes `objects` and forces the bookmarks and tags to the given commits. Returns the
+    /// sequence number of the push's operation.
+    async fn push(
+        &self,
+        objects: Objects,
+        bookmarks: &[(&str, &Bytes)],
+        tags: &[(&str, &Bytes)],
+    ) -> u64 {
+        let update = |(name, id): &(&str, &Bytes)| pb::RefUpdate {
+            name: (*name).to_owned(),
+            expected: None,
+            new_target: Some(pb::RefTarget::normal((*id).clone())),
+            force: true,
+        };
+        let request = pb::PushRequest {
+            pack: Bytes::from(objects.finish()),
+            bookmarks: bookmarks.iter().map(update).collect(),
+            tags: tags.iter().map(update).collect(),
+            client: "test".into(),
+            ..Default::default()
+        };
+        let (status, body) = call(
+            &self.app,
+            "POST",
+            &format!("{PROJECT}/-/push"),
+            request.encode_to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let response = pb::PushResponse::decode(body).unwrap();
+        assert!(response.accepted, "{}", response.message);
+        for result in &response.results {
+            assert_eq!(result.outcome(), Outcome::Updated, "{}", result.message);
+        }
+        response.op_seq
+    }
+}
+
+/// jj's reverse-hex encoding of change IDs.
+fn reverse_hex(bytes: &[u8]) -> String {
+    git::encode_reverse_hex(bytes)
+}
+
+fn commit_id(id: &Bytes) -> CommitId {
+    CommitId::from_bytes(id)
+}
+
+/// Builds packs of raw Git objects with their real IDs, and remembers them.
+struct Objects {
+    writer: PackWriter,
+    written: Vec<(ObjectKind, Vec<u8>)>,
+}
+
+impl Objects {
+    fn new() -> Self {
+        Self {
+            writer: PackWriter::new(),
+            written: Vec::new(),
+        }
+    }
+
+    fn raw(&mut self, kind: ObjectKind, payload: &[u8]) -> Bytes {
+        let id = Bytes::from(git::object_id(kind, payload, 20).unwrap());
+        self.writer
+            .push_object(kind, &id, payload, None, 3)
+            .unwrap();
+        self.written.push((kind, payload.to_vec()));
+        id
+    }
+
+    /// A tree of one regular file.
+    fn tree(&mut self, name: &str, content: &[u8]) -> Bytes {
+        let file = self.raw(ObjectKind::File, content);
+        let mut payload = format!("100644 {name}\0").into_bytes();
+        payload.extend_from_slice(&file);
+        self.raw(ObjectKind::Tree, &payload)
+    }
+
+    /// A commit with the change ID `[seed; 16]`.
+    fn commit(&mut self, seed: u8, parent: &[u8], tree: &[u8], description: &str) -> Bytes {
+        let parents: &[&[u8]] = if parent == ROOT { &[] } else { &[parent] };
+        self.commit_with(seed, parents, tree, 1_700_000_000, "", description)
+    }
+
+    /// A commit with the change ID `[seed; 16]`, committed at `seconds`, with `headers` (whole
+    /// lines) after the `change-id` header.
+    fn commit_with(
+        &mut self,
+        seed: u8,
+        parents: &[&[u8]],
+        tree: &[u8],
+        seconds: i64,
+        headers: &str,
+        description: &str,
+    ) -> Bytes {
+        let mut body = format!("tree {}\n", hex::encode(tree));
+        for parent in parents {
+            body.push_str(&format!("parent {}\n", hex::encode(parent)));
+        }
+        body.push_str("author Alice <alice@example.com> 1700000000 +0100\n");
+        body.push_str(&format!(
+            "committer Alice <alice@example.com> {seconds} +0100\n"
+        ));
+        body.push_str(&format!("change-id {}\n", reverse_hex(&[seed; 16])));
+        body.push_str(headers);
+        body.push_str(&format!("\n{description}\n"));
+        self.raw(ObjectKind::Commit, body.as_bytes())
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.writer.finish_to_vec().0
+    }
+}
+
+/// Runs jj work as a job, where jj's store may wait for the backend.
+async fn with_repo<T: Send + 'static>(
+    snapshot: &Snapshot,
+    body: impl FnOnce(&Arc<ReadonlyRepo>) -> T + Send + 'static,
+) -> T {
+    snapshot.with_repo(body).await.unwrap()
+}
+
+#[tokio::test]
+async fn resolves_refs_prefixes_and_trunk() {
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree("a.txt", b"a\n");
+    let a = objects.commit(1, &ROOT, &tree, "first");
+    let b = objects.commit(2, &a, &tree, "second");
+    fixture
+        .push(objects, &[("main", &b), ("topic", &a)], &[("v1", &a)])
+        .await;
+
+    let snapshot = fixture.snapshot(None).await;
+    let refs = snapshot.refs();
+    let names = |refs: &[crate::server::repo::snapshot::NamedRef]| {
+        refs.iter().map(|r| r.name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(names(&refs.bookmarks), ["main", "topic"]);
+    assert_eq!(names(&refs.tags), ["v1"]);
+    assert!(refs.bookmarks.iter().all(|r| !r.is_conflicted()));
+
+    assert_eq!(snapshot.resolve("main").await.unwrap(), commit_id(&b));
+    assert_eq!(snapshot.resolve("v1").await.unwrap(), commit_id(&a));
+    assert_eq!(snapshot.resolve("trunk()").await.unwrap(), commit_id(&b));
+    assert_eq!(snapshot.resolve("main-").await.unwrap(), commit_id(&a));
+    assert_eq!(
+        snapshot.resolve(&hex::encode(&a)[..12]).await.unwrap(),
+        commit_id(&a)
+    );
+    assert_eq!(
+        snapshot.resolve(&reverse_hex(&[2; 16])[..8]).await.unwrap(),
+        commit_id(&b)
+    );
+
+    let info = snapshot.commit(&commit_id(&b)).await.unwrap();
+    assert_eq!(info.change_id, ChangeId::new(vec![2; 16]));
+    assert_eq!(info.parents, [commit_id(&a)]);
+    assert_eq!(info.description, "second\n");
+    assert_eq!(info.author.email, "alice@example.com");
+    assert_eq!(info.author.timestamp.timestamp, MillisSinceEpoch(1_700_000_000_000));
+    assert_eq!(info.author.timestamp.tz_offset, 60);
+    assert!(!info.conflicted && !info.divergent && !info.signed);
+    // The shortest prefixes resolve back to the commit.
+    assert!(info.commit_prefix_len >= 1 && info.change_prefix_len >= 1);
+    let prefix = &info.id.hex()[..info.commit_prefix_len];
+    assert_eq!(snapshot.resolve(prefix).await.unwrap(), commit_id(&b));
+    let prefix = &info.change_id.reverse_hex()[..info.change_prefix_len];
+    assert_eq!(snapshot.resolve(prefix).await.unwrap(), commit_id(&b));
+
+    assert!(matches!(
+        snapshot.resolve("nope").await,
+        Err(ResolveError::NotFound(name)) if name == "nope"
+    ));
+    assert!(matches!(snapshot.resolve("none()").await, Err(ResolveError::NotFound(_))));
+    assert!(matches!(snapshot.resolve("::main").await, Err(ResolveError::TooMany(_))));
+    assert!(matches!(snapshot.resolve("main &").await, Err(ResolveError::Parse(_))));
+    assert!(matches!(snapshot.resolve("nofn()").await, Err(ResolveError::Parse(_))));
+}
+
+#[tokio::test]
+async fn ambiguous_prefixes_and_divergent_changes() {
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree("a.txt", b"a\n");
+    // Change IDs `[0x10; 16]` and `[0x11; 16]` both start with `y` in reverse hex.
+    let first = objects.commit(0x10, &ROOT, &tree, "first");
+    let second = objects.commit(0x11, &ROOT, &tree, "second");
+    // Commits until two commit IDs share their first hex digit.
+    let mut commits: Vec<Bytes> = vec![first.clone(), second.clone()];
+    let mut seed = 0x20;
+    let shared = loop {
+        let id = objects.commit(seed, &ROOT, &tree, "filler");
+        seed += 1;
+        let digit = hex::encode(&id)[..1].to_owned();
+        let clash = commits.iter().any(|other| hex::encode(other)[..1] == digit);
+        commits.push(id);
+        if clash {
+            break digit;
+        }
+    };
+    // Two commits of change `[0x40; 16]`, both visible.
+    let left = objects.commit(0x40, &ROOT, &tree, "left");
+    let right = objects.commit(0x40, &ROOT, &tree, "right");
+    let names: Vec<String> = (0..commits.len()).map(|i| format!("c{i}")).collect();
+    let mut bookmarks: Vec<(&str, &Bytes)> = names
+        .iter()
+        .map(String::as_str)
+        .zip(commits.iter())
+        .collect();
+    bookmarks.push(("left", &left));
+    bookmarks.push(("right", &right));
+    fixture.push(objects, &bookmarks, &[]).await;
+
+    let snapshot = fixture.snapshot(None).await;
+    assert!(matches!(
+        snapshot.resolve(&shared).await,
+        Err(ResolveError::Ambiguous(prefix)) if prefix == shared
+    ));
+    assert!(matches!(
+        snapshot.resolve("y").await,
+        Err(ResolveError::Ambiguous(prefix)) if prefix == "y"
+    ));
+    let change = reverse_hex(&[0x40; 16]);
+    match snapshot.resolve(&change).await {
+        Err(ResolveError::Divergent { symbol, mut commits }) => {
+            assert_eq!(symbol, change);
+            commits.sort();
+            let mut expected = vec![commit_id(&left), commit_id(&right)];
+            expected.sort();
+            assert_eq!(commits, expected);
+        }
+        other => panic!("expected a divergent change, got {other:?}"),
+    }
+    let info = snapshot.commit(&commit_id(&left)).await.unwrap();
+    assert!(info.divergent);
+    // A commit ID still names one of them.
+    assert_eq!(
+        snapshot.resolve(&hex::encode(&left)).await.unwrap(),
+        commit_id(&left)
+    );
+}
+
+#[tokio::test]
+async fn conflicted_bookmarks_are_kept_as_merges() {
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree("a.txt", b"a\n");
+    let base = objects.commit(1, &ROOT, &tree, "base");
+    let left = objects.commit(2, &base, &tree, "left");
+    let right = objects.commit(3, &base, &tree, "right");
+    fixture
+        .push(objects, &[("main", &left), ("other", &right)], &[])
+        .await;
+
+    // Pushes cannot write conflicted targets; another jj client's view can hold one.
+    let project = fixture.state.registry.get(&Fixture::path()).await.unwrap();
+    let current = project.current_op();
+    let seq = current.seq + 1;
+    let mut view = current.view.clone().unwrap();
+    view.op_seq = seq;
+    view.bookmarks[0].target = Some(pb::RefTarget {
+        terms: vec![left.clone(), base.clone(), right.clone()],
+    });
+    let op = pb::StoredOperation {
+        seq,
+        timestamp_millis: now_millis(),
+        description: "conflicted main".into(),
+        client: "test".into(),
+        view: Some(view),
+        packs: current.packs.clone(),
+        changes: vec![],
+        added_packs: vec![],
+    };
+    assert!(fixture.store.storage.publish_op(project.id, &op).await.unwrap());
+
+    let snapshot = fixture.snapshot(None).await;
+    assert_eq!(snapshot.op_seq(), seq);
+    let main = &snapshot.refs().bookmarks[0];
+    assert_eq!(main.name, "main");
+    assert!(main.is_conflicted());
+    assert_eq!(
+        main.target.as_merge(),
+        &Merge::from_vec(vec![
+            Some(commit_id(&left)),
+            Some(commit_id(&base)),
+            Some(commit_id(&right)),
+        ])
+    );
+    match snapshot.resolve("main").await {
+        Err(ResolveError::ConflictedRef {
+            kind,
+            name,
+            mut targets,
+        }) => {
+            assert_eq!((kind, name.as_str()), ("bookmark", "main"));
+            targets.sort();
+            let mut expected = vec![commit_id(&left), commit_id(&right)];
+            expected.sort();
+            assert_eq!(targets, expected);
+        }
+        other => panic!("expected a conflicted bookmark, got {other:?}"),
+    }
+    // Both added terms are visible heads.
+    let page = snapshot.evaluate("heads(all())", 0, 10).await.unwrap();
+    assert_eq!(page.items.len(), 2);
+}
+
+#[tokio::test]
+async fn evaluate_pages_through_ancestors() {
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree("a.txt", b"a\n");
+    let a = objects.commit(1, &ROOT, &tree, "a");
+    let b = objects.commit(2, &a, &tree, "b");
+    let c = objects.commit(3, &b, &tree, "c");
+    fixture.push(objects, &[("main", &c)], &[]).await;
+
+    let snapshot = fixture.snapshot(None).await;
+    let page = snapshot.evaluate("::main", 0, 2).await.unwrap();
+    let ids: Vec<CommitId> = page.items.iter().map(|info| info.id.clone()).collect();
+    assert_eq!(ids, [commit_id(&c), commit_id(&b)]);
+    assert!(page.more);
+    let page = snapshot.evaluate("::main", 2, 2).await.unwrap();
+    let ids: Vec<CommitId> = page.items.iter().map(|info| info.id.clone()).collect();
+    assert_eq!(ids, [commit_id(&a), CommitId::from_bytes(&ROOT)]);
+    assert!(!page.more);
+    let page = snapshot.evaluate("::main", 4, 2).await.unwrap();
+    assert!(page.items.is_empty() && !page.more);
+
+    let page = snapshot.evaluate("::main", 0, 100).await.unwrap();
+    assert_eq!(page.items.len(), 4);
+    assert!(!page.more);
+    assert!(matches!(
+        snapshot.evaluate("main &", 0, 10).await,
+        Err(ResolveError::Parse(_))
+    ));
+    // jj evaluates the revset but rejects it: a user error, not an internal one.
+    let err = snapshot.evaluate("exactly(::main, 1)", 0, 10).await.unwrap_err();
+    assert!(matches!(err, ResolveError::Evaluation(_)), "{err:?}");
+    assert_eq!(ApiError::from(err).status, StatusCode::BAD_REQUEST);
+}
+
+/// A conflicted commit as jj's Git backend writes it: three root trees with labels.
+#[tokio::test]
+async fn conflicted_commits_read_through_the_backend() {
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let side1 = objects.tree("a.txt", b"left\n");
+    let base_tree = objects.tree("a.txt", b"base\n");
+    let side2 = objects.tree("a.txt", b"right\n");
+    let parent = objects.commit(1, &ROOT, &base_tree, "base");
+    let signature = pb::Signature {
+        name: "Alice".into(),
+        email: "alice@example.com".into(),
+        timestamp_millis: 1_700_000_000_000,
+        tz_offset_minutes: 0,
+    };
+    let labels = vec!["left".to_owned(), "base".to_owned(), "right".to_owned()];
+    let commit = pb::Commit {
+        parents: vec![parent.clone()],
+        root_tree: vec![side1.clone(), base_tree.clone(), side2.clone()],
+        conflict_labels: labels.clone(),
+        change_id: Bytes::from(vec![5; 16]),
+        description: "conflict\n".into(),
+        author: Some(signature.clone()),
+        committer: Some(signature),
+        ..Default::default()
+    };
+    let first = git::decode_tree(&tree_payload("a.txt", b"left\n"), 20).unwrap();
+    let encoded = git::encode_commit(&commit, &fixture_format(), Some(&first)).unwrap();
+    for (kind, payload) in &encoded.extra_objects {
+        if !payload.is_empty() {
+            objects.raw(*kind, payload);
+        }
+    }
+    let id = objects.raw(ObjectKind::Commit, &encoded.payload);
+    fixture.push(objects, &[("main", &id)], &[]).await;
+
+    let snapshot = fixture.snapshot(None).await;
+    let commit_id = commit_id(&id);
+    let read = with_repo(&snapshot, move |repo| repo.store().get_commit(&commit_id)).await;
+    let read = read.unwrap();
+    assert!(read.has_conflict());
+    assert_eq!(
+        read.tree_ids(),
+        &Merge::from_vec(vec![
+            TreeId::from_bytes(&side1),
+            TreeId::from_bytes(&base_tree),
+            TreeId::from_bytes(&side2),
+        ])
+    );
+    assert_eq!(read.store_commit().conflict_labels, Merge::from_vec(labels));
+    assert_eq!(read.change_id(), &ChangeId::new(vec![5; 16]));
+    let info = snapshot.commit(read.id()).await.unwrap();
+    assert!(info.conflicted);
+    // A resolved commit has the resolved empty label, like jj's Git backend gives it.
+    let parent_id = CommitId::from_bytes(&parent);
+    let parent = with_repo(&snapshot, move |repo| repo.store().get_commit(&parent_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        parent.store_commit().conflict_labels,
+        Merge::resolved(String::new())
+    );
+}
+
+fn tree_payload(name: &str, content: &[u8]) -> Vec<u8> {
+    let file = git::object_id(ObjectKind::File, content, 20).unwrap();
+    let mut payload = format!("100644 {name}\0").into_bytes();
+    payload.extend_from_slice(&file);
+    payload
+}
+
+fn fixture_format() -> pb::ObjectFormat {
+    pb::ObjectFormat {
+        name: "git".into(),
+        object_id_length: 20,
+        change_id_length: 16,
+        root_commit_id: Bytes::from_static(&ROOT),
+        root_change_id: Bytes::from(vec![0; 16]),
+        empty_tree_id: Bytes::from(
+            hex::decode("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap(),
+        ),
+    }
+}
+
+#[tokio::test]
+async fn older_operations_keep_their_view() {
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree("a.txt", b"a\n");
+    let a = objects.commit(1, &ROOT, &tree, "a");
+    let first = fixture.push(objects, &[("main", &a)], &[]).await;
+    assert_eq!(
+        fixture.snapshot(None).await.resolve("main").await.unwrap(),
+        commit_id(&a)
+    );
+
+    let mut objects = Objects::new();
+    let b = objects.commit(2, &a, &tree, "b");
+    let second = fixture.push(objects, &[("main", &b)], &[]).await;
+    assert!(second > first);
+
+    let current = fixture.snapshot(None).await;
+    assert_eq!(current.op_seq(), second);
+    assert_eq!(current.resolve("main").await.unwrap(), commit_id(&b));
+    let older = fixture.snapshot(Some(first)).await;
+    assert_eq!(older.op_seq(), first);
+    assert_eq!(older.resolve("main").await.unwrap(), commit_id(&a));
+    // `b` is not visible at the older operation, but jj knows it as a hidden commit.
+    let page = older.evaluate("all()", 0, 10).await.unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(older.resolve(&hex::encode(&b)).await.unwrap(), commit_id(&b));
+    assert!(older.evaluate("hidden()", 0, 10).await.unwrap().items.is_empty());
+    // Each Shelter operation is one jj operation that names it.
+    let attribute = older.repo().operation().metadata().attributes
+        ["shelter.op_seq"]
+        .clone();
+    assert_eq!(attribute, first.to_string());
+
+    let missing = fixture
+        .state
+        .registry
+        .snapshot(&Fixture::path(), Some(second + 10))
+        .await;
+    assert_eq!(missing.err().unwrap().code, "operation_not_found");
+}
+
+fn signature(millis: i64) -> Signature {
+    Signature {
+        name: "Shelter".into(),
+        email: "shelter@example.com".into(),
+        timestamp: Timestamp {
+            timestamp: MillisSinceEpoch(millis),
+            tz_offset: -300,
+        },
+    }
+}
+
+/// Objects jj writes go to the scratch store and read back.
+#[tokio::test]
+async fn backend_writes_round_trip_through_the_scratch_store() {
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let side1 = objects.tree("a.txt", b"left\n");
+    let base_tree = objects.tree("a.txt", b"base\n");
+    let side2 = objects.tree("a.txt", b"right\n");
+    let parent = objects.commit(1, &ROOT, &base_tree, "base");
+    fixture.push(objects, &[("main", &parent)], &[]).await;
+
+    let snapshot = fixture.snapshot(None).await;
+    let parent = commit_id(&parent);
+    let conflict = Merge::from_vec(vec![
+        TreeId::from_bytes(&side1),
+        TreeId::from_bytes(&base_tree),
+        TreeId::from_bytes(&side2),
+    ]);
+    with_repo(&snapshot, move |repo| {
+        futures::executor::block_on(async {
+            let backend = repo.store().backend();
+            let root = RepoPath::root();
+            let mut content: &[u8] = b"new\n";
+            let file = backend.write_file(root, &mut content).await.unwrap();
+            let link = backend.write_symlink(root, "a.txt").await.unwrap();
+            let tree = backend::Tree::from_sorted_entries(vec![
+                (
+                    RepoPathComponentBuf::new("link").unwrap(),
+                    TreeValue::Symlink(link.clone()),
+                ),
+                (
+                    RepoPathComponentBuf::new("new.txt").unwrap(),
+                    TreeValue::File {
+                        id: file.clone(),
+                        executable: true,
+                        copy_id: CopyId::placeholder(),
+                    },
+                ),
+            ]);
+            let tree_id = backend.write_tree(root, &tree).await.unwrap();
+            assert_eq!(backend.read_tree(root, &tree_id).await.unwrap(), tree);
+            let mut read = String::new();
+            backend
+                .read_file(root, &file)
+                .await
+                .unwrap()
+                .read_to_string(&mut read)
+                .await
+                .unwrap();
+            assert_eq!(read, "new\n");
+            assert_eq!(backend.read_symlink(root, &link).await.unwrap(), "a.txt");
+
+            let commit = backend::Commit {
+                parents: vec![parent.clone()],
+                predecessors: vec![],
+                root_tree: Merge::resolved(tree_id),
+                conflict_labels: Merge::resolved(String::new()),
+                change_id: ChangeId::new(vec![9; 16]),
+                description: "scratch\n".into(),
+                author: signature(1_700_000_000_123),
+                committer: signature(1_700_000_000_456),
+                secure_sig: None,
+            };
+            let (id, written) = backend.write_commit(commit, None).await.unwrap();
+            // Git keeps whole seconds; jj gets the commit as it reads back.
+            assert_eq!(
+                written.committer.timestamp.timestamp,
+                MillisSinceEpoch(1_700_000_000_000)
+            );
+            assert_eq!(backend.read_commit(&id).await.unwrap(), written);
+
+            let commit = backend::Commit {
+                parents: vec![parent.clone()],
+                predecessors: vec![],
+                root_tree: conflict.clone(),
+                conflict_labels: Merge::from_vec(vec![
+                    "left".to_owned(),
+                    "base".to_owned(),
+                    "right".to_owned(),
+                ]),
+                change_id: ChangeId::new(vec![10; 16]),
+                description: "merged\n".into(),
+                author: signature(1_700_000_000_000),
+                committer: signature(1_700_000_000_000),
+                secure_sig: None,
+            };
+            let (id, written) = backend.write_commit(commit.clone(), None).await.unwrap();
+            assert_eq!(written, commit);
+            assert_eq!(backend.read_commit(&id).await.unwrap(), commit);
+            // jj's store sees the commit too.
+            let stored = repo.store().get_commit_async(&id).await.unwrap();
+            assert!(stored.has_conflict());
+            assert!(!repo.index().has_id(&id).unwrap());
+        })
+    })
+    .await;
+}
+
+/// A prune drops commits the jj index lists; the next read rebuilds the cache.
+#[tokio::test]
+async fn pruned_commits_rebuild_the_cache() {
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree("a.txt", b"a\n");
+    let a = objects.commit(1, &ROOT, &tree, "dropped");
+    fixture.push(objects, &[("main", &a)], &[]).await;
+    fixture.snapshot(None).await;
+    let mut objects = Objects::new();
+    let b = objects.commit(2, &ROOT, &tree, "kept");
+    fixture.push(objects, &[("main", &b)], &[]).await;
+    let snapshot = fixture.snapshot(None).await;
+    let a_hex = hex::encode(&a);
+    let a_id = commit_id(&a);
+    let indexed = with_repo(&snapshot, move |repo| repo.index().has_id(&a_id).unwrap()).await;
+    assert!(indexed);
+    drop(snapshot);
+
+    let report = crate::server::prune::prune(fixture.store.storage.clone(), &Fixture::path(), false)
+        .await
+        .unwrap();
+    assert!(report.removed_objects > 0);
+
+    // This process picks up the prune; so does a new one.
+    let new_state = fixture.store.state(Limits::default()).await;
+    for registry in [&fixture.state.registry, &new_state.registry] {
+        let snapshot = registry.snapshot(&Fixture::path(), None).await.unwrap();
+        assert_eq!(snapshot.resolve("main").await.unwrap(), commit_id(&b));
+        assert!(matches!(
+            snapshot.resolve(&a_hex).await,
+            Err(ResolveError::NotFound(_))
+        ));
+        let a_id = commit_id(&a);
+        let indexed = with_repo(&snapshot, move |repo| repo.index().has_id(&a_id).unwrap()).await;
+        assert!(!indexed);
+    }
+}
+
+/// A signature header, as `git commit -S` writes it.
+const GPGSIG: &str = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEE\n -----END PGP SIGNATURE-----\n";
+
+/// Signed and merge commits read through the backend, and every object read the same through
+/// `ShelterBackend` and jj's `GitBackend`.
+#[tokio::test]
+async fn backend_reads_equal_jj_git_backend_reads() {
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let left_tree = objects.tree("a.txt", b"left\n");
+    let right_tree = objects.tree("b.txt", b"right\n");
+    let base_tree = objects.tree("a.txt", b"base\n");
+    let base = objects.commit(1, &ROOT, &left_tree, "base");
+    let left = objects.commit(2, &base, &left_tree, "left");
+    let right = objects.commit(3, &base, &right_tree, "right");
+    let merge = objects.commit_with(4, &[&left, &right], &right_tree, 1_700_000_100, "", "merge");
+    let signed = objects.commit_with(5, &[&merge], &right_tree, 1_700_000_200, GPGSIG, "signed");
+    // A conflicted commit, as jj writes it.
+    let pb_signature = pb::Signature {
+        name: "Alice".into(),
+        email: "alice@example.com".into(),
+        timestamp_millis: 1_700_000_300_000,
+        tz_offset_minutes: 60,
+    };
+    let conflict = pb::Commit {
+        parents: vec![signed.clone()],
+        root_tree: vec![left_tree.clone(), base_tree, right_tree.clone()],
+        conflict_labels: vec!["left".into(), "base".into(), "right".into()],
+        change_id: Bytes::from(vec![6; 16]),
+        description: "conflict\n".into(),
+        author: Some(pb_signature.clone()),
+        committer: Some(pb_signature),
+        ..Default::default()
+    };
+    let first = git::decode_tree(&tree_payload("a.txt", b"left\n"), 20).unwrap();
+    let encoded = git::encode_commit(&conflict, &fixture_format(), Some(&first)).unwrap();
+    for (kind, payload) in &encoded.extra_objects {
+        if !payload.is_empty() {
+            objects.raw(*kind, payload);
+        }
+    }
+    let conflicted = objects.raw(ObjectKind::Commit, &encoded.payload);
+    let written = objects.written.clone();
+    fixture.push(objects, &[("main", &conflicted)], &[]).await;
+
+    let snapshot = fixture.snapshot(None).await;
+    let info = snapshot.commit(&commit_id(&merge)).await.unwrap();
+    assert_eq!(info.parents, [commit_id(&left), commit_id(&right)]);
+    assert!(matches!(
+        snapshot.resolve(&format!("{}-", hex::encode(&merge))).await,
+        Err(ResolveError::TooMany(_))
+    ));
+    let info = snapshot.commit(&commit_id(&signed)).await.unwrap();
+    assert!(info.signed);
+    let page = snapshot.evaluate("::main", 0, 10).await.unwrap();
+    assert!(page.items.iter().any(|info| info.signed));
+
+    let signed_payload = written
+        .iter()
+        .find(|(kind, payload)| {
+            *kind == ObjectKind::Commit && git::object_id(*kind, payload, 20).unwrap() == signed
+        })
+        .unwrap()
+        .1
+        .clone();
+    let expected_sig = git::commit_signature(&signed_payload).unwrap().unwrap();
+    let git_dir = tempfile::tempdir().unwrap();
+    let git_path = git_dir.path().to_owned();
+    let ids = (base, left, right, merge, signed, conflicted);
+    with_repo(&snapshot, move |repo| {
+        let settings = jj_repo::settings().unwrap();
+        let git_backend = jj_lib::git_backend::GitBackend::init_internal(
+            &settings,
+            &git_path,
+            gix::hash::Kind::Sha1,
+        )
+        .unwrap();
+        use gix::objs::Write as _;
+        let git_repo = git_backend.git_repo();
+        for (kind, payload) in &written {
+            let kind = match kind {
+                ObjectKind::Commit => gix::object::Kind::Commit,
+                ObjectKind::Tree => gix::object::Kind::Tree,
+                ObjectKind::File | ObjectKind::Symlink => gix::object::Kind::Blob,
+            };
+            git_repo.write_buf(kind, payload).unwrap();
+        }
+        let shelter = repo.store().backend();
+        futures::executor::block_on(async {
+            let (base, left, right, merge, signed, conflicted) = ids;
+            for id in [&base, &left, &right, &merge, &signed, &conflicted] {
+                let id = commit_id(id);
+                let ours = shelter.read_commit(&id).await.unwrap();
+                let theirs = git_backend.read_commit(&id).await.unwrap();
+                assert_eq!(ours, theirs, "commit {}", id.hex());
+                for tree in ours.root_tree.iter() {
+                    let root = RepoPath::root();
+                    assert_eq!(
+                        shelter.read_tree(root, tree).await.unwrap(),
+                        git_backend.read_tree(root, tree).await.unwrap()
+                    );
+                }
+            }
+            let sig = shelter
+                .read_commit(&commit_id(&signed))
+                .await
+                .unwrap()
+                .secure_sig
+                .unwrap();
+            assert_eq!((sig.data, sig.sig), expected_sig);
+            let merge = shelter.read_commit(&commit_id(&merge)).await.unwrap();
+            assert_eq!(merge.parents, [commit_id(&left), commit_id(&right)]);
+            let conflicted = shelter.read_commit(&commit_id(&conflicted)).await.unwrap();
+            assert_eq!(conflicted.root_tree.num_sides(), 2);
+        });
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn trunk_falls_back_to_root_and_takes_the_latest_term() {
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree("a.txt", b"a\n");
+    let older = objects.commit_with(1, &[], &tree, 1_700_000_100, "", "older");
+    let newer = objects.commit_with(2, &[], &tree, 1_700_000_200, "", "newer");
+    fixture
+        .push(objects, &[("other", &older), ("next", &newer)], &[("v1", &older)])
+        .await;
+    let snapshot = fixture.snapshot(None).await;
+    // No `main`: trunk() is the root commit, like jj's.
+    let root = CommitId::from_bytes(&ROOT);
+    assert_eq!(snapshot.resolve("trunk()").await.unwrap(), root);
+    // Tags are immutable heads; `next` is mutable.
+    let mutable = snapshot.evaluate("mutable()", 0, 10).await.unwrap();
+    let ids: Vec<CommitId> = mutable.items.iter().map(|info| info.id.clone()).collect();
+    assert_eq!(ids, [commit_id(&newer)]);
+    assert_eq!(
+        snapshot.resolve("immutable_heads() ~ root()").await.unwrap(),
+        commit_id(&older)
+    );
+    assert_eq!(snapshot.evaluate("visible()", 0, 10).await.unwrap().items.len(), 3);
+    assert!(snapshot.evaluate("mine()", 0, 10).await.unwrap().items.is_empty());
+
+    // A conflicted `main`: trunk() is its latest added term.
+    fixture
+        .set_conflicted_bookmark("main", vec![older.clone(), Bytes::new(), newer.clone()])
+        .await;
+    let snapshot = fixture.snapshot(None).await;
+    assert_eq!(snapshot.resolve("trunk()").await.unwrap(), commit_id(&newer));
+}
+
+/// Only added terms of a conflicted ref are visible; every stored commit is known, as hidden if
+/// no ref reaches it, whatever reads came before.
+#[tokio::test]
+async fn removed_terms_and_unreferenced_commits_are_hidden() {
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree("a.txt", b"a\n");
+    let base = objects.commit(1, &ROOT, &tree, "base");
+    let left = objects.commit(2, &ROOT, &tree, "left");
+    let right = objects.commit(3, &ROOT, &tree, "right");
+    let dropped = objects.commit(4, &ROOT, &tree, "dropped");
+    // Before any read, `tmp` points at `dropped`, then moves away.
+    fixture.push(objects, &[("tmp", &dropped)], &[]).await;
+    fixture.push(Objects::new(), &[("tmp", &left)], &[]).await;
+    // `base` is only a removed term of `main`.
+    fixture
+        .set_conflicted_bookmark("main", vec![left.clone(), base.clone(), right.clone()])
+        .await;
+
+    let snapshot = fixture.snapshot(None).await;
+    let page = snapshot.evaluate("all()", 0, 10).await.unwrap();
+    let mut ids: Vec<CommitId> = page.items.iter().map(|info| info.id.clone()).collect();
+    ids.sort();
+    let mut expected = vec![commit_id(&left), commit_id(&right), CommitId::from_bytes(&ROOT)];
+    expected.sort();
+    assert_eq!(ids, expected);
+    // Hidden but known.
+    assert_eq!(snapshot.resolve(&hex::encode(&base)).await.unwrap(), commit_id(&base));
+    assert_eq!(snapshot.resolve(&hex::encode(&dropped)).await.unwrap(), commit_id(&dropped));
+}
+
+#[tokio::test]
+async fn unknown_commits_and_pruned_operations_are_not_found() {
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree("a.txt", b"a\n");
+    let a = objects.commit(1, &ROOT, &tree, "dropped");
+    let first = fixture.push(objects, &[("main", &a)], &[]).await;
+    let mut objects = Objects::new();
+    let b = objects.commit(2, &ROOT, &tree, "kept");
+    fixture.push(objects, &[("main", &b)], &[]).await;
+
+    let snapshot = fixture.snapshot(None).await;
+    let err = snapshot.commit(&CommitId::new(vec![0xab; 20])).await.unwrap_err();
+    assert_eq!((err.status, err.code), (StatusCode::NOT_FOUND, "object_not_found"));
+    let err = ApiError::from(snapshot.resolve("nope").await.unwrap_err());
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
+    drop(snapshot);
+
+    crate::server::prune::prune(fixture.store.storage.clone(), &Fixture::path(), false)
+        .await
+        .unwrap();
+    let err = fixture
+        .state
+        .registry
+        .snapshot(&Fixture::path(), Some(first))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!((err.status, err.code), (StatusCode::NOT_FOUND, "operation_not_found"));
+}
+
+/// Sets a flag when dropped, at the end of a job.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn timed_out_and_abandoned_jobs_stop_and_free_their_permits() {
+    let limits = Limits {
+        revset_timeout: Duration::ZERO,
+        ..Limits::default()
+    };
+    let fixture = Fixture::with_limits(limits.clone()).await;
+    let mut objects = Objects::new();
+    let tree = objects.tree("a.txt", b"a\n");
+    let a = objects.commit(1, &ROOT, &tree, "a");
+    fixture.push(objects, &[("main", &a)], &[]).await;
+    let snapshot = fixture.snapshot(None).await;
+    let project = fixture.project().await;
+    let permits = |project: &Project| {
+        (
+            project.caches().jj_jobs.available_permits(),
+            project.jj.jobs().available_permits(),
+        )
+    };
+    let all = (limits.jj_jobs, limits.jj_project_jobs);
+
+    let err = snapshot.resolve("description(a)").await.unwrap_err();
+    assert!(matches!(err, ResolveError::Timeout), "{err:?}");
+    assert_eq!(ApiError::from(err).status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(matches!(
+        snapshot.evaluate("::main", 0, 10).await,
+        Err(ResolveError::Timeout)
+    ));
+    assert_eq!(permits(&project), all);
+
+    // A timed-out job stops before the call settles.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let flag = stopped.clone();
+    let result: Result<(), ApiError> =
+        job::run(&project, Some(Duration::from_millis(50)), move || {
+            let _stopped = SetOnDrop(flag);
+            loop {
+                job::check().map_err(|_| ApiError::from(JobError::TimedOut))?;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .await;
+    assert_eq!(result.unwrap_err().code, "timeout");
+    assert!(stopped.load(Ordering::SeqCst));
+    assert_eq!(permits(&project), all);
+
+    // An abandoned job is cancelled; it keeps its permits until it stops.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicUsize::new(0));
+    let (flag, count, running) = (stopped.clone(), started.clone(), project.clone());
+    let task = tokio::spawn(async move {
+        job::run(&running, None, move || -> Result<(), ApiError> {
+            let _stopped = SetOnDrop(flag);
+            count.fetch_add(1, Ordering::SeqCst);
+            loop {
+                job::check().map_err(|_| ApiError::from(JobError::TimedOut))?;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .await
+    });
+    while started.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(permits(&project), (all.0 - 1, all.1 - 1));
+    task.abort();
+    for _ in 0..1000 {
+        if stopped.load(Ordering::SeqCst) && permits(&project) == all {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(stopped.load(Ordering::SeqCst));
+    assert_eq!(permits(&project), all);
+}
+
+#[tokio::test]
+async fn scratch_writes_stay_within_one_budget_and_end_with_the_job() {
+    let limits = Limits {
+        jj_scratch_bytes: 1000,
+        ..Limits::default()
+    };
+    let fixture = Fixture::with_limits(limits).await;
+    let mut objects = Objects::new();
+    let tree = objects.tree("a.txt", b"a\n");
+    let a = objects.commit(1, &ROOT, &tree, "a");
+    fixture.push(objects, &[("main", &a)], &[]).await;
+    let snapshot = fixture.snapshot(None).await;
+    let project = fixture.project().await;
+    let budget = project.caches().scratch.clone();
+
+    let inside = budget.clone();
+    with_repo(&snapshot, move |repo| {
+        futures::executor::block_on(async {
+            let backend = repo.store().backend();
+            let root = RepoPath::root();
+            let mut first: &[u8] = &[b'x'; 600];
+            let id = backend.write_file(root, &mut first).await.unwrap();
+            assert_eq!(inside.used(), 600);
+            // Writing it again costs nothing.
+            let mut again: &[u8] = &[b'x'; 600];
+            assert_eq!(backend.write_file(root, &mut again).await.unwrap(), id);
+            let mut second: &[u8] = &[b'y'; 600];
+            let err = backend.write_file(root, &mut second).await.unwrap_err();
+            assert!(
+                jj_repo::error_chain(&err).contains("scratch budget"),
+                "{}",
+                jj_repo::error_chain(&err)
+            );
+            // Nothing was evicted.
+            let mut read = Vec::new();
+            backend
+                .read_file(root, &id)
+                .await
+                .unwrap()
+                .read_to_end(&mut read)
+                .await
+                .unwrap();
+            assert_eq!(read.len(), 600);
+        })
+    })
+    .await;
+    assert_eq!(budget.used(), 0);
+
+    // Writes outside a job have no session.
+    let backend = ShelterBackend::new(&project);
+    let err = tokio::task::spawn_blocking(move || {
+        futures::executor::block_on(async {
+            let mut content: &[u8] = b"outside\n";
+            backend.write_file(RepoPath::root(), &mut content).await
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(jj_repo::error_chain(&err).contains("inside a job"));
+    assert_eq!(budget.used(), 0);
+}

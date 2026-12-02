@@ -5,7 +5,7 @@ A hosting service built for [Jujutsu (jj)](https://jj-vcs.dev), with its own syn
 | Path | Package | Binary |
 | --- | --- | --- |
 | `.` (`src/`) | `shelter-server`: the Treat application that serves the protocol from a directory or an S3 bucket | `shelter-server` |
-| `crates/shelter-proto` | `shelter-proto`: wire types, Git object decoding, pack format, shared planner | — |
+| `crates/shelter-proto` | `shelter-proto`: wire types, Git object encoding and decoding, pack format, shared planner | — |
 | `crates/shelter-cli` | `shelter-cli`: jj-cli 0.44 with the Shelter commands | `shl` |
 
 ## Set up a computer
@@ -77,6 +77,8 @@ The live table `projects` mirrors the records for the home page, which keeps it 
 
 SQLite allows one serving process per data directory. Several server processes sharing one store need Treat's Postgres stores, which Shelter does not use yet.
 
+Each project also has a jj repository in `<data>/jj/<project id>/`, a cache of derived data for project reads: jj's operation log mirroring the server's operations (each one when a read first needs it), and jj's commit index. Commits, trees, and files stay in the packs. The cache stays on the local disk with S3 storage too; deleting it loses nothing, since the next read rebuilds it. When an operation dropped commits the cache still lists (`prune`), the next read clears and rebuilds it; compaction drops no commits and leaves it alone. After restoring the database or the packs from an older backup, delete `<data>/jj`: the cache maps operation numbers to the views it mirrored, and a restored store reuses those numbers.
+
 ## Using the CLI
 
 A server hosts **projects**, addressed by path (`owner[/group…]/name`). On your computer, each one is an ordinary jj repository with a Shelter remote. `shl` is a complete jj 0.44 plus the Shelter commands, so a separate `jj` binary on the same repositories must be 0.44 as well.
@@ -136,7 +138,7 @@ Shallow clones and fetches (`--depth`, `--unshallow`) work; `--shallow-since`, `
 - `src/routes/[...rest]`: the project pages, `/{path}` (the overview) and `/{path}/-/{section}[/…]`. The layout reads the header through `$/projects` (`projectHeader`) and wraps the sections in the project shell, so the shell stays mounted while the section changes. A project URL that names no section gets `[...rest]/not-found.tsx` inside the project shell. Keep `loading.tsx` out of `src/routes`: a loading boundary there remounts this layout on each section change.
 - `src/components/shell`: the app shell: the site and project headers at phone, `md` and `xl` widths, the section nav with its sliding pill, the Clone, •••, and account menus, the ☰ sheets of phones, and the ⌘K command palette. The account controls show the signed-in viewer of `$/viewer`.
 - `src/components/project-list.tsx`: the project list of the home page, from the `allProjects` read of the page render.
-- `src/server/api.rs`: the protocol's HTTP layer, which the native method files call, and `protobuf_errors`, the layer that gives each `/api` error its protobuf body and serves protobuf bodies as pretty-printed JSON in `text/plain` to requests that accept `text/html`, so API routes open in a browser.
+- `src/server/api.rs`: the protocol's HTTP layer, which the native method files call, and `protobuf_errors`, the layer that gives each `/api/shelter` error its protobuf body and serves protobuf bodies as pretty-printed JSON in `text/plain` to requests that accept `text/html`, so API routes open in a browser.
 - `src/server/overview.rs`: the server facts of the home page.
 - `src/server/projects.rs`: the live table `projects`, its scope resolver, the server function the home page reads it with, and `project_header`, the project, its open issue and proposal counts, and whether the viewer maintains it.
 - `src/server/viewer.rs`: `shell_viewer`, the signed-in user of the app shell and the counts of their open proposals and assigned issues.
@@ -144,4 +146,5 @@ Shallow clones and fetches (`--depth`, `--unshallow`) work; `--shallow-since`, `
 - `src/server/{project,ingest,pack_file,push,fetch,graph,cache}.rs`: the per-project index and commit graph, pack uploads, push, and fetch.
 - `src/server/git_http.rs`, `git_pack.rs`: read-only Git Smart HTTP, and the Git packs it sends.
 - `src/server/prune.rs`: the `prune` command.
-- `src/tests`: API, conformance, prune and release, and live table tests on a temporary store.
+- `src/server/repo/`: project reads with jj's semantics (no `mod.rs`: `treat::modules!()` makes each directory under `src/server` a module of its files). `backend.rs` is `ShelterBackend`, jj's commit backend over a project; `job.rs` runs jj work on blocking threads within process and project limits, with deadlines, cancellation, and a scratch session for the objects jj writes; `jj_repo.rs` the per-project jj repository in `<data>/jj` and the mirroring of operations; `snapshot.rs` `Registry::snapshot` and `Snapshot`, which resolves revisions and evaluates revsets at one operation.
+- `src/tests`: API, conformance, prune and release, project read, and live table tests on a temporary store.

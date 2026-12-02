@@ -1,0 +1,456 @@
+//! [`Snapshot`]: reads of a project at one operation, with jj's semantics.
+//!
+//! A snapshot pins one Shelter operation, so every query of a request sees one view. Revisions
+//! use jj's revset language and symbol resolution (bookmarks, tags, commit and change ID
+//! prefixes). `trunk()` is the project's default bookmark (the root commit when it does not
+//! exist), and jj-cli's aliases that make sense without a working copy are defined
+//! ([`RevsetContext::new`]). Shortest unique prefixes are computed within the visible commits,
+//! which revisions resolve against first, as jj's `revsets.short-prefixes` does.
+//!
+//! Visibility is the view's heads, as in jj. Every commit the project stores is known to jj
+//! (see [`jj_repo`]), so a commit that no ref of the operation reaches is a hidden commit: a full
+//! or unambiguous commit ID resolves to it, revsets like `all()` leave it out. This holds for
+//! commits of later operations too: at an older operation (`at_op`), a commit pushed afterwards
+//! is known but hidden, where jj's `--at-op` would not know it.
+//!
+//! Each query runs as a [job](super::job). Revset queries stop after
+//! [`Limits::revset_timeout`](crate::server::project::Limits::revset_timeout).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures::StreamExt as _;
+use jj_lib::backend::ChangeId;
+use jj_lib::backend::CommitId;
+use jj_lib::backend::Signature;
+use jj_lib::fileset::FilesetAliasesMap;
+use jj_lib::id_prefix::IdPrefixContext;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store::RefTarget;
+use jj_lib::repo::ReadonlyRepo;
+use jj_lib::repo::Repo as _;
+use jj_lib::revset;
+use jj_lib::revset::ResolvedRevsetExpression;
+use jj_lib::revset::RevsetAliasesMap;
+use jj_lib::revset::RevsetDiagnostics;
+use jj_lib::revset::RevsetEvaluationError;
+use jj_lib::revset::RevsetExtensions;
+use jj_lib::revset::RevsetParseContext;
+use jj_lib::revset::RevsetResolutionError;
+use jj_lib::revset::SymbolResolver;
+use jj_lib::revset::UserRevsetExpression;
+
+use crate::server::error::ApiError;
+use crate::server::error::ApiResult;
+use crate::server::project::Project;
+use crate::server::project::Registry;
+use crate::server::repo::jj_repo;
+use crate::server::repo::jj_repo::JjRepo;
+use crate::server::repo::jj_repo::USER_EMAIL;
+use crate::server::repo::jj_repo::backend_err;
+use crate::server::repo::jj_repo::error_chain;
+use crate::server::repo::jj_repo::jj_err;
+use crate::server::repo::job;
+use crate::server::repo::job::JobError;
+use crate::server::storage::ProjectPath;
+
+/// Revset aliases, extensions and the ID prefix index of one jj repository.
+pub struct RevsetContext {
+    aliases: RevsetAliasesMap,
+    extensions: Arc<RevsetExtensions>,
+    id_prefix: IdPrefixContext,
+}
+
+impl RevsetContext {
+    /// Defines `trunk()` as the bookmark `default_bookmark`, or the root commit if it does not
+    /// exist, like jj-cli's `trunk()`, and jj-cli 0.44's default aliases that need no working
+    /// copy or remotes: `builtin_immutable_heads()` (without remote bookmarks, which the server
+    /// has none of), `immutable_heads()`, `immutable()`, `mutable()`, `visible()`, `hidden()`.
+    pub fn new(default_bookmark: &str) -> Self {
+        let trunk = format!(
+            "latest(bookmarks(exact:{}) | root())",
+            revset::format_string(default_bookmark)
+        );
+        let mut aliases = RevsetAliasesMap::new();
+        for (declaration, definition) in [
+            ("trunk()", trunk.as_str()),
+            ("builtin_immutable_heads()", "trunk() | tags()"),
+            ("immutable_heads()", "builtin_immutable_heads()"),
+            ("immutable()", "::(immutable_heads() | root())"),
+            ("mutable()", "~immutable()"),
+            ("visible()", "::visible_heads()"),
+            ("hidden()", "~visible()"),
+        ] {
+            aliases
+                .insert(declaration, definition, None)
+                .expect("the alias declarations are valid");
+        }
+        let extensions = Arc::new(RevsetExtensions::new());
+        let id_prefix = IdPrefixContext::new(extensions.clone())
+            .disambiguate_within(UserRevsetExpression::all());
+        Self {
+            aliases,
+            extensions,
+            id_prefix,
+        }
+    }
+}
+
+/// Why a revision or revset could not be resolved.
+#[derive(Debug, thiserror::Error)]
+pub enum ResolveError {
+    /// The revset is not valid syntax, or names an unknown function.
+    #[error("invalid revset: {0}")]
+    Parse(String),
+    /// The revset is valid but cannot be evaluated, like `exactly(x, 1)` of two commits.
+    #[error("{0}")]
+    Evaluation(String),
+    /// A symbol names nothing, or the revset is empty where one commit is needed.
+    #[error("revision {0} not found")]
+    NotFound(String),
+    /// A commit or change ID prefix matches more than one commit or change.
+    #[error("ID prefix {0} is ambiguous")]
+    Ambiguous(String),
+    /// A change ID names more than one visible commit.
+    #[error("change {symbol} is divergent")]
+    Divergent {
+        symbol: String,
+        commits: Vec<CommitId>,
+    },
+    /// A bookmark or tag has a conflicted target.
+    #[error("{kind} {name} is conflicted")]
+    ConflictedRef {
+        kind: &'static str,
+        name: String,
+        targets: Vec<CommitId>,
+    },
+    /// The revset yields more than one commit where one is needed.
+    #[error("revset {0} resolves to more than one commit")]
+    TooMany(String),
+    /// The query ran longer than [`Limits::revset_timeout`](crate::server::project::Limits).
+    #[error("the revset query timed out")]
+    Timeout,
+    #[error(transparent)]
+    Internal(#[from] ApiError),
+}
+
+impl From<RevsetResolutionError> for ResolveError {
+    fn from(err: RevsetResolutionError) -> Self {
+        match err {
+            RevsetResolutionError::NoSuchRevision { name, .. } => Self::NotFound(name),
+            RevsetResolutionError::EmptyString => Self::NotFound(String::new()),
+            RevsetResolutionError::WorkspaceMissingWorkingCopy { name } => {
+                Self::NotFound(format!("{}@", name.as_symbol()))
+            }
+            RevsetResolutionError::AmbiguousCommitIdPrefix(prefix)
+            | RevsetResolutionError::AmbiguousChangeIdPrefix(prefix) => Self::Ambiguous(prefix),
+            RevsetResolutionError::DivergentChangeId {
+                symbol,
+                visible_targets,
+            } => Self::Divergent {
+                symbol,
+                commits: visible_targets.into_iter().map(|(_, id)| id).collect(),
+            },
+            RevsetResolutionError::ConflictedRef {
+                kind,
+                symbol,
+                targets,
+            } => Self::ConflictedRef {
+                kind,
+                name: symbol,
+                targets,
+            },
+            err @ (RevsetResolutionError::Backend(_) | RevsetResolutionError::Other(_)) => {
+                Self::Internal(jj_err(err))
+            }
+        }
+    }
+}
+
+impl From<RevsetEvaluationError> for ResolveError {
+    fn from(err: RevsetEvaluationError) -> Self {
+        match err {
+            // jj reports revsets it cannot evaluate this way; backend failures come as `Backend`.
+            RevsetEvaluationError::Other(err) => Self::Evaluation(error_chain(err.as_ref())),
+            RevsetEvaluationError::Backend(err) => Self::Internal(backend_err(err)),
+        }
+    }
+}
+
+impl From<JobError> for ResolveError {
+    fn from(err: JobError) -> Self {
+        match err {
+            JobError::TimedOut => Self::Timeout,
+            err @ JobError::Failed(_) => Self::Internal(err.into()),
+        }
+    }
+}
+
+impl From<ResolveError> for ApiError {
+    fn from(err: ResolveError) -> Self {
+        let message = err.to_string();
+        match err {
+            ResolveError::Parse(_) => ApiError::bad_request("bad_revset", message),
+            ResolveError::Evaluation(_) => ApiError::bad_request("bad_revset", message),
+            ResolveError::NotFound(_) => ApiError::not_found("revision_not_found", message),
+            ResolveError::Ambiguous(_) => ApiError::bad_request("ambiguous_revision", message),
+            ResolveError::Divergent { .. } => ApiError::conflict("divergent_change", message),
+            ResolveError::ConflictedRef { .. } => ApiError::conflict("conflicted_ref", message),
+            ResolveError::TooMany(_) => ApiError::bad_request("too_many_revisions", message),
+            ResolveError::Timeout => JobError::TimedOut.into(),
+            ResolveError::Internal(err) => err,
+        }
+    }
+}
+
+/// A bookmark or tag; a conflicted target is kept as a merge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedRef {
+    pub name: String,
+    pub target: RefTarget,
+}
+
+impl NamedRef {
+    pub fn is_conflicted(&self) -> bool {
+        self.target.has_conflict()
+    }
+}
+
+/// The bookmarks and tags of a snapshot, sorted by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refs {
+    pub bookmarks: Vec<NamedRef>,
+    pub tags: Vec<NamedRef>,
+}
+
+/// One page of a revset, in jj's order (children before parents).
+#[derive(Clone, Debug)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    /// The revset has more commits after the page.
+    pub more: bool,
+}
+
+/// A commit with the shortest unique prefixes of its IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitInfo {
+    pub id: CommitId,
+    pub change_id: ChangeId,
+    /// Hex digits of the commit ID that identify it.
+    pub commit_prefix_len: usize,
+    /// Reverse-hex digits of the change ID that identify it.
+    pub change_prefix_len: usize,
+    pub parents: Vec<CommitId>,
+    pub description: String,
+    pub author: Signature,
+    pub committer: Signature,
+    /// The root tree is a conflict.
+    pub conflicted: bool,
+    /// The change has more than one visible commit.
+    pub divergent: bool,
+    /// The raw commit carries a signature (not verified).
+    pub signed: bool,
+}
+
+/// Reads of a project at one operation.
+pub struct Snapshot {
+    project: Arc<Project>,
+    repo: Arc<JjRepo>,
+}
+
+impl Registry {
+    /// A snapshot of the project at `path`. `at_op: None` is the current operation. Older
+    /// operations are internal-only for now; one whose commits were pruned is
+    /// `operation_not_found`.
+    pub async fn snapshot(&self, path: &ProjectPath, at_op: Option<u64>) -> ApiResult<Snapshot> {
+        let project = self.get(path).await?;
+        project.refresh().await?;
+        let current = project.current_op();
+        let op = match at_op {
+            None => current,
+            Some(seq) if seq == current.seq => current,
+            Some(seq) => Arc::new(project.read_op(seq).await?.ok_or_else(|| {
+                ApiError::not_found(
+                    "operation_not_found",
+                    format!("project {path} has no operation {seq}"),
+                )
+            })?),
+        };
+        let view = op.view.clone().unwrap_or_default();
+        let repo = jj_repo::repo_at(&project, op.seq, &view).await?;
+        Ok(Snapshot { project, repo })
+    }
+}
+
+impl Snapshot {
+    pub fn op_seq(&self) -> u64 {
+        self.repo.op_seq
+    }
+
+    /// The jj repository, for code that needs jj directly. Use it through
+    /// [`Snapshot::with_repo`]: jj's store waits for the backend on the calling thread.
+    pub fn repo(&self) -> &Arc<ReadonlyRepo> {
+        &self.repo.repo
+    }
+
+    /// Runs `body` on the repository as a job without a deadline: on a blocking thread, with a
+    /// scratch session for the objects jj writes.
+    pub async fn with_repo<T: Send + 'static>(
+        &self,
+        body: impl FnOnce(&Arc<ReadonlyRepo>) -> T + Send + 'static,
+    ) -> ApiResult<T> {
+        let repo = self.repo.repo.clone();
+        job::run(&self.project, None, move || Ok(body(&repo))).await
+    }
+
+    pub fn refs(&self) -> Refs {
+        let view = self.repo.repo.view();
+        let named = |(name, target): (&jj_lib::ref_name::RefName, &RefTarget)| NamedRef {
+            name: name.as_str().to_owned(),
+            target: target.clone(),
+        };
+        Refs {
+            bookmarks: view.local_bookmarks().map(named).collect(),
+            tags: view.local_tags().map(named).collect(),
+        }
+    }
+
+    fn timeout(&self) -> Duration {
+        self.project.limits().revset_timeout
+    }
+
+    /// The one commit of the revset `rev`.
+    pub async fn resolve(&self, rev: &str) -> Result<CommitId, ResolveError> {
+        let repo = self.repo.clone();
+        let rev = rev.to_owned();
+        job::run(&self.project, Some(self.timeout()), move || {
+            let revset = parse(&repo, &rev)?.evaluate(repo.repo.as_ref())?;
+            futures::executor::block_on(async {
+                let mut stream = revset.stream();
+                let mut found = None;
+                while let Some(id) = stream.next().await {
+                    job::check().map_err(|_| ResolveError::Timeout)?;
+                    if found.replace(id?).is_some() {
+                        return Err(ResolveError::TooMany(rev));
+                    }
+                }
+                found.ok_or(ResolveError::NotFound(rev))
+            })
+        })
+        .await
+    }
+
+    /// The `limit` commits of `revset` after the first `offset`, in jj's order. `limit` is at
+    /// most [`Limits::revset_page_rows`]. Skipped commits count against the deadline but are not
+    /// read.
+    ///
+    /// [`Limits::revset_page_rows`]: crate::server::project::Limits::revset_page_rows
+    pub async fn evaluate(
+        &self,
+        revset: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Page<CommitInfo>, ResolveError> {
+        let limit = limit.min(self.project.limits().revset_page_rows);
+        let project = self.project.clone();
+        let repo = self.repo.clone();
+        let revset = revset.to_owned();
+        job::run(&self.project, Some(self.timeout()), move || {
+            let evaluated = parse(&repo, &revset)?.evaluate(repo.repo.as_ref())?;
+            futures::executor::block_on(async {
+                let mut stream = evaluated.stream();
+                let mut skipped = 0;
+                let mut ids = Vec::new();
+                let mut more = false;
+                while let Some(id) = stream.next().await {
+                    job::check().map_err(|_| ResolveError::Timeout)?;
+                    let id = id?;
+                    if skipped < offset {
+                        skipped += 1;
+                        continue;
+                    }
+                    if ids.len() == limit {
+                        more = true;
+                        break;
+                    }
+                    ids.push(id);
+                }
+                let raw: Vec<Bytes> = ids
+                    .iter()
+                    .map(|id| Bytes::copy_from_slice(id.as_bytes()))
+                    .collect();
+                job::prefetch_signatures(&project, &raw).await?;
+                let mut items = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    items.push(commit_info(&repo, id).await?);
+                }
+                Ok(Page { items, more })
+            })
+        })
+        .await
+    }
+
+    /// A commit, visible or not, with its shortest unique prefixes. An unknown commit is
+    /// `object_not_found`.
+    pub async fn commit(&self, id: &CommitId) -> ApiResult<CommitInfo> {
+        let repo = self.repo.clone();
+        let id = id.clone();
+        job::run(&self.project, None, move || {
+            futures::executor::block_on(commit_info(&repo, &id))
+        })
+        .await
+    }
+}
+
+/// Parses `text` and resolves its symbols in `repo`.
+fn parse(repo: &JjRepo, text: &str) -> Result<Arc<ResolvedRevsetExpression>, ResolveError> {
+    let context = &repo.revsets;
+    let fileset_aliases = FilesetAliasesMap::new();
+    let parse_context = RevsetParseContext {
+        aliases_map: &context.aliases,
+        local_variables: HashMap::new(),
+        user_email: USER_EMAIL,
+        date_pattern_context: chrono::Utc::now().fixed_offset().into(),
+        default_ignored_remote: None,
+        fileset_aliases_map: &fileset_aliases,
+        extensions: &context.extensions,
+        workspace: None,
+    };
+    let mut diagnostics = RevsetDiagnostics::new();
+    let expression = revset::parse(&mut diagnostics, text, &parse_context)
+        .map_err(|err| ResolveError::Parse(error_chain(&err)))?;
+    let resolver = SymbolResolver::new(repo.repo.as_ref(), context.extensions.symbol_resolvers())
+        .with_id_prefix_context(&context.id_prefix);
+    Ok(expression.resolve_user_expression(repo.repo.as_ref(), &resolver)?)
+}
+
+async fn commit_info(repo: &JjRepo, id: &CommitId) -> ApiResult<CommitInfo> {
+    let jj = repo.repo.as_ref();
+    let commit = jj.store().get_commit_async(id).await.map_err(backend_err)?;
+    let prefixes = repo.revsets.id_prefix.populate(jj).map_err(jj_err)?;
+    let commit_prefix_len = prefixes
+        .shortest_commit_prefix_len(jj, id)
+        .map_err(jj_err)?;
+    let change_prefix_len = prefixes
+        .shortest_change_prefix_len(jj, commit.change_id())
+        .map_err(jj_err)?;
+    let divergent = jj
+        .resolve_change_id(commit.change_id())
+        .map_err(jj_err)?
+        .is_some_and(|targets| targets.is_divergent());
+    Ok(CommitInfo {
+        id: id.clone(),
+        change_id: commit.change_id().clone(),
+        commit_prefix_len,
+        change_prefix_len,
+        parents: commit.parent_ids().to_vec(),
+        description: commit.description().to_owned(),
+        author: commit.author().clone(),
+        committer: commit.committer().clone(),
+        conflicted: commit.has_conflict(),
+        divergent,
+        signed: commit.is_signed(),
+    })
+}
