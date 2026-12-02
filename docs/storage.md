@@ -1,0 +1,239 @@
+# Server storage design
+
+`shelter-server` keeps its records in SQLite (`<data>/shelter.db`) and the
+bytes of every project, its pack files and clone snapshots, as Treat Assets in
+a directory (`<data>/assets`) or an S3 bucket. This document describes how
+a project is stored and served. The record formats are defined in
+[`storage.proto`](../crates/shelter-proto/proto/shelter/v1/storage.proto).
+Implementation: [`storage.rs`](../src/server/storage.rs),
+[`project.rs`](../src/server/project.rs),
+[`ingest.rs`](../src/server/ingest.rs),
+[`pack_file.rs`](../src/server/pack_file.rs) and
+[`prune.rs`](../src/server/prune.rs).
+
+## Records
+
+```text
+shelter_projects     project_id → path, ProjectConfig
+shelter_operations   (project_id, seq) → StoredOperation, inserted once
+shelter_packs        the pack files of a project, and when each may be released
+shelter_clones       cached full-clone responses and the view each one answers
+Assets               pack files and clone snapshots, one namespace per project
+```
+
+* Storage is keyed by the project's 16-byte random `project_id`, not by its
+  path, so a move changes one row and a delete removes the project's rows in
+  one transaction.
+* `ProjectConfig` holds the storage version (2), the object format, the
+  default bookmark and description, the creation time and the `project_id`
+  reported in `ProjectInfo`.
+* Each project has its own asset namespace, the hex of its `project_id`.
+* Listing projects reads `shelter_projects` in path order and never loads a
+  project.
+* The live table `projects` and the SeaORM entities mirror these records for
+  the web UI; see the [README](../README.md#storage) and
+  [agent-docs/database-schemas.md](../agent-docs/database-schemas.md).
+
+## The operation log
+
+The state of a project is the **operation with the highest sequence
+number**. Each `StoredOperation` is self-contained:
+
+* `view`: all bookmarks and tags after the operation;
+* `packs`: the full list of live packs;
+* `changes` and `added_packs`: what changed relative to the previous
+  operation (for the audit log and for incremental reloads);
+* `timestamp_millis`, `description`, `client`.
+
+**Committing** a push means inserting `(project_id, seq + 1)`. Exactly one
+writer can create a given sequence number. A writer that loses the race
+reloads the new operation, re-validates its push against it, and tries
+again. The same transaction marks the packs the operation lists as
+published.
+
+**Refreshing.** When a newer operation only adds packs, the server loads the
+indexes of the added packs into its in-memory state. When the new
+operation's pack list drops packs, as after compaction or `prune`, it
+rebuilds that project's object index and commit graph from the new pack
+list.
+
+**Crash safety**: pack files are stored before the operation that publishes
+them. A crash at any point leaves either the old state, or the old state plus
+unpublished pack files, which are released later.
+
+## Pack files
+
+An uploaded pack is validated and re-framed into a **stored pack**
+([ingest.rs](../src/server/ingest.rs)):
+
+* every object gets one **full frame**, raw or zstd and never a delta.
+  Frames uploaded that way are kept byte for byte. Objects uploaded as
+  deltas are decompressed (which validation requires anyway) and
+  zstd-compressed once, here;
+* the uploaded **delta frame is kept next to the full frame** if it is
+  smaller, so fetches can forward it verbatim;
+* objects the project already has are dropped;
+* the pack ID is the SHA-256 of the whole pack file (below), so uploads are
+  idempotent and retries are free.
+
+Uploads that name earlier packs with `?base=` decode their deltas against
+those packs' objects. The stored pack still has a full frame for every
+object, so no stored pack depends on another.
+
+Each pack's `PackIndex` lists, for every object, the location of its full
+frame and optional delta frame, plus **every commit, decoded** into the
+internal model of
+[`objects.proto`](../crates/shelter-proto/proto/shelter/v1/objects.proto).
+The index and the pack are stored together as one **pack file**, one Asset
+whose ID is the pack ID, with the index first:
+
+```text
+file   = prefix index pack
+prefix = "SHSP" version:u8 reserved:u24 index_len:u64le    16 bytes, version = 1
+index  = PackIndex (protobuf)                               index_len bytes
+pack   = the stored pack (protocol/specification.md §3)
+```
+
+Frame offsets in the index are relative to the start of `pack`. Naming the
+file by the SHA-256 of all its bytes means the asset store needs no table
+from pack IDs to its own IDs, and a pack can never exist without its index.
+
+Loading a project reads only the indexes, never the pack data. Each index
+costs one ranged read of the file's first 64 KiB, plus a second one for the
+rest of an index that doesn't fit. The server builds:
+
+* an in-memory **object index**, `(kind, id) → (pack, offset, length, …)`;
+* an in-memory **commit graph** with generation numbers and change IDs, used
+  for fetch negotiation, predecessor hints and `has`.
+
+Reading one object is one ranged read and at most one decompression. There
+are never delta chains to follow. Packs of 32 MiB or less are cached whole,
+and adjacent frames are read together, so serving a fetch from S3 costs a
+handful of requests rather than one per object.
+
+### Compress once, copy on read
+
+All compression happens at **push** time. On every **read** path the
+server only copies bytes:
+
+| Request | Server work |
+| --- | --- |
+| fetch / clone | plan, then concatenate stored frames: the pusher's delta if the client has its base, the full frame otherwise |
+| repeated full clone | stream one cached snapshot (see [Clone cache](#clone-cache)) |
+| `GET …/-/objects/…` | one ranged read, sent as stored with `Content-Encoding: zstd` (or decompressed once for clients without zstd) |
+
+Read cost therefore depends on bytes served, not on history depth or how
+much delta work a request could trigger. The server never computes a delta,
+and nobody can make it do so by crafting `haves`.
+
+The price is storage. Every version of every object is kept compressed in
+full, where a delta-only store would keep most versions as small deltas.
+Storage cost is linear and predictable. CPU spent on reads under crawler or
+CI load is neither.
+
+### Clone cache
+
+A full clone (no `haves`, no filters) of an unchanged project always has
+the same answer, so it is built once and stored as a **content-addressed
+snapshot** Asset, recorded in `shelter_clones` with the view it answers.
+Shelter fetches and Git clones (`git-upload-pack`) keep separate snapshots.
+
+A full-clone `POST …/-/fetch` answers `303 See Other` to
+`…/-/clones/{snapshot hash}`. That is a plain `GET` of an immutable,
+content-addressed URL, so a CDN or caching proxy in front of the server can
+serve it forever. The server's work per clone drops to one lookup, or to
+nothing when the CDN answers.
+
+* The snapshot is keyed by the view's refs, so compaction doesn't
+  invalidate it.
+* Only one task builds a snapshot at a time. Concurrent cloners wait for it.
+* When the refs change, the old snapshot is retired and kept for a 10-minute
+  grace period so that clients redirected just before a push can still
+  download it.
+* Responses larger than `--clone-cache-mib` (default 256) are streamed
+  without caching.
+
+The cost of serving clones is therefore bounded by how often the project
+**changes**, not by how often it is cloned.
+
+## Compaction
+
+Every push adds a pack. Left alone, a busy project accumulates thousands
+of small packs, which means thousands of index reads on a cold start. The
+server compacts automatically. After a push, if a project has more than
+`--compact-min-packs` packs (default 32), a background task merges the
+smallest ones (each under 64 MiB, up to 512 MiB in total) into one pack by
+copying frames verbatim, full and delta. No decompression is needed. It then
+commits an operation with the new pack list and an unchanged view through
+the same insert-once log, so compaction is safe alongside concurrent pushes.
+
+## Prune
+
+`shelter-server prune <project-path>` (or `cargo run -- prune
+<project-path>`, which needs no Treat runtime) removes pushed content that no
+ref reaches any more, such as a secret pushed by mistake and then
+force-pushed away. It:
+
+1. reads the current operation and plans every commit reachable from its
+   bookmarks and tags;
+2. writes one new pack with those objects: their full frames, plus the
+   stored delta frames whose base is also kept;
+3. commits operation `seq + 1`: an unchanged view, `packs = [new pack]`,
+   description `prune`. On a lost race it starts over from the new
+   operation, up to 5 times;
+4. drops the project's clone snapshots;
+5. reports how many commits, objects and bytes it removed.
+
+If every object is reachable, prune writes nothing. `--dry-run` reports the
+counts without writing anything. A running server rebuilds the project's
+index when it sees the operation.
+
+**Caches.** Clone snapshots and object URLs are served as immutable. A CDN
+or caching proxy may keep serving pruned content from its cache. Purge the
+project's `…/-/clones/` and `…/-/objects/` URLs from the CDN after a
+prune.
+
+**Clients.** Clients that fetched the pruned commits keep them. A client
+whose remote-tracking refs pointed at pruned commits recovers on its own:
+its next push drops known targets the server no longer has (see
+§7.6.2 of the [specification](protocol/specification.md)).
+
+## Releasing storage
+
+Nothing needs a `gc` command. Each minute the server releases:
+
+| What | Released after | Measured from |
+| --- | --- | --- |
+| Uploads that no operation published (rejected, abandoned or pending pushes) | 24 hours | the last upload; covers the CLI's pending-pack reuse |
+| Packs the latest operation stopped listing (compaction, prune) | 10 minutes | the operation that dropped them; covers reads that started earlier |
+| Clone snapshots replaced by a newer view | 10 minutes | the replacement |
+
+The asset collection, which also runs each minute, then deletes the bytes of
+each Asset without a reference whose last upload is more than an hour old.
+Operations are tiny and never released: they form the project's audit log
+until the project is deleted.
+
+## Memory model
+
+| Component | Size | Bounded by |
+| --- | --- | --- |
+| Object index | ~150 bytes per object | active projects only (listing projects loads none) |
+| Commit graph | ~500 bytes + description per commit | active projects only |
+| Payload, tree and whole-pack caches | shared | `--cache-mib` (default 512) |
+
+A project is loaded on first use and **unloaded after 10 minutes without
+requests** (`--project-idle-secs`). Server memory therefore scales with the
+working set of active projects plus a fixed cache budget, not with the
+number of hosted projects. A project with a million objects needs
+roughly 150–250 MB while it is loaded.
+
+## jj repository cache
+
+Reads for Shelter's own features go through jj-lib (see
+[agent-docs/project-reads.md](../agent-docs/project-reads.md)). Each project
+read that way gets a jj repository in `<data>/jj/<project id>/`: jj's
+operation store and commit index over a backend that reads the project's
+packs. Objects jj writes while it merges or rebases stay in a bounded
+in-memory scratch store and are never published. The directory is a cache:
+deleting it loses nothing, and the next read rebuilds it. Deleting a project
+removes it.

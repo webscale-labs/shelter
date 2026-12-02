@@ -136,13 +136,13 @@ The protocol is a special-purpose sync interface; the general JSON API belongs a
 - Protocol version 2 would be `/api/shelter/v2` and REST version 2 `/api/v2`, independently.
 - `shelter_proto::http::API_PREFIX` is the one constant the CLI and the URL helpers use. The server's protocol routes move from `src/routes/api/v1/` to `src/routes/api/shelter/v1/`, and `protobuf_errors` narrows from `/api` to `/api/shelter/`.
 - Stored CLI credentials keep working: `credentials::select` matches entries by server root, which covers any API prefix.
-- There is no overlap period: a server serving the protocol at both prefixes would keep REST off `/api/v1`. The move is one breaking change of the protocol across this repository and `shelter-protocol` (specification §5 and the API prefix row of its summary table, the discovery probe `GET {root}/api/shelter/v1/info`, the credential lookup rule, its reference server, CLI, and conformance notes). Clients and servers from before the move do not interoperate with ones after it.
+- There is no overlap period: a server serving the protocol at both prefixes would keep REST off `/api/v1`. The move is one breaking change of the protocol (specification §4.1, §5, §7.1–7.2 and the API prefix row of §9). Clients and servers from before the move do not interoperate with ones after it.
 
 ## Milestones
 
 | # | Scope | Depends on |
 | --- | --- | --- |
-| P | Protocol prefix move to `/api/shelter/v1` in this repository and `shelter-protocol` | — |
+| P | Protocol prefix move to `/api/shelter/v1`, with the specification now in `docs/protocol/` (done) | — |
 | M0 | `jj-lib` server dependency; Git encoders in `shelter_proto::git`; `ShelterBackend`; per-project jj repo with operation mirroring and `at_op`; `Snapshot::resolve`, `evaluate`, `commit`, `refs` | — |
 | M1 | `/api/v1` REST scaffolding, its error body, and `authorize_read`; RPCs and REST for refs, revisions, log, and commit detail | P, M0 |
 | M2 | Files: `tree`, `read_file`, `raw`, README on the overview page | M1 |

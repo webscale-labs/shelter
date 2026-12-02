@@ -1,10 +1,9 @@
 # Shelter protocol conformance fixtures
 
 Language-neutral test vectors for the Shelter sync protocol
-(`docs/protocol/specification.md` in the `shelter-protocol` repository, which
-owns these files; this directory is a copy). A reimplementation loads these
-files and checks itself against them. The Rust runners in this repository keep
-them true:
+([`docs/protocol/specification.md`](../docs/protocol/specification.md)). A
+reimplementation loads these files and checks itself against them. The Rust
+runners in this repository keep them true:
 
 | File | Runner |
 | --- | --- |

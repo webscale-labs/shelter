@@ -1,0 +1,2274 @@
+# Shelter protocol v1: implementer's specification
+
+This document specifies the Shelter sync protocol as the reference
+implementation in this repository behaves: the server `shelter-server`
+(`src/`) and the CLI `shl` (`crates/shelter-cli`). It is self-contained. A
+server or client built from it interoperates with both.
+
+Language-neutral test vectors live in [`conformance/`](../../conformance/).
+An implementation that passes them agrees with the reference on every byte
+format, validation rule and push outcome they cover.
+
+## 0. Reading guide
+
+### 0.1 Requirement levels
+
+* **MUST / MUST NOT / SHOULD / MAY** follow RFC 2119.
+* Sections marked *(reference behavior)* describe what the reference
+  implementation does where the protocol leaves room. A reimplementation MAY
+  differ there without breaking interoperability.
+* Sections marked *(interop)* describe behavior a peer relies on. Changing it
+  breaks the other side.
+
+### 0.2 Roles
+
+| Role | Duties |
+| --- | --- |
+| Server | Hosts projects, validates uploads, keeps the closure invariant, evaluates pushes atomically, answers fetches. |
+| Client | Keeps a jj repository with the Git backend, sends pushes, applies fetched views. |
+
+### 0.3 Notation
+
+* `‖` is byte concatenation.
+* `hex(x)` is lower-case hexadecimal.
+* `varint(n)` is an unsigned LEB128 integer (§1.1).
+* `u8`, `u16`, `u64le` are fixed-width unsigned integers. `le` means
+  little-endian.
+* Message and field names refer to the protobuf schema in §4.3.
+
+### 0.4 Map of the protocol
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as Server
+    Note over C,S: Discovery
+    C->>S: GET {root}/api/shelter/v1/info
+    S-->>C: ServerInfo
+    C->>S: GET /api/shelter/v1/projects/{path}
+    S-->>C: ProjectInfo
+    Note over C,S: Fetch (one round trip)
+    C->>S: POST …/-/fetch FetchRequest{haves}
+    S-->>C: varint(len) FetchResponseHeader ‖ pack (streamed)
+    Note over C,S: Small push (two round trips)
+    C->>S: POST …/-/has HasRequest
+    S-->>C: HasResponse bitmap
+    C->>S: POST …/-/push PushRequest{pack, updates}
+    S-->>C: PushResponse
+    Note over C,S: Large push
+    C->>S: GET …/-/view (lease pre-check)
+    C->>S: POST …/-/packs?base=… (one or more)
+    S-->>C: PackUploadResponse{pack_id}
+    C->>S: POST …/-/push PushRequest{packs, updates}
+    S-->>C: PushResponse
+    Note over C,S: Project management
+    C->>S: PATCH /api/shelter/v1/projects/{path} UpdateProjectRequest
+    S-->>C: ProjectInfo (possibly at a new path)
+    C->>S: DELETE /api/shelter/v1/projects/{path}?project_id=…
+    S-->>C: 204 No Content
+```
+
+---
+
+## 1. Primitive encodings
+
+### 1.1 Varint
+
+A varint is an unsigned 64-bit integer in LEB128, the encoding protobuf uses
+for `uint64`.
+
+* Each byte carries 7 bits, least significant group first.
+* The high bit (`0x80`) is set on every byte except the last.
+* An encoding is at most 10 bytes. In the tenth byte the 7-bit group MUST be
+  `0` or `1`, otherwise the value overflows 64 bits.
+* Encodings MUST be minimal. A final byte of `0x00` after at least one
+  continuation byte is rejected, so `80 00` is invalid and `00` is the only
+  encoding of zero.
+
+Decoders distinguish two failures *(reference behavior)*:
+
+| Input | Result |
+| --- | --- |
+| Fewer than 10 bytes, all with the high bit set | truncated (wait for more data when streaming) |
+| Non-minimal, overflowing, or 10 continuation bytes | malformed |
+
+Examples:
+
+| Value | Bytes |
+| --- | --- |
+| 0 | `00` |
+| 127 | `7f` |
+| 128 | `80 01` |
+| 300 | `ac 02` |
+| 2^64−1 | `ff ff ff ff ff ff ff ff ff 01` |
+
+### 1.2 Hex
+
+* Object IDs in URLs, `tree`/`parent` commit headers and messages are lower
+  case.
+* Pack IDs and clone hashes are exactly 64 lower-case hex characters.
+* Some decoders also accept upper case. §2.6 and §5.9 list where.
+
+### 1.3 Hashes used
+
+| Hash | Use |
+| --- | --- |
+| SHA-1 | Git object IDs (§2.3) |
+| BLAKE3 (32-byte output) | Pack checksum (§3.5), clone snapshot hash and clone cache key (§5.7) |
+| SHA-256 | Reference server's pack IDs (§5.10.4) |
+
+---
+
+## 2. Data model
+
+### 2.1 Object kinds
+
+| Kind | Code | URL name | Git object type | Payload |
+| --- | --- | --- | --- | --- |
+| commit | `1` | `commit` | `commit` | raw Git commit body |
+| tree | `2` | `tree` | `tree` | raw Git tree body |
+| file | `3` | `file` | `blob` | file content |
+| symlink | `4` | `symlink` | `blob` | symlink target |
+
+Code `0` is reserved as the pack end marker. Codes appear in pack frames and
+in the reference server's index. URL names appear in
+`GET …/-/objects/{kind}/{id}`.
+
+A file and a symlink with the same bytes have the same ID, because both are
+Git blobs. They are still different objects. Every set or lookup of objects
+MUST key on `(kind, id)`, never on `id` alone.
+
+The payload of an object is the Git object body, meaning the bytes Git hashes
+after its `"<type> <len>\0"` header. Peers copy payloads into and out of
+their Git object databases unchanged.
+
+### 2.2 Object format
+
+Each project has an object format, fixed at creation:
+
+```proto
+message ObjectFormat {
+  string name = 1;               // jj backend name
+  uint32 object_id_length = 2;   // bytes
+  uint32 change_id_length = 3;   // bytes
+  bytes root_commit_id = 4;
+  bytes root_change_id = 5;
+  bytes empty_tree_id = 6;
+}
+```
+
+Version 1 defines one format, `git`, which matches jj's Git backend:
+
+| Field | Value |
+| --- | --- |
+| `name` | `"git"` |
+| `object_id_length` | `20` |
+| `change_id_length` | `16` |
+| `root_commit_id` | 20 zero bytes |
+| `root_change_id` | 16 zero bytes |
+| `empty_tree_id` | `4b825dc642cb6eb9a060e54bf8d69288fbee4904` |
+
+* Clients MUST compare all six fields with their local repository before
+  every clone, fetch and push, and stop on any difference *(interop)*.
+* SHA-256 Git repositories are not supported. An object ID length other than
+  20 is rejected everywhere.
+
+### 2.3 Object IDs
+
+```text
+id = SHA-1( git_type(kind) ‖ " " ‖ decimal(len(payload)) ‖ 0x00 ‖ payload )
+```
+
+Example: the symlink target `README.md` (9 bytes) has ID
+`42061c01a1c70097d1e4579f29a5adf40abdec95`, the hash of
+`"blob 9\0README.md"`.
+
+Every receiver MUST hash every payload it accepts, commits included, and
+reject content whose hash differs from the frame's ID.
+
+### 2.4 Implicit objects
+
+Every project, like every jj repository, contains the format's root commit
+and empty tree.
+
+* They are never sent in packs.
+* Receivers MUST treat them as present.
+* The root commit has no parents, root tree `[empty_tree_id]` and change ID
+  `root_change_id`.
+* The reference client writes the empty tree (payload `""`) into its Git
+  object database before it writes the first fetched commit, as jj-lib does.
+
+### 2.5 Trees
+
+#### 2.5.1 Entry encoding
+
+A tree payload is a concatenation of entries with no separator:
+
+```text
+entry = mode ‖ " " ‖ name ‖ 0x00 ‖ id        id is object_id_length raw bytes
+```
+
+An empty payload is the empty tree.
+
+#### 2.5.2 Modes
+
+| Mode bytes | Entry value |
+| --- | --- |
+| `100644`, `100664` | file, not executable |
+| `100755` | file, executable |
+| `120000` | symlink (the ID is a blob holding the target) |
+| `40000`, `040000` | tree |
+| `160000` | submodule (a commit ID; never transferred) |
+
+Any other mode makes the tree malformed.
+
+#### 2.5.3 Validation
+
+A decoder parses entries left to right and MUST reject the tree when:
+
+| Condition | Reference message |
+| --- | --- |
+| no space after the mode | `truncated tree entry mode` |
+| no NUL after the name | `truncated tree entry name` |
+| fewer than `object_id_length` bytes left for the ID | `truncated tree entry id` |
+| name is not valid UTF-8 | `tree entry name … is not valid UTF-8` |
+| name is empty, `.`, `..`, or contains `/` | `invalid tree entry name …` |
+| mode not in §2.5.2 | `tree entry … has unsupported mode …` |
+| entry does not sort strictly after the previous one (§2.5.4) | `tree entries are not sorted at …` |
+| name repeats an earlier name | `duplicate tree entry …` |
+
+#### 2.5.4 Git order
+
+Git compares names byte-wise, and compares a tree entry's name as if it ended
+in `/`:
+
+```text
+git_name_cmp(a, a_is_tree, b, b_is_tree):
+    n = min(len(a), len(b))
+    if a[0:n] != b[0:n]: return bytewise_cmp(a[0:n], b[0:n])
+    ca = a[n] if len(a) > n else ('/' if a_is_tree else END)
+    cb = b[n] if len(b) > n else ('/' if b_is_tree else END)
+    return cmp(ca, cb)                    END sorts before every byte
+```
+
+Each entry MUST compare strictly less than the next. So `a.txt` (file) sorts
+before `a` (tree, compared as `a/`), and a file `a` sorts before both.
+
+#### 2.5.5 Lookup by name
+
+A lookup MUST NOT assume plain byte order. The reference planner performs two
+binary searches, first treating the target as a non-tree, then as a tree, and
+takes the first hit. A name containing `/` never matches.
+
+### 2.6 Commits
+
+#### 2.6.1 Layout
+
+```text
+tree <hex>
+parent <hex>                              zero or more
+author <name> <<email>> <seconds> <±hhmm>
+committer <name> <<email>> <seconds> <±hhmm>
+<other headers>                           any order, any number
+                                          empty line
+<message>
+```
+
+#### 2.6.2 Splitting headers from the message
+
+Lines end with LF (`0x0A`) only. A CR is ordinary data.
+
+```text
+pos = 0
+loop:
+    if pos == len(payload): message = ""; stop             (no separator)
+    if payload[pos] == LF: message = payload[pos+1:]; stop  (empty line)
+    line = payload[pos : next LF]          no LF → error "truncated commit header"
+    name = line up to its first space      no space, or space at index 0 → error
+    first = line after that space
+    pos = after the LF
+    if payload[pos] != ' ': header(name, first, single-line)
+    else:
+        value = first ‖ LF
+        while payload[pos] == ' ':
+            value ‖= continuation line without its leading space, including its LF
+                                           (no LF → "truncated commit header")
+        header(name, value, multi-line)
+```
+
+A multi-line value keeps every line terminator after the first line. A
+single-line value has none.
+
+#### 2.6.3 Required headers
+
+The first headers MUST be, in this exact order and each single-line:
+
+1. `tree`: exactly `2 × object_id_length` lower-case hex digits;
+2. zero or more `parent`: the same format;
+3. `author`;
+4. `committer`.
+
+Upper-case hex in `tree` or `parent` makes the commit malformed. A missing
+or misplaced required header yields `expected "X" header, found "Y"` or
+`missing "X" header`. All remaining headers are *extra headers*. When a name
+repeats among the extra headers, the first occurrence wins.
+
+#### 2.6.4 Signatures
+
+An `author` or `committer` value is decoded as follows:
+
+1. `right` = index of the **last** `>`. None is an error.
+2. `left` = index of the **first** `<`. None is an error.
+3. The name is the bytes before `left`, minus one trailing space if present.
+4. The email is the bytes between the run of `<` starting at `left` and the
+   run of `>` ending at `right`. An empty or inverted range is an error
+   (`empty identity`).
+5. After `right`, skip one space if present. Take the longest prefix made of
+   `+ - 0-9 space tab`. That prefix is the time text.
+6. Parse the time text (step 7). If it fails, use seconds `0` and offset `0`.
+7. Time parsing, which matches gitoxide:
+   * Split on whitespace. The first token is the seconds. If it doesn't
+     parse as `i64`, use its leading ASCII digits. If there are none, fail.
+   * If there is exactly one more token, it is the offset. Otherwise the
+     offset is 0.
+   * An offset is `±hhmm` (5 chars) or `±hhmmss` (7 chars). The sign is `+`
+     or `-`, and the second char must be a digit. A malformed offset is 0.
+     There is no range check.
+8. `timestamp_millis = seconds × 1000`. Overflow is an error.
+9. `tz_offset_minutes = floor(offset_seconds / 60)` (Euclidean division).
+10. A name or email that is exactly `JJ_EMPTY_STRING` becomes empty. Other
+    bytes are decoded as lossy UTF-8.
+
+#### 2.6.5 Derived jj metadata
+
+Receivers derive each commit's jj view as jj-lib's Git backend does
+(`commit_from_git_without_root_parent`):
+
+| Field | Derivation |
+| --- | --- |
+| `parents` | The `parent` headers in order. None means `[root_commit_id]`. |
+| `root_tree` | From `jj:trees` if present (below), else `[tree]`. |
+| `extra_trees` | `[tree]` if `jj:trees` is present and `tree` is not among its terms, else empty. This is jj's synthesized `.jjconflict-*` tree. |
+| `conflict_labels` | From `jj:conflict-labels` (below), else empty. |
+| `change_id` | From `change-id` (below), else the synthetic change ID. |
+| `description` | The message as lossy UTF-8. |
+| `author`, `committer` | §2.6.4 |
+| `signed` | True if an extra header is named exactly `gpgsig` or `gpgsig-sha256`. |
+
+**`jj:trees`.** Split the value on single spaces. Every term MUST decode as
+hex (either case) to exactly `object_id_length` bytes. The term count MUST be
+odd and at least 3. Terms alternate add, remove, add, and so on. A failure
+makes the commit malformed (`invalid jj:trees header`, `jj:trees header has N
+terms`).
+
+**`jj:conflict-labels`.** The value MUST be valid UTF-8. Split it on LF
+without a trailing empty element. The label count MUST be odd. If there is
+more than one label and any label is non-empty, the count MUST equal the
+number of `root_tree` terms.
+
+**`change-id`.** jj writes change IDs in *reverse hex*, where `z`…`k` stand
+for 0…15 (upper case `Z`…`K` is also accepted). Two characters make one
+byte, high nibble first. If the value has odd length, has an invalid digit,
+or decodes to a length other than `change_id_length`, it is ignored and the
+synthetic change ID applies. This case is not an error.
+
+**Synthetic change ID.**
+
+```text
+synthetic(commit_id) = reverse(commit_id[len − change_id_length :]) with each byte bit-reversed
+```
+
+Example: commit `0123456789abcdef0123456789abcdef01234567` has synthetic
+change ID `e6a2c480f7b3d591e6a2c480f7b3d591`. The reverse-hex string
+`zyxwvutsrqponmlkzyxwvutsrqponmlk` decodes to
+`0123456789abcdef0123456789abcdef`.
+
+Unknown extra headers, `mergetag`, `encoding` and the like are ignored. They
+survive transfer because payloads are raw.
+
+#### 2.6.6 Sender reproducibility *(interop)*
+
+jj can store metadata in a side table next to the Git store, so a commit's jj
+view can differ from what its raw bytes say. A sender MUST NOT send a commit
+whose local jj parents, root-tree terms, conflict labels or change ID differ
+from §2.6.5's derivation. Receivers would see a different commit. The cases
+this catches are:
+
+* commits written with `git.write-change-id-header = false`;
+* conflicted commits written by jj before 2024, whose tree terms live only in
+  the side table;
+* commits whose parents are cut off by a shallow Git history.
+
+#### 2.6.7 Decoder strictness *(interop)*
+
+Sections 2.5–2.7 define exactly which objects are valid. The rules were
+derived from jj-lib 0.44's Git backend, which parses with gitoxide. That is
+why the decoder tolerates upper-case hex in `jj:trees`, `±hhmmss` offsets
+and unparseable times. The rules are:
+
+* A receiver MUST accept every object §2.5–§2.7 accept. A server that is
+  stricter would refuse commits jj writes, and a client that is stricter
+  would fail fetches the server accepted.
+* A server MUST reject every object §2.5–§2.7 reject, because clients rely
+  on the server to keep undecodable objects out of projects.
+* Later API versions MAY widen the accepted set to follow jj. They MUST NOT
+  narrow it, because projects already hold such objects.
+
+### 2.7 Symlinks and files
+
+* A symlink payload MUST be valid UTF-8. The server rejects others as
+  `bad_object`. The reference client does not check.
+* A file payload is arbitrary bytes.
+
+### 2.8 The closure invariant *(interop)*
+
+> A peer that has a commit also has every ancestor of it and every object
+> reachable from those commits' root-tree terms and extra trees.
+
+Submodule commits are excluded, because they are never transferred.
+
+The server MUST maintain this invariant on every push (§5.11.6). Both sides
+rely on it in three ways:
+
+* a single commit ID stands for its entire closure in `haves` and `has`;
+* `has` answers for the whole closure with one bit;
+* a delta base taken from a parent commit's trees is always available to the
+  receiver.
+
+### 2.9 Project paths
+
+A project path is `owner[/group…]/name`.
+
+* 2 to 8 segments, separated by single `/`. No leading or trailing `/`.
+* A segment is 1 to 100 bytes from `[A-Za-z0-9._-]`.
+* A segment is not exactly `-`, does not start with `.`, and does not end
+  with `.git`.
+
+`alice/tools` and `alice/tools/cli` are separate projects and can
+coexist.
+
+### 2.10 Ref names
+
+Bookmark and tag names follow `git check-ref-format --branch` plus extra
+rules. A valid name:
+
+* is 1 to 255 bytes long;
+* is not `@` and not `HEAD`;
+* does not start with `-` and does not end with `.`;
+* contains neither `..` nor `@{`;
+* contains no control characters, no Unicode whitespace, and none of
+  `~ ^ : ? * [ \`;
+* splits on `/` into components that are all non-empty, none starting with
+  `.`, none ending with `.lock`.
+
+Valid examples are `main`, `feature/x`, `v1.2.3`, `user@host`, `a@b{c}`,
+`naïve`, `@a` and `a/HEAD`. Invalid examples are `a.lock`, `a/.b`, `a..b`,
+`a.`, `-rf`, `a b` and `a~1`.
+
+**Prefix conflicts.** Bookmarks and tags are separate namespaces. Within
+one namespace, no name may be a `/`-component prefix of another, so bookmark
+`a` and bookmark `a/b` cannot coexist. This lets each name exist as a Git ref
+file. The server enforces the rule on the view a push would produce
+(§5.11.4).
+
+### 2.11 Ref targets
+
+`RefTarget` encodes jj's `Merge<Option<CommitId>>`.
+
+```proto
+message RefTarget { repeated bytes terms = 1; }
+```
+
+* Terms alternate add, remove, add. An empty term means "absent" inside a
+  conflict.
+* An **absent ref** is encoded only by leaving the `RefTarget` field unset.
+* A present target MUST satisfy these rules, checked in this order:
+
+| Check | Reference message |
+| --- | --- |
+| at least one term | `ref target has no terms` |
+| odd term count | `ref target has N terms` |
+| not every term empty (so `[""]` is invalid) | `absent ref target must be encoded as an unset field` |
+| every non-empty term is `object_id_length` bytes | `ref target term has N bytes, expected L` |
+
+* A **resolved** target has exactly one non-empty term.
+* The *added IDs* of a target are its non-empty terms at even indices.
+* Two targets are equal iff both are unset, or both are set with identical
+  term lists.
+* Servers only accept resolved targets in pushes. A server view therefore
+  holds only resolved targets. Clients MUST treat anything else in a fetched
+  bookmark as a protocol error.
+
+---
+
+## 3. Pack format
+
+A pack is a streamable container of objects. It is used for upload bodies
+(`POST …/-/packs`), inline pushes (`PushRequest.pack`), fetch responses
+(after the header) and the reference server's storage.
+
+### 3.1 Grammar
+
+```text
+pack     = header frame* end trailer
+header   = "SHPK" version:u8 flags:u8 reserved:u16       8 bytes
+frame    = kind:u8 encoding:u8
+           varint(id_len) id
+           [ varint(base_len) base_id ]                  only if encoding = 2
+           varint(size)                                  decoded payload length
+           varint(data_len) data
+end      = 0x00 varint(object_count)
+trailer  = BLAKE3(header ‖ frame* ‖ end)                 32 bytes
+```
+
+### 3.2 Header
+
+| Offset | Size | Value | Reader rule |
+| --- | --- | --- | --- |
+| 0 | 4 | `53 48 50 4B` (`SHPK`) | Reject otherwise (bad magic). |
+| 4 | 1 | `0x01` | Reject other versions. |
+| 5 | 1 | flags, `0x00` | Reject any non-zero value. No flags exist in v1. |
+| 6 | 2 | reserved | Writers write zero. Readers ignore. |
+
+### 3.3 Frames
+
+| Field | Rule |
+| --- | --- |
+| `kind` | `1`–`4` (§2.1). `0` starts the end record. Other values are malformed. |
+| `encoding` | `0` raw, `1` zstd, `2` zstd-delta. Other values are malformed. |
+| `id` | Non-empty. Its length MUST equal `object_id_length`; receivers that know the format check it (the server answers `bad_object_id`). |
+| `base_id` | Present iff `encoding = 2`. Non-empty, different from `id`, and `object_id_length` bytes. |
+| `size` | The decoded payload length. Receivers MUST check it against their object size limit before allocating. |
+| `data` | For raw, `data_len` MUST equal `size`. |
+
+The reference parser checks fields in this order: kind, encoding, id
+(non-empty), base (non-empty, ≠ id), size, data, raw size equality.
+
+### 3.4 Encodings
+
+**Raw (`0`).** `data` is the payload.
+
+**zstd (`1`).** `data` is a zstd frame (RFC 8878) whose content is the
+payload. The rules are:
+
+* `data` MUST be exactly one zstd frame. Readers MUST reject trailing bytes
+  and further frames, skippable frames included.
+* The frame's window log MUST NOT exceed 27.
+* The decompressed length MUST equal `size`. Readers decompress into a
+  buffer of at most `size` bytes and fail on any difference.
+
+**zstd-delta (`2`).** `data` is one zstd frame compressed with the payload of
+`base_id` as a **raw-content prefix**. That means `ZSTD_CCtx_refPrefix` to
+compress and `ZSTD_DCtx_refPrefix` to decompress, the mechanism behind
+`zstd --patch-from`. The zstd rules above apply, and so do these:
+
+* The base is the object `(kind, base_id)`, with the **same kind** as the
+  frame. Receivers look it up by kind and ID, so a base of another kind is
+  "missing".
+* The receiver MUST have the base payload before it decodes the frame. The
+  base is an earlier frame of the same pack, an object the receiver already
+  has, or, for uploads only, an object of a pack named in `?base=` (§5.10).
+  A base that appears *later* in the same pack is missing.
+* Receivers MUST support window log 27 for both encodings. The reference
+  decoder sets `ZSTD_d_windowLogMax = 27`.
+* The prefix MUST be passed as raw content, never as a trained dictionary,
+  so a base that starts with the zstd dictionary magic is not misread.
+* Writers SHOULD set the zstd content-checksum flag. The reference writer
+  always does, so decoding against the wrong base fails loudly.
+
+### 3.5 End record and trailer
+
+* The end record is `0x00 ‖ varint(object_count)`, where `object_count` is
+  the number of frames in the pack.
+* Readers MUST reject a count that differs from the frames read.
+* Readers MUST reject bytes between the end record and the trailer.
+* The trailer is the 32-byte BLAKE3 hash of everything before it. Readers
+  MUST verify it. Streaming readers hash incrementally.
+* Readers MUST reject bytes after the trailer.
+
+The smallest pack is 42 bytes, with no frames:
+
+```text
+53 48 50 4b 01 00 00 00                             header
+00 00                                               end, object_count = 0
+88 87 d8 66 46 d5 94 0a e6 e8 89 f9 c3 48 a9 65     trailer
+6c c0 06 45 f0 e6 8d ea 21 98 d2 a9 be 08 0a 3a
+```
+
+A pack with one valid symlink, target `README.md`, raw:
+
+```text
+53 48 50 4b 01 00 00 00                             header
+04 00                                               kind = symlink, encoding = raw
+14 42 06 1c 01 a1 c7 00 97 d1 e4 57 9f 29 a5 ad     id_len = 20, id
+   f4 0a bd ec 95
+09                                                  size = 9
+09 52 45 41 44 4d 45 2e 6d 64                       data_len = 9, "README.md"
+00 01                                               end, object_count = 1
+ed 3e 53 54 a5 9b 5c 90 00 f4 56 76 13 09 15 42     trailer
+a7 ff 0b 66 1c f3 9c 96 9f 59 48 10 49 f1 b0 ce
+```
+
+### 3.6 Ordering *(interop)*
+
+Frames MUST be in dependency order. For every frame F:
+
+* F's delta base, if it is in the same pack, comes before F;
+* every object F references that is in the same pack comes before F. That
+  covers tree entries, root-tree terms, extra trees and parents.
+
+The planner (§6.1) produces this order, which is files and symlinks, then
+their tree (post-order), then the commit, with commits parents first.
+Splitting a plan at commit boundaries keeps the order across packs.
+
+Receivers MUST tolerate redundant frames. That covers objects they already
+have and the same object twice.
+
+### 3.7 Streaming decoder *(reference behavior)*
+
+The reference `PackDecoder` is a state machine:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Header
+    Header --> Frames: 8 bytes, valid header
+    Frames --> Frames: complete frame → yield it
+    Frames --> Trailer: end record, count matches
+    Trailer --> Finished: 32 bytes equal the running BLAKE3
+    Finished --> [*]
+```
+
+* `push(bytes)` appends received data.
+* `next_frame()` returns the next complete frame, or nothing when it needs
+  more data. A partial magic that already mismatches fails at once.
+* `finish()` fails with "truncated" unless the state is `Finished` and no
+  bytes follow the trailer.
+
+### 3.8 Encoder choice *(reference behavior)*
+
+Receivers MUST accept any valid encoding for any object. The reference
+encoder chooses as follows (zstd level 3):
+
+```text
+encode(payload, base):
+    if len(payload) < 64: return raw
+    if base given and len(base) > 0 and len(base) + len(payload) ≤ 2^27:
+        delta = zstd_delta(payload, base,
+                           windowLog = clamp(ceil(log2(len(base)+len(payload))), 10, 27),
+                           checksum = on)
+        if len(delta) < len(payload):
+            if len(payload) > 4096: return delta
+            cost = len(delta) + len(varint(len(base_id))) + len(base_id)
+    plain = zstd(payload, level 3)
+    if cost was set and cost < min(len(plain), len(payload)): return delta
+    if len(plain) < len(payload): return plain
+    return raw
+```
+
+### 3.9 Limits
+
+| Limit | Server | Reference client |
+| --- | --- | --- |
+| Upload pack body | `max_pack_size`, default 1 GiB | n/a |
+| Inline push pack | `max_inline_pack_size`, default 8 MiB | n/a |
+| Decoded object `size` | 512 MiB | 1 GiB |
+| Delta window | 2^27 | 2^27 |
+| Fetch response header | n/a | 256 MiB |
+
+A frame whose `size` exceeds the object limit is rejected before any
+allocation. The server reports it as `400 bad_pack`.
+
+### 3.10 Abort record
+
+A fetch response can fail after the server has started streaming. If the
+client listed the `abort-record` capability (§5.1), the server ends the pack
+with an abort record in place of the end record:
+
+```text
+abort = 0xFF ‖ varint(len) ‖ Error            Error is the protobuf message of §4.3
+```
+
+* Nothing follows an abort record. There is no trailer.
+* `len` MUST NOT exceed 1 MiB.
+* The reader MUST report the carried `code` and `message` and MUST treat the
+  fetch as failed. Retrying the same request is pointless unless the code is
+  `internal` and the operator fixed the cause.
+* Kind `0xFF` is only valid in fetch responses to clients that listed the
+  capability. Everywhere else, including uploads and clone snapshots,
+  readers MUST reject it as an unknown kind.
+* Frames before the abort record are complete and valid. A client MAY keep
+  them, because each commit frame completes its closure (§3.6).
+
+---
+
+## 4. Transport
+
+### 4.1 HTTP
+
+* HTTP/1.1 or HTTP/2, with or without TLS.
+* All protocol paths start with `/api/shelter/v1`. The version lives only in
+  the path.
+* The rest of `/api/` is outside the protocol. A server MAY serve other APIs
+  there, e.g. a JSON REST API at `/api/v1`.
+* Project endpoints are `/api/shelter/v1/projects/{path}` and
+  `/api/shelter/v1/projects/{path}/-/{endpoint}`. A server MAY live under a
+  path prefix, `https://host/prefix/api/shelter/v1/…`.
+* Breaking change: earlier versions of this document placed the protocol at
+  `/api/v1`. Clients and servers from before the move do not interoperate
+  with ones after it.
+* The user-facing project URL is `{server_root}/{path}`.
+
+### 4.2 Content types
+
+| Content type | Body |
+| --- | --- |
+| `application/x-protobuf` | One protobuf message (requests, responses, errors) |
+| `application/x-shelter-pack` | A bare pack (upload body) |
+| `application/x-shelter-fetch` | `varint(len) ‖ FetchResponseHeader ‖ pack` |
+| `application/octet-stream` | One object payload |
+
+Clients SHOULD send the matching `Content-Type`. The reference server does
+not check request content types. It decodes each body by endpoint.
+
+### 4.3 Message schema (normative)
+
+Package `shelter.v1`, proto3. Field numbers are part of the wire format.
+Receivers MUST ignore unknown fields. New fields get new numbers.
+
+```proto
+syntax = "proto3";
+package shelter.v1;
+
+message ServerInfo {
+  string server_version = 1;
+  repeated uint32 api_versions = 2;
+  repeated string capabilities = 3;
+  uint64 max_pack_size = 4;
+  uint64 max_inline_pack_size = 5;
+  repeated string object_formats = 6;
+}
+
+message ObjectFormat {
+  string name = 1;
+  uint32 object_id_length = 2;
+  uint32 change_id_length = 3;
+  bytes root_commit_id = 4;
+  bytes root_change_id = 5;
+  bytes empty_tree_id = 6;
+}
+
+message Error {
+  string code = 1;
+  string message = 2;
+}
+
+message CreateProjectRequest {
+  ObjectFormat object_format = 1;
+  string default_bookmark = 2;      // "" means "main"
+  string description = 3;
+}
+
+message UpdateProjectRequest {     // PATCH body (§5.13)
+  bytes project_id = 1;             // guard; empty = no guard
+  optional string path = 2;         // move to this path on the same server
+  optional string default_bookmark = 3;   // "" means "main"
+  optional string description = 4;  // "" clears it
+}
+
+message ProjectInfo {
+  string path = 1;
+  bytes project_id = 2;             // 16 random bytes
+  ObjectFormat object_format = 3;
+  string default_bookmark = 4;
+  string description = 5;
+  int64 created_at_millis = 6;
+  uint64 op_seq = 7;
+}
+
+message ProjectList {
+  repeated ProjectInfo projects = 1;
+  string next_after = 2;
+}
+
+message RefTarget { repeated bytes terms = 1; }
+
+message Ref {
+  string name = 1;
+  RefTarget target = 2;
+}
+
+message View {
+  uint64 op_seq = 1;
+  repeated Ref bookmarks = 2;       // sorted by name
+  repeated Ref tags = 3;            // sorted by name
+}
+
+message FetchRequest {
+  repeated bytes haves = 1;
+  repeated string bookmarks = 2;    // exact names; empty = all
+  bool skip_tags = 3;
+  repeated bytes wants = 4;
+  repeated string capabilities = 5;
+}
+
+message FetchResponseHeader {
+  View view = 1;
+  bool partial = 2;
+}
+
+message HasRequest { repeated bytes commit_ids = 1; }
+message HasResponse { bytes bitmap = 1; }
+
+message PackUploadResponse {
+  string pack_id = 1;               // "" if nothing new was stored
+  uint64 objects_received = 2;
+  uint64 objects_stored = 3;
+  uint64 commits_stored = 4;
+}
+
+message RefUpdate {
+  string name = 1;
+  RefTarget expected = 2;           // unset = "must not exist"
+  RefTarget new_target = 3;         // unset = delete
+  bool force = 4;                   // skip the expected check
+}
+
+message PushRequest {
+  repeated string packs = 1;
+  repeated RefUpdate bookmarks = 2;
+  repeated RefUpdate tags = 3;
+  string description = 4;
+  string client = 5;
+  bytes pack = 6;                   // optional inline pack
+  repeated string capabilities = 7; // optional features the client handles
+}
+
+message RefUpdateResult {
+  enum Outcome {
+    UPDATED = 0;
+    UNCHANGED = 1;
+    STALE = 2;
+    INVALID = 3;
+    NOT_ATTEMPTED = 4;
+  }
+  string name = 1;
+  bool is_tag = 2;
+  Outcome outcome = 3;
+  RefTarget actual = 4;             // server target at evaluation; unset = absent
+  string message = 5;
+}
+
+message PushResponse {
+  bool accepted = 1;
+  uint64 op_seq = 2;                // new operation, or the one evaluated against
+  repeated RefUpdateResult results = 3;
+  string message = 4;
+}
+
+message RefChange {
+  string name = 1;
+  bool is_tag = 2;
+  RefTarget old_target = 3;
+  RefTarget new_target = 4;
+}
+
+message OperationSummary {
+  uint64 seq = 1;
+  int64 timestamp_millis = 2;
+  string description = 3;
+  string client = 4;
+  repeated RefChange changes = 5;
+  repeated string added_packs = 6;
+}
+
+message OperationLog { repeated OperationSummary operations = 1; }
+```
+
+Unset message fields (`RefTarget`, `View`, `ObjectFormat`) carry meaning,
+and so does the presence of the `optional` fields of
+`UpdateProjectRequest`. Implementations MUST use a protobuf library that
+distinguishes an unset field from an empty one.
+
+### 4.4 Headers
+
+| Header | Direction | Meaning |
+| --- | --- | --- |
+| `shelter-error-code` | response | The error code on every error response |
+| `ETag`, `If-None-Match` | both | View polling, objects, clone snapshots (§4.8) |
+| `Cache-Control` | response | `no-cache` on views, `public, max-age=31536000, immutable` on objects and clone snapshots |
+| `Location` | response | Relative clone redirect target |
+| `Accept-Encoding`, `Content-Encoding`, `Vary` | both | zstd object bodies (§5.9) |
+| `Authorization` | request | Ignored by the reference server; for authenticating proxies (§7.2) |
+| `User-Agent` | request | Reference client sends `shelter-cli/<version>` |
+
+### 4.5 Errors
+
+Every response under `/api/shelter/` with a status other than 1xx, 2xx, 303
+and 304 has `Content-Type: application/x-protobuf`, an
+`Error { code, message }` body, and a `shelter-error-code` header carrying
+`code`.
+
+| Status | Code | Raised when |
+| --- | --- | --- |
+| 400 | `bad_message` | The body isn't the expected protobuf message, can't be read, or a query parameter is invalid (`invalid limit "x"`). Also the fallback code for other 4xx responses produced outside the handlers. |
+| 400 | `bad_project_path` | The path fails §2.9, or so does `UpdateProjectRequest.path`. |
+| 400 | `bad_project_id` | `UpdateProjectRequest.project_id` is neither empty nor 16 bytes, or the `project_id` query parameter of `DELETE` is not 32 lower-case hex characters. |
+| 400 | `bad_object_format` | `CreateProjectRequest.object_format` is missing or fails §5.4.1. |
+| 400 | `bad_ref_name` | The default bookmark of a new or updated project is invalid. |
+| 400 | `bad_ref_target` | A push's `expected` or `new_target` fails §2.11. |
+| 400 | `bad_pack` | Pack framing, magic, version, flags, varint, count, checksum, size limit, or decompression error, including zstd data that isn't exactly one frame. |
+| 400 | `bad_object_id` | A frame ID or base ID has the wrong length, or an object URL ID is bad. |
+| 400 | `missing_delta_base` | A delta base is not available (§3.4). |
+| 400 | `bad_object` | A commit, tree or symlink fails §2.5–§2.7. |
+| 400 | `object_id_mismatch` | A payload doesn't hash to its frame ID. |
+| 400 | `bad_pack_id` | A pack ID in `PushRequest.packs` or `?base=` is not 64 lower-case hex characters. |
+| 400 | `unknown_pack` | A pack ID was never uploaded to this project. |
+| 400 | `missing_object` | The push is not closed (§5.11.6). |
+| 400 | `bad_kind` | Unknown kind in the object URL. |
+| 400 | `bad_clone_id` | The clone hash is not 64 lower-case hex characters. |
+| 404 | `not_found` | Unknown route or endpoint. |
+| 404 | `project_not_found` | The project doesn't exist, was moved away or deleted (§5.13, §5.14), or is still being moved to this path. |
+| 404 | `unknown_commit` | `FetchRequest.wants` names a commit the server lacks. |
+| 404 | `object_not_found` | The object endpoint lacks the object. |
+| 404 | `clone_expired` | The clone snapshot is gone. Repeat the fetch. |
+| 405 | `method_not_allowed` | A known endpoint with the wrong method. |
+| 409 | `project_exists` | Creation of an existing project, or a move onto one. |
+| 409 | `project_id_mismatch` | The project at the path doesn't have the `project_id` a `PATCH` or `DELETE` names. |
+| 409 | `concurrent_push` | The push, or a `PATCH` or `DELETE`, lost the race for the next operation 5 times. |
+| 413 | `too_large` | A body exceeds its limit (§4.6), or a `has` request lists more than 50,000 IDs. |
+| 500 | `internal` | Storage failure or another server-side fault. |
+
+Clients SHOULD read the code from the body when it decodes, otherwise from
+the header. A rejected push is **not** an error. It answers `200` with
+`accepted = false`.
+
+### 4.6 Body limits
+
+| Request | Limit |
+| --- | --- |
+| `POST …/-/packs` | `max_pack_size` |
+| Every other POST body, and PATCH bodies | `max(64 MiB, max_inline_pack_size + 1 MiB)` |
+| `PushRequest.pack` | `max_inline_pack_size` (checked after decoding the request) |
+
+Exceeding a limit answers `413 too_large`. The server MAY change its limits
+at any time. Clients learn them from `ServerInfo`.
+
+### 4.7 Routing *(reference behavior, observable)*
+
+| Method | Path | Handler |
+| --- | --- | --- |
+| GET | `/` | Plain-text banner |
+| GET | `/healthz` | `200`, body `ok` |
+| GET | `/api/shelter/v1/info` | §5.1 |
+| GET | `/api/shelter/v1/projects` | §5.2 |
+| GET, POST, PATCH, DELETE | `/api/shelter/v1/projects/{rest…}` | Split `rest` at the **first** `/-/`. The left part is the project path, validated by §2.9. The right part is the endpoint, `""` when absent. |
+
+Project endpoints:
+
+| Endpoint | GET | POST | PATCH, DELETE |
+| --- | --- | --- | --- |
+| `""` | §5.3 project info | §5.4 create | §5.13 update, §5.14 delete |
+| `view` | §5.5 | 405 | 405 |
+| `fetch` | 405 | §5.6 | 405 |
+| `clones/{hash}` | §5.7 | 405 | 405 |
+| `has` | 405 | §5.8 | 405 |
+| `objects/{kind}/{id}` | §5.9 | 405 | 405 |
+| `packs` | 405 | §5.10 | 405 |
+| `push` | 405 | §5.11 | 405 |
+| `ops` | §5.12 | 405 | 405 |
+| anything else | 404 `not_found` | 404 `not_found` | 404 `not_found` |
+
+* A trailing slash after the project path makes the path invalid
+  (`400 bad_project_path`).
+* The path is checked before the project is loaded, and the project
+  before endpoint-specific parameters. A missing project answers
+  `404 project_not_found` on every endpoint except creation.
+* The POST and PATCH endpoint name is checked before the body is read, and
+  the body is decoded before the project is loaded.
+* Other methods answer `405 method_not_allowed`.
+* Unknown paths under `/api/shelter/` answer `404 not_found`. Other unknown
+  paths answer `404` without an `Error` body.
+
+### 4.8 Conditional requests
+
+Every ETag the server sends is strong and quoted. For `If-None-Match` the
+server uses the weak comparison of RFC 9110:
+
+* `*` matches.
+* Otherwise every comma-separated entry of every `If-None-Match` header is
+  tried, after trimming spaces and dropping a `W/` prefix.
+* A match answers `304 Not Modified` with the ETag and no body. Objects and
+  clone snapshots also repeat their `Cache-Control` header.
+
+Weak comparison matters because proxies that recompress responses mark
+ETags weak.
+
+### 4.9 Capabilities
+
+A capability names an optional feature. Features are negotiated per
+direction:
+
+* **Response features.** A server MUST NOT use a feature in a response unless
+  the request listed it, in `FetchRequest.capabilities` or
+  `PushRequest.capabilities`.
+* **Request features.** A client MUST NOT use a feature in a request unless
+  `ServerInfo.capabilities` lists it.
+* Everyone ignores capabilities they don't know.
+* zstd and zstd-delta frames are part of the base protocol and never appear
+  as capabilities.
+
+| Capability | Direction | Meaning |
+| --- | --- | --- |
+| `abort-record` | fetch response | The pack may end with an abort record (§3.10). |
+
+Push, `has` and uploads define no capabilities in version 1.
+
+---
+
+## 5. Endpoints
+
+`…` stands for `/api/shelter/v1/projects/{path}`.
+
+### 5.1 `GET /api/shelter/v1/info`
+
+Response: `ServerInfo`.
+
+| Field | Reference value |
+| --- | --- |
+| `server_version` | `shelter-server/0.1.0` |
+| `api_versions` | `[1]` |
+| `capabilities` | `["abort-record"]` |
+| `max_pack_size` | `1073741824` by default |
+| `max_inline_pack_size` | `8388608` by default |
+| `object_formats` | `["git"]` |
+
+A server lists in `capabilities` every feature it supports (§4.9).
+
+### 5.2 `GET /api/shelter/v1/projects?prefix=P&after=A&limit=N`
+
+Response: `ProjectList`.
+
+* `prefix` keeps projects whose path starts with `P`. Default `""`.
+* `after` keeps projects whose path sorts after `A`. Default `""`.
+* `limit` defaults to 100 and is clamped to 1–1000. A non-numeric value
+  answers `400 bad_message`.
+* Paths sort segment by segment, comparing segments byte-wise, so
+  `a/b` < `a/b/c` < `a/b-c`. `prefix` is a plain string prefix of the path.
+* `next_after` is the last returned path if more results exist, otherwise
+  `""`.
+* For projects not loaded in memory, `op_seq`, `default_bookmark` and
+  `description` may lag behind the latest operation.
+* A listing MAY include a project that is being created, moved or deleted
+  (§5.13, §5.14), which `GET …` answers with `404 project_not_found`.
+
+### 5.3 `GET …`
+
+Response: `ProjectInfo` for the latest operation, or `404 project_not_found`.
+
+### 5.4 `POST …` (create)
+
+Request: `CreateProjectRequest`. Response: `201 Created` with `ProjectInfo`.
+
+#### 5.4.1 Validation, in order
+
+| Check | Error |
+| --- | --- |
+| `object_format` is set | `400 bad_object_format` `missing object format` |
+| `name == "git"` | `bad_object_format` |
+| `object_id_length == 20` | `bad_object_format` |
+| `0 < change_id_length ≤ object_id_length` | `bad_object_format` |
+| `root_commit_id` and `empty_tree_id` are `object_id_length` bytes | `bad_object_format` |
+| `root_change_id` is `change_id_length` bytes | `bad_object_format` |
+| `empty_tree_id` is the hash of the empty tree | `bad_object_format` |
+| `default_bookmark` (`""` → `main`) is a valid ref name | `400 bad_ref_name` |
+| the project doesn't exist | `409 project_exists` |
+
+Creation picks 16 random bytes as `project_id` and writes operation 0 with
+description `create project`, an empty client and an empty view. Clients
+use `project_id` to tell whether a changed URL points at the same project.
+A move (§5.13) keeps it; a project created at a freed path gets a new one.
+
+### 5.5 `GET …/-/view`
+
+Response: `View` of the latest operation, with refs sorted by name.
+
+* Response headers are `ETag: "op-{op_seq}"` and `Cache-Control: no-cache`.
+* A matching `If-None-Match` (§4.8) gets `304 Not Modified`.
+
+### 5.6 `POST …/-/fetch`
+
+Request: `FetchRequest`. Response: `200`,
+`Content-Type: application/x-shelter-fetch`, or `303 See Other` (§5.6.4).
+
+#### 5.6.1 Request semantics
+
+| Field | Meaning |
+| --- | --- |
+| `haves` | Commits the client has, with closure. Unknown or malformed IDs are ignored. |
+| `bookmarks` | Exact names. Empty means all. Names the server lacks are silently absent from the response. |
+| `skip_tags` | Omit tags from the view and from `wants`. |
+| `wants` | Extra commits to send even if no ref points at them. Each MUST exist, else `404 unknown_commit`. |
+| `capabilities` | §4.9. |
+
+#### 5.6.2 Server algorithm
+
+1. Read the latest operation's view.
+2. `partial = (bookmarks non-empty)`. The selected bookmarks are the view's
+   bookmarks, filtered to the requested names when partial.
+3. The selected tags are all tags, or none with `skip_tags`.
+4. `wants` = added IDs of every selected ref target, plus
+   `FetchRequest.wants`.
+5. `haves'` = the `haves` that the server knows.
+6. `send` = `missing(wants, haves')` (§6.2), parents first.
+7. Predecessor hints. If `send` and `haves'` are both non-empty, take the
+   first 10,000 commits of `missing(haves', wants)`, the commits the client
+   has outside the wanted history. Index them by change ID.
+8. Write `varint(len(header)) ‖ header`, where
+   `header = FetchResponseHeader{ view{op_seq, selected bookmarks, selected tags}, partial }`.
+   The server sends this before planning anything.
+9. Plan commit by commit (§6.1), passing as hints the indexed commits with
+   the same change ID. After each commit, choose frames (§6.4) and append
+   them to the pack. The reference server flushes every 256 KiB.
+10. Write the end record and trailer.
+
+The response is a consistent snapshot. Its objects match the view at
+`view.op_seq`.
+
+If the server fails mid-stream, it MUST NOT send a well-formed trailer. With
+the `abort-record` capability it ends the pack with an abort record carrying
+the error (§3.10). Without it, it aborts the connection, and the client sees
+a truncated pack.
+
+#### 5.6.3 Response body
+
+```text
+varint(n) ‖ FetchResponseHeader (n bytes) ‖ pack
+```
+
+* `partial = true` means bookmarks missing from the view were not requested.
+  They are not deletions.
+* An up-to-date client receives the header and a 42-byte empty pack.
+* The header carries no counts. The end record does.
+
+#### 5.6.4 Clone redirect
+
+A request is a **full clone** when `haves`, `wants` and `bookmarks` are all
+empty and `skip_tags` is false. For a full clone the server MAY answer:
+
+```text
+303 See Other
+Location: clones/{hash}
+```
+
+`hash` is the lower-case hex BLAKE3 of the complete response body (header
+and pack) that the server stored. The location is relative, so against
+`…/-/fetch` it resolves to `…/-/clones/{hash}`, which also works behind
+path-rewriting proxies.
+
+* Clients MUST follow the redirect with a GET, as HTTP clients do by
+  default.
+* If the GET answers `404 clone_expired`, the client repeats the POST once.
+* The snapshot's view is consistent. Its `op_seq` may be older than the
+  latest operation if only non-ref operations, such as compaction, happened
+  since.
+
+The reference server redirects whenever the clone cache is enabled. It
+builds the snapshot on first request, serializing builders per project,
+then redirects. If the body grows past the cache limit (default 256 MiB), it
+streams the response directly with `200` instead. Snapshots are shared by all
+cloners, so they never contain an abort record. A failure while building or
+streaming one aborts the connection.
+
+### 5.7 `GET …/-/clones/{hash}`
+
+* `hash` MUST be 64 lower-case hex characters, else `400 bad_clone_id`.
+* `200` with the stored body, `Content-Type: application/x-shelter-fetch`,
+  `Cache-Control: public, max-age=31536000, immutable` and
+  `ETag: "{hash}"`.
+* A matching `If-None-Match` (§4.8) gets `304 Not Modified` while the
+  snapshot exists.
+* `404 clone_expired` once the snapshot is deleted, conditional or not.
+
+*(Reference behavior.)* The pointer key is `hex(BLAKE3(View{op_seq: 0,
+bookmarks, tags} as protobuf)[0..16])`, so it depends only on refs. The body
+is written before the pointer. When a new snapshot is built, older pointers
+are deleted at once and older bodies after a grace of 600 seconds.
+
+### 5.8 `POST …/-/has`
+
+Request: `HasRequest`. Response: `HasResponse`.
+
+* `bitmap` has `ceil(n / 8)` bytes for `n` IDs.
+* Bit `i % 8` (LSB first) of byte `i / 8` is set iff the server has
+  `commit_ids[i]` **published**. Unpublished uploads don't count. By §2.8
+  the bit stands for the whole closure.
+* IDs of the wrong length are simply absent.
+* A request MUST list at most 50,000 IDs. More answer `413 too_large`, so
+  clients split larger sets into several requests.
+* Clients SHOULD check that the bitmap length is `ceil(n / 8)`.
+
+### 5.9 `GET …/-/objects/{kind}/{id}`
+
+Returns one published object's payload, `Content-Type:
+application/octet-stream`. It is meant for debugging, web frontends and
+future lazy fetching.
+
+1. `kind` ∈ `commit|tree|file|symlink`, else `400 bad_kind`.
+2. `id` is hex (either case accepted) decoding to `object_id_length` bytes,
+   else `400 bad_object_id`.
+3. Unknown object: `404 object_not_found`.
+4. Every success and `304` carries
+   `Cache-Control: public, max-age=31536000, immutable`,
+   `ETag: "{lower-case hex id}"` and `Vary: Accept-Encoding`.
+5. A matching `If-None-Match` (§4.8) answers `304`.
+6. If the request accepts `zstd` and the server stores the object as a zstd
+   frame, the body is that zstd frame with `Content-Encoding: zstd`.
+   "Accepts" means some `Accept-Encoding` element names `zstd`
+   (case-insensitive) without a `q=0` parameter. Otherwise the body is the
+   raw payload.
+
+A malformed path such as `objects/tree` without an ID answers
+`405 method_not_allowed` in the reference server.
+
+### 5.10 `POST …/-/packs`
+
+Uploads a pack without publishing it.
+
+* Query: `base=ID`, repeated. Each names an earlier upload to **this
+  project**, published or not, whose objects may serve as delta bases.
+  Other query parameters are ignored.
+* Body: a pack, at most `max_pack_size` bytes.
+* Response: `PackUploadResponse`.
+
+#### 5.10.1 Validation algorithm
+
+```text
+load every base pack: malformed ID → 400 bad_pack_id; never uploaded → 400 unknown_pack
+                      (already-published base packs are skipped)
+check magic/length/header, then the trailer checksum      → 400 bad_pack
+for each frame in order:
+    received += 1
+    len(id) ≠ L or (delta and len(base_id) ≠ L)           → 400 bad_object_id
+    if delta: base payload from, in order:
+        an earlier frame of this upload, a published object, an object of a base pack
+        none                                              → 400 missing_delta_base
+    decode (size > 512 MiB, zstd failure, size mismatch)  → 400 bad_pack
+    SHA-1 check                                           → 400 object_id_mismatch
+    commit: §2.6 decode    tree: §2.5 decode    symlink: UTF-8   → 400 bad_object
+    if (kind, id) seen earlier in this upload, or already published:
+        don't store it again
+at the end record: data after it, or count mismatch       → 400 bad_pack
+```
+
+Every frame is validated, including frames of objects the server already
+has, so an accepted upload contains no invalid frame. Validation completes
+before anything is stored, so a failed upload stores nothing.
+
+#### 5.10.2 Response
+
+| Field | Meaning |
+| --- | --- |
+| `pack_id` | ID of the stored pack. `""` if no new object was stored (empty pack, or all objects already published). |
+| `objects_received` | Frames in the upload, duplicates included. |
+| `objects_stored` | New objects stored. |
+| `commits_stored` | New commits stored. |
+
+#### 5.10.3 Pack ID contract *(interop)*
+
+* A pack ID is 64 lower-case hex characters.
+* Clients MUST treat it as opaque. It is not derived from the uploaded bytes,
+  and a client cannot predict it.
+* Uploading the same new objects again yields the same ID in the reference
+  server, so retries are idempotent.
+* An upload publishes nothing. Its objects become visible to `has`, fetch and
+  the object endpoint only when a push that names it is accepted and writes
+  an operation.
+* A server MAY delete unpublished uploads after a grace period. The reference
+  `gc` waits 24 hours by default, matching the client's reuse window (§7.6.6).
+
+#### 5.10.4 Reference stored pack *(reference behavior)*
+
+The reference server re-frames each upload into a stored pack. Every object
+gets a full frame (raw or zstd, never a delta). An uploaded delta is
+recompressed with plain zstd for the full frame, and the uploaded delta frame
+is kept beside it when smaller. The stored file is:
+
+```text
+file   = "SHSP" ‖ 0x01 ‖ 00 00 00 ‖ u64le(len(index)) ‖ index ‖ pack
+index  = PackIndex protobuf (storage.proto)
+pack_id = hex(SHA-256(file))
+```
+
+See [../storage.md](../storage.md) for the rest of the layout.
+
+### 5.11 `POST …/-/push`
+
+Request: `PushRequest`. Response: `200 PushResponse` whenever the updates
+were evaluated, or an error.
+
+#### 5.11.1 Request semantics
+
+| Field | Meaning |
+| --- | --- |
+| `packs` | Pack IDs from `…/-/packs` to publish. IDs already published are ignored. |
+| `pack` | Optional inline pack, ingested like §5.10 with `packs` as its `?base=` list. |
+| `bookmarks`, `tags` | Compare-and-swap updates. |
+| `description` | Stored in the operation log. Empty means a generated description. |
+| `client` | Free-form, unauthenticated, stored as given. The reference client sends `shelter-cli/0.1.0 jj/0.44.0`. |
+| `capabilities` | Response features the client handles (§4.9). None are defined for push in version 1. |
+
+In a `RefUpdate`, unset `expected` means "the ref must not exist", unset
+`new_target` means "delete the ref", and `force` skips the `expected` check.
+
+#### 5.11.2 Server algorithm
+
+```text
+1. For every update (bookmarks, then tags), validate expected and new_target
+   if set (§2.11)                                   → 400 bad_ref_target, nothing evaluated
+   message: "{field} of {bookmark|tag} \"{name}\": {reason}"
+2. If pack is non-empty:
+     len(pack) > max_inline_pack_size               → 413 too_large
+     ingest it (§5.10) with bases = packs           → any §5.10 error
+3. Serialize with other pushes to this project. Repeat at most 5 times:
+   a. Reload the latest operation (another process may have written one).
+   b. overlay = unpublished packs among `packs` + the inline pack
+                                                    → 400 bad_pack_id / unknown_pack
+   c. Evaluate every update (§5.11.3).
+   d. Check prefix conflicts (§5.11.4).
+   e. If any result is STALE or INVALID: reject (§5.11.5).
+   f. If no result is UPDATED: accept without writing (§5.11.5).
+   g. Verify closure (§5.11.6)                       → 400 missing_object
+   h. Write operation seq+1 only if absent: exactly one writer creates a
+      given sequence number. If it already exists, continue at (a).
+   i. Publish the overlay packs and return accepted.
+4. → 409 concurrent_push
+```
+
+#### 5.11.3 Evaluating one update
+
+Updates are evaluated in request order, bookmarks first, then tags, each
+against the current view of its own kind. `actual` is the current target, or
+unset.
+
+| Step | Check | Outcome on failure | Message |
+| --- | --- | --- | --- |
+| 1 | the name is valid (§2.10) | `INVALID` | `invalid ref name` |
+| 2 | the name hasn't appeared earlier among updates of the same kind | `INVALID` | `ref updated twice in one push` |
+| 3 | `new_target`, if set, is resolved | `INVALID` | `conflicted ref targets cannot be pushed` |
+| 4 | …and is not the root commit | `INVALID` | `refs cannot point at the root commit` |
+| 5 | …and is published or among the overlay's commits | `INVALID` | `commit {hex} is not on the server and not in the pushed packs` |
+| 6 | if `new_target == actual`, the outcome is `UNCHANGED` regardless of `expected` and `force` | n/a | `""` |
+| 7 | unless `force`, `expected == actual` | `STALE` | `the ref changed on the server; fetch first` |
+| 8 | the outcome is `UPDATED` | n/a | `""` |
+
+Step 6 makes a retried push succeed after its response was lost. Deleting a
+ref that doesn't exist is `UNCHANGED`.
+
+Every result carries `name`, `is_tag`, `outcome`, `actual` and `message`, in
+request order.
+
+#### 5.11.4 Prefix conflicts
+
+Build the view the push would produce by applying every `UPDATED` change.
+Then, for each `UPDATED` result that **creates** a ref (`actual` unset and
+the name present afterwards), look in the resulting view of the same kind
+for:
+
+* a ref whose name equals the new name cut at any `/`, or
+* a ref whose name starts with `{new name}/`.
+
+If one exists, the result becomes `INVALID` with message
+`conflicts with {bookmark|tag} {other}`. Only the result matters, so one
+push may delete `a` and create `a/b`.
+
+#### 5.11.5 Responses
+
+| Case | `accepted` | `op_seq` | `message` | Results | Side effects |
+| --- | --- | --- | --- | --- | --- |
+| Any `STALE` or `INVALID` | false | current seq | `push rejected; no refs were updated` | `UPDATED` and `UNCHANGED` become `NOT_ATTEMPTED` | none; packs stay unpublished |
+| Only `UNCHANGED` | true | current seq | `everything up to date` | as evaluated | none; packs are not published |
+| At least one `UPDATED` | true | new seq | `""` | as evaluated | operation written, packs published |
+
+When no operation is written, `op_seq` is the operation the updates were
+evaluated against. An all-`UNCHANGED` push leaves its packs unpublished
+because no ref points into them. Every target is already on the server, and
+nothing else needs the objects.
+
+The generated description, used when `description` is empty, is
+`push: ` followed by a comma-separated list of `{create|delete|move} [tag ]{name}`,
+one entry per changed ref, for example `push: move main, create tag v1`.
+
+#### 5.11.6 Closure verification
+
+Before writing, the server checks every commit in the overlay that it
+doesn't already have:
+
+1. Order the new commits parents first. Every parent MUST be a new commit or
+   a published commit, else `400 missing_object` with
+   `push is incomplete: commit {hex} has missing parent {hex}`.
+2. Run the planner (§6.1) over the new commits in that order **without
+   hints**. A commit or tree the planner can't read answers
+   `400 missing_object`.
+3. Every planned object MUST be published or in the overlay, else
+   `400 missing_object` with `push is incomplete: {kind} {hex} (at {path}) is missing`.
+
+By the argument in §6.1.4 this proves the closure invariant for the new
+commits. A client's planner MAY skip more than the server's, for example
+objects the server has elsewhere, because step 3 accepts any published
+object.
+
+A server MAY pass hints to the planner in step 2, for example published
+commits with the same change ID as a new commit. Any published commit is a
+valid hint, because the server holds its closure. Hints make the check read
+fewer trees for rewritten commits. They don't change its outcome, since the
+planner only skips objects the server has.
+
+#### 5.11.7 Linearizability *(interop)*
+
+Pushes are atomic and linearizable per project, across any number of
+server processes. A push applies all of its updates or none. A successful
+push's `op_seq` is exactly one more than the operation its evaluation read.
+
+### 5.12 `GET …/-/ops?limit=N&before=S`
+
+Response: `OperationLog`, newest first.
+
+* `limit` defaults to 20 and is clamped to 1–1000.
+* Without `before`, the log starts at the latest operation. With `before=S`
+  it starts at `min(S − 1, latest)`. `before=0` returns an empty log.
+* Operation 0 is the project's creation.
+* Operation descriptions written by the reference server itself are
+  `create project`, `compact N packs`, `prune`, `edit project` and
+  `move project from {old path}`. Compaction and prune change `op_seq` and
+  the pack list but not the view; edits and moves change neither the view's
+  refs nor the pack list.
+* After a move, the log at the new path holds every operation the project
+  had, with unchanged sequence numbers, followed by the move.
+
+### 5.13 `PATCH …` (update or move)
+
+Request: `UpdateProjectRequest`. Response: `200` with the updated
+`ProjectInfo`, whose `path` is the new path after a move.
+
+#### 5.13.1 Validation, in order
+
+| Check | Error |
+| --- | --- |
+| `{path}` is valid (§2.9) | `400 bad_project_path` |
+| The body decodes | `400 bad_message` |
+| The project exists | `404 project_not_found` |
+| `project_id` is empty or 16 bytes | `400 bad_project_id` |
+| `project_id` is empty or the project's ID | `409 project_id_mismatch` |
+| `path`, if set, is valid (§2.9) | `400 bad_project_path` |
+| `default_bookmark`, if set (`""` → `main`), is a valid ref name | `400 bad_ref_name` |
+| `path`, if set and not `{path}`, has no project | `409 project_exists` |
+
+#### 5.13.2 Semantics
+
+* **Guard.** A non-empty `project_id` makes the request apply only to that
+  project. A client SHOULD send the ID it recorded for the URL, so it never
+  changes a project that took over the path after a move or delete.
+* **Fields.** Unset fields keep their value. `description = ""` clears the
+  description. `default_bookmark = ""` means `main`, as at creation. The
+  object format, `project_id` and `created_at_millis` never change.
+* **No-op.** A request that sets no field, or only sets fields to their
+  current values and `path` to `{path}`, answers the current `ProjectInfo`
+  and changes nothing.
+* **Edits.** A changed `description` or `default_bookmark` is visible to
+  every later request. The reference server records it as an operation
+  `edit project` with an unchanged view, so `op_seq` and the view's ETag
+  advance.
+* **Moves.** With `path` set to another path, the project moves there on
+  the same server. It keeps `project_id`, `created_at_millis`, its refs, its
+  stored objects and its operation log; `op_seq` continues from the old
+  path. The response is the moved project's `ProjectInfo`. Changes to
+  `description` and `default_bookmark` in the same request apply to the
+  moved project.
+* **After the response** to a move, `{path}` answers
+  `404 project_not_found` on every endpoint and is free: creating a project
+  there makes a new project with a new `project_id`. The new path serves the
+  project on every endpoint.
+* Uploads not yet published by a push (§5.10) need not move. A push at the
+  new path naming them fails with `400 unknown_pack`, and the client uploads
+  again (§7.6.6). Clone snapshot URLs (§5.7) of the old path stop working;
+  clients repeat the fetch at the new path.
+
+#### 5.13.3 Concurrency *(interop)*
+
+* Edits and moves are linearizable with pushes. A push either completes
+  before the move, and its refs and objects move along, or fails.
+* A server MUST NOT accept a push at the old path after it has sent the
+  move response, including through other server processes that share the
+  storage. An upload racing the move may still succeed, but no push can
+  publish it at either path.
+* While a move runs, requests at the old path MAY fail with
+  `404 project_not_found`, and requests at the new path answer
+  `404 project_not_found` until the move is complete. A request already in
+  flight on a project that is moved or deleted MAY fail with
+  `404 project_not_found`. It never fails with `500 internal` for that
+  reason, and never observes a partially copied project.
+* Of concurrent moves of one project to different paths, at most one
+  succeeds; the others answer `404 project_not_found` or
+  `409 project_exists`. Concurrent moves to the same path may all answer
+  the moved project.
+* *(reference behavior)* A move is one database transaction that changes
+  the project's path, records the `move project from {old path}` operation
+  and keeps every pack and operation where it is, because storage is keyed
+  by `project_id`. It is atomic: a request sees the project at the old path
+  or at the new one, never at both or neither.
+
+#### 5.13.4 Clients
+
+Clients identify a project by its `project_id`, not its URL. After a move,
+a client re-points the remotes that recorded the project at `{path}` and
+its `project_id` to the new URL and keeps their remote-tracking bookmarks.
+Other clones only see `404 project_not_found` at the old URL. Pointing such a
+remote at the new URL (`shelter remote set-url`) keeps its bookmarks because
+discovery finds the same `project_id` there (§7.1).
+
+### 5.14 `DELETE …`
+
+`DELETE /api/shelter/v1/projects/{path}[?project_id=HEX]`. Response:
+`204 No Content` with an empty body.
+
+| Check, in order | Error |
+| --- | --- |
+| `{path}` is valid (§2.9) | `400 bad_project_path` |
+| The project exists | `404 project_not_found` |
+| `project_id`, if present, is 32 lower-case hex characters | `400 bad_project_id` |
+| `project_id`, if present, is the project's ID | `409 project_id_mismatch` |
+
+Other query parameters are ignored. `project_id` is the guard of §5.13.2.
+
+* Deletion removes the project's refs, operation log and stored objects.
+  It cannot be undone.
+* After the response, every endpoint at `{path}` answers
+  `404 project_not_found`, and the path is free: creating a project there
+  makes a new project with a new `project_id`.
+* The rules of §5.13.3 apply: deletion is linearizable with pushes, a server
+  MUST NOT accept a push at `{path}` after the response, and
+  requests in flight MAY fail with `404 project_not_found`.
+* *(reference behavior)* Deletion is one database transaction that removes
+  the project's records and releases its packs and clone snapshots; asset
+  collection removes their bytes later. A stopped server leaves the project
+  either intact or deleted.
+* Object and clone snapshot responses are cacheable forever (§5.7, §5.9). A
+  CDN or caching proxy may keep serving them after the delete; purge the
+  project's URLs from it.
+
+---
+
+## 6. Algorithms
+
+### 6.1 Object planner *(interop for its guarantees)*
+
+The planner answers one question. Given commits the receiver lacks, which
+objects must be sent, in what order, and against which delta base? The
+reference implementation runs the same planner in three places:
+
+* the client, to build push packs;
+* the server, to build fetch responses;
+* the server, to verify push closure.
+
+Interoperability depends on its guarantees (§6.1.4), not on byte-identical
+output. A different planner is fine if it keeps them.
+
+#### 6.1.1 State
+
+| Variable | Scope | Content |
+| --- | --- | --- |
+| `emitted` | whole transfer | set of `(kind, id)` already planned |
+| `known_roots` | current commit | root-tree terms of parents and hints |
+| `new_roots` | current commit | root-tree terms then extra trees, deduplicated |
+| `moves` | current commit | move sources, built lazily |
+
+#### 6.1.2 Pseudocode
+
+```text
+add_commit(C, hints):
+    if C == root or (commit, C) ∈ emitted: return
+    c = read_commit(C)
+    require len(c.root_tree) odd
+    B = []                                       ordered, deduplicated
+    for P in c.parents, P ≠ root: append each term of read_commit(P).root_tree to B
+    for H in hints, H ≠ root, H ≠ C: append each term of read_commit(H).root_tree to B
+    known_roots = B
+    new_roots = dedup(c.root_tree ++ c.extra_trees)
+    moves = unset
+    for T in new_roots: walk("", T, B)
+    emit(commit, C, "", base = first parent if it isn't root)
+
+has_tree(T, bases) = T == empty_tree or T ∈ bases or T ∈ known_roots
+skips(T, bases)    = has_tree(T, bases) or (tree, T) ∈ emitted
+
+walk(path, T, bases):
+    if skips(T, bases): return
+    t = read_tree(T)
+    base_trees = [read_tree(b) for b in bases if b ≠ empty_tree]
+    for entry (name, value) in t, in tree order:
+        same = values of `name` in each base tree (§2.5.5), in base order
+        child = join(path, name)
+        match value:
+          tree S:
+            sub = [tree IDs in same]
+            if skips(S, sub): continue
+            if sub empty and is_move_source(tree, S): continue
+            walk(child, S, sub)
+          file F:
+            if (file, F) ∈ emitted: continue
+            if some file in same has ID F: continue
+            base = first file ID in same, if any
+            if base is none and is_move_source(file, F): continue
+            emit(file, F, child, base)
+          symlink L:
+            if some symlink in same has ID L: continue
+            if (symlink, L) ∈ emitted: continue
+            if no symlink in same and is_move_source(symlink, L): continue
+            emit(symlink, L, child, base = none)
+          submodule: skip
+    emit(tree, T, path, base = first b in bases with b ≠ empty_tree)
+
+emit(kind, id, path, base): if (kind, id) ∉ emitted: add it; append item
+```
+
+Items are taken out incrementally after each commit, so a sender can stream
+them. `emitted` persists across the whole transfer.
+
+#### 6.1.3 Move sources
+
+Move sources are the objects of the base trees that are not at the same path
+in the new trees. They let a renamed or moved object be skipped. They are
+computed at most once per commit, on the first `is_move_source` call, and
+never when `known_roots` is empty.
+
+```text
+find_move_sources():
+    objects = {}; unexpanded = []; budget = 4096
+    stack = [("", R, known_roots) for R in new_roots]; visited = {}
+    while stack:
+        (path, T, bases) = pop
+        if has_tree(T, bases) or T ∈ visited: continue
+        visited += T
+        t = read_tree(T); base_trees = [read_tree(b) for b in bases if b ≠ empty_tree]
+        for base_tree in base_trees, for base entry (name, v) in it:
+            n = value of `name` in t
+            moved = n absent
+                 or (v tree,      n tree)      → false
+                 or (v file,      n file)      → v.id ≠ n.id
+                 or (v symlink,   n symlink)   → v ≠ n
+                 or v submodule                → false
+                 or kinds differ               → true
+            if moved: add(join(path, name), v)
+        for each tree entry (name, S) of t: push (join(path, name), S, [tree IDs named `name` in base_trees])
+
+add(path, v):  tree S → if (tree, S) newly added: unexpanded.push((path, S))
+               file F → objects += (file, F);  symlink L → objects += (symlink, L)
+
+is_move_source(kind, id):
+    loop:
+        if (kind, id) ∈ objects: return true
+        if budget == 0 or unexpanded empty: return false
+        (path, S) = unexpanded.pop()              LIFO
+        if S == empty_tree: continue
+        budget -= 1
+        for entry (name, v) of read_tree(S): add(join(path, name), v)
+```
+
+A budget that runs out only means some moved objects are sent again.
+
+#### 6.1.4 Guarantees
+
+1. **Completeness.** Let the receiver have the closure of every parent and
+   hint of C, or have received them earlier in this transfer. Then after
+   C's items arrive, the receiver has C's closure.
+2. **Base availability.** Every suggested base is an object the receiver
+   has under (1), at a matching kind.
+3. **Order.** Items come in dependency order (§3.6).
+
+The skip rules are safe because every base tree comes from a parent or hint
+the receiver holds with its closure. An object found at the same path, in a
+known root, or among move sources is therefore reachable from something the
+receiver has. Kinds must match, because a file and a symlink with equal
+bytes are different objects.
+
+The rule is conservative. A revert, a cherry-pick or a copy that keeps its
+source re-sends content the receiver has elsewhere. Receivers MUST tolerate
+that.
+
+### 6.2 Fetch negotiation
+
+The server computes `missing(wants, haves)`, the commits reachable from
+`wants` but not from `haves`, on its commit graph.
+
+* `gen(root) = 0`.
+* `gen(c) = 1 + max(gen(p) for p in parents(c))`.
+* The root commit is a node, but it is never returned.
+
+```text
+missing(wants, haves):
+    flags = {}; heap = max-heap ordered by (gen, node index); interesting = 0
+    mark(n, f):
+        before = flags[n]; flags[n] |= f
+        if n queued:      if before == WANT and flags[n] has HAVE: interesting -= 1
+        elif before == 0: queue n; if flags[n] == WANT: interesting += 1
+    mark(h, HAVE) for h in haves
+    mark(w, WANT) for w in wants
+    result = []
+    while interesting > 0 and heap not empty:
+        n = pop
+        if flags[n] == WANT: interesting -= 1; if n ≠ root: result += n
+        for p in parents(n): mark(p, flags[n])
+    return result sorted by (gen, node index)       parents first
+```
+
+A node is popped only after every higher-generation node, so its flags are
+final when popped. The walk stops once everything still queued is reachable
+from a have. The cost is proportional to the answer plus a thin boundary.
+
+Any algorithm that returns the same set in a topological order is
+conforming.
+
+### 6.3 Predecessor hints
+
+jj rewrites commits often, through `describe`, `squash`, `rebase` and
+`absorb`. A rewritten commit's tree is usually close to its previous version,
+but that version isn't its parent. Hints feed previous versions into the
+planner as extra bases. Both sides pick hints by change ID among commits the
+receiver is known to have.
+
+| Side | Hint pool | Cap |
+| --- | --- | --- |
+| Server, fetch | `missing(haves', wants)`, the client's commits outside the wanted history | first 10,000 |
+| Client, push | `ancestors(old targets that the server confirmed) − ancestors(new targets)`, the commits being replaced | 10,000 |
+
+Hints never affect correctness, because a hinted commit is always inside the
+receiver's closure. The server's closure verification uses no hints.
+
+### 6.4 Fetch frame selection *(reference behavior)*
+
+The reference server never compresses on the fetch path. For each planned
+item it copies a stored frame verbatim:
+
+* the stored **delta frame** if its base equals the planner's suggested base,
+  or the base was already sent earlier in this response under the same kind;
+* the **full frame** otherwise.
+
+Any server MUST ensure each delta frame it sends has a base the client has
+(§3.4). The suggested base satisfies that by §6.1.4.
+
+---
+
+## 7. Client behavior
+
+Sections 7.1–7.3 are needed for interoperability with deployed servers and
+proxies. Sections 7.4–7.6 describe the reference client so a reimplementation
+can match its user-visible semantics.
+
+### 7.1 URLs and discovery
+
+1. Accept only `http` and `https`. Refuse URLs with user info, a query or a
+   fragment. Drop one trailing `/`. Refuse empty path segments.
+2. For path segments `s1 … sn`, form candidates
+   `(origin/s1/…/sk, s(k+1)/…/sn)` for `k = 0 … n−2`. Keep only candidates
+   whose project part is valid (§2.9). Probe them shortest root first.
+3. A probe is `GET {root}/api/shelter/v1/info`. It succeeds when the status is 2xx,
+   the content type is exactly `application/x-protobuf`, the body decodes as
+   `ServerInfo`, and `api_versions` contains 1.
+4. A non-empty `api_versions` without 1 means "Shelter, unsupported version".
+   `401` is an authentication error and stops discovery. Anything else means
+   "not here".
+5. The first success wins. `GET {root}/api/shelter/v1/projects/{path}` then records
+   `project_id`, the object format, the default bookmark and both pack limits.
+   A recorded `project_id` identifies the project across moves (§5.13.4).
+
+Server-only commands (project listing) probe `k = 0 … n` instead.
+
+### 7.2 Credentials
+
+* The reference server does not yet check credentials on the protocol
+  endpoints. A deployment that needs access control puts an authenticating
+  proxy in front.
+* The client looks up credentials by `{root}/api/shelter/v1`. The longest stored
+  server URL that is a prefix on a `/` boundary wins.
+* A bearer token is sent as `Authorization: Bearer {token}`. A user name and
+  password are sent as HTTP Basic.
+* `SHELTER_TOKEN`, when non-empty, overrides stored credentials.
+* Timeouts are 15 s to connect and 60 s without receiving data.
+
+### 7.3 Object format check
+
+Before every clone, fetch and push, compare all six `ObjectFormat` fields
+(§2.2) with the local repository and stop on any difference.
+
+### 7.4 Clone
+
+1. Discover (§7.1). Check that the default local format matches before
+   touching disk.
+2. Create a non-colocated, Git-backed jj repository and compare formats.
+3. Save the remote.
+4. Fetch with an empty `FetchRequest`. That is a full clone, so expect a 303
+   (§5.6.4). Don't record synthetic predecessors.
+5. If `git.track-default-bookmark-on-clone` is true (the default), track the
+   default bookmark.
+6. Create a working-copy commit on the default bookmark's target.
+
+### 7.5 Fetch
+
+#### 7.5.1 Request
+
+| Field | Value |
+| --- | --- |
+| `haves` | Deduplicated added IDs of every remote bookmark and remote tag (all remotes), every local bookmark and every local tag, kept only if present in the local index |
+| `bookmarks` | `-b` names, else empty |
+| `skip_tags` | `--no-tags` |
+| `wants` | empty |
+| `capabilities` | `["abort-record"]` |
+
+#### 7.5.2 Streaming import
+
+1. Read until a complete `varint(len) ‖ FetchResponseHeader` is buffered.
+   Reject `len` over 256 MiB.
+2. Feed the rest into the pack decoder. For each frame:
+   * resolve a delta base from recently received payloads (LRU, 1024 entries,
+     each ≤ 4 MiB) or the local object database, else fail with "the server
+     sent a delta against … which is missing locally";
+   * decode with a 1 GiB size limit;
+   * decode trees (§2.5) and commits (§2.6) to validate them;
+   * before the first commit, write the empty tree;
+   * write the payload into the Git object database, which computes the ID.
+     A mismatch aborts.
+3. After the trailer, the attempt succeeds. An abort record (§3.10) ends the
+   fetch with the server's error.
+
+#### 7.5.3 Resume
+
+* A transport error, or a stream ending before the trailer, is an
+  *interruption*. Pack errors, object errors and abort records are fatal.
+* On interruption, retry up to 3 times. Before each retry, add to `haves` the
+  heads of the commits received so far, meaning received commits that aren't
+  a parent of another received commit. Frames arrive in dependency order, so
+  each received commit's closure is complete.
+* The header of the last attempt is the one applied.
+* Received heads are registered with jj even when the fetch finally fails.
+
+#### 7.5.4 Applying the view
+
+All of this happens in one jj transaction. The reference client delegates
+bookmark import to jj-lib 0.44 (`git::import_some_refs`) and implements tag
+import itself with the same rules. This section states those rules so a
+client without jj-lib reaches the same result.
+
+##### 7.5.4.1 Steps
+
+1. Validate bookmarks. Each name MUST be valid (§2.10), each target
+   resolved, and no name may repeat. With `partial`, ignore names that
+   weren't requested.
+2. Every bookmark target MUST exist locally as a commit, else fail with
+   "… points to commit … which the server did not send".
+3. Take `.jj/repo/shelter/refs.lock`.
+4. Make the Git refs `refs/remotes/<remote>/*` match the bookmarks, only the
+   requested names when partial. Delete first, so `a` can become `a/b`. A
+   client that doesn't mirror Git refs skips this step.
+5. Apply the bookmark changes (§7.5.4.2) with kind *bookmark*.
+6. Unless `skip_tags`, apply the tag changes with kind *tag*. Tags go second,
+   so the bookmark pass still sees the old tag targets as pins, and the tag
+   pass then abandons commits that only old tags reached.
+7. Commit the transaction. Then rebase descendants of abandoned and rewritten
+   commits (§7.5.4.6) and update the working copy if it moved.
+
+##### 7.5.4.2 Applying one kind
+
+The repository view holds, per kind, local refs `local[name]` and remote refs
+`remote[R][name] = {target, state}` with state `tracked` or `untracked`. An
+absent remote ref has an absent target.
+
+```text
+apply(kind, R, server_refs, scope):
+    # scope: requested names for partial bookmark views, otherwise every name
+    changes = []
+    for name in scope, over names in server_refs or in remote[R] of this kind:
+        old = remote[R][name] or absent
+        new = server_refs[name] or absent
+        if old.target != new: changes += (name, old, new)
+    if changes empty: return
+
+    old_heads     = added IDs of every old.target in changes
+    new_heads     = added IDs of every new in changes
+    old_visible   = current visible heads of the repository
+    imported      = commits among ancestors(new_heads) that weren't in the repository before
+    add new_heads to the visible heads
+
+    for (name, old, new) in changes:
+        state = old.state if old is present else default_state(kind, R, name)
+        if state == tracked:
+            base = old.target if old.state == tracked else absent
+            local[name] = merge_ref(local[name], base, new)          §7.5.4.3
+            add the added IDs of local[name] to the visible heads
+        remote[R][name] = {target: new, state}
+
+    abandoned = []
+    if git.abandon-unreachable-commits and old_heads non-empty:
+        abandoned = abandon(old_heads)                              §7.5.4.4
+    rewritten = {}
+    if git.record-synthetic-predecessors and new_heads non-empty:
+        rewritten = record_rewrites(kind, old_visible, old_heads, new_heads, imported)   §7.5.4.5
+    abandoned -= rewritten                                          (reporting only)
+```
+
+`default_state` decides the state of a ref the client sees for the first
+time:
+
+* A bookmark is tracked if its name matches the string pattern
+  `remotes.<R>.auto-track-bookmarks` (jj's glob syntax by default),
+  otherwise untracked.
+* A tag is always tracked.
+* An existing remote ref keeps its state. Tracking is decided once, when
+  the ref first appears.
+
+Clone overrides this for the default bookmark (§7.4 step 5).
+
+##### 7.5.4.3 Ref merge
+
+`merge_ref(left, base, right)` merges three `RefTarget` term lists as jj's
+`merge_ref_targets` does. `None` stands for an absent term. Commit
+ancestry `is_ancestor(a, b)` includes `a == b`.
+
+```text
+merge_ref(left, base, right):
+    # 1. trivial merge of the three targets as whole values
+    if left == right:  return left
+    if left == base:   return right
+    if right == base:  return left
+
+    # 2. flatten into one term list, negating the base
+    m = left.terms ‖ invert(base.terms) ‖ right.terms
+    invert([a0, r0, a1, r1, …, r(n−1), an]) = [a1, r0, a2, r1, …, an, r(n−1), a0]
+
+    # 3. simplify: cancel each add against an equal remove
+    i = 0
+    while i < len(m):                         i walks adds (even positions)
+        j = first odd position with m[j] == m[i]
+        if j exists:
+            swap m[i] and m[j+1]; delete m[j] and m[j+1]   (stay at i)
+        else:
+            i += 2
+
+    # 4. trivial resolution of the simplified list
+    count each value: +1 per add position, −1 per remove position
+    drop values whose count is 0
+    if one value is left:               return [that value]
+    if two are left:                    return [the one with positive count]
+
+    # 5. ancestry-based reduction
+    loop:
+        find the first pair of adds (p, q), p before q, both non-None, with
+            m[p] == m[q], or one an ancestor of the other
+          and let x be the ancestor (p if equal) at add slot k
+          and a first remove slot r whose value is None or an ancestor of m[x]
+        if none: return m
+        swap_remove(m, 2k), then swap_remove(m, 2r + 1)
+            swap_remove(v, i) removes v[i] and moves the last element into
+            position i; the second call sees the result of the first
+```
+
+A result with more than one term is a conflicted ref. This is how both sides
+moving a bookmark produces a conflict, while a fast-forward on either side
+resolves.
+
+##### 7.5.4.4 Abandoning unreachable commits
+
+This runs after the refs of the pass are updated.
+
+```text
+abandon(old_heads):
+    pins = added IDs of every local bookmark and local tag
+         ∪ (added IDs of every untracked remote bookmark and tag, all remotes)
+             ∩ ancestors(visible heads)
+         ∪ {root}
+    result = (ancestors(old_heads) − ancestors(pins)) ∩ ancestors(visible heads)
+    record each commit in result as abandoned
+```
+
+Tracked remote refs don't pin. Their targets were merged into the local
+refs, which do. The working-copy commit doesn't pin either. If it sits on an
+abandoned commit, it is rebased onto that commit's parents in §7.5.4.6.
+
+##### 7.5.4.5 Recording rewrites
+
+Commits are matched by change ID. Lists of commits come in jj's revset
+order, newest index position first.
+
+```text
+record_rewrites(kind, old_visible, old_heads, new_heads, imported):
+    old_by_change = change_id → commits in ancestors(old_heads) − ancestors(new_heads)
+    new_by_change = change_id → commits in ancestors(new_heads) − ancestors(old_visible)
+    rewritable    = (ancestors(old_heads) − ancestors(new_heads)) ∩ ancestors(old_visible)
+    rewritten = {}
+    for (change, new_ids) in new_by_change:
+        old_ids = old_by_change[change] or []
+        if kind == bookmark:                      # tags skip predecessors
+            for n in new_ids ∩ imported:
+                set predecessors(n) = [old_ids[0]] if old_ids else []
+        if git.abandon-unreachable-commits:
+            sources = old_ids ∩ rewritable
+            if len(new_ids) == 1: record each source as rewritten into new_ids[0]
+            else:                 record each source as divergently rewritten into new_ids
+            rewritten += sources
+    return rewritten
+```
+
+For tags the reference client records rewrites only. jj-lib doesn't let
+other crates set predecessors, so tag imports leave `jj evolog` unlinked.
+
+##### 7.5.4.6 Rebasing descendants
+
+When the transaction commits, jj rewrites the rest of the repository:
+
+| Record | Descendants | Local refs at the old commit | Working copy at the old commit |
+| --- | --- | --- | --- |
+| abandoned | rebased onto the old commit's parents | moved to the parents or deleted, per jj's settings | new commit on the parents |
+| rewritten into N | rebased onto N | moved to N | moved to N |
+| divergently rewritten into N₁…Nₖ | left alone | conflicted between N₁…Nₖ | moved to N₁ |
+
+A rewrite record replaces an abandon record for the same commit. This is how
+a teammate's amend moves local work onto the new version.
+
+### 7.6 Push
+
+#### 7.6.1 Update selection
+
+Selection and classification mirror `jj git push`. The reference client
+never pushes tags and never sets `force`.
+
+| Flags | Selected bookmarks |
+| --- | --- |
+| none | bookmarks pointing into `remote_bookmarks(remote=<R>)..@` |
+| `-b PATTERN` | bookmarks matching the jj string pattern (glob by default), including new ones and deletions |
+| `-r REVSET` | bookmarks pointing into the revset |
+| `-c REVSET` | a new bookmark on each revision, named by `templates.git_push_bookmark` (default `"push-" ++ change_id.short()`) |
+| `--named NAME=REVSET` | a new bookmark `NAME` on the revision |
+| `--tracked` | every tracked bookmark |
+| `--all` | every local bookmark, including new ones |
+| `--deleted` | tracked bookmarks deleted locally, alone or with `--tracked` or `--all` |
+
+`--all`, `--tracked` and `--deleted` replace the other selectors. The others
+combine. Each selected bookmark is then classified:
+
+| Classification | Named (`-b`, `-c`, `--named`) | Bulk (`-r`, `--tracked`, `--all`, default) |
+| --- | --- | --- |
+| already matches the remote | skipped | skipped |
+| local bookmark conflicted | error | warning, skipped |
+| remote bookmark conflicted | error | warning, skipped |
+| remote bookmark exists but untracked | error, hint `jj bookmark track NAME@R` | warning, skipped |
+| new on the remote | pushed (with `-b`, only if no other remote tracks it) | pushed with `--all`, else warning |
+| deleted locally | pushed | pushed with `--deleted`, else warning |
+| update | pushed | pushed |
+
+Before sending, the commits each update would publish are checked. They
+need descriptions unless `--allow-empty-description`, may not match
+`git.private-commits` unless `--allow-private`, and must pass §2.6.6.
+Conflicted commits get a warning, and an error when they would land on the
+project's default bookmark without `--allow-conflicts`. A failed check is
+an error for named bookmarks and skips bulk ones with a warning.
+
+Each update is:
+
+```text
+RefUpdate{ name, expected = last-seen remote-tracking target (unset if none),
+           new_target = local target (unset for deletion), force = false }
+```
+
+Clients SHOULD refuse to push commits that fail §2.6.6.
+
+#### 7.6.2 Computing what to send
+
+```text
+new_heads  = new targets of all updates
+known      = added IDs of this remote's remote bookmarks and tags, present locally
+candidates = ancestors(new_heads) − ancestors(known) − root
+present    = has(known ∪ candidates)            in chunks of 50,000
+if some known ∉ present:
+    known      = known ∩ present
+    candidates = recompute
+missing    = candidates − ancestors(present ∪ reused pending commits)   parents first
+```
+
+A push with no new targets skips `has`.
+
+#### 7.6.3 Planning and packing
+
+* Plan `missing` with predecessor hints (§6.3).
+* Encode each item with §3.8, using the item's suggested base.
+* Split into packs of at most `max_pack_size` bytes. Each pack ends right
+  after a commit frame. A pack's size is
+  `8 + frame bytes + 1 + len(varint(count)) + 32`. A single commit whose
+  frames alone exceed the limit is an error naming the commit.
+
+#### 7.6.4 Sending
+
+```mermaid
+flowchart TD
+    A[packs built] --> B{exactly one pack and size ≤ max_inline_pack_size?}
+    B -- yes --> C[POST push with inline pack]
+    B -- no --> D{any packs?}
+    D -- no --> E[POST push, no pack]
+    D -- yes --> F[GET view: each update's actual must equal expected or new target]
+    F -- lease broken --> G[fail: fetch first]
+    F -- ok --> H[POST packs?base=all pack IDs so far, in order]
+    H --> I[record pending upload; append pack_id unless empty]
+    I --> H
+    H -- done --> J[POST push with packs list]
+```
+
+Every upload names, as `?base=`, the reused pending packs and every earlier
+pack of this push, so deltas may cross pack boundaries.
+
+#### 7.6.5 Retries
+
+| Error | Action |
+| --- | --- |
+| `413 too_large` | Refresh limits from `GET /api/shelter/v1/info`, persist them, rebuild packs, retry once. |
+| `unknown_pack` or `missing_object`, with pending packs reused | Drop the reused entries, replan without them, retry once. |
+| anything else | Fail. |
+
+#### 7.6.6 Pending uploads
+
+The file is `.jj/repo/shelter/pending/<remote>.toml`.
+
+```toml
+[[uploads]]
+packs = ["<pack id>"]
+commits = ["<hex commit id>", …]
+uploaded-at = 1767225600      # Unix seconds
+```
+
+* Each successful upload appends an entry.
+* Entries older than 24 hours are ignored. Unparseable files are treated as
+  empty.
+* A push reuses every entry with at least one commit in `missing`. It lists
+  the entry's packs in `PushRequest.packs` and treats its commits as present.
+* An accepted push clears the file.
+
+#### 7.6.7 Results
+
+* **Accepted.** Set each `name@remote` to the new target, tracked, or remove
+  it for deletions. Clear pending uploads, export the remote's Git refs and
+  commit the jj transaction.
+* **Rejected.** Discard the transaction and report each `STALE` result as
+  "bookmark X moved on the server (to A) since it was last fetched (at B);
+  run `shl fetch` first". Report `INVALID` results with the server's
+  message.
+* A retried push whose first response was lost is accepted with `UNCHANGED`
+  results and recorded like any accepted push.
+
+---
+
+## 8. Consistency model
+
+| Operation | Guarantee |
+| --- | --- |
+| Fetch | Reads one operation and serves objects consistent with its view. |
+| Push | Atomic and linearizable per project. |
+| Upload | Invisible until a push publishes it. |
+| `has`, objects | Published state only. |
+| Compaction, prune | New operation, same view, different pack list. Fetch results are unchanged. |
+| Edit | Linearizable with pushes. Same view and pack list. |
+| Move, delete | Linearizable with pushes. No write is accepted at the old path after the response. Requests in flight may fail with `project_not_found`. |
+
+---
+
+## 9. Constants
+
+| Constant | Value |
+| --- | --- |
+| API root | `/api/shelter` |
+| API prefix | `/api/shelter/v1` |
+| Protocol version | 1 |
+| Endpoint separator | `/-/` |
+| Project path segments | 2–8 |
+| Project segment length | 1–100 |
+| Ref name length | 1–255 bytes |
+| Pack magic, version | `SHPK`, 1 |
+| Pack header, trailer | 8 bytes, 32 bytes |
+| Empty pack | 42 bytes |
+| Max varint length | 10 |
+| Delta window log | ≤ 27 |
+| Encoder raw threshold | < 64 bytes |
+| Encoder small-delta comparison | ≤ 4096 bytes |
+| zstd level (reference) | 3 |
+| `max_pack_size` default | 1 GiB |
+| `max_inline_pack_size` default | 8 MiB |
+| Other POST body limit | max(64 MiB, inline + 1 MiB) |
+| Server object size limit | 512 MiB |
+| Client object size limit | 1 GiB |
+| Push attempts on lost race | 5 |
+| Move-source tree reads per commit | 4096 |
+| Hint commits | 10,000 |
+| `has` IDs per request | ≤ 50,000 (server enforces) |
+| Abort record message | ≤ 1 MiB |
+| Fetch resume retries | 3 |
+| Clone cache limit default | 256 MiB |
+| Clone snapshot grace | 600 s |
+| Pending upload reuse window | 24 h |
+| Project list limit | default 100, max 1000 |
+| Ops limit | default 20, max 1000 |
+
+---
+
+## 10. Design rationale
+
+These are the reasons behind choices a reimplementation might be tempted to
+change.
+
+| Choice | Reason | Cost |
+| --- | --- | --- |
+| Git object bodies as payloads | IDs reproduce byte for byte, so plain Git history and signed commits transfer intact. | SHA-1 only; SHA-256 Git repositories need a new format. |
+| Closure invariant | One commit ID stands for its whole history, so `haves` can be a few dozen ref targets and fetch needs no negotiation rounds. | The server must verify every push (§5.11.6). |
+| Parent-relative planning | Planning cost follows changed paths × tree depth, not history size, and every delta base is known to be on the receiver. | Reverts and copies re-send content the receiver has elsewhere. |
+| Hints by change ID | jj rewrites constantly. Rewording a pushed commit costs one commit object in each direction instead of its changed subtree. | One extra index (change ID → commits) on each side. |
+| One zstd frame per object | Stored frames are copied verbatim into fetch responses, so a server compresses once at push time and reads cost about as much as a file copy. | About 25 bytes per frame, and no cross-object compression. |
+| Deltas only against suggested bases | Nobody can make the server compute deltas by crafting `haves`. | A delta whose base the client lacks is sent as a full frame. |
+| Opaque pack IDs | The server is free to re-frame, deduplicate and index uploads. | Clients can't predict IDs and must remember them (§7.6.6). |
+| Insert-once operation log | Pushes are linearizable with one insert of `(project, seq)` per push, which a database unique key or an object store's create-if-absent provides, with no lock service. | Every push writes a full view. |
+| Content-addressed clone snapshots | A CDN can serve repeat clones forever, so clone cost follows how often a project changes, not how often it is cloned. | Storage for one snapshot per ref state. |
+
+### 10.1 Worked example
+
+Alice pushed `main = C1`. Bob cloned it and pushes `C2` on top.
+
+```text
+Bob:   POST has [C1, C2]                    → [true, false]
+       plan C2 against C1: big.txt (delta vs C1's big.txt), tree / (delta vs C1's /),
+                           commit C2 (delta vs C1)
+       POST push {pack: 3 frames, main: C1 → C2}
+                                            → accepted, op 2
+Alice still has main@origin = C1 and has moved local main to C3 on C1:
+       POST has [C1, C3]                    → [true, false]
+       POST push {pack: C3's objects, main: C1 → C3}
+                                            → rejected: main STALE, actual C2
+       POST fetch {haves: [C1, C3]}         → view {main = C2}, pack {big.txt Δ, /, C2 Δ}
+       apply: main@origin = C2; main = merge_ref(C3, C1, C2) = [C3, C1, C2], a conflict
+       Alice rebases C3 onto C2 as C3' and sets main = C3'
+       POST has [C2, C3']                   → [true, false]
+       POST push {pack: C3', main: C2 → C3'}
+                                            → accepted, op 3
+```
+
+## 11. Roadmap
+
+Roughly in order of importance:
+
+1. **Authentication and authorization** on the protocol endpoints:
+   per-project permissions, and an authenticated identity in the operation
+   log. The server signs web users in (GitHub) but does not yet check the
+   bearer or basic credentials the CLI sends; today only an authenticating
+   proxy checks them.
+2. **Tag push** in the CLI. The protocol and server already accept tag
+   updates.
+3. **Partial and lazy clones** using `GET …/-/objects/{kind}/{id}`, since
+   jj's backend API is async and designed for lazily fetched objects.
+4. **Web UI and read APIs**, in progress in this repository: project pages,
+   and reads of files, commits, diffs and conflicts through jj-lib on the
+   server. Change IDs let them show a change's evolution across pushes.
+5. **Operation-log sync** (optional): sharing jj operations for
+   multi-machine or team workflows, negotiated as a capability.

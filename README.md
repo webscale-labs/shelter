@@ -1,6 +1,6 @@
 # Shelter
 
-A hosting service built for [Jujutsu (jj)](https://jj-vcs.dev), with its own sync protocol. This workspace holds the Shelter server, a Rust + React application on the local Treat rewrite, and the `shelter` CLI. The protocol specification and its reference implementation live in the `shelter-protocol` repository; `conformance/` holds a copy of its test vectors.
+A hosting service built for [Jujutsu (jj)](https://jj-vcs.dev), with its own sync protocol. This workspace holds the Shelter server, a Rust + React application on the local Treat rewrite, the `shl` CLI, and the protocol specification. Documentation is in [`docs/`](docs/README.md): the [architecture](docs/architecture.md), the [CLI](docs/cli.md), [storage](docs/storage.md), [running in production](docs/operations.md), and the [protocol specification](docs/protocol/specification.md), whose test vectors are in [`conformance/`](conformance/README.md).
 
 | Path | Package | Binary |
 | --- | --- | --- |

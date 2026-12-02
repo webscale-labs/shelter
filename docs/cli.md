@@ -1,0 +1,352 @@
+# The `shl` CLI
+
+`shl` is a full `jj` binary with Shelter commands added. It is built on
+**jj-cli 0.44**, so every jj command works as usual (`shl log`, `shl new`,
+`shl rebase`, …), with the same config, revsets, templates and UI. You can
+keep using the stock `jj` 0.44 binary for local work in the same repository
+and use `shl` only to talk to a Shelter server, or reach the Shelter commands
+from `jj` through the aliases in the [README](../README.md#using-the-cli).
+
+* The repository uses jj's **Git backend**. `shl init` and `shl clone`
+  follow jj's `git.colocate` setting (on by default in jj 0.44), or
+  `--colocate` / `--no-colocate`. A colocated workspace has `.git` in its
+  root; otherwise the Git objects live in `.jj/repo/store/git`.
+* Shelter remotes also work in a workspace made by `jj git init` or
+  `jj git clone`.
+* Shelter never runs Git, never speaks the Git protocol, and never writes
+  Git config: Shelter remotes live in `.jj/repo/shelter/remotes.toml`.
+* Remote-tracking bookmarks are regular jj remote bookmarks (`main@origin`),
+  so `jj log`, `jj bookmark list --all`, `jj bookmark track`, and revsets
+  like `trunk()`, `remote_bookmarks()` and `immutable_heads()` work.
+* Shelter mirrors them as Git refs `refs/remotes/<remote>/<name>` in the
+  backing Git repository. See [Git refs](#git-refs).
+* Every `shl` command that changes the repository is recorded as a single
+  jj operation (`jj op log`), and `jj undo` reverts its local effect.
+
+`shl --version` prints both versions, e.g. `shl 0.1.0 (jj 0.44.0)`. The jj
+version must match your `jj` binary because both write the same on-disk
+repository format.
+
+## Commands
+
+```text
+shl init [DEST] [--colocate | --no-colocate]
+shl clone PROJECT [DEST] [--remote NAME] [--colocate | --no-colocate]
+shl fetch [--remote R] [-b NAME]… [--no-tags]
+shl push  [--remote R] [-b PATTERN]… [--all] [--tracked] [--deleted]
+          [-c REVSET]… [-r REVSET]… [--named NAME=REVSET]…
+          [--dry-run] [--allow-empty-description] [--allow-private] [--allow-conflicts]
+shl remote add NAME PROJECT | remove NAME | set-url NAME PROJECT | list
+shl project create PROJECT [--remote NAME] [--default-bookmark main] [--description TEXT]
+shl project info   [TARGET]
+shl project list   [SCOPE]
+shl project log    [TARGET] [-n 20]            server-side operation log
+shl project edit   [TARGET] [--description TEXT] [--default-bookmark NAME]
+                   [--path NEW_PATH]           edit, or move on the same server
+shl project delete [TARGET] [--yes]
+shl server add NAME URL [--default] | remove NAME | list | default NAME
+shl auth login [SERVER] [--username U]
+shl auth logout [SERVER]
+shl auth list
+```
+
+The global jj options apply to every command: `-R/--repository`,
+`--ignore-working-copy`, `--at-operation`, `--config`, `--color`, and the
+others listed by `shl help`.
+
+## Projects and servers
+
+A **project reference** (`PROJECT`) names a project on a server:
+
+* a URL, e.g. `https://shelter.example.com/alice/project`, of the form
+  `http(s)://host[:port][/prefix]/{path}`;
+* `ALIAS:PATH`, the project `PATH` on the server alias `ALIAS`, e.g.
+  `work:alice/project`;
+* `PATH` alone, `owner[/group…]/name`, on the default server.
+
+A project path has 2 to 8 segments.
+
+A `TARGET` is the name of a Shelter remote of the workspace, or a project
+reference. Without one, `project` commands use the workspace's default
+remote: the only Shelter remote, or `origin` when there are several. `fetch`
+and `push` pick their remote the same way unless `--remote` is given. jj's
+`git.fetch` and `git.push` settings don't apply.
+
+`project list` takes a `SCOPE`: a server alias, an owner, `ALIAS:owner[/group…]`,
+`owner/group…` on the default server, or a URL of a server or of a path on
+it. Without one, it lists the default server, or else the server of the
+workspace's default remote.
+
+### Server aliases
+
+`shl server` manages aliases in `$SHELTER_SERVERS`, or `servers.toml` in the
+`shelter` directory of the platform config directory (`~/.config/shelter/`
+on Linux):
+
+```toml
+default = "work"
+
+[servers.work]
+url = "https://shelter.example.com"
+```
+
+The first server added becomes the default; `shl server add --default` and
+`shl server default NAME` change it. Aliases work in project references and
+with `shl auth`.
+
+## Remotes
+
+Shelter remotes are stored in `.jj/repo/shelter/remotes.toml`, separate from
+Git remotes:
+
+```toml
+[remotes.origin]
+url = "https://host/prefix/alice/project"   # as given, never contains credentials
+server = "https://host/prefix"              # discovered server root; API = {server}/api/shelter/v1
+path = "alice/project"
+project-id = "<hex>"
+default-bookmark = "main"
+max-pack-size = 1073741824
+max-inline-pack-size = 8388608
+
+[remotes.origin.object-format]
+name = "git"
+object-id-length = 20
+change-id-length = 16
+root-commit-id = "<hex>"
+root-change-id = "<hex>"
+empty-tree-id = "<hex>"
+```
+
+### Discovery
+
+`remote add`, `remote set-url`, `clone` and the `project` commands find the
+server root and the project path from the project reference's URL:
+
+1. URLs with a user name or password, a query or a fragment are refused.
+   Store credentials with `shl auth login` instead.
+2. For a URL path `s1/…/sn`, the CLI tries
+   `GET {origin}/s1/…/sk/api/shelter/v1/info` for k = 0, 1, …, n−2. The first
+   server that lists API version 1 wins.
+3. The remaining segments `s(k+1)/…/sn` are the project path.
+4. `GET` on the project records its `project-id`, object format, default
+   bookmark and the server's pack limits. `remote add` and `set-url` need an
+   existing project.
+
+`shl project create PROJECT` creates the project. Inside a jj workspace the
+project gets the workspace's object format and is added as the Shelter
+remote `--remote NAME` (default `origin`), which must not exist yet.
+Elsewhere it gets the default format (Git, SHA-1) and no remote is added.
+
+### Rules
+
+* A remote name must be a valid jj remote name other than `git`, and must
+  not be the name of a Git remote in the backing Git repository. Both would
+  share the `name@remote` bookmarks and the Git refs `refs/remotes/<name>/`.
+  `fetch` and `push` refuse to run while such a collision exists.
+* `remote set-url` runs discovery again. If the new project has the same
+  `project-id`, the remote-tracking bookmarks are kept. Otherwise they are
+  removed in one jj operation, together with their Git refs, and the command
+  says so.
+* `remote remove` removes the remote-tracking bookmarks and their Git refs
+  in a jj operation first, then the entry in `remotes.toml`.
+* Every `fetch` and `push` compares the local object format with the
+  recorded one, all six fields, and stops on any difference.
+
+### Editing, moving and deleting projects
+
+```sh
+shl project edit --description "CLI tools" --default-bookmark trunk
+shl project edit --path acme/tools          # move to …/acme/tools on the same server
+shl project delete old --yes                # `old` is a remote name
+```
+
+* `project edit` and `project delete` through a remote act only on the
+  project the remote recorded: they send its `project-id`, and the server
+  refuses with `project_id_mismatch` if another project has taken the path
+  since. Given a project reference instead, they first read the project's ID
+  from the server, and send no ID if the path reads as absent.
+* A move keeps the project's ID, refs and operation log. Afterwards, every
+  Shelter remote of the current workspace that recorded the project at its
+  old path and ID points to the new path, keeping its remote-tracking
+  bookmarks. Other clones keep using the old URL, which now answers
+  `project_not_found`; `shl remote set-url NAME NEW_PROJECT` re-points them
+  without losing bookmarks, because the project ID is unchanged.
+* An edit of the default bookmark is recorded in the matching remotes too.
+* `project delete` asks you to type the project path. Without a terminal it
+  requires `--yes`. The history is gone from the server for everyone.
+  Remotes pointing at the project are kept and the command lists them;
+  remove them with `shl remote remove`. A project created later at the same
+  path has a new ID, so `remote set-url` treats it as a different project
+  and `project edit`/`delete` through the old remote refuse it.
+
+## Credentials
+
+```sh
+shl auth login work                                         # a server alias; asks for a bearer token
+shl auth login https://shelter.example.com --username alice # asks for a password
+shl auth list
+shl auth logout work
+```
+
+Without `SERVER`, `login` and `logout` use the default server.
+
+* On a terminal, the secret is read without echo. Otherwise it is the first
+  line of stdin, so scripts can pipe it in.
+* Credentials are stored in `$SHELTER_CREDENTIALS`, or in
+  `credentials.toml` in the `shelter` directory of the platform config
+  directory, with mode 0600.
+* Entries are keyed by server root URL. A request uses the entry with the
+  longest key that is a prefix of the request URL, on a `/` boundary.
+* `SHELTER_TOKEN` overrides the file with a bearer token.
+* A bearer token is sent as `Authorization: Bearer …`, a user name and
+  password as `Authorization: Basic …`.
+* The server does not yet check these credentials on the protocol endpoints
+  (see the [specification](protocol/specification.md#72-credentials)); an
+  authenticating proxy in front of it can.
+
+## Behaviour
+
+### Snapshotting
+
+Like every jj command, `shl fetch` and `shl push` first snapshot the working
+copy into `@`, honouring `snapshot.auto-track` and
+`snapshot.max-new-file-size`. Stale working copies are handled as in jj
+(`jj workspace update-stale`). `--ignore-working-copy` skips snapshotting
+and working-copy updates.
+
+### Fetch
+
+`shl fetch` writes the server's bookmarks as Git refs
+`refs/remotes/<remote>/<name>`, then imports them with jj's own Git import.
+Bookmarks therefore behave exactly as with `jj git fetch`:
+
+* `name@origin` is updated for every bookmark and tag.
+* **Tracked** bookmarks are merged into your local bookmarks. If both moved,
+  the local bookmark becomes **conflicted**, which you resolve with
+  `jj bookmark set`.
+* New remote bookmarks are **untracked** unless they match
+  `remotes.<name>.auto-track-bookmarks`, or are the default bookmark of a
+  fresh clone. Tags are tracked.
+* Commits that disappeared from the remote are **abandoned** unless
+  `git.abandon-unreachable-commits = false`.
+* Commits **rewritten** on the remote (same change ID, new commit) are
+  recorded as rewrites, so your local descendants are **rebased onto the new
+  versions**. This needs `git.record-synthetic-predecessors` and
+  `git.abandon-unreachable-commits`, both on by default.
+* `jj evolog` links each fetched rewrite to the version it replaced, if
+  `git.record-synthetic-predecessors` is on (the default).
+* Remote tags have no Git refs. Shelter applies them itself in the same jj
+  operation, with the same tracking, merging and abandoning rules. A commit
+  that only a tag brought in gets no evolog link.
+* If `@` moved as a result, the working copy is updated.
+
+`-b NAME` fetches only the named bookmarks. Other bookmarks are left alone
+and are not treated as deleted. `--no-tags` skips tags.
+
+Objects are written as they arrive, with progress on stderr. An interrupted
+fetch resumes from the last complete commit, up to 3 times.
+
+### Git refs
+
+* Shelter mirrors every remote-tracking bookmark of a Shelter remote as the
+  Git ref `refs/remotes/<remote>/<name>` in the backing Git repository.
+* `fetch`, `push`, `remote remove` and `remote set-url` update these refs in
+  the same jj operation that changes the bookmarks.
+* In a colocated workspace, jj imports Git refs before each command and
+  exports them after it. The mirrored refs keep that import from changing
+  Shelter's bookmarks, and Git tools see them as remote-tracking branches.
+* In a non-colocated workspace, the refs are internal. `jj git import` finds
+  nothing to change after a Shelter command.
+* Remote tags aren't mirrored, because Git has no remote tags.
+* Shelter commands hold `.jj/repo/shelter/refs.lock` while they update the
+  refs, so concurrent Shelter commands can't interleave their updates.
+
+### Network
+
+* Connections time out after 15 seconds.
+* A request that receives no data for 60 seconds fails.
+* Requests identify themselves as `shelter-cli/<version>`.
+
+### Push
+
+Bookmark selection follows `jj git push`:
+
+| Flag | Pushes |
+| --- | --- |
+| none | tracked bookmarks pointing into `remote_bookmarks(remote=<remote>)..@` |
+| `-b PATTERN` | bookmarks matching the pattern (glob by default, any jj string pattern), including new ones and deletions |
+| `-r REVSET` | bookmarks pointing into the revset |
+| `-c REVSET` | a new bookmark on each revision, named by `templates.git_push_bookmark` (default `push-<change id>`) |
+| `--named NAME=REVSET` | a new bookmark `NAME` on the revision |
+| `--tracked` | every tracked bookmark |
+| `--all` | every local bookmark, including new ones |
+| `--deleted` | tracked bookmarks deleted locally, alone or added to `--tracked` or `--all` |
+
+`-b`, `-r`, `-c` and `--named` can be combined. `--all`, `--tracked` and
+`--deleted` can't be combined with them. A bookmark pushed with `-b` that
+doesn't track any remote yet starts tracking this one.
+
+`--dry-run` shows the bookmark updates and object counts without uploading
+anything.
+
+### Push safety
+
+| Situation | `shl push` | `jj git push` |
+| --- | --- | --- |
+| The server moved the bookmark since your last fetch | Nothing is pushed: *"moved on the server … run `shl fetch` first"* | Same lease check |
+| One bookmark update is rejected | No bookmark is updated | n/a |
+| A bookmark selected with `-b`, `-c` or `--named` is conflicted locally or on the remote | Error | Error |
+| A bookmark selected with `-b`, `-c` or `--named` exists on the remote but is untracked | Error, hint `jj bookmark track NAME@REMOTE` | Error |
+| The same with `-r`, `--tracked`, `--all` or the default | Warning, bookmark skipped | Warning, bookmark skipped |
+| A bookmark selected with `-b` already tracks another remote and doesn't exist on this one | Error, hint `jj bookmark track NAME@REMOTE` (works right after `remote add`) | Same |
+| A locally deleted bookmark without `--deleted` or `-b` | Warning, not deleted on the server | Same |
+| A commit has no description | Refused unless `--allow-empty-description` (warning and skip for bulk selections) | Same |
+| A commit matches `git.private-commits` | Refused unless `--allow-private` (warning and skip for bulk selections) | Same |
+| A commit has conflicts | Warning. Refused without `--allow-conflicts` when the bookmark is the project's default bookmark | Refused unless `--allow-conflicts` |
+| A commit's jj metadata isn't reproducible from its Git object | Refused | Pushed, metadata lost |
+| `git.sign-on-push` is set | Your unsigned commits are signed before planning (not on `--dry-run`) | Same |
+| `-c`/`--named` and the push fails or is a dry run | No bookmark is created | Bookmarks may be kept |
+
+Rewriting a pushed commit and pushing again is allowed, because the lease
+still matches. This is the normal jj workflow.
+
+Conflicted commits travel as jj conflicts, so collaborators can fetch and
+resolve them.
+
+Small pushes go out in one request after the `has` check. Larger pushes check
+the leases first, then upload packs of at most the server's `max-pack-size`.
+Uploaded packs are remembered in `.jj/repo/shelter/pending/<remote>.toml` for
+24 hours, so a push retried after a rejection or a dropped connection
+doesn't upload them again.
+
+### Configuration
+
+`shl` loads jj's config exactly like `jj`: user config, repo-level config,
+`--config` and `JJ_*` environment variables. Settings with an effect on
+Shelter commands:
+
+| Key | Effect |
+| --- | --- |
+| `user.name`, `user.email` | New commits and the operation log |
+| `snapshot.auto-track`, `snapshot.max-new-file-size` | Which files the snapshot picks up |
+| `revset-aliases` | `-r`, `-c`, `--named` and the default push revset |
+| `remotes.<name>.auto-track-bookmarks` | Which new remote bookmarks fetch tracks |
+| `git.colocate` | Whether `shl init` and `shl clone` colocate |
+| `git.track-default-bookmark-on-clone` | Whether clone tracks the default bookmark |
+| `git.abandon-unreachable-commits` | Abandon commits a fetch made unreachable |
+| `git.record-synthetic-predecessors` | Record remote rewrites and their evolog links on fetch |
+| `git.private-commits` | Commits push refuses |
+| `git.sign-on-push` | Sign commits before pushing |
+| `templates.git_push_bookmark` | Bookmark names for `push -c` |
+
+A Shelter remote and a Git remote can't share a name in one repository,
+because both would use the same `name@remote` bookmarks and
+`refs/remotes/<name>/` refs.
+
+## Limitations
+
+* Tags are fetched but not pushed.
+* Only repositories with jj's Git backend (SHA-1) are supported, which is
+  what `jj git init` and `shl init` create.
+* The server does not yet check credentials on the protocol endpoints.
