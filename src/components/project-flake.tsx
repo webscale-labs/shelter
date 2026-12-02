@@ -109,8 +109,7 @@ function Inputs({ inputs, lock }: { inputs: NixInput[]; lock: FlakeLock | null }
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead>Name</TableHead>
-            <TableHead>Source</TableHead>
+            <TableHead>Input</TableHead>
             <TableHead>Locked</TableHead>
             <TableHead>Follows</TableHead>
           </TableRow>
@@ -124,8 +123,8 @@ function Inputs({ inputs, lock }: { inputs: NixInput[]; lock: FlakeLock | null }
             const followed = locked?.follows != null ? target : undefined;
             return (
               <TableRow key={name}>
-                <TableCell className="align-top font-mono">
-                  <span className="flex items-center gap-2">
+                <TableCell className="align-top whitespace-normal">
+                  <span className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono">
                     {name}
                     {(declared?.flake?.boolean === false || node?.flake === false) && (
                       <Badge tone="outline" size="sm" title="flake = false: its source is used as it is">
@@ -138,9 +137,9 @@ function Inputs({ inputs, lock }: { inputs: NixInput[]; lock: FlakeLock | null }
                       </span>
                     )}
                   </span>
-                </TableCell>
-                <TableCell className="align-top whitespace-normal">
-                  <Source declared={declared} node={node} />
+                  <span className="mt-1 block text-caption text-muted-foreground [overflow-wrap:anywhere]">
+                    <Source declared={declared} node={node} />
+                  </span>
                 </TableCell>
                 <TableCell className="align-top">
                   {node?.locked ? <Locked locked={node.locked} /> : <span className="text-muted-foreground">—</span>}
@@ -157,8 +156,12 @@ function Inputs({ inputs, lock }: { inputs: NixInput[]; lock: FlakeLock | null }
   );
 }
 
-/** Where an input comes from: flake.nix's `url` or attributes, else the lock file's `original`. */
+/**
+ * Where an input comes from: flake.nix's `url` (unquoted when literal) or attributes, else the
+ * lock file's `original`.
+ */
 function Source({ declared, node }: { declared: NixInput | undefined; node: LockNode | undefined }) {
+  if (declared?.url?.string != null) return <span className="font-mono">{declared.url.string}</span>;
   if (declared?.url) return <Value value={declared.url} />;
   if (declared?.value) return <Value value={declared.value} />;
   const attrs = declared?.attrs ?? [];
