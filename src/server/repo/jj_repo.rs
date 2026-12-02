@@ -11,8 +11,14 @@
 //! indexed, so commits that no ref reaches are known to jj as hidden commits whatever reads came
 //! before. Operations are mirrored in the order they are asked for, each on top of the last one.
 //! `repo/shelter/ops/<seq>` maps a Shelter operation to its jj operation and the number of graph
-//! commits its index has; an operation mirrored before later pushes is mirrored again when read,
-//! so every operation knows every stored commit.
+//! commits its index had.
+//!
+//! Each operation's index builds on its parent's, so the index of the head operation has every
+//! commit any operation of the directory indexed. The cache keeps the head repository in memory
+//! and builds every loaded operation around its index ([`RepoLoader::create_from`]): mirroring
+//! and loading read no index from disk unless another process moved the head. An operation is
+//! mirrored again only when the head's index lacks commits pushed since, so every operation knows
+//! every stored commit.
 //!
 //! An operation that dropped commits (`prune`) leaves the index listing commits the project no
 //! longer has. Each [`Project`] instance checks the index against its commit graph before its
@@ -37,6 +43,7 @@ use jj_lib::config::ConfigLayer;
 use jj_lib::config::ConfigSource;
 use jj_lib::config::StackedConfig;
 use jj_lib::default_index::DefaultIndexStore;
+use jj_lib::default_index::DefaultReadonlyIndex;
 use jj_lib::default_submodule_store::DefaultSubmoduleStore;
 use jj_lib::lock::FileLock;
 use jj_lib::merge::Merge;
@@ -44,6 +51,7 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store;
 use jj_lib::op_store::OperationId;
 use jj_lib::op_store::RefTarget;
+use jj_lib::operation::Operation;
 use jj_lib::ref_name::RefNameBuf;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
@@ -90,6 +98,16 @@ struct State {
     checked: Option<u64>,
     /// Loaded repositories by Shelter operation.
     repos: LruCache<u64, Arc<JjRepo>>,
+    /// The repository at the directory's head operation, as last seen by this instance.
+    head: Option<Head>,
+}
+
+/// The repository at the directory's head operation and the graph commits its index has (0 when
+/// unknown).
+#[derive(Clone)]
+struct Head {
+    repo: Arc<ReadonlyRepo>,
+    commits: usize,
 }
 
 /// A jj repository at a mirrored Shelter operation.
@@ -109,6 +127,7 @@ impl JjCache {
             state: Mutex::new(State {
                 checked: None,
                 repos: LruCache::new(NonZeroUsize::new(loaded_ops).unwrap_or(NonZeroUsize::MIN)),
+                head: None,
             }),
             mirror: Arc::new(tokio::sync::Mutex::new(())),
             jobs: Arc::new(Semaphore::new(jobs.max(1))),
@@ -183,15 +202,19 @@ pub async fn repo_at(project: &Arc<Project>, seq: u64, view: &pb::View) -> ApiRe
     if let Some(repo) = cache.loaded(generation, commits, seq) {
         return Ok(repo);
     }
-    let check = cache.state.lock().checked != Some(generation);
+    let (check, head) = {
+        let state = cache.state.lock();
+        (state.checked != Some(generation), state.head.clone())
+    };
     let mirror = Mirror {
         project: project.clone(),
         dir: cache.dir.clone(),
         seq,
         view: view.clone(),
         check,
+        head,
     };
-    let (repo, commits) = job::run(project, None, move || {
+    let (repo, commits, head) = job::run(project, None, move || {
         let _guard = guard;
         mirror.run()
     })
@@ -208,6 +231,7 @@ pub async fn repo_at(project: &Arc<Project>, seq: u64, view: &pb::View) -> ApiRe
         state.checked = Some(generation);
     }
     state.repos.put(seq, repo.clone());
+    state.head = Some(head);
     Ok(repo)
 }
 
@@ -276,11 +300,16 @@ struct Mirror {
     view: pb::View,
     /// Whether to check the index against the project's commit graph first.
     check: bool,
+    /// The head repository this instance last saw, reused if it is still the head.
+    head: Option<Head>,
 }
 
+/// A loaded operation: its repository, the graph commits its index has, and the new head.
+type Loaded = (Arc<ReadonlyRepo>, usize, Head);
+
 impl Mirror {
-    /// Returns the repository and the commits of the graph its index has.
-    fn run(self) -> ApiResult<(Arc<ReadonlyRepo>, usize)> {
+    /// Returns the repository, the graph commits its index has, and the head repository.
+    fn run(self) -> ApiResult<Loaded> {
         let root = self
             .dir
             .parent()
@@ -303,45 +332,92 @@ impl Mirror {
         self.dir.join("repo")
     }
 
-    fn op_file(&self) -> PathBuf {
+    fn op_file(&self, seq: u64) -> PathBuf {
         self.repo_dir()
             .join("shelter")
             .join("ops")
-            .join(self.seq.to_string())
+            .join(seq.to_string())
     }
 
-    async fn run_locked(&self) -> ApiResult<(Arc<ReadonlyRepo>, usize)> {
+    async fn run_locked(&self) -> ApiResult<Loaded> {
         let settings = settings()?;
         let commits = self.project.with_graph(|graph| graph.len());
         let mut loader = self.open(&settings).await?;
-        let mut head = loader.load_at_head().await.map_err(jj_err)?;
-        if self.check && !self.index_is_live(&head)? {
+        let mut head = self.head(&loader).await?;
+        if self.check && !self.index_is_live(&head.repo)? {
             tracing::info!(
                 project = %self.project.key,
                 "the jj cache lists commits the project dropped; rebuilding it"
             );
             self.clear()?;
             loader = self.open(&settings).await?;
-            head = loader.load_at_head().await.map_err(jj_err)?;
+            head = Head {
+                repo: loader.load_at_head().await.map_err(jj_err)?,
+                commits: 0,
+            };
         }
-        // An operation mirrored before later pushes lacks their commits; it is mirrored again,
-        // so that every operation knows every stored commit.
-        if let Some((op_id, mirrored)) = self.mirrored_op()?
-            && mirrored >= commits
-        {
-            match loader.load_operation(&op_id).await {
-                Ok(op) => return Ok((loader.load_at(&op).await.map_err(jj_err)?, mirrored)),
-                Err(err) => tracing::warn!(
-                    project = %self.project.key,
-                    seq = self.seq,
-                    "mirrored jj operation is unreadable, mirroring again: {err}"
-                ),
+        // The head's index has every commit an earlier operation indexed. If it lacks commits
+        // pushed since, the operation is mirrored again to index them.
+        if let Some((op_id, mirrored)) = self.mirrored_op()? {
+            let indexed = mirrored.max(head.commits);
+            if indexed >= commits {
+                match head.repo.loader().load_operation(&op_id).await {
+                    Ok(op) => {
+                        let repo = with_index(&head.repo, op).await?;
+                        return Ok((repo, indexed, head));
+                    }
+                    Err(err) => tracing::warn!(
+                        project = %self.project.key,
+                        seq = self.seq,
+                        "mirrored jj operation is unreadable, mirroring again: {err}"
+                    ),
+                }
             }
         }
-        let repo = self.mirror(head).await?;
+        let repo = self.mirror(head.repo).await?;
         let mapping = format!("{} {commits}", repo.op_id().hex());
-        write_file(&self.op_file(), mapping.as_bytes())?;
-        Ok((repo, commits))
+        write_file(&self.op_file(self.seq), mapping.as_bytes())?;
+        let head = Head {
+            repo: repo.clone(),
+            commits,
+        };
+        Ok((repo, commits, head))
+    }
+
+    /// The repository at the directory's head operation: the one this instance last saw if it
+    /// is still the only head, else loaded from disk.
+    async fn head(&self, loader: &RepoLoader) -> ApiResult<Head> {
+        if let Some(head) = &self.head {
+            let op_heads = loader
+                .op_heads_store()
+                .get_op_heads()
+                .await
+                .map_err(jj_err)?;
+            if op_heads.as_slice() == [head.repo.op_id().clone()] {
+                return Ok(head.clone());
+            }
+        }
+        let repo = loader.load_at_head().await.map_err(jj_err)?;
+        let commits = self.recorded_commits(&repo)?;
+        Ok(Head { repo, commits })
+    }
+
+    /// The graph commits the index of `repo`'s operation has, as recorded when it was mirrored;
+    /// 0 when unknown.
+    fn recorded_commits(&self, repo: &ReadonlyRepo) -> ApiResult<usize> {
+        let Some(seq) = repo
+            .operation()
+            .metadata()
+            .attributes
+            .get(OP_SEQ_ATTRIBUTE)
+            .and_then(|seq| seq.parse().ok())
+        else {
+            return Ok(0);
+        };
+        Ok(match read_mapping(&self.op_file(seq))? {
+            Some((op_id, commits)) if op_id == *repo.op_id() => commits,
+            _ => 0,
+        })
     }
 
     /// Store factories whose backend reads this project.
@@ -432,19 +508,9 @@ impl Mirror {
     }
 
     /// The jj operation this Shelter operation was mirrored to, if it was, with the number of
-    /// graph commits its index has (`<operation id> <commits>`).
+    /// graph commits its index has.
     fn mirrored_op(&self) -> ApiResult<Option<(OperationId, usize)>> {
-        let file = self.op_file();
-        match std::fs::read_to_string(&file) {
-            Ok(text) => Ok(text.split_once(' ').and_then(|(hex, commits)| {
-                Some((
-                    OperationId::try_from_hex(hex)?,
-                    commits.trim().parse().ok()?,
-                ))
-            })),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(io_err(&file)(err)),
-        }
+        read_mapping(&self.op_file(self.seq))
     }
 
     /// Indexes every commit of the project's graph that the index lacks, in batches, parents
@@ -522,6 +588,36 @@ impl Mirror {
             .await
             .map_err(jj_err)
     }
+}
+
+/// Reads an operation mapping file, `<jj operation id> <graph commits>`, if it exists.
+fn read_mapping(file: &Path) -> ApiResult<Option<(OperationId, usize)>> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => Ok(text.split_once(' ').and_then(|(hex, commits)| {
+            Some((
+                OperationId::try_from_hex(hex)?,
+                commits.trim().parse().ok()?,
+            ))
+        })),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(io_err(file)(err)),
+    }
+}
+
+/// The repository at `op`, built around the index of `head` (whose operation descends from
+/// `op`, so its index has every commit `op`'s has) instead of loading `op`'s index from disk.
+/// Repositories built this way share the index's segments.
+async fn with_index(head: &Arc<ReadonlyRepo>, op: Operation) -> ApiResult<Arc<ReadonlyRepo>> {
+    if op.id() == head.op_id() {
+        return Ok(head.clone());
+    }
+    let index = head
+        .readonly_index()
+        .downcast_ref::<DefaultReadonlyIndex>()
+        .ok_or_else(|| ApiError::internal("the jj index is not the default index"))?
+        .clone();
+    let view = op.view().await.map_err(jj_err)?;
+    Ok(head.loader().create_from(op, view, Box::new(index)))
 }
 
 /// Removes the `trash-*` entries of `dir` that earlier clears and deletes left behind.

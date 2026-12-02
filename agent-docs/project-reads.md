@@ -166,7 +166,7 @@ The protocol is a special-purpose sync interface; the general JSON API belongs a
 - `jj-lib`'s API is unstable. The server and the CLI share the `=0.44.0` pin and upgrade together; the backend and mirroring code are where an upgrade breaks.
 - The first read of a large project builds the jj index from every commit. The commits come from memory (`CommitGraph`), except the signatures of signed commits, which are read in batches of nearby reads (`Project::read_payloads`); the index files are written to disk.
 - Revsets from REST and RPC callers can be expensive. They run on blocking threads with a timeout and a result cap.
-- Each mirror and each load of an older operation reads the whole jj index from disk, and each cached repo keeps its own index, change-ID index, and prefix index (about 130 bytes per commit for the latter). The jj operation store is never garbage-collected, and each stored view holds every bookmark and tag. Keeping the head repo in memory to mirror on, and rebuilding the cache now and then, would bound both.
+- Each `Project` instance keeps the repo at the jj head operation in memory: mirrors build on it, and every loaded operation is built around its index (`RepoLoader::create_from`), so repos share index segments and the index is read from disk only after a restart or when another process moved the head. Each cached repo still keeps its own change-ID index and prefix index (about 130 bytes per commit for the latter). The jj operation store is never garbage-collected, and each stored view holds every bookmark and tag; rebuilding the cache now and then would bound both.
 
 ## Documentation to update when implemented
 
