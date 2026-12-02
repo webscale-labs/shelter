@@ -405,7 +405,10 @@ impl Snapshot {
 }
 
 /// Parses `text` and resolves its symbols in `repo`.
-fn parse(repo: &JjRepo, text: &str) -> Result<Arc<ResolvedRevsetExpression>, ResolveError> {
+pub(super) fn parse(
+    repo: &JjRepo,
+    text: &str,
+) -> Result<Arc<ResolvedRevsetExpression>, ResolveError> {
     let context = &repo.revsets;
     let fileset_aliases = FilesetAliasesMap::new();
     let parse_context = RevsetParseContext {

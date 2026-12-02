@@ -1,6 +1,6 @@
 # Project Read APIs (plan)
 
-Status: M0 is implemented (`src/server/repo/`: `ShelterBackend`, the per-project jj repository with operation mirroring and `at_op`, and `Snapshot::{resolve, evaluate, commit, refs}`); the later milestones are planned. This document is the plan for the read side of hosted projects: refs, revisions, commits, files, diffs, conflicts, and `flake.nix` data, for Shelter's own code (proposals, merge checks, pages) and for the web UI.
+Status: P and M0–M4 are implemented (`src/server/repo/`: `ShelterBackend`, the per-project jj repository with operation mirroring and `at_op`, `Snapshot`'s revisions, files, diffs, and conflicts; the RPCs, the REST API, and the Overview, Files, and Commits sections); M5 and the later items are planned. This document is the plan for the read side of hosted projects: refs, revisions, commits, files, diffs, conflicts, and `flake.nix` data, for Shelter's own code (proposals, merge checks, pages) and for the web UI.
 
 ## Decisions
 
@@ -89,10 +89,12 @@ impl Snapshot {
     async fn commit_diff(&self, commit: &CommitId, opts: DiffOptions) -> ApiResult<Diff>;
     async fn compare(&self, from: &CommitId, to: &CommitId, opts: DiffOptions) -> ApiResult<Diff>;
 
-    // conflicts
+    // conflicts (src/server/repo/conflicts.rs)
     async fn conflicted_paths(&self, commit: &CommitId) -> ApiResult<Vec<ConflictSummary>>;
-    async fn conflict_file(&self, commit: &CommitId, path: &RepoPath) -> ApiResult<ConflictFile>;
-    async fn conflicted_commits(&self, revset: &str) -> ApiResult<Vec<CommitId>>;
+    async fn conflict_file(&self, commit: &CommitId, path: &RepoPath) -> ApiResult<Option<ConflictFileData>>;
+        // None for an absent, resolved, or directory path
+    async fn conflicted_commits(&self, revset: &str, limit: usize) -> Result<Vec<CommitId>, ResolveError>;
+        // (revset) & conflicts(), at most `limit`, within the revset timeout
 
     // flake (F1)
     async fn flake(&self, commit: &CommitId) -> ApiResult<Option<FlakeInfo>>;
@@ -103,8 +105,8 @@ impl Snapshot {
 
 - **Revisions**: jj's revset language and symbol resolution (bookmarks, tags, commit-ID and change-ID prefixes), with shortest prefixes from `IdPrefixContext`. Visibility is the view's heads, as in jj. `trunk()` is not a `jj-lib` builtin: Shelter defines it in its `RevsetAliasesMap` as `latest(bookmarks(exact:<default bookmark>) | root())`, next to jj-cli's aliases that need no working copy (`immutable_heads()`, `immutable()`, `mutable()`, `visible()`, `hidden()`).
 - **Commit diff** = `jj diff -r X`: from `rewrite::merge_commit_trees(repo, parents)` to the commit's tree, through `MergedTree::diff_stream` and `conflicts::materialized_diff_stream`. Hunks come from `diff_presentation::unified::unified_diff_hunks`, rendered as a unified patch per file for `DiffView`.
-- **Conflicted files**: a `MergedTreeValue` with more than one term. The file conflict kind (`content`, `modify-delete`, `add-add`, `binary`, `executable`, `type`) is read from its terms. Content regions come from `files::merge_hunks`: a resolved hunk becomes a `resolved` region and a conflicted hunk a `conflict` region with its sides and bases. Labels come from the commit's `ConflictLabels`. The conflict in a diff file replaces its patch, which `DiffView` already handles.
-- **Conflicted refs**: bookmarks and tags with more than one term are reported in `refs()`.
+- **Conflicted files**: a `MergedTreeValue` with more than one term after jj's trivial resolution (`MergedTree::conflicts`). The file conflict kind (`content`, `modify-delete`, `add-add`, `binary`, `executable`, `type`) is read from its simplified terms, by the first rule that holds: different kinds of entries → `type`; an absent side → `modify-delete`; symlinks or submodules with different targets → `type`; file contents that resolve trivially (only the executable bits differ) → `executable`; a NUL in the first 8000 bytes of a file → `binary`; no base present → `add-add`; else `content` (an absent base reads as empty, as in jj). jj itself only describes conflicts (`jj resolve --list`: sides, deletions, executables, symlinks, directories), so these rules are Shelter's, documented in `conflicts.rs`. Content regions (`content`, `add-add`) come from `files::merge_hunks` over the file terms simplified by file ID: a resolved hunk becomes a `resolved` region and a conflicted hunk a `conflict` region with its sides and bases. The other kinds get one `conflict` region whose terms each hold one line describing the entry, as `ConflictView` shows them. Labels come from the commit's `ConflictLabels`, simplified with the terms, with jj's `side #n`/`base`/`base #n` fallbacks and its ` (no terminating newline)` note; change ID, commit ID and description are parsed out of labels on the server, like `ConflictView`'s `COMMIT_LABEL`. In a diff, a file whose new side is conflicted and that has a patch also carries its conflict, which `DiffView` shows instead of the patch.
+- **Conflicted refs**: bookmarks and tags with more than one term are reported in `refs()`. The Overview lists conflicted bookmarks, each linking to the log of `bookmarks(exact:<name>)`.
 
 ### Limits
 
@@ -120,9 +122,9 @@ Constants in `Limits::default()`, not new server options: files per diff, patch 
 
 ## HTTP surface
 
-- **Treat RPCs** (`src/server/reads.rs`), for the web UI, through `SignedIn` like the existing RPCs: `project_refs`, `resolve_revision`, `project_log`, `commit_detail`, `browse_files`, `project_readme`, `revision_diff`, `compare_revisions` (implemented), then `commit_conflicts`, `conflict_file`, `flake_info`. Commit IDs travel as hex, change IDs as jj's reverse hex, each with its shortest unique prefix length. The DTOs use `#[treat::schema]` and follow `DiffFileData`, `ConflictFile`, `Region`, and `Term`; the pages map them onto the components' types. A log pages by `offset` within the current operation; every response carries its `op_seq`, so a client sees when the project changed between pages.
+- **Treat RPCs** (`src/server/reads.rs`), for the web UI, through `SignedIn` like the existing RPCs: `project_refs`, `resolve_revision`, `project_log`, `commit_detail`, `browse_files`, `project_readme`, `revision_diff`, `compare_revisions`, `commit_conflicts`, `conflict_file` (implemented), then `flake_info`. Commit IDs travel as hex, change IDs as jj's reverse hex, each with its shortest unique prefix length. The DTOs use `#[treat::schema]` and follow `DiffFileData`, `ConflictFile`, `Region`, and `Term`; the pages map them onto the components' types (a `ConflictRegion` is a record with a `kind` and both `lines` and `sides`/`bases`, since Treat tags data enums as `type`/`value`; `src/lib/conflicts.ts` maps it). A log pages by `offset` within the current operation; every response carries its `op_seq`, so a client sees when the project changed between pages.
 - **REST** under `/api/v1`, as native method files in `src/routes/api/v1/`, JSON, for agents, scripts, and other integrations:
-  - `/api/v1/projects/{path}/-/{resource}`, split at the first `-` path segment like the protocol's routes (`src/server/rest.rs`); segments are decoded one by one, so a revision with a `/` is one segment when the `/` is encoded as `%2F`. Resources mirror the RPCs (`refs`, `revisions/{rev…}`, `log?revset=&offset=&limit=`, `commits/{id}`, `files/{rev}[/{path…}]` (a directory's entries or a file), `diff/{rev…}`, `compare/{from}/{to}` implemented; then `conflicts/{rev}`, `flake/{rev}`). The DTOs are the RPCs', serialized with their wire names.
+  - `/api/v1/projects/{path}/-/{resource}`, split at the first `-` path segment like the protocol's routes (`src/server/rest.rs`); segments are decoded one by one, so a revision with a `/` is one segment when the `/` is encoded as `%2F`. Resources mirror the RPCs (`refs`, `revisions/{rev…}`, `log?revset=&offset=&limit=`, `commits/{id}`, `files/{rev}[/{path…}]` (a directory's entries or a file), `diff/{rev…}`, `compare/{from}/{to}`, `conflicts/{rev}` (the conflicted paths) and `conflicts/{rev}/{path…}` (one conflicted file as regions; `path_not_conflicted` otherwise) implemented; then `flake/{rev}`). The DTOs are the RPCs', serialized with their wire names.
   - `raw/{rev}/{file…}` returns the bytes, with `Content-Type` sniffed safely (never HTML), and `Cache-Control: immutable` when `rev` is a full commit ID. The web UI uses it for images and downloads.
   - Errors use one JSON body (`{ "code", "message" }`). The protocol's protobuf `Error` and its `protobuf_errors` layer cover only `/api/shelter/`.
   - Access: projects have no visibility setting, so every signed-in user (RPCs) and every API caller (REST: `ApiCaller`, a cookie session or a bearer token) may read every project; the guards are the whole check. Per-project read permissions will add one check shared by both surfaces when projects get visibility.
@@ -147,7 +149,7 @@ The protocol is a special-purpose sync interface; the general JSON API belongs a
 | M1 | `/api/v1` REST scaffolding and its error body; RPCs and REST for refs, revisions, log, and commit detail (done) | P, M0 |
 | M2 | Files: `Snapshot::read_path`, `browse`/`readme`/`raw`, REST `files/{rev}[/{path…}]` and `raw/{rev}/{path…}`, README on the overview page, the Files section (done) | M1 |
 | M3 | Diffs: `Snapshot::commit_diff` (against `merge_commit_trees` of the parents) and `compare`, unified patches from jj's line diff, stats, the Commits section with the log and a commit's diff (done) | M2 |
-| M4 | Conflicts: conflicted paths, structured regions, `conflicted_commits` for the merge checks, conflicted refs | M3 |
+| M4 | Conflicts: conflicted paths and their kinds, structured regions (also in diffs), `conflicted_commits` for the merge checks, conflicted bookmarks on the overview, conflicted files in `ConflictView` (done) | M3 |
 | M5 | Flake F1 and the Flake page | M2 |
 | Later | Rename detection (`get_copy_records`), file history, `jj_lib::annotate` blame, signature verification for `trunk_merge_changes_signed`, flake evaluation (F2) in the sandbox | — |
 

@@ -4,7 +4,14 @@ import GitMergeIcon from "@hugeicons/core-free-icons/GitMergeIcon";
 import Link01Icon from "@hugeicons/core-free-icons/Link01Icon";
 import PackageIcon from "@hugeicons/core-free-icons/PackageIcon";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { browseFiles, type CommitSummary, type EntryKind, type FileView as File, type PathView } from "$/reads";
+import {
+  browseFiles,
+  type CommitSummary,
+  conflictFile,
+  type EntryKind,
+  type FileView as File,
+  type PathView,
+} from "$/reads";
 import { FileView } from "@/components/file-view";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -17,7 +24,9 @@ import {
 } from "@/components/ui/breadcrumb";
 import { Card } from "@/components/ui/card";
 import { ChangeId } from "@/components/ui/change-id";
+import { type ConflictFile, ConflictView } from "@/components/ui/conflict-view";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { toConflictFile } from "@/lib/conflicts";
 import { projectHref, rawHref } from "@/lib/project-route";
 
 const ENTRY_ICONS: Record<EntryKind, typeof File01Icon> = {
@@ -37,8 +46,17 @@ const IMAGE = /\.(png|jpe?g|gif|webp|avif|ico|svg)$/i;
 export async function ProjectFiles({ path, segments }: { path: string; segments: string[] }) {
   const [rev, ...file] = segments;
   let view: PathView;
+  // A conflict of lines (`content`, `add-add`) shows as ConflictView; other conflicts keep the
+  // materialized text.
+  let conflict: ConflictFile | null = null;
   try {
     view = await browseFiles(path, rev ?? null, file.join("/"));
+    if (view.file?.kind === "conflict") {
+      const detail = await conflictFile(path, view.commit.commitId, view.path);
+      if (detail.file.kind === "content" || detail.file.kind === "add-add") {
+        conflict = toConflictFile(detail.file);
+      }
+    }
   } catch (error) {
     return (
       <Empty className="border border-dashed border-border bg-card">
@@ -56,7 +74,12 @@ export async function ProjectFiles({ path, segments }: { path: string; segments:
       {view.entries ? (
         <Entries path={path} view={view} />
       ) : (
-        view.file && <FileContent path={path} view={view} file={view.file} />
+        view.file &&
+        (conflict ? (
+          <ConflictView file={conflict} changeId={view.commit.changeId} />
+        ) : (
+          <FileContent path={path} view={view} file={view.file} />
+        ))
       )}
     </div>
   );

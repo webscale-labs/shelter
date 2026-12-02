@@ -4,8 +4,9 @@
 //! ([`merge_commit_trees`], which resolves what jj resolves) to its own tree. A comparison is
 //! `jj diff --from --to`: from one commit's tree to the other's. Each changed file gets a unified
 //! patch made from jj's line diff ([`unified_diff_hunks`], three lines of context); a conflicted
-//! side diffs as its materialized text with jj's conflict markers, as `jj diff --git` shows it.
-//! Moves show as a deletion and an addition: there is no copy detection yet.
+//! side diffs as its materialized text with jj's conflict markers, as `jj diff --git` shows it,
+//! and a file whose new side is conflicted and that has a patch also gets the conflict's regions
+//! ([`conflict_data`]). Moves show as a deletion and an addition: there is no copy detection yet.
 
 use bstr::BStr;
 use futures::StreamExt as _;
@@ -29,6 +30,8 @@ use jj_lib::store::Store;
 
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::repo::conflicts::ConflictFileData;
+use crate::server::repo::conflicts::conflict_data;
 use crate::server::repo::files::stop_if_cancelled;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
@@ -69,6 +72,8 @@ pub struct FileDiff {
     /// [`DiffLimits::max_patch_bytes`].
     pub patch: Option<String>,
     pub patch_too_large: bool,
+    /// The conflict of the new side, for a conflicted file that has a patch.
+    pub conflict: Option<ConflictFileData>,
 }
 
 /// The changed paths between two trees, in path order.
@@ -161,12 +166,17 @@ async fn diff_trees(
         let before = materialize_tree_value(store, &path, values.before, from.labels())
             .await
             .map_err(backend_err)?;
+        let after_value = conflicted.then(|| values.after.clone());
         let after = materialize_tree_value(store, &path, values.after, to.labels())
             .await
             .map_err(backend_err)?;
         let before = side(&path, before, &options).await?;
         let after = side(&path, after, &options).await?;
-        files.push(file_diff(&path, change, conflicted, before, after, limits));
+        let mut diff = file_diff(&path, change, conflicted, before, after, limits);
+        if let Some(value) = after_value.filter(|_| diff.patch.is_some()) {
+            diff.conflict = Some(conflict_data(store, &path, value, to.labels()).await?);
+        }
+        files.push(diff);
     }
     Ok(TreeDiff { files, changed })
 }
@@ -248,6 +258,7 @@ fn file_diff(
         deletions: 0,
         patch: None,
         patch_too_large: false,
+        conflict: None,
     };
     if diff.binary {
         return diff;

@@ -1540,3 +1540,393 @@ async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["changed"], 5);
 }
+
+/// An entry of a conflict fixture's tree.
+#[derive(Clone, Copy)]
+enum Entry {
+    File(&'static [u8]),
+    Executable(&'static [u8]),
+    Link(&'static str),
+}
+
+/// A flat tree of `entries`, with its decoded form for `encode_commit`.
+fn entries_tree(objects: &mut Objects, entries: &[(&str, Entry)]) -> (Bytes, pb::Tree) {
+    use shelter_proto::pb::tree_entry::Value;
+
+    let entries = entries
+        .iter()
+        .map(|(name, entry)| pb::TreeEntry {
+            name: (*name).to_owned(),
+            value: Some(match entry {
+                Entry::File(content) | Entry::Executable(content) => Value::File(pb::File {
+                    id: objects.raw(ObjectKind::File, content),
+                    executable: matches!(entry, Entry::Executable(_)),
+                }),
+                Entry::Link(target) => {
+                    Value::SymlinkId(objects.raw(ObjectKind::Symlink, target.as_bytes()))
+                }
+            }),
+        })
+        .collect();
+    let payload = git::encode_tree(&pb::Tree { entries }).unwrap();
+    let id = objects.raw(ObjectKind::Tree, &payload);
+    (id, git::decode_tree(&payload, 20).unwrap())
+}
+
+/// A commit with the change ID `[seed; 16]` on `parent` whose root tree is the merge of `trees`
+/// (side, base, side, …) with the conflict `labels` (none when empty).
+fn merge_commit(
+    objects: &mut Objects,
+    seed: u8,
+    parent: &Bytes,
+    trees: &[&(Bytes, pb::Tree)],
+    labels: &[&str],
+) -> Bytes {
+    let signature = pb::Signature {
+        name: "Alice".into(),
+        email: "alice@example.com".into(),
+        timestamp_millis: 1_700_000_000_000,
+        tz_offset_minutes: 0,
+    };
+    let commit = pb::Commit {
+        parents: vec![parent.clone()],
+        root_tree: trees.iter().map(|(id, _)| id.clone()).collect(),
+        conflict_labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+        change_id: Bytes::from(vec![seed; 16]),
+        description: "conflict\n".into(),
+        author: Some(signature.clone()),
+        committer: Some(signature),
+        ..Default::default()
+    };
+    let encoded = git::encode_commit(&commit, &fixture_format(), Some(&trees[0].1)).unwrap();
+    for (kind, payload) in &encoded.extra_objects {
+        if !payload.is_empty() {
+            objects.raw(*kind, payload);
+        }
+    }
+    objects.raw(ObjectKind::Commit, &encoded.payload)
+}
+
+/// A conflict term without a commit in its label.
+fn plain_term(label: &str, lines: &[&str]) -> crate::server::repo::conflicts::ConflictTerm {
+    crate::server::repo::conflicts::ConflictTerm {
+        label: label.to_owned(),
+        change_id: None,
+        commit_id: None,
+        description: None,
+        lines: lines.iter().map(|line| (*line).to_owned()).collect(),
+    }
+}
+
+#[tokio::test]
+async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
+    use crate::server::reads;
+    use crate::server::repo::conflicts::ConflictFileData;
+    use crate::server::repo::conflicts::ConflictKind;
+    use crate::server::repo::conflicts::ConflictRegion;
+    use crate::server::repo::conflicts::ConflictSummary;
+
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let side1 = entries_tree(
+        &mut objects,
+        &[
+            ("added.txt", Entry::File(b"p\n")),
+            ("bin", Entry::File(b"\0b")),
+            ("content.txt", Entry::File(b"b\n")),
+            ("deleted.txt", Entry::File(b"y\n")),
+            ("link", Entry::Link("target")),
+            ("same.txt", Entry::File(b"s\n")),
+            ("tool.sh", Entry::Executable(b"same\n")),
+        ],
+    );
+    let base = entries_tree(
+        &mut objects,
+        &[
+            ("bin", Entry::File(b"\0a")),
+            ("content.txt", Entry::File(b"a\n")),
+            ("deleted.txt", Entry::File(b"x\n")),
+            ("link", Entry::File(b"t\n")),
+            ("same.txt", Entry::File(b"s\n")),
+        ],
+    );
+    let side2 = entries_tree(
+        &mut objects,
+        &[
+            ("added.txt", Entry::File(b"q\n")),
+            ("bin", Entry::File(b"\0c")),
+            ("content.txt", Entry::File(b"c\n")),
+            ("link", Entry::File(b"u\n")),
+            ("same.txt", Entry::File(b"s\n")),
+            ("tool.sh", Entry::File(b"same\n")),
+        ],
+    );
+    let parent = objects.commit(1, &ROOT, &base.0, "base");
+    let merged = merge_commit(&mut objects, 5, &parent, &[&side1, &base, &side2], &[
+        "left", "base", "right",
+    ]);
+    fixture.push(objects, &[("main", &merged)], &[]).await;
+
+    let snapshot = fixture.snapshot(None).await;
+    let id = commit_id(&merged);
+    let summary = |path: &str, kind| ConflictSummary {
+        path: path.to_owned(),
+        kind,
+    };
+    assert_eq!(snapshot.conflicted_paths(&id).await.unwrap(), [
+        summary("added.txt", ConflictKind::AddAdd),
+        summary("bin", ConflictKind::Binary),
+        summary("content.txt", ConflictKind::Content),
+        summary("deleted.txt", ConflictKind::ModifyDelete),
+        summary("link", ConflictKind::Type),
+        summary("tool.sh", ConflictKind::Executable),
+    ]);
+    assert!(
+        snapshot
+            .conflicted_paths(&commit_id(&parent))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let read = |path: &'static str| {
+        let snapshot = &snapshot;
+        let id = id.clone();
+        async move {
+            snapshot
+                .conflict_file(&id, RepoPath::from_internal_string(path).unwrap())
+                .await
+                .unwrap()
+        }
+    };
+    let file = |path: &str, kind, sides, bases| {
+        Some(ConflictFileData {
+            path: path.to_owned(),
+            kind,
+            regions: vec![ConflictRegion::Conflict { sides, bases }],
+        })
+    };
+    // File-level conflicts describe each term's entry in one line; an absent side of a
+    // modify/delete conflict has none.
+    assert_eq!(
+        read("tool.sh").await,
+        file(
+            "tool.sh",
+            ConflictKind::Executable,
+            vec![
+                plain_term("left", &["Executable file."]),
+                plain_term("right", &["Regular file."])
+            ],
+            vec![plain_term("base", &["Absent."])],
+        )
+    );
+    assert_eq!(
+        read("deleted.txt").await,
+        file(
+            "deleted.txt",
+            ConflictKind::ModifyDelete,
+            vec![plain_term("left", &["Regular file."]), plain_term("right", &[])],
+            vec![plain_term("base", &["Regular file."])],
+        )
+    );
+    assert_eq!(
+        read("link").await,
+        file(
+            "link",
+            ConflictKind::Type,
+            vec![
+                plain_term("left", &["Symbolic link to target."]),
+                plain_term("right", &["Regular file."])
+            ],
+            vec![plain_term("base", &["Regular file."])],
+        )
+    );
+    // An add/add conflict merges its contents against an empty base, as jj does.
+    assert_eq!(
+        read("added.txt").await,
+        file(
+            "added.txt",
+            ConflictKind::AddAdd,
+            vec![plain_term("left", &["p"]), plain_term("right", &["q"])],
+            vec![plain_term("base", &[])],
+        )
+    );
+    assert_eq!(read("bin").await.unwrap().kind, ConflictKind::Binary);
+    assert_eq!(read("same.txt").await, None);
+    assert_eq!(read("nope").await, None);
+    assert_eq!(read("").await, None);
+
+    // The commit's diff carries the conflict of each conflicted file that has a patch.
+    let path = Fixture::path();
+    let view = reads::diff(&fixture.state, &path, "main").await.unwrap();
+    let conflict = |name: &str| {
+        let file = view.files.iter().find(|file| file.path == name).unwrap();
+        assert!(file.conflicted);
+        file.conflict.as_ref().map(|conflict| conflict.kind)
+    };
+    assert_eq!(conflict("bin"), None);
+    assert_eq!(conflict("tool.sh"), Some(reads::ConflictKind::Executable));
+    assert_eq!(conflict("deleted.txt"), Some(reads::ConflictKind::ModifyDelete));
+    assert_eq!(conflict("content.txt"), Some(reads::ConflictKind::Content));
+
+    let (status, body) = rest_get(&fixture, "conflicts/main", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["commit"]["commitId"], hex::encode(&merged));
+    assert_eq!(
+        body["paths"],
+        serde_json::json!([
+            { "path": "added.txt", "kind": "add-add" },
+            { "path": "bin", "kind": "binary" },
+            { "path": "content.txt", "kind": "content" },
+            { "path": "deleted.txt", "kind": "modify-delete" },
+            { "path": "link", "kind": "type" },
+            { "path": "tool.sh", "kind": "executable" },
+        ])
+    );
+    let (status, body) = rest_get(&fixture, "conflicts/main/content.txt", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["file"],
+        serde_json::json!({
+            "path": "content.txt",
+            "kind": "content",
+            "regions": [{
+                "kind": "conflict",
+                "lines": [],
+                "sides": [
+                    { "label": "left", "changeId": null, "commitId": null, "description": null, "lines": ["b"] },
+                    { "label": "right", "changeId": null, "commitId": null, "description": null, "lines": ["c"] },
+                ],
+                "bases": [
+                    { "label": "base", "changeId": null, "commitId": null, "description": null, "lines": ["a"] },
+                ],
+            }],
+        })
+    );
+    let (status, body) = rest_get(&fixture, "conflicts/main/same.txt", &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "path_not_conflicted");
+}
+
+#[tokio::test]
+async fn content_conflicts_read_as_regions_and_conflicted_commits_are_found() {
+    use crate::server::reads;
+    use crate::server::repo::conflicts::ConflictKind;
+    use crate::server::repo::conflicts::ConflictRegion;
+    use crate::server::repo::conflicts::ConflictTerm;
+
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let file = |objects: &mut Objects, content: &'static [u8]| {
+        entries_tree(objects, &[("f.txt", Entry::File(content))])
+    };
+    let base = file(&mut objects, b"one\ntwo\nthree\nfour\nfive\n");
+    let left = file(&mut objects, b"one\ntwo\nTHREE-left\nfour\nfive\n");
+    let right = file(&mut objects, b"one\ntwo\nthree-right\r\nfour\nfive\n");
+    let parent = objects.commit(1, &ROOT, &base.0, "base");
+    let three = merge_commit(&mut objects, 5, &parent, &[&left, &base, &right], &[
+        "qpvuntsm 90bbf324 \"Left change\"",
+        "",
+        "rlvkpnrz 12ab34cd \"Right change\" (rebased revision)",
+    ]);
+    let s1 = file(&mut objects, b"a\nX1\nz\n");
+    let b1 = file(&mut objects, b"a\nb\nz\n");
+    let s2 = file(&mut objects, b"a\nX2\nz\n");
+    let b2 = file(&mut objects, b"a\nc\nz\n");
+    let s3 = file(&mut objects, b"a\nX3\nz");
+    let five = merge_commit(&mut objects, 6, &parent, &[&s1, &b1, &s2, &b2, &s3], &[]);
+    fixture
+        .push(objects, &[("three", &three), ("five", &five)], &[])
+        .await;
+
+    let snapshot = fixture.snapshot(None).await;
+    let f = RepoPath::from_internal_string("f.txt").unwrap();
+    let lines = |lines: &[&str]| lines.iter().map(|line| (*line).to_owned()).collect();
+    let data = snapshot
+        .conflict_file(&commit_id(&three), f)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(data.kind, ConflictKind::Content);
+    assert_eq!(data.regions, [
+        ConflictRegion::Resolved(lines(&["one", "two"])),
+        ConflictRegion::Conflict {
+            sides: vec![
+                ConflictTerm {
+                    label: "qpvuntsm 90bbf324 \"Left change\"".into(),
+                    change_id: Some("qpvuntsm".into()),
+                    commit_id: Some("90bbf324".into()),
+                    description: Some("Left change".into()),
+                    lines: lines(&["THREE-left"]),
+                },
+                ConflictTerm {
+                    label: "rlvkpnrz 12ab34cd \"Right change\" (rebased revision)".into(),
+                    change_id: Some("rlvkpnrz".into()),
+                    commit_id: Some("12ab34cd".into()),
+                    description: Some("Right change".into()),
+                    lines: lines(&["three-right\r"]),
+                },
+            ],
+            // An empty label falls back to jj's own.
+            bases: vec![plain_term("base", &["three"])],
+        },
+        ConflictRegion::Resolved(lines(&["four", "five"])),
+    ]);
+
+    let data = snapshot
+        .conflict_file(&commit_id(&five), f)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(data.kind, ConflictKind::Content);
+    assert_eq!(data.regions, [
+        ConflictRegion::Resolved(lines(&["a"])),
+        ConflictRegion::Conflict {
+            sides: vec![
+                plain_term("side #1", &["X1", "z"]),
+                plain_term("side #2", &["X2", "z"]),
+                plain_term("side #3 (no terminating newline)", &["X3", "z"]),
+            ],
+            bases: vec![
+                plain_term("base #1", &["b", "z"]),
+                plain_term("base #2", &["c", "z"]),
+            ],
+        },
+    ]);
+
+    // The diff of a conflicted commit carries the conflict's regions.
+    let view = reads::diff(&fixture.state, &Fixture::path(), "three")
+        .await
+        .unwrap();
+    let conflict = view.files[0].conflict.as_ref().unwrap();
+    assert_eq!(conflict.kind, reads::ConflictKind::Content);
+    assert_eq!(conflict.regions.len(), 3);
+    assert_eq!(conflict.regions[1].kind, reads::RegionKind::Conflict);
+    assert_eq!(conflict.regions[1].sides[1].lines, ["three-right\r"]);
+    assert_eq!(
+        conflict.regions[1].sides[0].change_id.as_deref(),
+        Some("qpvuntsm")
+    );
+
+    let mut all = snapshot.conflicted_commits("all()", 10).await.unwrap();
+    all.sort();
+    let mut expected = vec![commit_id(&three), commit_id(&five)];
+    expected.sort();
+    assert_eq!(all, expected);
+    assert_eq!(snapshot.conflicted_commits("all()", 1).await.unwrap().len(), 1);
+    assert_eq!(
+        snapshot.conflicted_commits("::three", 10).await.unwrap(),
+        [commit_id(&three)]
+    );
+    assert!(
+        snapshot
+            .conflicted_commits("::three-", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        snapshot.conflicted_commits("nofn()", 10).await,
+        Err(ResolveError::Parse(_))
+    ));
+}

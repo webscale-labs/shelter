@@ -1,0 +1,536 @@
+//! Conflicts of a commit's tree: which paths are unresolved, what kind of conflict each is, and
+//! a conflicted file's content as regions, with jj's merge semantics.
+//!
+//! A path is conflicted when its merged value has more than one term after jj's trivial
+//! resolution ([`MergedTree::conflicts`]). It is classified on its simplified terms (pairs of
+//! equal removed and added terms dropped, as `jj resolve --list` does), by the first rule that
+//! holds:
+//!
+//! 1. `type`: the present terms are of different kinds (file, symlink, directory, submodule).
+//! 2. `modify-delete`: a side (added term) is absent, so one side deletes what another keeps.
+//! 3. `type`: every present term is a symlink or every one a submodule, with different targets.
+//!    jj has no content merge for them (`MaterializedTreeValue::OtherConflict`).
+//! 4. `executable`: the terms are files whose contents resolve trivially to one file (jj's
+//!    `resolve_trivial` with the store's `same-change` option), so only the executable bits
+//!    disagree.
+//! 5. `binary`: a present file has a NUL byte in its first [`BINARY_SNIFF_BYTES`] bytes, as
+//!    jj's diffs (`file_content_for_diff`) and Git decide it.
+//! 6. `add-add`: no base (removed term) is present: every side added the file.
+//! 7. `content`: files whose contents differ; an absent base reads as empty, as in jj.
+//!
+//! The content of a `content` or `add-add` conflict comes from [`merge_hunks`] over the file
+//! terms simplified by file ID ([`try_materialize_file_conflict_value`]), exactly what jj writes
+//! conflict markers for: each resolved hunk is a resolved region, each conflicted hunk a conflict
+//! region of its sides (added terms) and bases (removed terms). The other kinds have one conflict
+//! region whose terms each hold one line describing the entry (none for an absent term of a
+//! `modify-delete` conflict). Term labels are jj's: the simplified `ConflictLabels`, or `side #n`
+//! and `base`/`base #n` without them, with ` (no terminating newline)` for a content term that
+//! does not end with a newline, as in jj's markers.
+
+use std::sync::Arc;
+
+use bstr::BString;
+use futures::AsyncReadExt as _;
+use futures::StreamExt as _;
+use jj_lib::backend::CommitId;
+use jj_lib::backend::FileId;
+use jj_lib::backend::TreeValue;
+use jj_lib::conflict_labels::ConflictLabels;
+use jj_lib::conflicts::try_materialize_file_conflict_value;
+use jj_lib::files::MergeResult;
+use jj_lib::files::merge_hunks;
+use jj_lib::merge::Merge;
+use jj_lib::merge::MergedTreeValue;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::Repo as _;
+use jj_lib::repo_path::RepoPath;
+use jj_lib::revset::ResolvedRevsetExpression;
+use jj_lib::revset::RevsetFilterPredicate;
+use jj_lib::store::Store;
+use jj_lib::tree_merge::MergeOptions;
+
+use crate::server::error::ApiError;
+use crate::server::error::ApiResult;
+use crate::server::repo::files::stop_if_cancelled;
+use crate::server::repo::jj_repo::backend_err;
+use crate::server::repo::job;
+use crate::server::repo::snapshot;
+use crate::server::repo::snapshot::ResolveError;
+use crate::server::repo::snapshot::Snapshot;
+
+/// Leading bytes of a file that are checked for a NUL byte.
+const BINARY_SNIFF_BYTES: u64 = 8000;
+
+/// jj's note on a conflict term without a final newline.
+const NO_ENDING_EOL_COMMENT: &str = "(no terminating newline)";
+
+/// What a conflicted path disagrees about; see the [module documentation](self) for the rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictKind {
+    Content,
+    ModifyDelete,
+    AddAdd,
+    Binary,
+    Executable,
+    Type,
+}
+
+/// One conflicted path of a commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictSummary {
+    pub path: String,
+    pub kind: ConflictKind,
+}
+
+/// One term of a conflict region.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictTerm {
+    /// jj's label of the term.
+    pub label: String,
+    /// The change ID, commit ID and description that a label like
+    /// `qpvuntsm 90bbf324 "Fix the parser" (rebase destination)` names, as short as jj wrote them.
+    pub change_id: Option<String>,
+    pub commit_id: Option<String>,
+    pub description: Option<String>,
+    /// The term's lines without terminators: no trailing `""` for a final newline, none for an
+    /// empty term; a carriage return before a newline stays.
+    pub lines: Vec<String>,
+}
+
+/// A stretch of a conflicted file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConflictRegion {
+    /// Lines every side agrees on.
+    Resolved(Vec<String>),
+    /// jj's alternating terms: n + 1 sides and n bases.
+    Conflict {
+        sides: Vec<ConflictTerm>,
+        bases: Vec<ConflictTerm>,
+    },
+}
+
+/// A conflicted file: its kind and its content as regions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictFileData {
+    pub path: String,
+    pub kind: ConflictKind,
+    pub regions: Vec<ConflictRegion>,
+}
+
+impl Snapshot {
+    /// The unresolved paths of the tree of `commit`, in path order, with their kinds.
+    pub async fn conflicted_paths(&self, commit: &CommitId) -> ApiResult<Vec<ConflictSummary>> {
+        let repo = self.repo.repo.clone();
+        let commit = commit.clone();
+        job::run(
+            &self.project,
+            Some(self.project.limits().revset_timeout),
+            move || {
+                futures::executor::block_on(async {
+                    let store = repo.store();
+                    let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
+                    let mut found = Vec::new();
+                    for (path, value) in commit.tree().conflicts() {
+                        stop_if_cancelled()?;
+                        let value = value.map_err(backend_err)?.simplify();
+                        found.push(ConflictSummary {
+                            kind: classify(store, &path, &value).await?,
+                            path: path.as_internal_file_string().to_owned(),
+                        });
+                    }
+                    Ok(found)
+                })
+            },
+        )
+        .await
+    }
+
+    /// The conflict at `path` in the tree of `commit`; `None` when the path is absent, resolved,
+    /// or a directory.
+    pub async fn conflict_file(
+        &self,
+        commit: &CommitId,
+        path: &RepoPath,
+    ) -> ApiResult<Option<ConflictFileData>> {
+        let repo = self.repo.repo.clone();
+        let commit = commit.clone();
+        let path = path.to_owned();
+        job::run(
+            &self.project,
+            Some(self.project.limits().revset_timeout),
+            move || {
+                futures::executor::block_on(async {
+                    let store = repo.store();
+                    let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
+                    let tree = commit.tree();
+                    let value = tree.path_value(&path).await.map_err(backend_err)?;
+                    if value.is_resolved() || value.is_tree() {
+                        return Ok(None);
+                    }
+                    conflict_data(store, &path, value, tree.labels())
+                        .await
+                        .map(Some)
+                })
+            },
+        )
+        .await
+    }
+
+    /// At most `limit` commits of `revset` whose trees are conflicted, in jj's order: jj's
+    /// `(revset) & conflicts()`. Stops after
+    /// [`Limits::revset_timeout`](crate::server::project::Limits::revset_timeout).
+    pub async fn conflicted_commits(
+        &self,
+        revset: &str,
+        limit: usize,
+    ) -> Result<Vec<CommitId>, ResolveError> {
+        let repo = self.repo.clone();
+        let revset = revset.to_owned();
+        job::run(
+            &self.project,
+            Some(self.project.limits().revset_timeout),
+            move || {
+                let expression = snapshot::parse(&repo, &revset)?.intersection(
+                    &ResolvedRevsetExpression::filter(RevsetFilterPredicate::HasConflict),
+                );
+                let evaluated = expression.evaluate(repo.repo.as_ref())?;
+                futures::executor::block_on(async {
+                    let mut stream = evaluated.stream();
+                    let mut ids = Vec::new();
+                    while ids.len() < limit {
+                        let Some(id) = stream.next().await else {
+                            break;
+                        };
+                        job::check().map_err(|_| ResolveError::Timeout)?;
+                        ids.push(id?);
+                    }
+                    Ok(ids)
+                })
+            },
+        )
+        .await
+    }
+}
+
+/// The conflict of the unresolved `value` at `path`, whose terms `labels` names.
+pub(super) async fn conflict_data(
+    store: &Arc<Store>,
+    path: &RepoPath,
+    value: MergedTreeValue,
+    labels: &ConflictLabels,
+) -> ApiResult<ConflictFileData> {
+    let (simple_labels, simple) = labels.simplify_with(&value);
+    let kind = classify(store, path, &simple).await?;
+    let regions = match kind {
+        ConflictKind::Content | ConflictKind::AddAdd => {
+            let file = try_materialize_file_conflict_value(store, path, &value, labels)
+                .await
+                .map_err(backend_err)?
+                .ok_or_else(|| {
+                    ApiError::internal(format!("{path:?} is not a conflict of files"))
+                })?;
+            content_regions(&file.contents, &file.labels, store.merge_options())
+        }
+        ConflictKind::ModifyDelete
+        | ConflictKind::Binary
+        | ConflictKind::Executable
+        | ConflictKind::Type => {
+            let mut described = Vec::with_capacity(simple.as_slice().len());
+            for term in simple.iter() {
+                described.push(describe(store, path, term.as_ref(), kind).await?);
+            }
+            let (bases, sides) = Merge::from_vec(described).into_removes_adds();
+            vec![conflict_region(sides, bases, &simple_labels, |_| false)]
+        }
+    };
+    Ok(ConflictFileData {
+        path: path.as_internal_file_string().to_owned(),
+        kind,
+        regions,
+    })
+}
+
+/// The kind of the simplified conflict `value` at `path`.
+async fn classify(
+    store: &Store,
+    path: &RepoPath,
+    value: &MergedTreeValue,
+) -> ApiResult<ConflictKind> {
+    let mut kinds = value.iter().flatten().map(std::mem::discriminant);
+    let first = kinds.next();
+    if kinds.any(|kind| Some(kind) != first) {
+        return Ok(ConflictKind::Type);
+    }
+    if value.adds().any(Option::is_none) {
+        return Ok(ConflictKind::ModifyDelete);
+    }
+    let Some(ids) = value.to_file_merge() else {
+        return Ok(ConflictKind::Type);
+    };
+    if ids
+        .resolve_trivial(store.merge_options().same_change)
+        .is_some()
+    {
+        return Ok(ConflictKind::Executable);
+    }
+    for id in ids.iter().flatten() {
+        stop_if_cancelled()?;
+        if is_binary(store, path, id).await? {
+            return Ok(ConflictKind::Binary);
+        }
+    }
+    if value.removes().all(Option::is_none) {
+        return Ok(ConflictKind::AddAdd);
+    }
+    Ok(ConflictKind::Content)
+}
+
+/// Whether the file `id` has a NUL byte in its first [`BINARY_SNIFF_BYTES`] bytes.
+async fn is_binary(store: &Store, path: &RepoPath, id: &FileId) -> ApiResult<bool> {
+    let reader = store.read_file(path, id).await.map_err(backend_err)?;
+    let mut head = Vec::new();
+    reader
+        .take(BINARY_SNIFF_BYTES)
+        .read_to_end(&mut head)
+        .await
+        .map_err(|err| ApiError::internal(format!("reading {path:?}: {err}")))?;
+    Ok(head.contains(&0))
+}
+
+/// One line describing the entry `term` of a conflict of `kind`.
+async fn describe(
+    store: &Store,
+    path: &RepoPath,
+    term: Option<&TreeValue>,
+    kind: ConflictKind,
+) -> ApiResult<Vec<String>> {
+    let line = match term {
+        // An absent side of a modify/delete conflict has no lines: it deletes the file.
+        None if kind == ConflictKind::ModifyDelete => return Ok(Vec::new()),
+        None => "Absent.".to_owned(),
+        Some(TreeValue::File {
+            executable: false, ..
+        }) => "Regular file.".to_owned(),
+        Some(TreeValue::File {
+            executable: true, ..
+        }) => "Executable file.".to_owned(),
+        Some(TreeValue::Symlink(id)) => {
+            let target = store.read_symlink(path, id).await.map_err(backend_err)?;
+            format!("Symbolic link to {target}.")
+        }
+        Some(TreeValue::Tree(_)) => "Directory.".to_owned(),
+        Some(TreeValue::GitSubmodule(id)) => format!("Git submodule at commit {}.", id.hex()),
+    };
+    Ok(vec![line])
+}
+
+/// The regions of the file contents `contents`, merged hunk by hunk as jj merges them.
+fn content_regions(
+    contents: &Merge<BString>,
+    labels: &ConflictLabels,
+    options: &MergeOptions,
+) -> Vec<ConflictRegion> {
+    let hunks = match merge_hunks(contents, options) {
+        MergeResult::Resolved(content) => vec![Merge::resolved(content)],
+        MergeResult::Conflict(hunks) => hunks,
+    };
+    let mut regions = Vec::new();
+    for hunk in hunks {
+        if let Some(content) = hunk.as_resolved() {
+            let new = lines(content);
+            if new.is_empty() {
+                continue;
+            }
+            // Neighbouring resolved hunks share one region.
+            if let Some(ConflictRegion::Resolved(lines)) = regions.last_mut() {
+                lines.extend(new);
+            } else {
+                regions.push(ConflictRegion::Resolved(new));
+            }
+            continue;
+        }
+        let no_eol = |content: &BString| content.last().is_some_and(|last| *last != b'\n');
+        let side_eol: Vec<bool> = hunk.adds().map(no_eol).collect();
+        let base_eol: Vec<bool> = hunk.removes().map(no_eol).collect();
+        let (bases, sides) = hunk.map(|content| lines(content)).into_removes_adds();
+        regions.push(conflict_region(sides, bases, labels, |term| match term {
+            Term::Side(index) => side_eol[index],
+            Term::Base(index) => base_eol[index],
+        }));
+    }
+    regions
+}
+
+/// A term of a conflict region, by position among the sides or the bases.
+#[derive(Clone, Copy)]
+enum Term {
+    Side(usize),
+    Base(usize),
+}
+
+/// A conflict region of the lines of `sides` and `bases`, labelled as jj labels them
+/// (`build_hunk_sides` in jj's `conflicts.rs`). `no_eol` says which terms lack a final newline.
+fn conflict_region(
+    sides: impl ExactSizeIterator<Item = Vec<String>>,
+    bases: impl ExactSizeIterator<Item = Vec<String>>,
+    labels: &ConflictLabels,
+    no_eol: impl Fn(Term) -> bool,
+) -> ConflictRegion {
+    let num_bases = bases.len();
+    let bases = bases
+        .enumerate()
+        .map(|(index, lines)| {
+            let label = labels.get_remove(index).map_or_else(
+                || {
+                    if num_bases == 1 {
+                        "base".to_owned()
+                    } else {
+                        format!("base #{}", index + 1)
+                    }
+                },
+                str::to_owned,
+            );
+            term(label, no_eol(Term::Base(index)), lines)
+        })
+        .collect();
+    let sides = sides
+        .enumerate()
+        .map(|(index, lines)| {
+            let label = labels
+                .get_add(index)
+                .map_or_else(|| format!("side #{}", index + 1), str::to_owned);
+            term(label, no_eol(Term::Side(index)), lines)
+        })
+        .collect();
+    ConflictRegion::Conflict { sides, bases }
+}
+
+fn term(mut label: String, no_eol: bool, lines: Vec<String>) -> ConflictTerm {
+    if no_eol {
+        label.push(' ');
+        label.push_str(NO_ENDING_EOL_COMMENT);
+    }
+    let (change_id, commit_id, description) = match parse_commit_label(&label) {
+        Some((change, commit, description)) => (
+            Some(change.to_owned()),
+            Some(commit.to_owned()),
+            description.map(str::to_owned),
+        ),
+        None => (None, None, None),
+    };
+    ConflictTerm {
+        label,
+        change_id,
+        commit_id,
+        description,
+        lines,
+    }
+}
+
+/// The lines of `content` without terminators: no trailing `""` for a final newline, none for
+/// empty content. A carriage return before a newline stays. Invalid UTF-8 is replaced.
+fn lines(content: &[u8]) -> Vec<String> {
+    let mut lines: Vec<String> = content
+        .split(|byte| *byte == b'\n')
+        .map(|line| String::from_utf8_lossy(line).into_owned())
+        .collect();
+    if content.is_empty() || content.ends_with(b"\n") {
+        lines.pop();
+    }
+    lines
+}
+
+/// The change ID, commit ID and description that jj's label of a commit names, like
+/// `qpvuntsm 90bbf324 "Fix the parser" (rebase destination)`: a reverse-hex change ID (with an
+/// optional `/n` divergence offset), a hex commit ID, then an optional quoted description and
+/// an optional parenthesized note. A trailing ` (no terminating newline)` is ignored. This is
+/// the UI's `COMMIT_LABEL` (`conflict-view.tsx`); an empty description counts as none.
+fn parse_commit_label(label: &str) -> Option<(&str, &str, Option<&str>)> {
+    let label = label
+        .strip_suffix(NO_ENDING_EOL_COMMENT)
+        .map_or(label, |rest| rest.strip_suffix(' ').unwrap_or(rest));
+    let (head, rest) = label.split_once(' ')?;
+    let change = head
+        .split_once('/')
+        .map_or(Some(head), |(change, offset)| {
+            (!offset.is_empty() && offset.bytes().all(|byte| byte.is_ascii_digit()))
+                .then_some(change)
+        })?;
+    if change.is_empty() || !change.bytes().all(|byte| (b'k'..=b'z').contains(&byte)) {
+        return None;
+    }
+    let commit_len = rest
+        .bytes()
+        .take_while(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        .count();
+    if commit_len == 0 {
+        return None;
+    }
+    let (commit, rest) = rest.split_at(commit_len);
+    if rest.contains('\n') {
+        return None;
+    }
+    let is_note = |text: &str| {
+        text.strip_prefix(" (")
+            .and_then(|text| text.strip_suffix(')'))
+            .is_some_and(|inner| !inner.contains(['(', ')']))
+    };
+    if rest.is_empty() || is_note(rest) {
+        return Some((change, commit, None));
+    }
+    let quoted = rest.strip_prefix(" \"")?;
+    // The description is greedy: the longest one that leaves a quote and an optional note.
+    let description = if let Some(description) = quoted.strip_suffix('"') {
+        description
+    } else {
+        let open = quoted.rfind('(')?;
+        let (before, note) = quoted.split_at(open);
+        let description = before.strip_suffix("\" ")?;
+        if !is_note(&format!(" {note}")) {
+            return None;
+        }
+        description
+    };
+    Some((
+        change,
+        commit,
+        (!description.is_empty()).then_some(description),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lines;
+    use super::parse_commit_label;
+
+    #[test]
+    fn lines_drop_terminators_but_keep_carriage_returns() {
+        assert_eq!(lines(b""), Vec::<String>::new());
+        assert_eq!(lines(b"\n"), [""]);
+        assert_eq!(lines(b"a\nb"), ["a", "b"]);
+        assert_eq!(lines(b"a\r\nb\n"), ["a\r", "b"]);
+    }
+
+    #[test]
+    fn commit_labels_parse_like_the_ui() {
+        assert_eq!(
+            parse_commit_label("qpvuntsm 90bbf324 \"Fix the parser\" (rebase destination)"),
+            Some(("qpvuntsm", "90bbf324", Some("Fix the parser")))
+        );
+        assert_eq!(
+            parse_commit_label("qpvuntsm/1 90bbf324 \"say \"hi\"\" (no terminating newline)"),
+            Some(("qpvuntsm", "90bbf324", Some("say \"hi\"")))
+        );
+        assert_eq!(
+            parse_commit_label("zsuskuln 3fcbaef9 (parents of rebased revision)"),
+            Some(("zsuskuln", "3fcbaef9", None))
+        );
+        assert_eq!(
+            parse_commit_label("zsuskuln 3fcbaef9"),
+            Some(("zsuskuln", "3fcbaef9", None))
+        );
+        assert_eq!(parse_commit_label("side #1"), None);
+        assert_eq!(parse_commit_label("left"), None);
+        assert_eq!(parse_commit_label("abc 3fcbaef9"), None);
+    }
+}

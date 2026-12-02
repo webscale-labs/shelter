@@ -1,6 +1,6 @@
 //! Reads of hosted projects for the web UI (Treat RPCs) and the JSON REST API
-//! ([`crate::server::rest`]): refs, revisions, commit logs, and commits, with jj's semantics
-//! through [`Snapshot`].
+//! ([`crate::server::rest`]): refs, revisions, commit logs, commits, files, diffs, and conflicts,
+//! with jj's semantics through [`Snapshot`].
 //!
 //! Every call reads the project's current operation and reports its `op_seq`, so a client that
 //! pages through a log can tell when the project changed between pages. Commit IDs are lower-case
@@ -22,6 +22,8 @@ use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::repo::conflicts;
+use crate::server::repo::conflicts::ConflictFileData;
 use crate::server::repo::diffs::Change;
 use crate::server::repo::diffs::DiffLimits;
 use crate::server::repo::diffs::TreeDiff;
@@ -547,12 +549,14 @@ pub struct DiffFile {
     pub path: String,
     pub change: FileChange,
     pub binary: bool,
-    /// The new side is a conflict; its patch shows jj's conflict markers.
+    /// The new side is a conflict; its patch shows jj's conflict markers, and `conflict` has
+    /// its regions.
     pub conflicted: bool,
     pub additions: i64,
     pub deletions: i64,
     pub patch: Option<String>,
     pub patch_too_large: bool,
+    pub conflict: Option<ConflictFileView>,
 }
 
 /// The changes of a commit (from the merge of its parents) or between two commits (`from`).
@@ -594,6 +598,7 @@ fn diff_view(
             deletions: count(file.deletions),
             patch: file.patch,
             patch_too_large: file.patch_too_large,
+            conflict: file.conflict.map(ConflictFileView::from),
         })
         .collect();
     DiffView {
@@ -640,6 +645,215 @@ pub async fn compare(
         CommitSummary::from(&to_info),
         diff,
     ))
+}
+
+/// What a conflicted path disagrees about, as `ConflictView`'s `fileConflict` names it (see
+/// [`crate::server::repo::conflicts`] for the rules).
+#[treat::schema(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictKind {
+    /// Files whose contents differ.
+    Content,
+    /// A side deletes what another side keeps.
+    ModifyDelete,
+    /// Every side added the file; there is no base.
+    AddAdd,
+    /// A file is binary.
+    Binary,
+    /// Only the executable bits differ.
+    Executable,
+    /// Different kinds of entries (file, symlink, directory, submodule), or symlinks or
+    /// submodules with different targets.
+    Type,
+}
+
+impl From<conflicts::ConflictKind> for ConflictKind {
+    fn from(kind: conflicts::ConflictKind) -> Self {
+        match kind {
+            conflicts::ConflictKind::Content => Self::Content,
+            conflicts::ConflictKind::ModifyDelete => Self::ModifyDelete,
+            conflicts::ConflictKind::AddAdd => Self::AddAdd,
+            conflicts::ConflictKind::Binary => Self::Binary,
+            conflicts::ConflictKind::Executable => Self::Executable,
+            conflicts::ConflictKind::Type => Self::Type,
+        }
+    }
+}
+
+/// Whether a conflict region is text every side agrees on or a conflict.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionKind {
+    Resolved,
+    Conflict,
+}
+
+/// One term of a conflict: a side or a base. `label` is jj's label of the term; when it names
+/// a commit (`qpvuntsm 90bbf324 "Fix the parser" (rebase destination)`), its change ID, commit ID
+/// (as short as jj wrote them) and description are read out of it. `lines` have no terminators:
+/// no trailing `""` for a final newline, none for an empty term; a carriage return stays. A
+/// content term without a final newline has ` (no terminating newline)` at the end of its label,
+/// as in jj's markers. A term of a file-level conflict holds one line describing the entry.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictTerm {
+    pub label: String,
+    pub change_id: Option<String>,
+    pub commit_id: Option<String>,
+    pub description: Option<String>,
+    pub lines: Vec<String>,
+}
+
+impl From<conflicts::ConflictTerm> for ConflictTerm {
+    fn from(term: conflicts::ConflictTerm) -> Self {
+        Self {
+            label: term.label,
+            change_id: term.change_id,
+            commit_id: term.commit_id,
+            description: term.description,
+            lines: term.lines,
+        }
+    }
+}
+
+/// A stretch of a conflicted file: `resolved` has the `lines` every side agrees on, `conflict`
+/// has jj's n + 1 `sides` and n `bases`.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictRegion {
+    pub kind: RegionKind,
+    pub lines: Vec<String>,
+    pub sides: Vec<ConflictTerm>,
+    pub bases: Vec<ConflictTerm>,
+}
+
+/// A conflicted file. A `content` or `add-add` conflict has its content as regions; the other
+/// kinds have one conflict region whose terms describe their entries.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictFileView {
+    pub path: String,
+    pub kind: ConflictKind,
+    pub regions: Vec<ConflictRegion>,
+}
+
+impl From<ConflictFileData> for ConflictFileView {
+    fn from(data: ConflictFileData) -> Self {
+        let terms = |terms: Vec<conflicts::ConflictTerm>| {
+            terms.into_iter().map(ConflictTerm::from).collect()
+        };
+        let regions = data
+            .regions
+            .into_iter()
+            .map(|region| match region {
+                conflicts::ConflictRegion::Resolved(lines) => ConflictRegion {
+                    kind: RegionKind::Resolved,
+                    lines,
+                    sides: Vec::new(),
+                    bases: Vec::new(),
+                },
+                conflicts::ConflictRegion::Conflict { sides, bases } => ConflictRegion {
+                    kind: RegionKind::Conflict,
+                    lines: Vec::new(),
+                    sides: terms(sides),
+                    bases: terms(bases),
+                },
+            })
+            .collect();
+        Self {
+            path: data.path,
+            kind: data.kind.into(),
+            regions,
+        }
+    }
+}
+
+/// One conflicted path of a commit.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictedPath {
+    pub path: String,
+    pub kind: ConflictKind,
+}
+
+/// The conflicted paths of a commit, in path order.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitConflicts {
+    pub op_seq: i64,
+    /// The revision as asked for.
+    pub rev: String,
+    pub commit: CommitSummary,
+    pub paths: Vec<ConflictedPath>,
+}
+
+/// One conflicted file of a commit.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictDetail {
+    pub op_seq: i64,
+    /// The revision as asked for.
+    pub rev: String,
+    pub commit: CommitSummary,
+    pub file: ConflictFileView,
+}
+
+/// The conflicted paths of the one commit `rev` names.
+pub async fn conflicts(
+    state: &AppState,
+    path: &ProjectPath,
+    rev: &str,
+) -> ApiResult<CommitConflicts> {
+    let snapshot = state.registry.snapshot(path, None).await?;
+    let id = snapshot.resolve(rev).await?;
+    let info = snapshot.commit(&id).await?;
+    let paths = snapshot
+        .conflicted_paths(&id)
+        .await?
+        .into_iter()
+        .map(|summary| ConflictedPath {
+            path: summary.path,
+            kind: summary.kind.into(),
+        })
+        .collect();
+    Ok(CommitConflicts {
+        op_seq: op_seq(snapshot.op_seq()),
+        rev: rev.to_owned(),
+        commit: CommitSummary::from(&info),
+        paths,
+    })
+}
+
+/// The conflict at `file_path` of the one commit `rev` names; `path_not_conflicted` when the
+/// path is absent, resolved, or a directory.
+pub async fn conflict(
+    state: &AppState,
+    path: &ProjectPath,
+    rev: &str,
+    file_path: &str,
+) -> ApiResult<ConflictDetail> {
+    let repo_path = repo_path(file_path)?;
+    let snapshot = state.registry.snapshot(path, None).await?;
+    let id = snapshot.resolve(rev).await?;
+    let info = snapshot.commit(&id).await?;
+    let file = snapshot
+        .conflict_file(&id, &repo_path)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "path_not_conflicted",
+                format!(
+                    "{rev} has no conflict at {:?}",
+                    repo_path.as_internal_file_string()
+                ),
+            )
+        })?;
+    Ok(ConflictDetail {
+        op_seq: op_seq(snapshot.op_seq()),
+        rev: rev.to_owned(),
+        commit: CommitSummary::from(&info),
+        file: file.into(),
+    })
 }
 
 /// The error of a read RPC: the message and status of a client error, or an internal failure.
@@ -770,6 +984,35 @@ pub async fn compare_revisions(
     to: String,
 ) -> treat::Result<DiffView> {
     async { compare(state, &project_path(&path)?, &from, &to).await }
+        .await
+        .map_err(rpc_error)
+}
+
+/// The conflicted paths of the one commit `rev` names in the project at `path`, with the kind of
+/// each conflict.
+#[treat::rpc]
+pub async fn commit_conflicts(
+    state: &AppState,
+    _signed_in: treat::extract::Extract<SignedIn>,
+    path: String,
+    rev: String,
+) -> treat::Result<CommitConflicts> {
+    async { conflicts(state, &project_path(&path)?, &rev).await }
+        .await
+        .map_err(rpc_error)
+}
+
+/// The conflict at `file` of the one commit `rev` names in the project at `path`: its kind and
+/// its content as resolved and conflicted regions.
+#[treat::rpc]
+pub async fn conflict_file(
+    state: &AppState,
+    _signed_in: treat::extract::Extract<SignedIn>,
+    path: String,
+    rev: String,
+    file: String,
+) -> treat::Result<ConflictDetail> {
+    async { conflict(state, &project_path(&path)?, &rev, &file).await }
         .await
         .map_err(rpc_error)
 }

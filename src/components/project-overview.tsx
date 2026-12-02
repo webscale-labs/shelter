@@ -1,27 +1,33 @@
-import { projectReadme } from "$/reads";
+import { projectReadme, projectRefs, type RefSummary } from "$/reads";
 import { Markdown } from "@/components/markdown";
 import { CommitLine } from "@/components/project-files";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Card } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { projectHref, rawHref, resolveRepoPath } from "@/lib/project-route";
 
 /**
- * The overview of the project at `path`: the README of its default bookmark. Its relative links
- * open in the Files section and its relative images load from the raw endpoint, both at the
- * README's commit.
+ * The overview of the project at `path`: a notice of its conflicted bookmarks, if any, and the
+ * README of its default bookmark. Its relative links open in the Files section and its relative
+ * images load from the raw endpoint, both at the README's commit.
  */
 export async function ProjectOverview({ path }: { path: string }) {
-  const readme = await projectReadme(path);
+  const [readme, refs] = await Promise.all([projectReadme(path), projectRefs(path)]);
+  const conflicted = refs.bookmarks.filter((bookmark) => bookmark.conflicted);
+  const notice = conflicted.length > 0 && <ConflictedBookmarks path={path} bookmarks={conflicted} />;
   if (readme === null) {
     return (
-      <Empty className="border border-dashed border-border bg-card">
-        <EmptyHeader>
-          <EmptyTitle>No README</EmptyTitle>
-          <EmptyDescription>
-            Add a README.md to the default bookmark to introduce this project here.
-          </EmptyDescription>
-        </EmptyHeader>
-      </Empty>
+      <div className="flex min-w-0 flex-col gap-3">
+        {notice}
+        <Empty className="border border-dashed border-border bg-card">
+          <EmptyHeader>
+            <EmptyTitle>No README</EmptyTitle>
+            <EmptyDescription>
+              Add a README.md to the default bookmark to introduce this project here.
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      </div>
     );
   }
   const commitId = readme.commit.commitId;
@@ -35,6 +41,7 @@ export async function ProjectOverview({ path }: { path: string }) {
   };
   return (
     <div className="flex min-w-0 flex-col gap-3">
+      {notice}
       <CommitLine commit={readme.commit} />
       <Card className="gap-0 p-0">
         <div className="border-b px-4 py-2 font-mono text-caption text-muted-foreground">{readme.path}</div>
@@ -57,5 +64,30 @@ export async function ProjectOverview({ path }: { path: string }) {
         </div>
       </Card>
     </div>
+  );
+}
+
+/** Bookmarks whose targets conflict, each linking to the log of its targets. */
+function ConflictedBookmarks({ path, bookmarks }: { path: string; bookmarks: RefSummary[] }) {
+  const logHref = (name: string) =>
+    `${projectHref(path, "commits")}?${new URLSearchParams({ revset: `bookmarks(exact:${JSON.stringify(name)})` })}`;
+  return (
+    <Alert tone="warning">
+      <AlertTitle>{bookmarks.length === 1 ? "A bookmark is conflicted" : "Some bookmarks are conflicted"}</AlertTitle>
+      <AlertDescription>
+        <ul className="flex flex-wrap gap-x-4 gap-y-1">
+          {bookmarks.map((bookmark) => (
+            <li key={bookmark.name}>
+              <a href={logHref(bookmark.name)} className="font-mono text-accent">
+                {bookmark.name}
+              </a>{" "}
+              <span className="text-muted-foreground">
+                ({bookmark.adds.filter((add) => add !== null).length} targets)
+              </span>
+            </li>
+          ))}
+        </ul>
+      </AlertDescription>
+    </Alert>
   );
 }

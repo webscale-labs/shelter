@@ -7,6 +7,7 @@ import { ChangeId } from "@/components/ui/change-id";
 import { DiffView } from "@/components/ui/diff-view";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
+import { toConflictFile } from "@/lib/conflicts";
 import { projectHref } from "@/lib/project-route";
 
 const PAGE_ROWS = 50;
@@ -183,7 +184,10 @@ async function CommitDiff({ path, rev }: { path: string; rev: string }) {
   );
 }
 
-/** A changed file for `DiffView`. A patch too large to send shows as a file without hunks. */
+/**
+ * A changed file for `DiffView`. A patch too large to send shows as a file without hunks; a
+ * conflicted file with its conflict's regions renders ConflictView instead of its patch.
+ */
 function diffFile(file: DiffFile, changeId: string) {
   return {
     path: file.path,
@@ -191,6 +195,7 @@ function diffFile(file: DiffFile, changeId: string) {
     patch: file.patch ?? undefined,
     meta: file.patchTooLarge ? "Too large to show" : file.conflicted ? "Conflicted" : undefined,
     changeId,
+    conflict: file.conflict ? toConflictFile(file.conflict) : undefined,
   };
 }
 

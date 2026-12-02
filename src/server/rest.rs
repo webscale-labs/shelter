@@ -17,6 +17,8 @@
 //! | `raw/{rev}/{path…}` | the file's bytes |
 //! | `diff/{rev…}` | [`DiffView`](crate::server::reads::DiffView) of the one commit `rev` names, against its parents |
 //! | `compare/{from}/{to}` | [`DiffView`](crate::server::reads::DiffView) from `from`'s tree to `to`'s |
+//! | `conflicts/{rev}` | [`CommitConflicts`](crate::server::reads::CommitConflicts): the conflicted paths of the one commit `rev` names |
+//! | `conflicts/{rev}/{path…}` | [`ConflictDetail`](crate::server::reads::ConflictDetail): the conflict at the path, as regions |
 //!
 //! Every error is a JSON body `{"code": "...", "message": "..."}` with its status.
 
@@ -91,6 +93,11 @@ async fn resource(
         [name, id] if name == "commits" => Ok(json(&reads::commit(state, &path, id).await?)),
         [name, rev @ ..] if name == "diff" && !rev.is_empty() => {
             Ok(json(&reads::diff(state, &path, &rev.join("/")).await?))
+        }
+        [name, rev] if name == "conflicts" => Ok(json(&reads::conflicts(state, &path, rev).await?)),
+        [name, rev, file @ ..] if name == "conflicts" => {
+            let detail = reads::conflict(state, &path, rev, &file.join("/")).await?;
+            Ok(json(&detail))
         }
         [name, from, to] if name == "compare" => {
             Ok(json(&reads::compare(state, &path, from, to).await?))
