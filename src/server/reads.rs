@@ -28,7 +28,6 @@ use crate::server::flake::FlakeNix;
 use crate::server::repo::conflicts;
 use crate::server::repo::conflicts::ConflictFileData;
 use crate::server::repo::diffs::Change;
-use crate::server::repo::diffs::DiffLimits;
 use crate::server::repo::diffs::TreeDiff;
 use crate::server::repo::files;
 use crate::server::repo::files::FileData;
@@ -257,12 +256,6 @@ fn full_commit_id(text: &str, len: usize) -> ApiResult<CommitId> {
 /// The revision of a files view that names none: the project's default bookmark.
 pub const DEFAULT_FILES_REV: &str = "trunk()";
 
-/// Most bytes of a file's content that a files view carries.
-pub const MAX_FILE_TEXT: usize = 1 << 20;
-
-/// Leading bytes of a file that are checked for a NUL byte, as Git does.
-const BINARY_SNIFF_BYTES: usize = 8000;
-
 /// README names the overview looks for in the root directory, case-insensitively, by priority.
 const README_NAMES: [&str; 5] = [
     "readme.md",
@@ -305,17 +298,28 @@ pub struct TreeEntry {
     pub executable: bool,
 }
 
-/// A path that is not a directory. `text` is its content when that is UTF-8 without NUL bytes,
-/// at most [`MAX_FILE_TEXT`] bytes of it; a conflicted file's text has jj's conflict markers.
+/// A path that is not a directory. `text` is its content when that is text (the rule of
+/// [`files::text`]: no NUL byte in its first 8000 bytes, UTF-8), at most
+/// [`Limits::max_file_text`] bytes of it; a conflicted file's text has jj's conflict markers.
+///
+/// [`Limits::max_file_text`]: crate::server::project::Limits::max_file_text
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileView {
     pub kind: EntryKind,
     pub executable: bool,
-    /// Size of the whole content in bytes.
+    /// Size of the whole content in bytes; of its file terms together for a conflict that is
+    /// `too_large`.
     pub size: i64,
     pub binary: bool,
+    /// `text` is the first part of the content.
     pub truncated: bool,
+    /// A conflict too large to materialize: there is no `text`.
+    pub too_large: bool,
+    /// A conflict of different kinds of entries (a file and a symlink, a file and a directory),
+    /// or of symlinks or submodules: `text` is jj's description of its terms, as
+    /// `jj file show` prints it.
+    pub kind_conflict: bool,
     pub text: Option<String>,
     pub symlink_target: Option<String>,
     pub submodule_commit: Option<String>,
@@ -331,7 +335,12 @@ pub struct PathView {
     pub commit: CommitSummary,
     /// The path, `""` for the root directory.
     pub path: String,
+    /// At most [`Limits::max_dir_entries`] entries, those of the first names.
+    ///
+    /// [`Limits::max_dir_entries`]: crate::server::project::Limits::max_dir_entries
     pub entries: Option<Vec<TreeEntry>>,
+    /// The directory has more entries than `entries`.
+    pub entries_truncated: bool,
     pub file: Option<FileView>,
 }
 
@@ -351,7 +360,7 @@ pub struct ReadmeView {
 /// A file's whole content, for the raw endpoint.
 pub struct RawFile {
     pub commit_id: CommitId,
-    pub bytes: Vec<u8>,
+    pub bytes: bytes::Bytes,
 }
 
 /// A repository path from a client: `/`-separated, `""` for the root. `.` and `..` components
@@ -370,10 +379,12 @@ fn repo_path(text: &str) -> ApiResult<RepoPathBuf> {
 
 fn file_view(data: FileData) -> FileView {
     let text = match data.kind {
-        files::EntryKind::File | files::EntryKind::Conflict | files::EntryKind::Symlink => {
-            text(&data.bytes, data.truncated)
+        files::EntryKind::File | files::EntryKind::Conflict | files::EntryKind::Symlink
+            if !data.too_large =>
+        {
+            files::text(&data.bytes, data.truncated).map(str::to_owned)
         }
-        files::EntryKind::Directory | files::EntryKind::Submodule => None,
+        _ => None,
     };
     let has_content = !data.bytes.is_empty();
     FileView {
@@ -382,24 +393,11 @@ fn file_view(data: FileData) -> FileView {
         size: i64::try_from(data.size).unwrap_or(i64::MAX),
         binary: has_content && text.is_none(),
         truncated: data.truncated,
+        too_large: data.too_large,
+        kind_conflict: data.kind_conflict,
         text,
         symlink_target: data.symlink_target,
         submodule_commit: data.submodule.as_ref().map(CommitId::hex),
-    }
-}
-
-/// `bytes` as text: UTF-8 without a NUL byte in its first [`BINARY_SNIFF_BYTES`]. A cut-off
-/// character at the end of `truncated` content is dropped.
-fn text(bytes: &[u8], truncated: bool) -> Option<String> {
-    if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
-        return None;
-    }
-    match std::str::from_utf8(bytes) {
-        Ok(text) => Some(text.to_owned()),
-        Err(err) if truncated && err.error_len().is_none() => {
-            Some(String::from_utf8_lossy(&bytes[..err.valid_up_to()]).into_owned())
-        }
-        Err(_) => None,
     }
 }
 
@@ -418,40 +416,41 @@ pub async fn browse(
     let snapshot = state.registry.snapshot(path, None).await?;
     let id = snapshot.resolve(rev).await?;
     let info = snapshot.commit(&id).await?;
-    let (entries, file) = match snapshot
-        .read_path(&id, &repo_path, Some(MAX_FILE_TEXT))
-        .await?
-    {
-        PathRead::Missing => {
-            return Err(ApiError::not_found(
-                "path_not_found",
-                format!(
-                    "{rev} has no path {:?}",
-                    repo_path.as_internal_file_string()
+    let max_text = state.registry.limits().max_file_text;
+    let (entries, entries_truncated, file) =
+        match snapshot.read_path(&id, &repo_path, Some(max_text)).await? {
+            PathRead::Missing => {
+                return Err(ApiError::not_found(
+                    "path_not_found",
+                    format!(
+                        "{rev} has no path {:?}",
+                        repo_path.as_internal_file_string()
+                    ),
+                ));
+            }
+            PathRead::Directory { entries, truncated } => (
+                Some(
+                    entries
+                        .into_iter()
+                        .map(|entry| TreeEntry {
+                            name: entry.name,
+                            kind: entry.kind.into(),
+                            executable: entry.executable,
+                        })
+                        .collect(),
                 ),
-            ));
-        }
-        PathRead::Directory(entries) => (
-            Some(
-                entries
-                    .into_iter()
-                    .map(|entry| TreeEntry {
-                        name: entry.name,
-                        kind: entry.kind.into(),
-                        executable: entry.executable,
-                    })
-                    .collect(),
+                truncated,
+                None,
             ),
-            None,
-        ),
-        PathRead::File(data) => (None, Some(file_view(data))),
-    };
+            PathRead::File(data) => (None, false, Some(file_view(data))),
+        };
     Ok(PathView {
         op_seq: op_seq(snapshot.op_seq()),
         rev: rev.to_owned(),
         commit: CommitSummary::from(&info),
         path: repo_path.as_internal_file_string().to_owned(),
         entries,
+        entries_truncated,
         file,
     })
 }
@@ -460,7 +459,8 @@ pub async fn browse(
 pub async fn readme(state: &AppState, path: &ProjectPath) -> ApiResult<Option<ReadmeView>> {
     let snapshot = state.registry.snapshot(path, None).await?;
     let id = snapshot.resolve(DEFAULT_FILES_REV).await?;
-    let PathRead::Directory(entries) = snapshot.read_path(&id, RepoPath::root(), None).await?
+    let PathRead::Directory { entries, .. } =
+        snapshot.read_path(&id, RepoPath::root(), None).await?
     else {
         return Ok(None);
     };
@@ -477,14 +477,15 @@ pub async fn readme(state: &AppState, path: &ProjectPath) -> ApiResult<Option<Re
         return Ok(None);
     };
     let file_path = repo_path(&entry.name)?;
-    let PathRead::File(data) = snapshot
-        .read_path(&id, &file_path, Some(MAX_FILE_TEXT))
-        .await?
-    else {
+    let max_text = state.registry.limits().max_file_text;
+    let PathRead::File(data) = snapshot.read_path(&id, &file_path, Some(max_text)).await? else {
         return Ok(None);
     };
+    if data.too_large || data.kind_conflict {
+        return Ok(None);
+    }
     let truncated = data.truncated;
-    let Some(text) = text(&data.bytes, truncated) else {
+    let Some(text) = files::text(&data.bytes, truncated).map(str::to_owned) else {
         return Ok(None);
     };
     let info = snapshot.commit(&id).await?;
@@ -499,7 +500,8 @@ pub async fn readme(state: &AppState, path: &ProjectPath) -> ApiResult<Option<Re
     }))
 }
 
-/// The whole content of the file `file_path` of the revision `rev`.
+/// The whole content of the file `file_path` of the revision `rev`. A conflict too large to
+/// materialize is `conflict_too_large`.
 pub async fn raw(
     state: &AppState,
     path: &ProjectPath,
@@ -510,11 +512,15 @@ pub async fn raw(
     let snapshot = state.registry.snapshot(path, None).await?;
     let commit_id = snapshot.resolve(rev).await?;
     match snapshot.read_path(&commit_id, &repo_path, None).await? {
+        PathRead::File(data) if data.too_large => Err(ApiError::conflict(
+            "conflict_too_large",
+            format!("the conflict at {file_path:?} is too large to materialize"),
+        )),
         PathRead::File(data) => Ok(RawFile {
             commit_id,
             bytes: data.bytes,
         }),
-        PathRead::Directory(_) => Err(ApiError::bad_request(
+        PathRead::Directory { .. } => Err(ApiError::bad_request(
             "is_directory",
             format!("{file_path:?} is a directory"),
         )),
@@ -525,17 +531,6 @@ pub async fn raw(
     }
 }
 
-/// Changed files a diff lists; the rest are only counted.
-pub const MAX_DIFF_FILES: usize = 500;
-
-/// Longest patch a diff carries for one file.
-pub const MAX_PATCH_BYTES: usize = 512 << 10;
-
-const DIFF_LIMITS: DiffLimits = DiffLimits {
-    max_files: MAX_DIFF_FILES,
-    max_patch_bytes: MAX_PATCH_BYTES,
-};
-
 /// How a path changed.
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -545,8 +540,11 @@ pub enum FileChange {
     Deleted,
 }
 
-/// One changed path. `patch` is a unified diff with a `diff --git` header; a binary file and a
-/// patch over [`MAX_PATCH_BYTES`] have none.
+/// One changed path. `patch` is a unified diff with a `diff --git` header (its paths quoted as
+/// Git quotes them); a binary or `too_large` file, and a patch over [`Limits::max_patch_bytes`]
+/// (`patch_too_large`), have none.
+///
+/// [`Limits::max_patch_bytes`]: crate::server::project::Limits::max_patch_bytes
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffFile {
@@ -554,12 +552,18 @@ pub struct DiffFile {
     pub change: FileChange,
     pub binary: bool,
     /// The new side is a conflict; its patch shows jj's conflict markers, and `conflict` has
-    /// its regions.
+    /// its regions while they fit the diff's limit of conflict lines.
     pub conflicted: bool,
+    /// Added and deleted lines; 0 for a binary or `too_large` file.
     pub additions: i64,
     pub deletions: i64,
     pub patch: Option<String>,
+    /// The patch is longer than the limit; the line counts are kept.
     pub patch_too_large: bool,
+    /// A side's content is larger than [`Limits::max_diff_side_bytes`], so it was not read.
+    ///
+    /// [`Limits::max_diff_side_bytes`]: crate::server::project::Limits::max_diff_side_bytes
+    pub too_large: bool,
     pub conflict: Option<ConflictFileView>,
 }
 
@@ -570,10 +574,15 @@ pub struct DiffView {
     pub op_seq: i64,
     pub from: Option<CommitSummary>,
     pub commit: CommitSummary,
-    /// At most [`MAX_DIFF_FILES`] files, in path order.
+    /// At most [`Limits::max_diff_files`] files, in path order.
+    ///
+    /// [`Limits::max_diff_files`]: crate::server::project::Limits::max_diff_files
     pub files: Vec<DiffFile>,
-    /// Changed paths, also those past [`MAX_DIFF_FILES`].
+    /// Changed paths, also those past the listed files.
     pub changed: i64,
+    /// The diff stopped before its last changed path, out of time; `changed` counts the paths
+    /// up to there.
+    pub truncated: bool,
     /// Added and deleted lines of the listed files.
     pub additions: i64,
     pub deletions: i64,
@@ -602,6 +611,7 @@ fn diff_view(
             deletions: count(file.deletions),
             patch: file.patch,
             patch_too_large: file.patch_too_large,
+            too_large: file.too_large,
             conflict: file.conflict.map(ConflictFileView::from),
         })
         .collect();
@@ -612,6 +622,7 @@ fn diff_view(
         additions: files.iter().map(|file| file.additions).sum(),
         deletions: files.iter().map(|file| file.deletions).sum(),
         changed: count(diff.changed),
+        truncated: diff.truncated,
         files,
     }
 }
@@ -621,7 +632,7 @@ pub async fn diff(state: &AppState, path: &ProjectPath, rev: &str) -> ApiResult<
     let snapshot = state.registry.snapshot(path, None).await?;
     let id = snapshot.resolve(rev).await?;
     let info = snapshot.commit(&id).await?;
-    let diff = snapshot.commit_diff(&id, DIFF_LIMITS).await?;
+    let diff = snapshot.commit_diff(&id).await?;
     Ok(diff_view(
         snapshot.op_seq(),
         None,
@@ -642,7 +653,7 @@ pub async fn compare(
     let to_id = snapshot.resolve(to).await?;
     let from_info = snapshot.commit(&from_id).await?;
     let to_info = snapshot.commit(&to_id).await?;
-    let diff = snapshot.compare(&from_id, &to_id, DIFF_LIMITS).await?;
+    let diff = snapshot.compare(&from_id, &to_id).await?;
     Ok(diff_view(
         snapshot.op_seq(),
         Some(CommitSummary::from(&from_info)),
@@ -739,6 +750,13 @@ pub struct ConflictFileView {
     pub path: String,
     pub kind: ConflictKind,
     pub regions: Vec<ConflictRegion>,
+    /// `regions` is not the whole conflict: its files together are larger than
+    /// [`Limits::max_diff_side_bytes`] (no regions), or it has more than
+    /// [`Limits::max_conflict_lines`] lines (the regions up to there).
+    ///
+    /// [`Limits::max_diff_side_bytes`]: crate::server::project::Limits::max_diff_side_bytes
+    /// [`Limits::max_conflict_lines`]: crate::server::project::Limits::max_conflict_lines
+    pub truncated: bool,
 }
 
 impl From<ConflictFileData> for ConflictFileView {
@@ -768,6 +786,7 @@ impl From<ConflictFileData> for ConflictFileView {
             path: data.path,
             kind: data.kind.into(),
             regions,
+            truncated: data.truncated,
         }
     }
 }
@@ -788,7 +807,12 @@ pub struct CommitConflicts {
     /// The revision as asked for.
     pub rev: String,
     pub commit: CommitSummary,
+    /// At most [`Limits::max_conflicted_paths`] paths.
+    ///
+    /// [`Limits::max_conflicted_paths`]: crate::server::project::Limits::max_conflicted_paths
     pub paths: Vec<ConflictedPath>,
+    /// The commit has more conflicted paths than `paths`.
+    pub truncated: bool,
 }
 
 /// One conflicted file of a commit.
@@ -811,9 +835,9 @@ pub async fn conflicts(
     let snapshot = state.registry.snapshot(path, None).await?;
     let id = snapshot.resolve(rev).await?;
     let info = snapshot.commit(&id).await?;
-    let paths = snapshot
-        .conflicted_paths(&id)
-        .await?
+    let listed = snapshot.conflicted_paths(&id).await?;
+    let paths = listed
+        .paths
         .into_iter()
         .map(|summary| ConflictedPath {
             path: summary.path,
@@ -825,6 +849,7 @@ pub async fn conflicts(
         rev: rev.to_owned(),
         commit: CommitSummary::from(&info),
         paths,
+        truncated: listed.truncated,
     })
 }
 
@@ -899,15 +924,15 @@ async fn flake_file(
         .await?
     {
         PathRead::Missing => return Ok(FlakeFile::Missing),
-        PathRead::Directory(_) => "is a directory",
+        PathRead::Directory { .. } => "is a directory",
         PathRead::File(data) => match data.kind {
             files::EntryKind::Conflict => "is conflicted, so it is not read",
             files::EntryKind::Symlink => "is a symbolic link, which is not followed",
             files::EntryKind::Submodule | files::EntryKind::Directory => "is not a file",
             files::EntryKind::File if data.truncated => "is larger than 1 MiB, so it is not read",
-            files::EntryKind::File => match String::from_utf8(data.bytes) {
-                Ok(text) if !text.contains('\0') => return Ok(FlakeFile::Text(text)),
-                _ => "is binary, not UTF-8 text",
+            files::EntryKind::File => match files::text(&data.bytes, false) {
+                Some(text) => return Ok(FlakeFile::Text(text.to_owned())),
+                None => "is binary, not UTF-8 text",
             },
         },
     };
@@ -979,16 +1004,77 @@ pub async fn flake(
     }))
 }
 
-/// The error of a read RPC: the message and status of a client error, or an internal failure.
+/// The error of a read RPC: the message (internal for a server error), status, and code of an
+/// API error. Treat's codes are kebab-case, so `bad_revset` is `bad-revset`.
 fn rpc_error(err: ApiError) -> treat::Error {
-    if err.status.is_server_error() {
+    let error = if err.status.is_server_error() {
         tracing::error!(code = err.code, "{}", err.message);
         treat::Error::internal(err.message)
     } else {
         treat::Error::public(err.message)
-            .with_status(treat::FailureStatus::new(err.status.as_u16()))
+    };
+    let error = error.with_status(treat::FailureStatus::new(err.status.as_u16()));
+    match RPC_CODES.iter().find(|(code, _)| *code == err.code) {
+        Some((_, code)) => error.with_code(*code),
+        None => error,
     }
 }
+
+/// The Treat error codes of the API error codes that reads return.
+const RPC_CODES: [(&str, treat::ErrorCode); 22] = [
+    (
+        "ambiguous_revision",
+        treat::ErrorCode::new("ambiguous-revision"),
+    ),
+    ("bad_commit_id", treat::ErrorCode::new("bad-commit-id")),
+    ("bad_limit", treat::ErrorCode::new("bad-limit")),
+    ("bad_parameter", treat::ErrorCode::new("bad-parameter")),
+    ("bad_path", treat::ErrorCode::new("bad-path")),
+    (
+        "bad_project_path",
+        treat::ErrorCode::new("bad-project-path"),
+    ),
+    ("bad_revset", treat::ErrorCode::new("bad-revset")),
+    (
+        "conflict_too_large",
+        treat::ErrorCode::new("conflict-too-large"),
+    ),
+    ("conflicted_ref", treat::ErrorCode::new("conflicted-ref")),
+    (
+        "divergent_change",
+        treat::ErrorCode::new("divergent-change"),
+    ),
+    ("internal", treat::ErrorCode::new("internal")),
+    ("is_directory", treat::ErrorCode::new("is-directory")),
+    ("no_flake", treat::ErrorCode::new("no-flake")),
+    ("not_found", treat::ErrorCode::new("not-found")),
+    (
+        "object_not_found",
+        treat::ErrorCode::new("object-not-found"),
+    ),
+    (
+        "operation_not_found",
+        treat::ErrorCode::new("operation-not-found"),
+    ),
+    (
+        "path_not_conflicted",
+        treat::ErrorCode::new("path-not-conflicted"),
+    ),
+    ("path_not_found", treat::ErrorCode::new("path-not-found")),
+    (
+        "project_not_found",
+        treat::ErrorCode::new("project-not-found"),
+    ),
+    (
+        "revision_not_found",
+        treat::ErrorCode::new("revision-not-found"),
+    ),
+    ("timeout", treat::ErrorCode::new("timeout")),
+    (
+        "too_many_revisions",
+        treat::ErrorCode::new("too-many-revisions"),
+    ),
+];
 
 /// The bookmarks and tags of the project at `path`.
 #[treat::rpc]
@@ -1164,4 +1250,30 @@ pub fn count(value: Option<i64>, name: &str) -> ApiResult<Option<usize>> {
             })
         })
         .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use treat::axum::http::StatusCode;
+
+    use super::RPC_CODES;
+    use super::rpc_error;
+    use crate::server::error::ApiError;
+
+    #[test]
+    fn rpc_errors_keep_their_codes_in_kebab_case() {
+        let err = rpc_error(ApiError::bad_request("bad_revset", "invalid revset"));
+        assert_eq!(err.code().map(|code| code.as_str()), Some("bad-revset"));
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        let err = rpc_error(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "timeout",
+            "timed out",
+        ));
+        assert_eq!(err.code().map(|code| code.as_str()), Some("timeout"));
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        for (code, kebab) in RPC_CODES {
+            assert_eq!(code.replace('_', "-"), kebab.as_str());
+        }
+    }
 }

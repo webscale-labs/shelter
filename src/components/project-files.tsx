@@ -27,7 +27,7 @@ import { ChangeId } from "@/components/ui/change-id";
 import { type ConflictFile, ConflictView } from "@/components/ui/conflict-view";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { toConflictFile } from "@/lib/conflicts";
-import { projectHref, rawHref } from "@/lib/project-route";
+import { commitRev, projectHref, rawHref } from "@/lib/project-route";
 
 const ENTRY_ICONS: Record<EntryKind, typeof File01Icon> = {
   directory: Folder01Icon,
@@ -46,14 +46,15 @@ const IMAGE = /\.(png|jpe?g|gif|webp|avif|ico|svg)$/i;
 export async function ProjectFiles({ path, segments }: { path: string; segments: string[] }) {
   const [rev, ...file] = segments;
   let view: PathView;
-  // A conflict of lines (`content`, `add-add`) shows as ConflictView; other conflicts keep the
-  // materialized text.
+  // A conflict of lines (`content`, `add-add`) shows as ConflictView while its regions are
+  // complete; other conflicts keep the materialized text.
   let conflict: ConflictFile | null = null;
   try {
     view = await browseFiles(path, rev ?? null, file.join("/"));
-    if (view.file?.kind === "conflict") {
-      const detail = await conflictFile(path, view.commit.commitId, view.path);
-      if (detail.file.kind === "content" || detail.file.kind === "add-add") {
+    if (view.file?.kind === "conflict" && !view.file.tooLarge && !view.file.kindConflict) {
+      const detail = await conflictFile(path, commitRev(view.commit.commitId), view.path);
+      const lines = detail.file.kind === "content" || detail.file.kind === "add-add";
+      if (lines && !detail.file.truncated) {
         conflict = toConflictFile(detail.file);
       }
     }
@@ -189,6 +190,11 @@ function Entries({ path, view }: { path: string; view: PathView }) {
           </li>
         ))}
       </ul>
+      {view.entriesTruncated && (
+        <p className="border-t px-3 py-2 text-caption text-muted-foreground">
+          Showing the first {entries.length} entries of this directory.
+        </p>
+      )}
     </Card>
   );
 }
@@ -207,7 +213,7 @@ function FileContent({ path, view, file }: { path: string; view: PathView; file:
             Conflicted
           </Badge>
         )}
-        {file.kind !== "submodule" && (
+        {file.kind !== "submodule" && !file.tooLarge && (
           <a href={raw} className="ms-auto text-accent">
             Raw
           </a>
@@ -234,24 +240,39 @@ function FileBody({ view, file, raw }: { view: PathView; file: File; raw: string
       </p>
     );
   }
-  if (IMAGE.test(view.path)) {
+  if (IMAGE.test(view.path) && file.kind !== "conflict") {
     return (
       <div className="flex justify-center bg-secondary/30 p-4">
         <img src={raw} alt={view.path} className="max-h-[70vh] max-w-full" />
       </div>
     );
   }
+  if (file.kindConflict) {
+    return (
+      <div className="flex flex-col">
+        <p className="px-3 py-2 text-label text-muted-foreground">
+          The sides of this conflict are different kinds of entries, so it has no file text. jj describes it as:
+        </p>
+        <pre className="overflow-x-auto border-t px-3 py-2 font-mono text-[13px]/[20px] whitespace-pre-wrap text-foreground">
+          {file.text}
+        </pre>
+      </div>
+    );
+  }
+  if (file.tooLarge) {
+    return (
+      <p className="px-3 py-2 text-label text-muted-foreground">
+        This conflict is too large to show: its files together have {formatSize(file.size)}.
+      </p>
+    );
+  }
   if (file.text === null) {
     return (
       <p className="px-3 py-2 text-label text-muted-foreground">
-        {file.kind === "conflict"
-          ? "This path has conflicting kinds of entries, so it has no text to show."
-          : "Binary file. "}
-        {file.kind !== "conflict" && (
-          <a href={raw} className="text-accent">
-            Download it
-          </a>
-        )}
+        Binary file.{" "}
+        <a href={raw} className="text-accent">
+          Download it
+        </a>
       </p>
     );
   }

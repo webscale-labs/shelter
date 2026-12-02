@@ -404,11 +404,44 @@ impl Snapshot {
     }
 }
 
-/// Parses `text` and resolves its symbols in `repo`.
+/// Longest revset text that a query parses.
+pub const MAX_REVSET_LEN: usize = 16 << 10;
+
+/// Deepest nesting of a revset that a query parses, as [`measure`] counts it. jj parses,
+/// resolves, optimizes and evaluates a revset recursively, so a deeper one could overflow the
+/// stack of a job's thread and abort the process.
+pub const MAX_REVSET_DEPTH: usize = 100;
+
+/// Most parsing work of a revset that a query accepts, as [`measure`] estimates it. jj's
+/// grammar parses a group in parentheses (or a function's arguments) about three times per
+/// level around it, since `range_expression` tries its alternatives one after another, each
+/// from the start; the work grows exponentially with the nesting, and a parse cannot be
+/// interrupted. This allows a revset of 16 KiB two levels deep, or one nested nine levels.
+pub const MAX_REVSET_COST: u64 = 250_000;
+
+/// Parses `text` and resolves its symbols in `repo`. A revset longer than [`MAX_REVSET_LEN`],
+/// deeper than [`MAX_REVSET_DEPTH`], or costlier to parse than [`MAX_REVSET_COST`] is refused
+/// before jj sees it.
 pub(super) fn parse(
     repo: &JjRepo,
     text: &str,
 ) -> Result<Arc<ResolvedRevsetExpression>, ResolveError> {
+    if text.len() > MAX_REVSET_LEN {
+        return Err(ResolveError::Parse(format!(
+            "the revset is longer than {MAX_REVSET_LEN} bytes"
+        )));
+    }
+    let size = measure(text);
+    if size.depth > MAX_REVSET_DEPTH {
+        return Err(ResolveError::Parse(format!(
+            "the revset nests deeper than {MAX_REVSET_DEPTH} levels"
+        )));
+    }
+    if size.cost > MAX_REVSET_COST {
+        return Err(ResolveError::Parse(
+            "the revset nests too many parentheses for its length".to_owned(),
+        ));
+    }
     let context = &repo.revsets;
     let fileset_aliases = FilesetAliasesMap::new();
     let parse_context = RevsetParseContext {
@@ -427,6 +460,122 @@ pub(super) fn parse(
     let resolver = SymbolResolver::new(repo.repo.as_ref(), context.extensions.symbol_resolvers())
         .with_id_prefix_context(&context.id_prefix);
     Ok(expression.resolve_user_expression(repo.repo.as_ref(), &resolver)?)
+}
+
+/// What [`measure`] tells of a revset.
+#[derive(Debug, PartialEq, Eq)]
+struct RevsetSize {
+    /// An upper bound of the depth of its syntax tree.
+    depth: usize,
+    /// An estimate of the work of parsing it: each byte weighs 3 to the power of the number of
+    /// parentheses around it.
+    cost: u64,
+}
+
+/// Measures the revset `text` (and a fileset expression in it, which jj reparses from the same
+/// text) without parsing it. The depth bound is, per parenthesis level, the most operators of
+/// one union term or argument plus the deepest group in it, plus the depth of the balanced tree
+/// jj makes of its union terms. Quoted strings hold no operators or groups; a `-`, `+` or `.`
+/// inside a name like `feature-x` or `v1.2` is not an operator.
+fn measure(text: &str) -> RevsetSize {
+    #[derive(Default)]
+    struct Level {
+        /// Operators of the current term.
+        ops: usize,
+        /// The deepest group of the current term.
+        inner: usize,
+        /// The deepest term so far.
+        deepest: usize,
+        terms: usize,
+    }
+
+    impl Level {
+        fn end_term(&mut self) {
+            self.deepest = self.deepest.max(self.ops + self.inner);
+            (self.ops, self.inner) = (0, 0);
+            self.terms += 1;
+        }
+
+        fn depth(mut self) -> usize {
+            self.end_term();
+            self.deepest + self.terms.next_power_of_two().trailing_zeros() as usize
+        }
+    }
+
+    fn top(levels: &mut [Level]) -> &mut Level {
+        levels.last_mut().expect("the outermost level stays")
+    }
+
+    let is_name = |byte: u8| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'*' | b'/') || byte >= 0x80
+    };
+    let bytes = text.as_bytes();
+    let mut levels = vec![Level::default()];
+    let mut cost = 0u64;
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        // The weight of the bytes at the current level; a group's parentheses weigh as the
+        // level around it.
+        let weight = 3u64.saturating_pow(u32::try_from(levels.len() - 1).unwrap_or(u32::MAX));
+        match bytes[at] {
+            b'"' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'\'' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'\'' {
+                    at += 1;
+                }
+            }
+            b'(' => {
+                levels.push(Level::default());
+                if levels.len() > MAX_REVSET_DEPTH {
+                    return RevsetSize {
+                        depth: levels.len(),
+                        cost: u64::MAX,
+                    };
+                }
+            }
+            b')' if levels.len() > 1 => {
+                let depth = levels.pop().expect("an inner level").depth() + 1;
+                let outer = top(&mut levels);
+                outer.inner = outer.inner.max(depth);
+            }
+            b'|' | b',' => top(&mut levels).end_term(),
+            separator @ (b'-' | b'+' | b'.') => {
+                let end = if separator == b'-' {
+                    at + bytes[at..].iter().take_while(|&&byte| byte == b'-').count()
+                } else {
+                    at + 1
+                };
+                let in_name = at > 0
+                    && is_name(bytes[at - 1])
+                    && bytes.get(end).copied().is_some_and(is_name);
+                if !in_name {
+                    top(&mut levels).ops += end - at;
+                }
+                at = end - 1;
+            }
+            b'&' | b'~' | b':' | b'^' | b'@' | b'=' => top(&mut levels).ops += 1,
+            _ => {}
+        }
+        let weight = match bytes[start] {
+            b')' => weight / 3,
+            _ => weight,
+        };
+        let scanned = (at.min(bytes.len() - 1) + 1 - start) as u64;
+        cost = cost.saturating_add(weight.saturating_mul(scanned));
+        at += 1;
+    }
+    let mut depth = 0;
+    while let Some(level) = levels.pop() {
+        depth += level.depth() + 1;
+    }
+    RevsetSize { depth, cost }
 }
 
 async fn commit_info(repo: &JjRepo, id: &CommitId) -> ApiResult<CommitInfo> {
@@ -456,4 +605,48 @@ async fn commit_info(repo: &JjRepo, id: &CommitId) -> ApiResult<CommitInfo> {
         divergent,
         signed: commit.is_signed(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MAX_REVSET_COST;
+    use super::measure;
+
+    fn depth(text: &str) -> usize {
+        measure(text).depth
+    }
+
+    #[test]
+    fn revset_depth_bounds_nesting_but_not_names_strings_or_unions() {
+        assert_eq!(depth("main"), 1);
+        assert_eq!(depth("feature-x | v1.2.3 | a--b | c+d"), 3);
+        assert_eq!(depth("description(\"((((((~~~~\")"), 2);
+        assert_eq!(depth("'))))'"), 1);
+        assert!(depth("main---") >= 4);
+        assert!(depth("::main..") >= 5);
+        assert!(depth(&format!("{}x{}", "(".repeat(50), ")".repeat(50))) >= 51);
+        assert!(depth(&"~".repeat(500)) >= 500);
+        assert!(depth(&format!("x{}", "-".repeat(500))) >= 500);
+        // Unclosed groups count too.
+        assert!(depth(&"(".repeat(10_000)) > 100);
+        // 1024 union terms are a balanced tree of depth 10.
+        let union = vec!["x"; 1024].join("|");
+        assert_eq!(depth(&union), 11);
+    }
+
+    #[test]
+    fn revset_cost_grows_threefold_per_parenthesis_level() {
+        assert_eq!(measure("main").cost, 4);
+        // `f(` and `)` weigh as the outer level, `x` three times as much.
+        assert_eq!(measure("f(x)").cost, 1 + 1 + 3 + 1);
+        assert_eq!(measure("f(\"((((\")").cost, 2 + 6 * 3 + 1);
+        let nested =
+            |levels: usize| format!("{}main{}", "heads(".repeat(levels), ")".repeat(levels));
+        assert!(measure(&nested(9)).cost <= MAX_REVSET_COST);
+        assert!(measure(&nested(10)).cost > MAX_REVSET_COST);
+        // A long union two levels deep passes; deeper, it is refused.
+        let union = vec!["main"; 3000].join("|");
+        assert!(measure(&format!("heads(::({union}))")).cost <= MAX_REVSET_COST);
+        assert!(measure(&format!("heads(::(({union})))")).cost > MAX_REVSET_COST);
+    }
 }

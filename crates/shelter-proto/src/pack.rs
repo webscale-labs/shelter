@@ -180,15 +180,36 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// Parses one record from the start of `buf`. Returns the record and the
-/// number of bytes it occupies.
-pub fn parse_record(buf: &[u8]) -> Result<(Record<'_>, usize), PackError> {
+/// The header of an object frame: everything before its `data`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameHeader<'a> {
+    pub kind: ObjectKind,
+    pub encoding: Encoding,
+    pub id: &'a [u8],
+    /// Delta base; present iff `encoding == ZstdDelta`.
+    pub base: Option<&'a [u8]>,
+    /// Size of the decoded payload.
+    pub size: u64,
+    /// Length of `data`, which follows the header.
+    pub data_len: u64,
+    /// Bytes the header occupies.
+    pub len: usize,
+}
+
+/// The longest header of a frame without a delta base whose ID has `id_len` bytes.
+pub fn max_frame_header_len(id_len: usize) -> usize {
+    2 + varint::encoded_len(id_len as u64) + id_len + 2 * varint::MAX_LEN
+}
+
+/// Parses the header of the frame at the start of `buf`, which may end anywhere after it: the
+/// decoded size of an object is known without its data.
+pub fn parse_frame_header(buf: &[u8]) -> Result<FrameHeader<'_>, PackError> {
     let mut cursor = Cursor { buf, pos: 0 };
     let kind_byte = cursor.byte()?;
-    if kind_byte == END_MARKER {
-        let object_count = cursor.varint()?;
-        return Ok((Record::End { object_count }, cursor.pos));
-    }
+    frame_header(&mut cursor, kind_byte)
+}
+
+fn frame_header<'a>(cursor: &mut Cursor<'a>, kind_byte: u8) -> Result<FrameHeader<'a>, PackError> {
     let kind = ObjectKind::from_u8(kind_byte)
         .ok_or_else(|| PackError::Malformed(format!("unknown object kind {kind_byte}")))?;
     let encoding_byte = cursor.byte()?;
@@ -211,20 +232,41 @@ pub fn parse_record(buf: &[u8]) -> Result<(Record<'_>, usize), PackError> {
         None
     };
     let size = cursor.varint()?;
-    let data = cursor.bytes()?;
-    if encoding == Encoding::Raw && data.len() as u64 != size {
+    let data_len = cursor.varint()?;
+    if encoding == Encoding::Raw && data_len != size {
         return Err(PackError::Malformed(format!(
-            "raw {kind} {} has size {size} but {} bytes of data",
+            "raw {kind} {} has size {size} but {data_len} bytes of data",
             short_hex(id),
-            data.len()
         )));
     }
-    let frame = Frame {
+    Ok(FrameHeader {
         kind,
         encoding,
         id,
         base,
         size,
+        data_len,
+        len: cursor.pos,
+    })
+}
+
+/// Parses one record from the start of `buf`. Returns the record and the
+/// number of bytes it occupies.
+pub fn parse_record(buf: &[u8]) -> Result<(Record<'_>, usize), PackError> {
+    let mut cursor = Cursor { buf, pos: 0 };
+    let kind_byte = cursor.byte()?;
+    if kind_byte == END_MARKER {
+        let object_count = cursor.varint()?;
+        return Ok((Record::End { object_count }, cursor.pos));
+    }
+    let header = frame_header(&mut cursor, kind_byte)?;
+    let data = cursor.take(header.data_len)?;
+    let frame = Frame {
+        kind: header.kind,
+        encoding: header.encoding,
+        id: header.id,
+        base: header.base,
+        size: header.size,
         data,
     };
     Ok((Record::Object(frame), cursor.pos))
@@ -273,6 +315,10 @@ impl<'a> Cursor<'a> {
 
     fn bytes(&mut self) -> Result<&'a [u8], PackError> {
         let len = self.varint()?;
+        self.take(len)
+    }
+
+    fn take(&mut self, len: u64) -> Result<&'a [u8], PackError> {
         let len = usize::try_from(len).map_err(|_| PackError::Truncated)?;
         let end = self.pos.checked_add(len).ok_or(PackError::Truncated)?;
         let bytes = self.buf.get(self.pos..end).ok_or(PackError::Truncated)?;
@@ -849,6 +895,58 @@ fn decompress(data: &[u8], size: usize, prefix: Option<&[u8]>) -> Result<Vec<u8>
     Ok(out)
 }
 
+/// Decodes the first bytes of the payload of a `zstd` frame from its `data` as the data arrives,
+/// and no more: a reader that needs only the head of a large object decodes only that.
+pub struct ZstdHead {
+    dctx: zstd_safe::DCtx<'static>,
+    out: Vec<u8>,
+    pos: usize,
+}
+
+impl ZstdHead {
+    /// A decoder of at most `limit` bytes, with the window limit of [`decode_payload`].
+    pub fn new(limit: usize) -> Result<Self, PackError> {
+        let mut dctx = zstd_safe::DCtx::create();
+        dctx.set_parameter(zstd_safe::DParameter::WindowLogMax(MAX_WINDOW_LOG))
+            .map_err(|code| PackError::Malformed(zstd_err(code)))?;
+        Ok(Self {
+            dctx,
+            out: vec![0; limit],
+            pos: 0,
+        })
+    }
+
+    /// Decodes the next bytes of `data`. Returns `true` once the head is complete: `limit`
+    /// bytes are decoded or the zstd frame ended.
+    pub fn feed(&mut self, data: &[u8]) -> Result<bool, PackError> {
+        let mut input = zstd_safe::InBuffer::around(data);
+        loop {
+            if self.pos == self.out.len() {
+                return Ok(true);
+            }
+            let mut output = zstd_safe::OutBuffer::around_pos(&mut self.out[..], self.pos);
+            let remaining = self
+                .dctx
+                .decompress_stream(&mut output, &mut input)
+                .map_err(|code| PackError::Malformed(zstd_err(code)))?;
+            self.pos = output.pos();
+            if remaining == 0 {
+                return Ok(true);
+            }
+            // Output room left means that zstd took all of the input it could use.
+            if self.pos < self.out.len() {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// The decoded bytes.
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        self.out.truncate(self.pos);
+        self.out
+    }
+}
+
 /// An owned copy of a frame, for callers that need to keep frames around.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnedFrame {
@@ -899,6 +997,50 @@ mod tests {
         (0..n)
             .map(|i| b"abcdefghij klmnopqrstuvwxyz\n"[(i * 7 + seed as usize) % 28])
             .collect()
+    }
+
+    #[test]
+    fn frame_headers_parse_without_data_and_heads_decode_in_pieces() {
+        let payload = text(200_000, 3);
+        let data = zstd::bulk::compress(&payload, 3).unwrap();
+        let id = [9; 20];
+        let frame = Frame {
+            kind: ObjectKind::File,
+            encoding: Encoding::Zstd,
+            id: &id,
+            base: None,
+            size: payload.len() as u64,
+            data: &data,
+        };
+        let mut encoded = Vec::new();
+        frame.write_to(&mut encoded);
+        let header_len = max_frame_header_len(id.len());
+        let header = parse_frame_header(&encoded[..header_len]).unwrap();
+        assert_eq!(
+            (header.kind, header.encoding, header.id, header.size),
+            (ObjectKind::File, Encoding::Zstd, &id[..], payload.len() as u64)
+        );
+        assert_eq!(header.data_len, data.len() as u64);
+        assert_eq!(&encoded[header.len..], &data[..]);
+        assert!(matches!(
+            parse_frame_header(&encoded[..3]),
+            Err(PackError::Truncated)
+        ));
+
+        let mut head = ZstdHead::new(1000).unwrap();
+        let mut done = false;
+        for chunk in data.chunks(7) {
+            done = head.feed(chunk).unwrap();
+            if done {
+                break;
+            }
+        }
+        assert!(done);
+        assert_eq!(head.into_bytes(), &payload[..1000]);
+        // A head longer than the payload ends with the frame.
+        let mut head = ZstdHead::new(payload.len() + 10).unwrap();
+        assert!(head.feed(&data).unwrap());
+        assert_eq!(head.into_bytes(), payload);
     }
 
     #[test]

@@ -23,6 +23,7 @@
 //!
 //! Every error is a JSON body `{"code": "...", "message": "..."}` with its status.
 
+use jj_lib::object_id::ObjectId as _;
 use serde::Serialize;
 use treat::axum::Json;
 use treat::axum::http::HeaderValue;
@@ -36,6 +37,7 @@ use crate::server::api::QueryPairs;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::reads;
+use crate::server::repo::files;
 
 /// The JSON body of every REST error.
 #[derive(Serialize)]
@@ -117,7 +119,7 @@ async fn resource(
         [name, rev, file @ ..] if name == "raw" && !file.is_empty() => {
             let file_path = file.join("/");
             let raw = reads::raw(state, &path, rev, &file_path).await?;
-            Ok(raw_response(rev, &file_path, raw.bytes))
+            Ok(raw_response(rev, &file_path, raw))
         }
         _ => Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -129,12 +131,17 @@ async fn resource(
 
 /// The response of a raw file. Content that a browser would run (HTML, script) is never sent
 /// with its own type: only images and plain text are, and everything else is a download. The
-/// sandbox CSP keeps an SVG's scripts from running. A full commit ID names immutable content.
-fn raw_response(rev: &str, file_path: &str, bytes: Vec<u8>) -> Response {
+/// sandbox CSP keeps an SVG's scripts from running. The bytes are sent as read, without a copy.
+///
+/// Only a revision that can name nothing but the commit it resolved to (its full ID, or
+/// `commit_id(<full ID>)`) is cached as immutable: a bookmark may have a name like a commit ID.
+/// Every response needs a session or a token, so no shared cache may keep it.
+fn raw_response(rev: &str, file_path: &str, raw: reads::RawFile) -> Response {
     let name = file_path.rsplit('/').next().unwrap_or(file_path);
-    let content_type = raw_content_type(name, &bytes);
-    let immutable = rev.len() == 40 && rev.bytes().all(|byte| byte.is_ascii_hexdigit());
-    let mut response = bytes.into_response();
+    let content_type = raw_content_type(name, &raw.bytes);
+    let hex = raw.commit_id.hex();
+    let immutable = rev == hex || rev == format!("commit_id({hex})");
+    let mut response = raw.bytes.into_response();
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(
@@ -148,9 +155,9 @@ fn raw_response(rev: &str, file_path: &str, bytes: Vec<u8>) -> Response {
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(if immutable {
-            "public, max-age=31536000, immutable"
+            "private, max-age=31536000, immutable"
         } else {
-            "no-cache"
+            "private, no-cache"
         }),
     );
     if content_type == "application/octet-stream" {
@@ -178,9 +185,7 @@ fn raw_content_type(name: &str, bytes: &[u8]) -> &'static str {
         Some("avif") => "image/avif",
         Some("ico") => "image/x-icon",
         Some("svg") => "image/svg+xml",
-        _ if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() => {
-            "text/plain; charset=utf-8"
-        }
+        _ if files::text(bytes, false).is_some() => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }

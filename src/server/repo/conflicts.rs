@@ -13,8 +13,8 @@
 //! 4. `executable`: the terms are files whose contents resolve trivially to one file (jj's
 //!    `resolve_trivial` with the store's `same-change` option), so only the executable bits
 //!    disagree.
-//! 5. `binary`: a present file has a NUL byte in its first [`BINARY_SNIFF_BYTES`] bytes, as
-//!    jj's diffs (`file_content_for_diff`) and Git decide it.
+//! 5. `binary`: a present file is binary by the rule files and diffs share
+//!    ([`is_binary`]), judged on its first [`BINARY_SNIFF_BYTES`] bytes.
 //! 6. `add-add`: no base (removed term) is present: every side added the file.
 //! 7. `content`: files whose contents differ; an absent base reads as empty, as in jj.
 //!
@@ -26,11 +26,19 @@
 //! `modify-delete` conflict). Term labels are jj's: the simplified `ConflictLabels`, or `side #n`
 //! and `base`/`base #n` without them, with ` (no terminating newline)` for a content term that
 //! does not end with a newline, as in jj's markers.
+//!
+//! The regions are bounded: a conflict whose file terms together are over
+//! [`Limits::max_diff_side_bytes`] is not read, and the regions stop before they pass
+//! [`Limits::max_conflict_lines`] lines; either way the conflict is `truncated`. A listing of
+//! conflicted paths stops after [`Limits::max_conflicted_paths`].
+//!
+//! [`Limits::max_diff_side_bytes`]: crate::server::project::Limits::max_diff_side_bytes
+//! [`Limits::max_conflict_lines`]: crate::server::project::Limits::max_conflict_lines
+//! [`Limits::max_conflicted_paths`]: crate::server::project::Limits::max_conflicted_paths
 
 use std::sync::Arc;
 
 use bstr::BString;
-use futures::AsyncReadExt as _;
 use futures::StreamExt as _;
 use jj_lib::backend::CommitId;
 use jj_lib::backend::FileId;
@@ -51,15 +59,16 @@ use jj_lib::tree_merge::MergeOptions;
 
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::repo::backend::ShelterBackend;
+use crate::server::repo::files::BINARY_SNIFF_BYTES;
+use crate::server::repo::files::file_terms_size;
+use crate::server::repo::files::is_binary;
 use crate::server::repo::files::stop_if_cancelled;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::repo::snapshot;
 use crate::server::repo::snapshot::ResolveError;
 use crate::server::repo::snapshot::Snapshot;
-
-/// Leading bytes of a file that are checked for a NUL byte.
-const BINARY_SNIFF_BYTES: u64 = 8000;
 
 /// jj's note on a conflict term without a final newline.
 const NO_ENDING_EOL_COMMENT: &str = "(no terminating newline)";
@@ -115,33 +124,72 @@ pub struct ConflictFileData {
     pub path: String,
     pub kind: ConflictKind,
     pub regions: Vec<ConflictRegion>,
+    /// `regions` is not all of the conflict: its files were too large to read, or it has more
+    /// lines than the limit.
+    pub truncated: bool,
+}
+
+impl ConflictFileData {
+    /// The lines of the regions, each of every term, counting a region without lines as one.
+    pub fn line_count(&self) -> usize {
+        self.regions.iter().map(ConflictRegion::line_count).sum()
+    }
+}
+
+impl ConflictRegion {
+    fn line_count(&self) -> usize {
+        let lines = match self {
+            Self::Resolved(lines) => lines.len(),
+            Self::Conflict { sides, bases } => {
+                sides.iter().chain(bases).map(|term| term.lines.len()).sum()
+            }
+        };
+        lines.max(1)
+    }
+}
+
+/// The conflicted paths of a commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictedPaths {
+    /// In path order, at most
+    /// [`Limits::max_conflicted_paths`](crate::server::project::Limits::max_conflicted_paths).
+    pub paths: Vec<ConflictSummary>,
+    /// The commit has more conflicted paths.
+    pub truncated: bool,
 }
 
 impl Snapshot {
     /// The unresolved paths of the tree of `commit`, in path order, with their kinds.
-    pub async fn conflicted_paths(&self, commit: &CommitId) -> ApiResult<Vec<ConflictSummary>> {
+    pub async fn conflicted_paths(&self, commit: &CommitId) -> ApiResult<ConflictedPaths> {
         let repo = self.repo.repo.clone();
         let commit = commit.clone();
-        job::run(
-            &self.project,
-            Some(self.project.limits().revset_timeout),
-            move || {
-                futures::executor::block_on(async {
-                    let store = repo.store();
-                    let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
-                    let mut found = Vec::new();
-                    for (path, value) in commit.tree().conflicts() {
-                        stop_if_cancelled()?;
-                        let value = value.map_err(backend_err)?.simplify();
-                        found.push(ConflictSummary {
-                            kind: classify(store, &path, &value).await?,
-                            path: path.as_internal_file_string().to_owned(),
+        let limits = self.project.limits();
+        let max_paths = limits.max_conflicted_paths;
+        job::run(&self.project, Some(limits.revset_timeout), move || {
+            futures::executor::block_on(async {
+                let store = repo.store();
+                let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
+                let mut paths = Vec::new();
+                for (path, value) in commit.tree().conflicts() {
+                    stop_if_cancelled()?;
+                    if paths.len() == max_paths {
+                        return Ok(ConflictedPaths {
+                            paths,
+                            truncated: true,
                         });
                     }
-                    Ok(found)
+                    let value = value.map_err(backend_err)?.simplify();
+                    paths.push(ConflictSummary {
+                        kind: classify(store, &value).await?,
+                        path: path.as_internal_file_string().to_owned(),
+                    });
+                }
+                Ok(ConflictedPaths {
+                    paths,
+                    truncated: false,
                 })
-            },
-        )
+            })
+        })
         .await
     }
 
@@ -155,24 +203,22 @@ impl Snapshot {
         let repo = self.repo.repo.clone();
         let commit = commit.clone();
         let path = path.to_owned();
-        job::run(
-            &self.project,
-            Some(self.project.limits().revset_timeout),
-            move || {
-                futures::executor::block_on(async {
-                    let store = repo.store();
-                    let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
-                    let tree = commit.tree();
-                    let value = tree.path_value(&path).await.map_err(backend_err)?;
-                    if value.is_resolved() || value.is_tree() {
-                        return Ok(None);
-                    }
-                    conflict_data(store, &path, value, tree.labels())
-                        .await
-                        .map(Some)
-                })
-            },
-        )
+        let limits = self.project.limits();
+        let (max_lines, max_side) = (limits.max_conflict_lines, limits.max_diff_side_bytes);
+        job::run(&self.project, Some(limits.revset_timeout), move || {
+            futures::executor::block_on(async {
+                let store = repo.store();
+                let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
+                let tree = commit.tree();
+                let value = tree.path_value(&path).await.map_err(backend_err)?;
+                if value.is_resolved() || value.is_tree() {
+                    return Ok(None);
+                }
+                conflict_data(store, &path, value, tree.labels(), max_lines, max_side)
+                    .await
+                    .map(Some)
+            })
+        })
         .await
     }
 
@@ -212,24 +258,36 @@ impl Snapshot {
     }
 }
 
-/// The conflict of the unresolved `value` at `path`, whose terms `labels` names.
+/// The conflict of the unresolved `value` at `path`, whose terms `labels` names: its regions up
+/// to `max_lines` lines, if its file terms together have at most `max_side` bytes.
 pub(super) async fn conflict_data(
     store: &Arc<Store>,
     path: &RepoPath,
     value: MergedTreeValue,
     labels: &ConflictLabels,
+    max_lines: usize,
+    max_side: u64,
 ) -> ApiResult<ConflictFileData> {
     let (simple_labels, simple) = labels.simplify_with(&value);
-    let kind = classify(store, path, &simple).await?;
-    let regions = match kind {
+    let kind = classify(store, &simple).await?;
+    let (regions, truncated) = match kind {
         ConflictKind::Content | ConflictKind::AddAdd => {
-            let file = try_materialize_file_conflict_value(store, path, &value, labels)
-                .await
-                .map_err(backend_err)?
-                .ok_or_else(|| {
-                    ApiError::internal(format!("{path:?} is not a conflict of files"))
-                })?;
-            content_regions(&file.contents, &file.labels, store.merge_options())
+            if file_terms_size(store, &value).await?.unwrap_or(0) > max_side {
+                (Vec::new(), true)
+            } else {
+                let file = try_materialize_file_conflict_value(store, path, &value, labels)
+                    .await
+                    .map_err(backend_err)?
+                    .ok_or_else(|| {
+                        ApiError::internal(format!("{path:?} is not a conflict of files"))
+                    })?;
+                content_regions(
+                    &file.contents,
+                    &file.labels,
+                    store.merge_options(),
+                    max_lines,
+                )?
+            }
         }
         ConflictKind::ModifyDelete
         | ConflictKind::Binary
@@ -240,22 +298,24 @@ pub(super) async fn conflict_data(
                 described.push(describe(store, path, term.as_ref(), kind).await?);
             }
             let (bases, sides) = Merge::from_vec(described).into_removes_adds();
-            vec![conflict_region(sides, bases, &simple_labels, |_| false)]
+            let region = conflict_region(sides, bases, &simple_labels, |_| false);
+            if region.line_count() > max_lines {
+                (Vec::new(), true)
+            } else {
+                (vec![region], false)
+            }
         }
     };
     Ok(ConflictFileData {
         path: path.as_internal_file_string().to_owned(),
         kind,
         regions,
+        truncated,
     })
 }
 
-/// The kind of the simplified conflict `value` at `path`.
-async fn classify(
-    store: &Store,
-    path: &RepoPath,
-    value: &MergedTreeValue,
-) -> ApiResult<ConflictKind> {
+/// The kind of the simplified conflict `value`.
+async fn classify(store: &Store, value: &MergedTreeValue) -> ApiResult<ConflictKind> {
     let mut kinds = value.iter().flatten().map(std::mem::discriminant);
     let first = kinds.next();
     if kinds.any(|kind| Some(kind) != first) {
@@ -275,7 +335,7 @@ async fn classify(
     }
     for id in ids.iter().flatten() {
         stop_if_cancelled()?;
-        if is_binary(store, path, id).await? {
+        if file_is_binary(store, id).await? {
             return Ok(ConflictKind::Binary);
         }
     }
@@ -285,16 +345,14 @@ async fn classify(
     Ok(ConflictKind::Content)
 }
 
-/// Whether the file `id` has a NUL byte in its first [`BINARY_SNIFF_BYTES`] bytes.
-async fn is_binary(store: &Store, path: &RepoPath, id: &FileId) -> ApiResult<bool> {
-    let reader = store.read_file(path, id).await.map_err(backend_err)?;
-    let mut head = Vec::new();
-    reader
-        .take(BINARY_SNIFF_BYTES)
-        .read_to_end(&mut head)
+/// Whether the file `id` is binary ([`is_binary`]), judged on its first [`BINARY_SNIFF_BYTES`]
+/// bytes, which are all that is decoded.
+async fn file_is_binary(store: &Store, id: &FileId) -> ApiResult<bool> {
+    let (head, size) = ShelterBackend::of(store)
+        .read_file_head(id, BINARY_SNIFF_BYTES)
         .await
-        .map_err(|err| ApiError::internal(format!("reading {path:?}: {err}")))?;
-    Ok(head.contains(&0))
+        .map_err(backend_err)?;
+    Ok(is_binary(&head, (head.len() as u64) < size))
 }
 
 /// One line describing the entry `term` of a conflict of `kind`.
@@ -324,28 +382,38 @@ async fn describe(
     Ok(vec![line])
 }
 
-/// The regions of the file contents `contents`, merged hunk by hunk as jj merges them.
+/// The regions of the file contents `contents`, merged hunk by hunk as jj merges them, up to
+/// `max_lines` lines ([`ConflictFileData::line_count`]); whether they stopped there.
 fn content_regions(
     contents: &Merge<BString>,
     labels: &ConflictLabels,
     options: &MergeOptions,
-) -> Vec<ConflictRegion> {
+    max_lines: usize,
+) -> ApiResult<(Vec<ConflictRegion>, bool)> {
     let hunks = match merge_hunks(contents, options) {
         MergeResult::Resolved(content) => vec![Merge::resolved(content)],
         MergeResult::Conflict(hunks) => hunks,
     };
     let mut regions = Vec::new();
+    let mut left = max_lines;
     for hunk in hunks {
+        stop_if_cancelled()?;
         if let Some(content) = hunk.as_resolved() {
-            let new = lines(content);
+            let mut new = lines(content);
             if new.is_empty() {
                 continue;
             }
+            let cut = new.len() > left;
+            new.truncate(left);
+            left -= new.len();
             // Neighbouring resolved hunks share one region.
             if let Some(ConflictRegion::Resolved(lines)) = regions.last_mut() {
                 lines.extend(new);
-            } else {
+            } else if !new.is_empty() {
                 regions.push(ConflictRegion::Resolved(new));
+            }
+            if cut {
+                return Ok((regions, true));
             }
             continue;
         }
@@ -353,12 +421,17 @@ fn content_regions(
         let side_eol: Vec<bool> = hunk.adds().map(no_eol).collect();
         let base_eol: Vec<bool> = hunk.removes().map(no_eol).collect();
         let (bases, sides) = hunk.map(|content| lines(content)).into_removes_adds();
-        regions.push(conflict_region(sides, bases, labels, |term| match term {
+        let region = conflict_region(sides, bases, labels, |term| match term {
             Term::Side(index) => side_eol[index],
             Term::Base(index) => base_eol[index],
-        }));
+        });
+        let Some(rest) = left.checked_sub(region.line_count()) else {
+            return Ok((regions, true));
+        };
+        left = rest;
+        regions.push(region);
     }
-    regions
+    Ok((regions, false))
 }
 
 /// A term of a conflict region, by position among the sides or the bases.

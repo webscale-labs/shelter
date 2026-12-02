@@ -4,7 +4,7 @@ import { CommitLine } from "@/components/project-files";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Card } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
-import { projectHref, rawHref, resolveRepoPath } from "@/lib/project-route";
+import { commitRev, projectHref, rawHref, resolveRepoPath } from "@/lib/project-route";
 
 /**
  * The overview of the project at `path`: a notice of its conflicted bookmarks, if any, and the
@@ -33,7 +33,7 @@ export async function ProjectOverview({ path }: { path: string }) {
   const commitId = readme.commit.commitId;
   const resolveLink = (target: string) => {
     const file = resolveRepoPath(readme.path, target);
-    return file === null ? null : projectHref(path, "files", commitId, ...file.split("/").filter(Boolean));
+    return file === null ? null : projectHref(path, "files", commitRev(commitId), ...file.split("/").filter(Boolean));
   };
   const resolveImage = (target: string) => {
     const file = resolveRepoPath(readme.path, target);

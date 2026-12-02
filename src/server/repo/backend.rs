@@ -149,6 +149,62 @@ impl ShelterBackend {
         Self::scratch(kind, id).ok_or_else(|| not_found(kind, id))
     }
 
+    /// The backend of `store`: every jj store of this server has a [`ShelterBackend`].
+    pub fn of(store: &jj_lib::store::Store) -> &Self {
+        store
+            .backend_impl()
+            .expect("the jj stores of the server use ShelterBackend")
+    }
+
+    /// The kind a blob is stored under in the project, if it is published.
+    fn stored_blob_kind(project: &Project, id: &[u8]) -> Option<ObjectKind> {
+        [ObjectKind::File, ObjectKind::Symlink]
+            .into_iter()
+            .find(|&kind| project.locate(kind, id).is_some())
+    }
+
+    /// The size of the file `id`, from the header of its frame: nothing is decoded.
+    pub async fn file_size(&self, id: &FileId) -> BackendResult<u64> {
+        self.check_id(id.as_bytes(), "file")?;
+        let project = self.project()?;
+        let id = id.as_bytes();
+        match Self::stored_blob_kind(&project, id) {
+            Some(kind) => project
+                .payload_size(kind, id)
+                .await
+                .map_err(|err| read_err(ObjectKind::File, id, err)),
+            None => Self::scratch(ObjectKind::File, id)
+                .map(|payload| payload.len() as u64)
+                .ok_or_else(|| not_found(ObjectKind::File, id)),
+        }
+    }
+
+    /// At most the first `max` bytes of the file `id`, and its size. A file over `max` bytes is
+    /// decoded no further than that.
+    pub async fn read_file_head(&self, id: &FileId, max: usize) -> BackendResult<(Bytes, u64)> {
+        self.check_id(id.as_bytes(), "file")?;
+        let project = self.project()?;
+        let id = id.as_bytes();
+        match Self::stored_blob_kind(&project, id) {
+            Some(kind) => project
+                .read_payload_head(kind, id, max)
+                .await
+                .map_err(|err| read_err(ObjectKind::File, id, err)),
+            None => Self::scratch(ObjectKind::File, id)
+                .map(|payload| {
+                    let size = payload.len() as u64;
+                    (payload.slice(..payload.len().min(max)), size)
+                })
+                .ok_or_else(|| not_found(ObjectKind::File, id)),
+        }
+    }
+
+    /// The whole content of the file `id`, shared with the payload cache rather than copied.
+    pub async fn read_file_bytes(&self, id: &FileId) -> BackendResult<Bytes> {
+        self.check_id(id.as_bytes(), "file")?;
+        self.read_object(ObjectKind::File, id.as_bytes()).await
+    }
+
     async fn read_pb_tree(&self, id: &[u8]) -> BackendResult<Arc<pb::Tree>> {
         let project = self.project()?;
         let id = Bytes::copy_from_slice(id);

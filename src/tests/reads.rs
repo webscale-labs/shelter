@@ -1269,7 +1269,8 @@ async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
     let docs = objects.raw(ObjectKind::Tree, &docs);
     let readme = file(&mut objects, b"# Demo\n\nHello.\n", false);
     let tool = file(&mut objects, b"\x7fELF\0\0\x01", true);
-    let big = file(&mut objects, &vec![b'x'; reads::MAX_FILE_TEXT + 10], false);
+    let max_text = Limits::default().max_file_text;
+    let big = file(&mut objects, &vec![b'x'; max_text + 10], false);
     let link = objects.raw(ObjectKind::Symlink, b"README.md");
     let root = git::encode_tree(&pb::Tree {
         entries: vec![
@@ -1326,8 +1327,8 @@ async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
     assert_eq!(file.size, 7);
     let file = browse(None, "big.txt").await.unwrap().file.unwrap();
     assert!(file.truncated && !file.binary);
-    assert_eq!(file.text.unwrap().len(), reads::MAX_FILE_TEXT);
-    assert_eq!(file.size, i64::try_from(reads::MAX_FILE_TEXT).unwrap() + 10);
+    assert_eq!(file.text.unwrap().len(), max_text);
+    assert_eq!(file.size, i64::try_from(max_text).unwrap() + 10);
     let file = browse(None, "link").await.unwrap().file.unwrap();
     assert_eq!(file.kind, EntryKind::Symlink);
     assert_eq!(file.symlink_target.as_deref(), Some("README.md"));
@@ -1348,16 +1349,26 @@ async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
     let headers = response.headers().clone();
     assert_eq!(headers["content-type"], "application/octet-stream");
     assert_eq!(headers["content-disposition"], "attachment; filename=\"tool\"");
-    assert_eq!(headers["cache-control"], "no-cache");
+    assert_eq!(headers["cache-control"], "private, no-cache");
     assert_eq!(headers["x-content-type-options"], "nosniff");
     assert_eq!(&body_bytes(response).await[..], b"\x7fELF\0\0\x01");
     let resource = format!("raw/{}/README.md", hex::encode(&a));
     let response =
         crate::server::rest::project_get(&fixture.state, &rest_segments(&resource), &vec![]).await;
     assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+    // A full commit ID that names the commit it resolves to is immutable, and so is
+    // `commit_id(…)` of it; nothing is for shared caches.
     assert_eq!(
         response.headers()["cache-control"],
-        "public, max-age=31536000, immutable"
+        "private, max-age=31536000, immutable"
+    );
+    let resource = format!("raw/commit_id({})/README.md", hex::encode(&a));
+    let response =
+        crate::server::rest::project_get(&fixture.state, &rest_segments(&resource), &vec![]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["cache-control"],
+        "private, max-age=31536000, immutable"
     );
     let (status, body) = rest_get(&fixture, "raw/main/docs", &[]).await;
     assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("is_directory")));
@@ -1543,14 +1554,14 @@ async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
 
 /// An entry of a conflict fixture's tree.
 #[derive(Clone, Copy)]
-enum Entry {
-    File(&'static [u8]),
-    Executable(&'static [u8]),
-    Link(&'static str),
+enum Entry<'a> {
+    File(&'a [u8]),
+    Executable(&'a [u8]),
+    Link(&'a str),
 }
 
 /// A flat tree of `entries`, with its decoded form for `encode_commit`.
-fn entries_tree(objects: &mut Objects, entries: &[(&str, Entry)]) -> (Bytes, pb::Tree) {
+fn entries_tree(objects: &mut Objects, entries: &[(&str, Entry<'_>)]) -> (Bytes, pb::Tree) {
     use shelter_proto::pb::tree_entry::Value;
 
     let entries = entries
@@ -1673,7 +1684,7 @@ async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
         path: path.to_owned(),
         kind,
     };
-    assert_eq!(snapshot.conflicted_paths(&id).await.unwrap(), [
+    assert_eq!(snapshot.conflicted_paths(&id).await.unwrap().paths, [
         summary("added.txt", ConflictKind::AddAdd),
         summary("bin", ConflictKind::Binary),
         summary("content.txt", ConflictKind::Content),
@@ -1686,6 +1697,7 @@ async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
             .conflicted_paths(&commit_id(&parent))
             .await
             .unwrap()
+            .paths
             .is_empty()
     );
 
@@ -1704,6 +1716,7 @@ async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
             path: path.to_owned(),
             kind,
             regions: vec![ConflictRegion::Conflict { sides, bases }],
+            truncated: false,
         })
     };
     // File-level conflicts describe each term's entry in one line; an absent side of a
@@ -1801,6 +1814,7 @@ async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
                     { "label": "base", "changeId": null, "commitId": null, "description": null, "lines": ["a"] },
                 ],
             }],
+            "truncated": false,
         })
     );
     let (status, body) = rest_get(&fixture, "conflicts/main/same.txt", &[]).await;
@@ -2105,4 +2119,334 @@ async fn conflicted_and_unreadable_flake_files_are_problems() {
         .unwrap();
     assert!(view.nix.is_none() && view.lock.is_some());
     assert_eq!(view.problems, ["flake.lock has no flake.nix beside it"]);
+}
+
+/// `len` bytes of text that compress well.
+fn text_of(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| b"abcdefghij klmnopqrstuvwxyz\n"[i % 28])
+        .collect()
+}
+
+/// `len` bytes that do not compress (xorshift).
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn deep_revsets_are_refused_before_jj_parses_them() {
+    use crate::server::reads;
+
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree("a.txt", b"a\n");
+    let a = objects.commit(1, &ROOT, &tree, "a");
+    fixture.push(objects, &[("main", &a)], &[]).await;
+    let path = Fixture::path();
+    let snapshot = fixture.snapshot(None).await;
+    let started = std::time::Instant::now();
+    let deep = [
+        format!("{}main{}", "(".repeat(100_000), ")".repeat(100_000)),
+        format!("{}main{}", "(".repeat(5_000), ")".repeat(5_000)),
+        format!("{}main{}", "heads(".repeat(1_000), ")".repeat(1_000)),
+        format!("{}main", "~".repeat(10_000)),
+        format!("main{}", "-".repeat(10_000)),
+        format!("{}main", ":: ".repeat(4_000)),
+        format!("{}main", "main & ".repeat(1_500)),
+        // Shallow for the stack, but parsing it would take jj minutes: each level of
+        // parentheses triples the work.
+        format!("{}main{}", "heads(".repeat(12), ")".repeat(12)),
+    ];
+    for revset in &deep {
+        let start = &revset[..12];
+        let err = reads::resolve(&fixture.state, &path, revset).await.unwrap_err();
+        assert_eq!(err.code, "bad_revset", "{start}");
+        let err = reads::log(&fixture.state, &path, Some(revset), 0, None).await.unwrap_err();
+        assert_eq!(err.code, "bad_revset", "{start}");
+        let found = snapshot.conflicted_commits(revset, 10).await;
+        assert!(matches!(found, Err(ResolveError::Parse(_))), "{start}");
+    }
+    let (status, body) = rest_get(&fixture, "log", &[("revset", &deep[0])]).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_revset")));
+
+    // Revsets within the limits still evaluate, on a job's thread.
+    let nested = format!("{}main{}", "heads(".repeat(8), ")".repeat(8));
+    let view = reads::resolve(&fixture.state, &path, &nested).await.unwrap();
+    assert_eq!(view.commit.commit_id, hex::encode(&a));
+    let parents = format!("main{}", "-".repeat(90));
+    let err = reads::resolve(&fixture.state, &path, &parents).await.unwrap_err();
+    assert_eq!(err.code, "revision_not_found");
+    let negated = format!("{}main", "~".repeat(90));
+    reads::log(&fixture.state, &path, Some(&negated), 0, None).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn large_files_are_decoded_only_up_to_the_cap() {
+    use crate::server::reads;
+
+    let limits = Limits {
+        max_file_text: 1000,
+        ..Limits::default()
+    };
+    let fixture = Fixture::with_limits(limits.clone()).await;
+    let mut objects = Objects::new();
+    let text = text_of(8 << 20);
+    let noise = noise(2 << 20);
+    let root = files_tree(&mut objects, &[("big.txt", &text), ("noise.bin", &noise)]);
+    let a = objects.commit(1, &ROOT, &root, "a");
+    fixture.push(objects, &[("main", &a)], &[]).await;
+
+    // A new server process, whose caches hold nothing.
+    let state = fixture.store.state(limits).await;
+    let path = Fixture::path();
+    reads::browse(&state, &path, None, "").await.unwrap();
+    let project = state.registry.get(&path).await.unwrap();
+    for (name, size, binary) in [("big.txt", text.len(), false), ("noise.bin", noise.len(), true)] {
+        let before = project.decoded_bytes();
+        let file = reads::browse(&state, &path, None, name).await.unwrap().file.unwrap();
+        assert!(project.decoded_bytes() - before <= 1000, "{name}");
+        assert_eq!(file.size, i64::try_from(size).unwrap(), "{name}");
+        assert!(file.truncated && !file.too_large, "{name}");
+        assert_eq!(file.binary, binary, "{name}");
+        if !binary {
+            assert_eq!(file.text.unwrap().as_bytes(), &text[..1000]);
+        }
+    }
+    // The raw endpoint sends all of it.
+    let segments = ["alice", "reads", "-", "raw", "main", "big.txt"].map(str::to_owned);
+    let response = crate::server::rest::project_get(&state, &segments, &vec![]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_bytes(response).await, text);
+}
+
+#[tokio::test]
+async fn diffs_stop_at_their_limits_and_quote_paths_as_git_does() {
+    use crate::server::reads;
+
+    let limits = Limits {
+        max_patch_bytes: 300,
+        max_diff_side_bytes: 4096,
+        ..Limits::default()
+    };
+    let fixture = Fixture::with_limits(limits.clone()).await;
+    let mut objects = Objects::new();
+    let lines = |prefix: &str| -> String { (0..100).map(|i| format!("{prefix} {i}\n")).collect() };
+    let (old, new) = (lines("old"), lines("new"));
+    let big_old = text_of(10_000);
+    let mut big_new = big_old.clone();
+    big_new[5] = b'!';
+    let odd = "we\"ird\nname.txt";
+    let tree_a = files_tree(
+        &mut objects,
+        &[("big.txt", &big_old), ("p.txt", old.as_bytes()), (odd, b"x\n")],
+    );
+    let tree_b = files_tree(
+        &mut objects,
+        &[("big.txt", &big_new), ("p.txt", new.as_bytes()), (odd, b"y\n")],
+    );
+    let a = objects.commit(1, &ROOT, &tree_a, "a");
+    let b = objects.commit(2, &a, &tree_b, "b");
+    fixture.push(objects, &[("main", &b)], &[]).await;
+
+    let state = fixture.store.state(limits).await;
+    let path = Fixture::path();
+    let project = state.registry.get(&path).await.unwrap();
+    let before = project.decoded_bytes();
+    let view = reads::diff(&state, &path, "main").await.unwrap();
+    assert!(!view.truncated);
+    assert_eq!(view.changed, 3);
+    // Neither side of big.txt is decoded: its sizes come from the frame headers.
+    assert!(project.decoded_bytes() - before < 10_000);
+    let big = &view.files[0];
+    assert_eq!(big.path, "big.txt");
+    assert!(big.too_large && big.patch.is_none() && !big.patch_too_large);
+    // The patch of p.txt passes 300 bytes: it is dropped, its lines still counted.
+    let p = &view.files[1];
+    assert!(p.patch_too_large && !p.too_large && p.patch.is_none());
+    assert_eq!((p.additions, p.deletions), (100, 100));
+    let quoted = "\"a/we\\\"ird\\nname.txt\"";
+    let quoted_b = "\"b/we\\\"ird\\nname.txt\"";
+    assert_eq!(
+        view.files[2].patch.as_deref(),
+        Some(
+            format!(
+                "diff --git {quoted} {quoted_b}\n--- {quoted}\n+++ {quoted_b}\n\
+                 @@ -1,1 +1,1 @@\n-x\n+y\n"
+            )
+            .as_str()
+        )
+    );
+}
+
+#[tokio::test]
+async fn conflicts_listings_and_kind_conflicts_stay_within_their_limits() {
+    use crate::server::reads;
+    use crate::server::reads::EntryKind;
+    use crate::server::reads::RegionKind;
+
+    let limits = Limits {
+        max_conflict_lines: 5,
+        max_conflicted_paths: 2,
+        max_dir_entries: 3,
+        max_diff_side_bytes: 4096,
+        ..Limits::default()
+    };
+    let fixture = Fixture::with_limits(limits).await;
+    let mut objects = Objects::new();
+    let big = |byte: u8| {
+        let mut content = text_of(3000);
+        content[10] = byte;
+        content
+    };
+    let (big_left, big_base, big_right) = (big(b'L'), big(b'B'), big(b'R'));
+    let side1 = entries_tree(
+        &mut objects,
+        &[
+            ("big.txt", Entry::File(&big_left)),
+            ("c.txt", Entry::File(b"c1\nc2\nc3\nL\n")),
+            ("d.txt", Entry::File(b"d1\n")),
+            ("t", Entry::File(b"one\n")),
+        ],
+    );
+    let base = entries_tree(
+        &mut objects,
+        &[
+            ("big.txt", Entry::File(&big_base)),
+            ("c.txt", Entry::File(b"c1\nc2\nc3\nx\n")),
+            ("d.txt", Entry::File(b"d\n")),
+            ("t", Entry::File(b"file\n")),
+        ],
+    );
+    let side2 = entries_tree(
+        &mut objects,
+        &[
+            ("big.txt", Entry::File(&big_right)),
+            ("c.txt", Entry::File(b"c1\nc2\nc3\nR\n")),
+            ("d.txt", Entry::File(b"d2\n")),
+            ("t", Entry::Link("target")),
+        ],
+    );
+    let parent = objects.commit(1, &ROOT, &base.0, "base");
+    let merged = merge_commit(&mut objects, 5, &parent, &[&side1, &base, &side2], &[
+        "left", "base", "right",
+    ]);
+    fixture.push(objects, &[("main", &merged)], &[]).await;
+    let path = Fixture::path();
+    let state = &fixture.state;
+
+    let listed = reads::conflicts(state, &path, "main").await.unwrap();
+    let paths: Vec<&str> = listed.paths.iter().map(|found| found.path.as_str()).collect();
+    assert_eq!(paths, ["big.txt", "c.txt"]);
+    assert!(listed.truncated);
+    let root = reads::browse(state, &path, None, "").await.unwrap();
+    assert_eq!(root.entries.unwrap().len(), 3);
+    assert!(root.entries_truncated);
+
+    // The regions stop before they pass 5 lines.
+    let c = reads::conflict(state, &path, "main", "c.txt").await.unwrap().file;
+    assert!(c.truncated);
+    assert_eq!(c.regions.len(), 1);
+    assert_eq!((c.regions[0].kind, c.regions[0].lines.len()), (RegionKind::Resolved, 3));
+    let d = reads::conflict(state, &path, "main", "d.txt").await.unwrap().file;
+    assert!(!d.truncated && d.regions.len() == 1);
+    // Files over the side limit are not read.
+    let big = reads::conflict(state, &path, "main", "big.txt").await.unwrap().file;
+    assert!(big.truncated && big.regions.is_empty());
+    let file = reads::browse(state, &path, None, "big.txt").await.unwrap().file.unwrap();
+    assert!(file.too_large && file.text.is_none() && !file.binary);
+    assert_eq!(file.size, 9000);
+    let (status, body) = rest_get(&fixture, "raw/main/big.txt", &[]).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::CONFLICT, Some("conflict_too_large"))
+    );
+
+    // A file and a symlink: the Files view shows jj's description, as the diff does.
+    let t = reads::browse(state, &path, None, "t").await.unwrap().file.unwrap();
+    assert_eq!(t.kind, EntryKind::Conflict);
+    assert!(t.kind_conflict && !t.binary && !t.too_large);
+    let description = t.text.unwrap();
+    assert!(!description.is_empty());
+    let diff = reads::diff(state, &path, "main").await.unwrap();
+    let names: Vec<&str> = diff.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(names, ["big.txt", "c.txt", "d.txt", "t"]);
+    assert!(diff.files[0].too_large);
+    let patch = diff.files[3].patch.as_deref().unwrap();
+    for line in description.lines() {
+        assert!(patch.contains(&format!("\n+{line}\n")), "{line:?} in {patch}");
+    }
+    // The diff's conflict regions share the 5 lines: d.txt's 3 fit, then t's 3 do not.
+    assert!(diff.files[1].conflict.is_none());
+    assert!(diff.files[2].conflict.is_some());
+    assert!(diff.files[3].conflict.is_none());
+}
+
+#[tokio::test]
+async fn rest_takes_decoded_segments_guards_callers_and_sandboxes_raw_files() {
+    use crate::server::auth::ApiCaller;
+    use treat::extract::FromTreatRequest as _;
+
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let svg: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
+    let tree = files_tree(&mut objects, &[("logo.svg", svg)]);
+    let a = objects.commit(1, &ROOT, &tree, "a");
+    fixture.push(objects, &[("feature/x", &a)], &[]).await;
+
+    // Treat decodes each segment of `/api/v1/projects/[...rest]` on its own, so `feature%2Fx`
+    // arrives as the one segment `feature/x`.
+    let get = |resource: &[&str]| {
+        let segments: Vec<String> = ["alice", "reads", "-"]
+            .iter()
+            .chain(resource)
+            .map(|segment| (*segment).to_owned())
+            .collect();
+        let state = fixture.state.clone();
+        async move { crate::server::rest::project_get(&state, &segments, &vec![]).await }
+    };
+    for resource in [
+        &["files", "feature/x", "logo.svg"][..],
+        &["diff", "feature/x"],
+        &["compare", "feature/x", "feature/x"],
+        &["conflicts", "feature/x"],
+    ] {
+        let response = get(resource).await;
+        assert_eq!(response.status(), StatusCode::OK, "{resource:?}");
+    }
+    let response = get(&["raw", "feature/x", "logo.svg"]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers().clone();
+    assert_eq!(headers["content-type"], "image/svg+xml");
+    assert_eq!(
+        headers["content-security-policy"],
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+    );
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["cache-control"], "private, no-cache");
+    assert!(headers.get("content-disposition").is_none());
+    assert_eq!(&body_bytes(response).await[..], svg);
+
+    // The route's guard refuses an API caller whose token is not valid. (A request without
+    // credentials gets the sign-in redirect here: the test context is not a native route's,
+    // where it is 401 too.)
+    let mut request = treat::axum::http::Request::builder()
+        .uri("http://localhost:7070/api/v1/projects/alice/reads/-/refs")
+        .header("authorization", "Bearer not-a-token")
+        .body(())
+        .unwrap();
+    request.extensions_mut().insert(fixture.state.auth.clone());
+    let context = treat::RequestContext::for_test(request);
+    let Err(err) = ApiCaller::from_treat_request(&context, &fixture.state).await else {
+        panic!("a request with a bad token passed the guard");
+    };
+    assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
 }

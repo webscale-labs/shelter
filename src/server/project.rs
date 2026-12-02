@@ -30,6 +30,9 @@ use shelter_proto::ids::to_hex;
 use shelter_proto::pack::Encoding;
 use shelter_proto::pack::HEADER_LEN;
 use shelter_proto::pack::PackWriter;
+use shelter_proto::pack::ZstdHead;
+use shelter_proto::pack::max_frame_header_len;
+use shelter_proto::pack::parse_frame_header;
 use shelter_proto::pack::parse_single_frame;
 use shelter_proto::pb;
 use shelter_proto::walk::ObjectSource;
@@ -44,6 +47,8 @@ use crate::server::pack_file;
 use crate::server::pack_file::PackFile;
 use crate::server::repo::jj_repo;
 use crate::server::repo::jj_repo::JjCache;
+use crate::server::repo::job;
+use crate::server::repo::job::JobError;
 use crate::server::repo::job::ScratchBudget;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
@@ -89,8 +94,25 @@ pub struct Limits {
     pub jj_project_jobs: usize,
     /// Largest page of a revset evaluation.
     pub revset_page_rows: usize,
-    /// How long a revset resolution or evaluation may run.
+    /// How long a revset resolution or evaluation may run, and a diff or a conflict read.
     pub revset_timeout: std::time::Duration,
+    /// Bytes of a file's content that a files view or a README carries. Only that much of a
+    /// longer file is decoded.
+    pub max_file_text: usize,
+    /// Entries of a directory that a listing carries; the rest are dropped.
+    pub max_dir_entries: usize,
+    /// Conflicted paths of a commit that a listing carries; the rest are dropped.
+    pub max_conflicted_paths: usize,
+    /// Changed files that a diff lists; the rest are only counted.
+    pub max_diff_files: usize,
+    /// Longest patch of one file that a diff carries.
+    pub max_patch_bytes: usize,
+    /// Largest content of a file's side (a file, or the terms of a conflict together) that a
+    /// diff or a conflict reads; a larger one is too large, and is not decoded.
+    pub max_diff_side_bytes: u64,
+    /// Lines of conflict regions that a conflict carries, and that all the conflicts of one
+    /// diff carry together.
+    pub max_conflict_lines: usize,
 }
 
 impl Default for Limits {
@@ -112,6 +134,13 @@ impl Default for Limits {
             jj_project_jobs: 4,
             revset_page_rows: 1000,
             revset_timeout: std::time::Duration::from_secs(10),
+            max_file_text: 1 << 20,
+            max_dir_entries: 10_000,
+            max_conflicted_paths: 1_000,
+            max_diff_files: 500,
+            max_patch_bytes: 512 << 10,
+            max_diff_side_bytes: 8 << 20,
+            max_conflict_lines: 20_000,
         }
     }
 }
@@ -144,6 +173,16 @@ pub struct DeltaLoc {
     pub base: Bytes,
     pub offset: u64,
     pub len: u32,
+}
+
+/// What [`Project::frame_header`] reads of a self-contained frame.
+struct Header {
+    encoding: Encoding,
+    /// Size of the decoded payload.
+    size: u64,
+    data_len: u64,
+    /// Bytes of the header, before the data.
+    len: usize,
 }
 
 /// The storage format written by this version (see `ProjectConfig`): 2 keeps
@@ -248,6 +287,8 @@ pub struct Project {
     last_used: AtomicI64,
     /// The project's jj repository, a cache on the local disk.
     pub(crate) jj: JjCache,
+    /// Bytes of payloads decoded from packs ([`Project::decoded_bytes`]).
+    decoded_bytes: AtomicU64,
 }
 
 fn next_cache_id() -> u64 {
@@ -369,6 +410,7 @@ impl Project {
             packs: RwLock::new(HashMap::new()),
             last_used: AtomicI64::new(now_millis()),
             jj,
+            decoded_bytes: AtomicU64::new(0),
         }
     }
 
@@ -926,6 +968,108 @@ impl Project {
         Ok(payload)
     }
 
+    /// The decoded size of a published object, from the header of its frame: nothing is
+    /// decompressed.
+    pub async fn payload_size(&self, kind: ObjectKind, id: &[u8]) -> ApiResult<u64> {
+        let key = (self.cache_id(), kind, Bytes::copy_from_slice(id));
+        if let Some(payload) = self.caches.payloads.get(&key) {
+            return Ok(payload.len() as u64);
+        }
+        let loc = self
+            .locate(kind, id)
+            .ok_or_else(|| object_not_found(kind, id))?;
+        Ok(self.frame_header(&loc, kind, id).await?.size)
+    }
+
+    /// At most the first `max` bytes of the payload of a published object, and the size of the
+    /// whole payload. A payload over `max` bytes is decoded no further than that, and its frame
+    /// is read only as far as needed; it is not cached.
+    pub async fn read_payload_head(
+        &self,
+        kind: ObjectKind,
+        id: &[u8],
+        max: usize,
+    ) -> ApiResult<(Bytes, u64)> {
+        /// The first and the largest read of compressed data.
+        const FIRST_CHUNK: u64 = 64 << 10;
+        const MAX_CHUNK: u64 = 1 << 20;
+
+        let key = (self.cache_id(), kind, Bytes::copy_from_slice(id));
+        if let Some(payload) = self.caches.payloads.get(&key) {
+            let size = payload.len() as u64;
+            return Ok((payload.slice(..payload.len().min(max)), size));
+        }
+        let loc = self
+            .locate(kind, id)
+            .ok_or_else(|| object_not_found(kind, id))?;
+        let header = self.frame_header(&loc, kind, id).await?;
+        if header.size <= max as u64 {
+            return Ok((self.read_payload(None, kind, id).await?, header.size));
+        }
+        let data_start = loc.offset + header.len as u64;
+        let head = match header.encoding {
+            Encoding::Raw => {
+                self.read_pack_range(&loc.pack, data_start, max as u32)
+                    .await?
+            }
+            Encoding::Zstd => {
+                let mut decoder = ZstdHead::new(max).map_err(ApiError::internal)?;
+                let (mut offset, mut chunk) = (0, FIRST_CHUNK);
+                while offset < header.data_len {
+                    job::check().map_err(|_| ApiError::from(JobError::TimedOut))?;
+                    let len = chunk.min(header.data_len - offset);
+                    let data = self
+                        .read_pack_range(&loc.pack, data_start + offset, len as u32)
+                        .await?;
+                    offset += len;
+                    chunk = (chunk * 2).min(MAX_CHUNK);
+                    if decoder.feed(&data).map_err(ApiError::internal)? {
+                        break;
+                    }
+                }
+                Bytes::from(decoder.into_bytes())
+            }
+            Encoding::ZstdDelta => unreachable!("frame_header refuses delta frames"),
+        };
+        if head.len() != max {
+            return Err(ApiError::internal(format!(
+                "{kind} {} decodes to fewer bytes than its frame declares",
+                short_hex(id)
+            )));
+        }
+        self.decoded_bytes
+            .fetch_add(head.len() as u64, Ordering::Relaxed);
+        Ok((head, header.size))
+    }
+
+    /// The header of the self-contained frame of an object at `loc`, read without its data.
+    async fn frame_header(&self, loc: &ObjLoc, kind: ObjectKind, id: &[u8]) -> ApiResult<Header> {
+        let len = max_frame_header_len(id.len()).min(loc.len as usize);
+        let bytes = self
+            .read_pack_range(&loc.pack, loc.offset, len as u32)
+            .await?;
+        let header = parse_frame_header(&bytes).map_err(ApiError::internal)?;
+        if header.kind != kind || header.id != id || header.base.is_some() {
+            return Err(ApiError::internal(format!(
+                "pack {} has a bad index entry for {kind} {}",
+                loc.pack.id,
+                short_hex(id)
+            )));
+        }
+        Ok(Header {
+            encoding: header.encoding,
+            size: header.size,
+            data_len: header.data_len,
+            len: header.len,
+        })
+    }
+
+    /// Bytes of object payloads this instance decoded from its packs; cached payloads count
+    /// once. Reads of the heads of large objects count only what they decoded.
+    pub fn decoded_bytes(&self) -> u64 {
+        self.decoded_bytes.load(Ordering::Relaxed)
+    }
+
     /// Reads and decodes the payloads of published objects for a bulk
     /// transfer, in the order of `objects`. Cached payloads are used; the
     /// others are read in storage order, with frames close together in a
@@ -1008,6 +1152,8 @@ impl Project {
         let payload = frame
             .decode(None, self.limits.max_object_size)
             .map_err(ApiError::internal)?;
+        self.decoded_bytes
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
         Ok(Bytes::from(payload))
     }
 

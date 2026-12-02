@@ -58,10 +58,18 @@ export function sectionSegments(rest: readonly string[]): string[] {
   return separator === -1 ? [] : rest.slice(separator + 2);
 }
 
+/**
+ * The revision that names the commit with the full ID `commitId` and nothing else. A plain ID
+ * would name a bookmark or tag of that name first, as jj resolves symbols.
+ */
+export function commitRev(commitId: string): string {
+  return `commit_id(${commitId})`;
+}
+
 /** The URL of the bytes of `file` (a `/`-separated path) in the commit `commitId`. */
 export function rawHref(path: string, commitId: string, file: string): string {
   return href("/api/v1/projects/[...rest]", {
-    rest: [...path.split("/"), "-", "raw", commitId, ...file.split("/")],
+    rest: [...path.split("/"), "-", "raw", commitRev(commitId), ...file.split("/")],
   });
 }
 

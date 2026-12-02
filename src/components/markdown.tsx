@@ -57,6 +57,20 @@ function url(raw: string, resolve: (url: string) => string | null): string | nul
   return resolve(value);
 }
 
+const EMAIL = /^[\w.+-]+@[\w-]+(\.[\w-]+)+$/;
+
+/*
+ * The target of an autolink, as GitHub reads one: an `http`, `https` or `mailto` URL as it is, a
+ * bare `www.` address on `https`, a bare email address as `mailto`. It is never a path of the
+ * repository, and any other scheme is refused.
+ */
+function autolink(raw: string): string | null {
+  if (ABSOLUTE.test(raw)) return raw;
+  if (/^www\./i.test(raw)) return `https://${raw}`;
+  if (EMAIL.test(raw)) return `mailto:${raw}`;
+  return null;
+}
+
 function children(node: SyntaxNode): SyntaxNode[] {
   const nodes: SyntaxNode[] = [];
   for (let child = node.firstChild; child; child = child.nextSibling) nodes.push(child);
@@ -253,7 +267,7 @@ function inlineNode(node: SyntaxNode, context: Context, key: number): React.Reac
     case "Autolink":
     case "URL": {
       const raw = source.replace(/^<|>$/g, "");
-      const href = url(raw, context.resolveLink);
+      const href = autolink(raw);
       return href ? (
         <TypographyLink key={key} href={href}>
           {raw}

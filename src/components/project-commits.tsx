@@ -8,7 +8,7 @@ import { DiffView } from "@/components/ui/diff-view";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { toConflictFile } from "@/lib/conflicts";
-import { projectHref } from "@/lib/project-route";
+import { commitRev, projectHref } from "@/lib/project-route";
 
 const PAGE_ROWS = 50;
 
@@ -106,7 +106,7 @@ function CommitRow({ path, commit }: { path: string; commit: CommitSummary }) {
   return (
     <li>
       <a
-        href={projectHref(path, "commits", commit.commitId)}
+        href={projectHref(path, "commits", commitRev(commit.commitId))}
         className="flex items-center gap-3 px-3 py-2 text-caption hover:bg-secondary/50"
       >
         <ChangeId id={commit.changeId} prefixLength={commit.changePrefixLen} className="shrink-0" />
@@ -157,18 +157,24 @@ async function CommitDiff({ path, rev }: { path: string; rev: string }) {
         <span className="text-success">+{diff.additions}</span>
         <span className="text-destructive">−{diff.deletions}</span>
         {commit.parents.map((parent) => (
-          <a key={parent} href={projectHref(path, "commits", parent)} className="font-mono text-accent">
+          <a key={parent} href={projectHref(path, "commits", commitRev(parent))} className="font-mono text-accent">
             parent {parent.slice(0, 8)}
           </a>
         ))}
-        <a href={projectHref(path, "files", commit.commitId)} className="text-accent">
+        <a href={projectHref(path, "files", commitRev(commit.commitId))} className="text-accent">
           Browse files
         </a>
       </div>
-      {diff.files.length < diff.changed && (
+      {diff.truncated ? (
         <p className="text-caption text-muted-foreground">
-          Showing the first {diff.files.length} changed files.
+          This diff took too long to finish, so it stops after {diff.changed} changed paths.
         </p>
+      ) : (
+        diff.files.length < diff.changed && (
+          <p className="text-caption text-muted-foreground">
+            Showing the first {diff.files.length} changed files.
+          </p>
+        )
       )}
       {diff.files.length === 0 ? (
         <Empty className="border border-dashed border-border bg-card">
@@ -185,15 +191,16 @@ async function CommitDiff({ path, rev }: { path: string; rev: string }) {
 }
 
 /**
- * A changed file for `DiffView`. A patch too large to send shows as a file without hunks; a
- * conflicted file with its conflict's regions renders ConflictView instead of its patch.
+ * A changed file for `DiffView`. A patch too large to send, or a side too large to read, shows as
+ * a file without hunks; a conflicted file with its conflict's regions renders ConflictView
+ * instead of its patch.
  */
 function diffFile(file: DiffFile, changeId: string) {
   return {
     path: file.path,
     status: file.binary ? ("binary" as const) : file.change,
     patch: file.patch ?? undefined,
-    meta: file.patchTooLarge ? "Too large to show" : file.conflicted ? "Conflicted" : undefined,
+    meta: file.patchTooLarge || file.tooLarge ? "Too large to show" : file.conflicted ? "Conflicted" : undefined,
     changeId,
     conflict: file.conflict ? toConflictFile(file.conflict) : undefined,
   };
