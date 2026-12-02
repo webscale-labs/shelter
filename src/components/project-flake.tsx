@@ -315,7 +315,7 @@ function Attrs({ title, attrs }: { title: string; attrs: NixAttr[] }) {
           {attrs.map((attr) => (
             <TableRow key={attr.name}>
               <TableCell className="w-0 align-top font-mono">{attr.name}</TableCell>
-              <TableCell className="whitespace-normal">
+              <TableCell className="align-top whitespace-normal">
                 <Value value={attr.value} />
               </TableCell>
             </TableRow>
