@@ -151,7 +151,7 @@ fn response_json(
 }
 
 async fn run_step(app: &Router, step: &Value, saved: &mut HashMap<String, String>) -> Result<(), String> {
-    let project = format!("/api/v1/projects/{PROJECT_PATH}");
+    let project = format!("/api/shelter/v1/projects/{PROJECT_PATH}");
     let expect = &step["expect"];
     match step["op"].as_str().ok_or("step without op")? {
         "upload" => {
@@ -268,7 +268,7 @@ pub async fn run_case(case: &Value) -> Result<(), String> {
         }),
         ..Default::default()
     };
-    let (status, body, _) = call(&app, "POST", &format!("/api/v1/projects/{PROJECT_PATH}"), create.encode_to_vec()).await;
+    let (status, body, _) = call(&app, "POST", &format!("/api/shelter/v1/projects/{PROJECT_PATH}"), create.encode_to_vec()).await;
     if status != 201 {
         return Err(format!("creating the project failed: {status} {body:?}"));
     }

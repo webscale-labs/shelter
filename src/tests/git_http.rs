@@ -112,7 +112,7 @@ async fn create_project(app: &Router, path: &str, default_bookmark: &str) -> pb:
     };
     let (status, body) = api_post(
         app,
-        &format!("/api/v1/projects/{path}"),
+        &format!("/api/shelter/v1/projects/{path}"),
         req.encode_to_vec(),
     )
     .await;
@@ -137,7 +137,7 @@ async fn push_inline(
     };
     let (status, body) = api_post(
         app,
-        &format!("/api/v1/projects/{path}/-/push"),
+        &format!("/api/shelter/v1/projects/{path}/-/push"),
         req.encode_to_vec(),
     )
     .await;
@@ -267,12 +267,12 @@ async fn git_http_status_codes_and_api_isolation() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
-    // Shelter API routes remain untouched and return protobuf errors.
+    // Shelter protocol routes remain untouched and return protobuf errors.
     let resp = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v1/info/refs?service=git-upload-pack")
+                .uri("/api/shelter/v1/info/refs?service=git-upload-pack")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -280,6 +280,20 @@ async fn git_http_status_codes_and_api_isolation() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     assert_eq!(resp.headers()["content-type"], "application/x-protobuf");
+
+    // The rest of `/api/` is not the protocol's: no protobuf error body there.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/info")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(!resp.headers().contains_key("shelter-error-code"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -481,7 +495,7 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
     assert!(!push_out.status.success(), "git push unexpectedly succeeded");
     let (_, info_body) = {
         let req = Request::builder()
-            .uri("/api/v1/projects/acme/tools/demo")
+            .uri("/api/shelter/v1/projects/acme/tools/demo")
             .body(Body::empty())
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();

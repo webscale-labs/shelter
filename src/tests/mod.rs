@@ -1,9 +1,9 @@
 //! Tests of the protocol endpoints against a temporary store: a SQLite database and an asset
 //! directory in a temporary directory.
 //!
-//! The tests drive [`router`]: the routes of `src/routes/api/v1` and `src/routes/healthz` on a
-//! plain Axum router with the API layer of `main.rs`, so they run without the Bun artifact that
-//! the Treat application needs to start.
+//! The tests drive [`router`]: the routes of `src/routes/api/shelter/v1` and `src/routes/healthz`
+//! on a plain Axum router with the API layer of `main.rs`, so they run without the Bun artifact
+//! that the Treat application needs to start.
 
 mod api;
 mod auth;
@@ -176,11 +176,11 @@ fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route(
-            "/api/v1/info",
+            "/api/shelter/v1/info",
             get(|State(state): State<AppState>| async move { info(&state.registry) }),
         )
         .route(
-            "/api/v1/projects",
+            "/api/shelter/v1/projects",
             get(
                 |State(state): State<AppState>, Query(query): Query<QueryPairs>| async move {
                     list_projects(&state.registry, &query).await
@@ -188,7 +188,7 @@ fn router(state: AppState) -> Router {
             ),
         )
         .route(
-            "/api/v1/projects/{*rest}",
+            "/api/shelter/v1/projects/{*rest}",
             get(
                 |State(state): State<AppState>,
                  Path(rest): Path<String>,

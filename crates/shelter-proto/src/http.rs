@@ -1,7 +1,13 @@
 //! HTTP-level constants and URL helpers shared by client and server.
 
-/// Prefix of every API endpoint. The API version lives only in this path.
-pub const API_PREFIX: &str = "/api/v1";
+/// Root of the protocol's API paths. Each protocol version lives below it
+/// (`/api/shelter/v{N}`); the rest of `/api/` belongs to the server's other
+/// APIs.
+pub const API_ROOT: &str = "/api/shelter";
+
+/// Prefix of every API endpoint of this protocol version. The API version
+/// lives only in this path.
+pub const API_PREFIX: &str = "/api/shelter/v1";
 
 /// Protobuf-encoded request/response bodies, including `Error` bodies.
 pub const CONTENT_TYPE_PROTOBUF: &str = "application/x-protobuf";
@@ -32,7 +38,7 @@ pub const MIN_PROJECT_PATH_SEGMENTS: usize = 2;
 pub const MAX_PROJECT_PATH_SEGMENTS: usize = 8;
 
 /// Separates a project path from the endpoint below it in API URLs
-/// (`/api/v1/projects/{path}/-/{endpoint}`).
+/// (`/api/shelter/v1/projects/{path}/-/{endpoint}`).
 pub const ENDPOINT_SEPARATOR: &str = "/-/";
 
 /// Validates one segment of a project path.
@@ -65,7 +71,7 @@ pub fn is_valid_project_path(path: &str) -> bool {
 }
 
 /// Builds the URL of a project endpoint:
-/// `{server}/api/v1/projects/{path}`, followed by `/-/{endpoint}` when
+/// `{server}/api/shelter/v1/projects/{path}`, followed by `/-/{endpoint}` when
 /// `endpoint` is non-empty. A trailing slash on `server` is ignored.
 pub fn project_api_url(server: &str, project_path: &str, endpoint: &str) -> String {
     let server = server.trim_end_matches('/');
@@ -147,15 +153,15 @@ mod tests {
     fn project_urls() {
         assert_eq!(
             project_api_url("https://host/prefix", "alice/project", ""),
-            "https://host/prefix/api/v1/projects/alice/project"
+            "https://host/prefix/api/shelter/v1/projects/alice/project"
         );
         assert_eq!(
             project_api_url("https://host/", "org/team/project", "view"),
-            "https://host/api/v1/projects/org/team/project/-/view"
+            "https://host/api/shelter/v1/projects/org/team/project/-/view"
         );
         assert_eq!(
             project_api_url("http://h:8080", "a/b", "objects/tree/00"),
-            "http://h:8080/api/v1/projects/a/b/-/objects/tree/00"
+            "http://h:8080/api/shelter/v1/projects/a/b/-/objects/tree/00"
         );
     }
 

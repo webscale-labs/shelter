@@ -8,7 +8,7 @@ Status: planned, nothing implemented. This document is the plan for the read sid
 | --- | --- |
 | jj semantics | The server depends on `jj-lib` (`=0.44.0`, the CLI's pin). Diffs, tree merges, conflict materialization, revsets, change-ID resolution, and rebases come from jj itself, not from ports. The proposal design needs `jj-lib` too. |
 | Flake data | F1 only: a static read of `flake.lock` and the literal parts of `flake.nix`. Evaluation (F2) waits for the planned sandbox. |
-| HTTP surface | A new REST prefix `/api/rest/v1`, outside the protocol. `/api/v1` stays the protocol's and is unchanged. |
+| HTTP surface | The protocol moves from `/api/v1` to `/api/shelter/v1`, and the JSON REST API takes `/api/v1`. The protocol and the REST API version separately. |
 | Reads at an older operation | Supported by the internal API (`at_op`). They are not exposed through RPCs, REST, or the UI yet. |
 | Rename detection | Later. Until then a move shows as a deletion plus an addition. |
 
@@ -121,20 +121,30 @@ Constants in `Limits::default()`, not new server options: files per diff, patch 
 ## HTTP surface
 
 - **Treat RPCs** (`src/server/project_reads.rs`), for the web UI, through `SignedIn` like the existing RPCs: `project_refs`, `resolve_rev`, `project_log`, `commit_detail`, `tree_listing`, `file_content`, `commit_diff`, `compare`, `commit_conflicts`, `conflict_file`, `flake_info`. Commit IDs travel as hex, change IDs as jj's reverse hex, each with its shortest unique prefix length. The DTOs use `#[treat::schema]` and follow `DiffFileData`, `ConflictFile`, `Region`, and `Term`; the pages map them onto the components' types.
-- **REST** under `/api/rest/v1`, as native method files in `src/routes/api/rest/v1/`, JSON, for agents, scripts, and other integrations:
-  - `/api/rest/v1/projects/{path}/-/{resource}`, split at the first `/-/` like the protocol's routes. Resources mirror the RPCs (`refs`, `revisions/{rev}`, `log`, `tree/{rev}/{dir…}`, `files/{rev}/{file…}`, `diff/{rev}`, `compare/{from}...{to}`, `conflicts/{rev}`, `flake/{rev}`).
+- **REST** under `/api/v1`, as native method files in `src/routes/api/v1/`, JSON, for agents, scripts, and other integrations:
+  - `/api/v1/projects/{path}/-/{resource}`, split at the first `/-/` like the protocol's routes. Resources mirror the RPCs (`refs`, `revisions/{rev}`, `log`, `tree/{rev}/{dir…}`, `files/{rev}/{file…}`, `diff/{rev}`, `compare/{from}...{to}`, `conflicts/{rev}`, `flake/{rev}`).
   - `raw/{rev}/{file…}` returns the bytes, with `Content-Type` sniffed safely (never HTML), and `Cache-Control: immutable` when `rev` is a full commit ID. The web UI uses it for images and downloads.
-  - `/api/` is already a reserved prefix in `git_http::is_reserved_prefix`, so no project path can collide. The protocol specification defines only `/api/v1` ("All API paths start with `/api/v1`"), so `/api/rest/v1` needs no protocol change and has its own version.
-  - Errors use one JSON body (`{ "code", "message" }`), separate from the protocol's protobuf `Error` and its `protobuf_errors` layer.
+  - Errors use one JSON body (`{ "code", "message" }`). The protocol's protobuf `Error` and its `protobuf_errors` layer cover only `/api/shelter/`.
   - Access goes through one `authorize_read(caller, project)` shared with the RPCs. Callers are `SignedIn` sessions or `ApiCaller` tokens. Private projects later change only that function.
 - No RPC or REST endpoint takes `at_op`.
+
+## Protocol prefix move
+
+The protocol is a special-purpose sync interface; the general JSON API belongs at the conventional `/api/v1`. The protocol moves to `/api/shelter/v1`, named like its protobuf package `shelter.v1`:
+
+- `/api/` stays the only reserved prefix (`git_http::is_reserved_prefix`), so no new top-level owner name is taken.
+- Protocol version 2 would be `/api/shelter/v2` and REST version 2 `/api/v2`, independently.
+- `shelter_proto::http::API_PREFIX` is the one constant the CLI and the URL helpers use. The server's protocol routes move from `src/routes/api/v1/` to `src/routes/api/shelter/v1/`, and `protobuf_errors` narrows from `/api` to `/api/shelter/`.
+- Stored CLI credentials keep working: `credentials::select` matches entries by server root, which covers any API prefix.
+- There is no overlap period: a server serving the protocol at both prefixes would keep REST off `/api/v1`. The move is one breaking change of the protocol across this repository and `shelter-protocol` (specification §5 and the API prefix row of its summary table, the discovery probe `GET {root}/api/shelter/v1/info`, the credential lookup rule, its reference server, CLI, and conformance notes). Clients and servers from before the move do not interoperate with ones after it.
 
 ## Milestones
 
 | # | Scope | Depends on |
 | --- | --- | --- |
+| P | Protocol prefix move to `/api/shelter/v1` in this repository and `shelter-protocol` | — |
 | M0 | `jj-lib` server dependency; Git encoders in `shelter_proto::git`; `ShelterBackend`; per-project jj repo with operation mirroring and `at_op`; `Snapshot::resolve`, `evaluate`, `commit`, `refs` | — |
-| M1 | `/api/rest/v1` scaffolding, its error body, and `authorize_read`; RPCs and REST for refs, revisions, log, and commit detail | M0 |
+| M1 | `/api/v1` REST scaffolding, its error body, and `authorize_read`; RPCs and REST for refs, revisions, log, and commit detail | P, M0 |
 | M2 | Files: `tree`, `read_file`, `raw`, README on the overview page | M1 |
 | M3 | Diffs: `commit_diff`, `compare`, stats, unified patches | M2 |
 | M4 | Conflicts: conflicted paths, structured regions, `conflicted_commits` for the merge checks, conflicted refs | M3 |
@@ -156,6 +166,6 @@ Constants in `Limits::default()`, not new server options: files per diff, patch 
 
 ## Documentation to update when implemented
 
-- `README.md`: the application files (`src/server/repo/`, `src/routes/api/rest/`), the `<data>/jj` cache in Storage, and the REST prefix.
+- `README.md`: the application files (`src/server/repo/`, the REST routes in `src/routes/api/v1/`), the `<data>/jj` cache in Storage, and both API prefixes.
 - `crates/shelter-proto/src/lib.rs`: its reason for avoiding `jj-lib` ("so that the server does not need to track jj's library API") no longer holds. The crate stays independent for the protocol's sake.
 - `Cargo.toml`: move `jj-lib` out of the "CLI-only" group.

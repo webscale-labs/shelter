@@ -20,7 +20,7 @@ use super::TestStore;
 use crate::server::project::Limits;
 use crate::server::storage::ProjectId;
 
-const PROJECT: &str = "/api/v1/projects/alice/demo";
+const PROJECT: &str = "/api/shelter/v1/projects/alice/demo";
 const ROOT: [u8; 20] = [0; 20];
 
 async fn app(store: &TestStore) -> Router {
@@ -756,7 +756,7 @@ async fn nested_project_paths_and_pagination() {
         "bob/x",
     ];
     for path in paths.iter().rev() {
-        let info = create_project(&app, &format!("/api/v1/projects/{path}")).await;
+        let info = create_project(&app, &format!("/api/shelter/v1/projects/{path}")).await;
         assert_eq!(info.path, *path);
     }
 
@@ -765,7 +765,7 @@ async fn nested_project_paths_and_pagination() {
     let file = objects.file(b"nested\n", None);
     let tree = objects.tree(vec![("f", file)]);
     let commit = objects.commit(1, &ROOT, tree, "nested");
-    let nested = "/api/v1/projects/alice/group/c/d";
+    let nested = "/api/shelter/v1/projects/alice/group/c/d";
     let pack = upload_to(&app, nested, objects.finish(), &[]).await;
     let request = pb::PushRequest {
         packs: vec![pack.pack_id],
@@ -780,7 +780,7 @@ async fn nested_project_paths_and_pagination() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (_, body) = call(&app, "GET", "/api/v1/projects/alice/group/c/-/view", vec![]).await;
+    let (_, body) = call(&app, "GET", "/api/shelter/v1/projects/alice/group/c/-/view", vec![]).await;
     assert!(pb::View::decode(body).unwrap().bookmarks.is_empty());
     let (_, body) = call(&app, "GET", &format!("{nested}/-/view"), vec![]).await;
     assert_eq!(pb::View::decode(body).unwrap().bookmarks.len(), 1);
@@ -792,7 +792,7 @@ async fn nested_project_paths_and_pagination() {
         let (status, body) = call(
             &app,
             "GET",
-            &format!("/api/v1/projects?limit=2&after={after}"),
+            &format!("/api/shelter/v1/projects?limit=2&after={after}"),
             vec![],
         )
         .await;
@@ -807,7 +807,7 @@ async fn nested_project_paths_and_pagination() {
     }
     assert_eq!(listed, paths);
 
-    let (_, body) = call(&app, "GET", "/api/v1/projects?prefix=alice/group/", vec![]).await;
+    let (_, body) = call(&app, "GET", "/api/shelter/v1/projects?prefix=alice/group/", vec![]).await;
     let page = pb::ProjectList::decode(body).unwrap();
     let names: Vec<&str> = page.projects.iter().map(|project| project.path.as_str()).collect();
     assert_eq!(names, ["alice/group/c", "alice/group/c/d"]);
@@ -815,7 +815,7 @@ async fn nested_project_paths_and_pagination() {
 
     for bad in ["alice", "alice/.hidden", "alice/-", "a/b/c/d/e/f/g/h/i"] {
         let (status, error) =
-            call_err(&app, "GET", &format!("/api/v1/projects/{bad}"), vec![]).await;
+            call_err(&app, "GET", &format!("/api/shelter/v1/projects/{bad}"), vec![]).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
         assert_eq!(error.code, "bad_project_path");
     }
@@ -1008,10 +1008,10 @@ async fn errors_are_protobuf() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(error.code, "project_not_found");
     let (status, error) =
-        call_err(&app, "GET", "/api/v1/projects/alice/bad.git", vec![]).await;
+        call_err(&app, "GET", "/api/shelter/v1/projects/alice/bad.git", vec![]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error.code, "bad_project_path");
-    let (status, error) = call_err(&app, "GET", "/api/v0/info", vec![]).await;
+    let (status, error) = call_err(&app, "GET", "/api/shelter/v0/info", vec![]).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(error.code, "not_found");
     let (status, error) = call_err(&app, "PUT", PROJECT, vec![]).await;
@@ -1035,7 +1035,7 @@ async fn errors_are_protobuf() {
     assert_eq!(error.code, "bad_kind");
 
     // Server info.
-    let (status, body) = call(&app, "GET", "/api/v1/info", vec![]).await;
+    let (status, body) = call(&app, "GET", "/api/shelter/v1/info", vec![]).await;
     assert_eq!(status, StatusCode::OK);
     let info = pb::ServerInfo::decode(body).unwrap();
     assert_eq!(info.api_versions, [1]);
@@ -1056,7 +1056,7 @@ async fn browsers_get_protobuf_bodies_as_json_text() {
             .unwrap()
     };
 
-    let response = app.clone().oneshot(browser("/api/v1/info")).await.unwrap();
+    let response = app.clone().oneshot(browser("/api/shelter/v1/info")).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
     assert_eq!(response.headers()["vary"], "accept");
@@ -1067,7 +1067,7 @@ async fn browsers_get_protobuf_bodies_as_json_text() {
 
     let response = app
         .clone()
-        .oneshot(browser("/api/v1/projects/nobody/nothing"))
+        .oneshot(browser("/api/shelter/v1/projects/nobody/nothing"))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -1078,7 +1078,7 @@ async fn browsers_get_protobuf_bodies_as_json_text() {
     assert_eq!(error["code"], "project_not_found");
 
     // Other clients still get protobuf.
-    let (status, body) = call(&app, "GET", "/api/v1/info", vec![]).await;
+    let (status, body) = call(&app, "GET", "/api/shelter/v1/info", vec![]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(pb::ServerInfo::decode(body).unwrap().api_versions, [1]);
 }
@@ -1475,7 +1475,7 @@ async fn clones_redirect_to_immutable_snapshots_and_listing_is_cheap() {
     let state = store.state(Limits::default()).await;
     let registry = state.registry.clone();
     let fresh = super::router(state);
-    let (status, body) = call(&fresh, "GET", "/api/v1/projects", vec![]).await;
+    let (status, body) = call(&fresh, "GET", "/api/shelter/v1/projects", vec![]).await;
     assert_eq!(status, StatusCode::OK);
     let list = pb::ProjectList::decode(body).unwrap();
     assert_eq!(list.projects.len(), 1);

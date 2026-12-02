@@ -30,7 +30,7 @@ use crate::server::storage::SUPERSEDED_GRACE;
 use crate::server::storage::UPLOAD_GRACE;
 use crate::server::storage::now_millis;
 
-const PROJECT: &str = "/api/v1/projects/alice/demo";
+const PROJECT: &str = "/api/shelter/v1/projects/alice/demo";
 const SECRET: &[u8] = b"SECRET-TOKEN hunter2\n";
 
 /// One server process on `store`.

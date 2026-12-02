@@ -296,17 +296,17 @@ fn start_mock_shelter_server() -> MockServer {
             let path = parts.next().unwrap_or("");
 
             let (status, ct, body): (&str, &str, &[u8]) = match (method, path) {
-                ("GET", "/api/v1/info") => ("200 OK", "application/x-protobuf", &server_info),
-                ("GET", "/api/v1/projects/alice/demo") => {
+                ("GET", "/api/shelter/v1/info") => ("200 OK", "application/x-protobuf", &server_info),
+                ("GET", "/api/shelter/v1/projects/alice/demo") => {
                     ("200 OK", "application/x-protobuf", &demo_info)
                 }
-                ("GET", "/api/v1/projects/alice/broken") => {
+                ("GET", "/api/shelter/v1/projects/alice/broken") => {
                     ("200 OK", "application/x-protobuf", &broken_info)
                 }
-                ("POST", "/api/v1/projects/alice/demo/-/fetch") => {
+                ("POST", "/api/shelter/v1/projects/alice/demo/-/fetch") => {
                     ("200 OK", "application/x-shelter-fetch", &empty_fetch)
                 }
-                ("POST", "/api/v1/projects/alice/broken/-/fetch") => {
+                ("POST", "/api/shelter/v1/projects/alice/broken/-/fetch") => {
                     ("500 Internal Server Error", "text/plain", b"boom")
                 }
                 _ => ("404 Not Found", "text/plain", b"not found"),

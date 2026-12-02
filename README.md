@@ -19,7 +19,7 @@ npm run setup -- /absolute/path/to/treat-rewrite
 npm run dev
 ```
 
-Open http://127.0.0.1:3000 for the home page; the API is under `/api/v1` at the same address. Ctrl-C stops development. To choose another port:
+Open http://127.0.0.1:3000 for the home page; the Shelter protocol is under `/api/shelter/v1` at the same address, and `/api/v1` is reserved for the JSON REST API. Ctrl-C stops development. To choose another port:
 
 ```sh
 npm run dev -- --address 127.0.0.1:3100
@@ -130,7 +130,7 @@ Shallow clones and fetches (`--depth`, `--unshallow`) work; `--shallow-since`, `
 ## Application files
 
 - `src/main.rs`: application state, command line, trusted local runtime loading, and HTTP serving with the API layer.
-- `src/routes/api/v1`: native method files of the protocol endpoints. `projects/[...rest]` takes every `/api/v1/projects/{path}[/-/{endpoint}]` request: `GET`/`POST` for the project and its endpoints, `PATCH` to update or move a project, `DELETE` to delete it.
+- `src/routes/api/shelter/v1`: native method files of the protocol endpoints. `projects/[...rest]` takes every `/api/shelter/v1/projects/{path}[/-/{endpoint}]` request: `GET`/`POST` for the project and its endpoints, `PATCH` to update or move a project, `DELETE` to delete it.
 - `src/routes/healthz/get.rs`: liveness probe.
 - `src/routes/page.tsx`, `layout.tsx`, `layout.css`, `not-found.tsx`: the home page, which shows the server facts through `$/overview` and the projects through `$/projects`, the document, and the 404 page. The root layout wraps every page except a project page in the site shell; `not-found.tsx` brings the site shell itself for a path that names no project.
 - `src/routes/[...rest]`: the project pages, `/{path}` (the overview) and `/{path}/-/{section}[/…]`. The layout reads the header through `$/projects` (`projectHeader`) and wraps the sections in the project shell, so the shell stays mounted while the section changes. A project URL that names no section gets `[...rest]/not-found.tsx` inside the project shell. Keep `loading.tsx` out of `src/routes`: a loading boundary there remounts this layout on each section change.

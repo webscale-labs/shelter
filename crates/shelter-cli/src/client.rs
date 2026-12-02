@@ -247,7 +247,7 @@ impl Client {
     }
 
     /// Finds the server root and project path of a project URL by probing
-    /// `{root}/api/v1/info` for every possible split.
+    /// `{root}/api/shelter/v1/info` for every possible split.
     pub async fn discover(url: &str) -> anyhow::Result<(Self, pb::ServerInfo)> {
         let candidates = discovery_candidates(url)?;
         let mut unsupported = None;

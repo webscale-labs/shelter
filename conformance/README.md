@@ -178,7 +178,7 @@ must hold, setup steps included.
 
 Steps (`op`):
 
-* `upload`: `POST /api/v1/projects/alice/demo/-/packs` with body `pack`
+* `upload`: `POST /api/shelter/v1/projects/alice/demo/-/packs` with body `pack`
   (hex) and one `?base=` per entry of `bases`. `save_as` names the returned
   `pack_id` for later steps. On success `expect` holds `status: 200`,
   `pack_id_empty` (whether `pack_id` is `""`), `objects_received`,

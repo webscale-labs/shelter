@@ -284,18 +284,18 @@ mod tests {
     fn longest_prefix_wins() {
         let file = file(FILE);
         assert_eq!(
-            select(&file, None, "https://host/prefix/api/v1/projects/a/b").unwrap(),
+            select(&file, None, "https://host/prefix/api/shelter/v1/projects/a/b").unwrap(),
             Some(Credential::Basic {
                 username: "alice".into(),
                 password: "secret".into()
             })
         );
         assert_eq!(
-            select(&file, None, "https://host/api/v1/info").unwrap(),
+            select(&file, None, "https://host/api/shelter/v1/info").unwrap(),
             Some(Credential::Bearer("root".into()))
         );
         assert_eq!(
-            select(&file, None, "https://host/prefixed/api/v1/info").unwrap(),
+            select(&file, None, "https://host/prefixed/api/shelter/v1/info").unwrap(),
             Some(Credential::Bearer("root".into()))
         );
     }
@@ -304,7 +304,7 @@ mod tests {
     fn prefix_respects_boundaries() {
         let file = file(FILE);
         assert_eq!(
-            select(&file, None, "https://hostile.example/api/v1/info").unwrap(),
+            select(&file, None, "https://hostile.example/api/shelter/v1/info").unwrap(),
             None
         );
         assert_eq!(
@@ -321,11 +321,11 @@ mod tests {
     fn env_token_overrides_file() {
         let file = file(FILE);
         assert_eq!(
-            select(&file, Some("env".into()), "https://host/prefix/api/v1/info").unwrap(),
+            select(&file, Some("env".into()), "https://host/prefix/api/shelter/v1/info").unwrap(),
             Some(Credential::Bearer("env".into()))
         );
         assert_eq!(
-            select(&file, Some(String::new()), "https://host/api/v1/info").unwrap(),
+            select(&file, Some(String::new()), "https://host/api/shelter/v1/info").unwrap(),
             Some(Credential::Bearer("root".into()))
         );
     }

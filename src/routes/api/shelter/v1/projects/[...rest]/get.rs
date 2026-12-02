@@ -10,7 +10,7 @@ use crate::server::api;
 use crate::server::api::QueryPairs;
 use crate::server::error::ApiResult;
 
-/// `GET /api/v1/projects/{path}[/-/{endpoint}]`: project info, the view, the operation log,
+/// `GET /api/shelter/v1/projects/{path}[/-/{endpoint}]`: project info, the view, the operation log,
 /// objects, and clone snapshots.
 pub async fn handler(
     State(state): State<Arc<AppState>>,

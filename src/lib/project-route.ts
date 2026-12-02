@@ -3,7 +3,7 @@ import { href } from "$routes";
 /**
  * The sections of a project page. A project lives at `/{path}`, which is its overview, and each
  * other section at `/{path}/-/{section}[/…]`. Project paths have a variable number of segments,
- * so the `-` segment ends the path, as in the `/api/v1/projects/{path}/-/{endpoint}` routes.
+ * so the `-` segment ends the path, as in the `/api/shelter/v1/projects/{path}/-/{endpoint}` routes.
  */
 export const PROJECT_SECTIONS = [
   "overview",

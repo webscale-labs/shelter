@@ -30,9 +30,9 @@ Shelter authenticates web users with `treat-auth` using **GitHub OAuth2** (`Prov
 | `SignedIn` | Yes | Requires a valid full `treat-auth` session. Redirects page/form requests to `/sign-in`; returns `401` on native handlers. |
 | `Admin` | Yes | Requires `SignedIn` **and** `user.is_admin == true`, else `403 refused`. |
 | `Visitor` | No | Wraps `MaybeSignedIn`; never rejects (used on `/sign-in` to redirect already signed-in visitors to `/`). |
-| `ApiCaller` | Yes | Wraps `Caller` (cookie session **or** bearer API token) for upcoming `shelter-cli` auth on `/api/v1/*`. |
+| `ApiCaller` | Yes | Wraps `Caller` (cookie session **or** bearer API token) for upcoming `shelter-cli` auth on `/api/shelter/v1/*`. |
 
-All protected web RPCs (`overview`, `all_projects`, `current_user`, etc.) take `Extract<SignedIn>` or `Extract<Admin>` directly (per Treat DR-20). `/healthz`, `/sign-in`, `/sign-in/github/callback`, `/api/v1/*`, and Git HTTP routes remain accessible without a browser session until CLI token auth is wired up.
+All protected web RPCs (`overview`, `all_projects`, `current_user`, etc.) take `Extract<SignedIn>` or `Extract<Admin>` directly (per Treat DR-20). `/healthz`, `/sign-in`, `/sign-in/github/callback`, `/api/shelter/v1/*`, and Git HTTP routes remain accessible without a browser session until CLI token auth is wired up.
 
 ## App Shell
 

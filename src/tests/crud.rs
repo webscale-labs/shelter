@@ -1,4 +1,4 @@
-//! Editing, moving and deleting projects (`PATCH` and `DELETE /api/v1/projects/{path}`).
+//! Editing, moving and deleting projects (`PATCH` and `DELETE /api/shelter/v1/projects/{path}`).
 
 use bytes::Bytes;
 use prost::Message as _;
@@ -19,7 +19,7 @@ use crate::server::push;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
 
-const API: &str = "/api/v1/projects";
+const API: &str = "/api/shelter/v1/projects";
 
 fn uri(path: &str) -> String {
     format!("{API}/{path}")

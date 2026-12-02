@@ -102,7 +102,7 @@ async fn the_table_follows_edits_moves_and_deletes_and_reconciles_at_start() {
     push(&app, pack, None, &commit).await;
     let patch = |path: &str, request: pb::UpdateProjectRequest| {
         let app = app.clone();
-        let uri = format!("/api/v1/projects/{path}");
+        let uri = format!("/api/shelter/v1/projects/{path}");
         async move {
             let (status, body) = call(&app, "PATCH", &uri, request.encode_to_vec()).await;
             assert_eq!(status, StatusCode::OK, "{body:?}");
@@ -139,7 +139,7 @@ async fn the_table_follows_edits_moves_and_deletes_and_reconciles_at_start() {
             .is_some()
     );
 
-    let (status, _) = call(&app, "DELETE", "/api/v1/projects/carol/moved", vec![]).await;
+    let (status, _) = call(&app, "DELETE", "/api/shelter/v1/projects/carol/moved", vec![]).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(full_rows(&state).await.is_empty());
 

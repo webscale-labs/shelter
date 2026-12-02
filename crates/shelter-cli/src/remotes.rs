@@ -73,7 +73,7 @@ pub struct RemotesFile {
 pub struct RemoteEntry {
     /// User-facing project URL (never contains credentials).
     pub url: String,
-    /// Discovered server root; the API lives at `{server}/api/v1`.
+    /// Discovered server root; the API lives at `{server}/api/shelter/v1`.
     pub server: String,
     /// Project path on the server.
     pub path: String,

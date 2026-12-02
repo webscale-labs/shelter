@@ -52,10 +52,10 @@ export default async function Home() {
               <div className="flex items-center justify-between gap-2">
                 <span className="text-muted-foreground">Protocol</span>
                 <a
-                  href="/api/v1/info"
+                  href="/api/shelter/v1/info"
                   className="font-mono text-accent underline decoration-accent/40 underline-offset-4 hover:decoration-accent"
                 >
-                  /api/v1/info
+                  /api/shelter/v1/info
                 </a>
               </div>
               <p className="truncate pt-1 font-mono text-[11px] text-muted-foreground" title={store}>

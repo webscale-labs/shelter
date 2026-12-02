@@ -1,11 +1,12 @@
 //! The HTTP layer of the Shelter protocol (specification §4–5). The native method files under
-//! `src/routes/api/v1` hand their requests to these functions, and [`protobuf_errors`] gives every
-//! API error response its protobuf body and shows protobuf responses to browsers as JSON text.
+//! `src/routes/api/shelter/v1` hand their requests to these functions, and [`protobuf_errors`]
+//! gives every protocol error response its protobuf body and shows protobuf responses to
+//! browsers as JSON text.
 //!
 //! Project paths have a variable number of segments, so every project endpoint is served by the
-//! catch-all route `/api/v1/projects/[...rest]`, which splits its path at the first `/-/`:
-//! `/api/v1/projects/{path}` is the project itself and `/api/v1/projects/{path}/-/{endpoint}` its
-//! endpoints.
+//! catch-all route `/api/shelter/v1/projects/[...rest]`, which splits its path at the first
+//! `/-/`: `/api/shelter/v1/projects/{path}` is the project itself and
+//! `/api/shelter/v1/projects/{path}/-/{endpoint}` its endpoints.
 
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -19,6 +20,7 @@ use prost_reflect::SerializeOptions;
 use shelter_proto::ObjectKind;
 use shelter_proto::PROTOCOL_VERSION;
 use shelter_proto::http::API_PREFIX;
+use shelter_proto::http::API_ROOT;
 use shelter_proto::http::CAPABILITY_ABORT_RECORD;
 use shelter_proto::http::CONTENT_TYPE_OBJECT;
 use shelter_proto::http::CONTENT_TYPE_PROTOBUF;
@@ -97,10 +99,10 @@ fn decode<T: Message + Default>(body: Bytes) -> ApiResult<T> {
 /// The query parameters of a request, in order. `?base=` of a pack upload repeats.
 pub type QueryPairs = Vec<(String, String)>;
 
-/// The application layer of the API: gives every error response under `/api` the protobuf
-/// `Error` body and the `shelter-error-code` header that the specification requires (§4.5),
-/// also the responses produced outside the handlers (paths without a route, unknown methods,
-/// query rejections).
+/// The application layer of the protocol: gives every error response under `/api/shelter` the
+/// protobuf `Error` body and the `shelter-error-code` header that the specification requires
+/// (§4.5), also the responses produced outside the handlers (paths without a route, unknown
+/// methods, query rejections). The rest of `/api/` is not the protocol's and passes unchanged.
 ///
 /// Treat answers a path with an empty segment, such as a trailing slash, with a redirect or no
 /// route. The protocol makes such a project path invalid (§4.7), so this layer answers it first:
@@ -111,7 +113,10 @@ pub type QueryPairs = Vec<(String, String)>;
 /// `text/html` gets each protobuf body, errors included, as pretty-printed JSON in `text/plain`.
 pub async fn protobuf_errors(request: Request, next: Next) -> Response {
     let path = request.uri().path();
-    if path != "/api" && !path.starts_with("/api/") {
+    let in_protocol = path
+        .strip_prefix(API_ROOT)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    if !in_protocol {
         return next.run(request).await;
     }
     let as_text = accepts_html(request.headers());
@@ -225,7 +230,7 @@ async fn with_error_body(response: Response) -> Response {
     ApiError::new(status, code, message).into_response()
 }
 
-/// `GET /api/v1/info` (§5.1).
+/// `GET /api/shelter/v1/info` (§5.1).
 pub fn info(registry: &Registry) -> Proto<pb::ServerInfo> {
     let limits = registry.limits();
     Proto(pb::ServerInfo {
@@ -255,7 +260,7 @@ fn number_param(params: &QueryPairs, name: &str) -> ApiResult<Option<u64>> {
         .transpose()
 }
 
-/// `GET /api/v1/projects?prefix=P&after=A&limit=N` (§5.2).
+/// `GET /api/shelter/v1/projects?prefix=P&after=A&limit=N` (§5.2).
 pub async fn list_projects(
     registry: &Registry,
     params: &QueryPairs,
@@ -302,7 +307,8 @@ fn no_endpoint(method: &Method, endpoint: &str) -> ApiError {
     }
 }
 
-/// `GET /api/v1/projects/{rest}`, where `rest` is the decoded path after `/api/v1/projects/`.
+/// `GET /api/shelter/v1/projects/{rest}`, where `rest` is the decoded path after
+/// `/api/shelter/v1/projects/`.
 pub async fn project_get(
     registry: &Registry,
     rest: &str,
@@ -333,7 +339,8 @@ pub async fn project_get(
     }
 }
 
-/// `POST /api/v1/projects/{rest}`, where `rest` is the decoded path after `/api/v1/projects/`.
+/// `POST /api/shelter/v1/projects/{rest}`, where `rest` is the decoded path after
+/// `/api/shelter/v1/projects/`.
 /// The endpoint name is checked before the body is read (§4.7).
 pub async fn project_post(
     state: &AppState,
@@ -399,7 +406,7 @@ pub async fn project_post(
     }
 }
 
-/// `PATCH /api/v1/projects/{rest}`: edits the project, or moves it to another path.
+/// `PATCH /api/shelter/v1/projects/{rest}`: edits the project, or moves it to another path.
 pub async fn project_patch(state: &AppState, rest: &str, body: Body) -> ApiResult<Response> {
     let (key, endpoint) = split_project_path(rest)?;
     if !endpoint.is_empty() {
@@ -417,7 +424,7 @@ pub async fn project_patch(state: &AppState, rest: &str, body: Body) -> ApiResul
     Ok(Proto(info).into_response())
 }
 
-/// `DELETE /api/v1/projects/{rest}[?project_id=HEX]`: deletes the project.
+/// `DELETE /api/shelter/v1/projects/{rest}[?project_id=HEX]`: deletes the project.
 pub async fn project_delete(
     state: &AppState,
     rest: &str,

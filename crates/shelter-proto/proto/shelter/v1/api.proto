@@ -10,7 +10,7 @@ package shelter.v1;
 // Discovery
 // ---------------------------------------------------------------------------
 
-// Response of `GET /api/v1/info`.
+// Response of `GET /api/shelter/v1/info`.
 message ServerInfo {
   // Implementation name and version, e.g. "shelter-server/0.1.0".
   string server_version = 1;
@@ -56,7 +56,7 @@ message Error {
 // Projects
 // ---------------------------------------------------------------------------
 
-// Body of `POST /api/v1/projects/{path}`.
+// Body of `POST /api/shelter/v1/projects/{path}`.
 message CreateProjectRequest {
   ObjectFormat object_format = 1;
   // Bookmark that `clone` checks out. Defaults to "main".
@@ -79,14 +79,14 @@ message ProjectInfo {
   uint64 op_seq = 7;
 }
 
-// Response of `GET /api/v1/projects?prefix=P&after=A&limit=N`, sorted by path.
+// Response of `GET /api/shelter/v1/projects?prefix=P&after=A&limit=N`, sorted by path.
 message ProjectList {
   repeated ProjectInfo projects = 1;
   // Pass as `after` to get the next page; empty when there are no more.
   string next_after = 2;
 }
 
-// Body of `PATCH /api/v1/projects/{path}`; the response is the updated
+// Body of `PATCH /api/shelter/v1/projects/{path}`; the response is the updated
 // `ProjectInfo`. Unset fields keep their value; a request without any set
 // field changes nothing. The object format never changes.
 message UpdateProjectRequest {
@@ -134,7 +134,7 @@ message View {
 // Fetch
 // ---------------------------------------------------------------------------
 
-// Body of `POST /api/v1/projects/{path}/-/fetch`.
+// Body of `POST /api/shelter/v1/projects/{path}/-/fetch`.
 message FetchRequest {
   // Commits the client already has. The client MUST also have every ancestor
   // of these commits and every object reachable from them. Unknown IDs are
@@ -163,7 +163,7 @@ message FetchResponseHeader {
   bool partial = 2;
 }
 
-// Body of `POST /api/v1/projects/{path}/-/has`.
+// Body of `POST /api/shelter/v1/projects/{path}/-/has`.
 message HasRequest {
   repeated bytes commit_ids = 1;
 }
@@ -178,7 +178,7 @@ message HasResponse {
 // Push
 // ---------------------------------------------------------------------------
 
-// Response of `POST /api/v1/projects/{path}/-/packs`.
+// Response of `POST /api/shelter/v1/projects/{path}/-/packs`.
 message PackUploadResponse {
   // SHA-256 (lower-case hex) of the whole file the server stored: the pack
   // and its index. Empty if every object in the upload was already present
@@ -203,7 +203,7 @@ message RefUpdate {
   bool force = 4;
 }
 
-// Body of `POST /api/v1/projects/{path}/-/push`.
+// Body of `POST /api/shelter/v1/projects/{path}/-/push`.
 message PushRequest {
   // Packs previously uploaded with `POST .../-/packs` that this push
   // publishes.
@@ -276,7 +276,7 @@ message OperationSummary {
   repeated string added_packs = 6;
 }
 
-// Response of `GET /api/v1/projects/{path}/-/ops`, newest first.
+// Response of `GET /api/shelter/v1/projects/{path}/-/ops`, newest first.
 message OperationLog {
   repeated OperationSummary operations = 1;
 }

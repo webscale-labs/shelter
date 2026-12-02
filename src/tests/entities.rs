@@ -38,7 +38,7 @@ use crate::server::typeid::{
 async fn patch_project(app: &Router, path: &str, req: pb::UpdateProjectRequest) -> pb::ProjectInfo {
     let request = Request::builder()
         .method("PATCH")
-        .uri(format!("/api/v1/projects/{path}"))
+        .uri(format!("/api/shelter/v1/projects/{path}"))
         .header(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
         .body(Body::from(req.encode_to_vec()))
         .unwrap();
