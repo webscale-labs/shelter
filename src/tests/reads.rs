@@ -1374,6 +1374,29 @@ async fn conflicted_paths_list_and_read_as_conflicts() {
 
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
+    let id = conflicted_commit(&mut objects);
+    fixture.push(objects, &[("main", &id)], &[]).await;
+    let path = Fixture::path();
+
+    let view = reads::browse(&fixture.state, &path, None, "").await.unwrap();
+    assert!(view.commit.conflicted);
+    let entries = view.entries.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!((entries[0].name.as_str(), entries[0].kind), ("a.txt", EntryKind::Conflict));
+    let file = reads::browse(&fixture.state, &path, None, "a.txt")
+        .await
+        .unwrap()
+        .file
+        .unwrap();
+    assert_eq!(file.kind, EntryKind::Conflict);
+    let text = file.text.unwrap();
+    assert!(text.starts_with("<<<<<<<"), "{text}");
+    assert!(text.contains("left") && text.contains("right"), "{text}");
+}
+
+/// A commit whose `a.txt` is a 3-way conflict (`left` and `right` from `base`, with labels), on
+/// a parent with `a.txt` = `base`.
+fn conflicted_commit(objects: &mut Objects) -> Bytes {
     let side1 = objects.tree("a.txt", b"left\n");
     let base = objects.tree("a.txt", b"base\n");
     let side2 = objects.tree("a.txt", b"right\n");
@@ -1401,22 +1424,119 @@ async fn conflicted_paths_list_and_read_as_conflicts() {
             objects.raw(*kind, payload);
         }
     }
-    let id = objects.raw(ObjectKind::Commit, &encoded.payload);
-    fixture.push(objects, &[("main", &id)], &[]).await;
+    objects.raw(ObjectKind::Commit, &encoded.payload)
+}
+
+/// A flat tree of regular files.
+fn files_tree(objects: &mut Objects, files: &[(&str, &[u8])]) -> Bytes {
+    use shelter_proto::pb::tree_entry::Value;
+
+    let entries = files
+        .iter()
+        .map(|(name, content)| pb::TreeEntry {
+            name: (*name).to_owned(),
+            value: Some(Value::File(pb::File {
+                id: objects.raw(ObjectKind::File, content),
+                executable: false,
+            })),
+        })
+        .collect();
+    let payload = git::encode_tree(&pb::Tree { entries }).unwrap();
+    objects.raw(ObjectKind::Tree, &payload)
+}
+
+#[tokio::test]
+async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
+    use crate::server::reads;
+    use crate::server::reads::FileChange;
+
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree_a = files_tree(
+        &mut objects,
+        &[("a.txt", b"one\ntwo\n"), ("bin", b"\0\x01"), ("gone.txt", b"bye\n")],
+    );
+    let tree_b = files_tree(
+        &mut objects,
+        &[("a.txt", b"one\nTWO\n"), ("bin", b"\0\x02"), ("new.txt", b"new")],
+    );
+    let tree_c = files_tree(
+        &mut objects,
+        &[("a.txt", b"one\ntwo\n"), ("bin", b"\0\x01"), ("c.txt", b"c\n"), ("gone.txt", b"bye\n")],
+    );
+    let tree_m = files_tree(
+        &mut objects,
+        &[("a.txt", b"one\nTWO\n"), ("bin", b"\0\x02"), ("c.txt", b"c\n"), ("new.txt", b"new")],
+    );
+    let a = objects.commit(1, &ROOT, &tree_a, "a");
+    let b = objects.commit(2, &a, &tree_b, "b");
+    let c = objects.commit(3, &a, &tree_c, "c");
+    let m = objects.commit_with(4, &[&b, &c], &tree_m, 1_700_000_000, "", "merge");
+    let conflicted = conflicted_commit(&mut objects);
+    fixture
+        .push(objects, &[("main", &m), ("conflicted", &conflicted)], &[])
+        .await;
     let path = Fixture::path();
 
-    let view = reads::browse(&fixture.state, &path, None, "").await.unwrap();
-    assert!(view.commit.conflicted);
-    let entries = view.entries.unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!((entries[0].name.as_str(), entries[0].kind), ("a.txt", EntryKind::Conflict));
-    let file = reads::browse(&fixture.state, &path, None, "a.txt")
-        .await
-        .unwrap()
-        .file
-        .unwrap();
-    assert_eq!(file.kind, EntryKind::Conflict);
-    let text = file.text.unwrap();
-    assert!(text.starts_with("<<<<<<<"), "{text}");
-    assert!(text.contains("left") && text.contains("right"), "{text}");
+    let view = reads::diff(&fixture.state, &path, &hex::encode(&b)).await.unwrap();
+    assert_eq!(view.commit.commit_id, hex::encode(&b));
+    assert!(view.from.is_none());
+    let summary: Vec<(&str, FileChange, bool, i64, i64)> = view
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file.change, file.binary, file.additions, file.deletions))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("a.txt", FileChange::Modified, false, 1, 1),
+            ("bin", FileChange::Modified, true, 0, 0),
+            ("gone.txt", FileChange::Deleted, false, 0, 1),
+            ("new.txt", FileChange::Added, false, 1, 0),
+        ]
+    );
+    assert_eq!((view.changed, view.additions, view.deletions), (4, 2, 2));
+    assert_eq!(
+        view.files[0].patch.as_deref(),
+        Some(
+            "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n"
+        )
+    );
+    assert!(view.files[1].patch.is_none());
+    assert_eq!(
+        view.files[3].patch.as_deref(),
+        Some(
+            "diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n\
+             @@ -0,0 +1,1 @@\n+new\n\\ No newline at end of file\n"
+        )
+    );
+    assert_eq!(
+        view.files[2].patch.as_deref(),
+        Some(
+            "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n\
+             +++ /dev/null\n@@ -1,1 +0,0 @@\n-bye\n"
+        )
+    );
+
+    // The merge commit's tree is the merge of its parents': it changes nothing, as in jj.
+    let view = reads::diff(&fixture.state, &path, "main").await.unwrap();
+    assert!(view.files.is_empty() && view.changed == 0);
+
+    let view = reads::compare(&fixture.state, &path, &hex::encode(&a), "main").await.unwrap();
+    assert_eq!(view.from.as_ref().unwrap().commit_id, hex::encode(&a));
+    let paths: Vec<&str> = view.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, ["a.txt", "bin", "c.txt", "gone.txt", "new.txt"]);
+
+    let view = reads::diff(&fixture.state, &path, "conflicted").await.unwrap();
+    let file = &view.files[0];
+    assert!(file.conflicted && view.commit.conflicted);
+    let patch = file.patch.as_deref().unwrap();
+    assert!(patch.contains("+<<<<<<<"), "{patch}");
+
+    let (status, body) = rest_get(&fixture, &format!("diff/{}", hex::encode(&b)), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["files"][0]["change"], "modified");
+    let (status, body) = rest_get(&fixture, &format!("compare/{}/main", hex::encode(&a)), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["changed"], 5);
 }

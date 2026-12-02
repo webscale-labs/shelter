@@ -22,6 +22,9 @@ use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::repo::diffs::Change;
+use crate::server::repo::diffs::DiffLimits;
+use crate::server::repo::diffs::TreeDiff;
 use crate::server::repo::files;
 use crate::server::repo::files::FileData;
 use crate::server::repo::files::PathRead;
@@ -516,6 +519,129 @@ pub async fn raw(
     }
 }
 
+/// Changed files a diff lists; the rest are only counted.
+pub const MAX_DIFF_FILES: usize = 500;
+
+/// Longest patch a diff carries for one file.
+pub const MAX_PATCH_BYTES: usize = 512 << 10;
+
+const DIFF_LIMITS: DiffLimits = DiffLimits {
+    max_files: MAX_DIFF_FILES,
+    max_patch_bytes: MAX_PATCH_BYTES,
+};
+
+/// How a path changed.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileChange {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// One changed path. `patch` is a unified diff with a `diff --git` header; a binary file and a
+/// patch over [`MAX_PATCH_BYTES`] have none.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffFile {
+    pub path: String,
+    pub change: FileChange,
+    pub binary: bool,
+    /// The new side is a conflict; its patch shows jj's conflict markers.
+    pub conflicted: bool,
+    pub additions: i64,
+    pub deletions: i64,
+    pub patch: Option<String>,
+    pub patch_too_large: bool,
+}
+
+/// The changes of a commit (from the merge of its parents) or between two commits (`from`).
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffView {
+    pub op_seq: i64,
+    pub from: Option<CommitSummary>,
+    pub commit: CommitSummary,
+    /// At most [`MAX_DIFF_FILES`] files, in path order.
+    pub files: Vec<DiffFile>,
+    /// Changed paths, also those past [`MAX_DIFF_FILES`].
+    pub changed: i64,
+    /// Added and deleted lines of the listed files.
+    pub additions: i64,
+    pub deletions: i64,
+}
+
+fn diff_view(
+    op_seq: u64,
+    from: Option<CommitSummary>,
+    commit: CommitSummary,
+    diff: TreeDiff,
+) -> DiffView {
+    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    let files: Vec<DiffFile> = diff
+        .files
+        .into_iter()
+        .map(|file| DiffFile {
+            path: file.path,
+            change: match file.change {
+                Change::Added => FileChange::Added,
+                Change::Modified => FileChange::Modified,
+                Change::Deleted => FileChange::Deleted,
+            },
+            binary: file.binary,
+            conflicted: file.conflicted,
+            additions: count(file.additions),
+            deletions: count(file.deletions),
+            patch: file.patch,
+            patch_too_large: file.patch_too_large,
+        })
+        .collect();
+    DiffView {
+        op_seq: self::op_seq(op_seq),
+        from,
+        commit,
+        additions: files.iter().map(|file| file.additions).sum(),
+        deletions: files.iter().map(|file| file.deletions).sum(),
+        changed: count(diff.changed),
+        files,
+    }
+}
+
+/// The changes of the one commit `rev` names, against the merge of its parents.
+pub async fn diff(state: &AppState, path: &ProjectPath, rev: &str) -> ApiResult<DiffView> {
+    let snapshot = state.registry.snapshot(path, None).await?;
+    let id = snapshot.resolve(rev).await?;
+    let info = snapshot.commit(&id).await?;
+    let diff = snapshot.commit_diff(&id, DIFF_LIMITS).await?;
+    Ok(diff_view(
+        snapshot.op_seq(),
+        None,
+        CommitSummary::from(&info),
+        diff,
+    ))
+}
+
+/// The changes from the tree of `from` to the tree of `to`.
+pub async fn compare(
+    state: &AppState,
+    path: &ProjectPath,
+    from: &str,
+    to: &str,
+) -> ApiResult<DiffView> {
+    let snapshot = state.registry.snapshot(path, None).await?;
+    let from_id = snapshot.resolve(from).await?;
+    let to_id = snapshot.resolve(to).await?;
+    let from_info = snapshot.commit(&from_id).await?;
+    let to_info = snapshot.commit(&to_id).await?;
+    let diff = snapshot.compare(&from_id, &to_id, DIFF_LIMITS).await?;
+    Ok(diff_view(
+        snapshot.op_seq(),
+        Some(CommitSummary::from(&from_info)),
+        CommitSummary::from(&to_info),
+        diff,
+    ))
+}
+
 /// The error of a read RPC: the message and status of a client error, or an internal failure.
 fn rpc_error(err: ApiError) -> treat::Error {
     if err.status.is_server_error() {
@@ -615,6 +741,35 @@ pub async fn project_readme(
     path: String,
 ) -> treat::Result<Option<ReadmeView>> {
     async { readme(state, &project_path(&path)?).await }
+        .await
+        .map_err(rpc_error)
+}
+
+/// The changes of the one commit `rev` names in the project at `path`, against the merge of its
+/// parents, as `jj diff -r` shows them.
+#[treat::rpc]
+pub async fn revision_diff(
+    state: &AppState,
+    _signed_in: treat::extract::Extract<SignedIn>,
+    path: String,
+    rev: String,
+) -> treat::Result<DiffView> {
+    async { diff(state, &project_path(&path)?, &rev).await }
+        .await
+        .map_err(rpc_error)
+}
+
+/// The changes from `from` to `to` in the project at `path`, as `jj diff --from --to` shows
+/// them.
+#[treat::rpc]
+pub async fn compare_revisions(
+    state: &AppState,
+    _signed_in: treat::extract::Extract<SignedIn>,
+    path: String,
+    from: String,
+    to: String,
+) -> treat::Result<DiffView> {
+    async { compare(state, &project_path(&path)?, &from, &to).await }
         .await
         .map_err(rpc_error)
 }

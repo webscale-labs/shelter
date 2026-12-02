@@ -146,7 +146,7 @@ impl Snapshot {
 }
 
 /// Stops the job's work once its deadline passed or its caller left.
-fn stop_if_cancelled() -> ApiResult<()> {
+pub(super) fn stop_if_cancelled() -> ApiResult<()> {
     job::check().map_err(|_| ApiError::from(JobError::TimedOut))
 }
 

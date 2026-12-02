@@ -9,6 +9,7 @@ export const PROJECT_SECTIONS = [
   "overview",
   "issues",
   "files",
+  "commits",
   "proposals",
   "flake",
   "releases",

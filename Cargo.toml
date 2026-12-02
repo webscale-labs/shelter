@@ -71,6 +71,8 @@ anyhow.workspace = true
 async-trait.workspace = true
 blake3.workspace = true
 bytes.workspace = true
+# jj-lib's diff and conflict APIs take byte strings.
+bstr = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap.workspace = true
 futures.workspace = true

@@ -61,6 +61,7 @@ export function ProjectShell({
         countLabel: "open issues",
       },
       { id: "files", label: "Files", href: projectHref(path, "files") },
+      { id: "commits", label: "Commits", href: projectHref(path, "commits") },
       {
         id: "proposals",
         label: "Proposals",

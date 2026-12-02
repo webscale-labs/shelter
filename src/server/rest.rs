@@ -15,6 +15,8 @@
 //! | `commits/{commit id}` | [`CommitView`](crate::server::reads::CommitView) |
 //! | `files/{rev}[/{path…}]` | [`PathView`](crate::server::reads::PathView): a directory's entries or a file |
 //! | `raw/{rev}/{path…}` | the file's bytes |
+//! | `diff/{rev…}` | [`DiffView`](crate::server::reads::DiffView) of the one commit `rev` names, against its parents |
+//! | `compare/{from}/{to}` | [`DiffView`](crate::server::reads::DiffView) from `from`'s tree to `to`'s |
 //!
 //! Every error is a JSON body `{"code": "...", "message": "..."}` with its status.
 
@@ -87,6 +89,12 @@ async fn resource(
             Ok(json(&reads::resolve(state, &path, &rev.join("/")).await?))
         }
         [name, id] if name == "commits" => Ok(json(&reads::commit(state, &path, id).await?)),
+        [name, rev @ ..] if name == "diff" && !rev.is_empty() => {
+            Ok(json(&reads::diff(state, &path, &rev.join("/")).await?))
+        }
+        [name, from, to] if name == "compare" => {
+            Ok(json(&reads::compare(state, &path, from, to).await?))
+        }
         [name, rev, file @ ..] if name == "files" => {
             let view = reads::browse(state, &path, Some(rev), &file.join("/")).await?;
             Ok(json(&view))

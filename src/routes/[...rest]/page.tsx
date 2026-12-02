@@ -1,4 +1,5 @@
 import { ProjectFiles } from "@/components/project-files";
+import { ProjectCommits } from "@/components/project-commits";
 import { ProjectOverview } from "@/components/project-overview";
 import { SearchArea } from "@/components/shell/command-palette";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
@@ -10,6 +11,7 @@ const SECTION_TITLES: Record<ProjectSection, string> = {
   overview: "Overview",
   issues: "Issues",
   files: "Files",
+  commits: "Commits",
   proposals: "Proposals",
   flake: "Flake",
   releases: "Releases",
@@ -31,6 +33,12 @@ export default async function ProjectPage({ request, response }: PageProps) {
         <ProjectOverview path={route.path} />
       ) : route.section === "files" ? (
         <ProjectFiles path={route.path} segments={sectionSegments(request.params.rest)} />
+      ) : route.section === "commits" ? (
+        <ProjectCommits
+          path={route.path}
+          segments={sectionSegments(request.params.rest)}
+          searchParams={request.searchParams}
+        />
       ) : (
         <Empty className="border border-dashed border-border bg-card">
           <EmptyHeader>

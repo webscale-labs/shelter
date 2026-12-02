@@ -5834,6 +5834,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "blake3",
+ "bstr",
  "bytes",
  "chrono",
  "clap",
