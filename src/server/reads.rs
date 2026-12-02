@@ -15,11 +15,16 @@ use jj_lib::backend;
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
+use jj_lib::repo_path::RepoPath;
+use jj_lib::repo_path::RepoPathBuf;
 
 use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::repo::files;
+use crate::server::repo::files::FileData;
+use crate::server::repo::files::PathRead;
 use crate::server::repo::snapshot::CommitInfo;
 use crate::server::repo::snapshot::NamedRef;
 use crate::server::storage::ProjectPath;
@@ -240,6 +245,277 @@ fn full_commit_id(text: &str, len: usize) -> ApiResult<CommitId> {
     Ok(CommitId::new(bytes))
 }
 
+/// The revision of a files view that names none: the project's default bookmark.
+pub const DEFAULT_FILES_REV: &str = "trunk()";
+
+/// Most bytes of a file's content that a files view carries.
+pub const MAX_FILE_TEXT: usize = 1 << 20;
+
+/// Leading bytes of a file that are checked for a NUL byte, as Git does.
+const BINARY_SNIFF_BYTES: usize = 8000;
+
+/// README names the overview looks for in the root directory, case-insensitively, by priority.
+const README_NAMES: [&str; 5] = [
+    "readme.md",
+    "readme.markdown",
+    "readme",
+    "readme.txt",
+    "readme.rst",
+];
+
+/// What a path is.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    Directory,
+    File,
+    Symlink,
+    Submodule,
+    /// A conflict jj could not resolve.
+    Conflict,
+}
+
+impl From<files::EntryKind> for EntryKind {
+    fn from(kind: files::EntryKind) -> Self {
+        match kind {
+            files::EntryKind::Directory => Self::Directory,
+            files::EntryKind::File => Self::File,
+            files::EntryKind::Symlink => Self::Symlink,
+            files::EntryKind::Submodule => Self::Submodule,
+            files::EntryKind::Conflict => Self::Conflict,
+        }
+    }
+}
+
+/// One entry of a directory.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub name: String,
+    pub kind: EntryKind,
+    pub executable: bool,
+}
+
+/// A path that is not a directory. `text` is its content when that is UTF-8 without NUL bytes,
+/// at most [`MAX_FILE_TEXT`] bytes of it; a conflicted file's text has jj's conflict markers.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileView {
+    pub kind: EntryKind,
+    pub executable: bool,
+    /// Size of the whole content in bytes.
+    pub size: i64,
+    pub binary: bool,
+    pub truncated: bool,
+    pub text: Option<String>,
+    pub symlink_target: Option<String>,
+    pub submodule_commit: Option<String>,
+}
+
+/// A path of a revision: a directory's entries (directories first) or a file.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathView {
+    pub op_seq: i64,
+    /// The revision as asked for.
+    pub rev: String,
+    pub commit: CommitSummary,
+    /// The path, `""` for the root directory.
+    pub path: String,
+    pub entries: Option<Vec<TreeEntry>>,
+    pub file: Option<FileView>,
+}
+
+/// The README of a project's default bookmark.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadmeView {
+    pub op_seq: i64,
+    pub commit: CommitSummary,
+    /// Its name in the root directory.
+    pub path: String,
+    pub markdown: bool,
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// A file's whole content, for the raw endpoint.
+pub struct RawFile {
+    pub commit_id: CommitId,
+    pub bytes: Vec<u8>,
+}
+
+/// A repository path from a client: `/`-separated, `""` for the root. `.` and `..` components
+/// are refused: no tree holds them.
+fn repo_path(text: &str) -> ApiResult<RepoPathBuf> {
+    let trimmed = text.trim_matches('/');
+    let bad = || ApiError::bad_request("bad_path", format!("invalid path {text:?}"));
+    if trimmed
+        .split('/')
+        .any(|component| component == "." || component == "..")
+    {
+        return Err(bad());
+    }
+    RepoPathBuf::from_internal_string(trimmed).map_err(|_| bad())
+}
+
+fn file_view(data: FileData) -> FileView {
+    let text = match data.kind {
+        files::EntryKind::File | files::EntryKind::Conflict | files::EntryKind::Symlink => {
+            text(&data.bytes, data.truncated)
+        }
+        files::EntryKind::Directory | files::EntryKind::Submodule => None,
+    };
+    let has_content = !data.bytes.is_empty();
+    FileView {
+        kind: data.kind.into(),
+        executable: data.executable,
+        size: i64::try_from(data.size).unwrap_or(i64::MAX),
+        binary: has_content && text.is_none(),
+        truncated: data.truncated,
+        text,
+        symlink_target: data.symlink_target,
+        submodule_commit: data.submodule.as_ref().map(CommitId::hex),
+    }
+}
+
+/// `bytes` as text: UTF-8 without a NUL byte in its first [`BINARY_SNIFF_BYTES`]. A cut-off
+/// character at the end of `truncated` content is dropped.
+fn text(bytes: &[u8], truncated: bool) -> Option<String> {
+    if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
+        return None;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text.to_owned()),
+        Err(err) if truncated && err.error_len().is_none() => {
+            Some(String::from_utf8_lossy(&bytes[..err.valid_up_to()]).into_owned())
+        }
+        Err(_) => None,
+    }
+}
+
+/// The path `file_path` of the revision `rev` (default [`DEFAULT_FILES_REV`]): a directory's
+/// entries or a file's content.
+pub async fn browse(
+    state: &AppState,
+    path: &ProjectPath,
+    rev: Option<&str>,
+    file_path: &str,
+) -> ApiResult<PathView> {
+    let rev = rev
+        .filter(|rev| !rev.trim().is_empty())
+        .unwrap_or(DEFAULT_FILES_REV);
+    let repo_path = repo_path(file_path)?;
+    let snapshot = state.registry.snapshot(path, None).await?;
+    let id = snapshot.resolve(rev).await?;
+    let info = snapshot.commit(&id).await?;
+    let (entries, file) = match snapshot
+        .read_path(&id, &repo_path, Some(MAX_FILE_TEXT))
+        .await?
+    {
+        PathRead::Missing => {
+            return Err(ApiError::not_found(
+                "path_not_found",
+                format!(
+                    "{rev} has no path {:?}",
+                    repo_path.as_internal_file_string()
+                ),
+            ));
+        }
+        PathRead::Directory(entries) => (
+            Some(
+                entries
+                    .into_iter()
+                    .map(|entry| TreeEntry {
+                        name: entry.name,
+                        kind: entry.kind.into(),
+                        executable: entry.executable,
+                    })
+                    .collect(),
+            ),
+            None,
+        ),
+        PathRead::File(data) => (None, Some(file_view(data))),
+    };
+    Ok(PathView {
+        op_seq: op_seq(snapshot.op_seq()),
+        rev: rev.to_owned(),
+        commit: CommitSummary::from(&info),
+        path: repo_path.as_internal_file_string().to_owned(),
+        entries,
+        file,
+    })
+}
+
+/// The README in the root directory of the project's default bookmark, if it has a text one.
+pub async fn readme(state: &AppState, path: &ProjectPath) -> ApiResult<Option<ReadmeView>> {
+    let snapshot = state.registry.snapshot(path, None).await?;
+    let id = snapshot.resolve(DEFAULT_FILES_REV).await?;
+    let PathRead::Directory(entries) = snapshot.read_path(&id, RepoPath::root(), None).await?
+    else {
+        return Ok(None);
+    };
+    let found = README_NAMES.iter().find_map(|name| {
+        entries.iter().find(|entry| {
+            entry.name.eq_ignore_ascii_case(name)
+                && matches!(
+                    entry.kind,
+                    files::EntryKind::File | files::EntryKind::Conflict
+                )
+        })
+    });
+    let Some(entry) = found else {
+        return Ok(None);
+    };
+    let file_path = repo_path(&entry.name)?;
+    let PathRead::File(data) = snapshot
+        .read_path(&id, &file_path, Some(MAX_FILE_TEXT))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let truncated = data.truncated;
+    let Some(text) = text(&data.bytes, truncated) else {
+        return Ok(None);
+    };
+    let info = snapshot.commit(&id).await?;
+    let lower = entry.name.to_ascii_lowercase();
+    Ok(Some(ReadmeView {
+        op_seq: op_seq(snapshot.op_seq()),
+        commit: CommitSummary::from(&info),
+        markdown: lower.ends_with(".md") || lower.ends_with(".markdown"),
+        path: entry.name.clone(),
+        text,
+        truncated,
+    }))
+}
+
+/// The whole content of the file `file_path` of the revision `rev`.
+pub async fn raw(
+    state: &AppState,
+    path: &ProjectPath,
+    rev: &str,
+    file_path: &str,
+) -> ApiResult<RawFile> {
+    let repo_path = repo_path(file_path)?;
+    let snapshot = state.registry.snapshot(path, None).await?;
+    let commit_id = snapshot.resolve(rev).await?;
+    match snapshot.read_path(&commit_id, &repo_path, None).await? {
+        PathRead::File(data) => Ok(RawFile {
+            commit_id,
+            bytes: data.bytes,
+        }),
+        PathRead::Directory(_) => Err(ApiError::bad_request(
+            "is_directory",
+            format!("{file_path:?} is a directory"),
+        )),
+        PathRead::Missing => Err(ApiError::not_found(
+            "path_not_found",
+            format!("{rev} has no path {file_path:?}"),
+        )),
+    }
+}
+
 /// The error of a read RPC: the message and status of a client error, or an internal failure.
 fn rpc_error(err: ApiError) -> treat::Error {
     if err.status.is_server_error() {
@@ -312,6 +588,33 @@ pub async fn commit_detail(
     commit_id: String,
 ) -> treat::Result<CommitView> {
     async { commit(state, &project_path(&path)?, &commit_id).await }
+        .await
+        .map_err(rpc_error)
+}
+
+/// The path `file` (`""` for the root) of the revision `rev` (default: the default bookmark) in
+/// the project at `path`: a directory's entries or a file.
+#[treat::rpc]
+pub async fn browse_files(
+    state: &AppState,
+    _signed_in: treat::extract::Extract<SignedIn>,
+    path: String,
+    rev: Option<String>,
+    file: String,
+) -> treat::Result<PathView> {
+    async { browse(state, &project_path(&path)?, rev.as_deref(), &file).await }
+        .await
+        .map_err(rpc_error)
+}
+
+/// The README of the default bookmark of the project at `path`, if it has a text one.
+#[treat::rpc]
+pub async fn project_readme(
+    state: &AppState,
+    _signed_in: treat::extract::Extract<SignedIn>,
+    path: String,
+) -> treat::Result<Option<ReadmeView>> {
+    async { readme(state, &project_path(&path)?).await }
         .await
         .map_err(rpc_error)
 }

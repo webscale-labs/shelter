@@ -1097,22 +1097,37 @@ async fn scratch_writes_stay_within_one_budget_and_end_with_the_job() {
     assert_eq!(budget.used(), 0);
 }
 
+/// The decoded path segments of a REST request for `resource` of the fixture's project.
+fn rest_segments(resource: &str) -> Vec<String> {
+    PATH.split('/')
+        .chain(["-"])
+        .chain(resource.split('/'))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The JSON body and status of a REST request for `resource` of the fixture's project.
-async fn rest_get(fixture: &Fixture, resource: &str, query: &[(&str, &str)]) -> (StatusCode, serde_json::Value) {
+async fn rest_get(
+    fixture: &Fixture,
+    resource: &str,
+    query: &[(&str, &str)],
+) -> (StatusCode, serde_json::Value) {
     let query: Vec<(String, String)> = query
         .iter()
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
         .collect();
     let response =
-        crate::server::rest::project_get(&fixture.state, &format!("{PATH}/-/{resource}"), &query)
-            .await;
+        crate::server::rest::project_get(&fixture.state, &rest_segments(resource), &query).await;
     let status = response.status();
     assert_eq!(response.headers()["content-type"], "application/json");
-    let body = http_body_util::BodyExt::collect(response.into_body())
+    (status, serde_json::from_slice(&body_bytes(response).await).unwrap())
+}
+
+async fn body_bytes(response: treat::axum::response::Response) -> Bytes {
+    http_body_util::BodyExt::collect(response.into_body())
         .await
         .unwrap()
-        .to_bytes();
-    (status, serde_json::from_slice(&body).unwrap())
+        .to_bytes()
 }
 
 #[tokio::test]
@@ -1223,7 +1238,185 @@ async fn rest_serves_json_and_json_errors() {
         assert_eq!((actual, body["code"].as_str().unwrap()), (status, code), "{resource}");
         assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
     }
-    let response =
-        crate::server::rest::project_get(&fixture.state, "nobody/nothing/-/refs", &vec![]).await;
+    let segments = ["nobody", "nothing", "-", "refs"].map(str::to_owned);
+    let response = crate::server::rest::project_get(&fixture.state, &segments, &vec![]).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
+    use crate::server::reads;
+    use crate::server::reads::EntryKind;
+    use shelter_proto::pb::tree_entry::Value;
+
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let entry = |name: &str, value: Value| pb::TreeEntry {
+        name: name.to_owned(),
+        value: Some(value),
+    };
+    let file = |objects: &mut Objects, content: &[u8], executable: bool| {
+        Value::File(pb::File {
+            id: objects.raw(ObjectKind::File, content),
+            executable,
+        })
+    };
+    let guide = file(&mut objects, b"# Guide\n", false);
+    let docs = git::encode_tree(&pb::Tree {
+        entries: vec![entry("guide.md", guide)],
+    })
+    .unwrap();
+    let docs = objects.raw(ObjectKind::Tree, &docs);
+    let readme = file(&mut objects, b"# Demo\n\nHello.\n", false);
+    let tool = file(&mut objects, b"\x7fELF\0\0\x01", true);
+    let big = file(&mut objects, &vec![b'x'; reads::MAX_FILE_TEXT + 10], false);
+    let link = objects.raw(ObjectKind::Symlink, b"README.md");
+    let root = git::encode_tree(&pb::Tree {
+        entries: vec![
+            entry("README.md", readme),
+            entry("big.txt", big),
+            entry("docs", Value::TreeId(docs)),
+            entry("link", Value::SymlinkId(link)),
+            entry("tool", tool),
+        ],
+    })
+    .unwrap();
+    let root = objects.raw(ObjectKind::Tree, &root);
+    let a = objects.commit(1, &ROOT, &root, "a");
+    fixture
+        .push(objects, &[("main", &a), ("feature/x", &a)], &[])
+        .await;
+    let path = Fixture::path();
+    let browse = |rev: Option<&'static str>, file: &'static str| {
+        let state = fixture.state.clone();
+        let path = path.clone();
+        async move { reads::browse(&state, &path, rev, file).await }
+    };
+
+    let view = browse(None, "").await.unwrap();
+    assert_eq!((view.rev.as_str(), view.path.as_str()), ("trunk()", ""));
+    assert_eq!(view.commit.commit_id, hex::encode(&a));
+    let entries: Vec<(&str, EntryKind, bool)> = view
+        .entries
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.kind, entry.executable))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("docs", EntryKind::Directory, false),
+            ("README.md", EntryKind::File, false),
+            ("big.txt", EntryKind::File, false),
+            ("link", EntryKind::Symlink, false),
+            ("tool", EntryKind::File, true),
+        ]
+    );
+    let docs = browse(Some("feature/x"), "docs/").await.unwrap();
+    assert_eq!(docs.path, "docs");
+    assert_eq!(docs.entries.unwrap()[0].name, "guide.md");
+
+    let file = browse(None, "docs/guide.md").await.unwrap().file.unwrap();
+    assert_eq!(file.kind, EntryKind::File);
+    assert_eq!(file.text.as_deref(), Some("# Guide\n"));
+    assert!(!file.binary && !file.truncated);
+    let file = browse(None, "tool").await.unwrap().file.unwrap();
+    assert!(file.binary && file.executable && file.text.is_none());
+    assert_eq!(file.size, 7);
+    let file = browse(None, "big.txt").await.unwrap().file.unwrap();
+    assert!(file.truncated && !file.binary);
+    assert_eq!(file.text.unwrap().len(), reads::MAX_FILE_TEXT);
+    assert_eq!(file.size, i64::try_from(reads::MAX_FILE_TEXT).unwrap() + 10);
+    let file = browse(None, "link").await.unwrap().file.unwrap();
+    assert_eq!(file.kind, EntryKind::Symlink);
+    assert_eq!(file.symlink_target.as_deref(), Some("README.md"));
+    let err = browse(None, "nope").await.unwrap_err();
+    assert_eq!((err.status, err.code), (StatusCode::NOT_FOUND, "path_not_found"));
+    let err = browse(None, "../x").await.unwrap_err();
+    assert_eq!((err.status, err.code), (StatusCode::BAD_REQUEST, "bad_path"));
+
+    let readme = reads::readme(&fixture.state, &path).await.unwrap().unwrap();
+    assert_eq!(readme.path, "README.md");
+    assert!(readme.markdown && !readme.truncated);
+    assert_eq!(readme.text, "# Demo\n\nHello.\n");
+
+    // A revision with a slash is one segment when its slash is encoded.
+    let segments = ["alice", "reads", "-", "raw", "feature/x", "tool"].map(str::to_owned);
+    let response = crate::server::rest::project_get(&fixture.state, &segments, &vec![]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers().clone();
+    assert_eq!(headers["content-type"], "application/octet-stream");
+    assert_eq!(headers["content-disposition"], "attachment; filename=\"tool\"");
+    assert_eq!(headers["cache-control"], "no-cache");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(&body_bytes(response).await[..], b"\x7fELF\0\0\x01");
+    let resource = format!("raw/{}/README.md", hex::encode(&a));
+    let response =
+        crate::server::rest::project_get(&fixture.state, &rest_segments(&resource), &vec![]).await;
+    assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(
+        response.headers()["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+    let (status, body) = rest_get(&fixture, "raw/main/docs", &[]).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("is_directory")));
+    let (status, body) = rest_get(&fixture, "files/main/docs/guide.md", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["file"]["text"], "# Guide\n");
+    assert_eq!(body["file"]["kind"], "file");
+}
+
+#[tokio::test]
+async fn conflicted_paths_list_and_read_as_conflicts() {
+    use crate::server::reads;
+    use crate::server::reads::EntryKind;
+
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let side1 = objects.tree("a.txt", b"left\n");
+    let base = objects.tree("a.txt", b"base\n");
+    let side2 = objects.tree("a.txt", b"right\n");
+    let parent = objects.commit(1, &ROOT, &base, "base");
+    let signature = pb::Signature {
+        name: "Alice".into(),
+        email: "alice@example.com".into(),
+        timestamp_millis: 1_700_000_000_000,
+        tz_offset_minutes: 0,
+    };
+    let commit = pb::Commit {
+        parents: vec![parent],
+        root_tree: vec![side1, base, side2],
+        conflict_labels: vec!["left".into(), "base".into(), "right".into()],
+        change_id: Bytes::from(vec![5; 16]),
+        description: "conflict\n".into(),
+        author: Some(signature.clone()),
+        committer: Some(signature),
+        ..Default::default()
+    };
+    let first = git::decode_tree(&tree_payload("a.txt", b"left\n"), 20).unwrap();
+    let encoded = git::encode_commit(&commit, &fixture_format(), Some(&first)).unwrap();
+    for (kind, payload) in &encoded.extra_objects {
+        if !payload.is_empty() {
+            objects.raw(*kind, payload);
+        }
+    }
+    let id = objects.raw(ObjectKind::Commit, &encoded.payload);
+    fixture.push(objects, &[("main", &id)], &[]).await;
+    let path = Fixture::path();
+
+    let view = reads::browse(&fixture.state, &path, None, "").await.unwrap();
+    assert!(view.commit.conflicted);
+    let entries = view.entries.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!((entries[0].name.as_str(), entries[0].kind), ("a.txt", EntryKind::Conflict));
+    let file = reads::browse(&fixture.state, &path, None, "a.txt")
+        .await
+        .unwrap()
+        .file
+        .unwrap();
+    assert_eq!(file.kind, EntryKind::Conflict);
+    let text = file.text.unwrap();
+    assert!(text.starts_with("<<<<<<<"), "{text}");
+    assert!(text.contains("left") && text.contains("right"), "{text}");
 }

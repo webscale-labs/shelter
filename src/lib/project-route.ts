@@ -50,3 +50,40 @@ export function projectHref(
     rest: section === "overview" ? segments : [...segments, "-", section, ...rest],
   });
 }
+
+/** The segments of a section URL after `/{path}/-/{section}`. */
+export function sectionSegments(rest: readonly string[]): string[] {
+  const separator = rest.indexOf("-");
+  return separator === -1 ? [] : rest.slice(separator + 2);
+}
+
+/** The URL of the bytes of `file` (a `/`-separated path) in the commit `commitId`. */
+export function rawHref(path: string, commitId: string, file: string): string {
+  return href("/api/v1/projects/[...rest]", {
+    rest: [...path.split("/"), "-", "raw", commitId, ...file.split("/")],
+  });
+}
+
+/**
+ * Resolves the relative URL `target` of a document at `file` against its directory, as a
+ * `/`-separated repository path, or `null` when it climbs above the root or has a malformed
+ * escape. A query or fragment is dropped.
+ */
+export function resolveRepoPath(file: string, target: string): string | null {
+  const clean = target.replace(/[?#].*$/, "");
+  const parts = clean.startsWith("/") ? [] : file.split("/").slice(0, -1);
+  for (const part of clean.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") {
+      if (parts.length === 0) return null;
+      parts.pop();
+    } else {
+      try {
+        parts.push(decodeURIComponent(part));
+      } catch {
+        return null;
+      }
+    }
+  }
+  return parts.join("/");
+}

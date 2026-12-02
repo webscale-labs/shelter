@@ -278,7 +278,7 @@ pub async fn list_projects(
 }
 
 /// Splits `{path}[/-/{endpoint}]` and validates the project path.
-pub(crate) fn split_project_path(rest: &str) -> ApiResult<(ProjectPath, &str)> {
+fn split_project_path(rest: &str) -> ApiResult<(ProjectPath, &str)> {
     let (path, endpoint) = rest.split_once(ENDPOINT_SEPARATOR).unwrap_or((rest, ""));
     let key = ProjectPath::parse(path).ok_or_else(|| {
         ApiError::bad_request("bad_project_path", format!("invalid project path {path:?}"))

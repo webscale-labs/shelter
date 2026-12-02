@@ -122,7 +122,7 @@ Constants in `Limits::default()`, not new server options: files per diff, patch 
 
 - **Treat RPCs** (`src/server/reads.rs`), for the web UI, through `SignedIn` like the existing RPCs: `project_refs`, `resolve_revision`, `project_log`, `commit_detail` (implemented), then `tree_listing`, `file_content`, `commit_diff`, `compare`, `commit_conflicts`, `conflict_file`, `flake_info`. Commit IDs travel as hex, change IDs as jj's reverse hex, each with its shortest unique prefix length. The DTOs use `#[treat::schema]` and follow `DiffFileData`, `ConflictFile`, `Region`, and `Term`; the pages map them onto the components' types. A log pages by `offset` within the current operation; every response carries its `op_seq`, so a client sees when the project changed between pages.
 - **REST** under `/api/v1`, as native method files in `src/routes/api/v1/`, JSON, for agents, scripts, and other integrations:
-  - `/api/v1/projects/{path}/-/{resource}`, split at the first `/-/` like the protocol's routes (`src/server/rest.rs`). Resources mirror the RPCs (`refs`, `revisions/{rev}`, `log?revset=&offset=&limit=`, `commits/{id}` implemented; then `tree/{rev}/{dir…}`, `files/{rev}/{file…}`, `diff/{rev}`, `compare/{from}...{to}`, `conflicts/{rev}`, `flake/{rev}`). The DTOs are the RPCs', serialized with their wire names.
+  - `/api/v1/projects/{path}/-/{resource}`, split at the first `-` path segment like the protocol's routes (`src/server/rest.rs`); segments are decoded one by one, so a revision with a `/` is one segment when the `/` is encoded as `%2F`. Resources mirror the RPCs (`refs`, `revisions/{rev…}`, `log?revset=&offset=&limit=`, `commits/{id}`, `files/{rev}[/{path…}]` (a directory's entries or a file) implemented; then `diff/{rev}`, `compare/{from}...{to}`, `conflicts/{rev}`, `flake/{rev}`). The DTOs are the RPCs', serialized with their wire names.
   - `raw/{rev}/{file…}` returns the bytes, with `Content-Type` sniffed safely (never HTML), and `Cache-Control: immutable` when `rev` is a full commit ID. The web UI uses it for images and downloads.
   - Errors use one JSON body (`{ "code", "message" }`). The protocol's protobuf `Error` and its `protobuf_errors` layer cover only `/api/shelter/`.
   - Access: projects have no visibility setting, so every signed-in user (RPCs) and every API caller (REST: `ApiCaller`, a cookie session or a bearer token) may read every project; the guards are the whole check. Per-project read permissions will add one check shared by both surfaces when projects get visibility.
@@ -145,7 +145,7 @@ The protocol is a special-purpose sync interface; the general JSON API belongs a
 | P | Protocol prefix move to `/api/shelter/v1`, with the specification now in `docs/protocol/` (done) | — |
 | M0 | `jj-lib` server dependency; Git encoders in `shelter_proto::git`; `ShelterBackend`; per-project jj repo with operation mirroring and `at_op`; `Snapshot::resolve`, `evaluate`, `commit`, `refs` | — |
 | M1 | `/api/v1` REST scaffolding and its error body; RPCs and REST for refs, revisions, log, and commit detail (done) | P, M0 |
-| M2 | Files: `tree`, `read_file`, `raw`, README on the overview page | M1 |
+| M2 | Files: `Snapshot::read_path`, `browse`/`readme`/`raw`, REST `files/{rev}[/{path…}]` and `raw/{rev}/{path…}`, README on the overview page, the Files section (done) | M1 |
 | M3 | Diffs: `commit_diff`, `compare`, stats, unified patches | M2 |
 | M4 | Conflicts: conflicted paths, structured regions, `conflicted_commits` for the merge checks, conflicted refs | M3 |
 | M5 | Flake F1 and the Flake page | M2 |

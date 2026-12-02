@@ -1,6 +1,8 @@
+import { ProjectFiles } from "@/components/project-files";
+import { ProjectOverview } from "@/components/project-overview";
 import { SearchArea } from "@/components/shell/command-palette";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
-import { type ProjectSection, parseProjectRoute } from "@/lib/project-route";
+import { type ProjectSection, parseProjectRoute, sectionSegments } from "@/lib/project-route";
 
 import type { PageProps } from "./$types";
 
@@ -18,19 +20,25 @@ const SECTION_TITLES: Record<ProjectSection, string> = {
  * The section pages of a project. Each one lands here inside the project shell; a URL that names
  * no section gets the project's `not-found.tsx`, inside the shell too.
  */
-export default function ProjectPage({ request, response }: PageProps) {
+export default async function ProjectPage({ request, response }: PageProps) {
   const route = parseProjectRoute(request.params.rest);
   if (route === null || route.section === null) return response.notFound();
 
   return (
     <>
       {route.section !== "settings" && <SearchArea />}
-      <Empty className="border border-dashed border-border bg-card">
-        <EmptyHeader>
-          <EmptyTitle>{SECTION_TITLES[route.section]}</EmptyTitle>
-          <EmptyDescription>This page of the project isn't built yet.</EmptyDescription>
-        </EmptyHeader>
-      </Empty>
+      {route.section === "overview" ? (
+        <ProjectOverview path={route.path} />
+      ) : route.section === "files" ? (
+        <ProjectFiles path={route.path} segments={sectionSegments(request.params.rest)} />
+      ) : (
+        <Empty className="border border-dashed border-border bg-card">
+          <EmptyHeader>
+            <EmptyTitle>{SECTION_TITLES[route.section]}</EmptyTitle>
+            <EmptyDescription>This page of the project isn't built yet.</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      )}
     </>
   );
 }

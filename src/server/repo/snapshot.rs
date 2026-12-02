@@ -256,8 +256,8 @@ pub struct CommitInfo {
 
 /// Reads of a project at one operation.
 pub struct Snapshot {
-    project: Arc<Project>,
-    repo: Arc<JjRepo>,
+    pub(super) project: Arc<Project>,
+    pub(super) repo: Arc<JjRepo>,
 }
 
 impl Registry {

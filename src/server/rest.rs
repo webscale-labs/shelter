@@ -3,27 +3,31 @@
 //! `src/routes/api/v1` hand their requests to these functions.
 //!
 //! Project resources follow the protocol's routing: the catch-all route
-//! `/api/v1/projects/[...rest]` splits its path at the first `/-/` into the project path and the
-//! resource:
+//! `/api/v1/projects/[...rest]` splits its path segments at the first `-` segment into the
+//! project path and the resource. Segments are percent-decoded one by one, so a revision with a
+//! `/` (a bookmark like `feature/x`) is one segment when its `/` is encoded as `%2F`:
 //!
 //! | Resource | Response |
 //! | --- | --- |
 //! | `refs` | [`ProjectRefs`](crate::server::reads::ProjectRefs) |
-//! | `revisions/{rev}` | [`CommitView`](crate::server::reads::CommitView) of the one commit `rev` names |
+//! | `revisions/{rev…}` | [`CommitView`](crate::server::reads::CommitView) of the one commit `rev` names; the rest of the path is the revision |
 //! | `log?revset=R&offset=N&limit=N` | [`LogPage`](crate::server::reads::LogPage) |
 //! | `commits/{commit id}` | [`CommitView`](crate::server::reads::CommitView) |
+//! | `files/{rev}[/{path…}]` | [`PathView`](crate::server::reads::PathView): a directory's entries or a file |
+//! | `raw/{rev}/{path…}` | the file's bytes |
 //!
 //! Every error is a JSON body `{"code": "...", "message": "..."}` with its status.
 
 use serde::Serialize;
 use treat::axum::Json;
+use treat::axum::http::HeaderValue;
 use treat::axum::http::StatusCode;
+use treat::axum::http::header;
 use treat::axum::response::IntoResponse as _;
 use treat::axum::response::Response;
 
 use crate::AppState;
 use crate::server::api::QueryPairs;
-use crate::server::api::split_project_path;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::reads;
@@ -51,43 +55,111 @@ fn json<T: Serialize>(value: &T) -> Response {
     Json(value).into_response()
 }
 
-/// `GET /api/v1/projects/{rest}`, where `rest` is the decoded path after `/api/v1/projects/`.
-pub async fn project_get(state: &AppState, rest: &str, query: &QueryPairs) -> Response {
-    resource(state, rest, query)
+/// `GET /api/v1/projects/{segments…}`, with the decoded path segments after `/api/v1/projects/`.
+pub async fn project_get(state: &AppState, segments: &[String], query: &QueryPairs) -> Response {
+    resource(state, segments, query)
         .await
         .unwrap_or_else(error_response)
 }
 
-async fn resource(state: &AppState, rest: &str, query: &QueryPairs) -> ApiResult<Response> {
-    let (path, resource) = split_project_path(rest)?;
-    if resource == "refs" {
-        return Ok(json(&reads::refs(state, &path).await?));
+async fn resource(
+    state: &AppState,
+    segments: &[String],
+    query: &QueryPairs,
+) -> ApiResult<Response> {
+    let separator = segments.iter().position(|segment| segment == "-");
+    let (path, resource) = match separator {
+        Some(at) => (&segments[..at], &segments[at + 1..]),
+        None => (segments, &[][..]),
+    };
+    let path = reads::project_path(&path.join("/"))?;
+    match resource {
+        [name] if name == "refs" => Ok(json(&reads::refs(state, &path).await?)),
+        [name] if name == "log" => {
+            let revset = param(query, "revset");
+            let offset = number(query, "offset")?.unwrap_or(0);
+            let limit = number(query, "limit")?;
+            Ok(json(
+                &reads::log(state, &path, revset, offset, limit).await?,
+            ))
+        }
+        [name, rev @ ..] if name == "revisions" && !rev.is_empty() => {
+            Ok(json(&reads::resolve(state, &path, &rev.join("/")).await?))
+        }
+        [name, id] if name == "commits" => Ok(json(&reads::commit(state, &path, id).await?)),
+        [name, rev, file @ ..] if name == "files" => {
+            let view = reads::browse(state, &path, Some(rev), &file.join("/")).await?;
+            Ok(json(&view))
+        }
+        [name, rev, file @ ..] if name == "raw" && !file.is_empty() => {
+            let file_path = file.join("/");
+            let raw = reads::raw(state, &path, rev, &file_path).await?;
+            Ok(raw_response(rev, &file_path, raw.bytes))
+        }
+        _ => Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("unknown project resource {:?}", resource.join("/")),
+        )),
     }
-    if resource == "log" {
-        let revset = param(query, "revset");
-        let offset = number(query, "offset")?.unwrap_or(0);
-        let limit = number(query, "limit")?;
-        return Ok(json(
-            &reads::log(state, &path, revset, offset, limit).await?,
-        ));
+}
+
+/// The response of a raw file. Content that a browser would run (HTML, script) is never sent
+/// with its own type: only images and plain text are, and everything else is a download. The
+/// sandbox CSP keeps an SVG's scripts from running. A full commit ID names immutable content.
+fn raw_response(rev: &str, file_path: &str, bytes: Vec<u8>) -> Response {
+    let name = file_path.rsplit('/').next().unwrap_or(file_path);
+    let content_type = raw_content_type(name, &bytes);
+    let immutable = rev.len() == 40 && rev.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let mut response = bytes.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if immutable {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        }),
+    );
+    if content_type == "application/octet-stream" {
+        let disposition = format!(
+            "attachment; filename=\"{}\"",
+            name.replace(['"', '\\'], "_")
+        );
+        if let Ok(value) = HeaderValue::from_str(&disposition) {
+            headers.insert(header::CONTENT_DISPOSITION, value);
+        }
     }
-    if let Some(rev) = resource
-        .strip_prefix("revisions/")
-        .filter(|rev| !rev.is_empty())
-    {
-        return Ok(json(&reads::resolve(state, &path, rev).await?));
+    response
+}
+
+/// The content type a raw file is served with.
+fn raw_content_type(name: &str, bytes: &[u8]) -> &'static str {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("ico") => "image/x-icon",
+        Some("svg") => "image/svg+xml",
+        _ if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() => {
+            "text/plain; charset=utf-8"
+        }
+        _ => "application/octet-stream",
     }
-    if let Some(id) = resource
-        .strip_prefix("commits/")
-        .filter(|id| !id.is_empty())
-    {
-        return Ok(json(&reads::commit(state, &path, id).await?));
-    }
-    Err(ApiError::new(
-        StatusCode::NOT_FOUND,
-        "not_found",
-        format!("unknown project resource {resource:?}"),
-    ))
 }
 
 /// The last value of the query parameter `name`.

@@ -18,5 +18,5 @@ pub async fn handler(
     params: super::Params,
     Query(query): Query<QueryPairs>,
 ) -> Response {
-    rest::project_get(&state, &params.rest.join("/"), &query).await
+    rest::project_get(&state, &params.rest, &query).await
 }
