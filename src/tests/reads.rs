@@ -1930,3 +1930,179 @@ async fn content_conflicts_read_as_regions_and_conflicted_commits_are_found() {
         Err(ResolveError::Parse(_))
     ));
 }
+
+const FLAKE_NIX: &[u8] = br#"{
+  description = "Reads demo";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs.utils = {
+    url = "github:numtide/flake-utils";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+  outputs = { self, nixpkgs, utils }: { };
+}
+"#;
+
+const FLAKE_LOCK: &[u8] = br#"{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1720000000, "narHash": "sha256-pkgs",
+        "owner": "NixOS", "repo": "nixpkgs", "rev": "deadbeef", "type": "github"
+      },
+      "original": { "owner": "NixOS", "ref": "nixos-unstable", "repo": "nixpkgs", "type": "github" }
+    },
+    "root": { "inputs": { "nixpkgs": "nixpkgs", "utils": "utils" } },
+    "utils": {
+      "inputs": { "nixpkgs": ["nixpkgs"] },
+      "locked": {
+        "lastModified": 1710000000, "narHash": "sha256-utils",
+        "owner": "numtide", "repo": "flake-utils", "rev": "b1d9ab70", "type": "github"
+      },
+      "original": { "owner": "numtide", "repo": "flake-utils", "type": "github" }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+"#;
+
+#[tokio::test]
+async fn flakes_read_from_the_root_of_a_revision() {
+    use crate::server::reads;
+
+    let fixture = Fixture::new().await;
+    let path = Fixture::path();
+    // An empty project: `trunk()` is the root commit, which has no flake.
+    assert!(reads::flake(&fixture.state, &path, None).await.unwrap().is_none());
+
+    let mut objects = Objects::new();
+    let tree = files_tree(&mut objects, &[
+        ("flake.lock", FLAKE_LOCK),
+        ("flake.nix", FLAKE_NIX),
+    ]);
+    let with_flake = objects.commit(1, &ROOT, &tree, "flake");
+    let plain = objects.tree("README.md", b"# No flake\n");
+    let without = objects.commit(2, &ROOT, &plain, "no flake");
+    fixture
+        .push(objects, &[("main", &with_flake), ("plain", &without)], &[])
+        .await;
+
+    let view = reads::flake(&fixture.state, &path, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.rev, "trunk()");
+    assert_eq!(view.commit.commit_id, hex::encode(&with_flake));
+    assert!(view.problems.is_empty(), "{:?}", view.problems);
+    let nix = view.nix.unwrap();
+    assert_eq!(nix.description.unwrap().string.as_deref(), Some("Reads demo"));
+    let inputs: Vec<(&str, Option<&str>)> = nix
+        .inputs
+        .iter()
+        .map(|input| {
+            let url = input.url.as_ref().and_then(|url| url.string.as_deref());
+            (input.name.as_str(), url)
+        })
+        .collect();
+    assert_eq!(inputs, [
+        ("nixpkgs", Some("github:NixOS/nixpkgs/nixos-unstable")),
+        ("utils", Some("github:numtide/flake-utils")),
+    ]);
+    assert_eq!(nix.inputs[1].inputs[0].follows.string.as_deref(), Some("nixpkgs"));
+    assert_eq!(nix.outputs.unwrap().args, ["self", "nixpkgs", "utils"]);
+    let lock = view.lock.unwrap();
+    let keys: Vec<&str> = lock.nodes.iter().map(|node| node.key.as_str()).collect();
+    assert_eq!(keys, ["root", "nixpkgs", "utils"]);
+    assert_eq!(lock.nodes[2].inputs[0].target.as_deref(), Some("nixpkgs"));
+
+    assert!(
+        reads::flake(&fixture.state, &path, Some("plain"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let (status, body) = rest_get(&fixture, "flake/main", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["rev"], "main");
+    assert_eq!(body["commit"]["commitId"], hex::encode(&with_flake));
+    assert_eq!(body["nix"]["description"]["string"], "Reads demo");
+    assert_eq!(body["nix"]["inputs"][1]["inputs"][0]["follows"]["string"], "nixpkgs");
+    assert_eq!(body["lock"]["version"], 7);
+    let nixpkgs = &body["lock"]["nodes"][1];
+    assert_eq!(nixpkgs["locked"]["lastModified"], 1_720_000_000);
+    assert_eq!(nixpkgs["locked"]["narHash"], "sha256-pkgs");
+    assert_eq!(nixpkgs["original"]["refName"], "nixos-unstable");
+    assert_eq!(nixpkgs["flake"], true);
+    assert_eq!(body["lock"]["nodes"][2]["inputs"][0]["follows"][0], "nixpkgs");
+    assert_eq!(body["problems"], serde_json::json!([]));
+    let (status, body) = rest_get(&fixture, "flake/plain", &[]).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::NOT_FOUND, Some("no_flake")));
+}
+
+#[tokio::test]
+async fn conflicted_and_unreadable_flake_files_are_problems() {
+    use crate::server::reads;
+
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = |objects: &mut Objects, lock: &'static [u8]| {
+        entries_tree(objects, &[
+            ("flake.lock", Entry::File(lock)),
+            ("flake.nix", Entry::File(FLAKE_NIX)),
+        ])
+    };
+    let base = tree(&mut objects, FLAKE_LOCK);
+    let left = tree(&mut objects, b"{\"version\": 7, \"root\": \"left\"}\n");
+    let right = tree(&mut objects, b"{\"version\": 7, \"root\": \"right\"}\n");
+    let parent = objects.commit(1, &ROOT, &base.0, "base");
+    let conflicted = merge_commit(&mut objects, 5, &parent, &[&left, &base, &right], &[]);
+    let broken = files_tree(&mut objects, &[
+        ("flake.lock", b"{\"version\": 4, \"root\": \"root\", \"nodes\": {}}"),
+        ("flake.nix", b"\x7fELF\0\0"),
+    ]);
+    let broken = objects.commit(2, &ROOT, &broken, "broken");
+    let lock_only = objects.tree("flake.lock", FLAKE_LOCK);
+    let lock_only = objects.commit(3, &ROOT, &lock_only, "lock only");
+    fixture
+        .push(
+            objects,
+            &[
+                ("main", &conflicted),
+                ("broken", &broken),
+                ("lock-only", &lock_only),
+            ],
+            &[],
+        )
+        .await;
+    let path = Fixture::path();
+
+    let view = reads::flake(&fixture.state, &path, Some("main"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(view.commit.conflicted);
+    assert_eq!(view.problems, ["flake.lock is conflicted, so it is not read"]);
+    assert!(view.lock.is_none());
+    assert_eq!(
+        view.nix.unwrap().description.unwrap().string.as_deref(),
+        Some("Reads demo")
+    );
+
+    let view = reads::flake(&fixture.state, &path, Some("broken"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(view.nix.is_none() && view.lock.is_none());
+    assert_eq!(view.problems, [
+        "flake.nix is binary, not UTF-8 text",
+        "flake.lock has version 4, which is not supported (versions 5 to 7 are)",
+    ]);
+
+    let view = reads::flake(&fixture.state, &path, Some("lock-only"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(view.nix.is_none() && view.lock.is_some());
+    assert_eq!(view.problems, ["flake.lock has no flake.nix beside it"]);
+}

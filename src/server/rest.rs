@@ -19,6 +19,7 @@
 //! | `compare/{from}/{to}` | [`DiffView`](crate::server::reads::DiffView) from `from`'s tree to `to`'s |
 //! | `conflicts/{rev}` | [`CommitConflicts`](crate::server::reads::CommitConflicts): the conflicted paths of the one commit `rev` names |
 //! | `conflicts/{rev}/{path…}` | [`ConflictDetail`](crate::server::reads::ConflictDetail): the conflict at the path, as regions |
+//! | `flake/{rev}` | [`FlakeView`](crate::server::reads::FlakeView) of the one commit `rev` names; `no_flake` (404) when it has neither `flake.nix` nor `flake.lock` |
 //!
 //! Every error is a JSON body `{"code": "...", "message": "..."}` with its status.
 
@@ -102,6 +103,13 @@ async fn resource(
         [name, from, to] if name == "compare" => {
             Ok(json(&reads::compare(state, &path, from, to).await?))
         }
+        [name, rev] if name == "flake" => match reads::flake(state, &path, Some(rev)).await? {
+            Some(view) => Ok(json(&view)),
+            None => Err(ApiError::not_found(
+                "no_flake",
+                format!("{rev} has neither flake.nix nor flake.lock"),
+            )),
+        },
         [name, rev, file @ ..] if name == "files" => {
             let view = reads::browse(state, &path, Some(rev), &file.join("/")).await?;
             Ok(json(&view))

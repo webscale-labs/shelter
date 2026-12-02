@@ -1,6 +1,6 @@
 # Project Read APIs (plan)
 
-Status: P and M0–M4 are implemented (`src/server/repo/`: `ShelterBackend`, the per-project jj repository with operation mirroring and `at_op`, `Snapshot`'s revisions, files, diffs, and conflicts; the RPCs, the REST API, and the Overview, Files, and Commits sections); M5 and the later items are planned. This document is the plan for the read side of hosted projects: refs, revisions, commits, files, diffs, conflicts, and `flake.nix` data, for Shelter's own code (proposals, merge checks, pages) and for the web UI.
+Status: P and M0–M5 are implemented (`src/server/repo/`: `ShelterBackend`, the per-project jj repository with operation mirroring and `at_op`, `Snapshot`'s revisions, files, diffs, and conflicts; `src/server/flake.rs`, the static flake read; the RPCs, the REST API, and the Overview, Files, Commits, and Flake sections); the later items are planned. This document is the plan for the read side of hosted projects: refs, revisions, commits, files, diffs, conflicts, and `flake.nix` data, for Shelter's own code (proposals, merge checks, pages) and for the web UI.
 
 ## Decisions
 
@@ -96,8 +96,8 @@ impl Snapshot {
     async fn conflicted_commits(&self, revset: &str, limit: usize) -> Result<Vec<CommitId>, ResolveError>;
         // (revset) & conflicts(), at most `limit`, within the revset timeout
 
-    // flake (F1)
-    async fn flake(&self, commit: &CommitId) -> ApiResult<Option<FlakeInfo>>;
+    // flake (F1): not a `Snapshot` method; `reads::flake` reads both files with `read_path`
+    // and parses them with the pure `src/server/flake.rs`.
 }
 ```
 
@@ -112,19 +112,20 @@ impl Snapshot {
 
 Constants in `Limits::default()`, not new server options: files per diff, patch bytes per file, bytes per read file (the frame header's size is checked before decompression), rows per revset page, and a revset evaluation timeout. Every truncation is a field of the result. A file is binary when its first 8000 bytes hold a NUL or it is not UTF-8.
 
-## Flake data (F1)
+## Flake data (F1, implemented)
 
-`src/server/repo/flake.rs`, reading `flake.nix` and `flake.lock` from the commit's root:
+`src/server/flake.rs` parses; `reads::flake` reads `flake.nix` and `flake.lock` from the root directory of the commit `rev` names (default `trunk()`) with `Snapshot::read_path`, at most 1 MiB each (`MAX_FLAKE_FILE`). Nothing is evaluated and no `nix` process runs.
 
-- `flake.lock` (JSON, `serde_json`): the input graph from `root`, `follows` edges, and each node's `original` and `locked` (`type`, `owner`, `repo`, `url`, `rev`, `ref`, `narHash`, `lastModified`).
-- `flake.nix` through `rnix` (a concrete syntax tree, no evaluation): literal `description`, `inputs.<name>.url`, `inputs.<name>.follows`, `inputs.<name>.flake`, and `nixConfig`. An attribute with a computed value is reported as `dynamic`, never guessed.
-- A conflicted `flake.nix` or `flake.lock` yields the conflict, not a parse.
+- `flake.lock` (JSON, `serde_json`), versions 5 to 7 as Nix reads them (`lockfile.cc`); another version is a problem, not a parse. Version 5 may keep `lastModified` and `narHash` in an `info` object, which is merged into `locked`; version 7 adds `parent` (relative path inputs). The result is the nodes reachable from `root` (root first, then breadth first; Nix ignores the others too), each with its inputs (a node, or a `follows` path of names from the root, resolved to its target node as `LockFile::findInput` does, cycles and dangling paths reported), `flake = false`, and its `original` and `locked` references: `type` (as `kind`), `owner`, `repo`, `url`, `rev`, `ref` (as `refName`), `narHash`, `lastModified` typed, every other attribute (`id`, `path`, `dir`, `revCount`, …) kept as a name and a string.
+- `flake.nix` through `rnix` 0.15 (a rowan syntax tree, no evaluation). The top-level attribute set's bindings are flattened, so nested (`inputs = { a.url = …; }`) and flat (`inputs.a.url = …;`) forms read alike: literal `description`; per input `url`, `follows`, `flake`, `inputs.<x>.follows`, its other attributes (`type`, `owner`, `repo`, …) with dotted names, and its whole value when it is not an attribute set; `nixConfig`'s attributes; the `outputs` function's pattern names, `...`, and `@` binding; every other attribute with its dotted name. A value is a literal string, boolean, integer, or list of strings, or else `dynamic` with its source text (interpolation, `let`, `with`, calls, references, `inherit`, and literals of other kinds alike), never guessed. A file that is not an attribute set (e.g. wrapped in `let`) reports what it is instead. Syntax errors, attributes defined twice, and computed attribute names are problems beside the result.
+- A conflicted, binary, oversized, symlinked, or directory `flake.nix` or `flake.lock` is a problem naming the file, not a parse. Neither file present: no flake (`None`; REST `no_flake`, 404). A `flake.lock` without `flake.nix` is read, with a problem.
+- Deviations from the first plan: the parser lives in `src/server/flake.rs`, not `src/server/repo/`, and is pure (no `Snapshot::flake`), since it needs nothing of jj but `read_path`. Its result types are the wire types themselves (`#[treat::schema]` in `flake.rs`, `$/flake` in TypeScript), with `FlakeView` in `reads.rs` around them. A conflicted file is reported as a problem rather than as its conflict; the Files section shows the conflict.
 
 ## HTTP surface
 
-- **Treat RPCs** (`src/server/reads.rs`), for the web UI, through `SignedIn` like the existing RPCs: `project_refs`, `resolve_revision`, `project_log`, `commit_detail`, `browse_files`, `project_readme`, `revision_diff`, `compare_revisions`, `commit_conflicts`, `conflict_file` (implemented), then `flake_info`. Commit IDs travel as hex, change IDs as jj's reverse hex, each with its shortest unique prefix length. The DTOs use `#[treat::schema]` and follow `DiffFileData`, `ConflictFile`, `Region`, and `Term`; the pages map them onto the components' types (a `ConflictRegion` is a record with a `kind` and both `lines` and `sides`/`bases`, since Treat tags data enums as `type`/`value`; `src/lib/conflicts.ts` maps it). A log pages by `offset` within the current operation; every response carries its `op_seq`, so a client sees when the project changed between pages.
+- **Treat RPCs** (`src/server/reads.rs`), for the web UI, through `SignedIn` like the existing RPCs: `project_refs`, `resolve_revision`, `project_log`, `commit_detail`, `browse_files`, `project_readme`, `revision_diff`, `compare_revisions`, `commit_conflicts`, `conflict_file`, and `flake_info` (implemented). Commit IDs travel as hex, change IDs as jj's reverse hex, each with its shortest unique prefix length. The DTOs use `#[treat::schema]` and follow `DiffFileData`, `ConflictFile`, `Region`, and `Term`; the pages map them onto the components' types (a `ConflictRegion` is a record with a `kind` and both `lines` and `sides`/`bases`, since Treat tags data enums as `type`/`value`; `src/lib/conflicts.ts` maps it). A log pages by `offset` within the current operation; every response carries its `op_seq`, so a client sees when the project changed between pages.
 - **REST** under `/api/v1`, as native method files in `src/routes/api/v1/`, JSON, for agents, scripts, and other integrations:
-  - `/api/v1/projects/{path}/-/{resource}`, split at the first `-` path segment like the protocol's routes (`src/server/rest.rs`); segments are decoded one by one, so a revision with a `/` is one segment when the `/` is encoded as `%2F`. Resources mirror the RPCs (`refs`, `revisions/{rev…}`, `log?revset=&offset=&limit=`, `commits/{id}`, `files/{rev}[/{path…}]` (a directory's entries or a file), `diff/{rev…}`, `compare/{from}/{to}`, `conflicts/{rev}` (the conflicted paths) and `conflicts/{rev}/{path…}` (one conflicted file as regions; `path_not_conflicted` otherwise) implemented; then `flake/{rev}`). The DTOs are the RPCs', serialized with their wire names.
+  - `/api/v1/projects/{path}/-/{resource}`, split at the first `-` path segment like the protocol's routes (`src/server/rest.rs`); segments are decoded one by one, so a revision with a `/` is one segment when the `/` is encoded as `%2F`. Resources mirror the RPCs (`refs`, `revisions/{rev…}`, `log?revset=&offset=&limit=`, `commits/{id}`, `files/{rev}[/{path…}]` (a directory's entries or a file), `diff/{rev…}`, `compare/{from}/{to}`, `conflicts/{rev}` (the conflicted paths), `conflicts/{rev}/{path…}` (one conflicted file as regions; `path_not_conflicted` otherwise), and `flake/{rev}` (`no_flake` when the commit has neither file), all implemented). The DTOs are the RPCs', serialized with their wire names.
   - `raw/{rev}/{file…}` returns the bytes, with `Content-Type` sniffed safely (never HTML), and `Cache-Control: immutable` when `rev` is a full commit ID. The web UI uses it for images and downloads.
   - Errors use one JSON body (`{ "code", "message" }`). The protocol's protobuf `Error` and its `protobuf_errors` layer cover only `/api/shelter/`.
   - Access: projects have no visibility setting, so every signed-in user (RPCs) and every API caller (REST: `ApiCaller`, a cookie session or a bearer token) may read every project; the guards are the whole check. Per-project read permissions will add one check shared by both surfaces when projects get visibility.
@@ -150,7 +151,7 @@ The protocol is a special-purpose sync interface; the general JSON API belongs a
 | M2 | Files: `Snapshot::read_path`, `browse`/`readme`/`raw`, REST `files/{rev}[/{path…}]` and `raw/{rev}/{path…}`, README on the overview page, the Files section (done) | M1 |
 | M3 | Diffs: `Snapshot::commit_diff` (against `merge_commit_trees` of the parents) and `compare`, unified patches from jj's line diff, stats, the Commits section with the log and a commit's diff (done) | M2 |
 | M4 | Conflicts: conflicted paths and their kinds, structured regions (also in diffs), `conflicted_commits` for the merge checks, conflicted bookmarks on the overview, conflicted files in `ConflictView` (done) | M3 |
-| M5 | Flake F1 and the Flake page | M2 |
+| M5 | Flake F1 (`src/server/flake.rs`, `reads::flake`, RPC `flake_info`, REST `flake/{rev}`) and the Flake page (done) | M2 |
 | Later | Rename detection (`get_copy_records`), file history, `jj_lib::annotate` blame, signature verification for `trunk_merge_changes_signed`, flake evaluation (F2) in the sandbox | — |
 
 ## Testing

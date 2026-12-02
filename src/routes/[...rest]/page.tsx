@@ -1,5 +1,6 @@
-import { ProjectFiles } from "@/components/project-files";
 import { ProjectCommits } from "@/components/project-commits";
+import { ProjectFiles } from "@/components/project-files";
+import { ProjectFlake } from "@/components/project-flake";
 import { ProjectOverview } from "@/components/project-overview";
 import { SearchArea } from "@/components/shell/command-palette";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
@@ -39,6 +40,8 @@ export default async function ProjectPage({ request, response }: PageProps) {
           segments={sectionSegments(request.params.rest)}
           searchParams={request.searchParams}
         />
+      ) : route.section === "flake" ? (
+        <ProjectFlake path={route.path} segments={sectionSegments(request.params.rest)} />
       ) : (
         <Empty className="border border-dashed border-border bg-card">
           <EmptyHeader>

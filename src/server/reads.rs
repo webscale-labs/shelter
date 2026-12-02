@@ -1,6 +1,6 @@
 //! Reads of hosted projects for the web UI (Treat RPCs) and the JSON REST API
-//! ([`crate::server::rest`]): refs, revisions, commit logs, commits, files, diffs, and conflicts,
-//! with jj's semantics through [`Snapshot`].
+//! ([`crate::server::rest`]): refs, revisions, commit logs, commits, files, diffs, conflicts, and
+//! flakes, with jj's semantics through [`Snapshot`].
 //!
 //! Every call reads the project's current operation and reports its `op_seq`, so a client that
 //! pages through a log can tell when the project changed between pages. Commit IDs are lower-case
@@ -22,6 +22,9 @@ use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::flake;
+use crate::server::flake::FlakeLock;
+use crate::server::flake::FlakeNix;
 use crate::server::repo::conflicts;
 use crate::server::repo::conflicts::ConflictFileData;
 use crate::server::repo::diffs::Change;
@@ -32,6 +35,7 @@ use crate::server::repo::files::FileData;
 use crate::server::repo::files::PathRead;
 use crate::server::repo::snapshot::CommitInfo;
 use crate::server::repo::snapshot::NamedRef;
+use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
 
 /// The revset of a log that names none: every visible commit, in jj's order.
@@ -856,6 +860,125 @@ pub async fn conflict(
     })
 }
 
+/// Most bytes of `flake.nix` or `flake.lock` that a flake read parses.
+pub const MAX_FLAKE_FILE: usize = 1 << 20;
+
+/// The flake in the root directory of a commit. Whatever keeps a file from being read (a
+/// conflict, binary content, a size over [`MAX_FLAKE_FILE`], a JSON or syntax error) is one of
+/// the `problems`, each naming its file.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlakeView {
+    pub op_seq: i64,
+    /// The revision as asked for.
+    pub rev: String,
+    pub commit: CommitSummary,
+    /// `flake.nix`, when the commit has it and it could be read.
+    pub nix: Option<FlakeNix>,
+    /// `flake.lock`, when the commit has it and it could be read.
+    pub lock: Option<FlakeLock>,
+    pub problems: Vec<String>,
+}
+
+/// A file of a flake: absent, present but unreadable (a problem says why), or its text.
+enum FlakeFile {
+    Missing,
+    Unreadable,
+    Text(String),
+}
+
+/// The text of `name` in the root directory of `id`, or a problem.
+async fn flake_file(
+    snapshot: &Snapshot,
+    id: &CommitId,
+    name: &str,
+    problems: &mut Vec<String>,
+) -> ApiResult<FlakeFile> {
+    let problem = match snapshot
+        .read_path(id, &repo_path(name)?, Some(MAX_FLAKE_FILE))
+        .await?
+    {
+        PathRead::Missing => return Ok(FlakeFile::Missing),
+        PathRead::Directory(_) => "is a directory",
+        PathRead::File(data) => match data.kind {
+            files::EntryKind::Conflict => "is conflicted, so it is not read",
+            files::EntryKind::Symlink => "is a symbolic link, which is not followed",
+            files::EntryKind::Submodule | files::EntryKind::Directory => "is not a file",
+            files::EntryKind::File if data.truncated => "is larger than 1 MiB, so it is not read",
+            files::EntryKind::File => match String::from_utf8(data.bytes) {
+                Ok(text) if !text.contains('\0') => return Ok(FlakeFile::Text(text)),
+                _ => "is binary, not UTF-8 text",
+            },
+        },
+    };
+    problems.push(format!("{name} {problem}"));
+    Ok(FlakeFile::Unreadable)
+}
+
+/// The flake of the one commit `rev` (default [`DEFAULT_FILES_REV`]) names; `None` when its root
+/// directory has neither `flake.nix` nor `flake.lock`.
+pub async fn flake(
+    state: &AppState,
+    path: &ProjectPath,
+    rev: Option<&str>,
+) -> ApiResult<Option<FlakeView>> {
+    let rev = rev
+        .filter(|rev| !rev.trim().is_empty())
+        .unwrap_or(DEFAULT_FILES_REV);
+    let snapshot = state.registry.snapshot(path, None).await?;
+    let id = snapshot.resolve(rev).await?;
+    let mut problems = Vec::new();
+    let nix_file = flake_file(&snapshot, &id, "flake.nix", &mut problems).await?;
+    let lock_file = flake_file(&snapshot, &id, "flake.lock", &mut problems).await?;
+    if matches!(
+        (&nix_file, &lock_file),
+        (FlakeFile::Missing, FlakeFile::Missing)
+    ) {
+        return Ok(None);
+    }
+    if matches!(nix_file, FlakeFile::Missing) {
+        problems.push("flake.lock has no flake.nix beside it".to_owned());
+    }
+    let nix = match nix_file {
+        FlakeFile::Text(text) => {
+            let (nix, found) = flake::parse_nix(&text);
+            problems.extend(
+                found
+                    .into_iter()
+                    .map(|problem| format!("flake.nix {problem}")),
+            );
+            Some(nix)
+        }
+        FlakeFile::Missing | FlakeFile::Unreadable => None,
+    };
+    let lock = match lock_file {
+        FlakeFile::Text(text) => match flake::parse_lock(&text) {
+            Ok((lock, found)) => {
+                problems.extend(
+                    found
+                        .into_iter()
+                        .map(|problem| format!("flake.lock {problem}")),
+                );
+                Some(lock)
+            }
+            Err(err) => {
+                problems.push(format!("flake.lock {err}"));
+                None
+            }
+        },
+        FlakeFile::Missing | FlakeFile::Unreadable => None,
+    };
+    let info = snapshot.commit(&id).await?;
+    Ok(Some(FlakeView {
+        op_seq: op_seq(snapshot.op_seq()),
+        rev: rev.to_owned(),
+        commit: CommitSummary::from(&info),
+        nix,
+        lock,
+        problems,
+    }))
+}
+
 /// The error of a read RPC: the message and status of a client error, or an internal failure.
 fn rpc_error(err: ApiError) -> treat::Error {
     if err.status.is_server_error() {
@@ -1013,6 +1136,21 @@ pub async fn conflict_file(
     file: String,
 ) -> treat::Result<ConflictDetail> {
     async { conflict(state, &project_path(&path)?, &rev, &file).await }
+        .await
+        .map_err(rpc_error)
+}
+
+/// The flake of the one commit `rev` names (default: the default bookmark) in the project at
+/// `path`: `flake.lock`'s input graph and the literal parts of `flake.nix`, without evaluating
+/// anything. `None` when the commit has neither file.
+#[treat::rpc]
+pub async fn flake_info(
+    state: &AppState,
+    _signed_in: treat::extract::Extract<SignedIn>,
+    path: String,
+    rev: Option<String>,
+) -> treat::Result<Option<FlakeView>> {
+    async { flake(state, &project_path(&path)?, rev.as_deref()).await }
         .await
         .map_err(rpc_error)
 }
