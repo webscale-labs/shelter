@@ -1096,3 +1096,134 @@ async fn scratch_writes_stay_within_one_budget_and_end_with_the_job() {
     assert!(jj_repo::error_chain(&err).contains("inside a job"));
     assert_eq!(budget.used(), 0);
 }
+
+/// The JSON body and status of a REST request for `resource` of the fixture's project.
+async fn rest_get(fixture: &Fixture, resource: &str, query: &[(&str, &str)]) -> (StatusCode, serde_json::Value) {
+    let query: Vec<(String, String)> = query
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect();
+    let response =
+        crate::server::rest::project_get(&fixture.state, &format!("{PATH}/-/{resource}"), &query)
+            .await;
+    let status = response.status();
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test]
+async fn reads_serve_refs_revisions_logs_and_commits() {
+    use crate::server::reads;
+
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree("a.txt", b"a\n");
+    let a = objects.commit(1, &ROOT, &tree, "a");
+    let b = objects.commit(2, &a, &tree, "b");
+    let seq = fixture
+        .push(objects, &[("main", &b)], &[("v1", &a)])
+        .await;
+    fixture
+        .set_conflicted_bookmark("split", vec![a.clone(), ROOT.to_vec().into(), b.clone()])
+        .await;
+    let path = Fixture::path();
+
+    let refs = reads::refs(&fixture.state, &path).await.unwrap();
+    assert_eq!(refs.op_seq, i64::try_from(seq).unwrap() + 1);
+    let main = &refs.bookmarks[0];
+    assert_eq!(main.name, "main");
+    assert!(!main.conflicted);
+    assert_eq!(main.adds, [Some(hex::encode(&b))]);
+    assert!(main.removes.is_empty());
+    let split = &refs.bookmarks[1];
+    assert!(split.conflicted);
+    assert_eq!(split.adds, [Some(hex::encode(&a)), Some(hex::encode(&b))]);
+    assert_eq!(split.removes, [Some(hex::encode(ROOT))]);
+    assert_eq!(refs.tags[0].adds, [Some(hex::encode(&a))]);
+
+    let view = reads::resolve(&fixture.state, &path, "main").await.unwrap();
+    let commit = &view.commit;
+    assert_eq!(commit.commit_id, hex::encode(&b));
+    assert_eq!(commit.change_id, reverse_hex(&[2; 16]));
+    assert_eq!(commit.parents, [hex::encode(&a)]);
+    assert_eq!(commit.description, "b\n");
+    assert_eq!(commit.author.email, "alice@example.com");
+    assert_eq!(commit.author.timestamp.timestamp(), 1_700_000_000);
+    assert_eq!(commit.author.tz_offset_minutes, 60);
+    let prefix = &commit.change_id[..usize::try_from(commit.change_prefix_len).unwrap()];
+    assert_eq!(
+        reads::resolve(&fixture.state, &path, prefix).await.unwrap().commit,
+        *commit
+    );
+    let err = reads::resolve(&fixture.state, &path, "split").await.unwrap_err();
+    assert_eq!((err.status, err.code), (StatusCode::CONFLICT, "conflicted_ref"));
+
+    // The default log is every visible commit, root included, children first.
+    let page = reads::log(&fixture.state, &path, None, 0, Some(2)).await.unwrap();
+    assert_eq!(page.revset, reads::DEFAULT_LOG_REVSET);
+    let ids: Vec<&str> = page.commits.iter().map(|c| c.commit_id.as_str()).collect();
+    assert_eq!(ids, [hex::encode(&b), hex::encode(&a)]);
+    assert!(page.more);
+    let page = reads::log(&fixture.state, &path, Some("::v1"), 1, None).await.unwrap();
+    assert_eq!(page.offset, 1);
+    assert_eq!(page.commits[0].commit_id, hex::encode(ROOT));
+    assert!(!page.more);
+    let err = reads::log(&fixture.state, &path, None, 0, Some(0)).await.unwrap_err();
+    assert_eq!(err.code, "bad_limit");
+
+    let view = reads::commit(&fixture.state, &path, &hex::encode(&a)).await.unwrap();
+    assert_eq!(view.commit.description, "a\n");
+    let err = reads::commit(&fixture.state, &path, &hex::encode(&a)[..12]).await.unwrap_err();
+    assert_eq!((err.status, err.code), (StatusCode::BAD_REQUEST, "bad_commit_id"));
+    let err = reads::commit(&fixture.state, &path, &"ab".repeat(20)).await.unwrap_err();
+    assert_eq!((err.status, err.code), (StatusCode::NOT_FOUND, "object_not_found"));
+}
+
+#[tokio::test]
+async fn rest_serves_json_and_json_errors() {
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let tree = objects.tree("a.txt", b"a\n");
+    let a = objects.commit(1, &ROOT, &tree, "a");
+    let b = objects.commit(2, &a, &tree, "b");
+    fixture.push(objects, &[("feature/x", &b)], &[]).await;
+
+    let (status, refs) = rest_get(&fixture, "refs", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(refs["bookmarks"][0]["name"], "feature/x");
+    assert_eq!(refs["bookmarks"][0]["adds"][0], hex::encode(&b));
+
+    // A bookmark name with a slash: everything after `revisions/` is the revision.
+    let (status, view) = rest_get(&fixture, "revisions/feature/x-", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["commit"]["commitId"], hex::encode(&a));
+
+    let (status, page) =
+        rest_get(&fixture, "log", &[("revset", "::feature/x"), ("limit", "1")]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["commits"][0]["commitId"], hex::encode(&b));
+    assert_eq!(page["more"], true);
+
+    let (status, view) = rest_get(&fixture, &format!("commits/{}", hex::encode(&b)), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["commit"]["parents"][0], hex::encode(&a));
+
+    for (resource, query, status, code) in [
+        ("revisions/nope", vec![], StatusCode::NOT_FOUND, "revision_not_found"),
+        ("log", vec![("revset", "::(")], StatusCode::BAD_REQUEST, "bad_revset"),
+        ("log", vec![("offset", "-1")], StatusCode::BAD_REQUEST, "bad_parameter"),
+        ("commits/xyz", vec![], StatusCode::BAD_REQUEST, "bad_commit_id"),
+        ("bogus", vec![], StatusCode::NOT_FOUND, "not_found"),
+    ] {
+        let (actual, body) = rest_get(&fixture, resource, &query).await;
+        assert_eq!((actual, body["code"].as_str().unwrap()), (status, code), "{resource}");
+        assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+    let response =
+        crate::server::rest::project_get(&fixture.state, "nobody/nothing/-/refs", &vec![]).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
