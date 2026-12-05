@@ -1,0 +1,321 @@
+# Proposals & Merge Groups (Design)
+
+Status: Design spec (not yet implemented). The backend (server, protocol, schema, and the `shl pr` CLI) is planned in [Backend Implementation Plan](#backend-implementation-plan) (milestones P0–P7), which also amends this spec where the codebase requires it. This document defines Shelter's jujutsu-native **Proposals** (equivalent to pull requests), supporting both regular bookmarks and anonymous proposal-owned refs, **Tier 2 Merge Groups** (stacked landing via cut points), server-side auto-rebase, the `shl proposal` (`shl pr`) CLI flow, SeaORM schema changes, and the web UI.
+
+> [!NOTE]
+> Section 5 (**Web UI & UX**) and the review tables in Section 3 are reconciled against the Shelter Figma `Toddframes` page (`Proposals page` `306:9074` and `Proposal page` `306:9284`, screens 1–16).
+
+## Core Decisions
+
+| Topic | Decision |
+| --- | --- |
+| Source ref | Proposals support both **named bookmarks** (`v2-rewrite → trunk`) and **anonymous proposal-owned refs** (`pr-42 → trunk`) stored in a hidden server namespace. |
+| Stacking model | **One Proposal, multiple Merge Groups** using lightweight **cut points** (no heavy sub-PRs). A proposal with no cut points is 1 implicit unnamed group with zero extra UI chrome. |
+| Graph scope | **Tier 2 (choke-point cut points):** cut points are allowed at any commit in `to_bookmark..head` that cleanly partitions the DAG (every commit is before or after the cut, with no merge-from-trunk bypassing it). Non-linear diamonds stay grouped as one indivisible unit while linear segments around them remain splittable. Schema uses `boundary_change_id` so Tier 3 (parallel DAG merge groups) stays an additive upgrade later. |
+| Stack direction | **Oldest-at-top** (`trunk()` / merged groups at the top, next-to-merge below, remaining groups downward to proposal head), consistent across Proposal creation, Conversation, Changes, Evolution, and Conflict views. |
+| Who edits cut points | Both the **proposal author** and **project maintainers** (admins/maintainers). |
+| Partial merge & rebase | Server **auto-rebases** remaining unmerged groups onto the updated `to_bookmark` in the same atomic VCS operation via `jj-lib`. |
+| Approvals after auto-rebase | **Preserved** when the server auto-rebase is conflict-free (remapped to the new commit IDs). Checks will re-run on the new boundary commit IDs once a CI system exists; until then the checks gate reports `not_configured`. |
+| Review features (Figma parity) | Includes **inline diff comments** anchored to `(change_id, file_path, line)` (carried across rewrites and ported as `Addressed in rev N` in Evolution), **per-file `Viewed` checkboxes**, and **per-change `Mark change reviewed`** progress tracking. |
+| Signing on server merges | Open decision (deferred alongside `trunk_merge_changes_signed` verification in [project-reads.md](project-reads.md)). |
+| CLI ergonomics | Single smart create-or-update command (`shl proposal` / `shl pr`), with locally tracked anonymous proposals visible in the user's own `jj log` as `pr-42@origin` (invisible to other users unless they opt in). |
+
+---
+
+## 1. VCS Protocol & Hidden Proposal Refs
+
+Extend `shelter.v1` ([crates/shelter-proto/proto/shelter/v1/api.proto](../crates/shelter-proto/proto/shelter/v1/api.proto)) with a third ref namespace dedicated to anonymous proposals, separate from `bookmarks` and `tags`:
+
+- **Naming:** `pr-<scoped_id>` (e.g. `pr-42`) — no slash, so no Git ref path-prefix collisions (`refs/remotes/<remote>/pr-42`) with user bookmarks; exact collisions are prevented by reserving the name for bookmarks ([G2](#amendments-from-the-codebase)).
+- **`View`:** add `repeated Ref proposals = 4;` (sorted by name, same `RefTarget` merge representation).
+- **`FetchRequest`:** add `repeated string proposals = 6;`.
+  - When empty (default `shl fetch` / `shl clone`): server returns **no** proposal refs in `View.proposals`. Other contributors' repos and `jj log` never see anonymous proposals.
+  - When non-empty: server returns the matching entries in `View.proposals` and includes their commits in the fetch pack. Omission of a previously tracked name signals that the proposal was merged/closed and its ref deleted, so `shl` untracks it locally.
+- **`PushRequest` / `RefUpdateResult` / `RefChange`:** support proposal ref updates alongside `bookmarks` and `tags` (e.g. `repeated RefUpdate proposals = 8;` and a `RefKind` enum replacing `bool is_tag`).
+  - Protocol `push` only allows CAS-updating **existing** open anonymous proposal refs for authorized callers (author or maintainer). Creating a new anonymous proposal ref happens atomically through the Forge REST API (`POST /api/v1/projects/{path}/-/proposals`).
+- **GC (`src/server/prune.rs`):** treat `view.proposals` and `StoredOperation.pinned_commits` (proposal history, see [G4](#amendments-from-the-codebase)) as GC roots alongside `bookmarks` and `tags`.
+- **`jj-lib` cache (`src/server/repo/jj_repo.rs`):** add `view.proposals` targets to the mirrored jj view's **heads** so revsets, diffs, conflicts, and shortest prefixes see all proposal commits, while keeping them out of `Snapshot::refs().bookmarks` (exposed separately if needed).
+
+---
+
+## 2. CLI Flow (`shl proposal` / `shl pr`)
+
+`shl pr` is an alias for `shl proposal`.
+
+```text
+shl pr [-r REVSET | -b BOOKMARK] [--to BOOKMARK]
+       [-t TITLE] [-m BODY] [--draft] [--cut REVSET]...
+       [--new] [--dry-run] [--web]
+shl pr <NUMBER> [-r REVSET] [--dry-run]
+shl pr list [--mine | --state open|draft|merged|closed]
+shl pr view [NUMBER] [--web]
+shl pr fetch <NUMBER>
+shl pr checkout <NUMBER> [--group N]
+shl pr untrack <NUMBER>
+```
+
+### Smart create-or-update resolution (`shl pr`)
+Target revision defaults to `@` if non-empty, else `@-` (overridden by `-r REVSET`). When `-b BOOKMARK` is given, it opens a bookmark-backed proposal. Otherwise:
+
+1. **Rewritten tracked proposal:** If a tracked `pr-<N>@<remote>`'s Change ID exists locally at a newer commit and is the target revision (or its head), update proposal `#N`.
+2. **Extended tracked proposal:** Walking ancestors from target toward `trunk()` hits a tracked `pr-<N>@<remote>` before `trunk()` → update proposal `#N` (extending its head), unless `--new` is passed.
+3. **Fresh stack:** No tracked proposal ref between `trunk()` and target → create a new anonymous proposal.
+4. **Ambiguous:** Refuse and list active tracked proposals so the user passes `shl pr <NUMBER>` or `shl pr --new`.
+
+*(Interactive title/body behavior when `-t` is omitted—auto-title from first change vs. `$EDITOR`—is left open to tune once the CLI is usable.)*
+
+### Local tracking & sync
+- Locally tracked anonymous proposals are stored in `.jj/repo/shelter/` and mirrored as remote-only refs (`pr-42@origin`) via the same Git-ref import path used by `shl fetch`.
+- They appear in the tracking user's `jj log`, work in stock `jj` revsets (`jj diff --from pr-42@origin`), and keep fetched commits reachable from jj's GC.
+- When Shelter auto-rebases remaining groups after a partial merge, the author's next `shl fetch` pulls both `main@origin` and the rebased `pr-42@origin`; jj's Change ID rewrite tracking automatically rebases `@` and local descendants onto the server-rebased stack with evolog links intact.
+- When `#42` finishes merging or closes, the server deletes `pr-42` from `View.proposals`, and the next `shl fetch` automatically untracks and removes `pr-42@origin`.
+
+### Wire flows
+- **Create anonymous proposal:**
+  1. CLI runs `shl push` safety checks (empty description, `git.private-commits`, `git.sign-on-push`, conflict warning).
+  2. CLI negotiates via `POST /api/shelter/v1/.../-/has` and uploads packs via `POST /api/shelter/v1/.../-/packs`.
+  3. CLI calls `POST /api/v1/projects/{path}/-/proposals` with `{ title, body, to_bookmark, draft, cuts, source: { anonymous: { head_commit_id, packs } } }`.
+  4. Server ingests/verifies packs, allocates `work_items.scoped_id` (`#N`) and inserts `work_items`, `proposals`, and `proposal_merge_groups` in one DB transaction, then publishes one `StoredOperation` creating `proposals["pr-N"]`. The operation-log indexer records revision 1 (`proposal_revisions`). The DB and the operation log cannot share a transaction ([G5](#amendments-from-the-codebase)).
+- **Update anonymous proposal:**
+  - Standard CAS push via `POST /api/shelter/v1/.../-/push` updating `proposals["pr-N"]` (reusing lease checks, pending-pack resume, and `--dry-run`).
+  - The operation-log indexer (not a push hook, so bookmark-backed proposals moved by a plain `shl push` are covered too) records a `proposal_revisions` row and reconciles any broken cut points.
+
+---
+
+## 3. SeaORM Database Schema
+
+Follows all conventions in [database-schemas.md](database-schemas.md): `#[sea_orm::model]` under `src/server/entities/`, Jetify TypeID newtypes in `src/server/typeid.rs` + `src/lib/typeid.ts`, and `DeriveActiveEnum` (`String`) in `src/server/enums.rs`.
+
+### New TypeID prefixes
+- `proposal_merge_group` (`ProposalMergeGroupId`)
+- `proposal_revision` (`ProposalRevisionId`)
+- `proposal_event` (`ProposalEventId`)
+- `proposal_diff_thread` (`ProposalDiffThreadId`)
+- `proposal_diff_comment` (`ProposalDiffCommentId`)
+
+### New enums (`src/server/enums.rs`)
+- `ProposalSourceKind`: `bookmark | anonymous`
+- `ProposalGroupState`: `open | draft | merged`
+- `ProposalMergeStrategy`: `rebase | squash`
+- `ProposalRevisionTrigger`: `opened | pushed | auto_rebased | group_merged`
+- `ProposalEventKind`: `cut_added | cut_moved | cut_removed | cut_reconciled | group_updated | group_merged | state_changed`
+- `DiffSide`: `old | new`
+
+### Entity changes
+
+| Table | Key Columns | Constraints / Foreign Keys | Purpose |
+| --- | --- | --- | --- |
+| `proposals` *(recreated)* | `id`, `work_item_id`, `author_id`, `name`, `body`, `state`, `source_kind`, `source_ref`, `to_bookmark`, `last_op_seq: Option<i64>`, `pending_merge: Option<Json>`, `merged_at`, `closed_at`, `created_at`, `updated_at` | Replaces `from_bookmark` with `source_kind` + `source_ref`; the table is dropped and recreated (decision D3). `last_op_seq` records the operation that merged or closed the proposal; history is read by pinned commit ID, not `at_op`. `pending_merge` is the intent of a server merge in flight ([G5](#amendments-from-the-codebase)). | Core proposal entity |
+| `projects` *(updated)* | Existing columns + `proposals_op_seq: i64` (default 0) | — | Cursor of the proposal operation-log indexer |
+| `proposal_merge_groups` *(new)* | `id`, `proposal_id`, `title: Option<String>`, `state`, `boundary_change_id: Option<String>`, `merge_order: Option<i32>`, `merge_strategy`, `merged_by_id`, `merged_op_seq`, `merged_base_commit_id`, `merged_head_commit_id`, `merged_change_ids: Option<Json>`, `merged_at`, `created_at`, `updated_at` | `FK proposal_id -> proposals.id` (`Cascade`), `FK merged_by_id -> users.id` (`SetNull`), `INDEX(proposal_id)`. Every proposal has one unmerged tail row (`boundary_change_id = None`) plus one row per cut point and one frozen row per merged group. | Cut-point definitions & frozen landed group history |
+| `proposal_reviews` *(recreated)* | Existing columns + `op_seq: i64`, `target_group_id: Option<ProposalMergeGroupId>` | `FK target_group_id -> proposal_merge_groups.id` (`SetNull`). Dropped and recreated with `proposals` (decision D3). | Review header & interdiff anchor |
+| `proposal_review_commits` *(new)* | Composite PK `(review_id, change_id)`, `commit_id: String` | `FK review_id -> proposal_reviews.id` (`Cascade`). | Exact `(change_id, commit_id)` snapshot reviewed |
+| `proposal_diff_threads` *(new)* | `id`, `proposal_id`, `change_id`, `file_path`, `side` (`DiffSide`), `line: i32`, `original_commit_id`, `original_revision_version: i32`, `resolved_at`, `resolved_by_id`, `created_at` | `FK proposal_id -> proposals.id` (`Cascade`), `FK resolved_by_id -> users.id` (`SetNull`), `INDEX(proposal_id)`, `INDEX(proposal_id, change_id)`. | Inline diff comment thread anchored to the Change ID that last touched the line so comments follow rewrites & port in Evolution |
+| `proposal_diff_comments` *(new)* | `id`, `thread_id`, `author_id`, `review_id: Option<ProposalReviewId>`, `is_pending: bool`, `body`, `created_at`, `updated_at` | `FK thread_id -> proposal_diff_threads.id` (`Cascade`), `FK author_id -> users.id` (`Cascade`), `FK review_id -> proposal_reviews.id` (`SetNull`), `INDEX(thread_id)`. | Replies inside an inline diff thread (supports pending comments submitted via the Review popover) |
+| `proposal_file_views` *(new)* | Composite PK `(proposal_id, user_id, file_path)`, `commit_id: String`, `viewed_at` | `FK proposal_id -> proposals.id` (`Cascade`), `FK user_id -> users.id` (`Cascade`). | Per-file `Viewed` checkbox state in Files & Changes tabs (invalidated when `commit_id` changes for that file) |
+| `proposal_change_reviews` *(new)* | Composite PK `(proposal_id, user_id, change_id)`, `commit_id: String`, `reviewed_at` | `FK proposal_id -> proposals.id` (`Cascade`), `FK user_id -> users.id` (`Cascade`). | Per-change `Mark change reviewed` progress (`2 of 4 reviewed`) in Changes tab & Review popover |
+| `proposal_revisions` *(new)* | `id`, `proposal_id`, `version: i32`, `op_seq: i64`, `head_commit_id`, `base_commit_id`, `trigger`, `actor_id`, `created_at` | `UNIQUE(proposal_id, version)`, `FK proposal_id -> proposals.id` (`Cascade`), `FK actor_id -> users.id` (`SetNull`). | Evolution matrix & interdiffs via `at_op` |
+| `proposal_events` *(new)* | `id`, `proposal_id`, `actor_id`, `kind`, `payload: Option<Json>`, `created_at` | `FK proposal_id -> proposals.id` (`Cascade`), `FK actor_id -> users.id` (`SetNull`), `INDEX(proposal_id)`. | Activity timeline interleaved with `thread_comments` |
+
+---
+
+## 4. Server Stack Engine & Merge Pipeline
+
+### Tier 2 choke-point computation (read path)
+Given the current `Snapshot` (merged and closed proposals read their pinned commit IDs, which stay indexed as hidden commits):
+
+1. Resolve `base = to_bookmark` and `head = source_ref`; evaluate `P = base..head` inside `repo::job::run`.
+2. A commit `X ∈ P` (`X ≠ head`) is a **valid Tier 2 choke point** iff:
+   - Every commit in `P` is in `(::X) ∪ (X::)` (no parallel branch beside `X`), **and**
+   - No commit in `P \ (::X)` has a parent outside `X::` (no merge-from-`trunk` bypassing `X`).
+3. Sort active DB cut points (`boundary_change_id = Some(cid)`) by their topological order in `P` (`base → head`) to partition `P` into ordered unmerged groups `G_1, …, G_k` (with the tail row taking whatever remains up to `head`).
+4. **Reconciliation on push:** If a push squashes/abandons a boundary Change ID or moves it inside a non-linear fork, walk its ancestor(s) in the previous revision's stack (`base_commit_id..head_commit_id`) to snap to the nearest surviving valid choke point (or drop the boundary if empty) and log a `cut_reconciled` event.
+5. **Approval evaluation per group `G_i`:** User `U` approves `G_i` iff for every `(change_id, commit_id)` in `G_i`, `U`'s latest non-comment review covering `change_id` has `state == Approved` and matching `commit_id`. Moving a cut point can shrink an approved group without losing approval, and growing a group never sneaks unreviewed changes past the gate.
+6. **Merge gates per group `G_i`:** Evaluated against `projects.trunk_merge_*` (`approvals_required`, `checks_pass` on `G_i`'s tip commit (reports `not_configured` and does not block until a CI system exists), `no_conflicts` via `Snapshot::conflicted_commits`, and `is_next` / not blocked by a `Draft` group above it).
+
+### Merge + auto-rebase execution (write path)
+
+```mermaid
+flowchart LR
+  A["Pre-flight checks\n(role, gates, non-conflicted trunk)"] --> B["jj-lib job in scratch Session\n1. Land G1 (rebase or squash)\n2. Abort 409 if trunk conflicts\n3. Auto-rebase G2..Gk onto new trunk"]
+  B --> C["Pack scratch objects\n& ingest_pack"]
+  C --> D["Atomic CAS op (push path)\nUpdate to_bookmark +\nUpdate/delete source_ref"]
+  D --> E["SeaORM tx\nFreeze G1, remap clean approvals,\nrecord revision/event"]
+```
+
+1. **Pre-flight at `op_seq = S`:** Verify caller meets `project.trunk_merge_role`, re-check all `trunk_merge_*` gates for `G_1` (or consecutive ready groups `G_1..G_m`), and confirm `to_bookmark` is not conflicted.
+2. **Rewrite in `jj-lib` (`repo::job::run` with `ShelterBackend` scratch `Session`):**
+   - **Land `G_1` onto `to_bookmark`:**
+     - `Rebase`: rebase `base..group_tip` onto `to_bookmark`.
+     - `Squash`: 3-way merge `group_tip` onto `to_bookmark` into one commit with the chosen message.
+     - If `project.trunk_merge_no_conflicts` is true and landing introduces any conflict, abort with `409 merge_conflict` (returning the conflicted paths).
+   - **Auto-rebase remaining suffix (`group_tip..head`):**
+     - Rebase children of `group_tip` onto `new_trunk`.
+     - Always succeeds even if conflicts arise (jj writes conflicted commits cleanly while preserving Change IDs); record which rebased commits stayed conflict-free.
+3. **Publish atomically:** Pack all new objects from the scratch `Session` with `shelter_proto::pack`, ingest via `ingest_pack`, and apply one atomic CAS operation under `project.write_lock`:
+   - `bookmarks[to_bookmark]`: `old_trunk → new_trunk`
+   - Remaining groups exist: `proposals[source_ref]` (or `bookmarks[source_ref]`): `old_head → new_head`
+   - Final group landed: delete `proposals[source_ref]` for `Anonymous` proposals (optional checkbox for `Bookmark` proposals).
+   - Retry on `STALE` race (or return `409 stale_state`).
+4. **Update SeaORM:**
+   - Freeze `G_1` as `Merged` (`merge_order`, `merge_strategy`, `merged_op_seq`, `merged_base_commit_id`, `merged_head_commit_id`, `merged_change_ids`, `merged_by_id`, `merged_at`).
+   - **Preserve approvals on conflict-free auto-rebase:** for every remaining commit `(change_id, old_commit_id → new_commit_id)` that rebased with zero conflicts, remap matching `proposal_review_commits` rows from `old_commit_id` to `new_commit_id`.
+   - Insert `proposal_revisions` (`GroupMerged`) and `proposal_events` (`group_merged`).
+   - If final group, set `proposals.state = Merged`, `last_op_seq = Some(new_op_seq)`, `merged_at = Some(now)`.
+
+---
+
+## 5. Web UI & UX *(reconciled with Figma `Toddframes`)*
+
+Routes: `/{path}/-/proposals`, `/{path}/-/proposals/new?bookmark=<name>`, and `/{path}/-/proposals/{scoped_id}`.
+
+Figma reference (`Toddframes`, page `306:7310`):
+- **Proposals page** (`306:9074`): `Proposals page` (`306:9077`), `Propose a bookmark` (`306:9196`).
+- **Proposal page** (`306:9284`): single-group default screens 1–10 (`306:9287` Conversation, `306:9448` Files, `306:9786` Changes, `306:10002` Evolution, `306:10272` Checks, `306:10934` Review popover, `306:10472` Merged, `306:10628` Merge dialog, `306:10663` Conflict, `306:10773` Contributor view) and multi-group / anonymous `pr-41` prototype screens 11–16 (`412:3161` Merge groups Conversation, `413:3198` Changes, `413:3492` Files, `413:3896` Checks, `412:3389` Review popover, `412:3420` Partial merge dialog).
+
+### Proposals List (`306:9077`)
+- **Toolbar:** Segmented state filter (`Open`, `Draft`, `Merged`, `Closed`) + `Author ▾`, `Checks ▾`, `Sort: Recently updated ▾`, backed by the scoped header search bar (`author:`, `bookmark:`, `status:ready`).
+- **Main list:** Each row displays `#scoped_id`, title, optional `Ready to merge` or `1/3 groups merged` progress pill (multi-group pill shown only when >1 group exists), source pill (`ssh-signing → trunk` for bookmarks or `pr-41 → trunk` for anonymous proposals), head change ID, change/group counts, author (`via shl pr` when anonymous), linked issue (`closes #N`), and right-aligned Checks + Review status (scoped to the next-to-merge group when stacked). Below open proposals sits a compact **Recently merged** list.
+- **Right sidebar:**
+  - **Propose from the CLI:** Copyable `$ shl pr` snippet for pushing and opening/updating an anonymous proposal directly from `jj`.
+  - **Your bookmarks:** Pushed bookmarks without an open proposal yet, each with a one-click `Propose` button leading to the web creation page.
+
+### Propose a Bookmark (`306:9196`)
+- Shows `From <bookmark> → trunk`, oldest-at-top change stack with an optional inline `✂ Add merge group cut point here` divider between valid Tier 2 choke points, Title (pre-filled from first change), Description (drafted from change descriptions), linked `Closes` issues, suggested `Reviewers`, and `Create proposal`.
+- Right sidebar shows `$ shl push <bookmark>` (with a note that `shl pr` opens anonymous proposals directly without bookmarks) and `"Checks run on each merge group's tip"`.
+
+### Proposal Detail (`306:9284`)
+- **Header:** `← All proposals`, title + muted `#scoped_id`, state pill (`Open`, `Open · 1/3 groups merged`, `Draft`, `Merged`, `Closed`), source pill (`ssh-signing → trunk` or `pr-41 → trunk`), metadata (`proposed … by … · N changes · revision V · closes #N`), `Check out ▾` (`shl pr checkout N` / bookmark checkout), and `•••`.
+- **5 Navigation Tabs:** **Conversation** · **Files N** · **Changes N** · **Evolution V** · **Checks ✓ P/T** (or `paused`).
+
+#### 1. Conversation tab (`306:9287`, `412:3161`)
+- **Left column:**
+  - Opening description card (`Markdown` / `MarkdownEditor`).
+  - **Stack / Merge Stack Card (oldest-at-top):**
+    - *Single-group default (zero extra chrome):* header (`Merges N changes into trunk` · `based on trunk … · oldest first · no conflicts · ✂ Split stack`) and flat oldest-to-newest change rows (`change_id`, description, `changed in rev V` pill, `✓ signed`, `+A −D`).
+    - *Multi-group view:* collapsed **`✓ Merged`** groups at the top (expandable/clickable to view frozen landed diff), **`Next to merge`** active group with its check/approval summary, hoverable `✂ Split here (valid choke point)` affordance between linear commits (absent inside non-linear diamonds), explicit `✂ Cut point after <change_id>` dividers with `Move · Remove` actions for authors/maintainers, and **`Draft`** groups below (excluded from merge until marked ready).
+  - Interleaved timeline of review cards (`Changes requested`, `Approved`, `Approved Group N`), comments, and compact VCS/CI events (`merged Group 1 · remaining groups auto-rebased cleanly`, `Approvals preserved on Group 2 · Checks re-ran`, `pushed revision V · view interdiff`).
+  - Bottom comment composer with `Comment` and **`Review ▾`** buttons.
+- **Right sidebar:**
+  - **Ready to merge** card (scoped to **`Ready to merge · Group N`** when >1 group exists): gate checklist (`Checks passing`, `Approved by … (preserved)`, `No conflicts with trunk`, `All changes signed`), primary **`Merge all changes individually`** / **`Merge Group N (K changes)`** button, secondary **`Squash into one change`** / **`Squash Group N into 1 change`** button (plus a `Merge Groups N–M` shortcut when consecutive groups are ready). On the **Contributor view** (`306:10773`), merge buttons are disabled with a lock explanation. On the **Merged** view (`306:10472`), replaced by a `Merged into trunk` summary card.
+  - **Reviewers** card (with per-group status such as `Groups 1–2` when stacked).
+  - **Closes** card (linked issues with upvote badge; stays open until final group merges).
+  - **Bookmark / Source ref** card (`ssh-signing` for bookmarks; `pr-41` with `"Anonymous · auto-deleted on final merge · shl pr checkout 41"` for anonymous proposals).
+
+#### 2. Files tab (`306:9448`, `413:3492`)
+- **Group scope bar** *(shown only when >1 group exists)*: pills for `All unmerged`, `✓ Group 1 (merged)`, `Group 2 · Next to merge`, `Draft · Group 3`, plus a right-aligned `Review Group N ▾` trigger.
+- **Left rail:** Filterable `FileTree` with `N viewed` counter, per-file checkmarks, `+A −D` stats, and unresolved inline comment count.
+- **Right pane:** Combined diff header (`All changes combined` or active group summary, `Unified | Split` toggle, `Whitespace ▾`) followed by collapsible file diff cards showing `from <change_id>`, per-file **`Viewed`** checkbox (`proposal_file_views`), and **inline diff comments** (`proposal_diff_threads` / `proposal_diff_comments`) anchored to the change that last touched the line (`on <change_id> · line L`) with `Resolve` and inline reply composer.
+
+#### 3. Changes tab (`306:9786`, `413:3198`)
+- **Left stack rail (oldest-at-top):** Starts with `◆ <trunk_change_id> trunk() · base` at the top, followed by changes in oldest-to-newest order (and `J / K` keyboard navigation hint). When >1 group exists, adds an `"All unmerged changes"` shortcut, collapsed `✓ Merged` groups, `Next` / `Draft` group headers, `cut` boundary pills, and `✂ Cut point · Edit` dividers. Each change row shows `changed in rev V`, comment count, and `✓ reviewed` progress.
+- **Right detail pane:** Selected change metadata (`change_id`, `commit`, group badge, `auto-rebased` / `changed in rev V`, signature badge), **`↑ Older`** / **`Newer ↓`** navigation buttons, full description, `Comment on change`, `View in Evolution`, **`Mark change reviewed`** (`proposal_change_reviews`), scope toggle (`This change only | Up to this change`, or `Whole Group N` when stacked), and file diffs with `Viewed` checkboxes.
+
+#### 4. Evolution tab (`306:10002`)
+- **Revision matrix (oldest-at-top rows):** Columns for each `proposal_revisions` entry (`Rev 1`, `Rev 2 [from]`, `Rev 3 [current] [to]`), showing each Change ID's commit prefix and transition pill (`new`, `rebased`, `rewritten`, `unchanged`, `merged`, `auto-rebased`), plus a bottom `Checks · reviews` summary row.
+- **Interdiff section:** `Rev A ▾ → Rev B ▾` selectors (default `previous → latest`, quick shortcut `since my last review → latest`), `Hide rebase-only changes` checkbox, oldest-at-top per-change interdiffs, and ported inline review threads tagged **`Addressed in rev V`** when the commented line was rewritten.
+
+#### 5. Checks tab (`306:10272`, `413:3896`)
+- **Group boundary bar** *(shown only when >1 group exists)*: switches between each group's boundary commit (`✓ Group 1 (merged) · 8/8`, `✓ Group 2 (bvnqrplm) · 8/8`, `✕ Group 3 (zxcyvbnm) · 6/8`), noting that CI re-runs on each group boundary after auto-rebase.
+- **Matrix & logs:** Nix flake check matrix across target systems (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`), `Re-run` button, expandable inline CubeSandbox microVM log viewer (`Raw log · Download`), right-hand `Sandbox` metadata card (runner, network egress, Nix cache hits, signing key), and `Earlier revisions` history below.
+
+#### 6. Review Popover, Merge Dialog & Conflict View
+- **Review popover (`306:10934`, `412:3389`):** Shows revision & reviewed-change count, optional **Scope** radio box when >1 group exists (`Group N` vs `All unmerged`), verdict radios (`Comment`, `Approve`, `Request changes`), optional summary textarea, pending inline comment count, and `Submit review`.
+- **Merge dialog (`306:10628`, `412:3420`):** Offers `Keep all N changes (rebase)` vs `Squash into one change` with a dry-run VCS preview (`trunk() old → new`, remaining groups auto-rebased onto new trunk on partial merge, source ref & issue disposition). For bookmark final merges, includes checkboxes to delete the bookmark and close linked issues; for anonymous or partial merges, clearly states that `pr-<N>` auto-deletes and linked issues close only when the final group merges.
+- **Conflict view (`306:10663`):** Shown when a proposal conflicts with `trunk` or when a partial-merge auto-rebase introduces conflicts on a later group. Displays a red banner with `Checks paused`, copyable `$ jj rebase` / `$ jj resolve` / `$ shl push` (or `$ shl fetch` + `$ shl pr`) steps, oldest-at-top rebased preview stack (`trunk() · new base` at top → conflicted change → descendants inheriting conflict), and a **`Sides | Conflict markers`** 3-way viewer (`Base`, `trunk changed it to`, `This change wants`).
+
+---
+
+## Backend Implementation Plan
+
+Scope: everything except Section 5's React UI. The Treat RPCs and REST endpoints the UI will call are included.
+
+### Decisions
+
+| Topic | Decision |
+| --- | --- |
+| D1: Push authentication | Protocol POSTs accept an optional caller: a request with an `Authorization` header must authenticate (`ApiCaller`), one without stays anonymous. Proposal ref updates require a caller who is the proposal's author or a project maintainer; bookmark and tag pushes keep today's behavior. Enforcing `trunk_merge_role` / `trunk_moved_by_admin_push` on bookmark pushes is a separate change: until it lands, the merge gates bind server merges only, since a client can still push the target bookmark directly. |
+| D2: Checks gate | `trunk_merge_checks_pass` reports `not_configured` and never blocks until a CI system exists. Nothing queues CI. |
+| D3: Proposal tables | Dropped and recreated. `db::sync_schema` detects the legacy table (`SELECT from_bookmark FROM proposals LIMIT 0` succeeds, on SQLite and Postgres alike), drops `proposal_issues`, `proposal_reviews`, and `proposals`, deletes `work_items` of kind `proposal` (their `thread_comments` cascade), then syncs. The detection is removed once deployed databases have run it. |
+| D4: Retained history | Proposal history is pinned forever, like GitHub's `refs/pull/*`: every replaced proposal head and every non-fast-forward replaced target bookmark position stays in `StoredOperation.pinned_commits`, also after the proposal merged or closed. Reviewed commits and squash-merged originals are ancestors of pinned heads. |
+
+### Amendments from the codebase
+
+| # | Finding | Amendment |
+| --- | --- | --- |
+| G1 | `/api/shelter/v1/*` carries no caller identity (`api::project_post` takes none; [authentication.md](authentication.md)). treat-auth ships API tokens (`Auth::api_tokens().create/list/revoke`) and a device grant; Shelter wires neither. `shl auth login` already stores bearer tokens. | P0 wires identity per D1 and issues tokens. |
+| G2 | No slash avoids path-prefix collisions, not an exact one: bookmark `pr-42` and proposal `pr-42` both map to `refs/remotes/origin/pr-42` in the CLI. | `^pr-[1-9][0-9]*$` is reserved: a push creating such a bookmark is `INVALID`. |
+| G3 | The CLI's `write_bookmark_refs` deletes every `refs/remotes/<remote>/*` that is not a bookmark on a full fetch, and `import_some_refs` with `auto-track-bookmarks` could track `pr-42@origin`, creating a local `pr-42` that `shl push --tracked` would push as a bookmark. | Proposal refs are imported by hand like tags (`import_tags`): `RemoteRef { state: New }` set in the jj view in the same transaction that writes the Git ref under `lock_refs`, reusing `abandon_unreachable_commits` and `record_rewrites` (which rebase `@` onto the server-rebased stack). `pr-*` names are excluded from the bookmark import filter and from the bookmark ref deletion set. |
+| G4 | `prune::plan_rewrite` keeps only what the current view reaches, and `jj_repo::mirror` refuses an old operation once any of its refs was pruned. | `StoredOperation.pinned_commits` (never part of `View`, never fetched): the publish path adds the old target of every changed proposal ref, of every changed bookmark that is an open proposal's `source_ref` (looked up before the write lock), and of every non-fast-forward move of an open proposal's `to_bookmark`. Push, prune, and compaction carry it forward; prune keeps it. History (Evolution, interdiffs, merged groups) is read by commit ID in the current snapshot, where unreachable commits are indexed as hidden commits; nothing depends on `at_op`. |
+| G5 | Operations live in `Storage` and proposal rows in SeaORM: no transaction spans both. A push hook on `pr-N` also misses bookmark proposals moved by a plain `shl push`. | Revisions are derived from the operation log by an idempotent indexer with the cursor `projects.proposals_op_seq`, run after every accepted publish (where `projects::advance` runs) and at startup. Create writes DB rows first, then publishes; the reconciler deletes an anonymous proposal without revisions whose `pr-N` never appeared. A server merge writes `proposals.pending_merge` (planned targets and remaps), publishes, then finalizes; the reconciler finishes the intent if the log holds its operation, else drops it. |
+| G6 | `fetch::view_key` and the Git HTTP clone cache hash the whole view, and cached full clones send that view. | Clone cache keys and headers cover bookmarks and tags only. Proposals are not advertised over Git HTTP. |
+| G7 | No CI system exists. | D2. |
+| G8 | `ShelterBackend::write_commit` cannot sign, and server-written commits carry committer `Shelter <shelter@invalid>` (`jj_repo::settings`). | Merge jobs use settings with the merging user as committer. A group whose base is already the target is fast-forwarded (nothing rewritten, signatures kept). With `trunk_merge_changes_signed`, a merge that rewrites fails with `409 signature_required` until Open Question 1 is decided. |
+| G9 | `sync_schema` only adds; the `from_bookmark` swap and the NOT NULL `proposal_reviews.op_seq` break existing databases. | D3. |
+| G10 | `RefUpdateResult.is_tag` and `RefChange.is_tag` are field 2, a varint. | `enum RefKind { BOOKMARK = 0; TAG = 1; PROPOSAL = 2; }` takes field 2, wire-compatible with old clients and stored operations. |
+
+### Milestones
+
+| # | Scope | Depends on |
+| --- | --- | --- |
+| P0 | Identity on protocol POSTs and REST writes; API token issuance | — |
+| P1 | Proposal ref namespace in the protocol, storage, fetch, push, prune, and the jj mirror | P0 |
+| P2 | Schema: TypeIDs, enums, entities, D3 migration | — |
+| P3 | Stack engine: choke points, groups, reconciliation, approvals, gates | P1 |
+| P4 | Lifecycle, operation-log indexer, REST and RPCs | P0, P2, P3 |
+| P5 | Server merge and auto-rebase | P4 |
+| P6 | Review data: reviews, diff threads, file views, change reviews, Evolution, interdiffs | P4 |
+| P7 | `shl pr` CLI | P1, P4 |
+
+**P0 — Identity.**
+- `src/routes/api/shelter/v1/projects/[...rest]/post.rs` hands the optional caller (D1) to `api::project_post`, which hands it to push. treat-auth has no optional bearer-or-session extractor (`Caller` rejects, `MaybeSignedIn` is session-only): extract `ApiCaller` only when an `Authorization` header is present, or add the extractor to treat-auth.
+- REST writes: `src/routes/api/v1/projects/[...rest]/{post,patch,delete}.rs` behind `ApiCaller`, dispatched by `src/server/rest.rs`, JSON bodies with a size limit.
+- Tokens: a server subcommand beside `prune` (`token create --user <login> [--name]`, printing the token once), and `SignedIn` RPCs `api_tokens`, `create_api_token`, `revoke_api_token` for a later settings page.
+- `can_maintain` moves out of `projects::read_project_header` into one role check shared by RPCs, REST, and push.
+- Tests: a bearer token authenticates protocol and REST requests; a wrong token is `401`; no header stays anonymous.
+
+**P1 — Proposal ref namespace.**
+- `api.proto`: `View.proposals = 4`, `FetchRequest.proposals = 6`, `PushRequest.proposals = 8`, `RefKind` (G10). `storage.proto`: `StoredOperation.pinned_commits`. `docs/protocol/specification.md` describes all of it.
+- `shelter_proto::refs`: `proposal_ref_name(n)`, `is_proposal_ref_name`.
+- `push.rs`: `push()` splits into a reusable `publish(project, packs, inline pack, updates: Vec<(RefKind, RefUpdate)>, pins, authorize)` that REST create, protocol push, and merge share. Proposal updates must target an existing ref with a normal target (no create, no delete through the protocol); a close deletes `pr-N` through its own operation, so a push racing a close fails its CAS. Reserved bookmark names (G2). Pins (G4).
+- `fetch.rs`: `View.proposals` holds exactly the requested names that exist, and their commits join the pack; none by default. Clone cache keys (G6).
+- `prune.rs`: roots are bookmarks, tags, proposals, and pins. `jj_repo::mirror`: proposal targets join `head_ids`, not the bookmarks.
+- `api.rs`: `/view` includes proposals (the CLI's lease check reads them); `ops` reports `RefKind`.
+- Tests (`src/tests/{api,conformance,prune}.rs`): proposal create via push rejected; update by a non-author rejected; reserved bookmark rejected; default fetch omits proposals, named fetch returns them with commits; prune keeps proposals and pins; proposal pushes leave the clone cache key alone; an old client decodes `RefKind` as `is_tag`.
+
+**P2 — Schema.** The TypeIDs and enums of Section 3 (`src/server/typeid.rs`, `src/lib/typeid.ts`, `src/server/enums.rs`), the entities under `src/server/entities/`, `projects.proposals_op_seq`, `proposals.pending_merge`, registration in `db::sync_schema` with the D3 drop, and [database-schemas.md](database-schemas.md). Tests in `src/tests/entities.rs`: constraints, cascades, and the legacy drop.
+
+**P3 — Stack engine** (`src/server/proposals/stack.rs`, a job under `Limits::revset_timeout`).
+- Order `P = base..head` parents first. A cut at index `i` (not `head`) is valid iff every commit after it has all parents inside `P` at index ≥ `i`: one pass with a suffix minimum of parent indices. Ancestry of the cut follows from `P ⊆ ::head`.
+- Partition into groups by the cut points, reconcile broken cuts (Section 4, step 4), evaluate approvals per `(change_id, commit_id)` and the gates (role, approvals, `not_configured` checks, `conflicted_commits`, next in line, drafts above).
+- Unit tests on synthetic graphs: linear, diamond, merge from trunk, abandoned and squashed boundaries.
+
+**P4 — Lifecycle** (`src/server/proposals/`).
+- Create (bookmark-backed, or anonymous with packs and head), edit title/body, draft/ready, close/reopen (reopen recreates `pr-N` at the last pinned head), add/move/remove cuts with events.
+- The indexer (G5): a change to `proposals[pr-N]`, or to a bookmark that is an open proposal's `source_ref`, records a revision (`pushed`, or `auto_rebased`/`group_merged` for an operation matching a merge intent) and reconciles cuts; a deleted source bookmark closes its proposal; a missing `to_bookmark` fails the gates with `target_missing`.
+- REST under `/api/v1/projects/{path}/-/proposals`: `POST`, `GET ?state=&author=`, `GET/PATCH /{n}`, `PUT/DELETE /{n}/cuts/{change_id}`, `POST /{n}/merge?dry_run=`. Matching Treat RPCs for the web UI.
+- Tests: both create paths, indexer idempotence and crash recovery (rows without an operation, an operation without rows), authorization.
+
+**P5 — Merge and auto-rebase.**
+- Job: land `G_1..G_m` by fast-forward, rebase, or squash (`merge_commit_trees` and a new commit); `409 merge_conflict` with the conflicted paths under `trunk_merge_no_conflicts`; rebase the remaining stack and record which commits stayed conflict-free. The job's scratch `Session` ends with the job, so the job returns the new objects.
+- Pack them (`PackWriter`), `ingest_pack`, then `publish` `bookmarks[to_bookmark]` and `proposals[pr-N]` (or the source bookmark; deleted after the final group of an anonymous proposal), inside the `pending_merge` intent (G5). Retry on `STALE`, else `409 stale_state`.
+- Finalize: freeze the groups, remap clean approvals, revision and event, final-merge state.
+- Tests: each strategy, partial merge with a conflicting later group, concurrent push during merge, recovery of an interrupted intent.
+
+**P6 — Review data.**
+- Reviews with `proposal_review_commits` and pending diff comments, `proposal_file_views`, `proposal_change_reviews`, the Evolution matrix (transition per change ID across revisions), and interdiffs (`Snapshot::compare` by commit ID).
+- Anchoring a thread to the change that last touched a line, and porting it across revisions (`Addressed in rev N`), needs per-line blame within the stack and a line map between commits (`jj_lib::annotate`, still "Later" in [project-reads.md](project-reads.md)). It ships as its own step after the rest of P6.
+
+**P7 — `shl pr` CLI** (`crates/shelter-cli/src/proposal.rs`, `visible_alias = "pr"`).
+- Tracked proposals per remote in `.jj/repo/shelter/proposals.toml`; fetch asks for them, imports them per G3, and untracks the ones the server omits.
+- `push.rs`'s safety checks, `server_present_commits`, `plan_push`, `send`, and pending packs take generic `(RefKind, name, before, after)` updates, shared by `shl push` and `shl pr`.
+- `client.rs` gains JSON REST calls with the same credentials.
+- Smart resolution (Section 2, rules 1–4) as revsets; `list`, `view [--web]`, `fetch`, `checkout [--group]`, `untrack`; `--dry-run` everywhere a push happens.
+- `docs/cli.md` documents the commands.
+
+---
+
+## Open Questions
+
+1. **Signing (`trunk_merge_changes_signed`):** Decide whether server-side rebase/squash signs rewritten commits with an instance key, or requires local fast-forward rebase when signed commits are mandated.
+2. **CLI create prompt:** Decide default behavior when `shl pr` runs without `-t/--title` (auto-title from first change vs. `$EDITOR` template).
