@@ -253,7 +253,7 @@ async fn pushes_in_flight_continue_after_an_edit_and_fail_after_a_move() {
     };
     assert_eq!(patch(&app, "alice/demo", request).await.op_seq, 2);
     let (pack, second) = Commit::new("second").file("b.txt", b"b\n", None).pack();
-    let response = push::push(&project, push_request("second", pack, &second))
+    let response = push::push(&project, push_request("second", pack, &second), &Default::default())
         .await
         .unwrap();
     assert!(response.accepted, "{response:?}");
@@ -270,7 +270,7 @@ async fn pushes_in_flight_continue_after_an_edit_and_fail_after_a_move() {
     };
     assert_eq!(patch(&app, "alice/demo", request).await.op_seq, 4);
     let (pack, third) = Commit::new("third").file("c.txt", b"c\n", None).pack();
-    let err = push::push(&project, push_request("third", pack.clone(), &third))
+    let err = push::push(&project, push_request("third", pack.clone(), &third), &Default::default())
         .await
         .unwrap_err();
     assert_eq!((err.status, err.code), (StatusCode::NOT_FOUND, "project_not_found"));
@@ -540,11 +540,12 @@ async fn requests_in_flight_on_a_deleted_project_fail_with_project_not_found() {
 
     let (pack, third) = Commit::new("third").file("c.txt", b"c\n", None).pack();
     let upload = ingest::ingest_pack(&project, pack.clone().into(), &[]).await;
-    let inline = push::push(&project, push_request("third", pack, &third)).await;
+    let no_proposals = push::PushContext::default();
+    let inline = push::push(&project, push_request("third", pack, &third), &no_proposals).await;
     let mut listed = push_request("second", Vec::new(), &second);
     listed.packs = vec![uploaded];
-    let listed = push::push(&project, listed).await;
-    let moved = push::push(&project, push_request("again", Vec::new(), &first)).await;
+    let listed = push::push(&project, listed, &no_proposals).await;
+    let moved = push::push(&project, push_request("again", Vec::new(), &first), &no_proposals).await;
     for (what, err) in [
         ("upload", upload.err()),
         ("inline push", inline.err()),

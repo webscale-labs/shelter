@@ -183,16 +183,19 @@ Steps (`op`):
   `pack_id_empty` (whether `pack_id` is `""`), `objects_received`,
   `objects_stored`, `commits_stored`.
 * `push`: `POST …/-/push` with a `PushRequest` built from `request`:
-  `packs`, `pack` (hex inline pack; absent = empty), `bookmarks`, `tags`
-  (arrays of `{name, expected, new_target, force}`; `expected` and
+  `packs`, `pack` (hex inline pack; absent = empty), `bookmarks`, `tags`,
+  `proposals` (arrays of `{name, expected, new_target, force}`; `expected` and
   `new_target` are `null` for an **unset** field or an array of hex terms
   for a set `RefTarget`, so `[]` is a set target with no terms; `force`
   defaults to false). On a `200`, `expect` holds `accepted`, `message`,
-  `results` (each `{name, is_tag, outcome, actual, message}`, `outcome`
-  being the `RefUpdateResult.Outcome` name and `actual` encoded like
-  targets) and, for accepted pushes only, `op_seq`.
-* `view`: `GET …/-/view`. `expect` holds `op_seq` and `bookmarks`/`tags`
-  as objects mapping each name to its target terms.
+  `results` (each `{name, kind, outcome, actual, message}`, `kind` being the
+  `RefKind` name (`BOOKMARK`, `TAG`, `PROPOSAL`), `outcome` the
+  `RefUpdateResult.Outcome` name and `actual` encoded like targets) and, for
+  accepted pushes only, `op_seq`. The project has no proposal refs and the
+  caller may update none, so a proposal update is always `INVALID`.
+* `view`: `GET …/-/view`. `expect` holds `op_seq` and
+  `bookmarks`/`tags`/`proposals` as objects mapping each name to its target
+  terms.
 * `has`: `POST …/-/has` with `commit_ids`. `expect.bitmap` is the hex
   `HasResponse.bitmap`.
 

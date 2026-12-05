@@ -35,6 +35,18 @@ Every request to that server then carries `Authorization: Bearer …` or
 `Authorization: Basic …`. `SHELTER_TOKEN` overrides the stored credential
 with a bearer token, which suits CI.
 
+Shelter itself checks bearer tokens: a POST with a token that is not one of
+its API tokens fails with `401`, so a proxy that checks bearer tokens of its
+own conflicts with it. Basic credentials pass through to Shelter unchecked.
+Issue a user's token on the server host (the user must have signed in on the
+web once):
+
+```sh
+shelter-server token create --user <github-login> [--name laptop]  # prints it once
+shelter-server token list --user <github-login>
+shelter-server token revoke --user <github-login> <key>
+```
+
 Example Caddy config with TLS, and basic auth on the protocol and Git paths
 only:
 

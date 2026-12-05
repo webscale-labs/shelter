@@ -188,6 +188,7 @@ async fn run_step(app: &Router, step: &Value, saved: &mut HashMap<String, String
                 packs: pack_ids(request.get("packs"), saved)?,
                 bookmarks: ref_updates(request.get("bookmarks"))?,
                 tags: ref_updates(request.get("tags"))?,
+                proposals: ref_updates(request.get("proposals"))?,
                 description: request["description"].as_str().unwrap_or_default().to_owned(),
                 client: "conformance".into(),
                 pack,
@@ -202,7 +203,7 @@ async fn run_step(app: &Router, step: &Value, saved: &mut HashMap<String, String
                     .map(|result| {
                         json!({
                             "name": result.name,
-                            "is_tag": result.is_tag,
+                            "kind": result.kind().as_str_name(),
                             "outcome": outcome_name(result.outcome()),
                             "actual": target_json(&result.actual),
                             "message": result.message,
@@ -231,6 +232,7 @@ async fn run_step(app: &Router, step: &Value, saved: &mut HashMap<String, String
                 "op_seq": view.op_seq,
                 "bookmarks": refs(&view.bookmarks),
                 "tags": refs(&view.tags),
+                "proposals": refs(&view.proposals),
             });
             check_fields("view", &actual, expect)
         }

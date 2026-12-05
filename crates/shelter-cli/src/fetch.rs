@@ -307,6 +307,7 @@ pub async fn fetch_into(
         skip_tags: scope.skip_tags,
         wants: vec![],
         capabilities: vec![CAPABILITY_ABORT_RECORD.to_owned()],
+        proposals: vec![],
     };
     let outcome = net(fetch_and_import(&client, &objects, request))
         .await

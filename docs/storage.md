@@ -39,10 +39,13 @@ Assets               pack files and clone snapshots, one namespace per project
 The state of a project is the **operation with the highest sequence
 number**. Each `StoredOperation` is self-contained:
 
-* `view`: all bookmarks and tags after the operation;
+* `view`: all bookmarks, tags and proposal refs after the operation;
 * `packs`: the full list of live packs;
 * `changes` and `added_packs`: what changed relative to the previous
   operation (for the audit log and for incremental reloads);
+* `pinned_commits`: commits kept for proposal history although no ref may
+  reach them (§5.11.6a of the [specification](protocol/specification.md)),
+  carried forward by every operation;
 * `timestamp_millis`, `description`, `client`.
 
 **Committing** a push means inserting `(project_id, seq + 1)`. Exactly one
@@ -175,12 +178,12 @@ ref reaches any more, such as a secret pushed by mistake and then
 force-pushed away. It:
 
 1. reads the current operation and plans every commit reachable from its
-   bookmarks and tags;
+   bookmarks, tags, proposal refs and pinned commits;
 2. writes one new pack with those objects: their full frames, plus the
    stored delta frames whose base is also kept;
-3. commits operation `seq + 1`: an unchanged view, `packs = [new pack]`,
-   description `prune`. On a lost race it starts over from the new
-   operation, up to 5 times;
+3. commits operation `seq + 1`: an unchanged view and pins,
+   `packs = [new pack]`, description `prune`. On a lost race it starts over
+   from the new operation, up to 5 times;
 4. drops the project's clone snapshots;
 5. reports how many commits, objects and bytes it removed.
 

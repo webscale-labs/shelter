@@ -25,7 +25,7 @@ how the pieces fit together and why they are shaped the way they are.
 | Crate | Depends on jj? | Role |
 | --- | --- | --- |
 | [`shelter-proto`](../crates/shelter-proto) | no | Protobuf messages (generated with `prost` + `protox`, no `protoc` needed), Git object hashing, decoding and encoding, the pack format and codecs, ref helpers, and the **object planner** both sides share. |
-| `shelter-server` ([`src/`](../src)) | jj-lib 0.44, for reads only | The Treat application: the protocol endpoints, read-only Git Smart HTTP, the web UI, SQLite records and Treat Assets, the in-memory index and commit graph, ingest, fetch, push, and the `prune` command. |
+| `shelter-server` ([`src/`](../src)) | jj-lib 0.44, for reads only | The Treat application: the protocol endpoints, read-only Git Smart HTTP, the web UI, SQLite records and Treat Assets, the in-memory index and commit graph, ingest, fetch, push, and the `prune` and `token` (API tokens) commands. |
 | [`shelter-cli`](../crates/shelter-cli) | jj-cli and jj-lib 0.44 | The `shl` binary: all of jj plus `init`, `clone`, `fetch`, `push`, `remote`, `project`, `server` and `auth`. Raw Git object I/O, pack building, and the Git-ref bridge to jj-lib's ref import and export. |
 
 The **protocol path of the server does not use jj**. Push, fetch and

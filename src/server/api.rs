@@ -30,6 +30,7 @@ use shelter_proto::http::MAX_HAS_IDS;
 use shelter_proto::pack::Encoding;
 use shelter_proto::pack::parse_single_frame;
 use shelter_proto::pb;
+use tracing::Instrument as _;
 use treat::axum::body::Body;
 use treat::axum::body::Bytes;
 use treat::axum::extract::Request;
@@ -43,6 +44,7 @@ use treat::axum::response::IntoResponse;
 use treat::axum::response::Response;
 
 use crate::AppState;
+use crate::server::entities::user;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::fetch;
@@ -215,6 +217,7 @@ async fn with_error_body(response: Response) -> Response {
     }
     let code = match status {
         StatusCode::NOT_FOUND => "not_found",
+        StatusCode::UNAUTHORIZED => "unauthorized",
         StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
         StatusCode::PAYLOAD_TOO_LARGE => "too_large",
         status if status.is_server_error() => "internal",
@@ -340,13 +343,15 @@ pub async fn project_get(
 }
 
 /// `POST /api/shelter/v1/projects/{rest}`, where `rest` is the decoded path after
-/// `/api/shelter/v1/projects/`.
+/// `/api/shelter/v1/projects/`, by `caller`: the authenticated user, or `None` for an anonymous
+/// request ([`MaybeApiCaller`](crate::server::auth::MaybeApiCaller), D1).
 /// The endpoint name is checked before the body is read (§4.7).
 pub async fn project_post(
     state: &AppState,
     rest: &str,
     params: QueryPairs,
     body: Body,
+    caller: Option<user::Model>,
 ) -> ApiResult<Response> {
     let (key, endpoint) = split_project_path(rest)?;
     let registry = &state.registry;
@@ -396,7 +401,7 @@ pub async fn project_post(
         _ => {
             let request: pb::PushRequest = decode(body)?;
             let project = registry.get(&key).await?;
-            let response = push(project.clone(), request).await?;
+            let response = push(project.clone(), request, caller.as_ref()).await?;
             if response.accepted {
                 let updated_at = project.current_op().timestamp_millis;
                 mirror(state, &project.info(), updated_at, projects::advance).await;
@@ -498,7 +503,7 @@ async fn mirror<F>(
 }
 
 /// Reads a request body of at most `limit` bytes.
-async fn read_body(body: Body, limit: u64) -> ApiResult<Bytes> {
+pub async fn read_body(body: Body, limit: u64) -> ApiResult<Bytes> {
     treat::axum::body::to_bytes(body, usize::try_from(limit).unwrap_or(usize::MAX))
         .await
         .map_err(|err| {
@@ -544,8 +549,21 @@ async fn has(project: &Project, request: pb::HasRequest) -> ApiResult<pb::HasRes
     })
 }
 
-async fn push(project: Arc<Project>, request: pb::PushRequest) -> ApiResult<pb::PushResponse> {
-    let response = push::push(&project, request).await?;
+/// Publishes a push by `caller` (`None` when anonymous), then compacts in the background.
+async fn push(
+    project: Arc<Project>,
+    request: pb::PushRequest,
+    caller: Option<&user::Model>,
+) -> ApiResult<pb::PushResponse> {
+    let span = tracing::info_span!(
+        "push",
+        project = %project.key,
+        user = caller.map(|user| tracing::field::display(&user.id)),
+    );
+    // Proposal refs are not yet tied to proposals in the database, so a push may update none.
+    let response = push::push(&project, request, &push::PushContext::default())
+        .instrument(span)
+        .await?;
     if response.accepted && project.current_op().packs.len() > project.limits().compact_min_packs {
         // Merge small packs in the background, off the push's latency path.
         tokio::spawn(async move {

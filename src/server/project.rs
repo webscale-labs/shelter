@@ -794,6 +794,7 @@ impl Project {
             packs,
             changes: vec![],
             added_packs: vec![pack_id.clone()],
+            pinned_commits: current.pinned_commits.clone(),
         };
         if !self.storage.publish_op(self.id, &op).await? {
             // Another server process wrote an operation; try again later.

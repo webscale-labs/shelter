@@ -398,6 +398,7 @@ impl Storage {
             packs: latest.packs,
             changes: vec![],
             added_packs: vec![],
+            pinned_commits: latest.pinned_commits,
         };
         if !insert_op(&mut *tx, project, &op).await? {
             return Err(ApiError::internal(format!(

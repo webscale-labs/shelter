@@ -112,23 +112,44 @@ pub async fn read_project_header<C: ConnectionTrait>(
         .filter(proposal::Column::State.is_in([ProposalState::Draft, ProposalState::Open]))
         .count(db)
         .await?;
-    let maintains = project_collaborator::Entity::find()
-        .filter(project_collaborator::Column::ProjectId.eq(row.id.clone()))
-        .filter(project_collaborator::Column::UserId.eq(viewer.id.clone()))
-        .filter(project_collaborator::Column::PendingInvite.eq(false))
-        .filter(
-            project_collaborator::Column::Role.is_in([ProjectRole::Admin, ProjectRole::Maintainer]),
-        )
-        .count(db)
-        .await?
-        > 0;
     Ok(Some(ProjectHeader {
-        can_maintain: viewer.is_admin || row.owner_id.as_ref() == Some(&viewer.id) || maintains,
+        can_maintain: can_maintain(db, &row.id, viewer).await?,
         path: row.path,
         description: row.description,
         open_issues: i64::try_from(open_issues).unwrap_or(i64::MAX),
         open_proposals: i64::try_from(open_proposals).unwrap_or(i64::MAX),
     }))
+}
+
+/// Whether `user` maintains the project `project_id`: a server admin, the project's owner, or an
+/// `admin` or `maintainer` collaborator whose invite is accepted. The one role check of RPCs,
+/// REST, and push.
+pub async fn can_maintain<C: ConnectionTrait>(
+    db: &C,
+    project_id: &ProjectId,
+    user: &user::Model,
+) -> Result<bool, DbErr> {
+    if user.is_admin {
+        return Ok(true);
+    }
+    let owns = project::Entity::find_by_id(project_id.clone())
+        .filter(project::Column::OwnerId.eq(user.id.clone()))
+        .count(db)
+        .await?
+        > 0;
+    if owns {
+        return Ok(true);
+    }
+    let collaborates = project_collaborator::Entity::find()
+        .filter(project_collaborator::Column::ProjectId.eq(project_id.clone()))
+        .filter(project_collaborator::Column::UserId.eq(user.id.clone()))
+        .filter(project_collaborator::Column::PendingInvite.eq(false))
+        .filter(
+            project_collaborator::Column::Role.is_in([ProjectRole::Admin, ProjectRole::Maintainer]),
+        )
+        .count(db)
+        .await?;
+    Ok(collaborates > 0)
 }
 
 /// Converts a [`pb::ProjectInfo`] record into a [`project::Model`] with default ERD settings.
@@ -154,6 +175,7 @@ pub fn from_info(info: &pb::ProjectInfo, updated_at_millis: i64) -> Option<proje
         trunk_merge_no_conflicts: true,
         trunk_moved_by_admin_push: true,
         op_seq: i64::try_from(info.op_seq).ok()?,
+        proposals_op_seq: 0,
         created_at: DateTime::from_timestamp_millis(info.created_at_millis)?,
         updated_at: DateTime::from_timestamp_millis(updated_at_millis)?,
     })
@@ -174,6 +196,7 @@ fn to_insert_active_model(row: project::Model) -> project::ActiveModel {
         trunk_merge_no_conflicts: Set(row.trunk_merge_no_conflicts),
         trunk_moved_by_admin_push: Set(row.trunk_moved_by_admin_push),
         op_seq: Set(row.op_seq),
+        proposals_op_seq: Set(row.proposals_op_seq),
         created_at: Set(row.created_at),
         updated_at: Set(row.updated_at),
     }

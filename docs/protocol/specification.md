@@ -465,11 +465,22 @@ Valid examples are `main`, `feature/x`, `v1.2.3`, `user@host`, `a@b{c}`,
 `naïve`, `@a` and `a/HEAD`. Invalid examples are `a.lock`, `a/.b`, `a..b`,
 `a.`, `-rf`, `a b` and `a~1`.
 
-**Prefix conflicts.** Bookmarks and tags are separate namespaces. Within
-one namespace, no name may be a `/`-component prefix of another, so bookmark
-`a` and bookmark `a/b` cannot coexist. This lets each name exist as a Git ref
-file. The server enforces the rule on the view a push would produce
-(§5.11.4).
+**Proposal refs.** A third namespace holds the refs of anonymous proposals
+(pull requests without a bookmark): `pr-N`, where `N` is the proposal's
+number, so every proposal ref name matches `^pr-[1-9][0-9]*$` (and is a valid
+ref name). Such names are **reserved**: a push that creates a bookmark with
+one is rejected (§5.11.3), because a client mirrors bookmark `pr-42` and
+proposal `pr-42` to the same remote-tracking ref. Existing bookmarks with such
+names can still be moved and deleted. Proposal refs are created and deleted
+only by the server (when a proposal is opened, closed, reopened or merged);
+a push can only move an existing one (§5.11.3). They are fetched only by
+name (§5.6) and never advertised over Git HTTP.
+
+**Prefix conflicts.** Bookmarks, tags and proposal refs are separate
+namespaces. Within one namespace, no name may be a `/`-component prefix of
+another, so bookmark `a` and bookmark `a/b` cannot coexist. This lets each
+name exist as a Git ref file. The server enforces the rule on the view a push
+would produce (§5.11.4).
 
 ### 2.11 Ref targets
 
@@ -797,10 +808,17 @@ message Ref {
   RefTarget target = 2;
 }
 
+enum RefKind {                     // field 2 was `bool is_tag` (wire-compatible)
+  BOOKMARK = 0;
+  TAG = 1;
+  PROPOSAL = 2;
+}
+
 message View {
   uint64 op_seq = 1;
   repeated Ref bookmarks = 2;       // sorted by name
   repeated Ref tags = 3;            // sorted by name
+  repeated Ref proposals = 4;       // sorted by name; only when asked for (§5.5, §5.6)
 }
 
 message FetchRequest {
@@ -809,6 +827,7 @@ message FetchRequest {
   bool skip_tags = 3;
   repeated bytes wants = 4;
   repeated string capabilities = 5;
+  repeated string proposals = 6;    // exact names; empty = none
 }
 
 message FetchResponseHeader {
@@ -841,6 +860,7 @@ message PushRequest {
   string client = 5;
   bytes pack = 6;                   // optional inline pack
   repeated string capabilities = 7; // optional features the client handles
+  repeated RefUpdate proposals = 8; // moves of existing proposal refs
 }
 
 message RefUpdateResult {
@@ -852,7 +872,7 @@ message RefUpdateResult {
     NOT_ATTEMPTED = 4;
   }
   string name = 1;
-  bool is_tag = 2;
+  RefKind kind = 2;
   Outcome outcome = 3;
   RefTarget actual = 4;             // server target at evaluation; unset = absent
   string message = 5;
@@ -867,7 +887,7 @@ message PushResponse {
 
 message RefChange {
   string name = 1;
-  bool is_tag = 2;
+  RefKind kind = 2;
   RefTarget old_target = 3;
   RefTarget new_target = 4;
 }
@@ -889,6 +909,12 @@ and so does the presence of the `optional` fields of
 `UpdateProjectRequest`. Implementations MUST use a protobuf library that
 distinguishes an unset field from an empty one.
 
+`RefKind` replaced `bool is_tag = 2` in `RefUpdateResult` and `RefChange`.
+Both encode as a varint in field 2 with `BOOKMARK = false = 0` and
+`TAG = true = 1`, so old and new peers read each other's messages. An old
+client would read `PROPOSAL` as a tag, but it only meets one in the
+operation log (§5.12), since it never sends proposal updates.
+
 ### 4.4 Headers
 
 | Header | Direction | Meaning |
@@ -898,7 +924,7 @@ distinguishes an unset field from an empty one.
 | `Cache-Control` | response | `no-cache` on views, `public, max-age=31536000, immutable` on objects and clone snapshots |
 | `Location` | response | Relative clone redirect target |
 | `Accept-Encoding`, `Content-Encoding`, `Vary` | both | zstd object bodies (§5.9) |
-| `Authorization` | request | Ignored by the reference server; for authenticating proxies (§7.2) |
+| `Authorization` | request | `Bearer {token}` on a POST identifies the caller; other schemes are for authenticating proxies (§7.2) |
 | `User-Agent` | request | Reference client sends `shelter-cli/<version>` |
 
 ### 4.5 Errors
@@ -926,6 +952,7 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 400 | `missing_object` | The push is not closed (§5.11.6). |
 | 400 | `bad_kind` | Unknown kind in the object URL. |
 | 400 | `bad_clone_id` | The clone hash is not 64 lower-case hex characters. |
+| 401 | `unauthorized` | A POST carries `Authorization: Bearer {token}` and the token is wrong, expired or revoked (§7.2). |
 | 404 | `not_found` | Unknown route or endpoint. |
 | 404 | `project_not_found` | The project doesn't exist, was moved away or deleted (§5.13, §5.14), or is still being moved to this path. |
 | 404 | `unknown_commit` | `FetchRequest.wants` names a commit the server lacks. |
@@ -1090,7 +1117,9 @@ A move (§5.13) keeps it; a project created at a freed path gets a new one.
 
 ### 5.5 `GET …/-/view`
 
-Response: `View` of the latest operation, with refs sorted by name.
+Response: `View` of the latest operation, with refs sorted by name. Unlike a
+fetch, it includes every proposal ref, so a client can check its leases on
+them before a push.
 
 * Response headers are `ETag: "op-{op_seq}"` and `Cache-Control: no-cache`.
 * A matching `If-None-Match` (§4.8) gets `304 Not Modified`.
@@ -1107,6 +1136,7 @@ Request: `FetchRequest`. Response: `200`,
 | `haves` | Commits the client has, with closure. Unknown or malformed IDs are ignored. |
 | `bookmarks` | Exact names. Empty means all. Names the server lacks are silently absent from the response. |
 | `skip_tags` | Omit tags from the view and from `wants`. |
+| `proposals` | Exact proposal ref names (§2.10). Empty means none: proposal refs are only sent when asked for by name. |
 | `wants` | Extra commits to send even if no ref points at them. Each MUST exist, else `404 unknown_commit`. |
 | `capabilities` | §4.9. |
 
@@ -1115,7 +1145,9 @@ Request: `FetchRequest`. Response: `200`,
 1. Read the latest operation's view.
 2. `partial = (bookmarks non-empty)`. The selected bookmarks are the view's
    bookmarks, filtered to the requested names when partial.
-3. The selected tags are all tags, or none with `skip_tags`.
+3. The selected tags are all tags, or none with `skip_tags`. The selected
+   proposal refs are the view's proposal refs whose names are in
+   `proposals` (none when it is empty).
 4. `wants` = added IDs of every selected ref target, plus
    `FetchRequest.wants`.
 5. `haves'` = the `haves` that the server knows.
@@ -1124,7 +1156,7 @@ Request: `FetchRequest`. Response: `200`,
    first 10,000 commits of `missing(haves', wants)`, the commits the client
    has outside the wanted history. Index them by change ID.
 8. Write `varint(len(header)) ‖ header`, where
-   `header = FetchResponseHeader{ view{op_seq, selected bookmarks, selected tags}, partial }`.
+   `header = FetchResponseHeader{ view{op_seq, selected bookmarks, selected tags, selected proposals}, partial }`.
    The server sends this before planning anything.
 9. Plan commit by commit (§6.1), passing as hints the indexed commits with
    the same change ID. After each commit, choose frames (§6.4) and append
@@ -1147,13 +1179,17 @@ varint(n) ‖ FetchResponseHeader (n bytes) ‖ pack
 
 * `partial = true` means bookmarks missing from the view were not requested.
   They are not deletions.
+* `partial` does not apply to proposal refs: `view.proposals` holds exactly
+  the requested names that exist, so a requested name missing from it has
+  been deleted (its proposal was merged or closed), whatever `partial` is.
 * An up-to-date client receives the header and a 42-byte empty pack.
 * The header carries no counts. The end record does.
 
 #### 5.6.4 Clone redirect
 
-A request is a **full clone** when `haves`, `wants` and `bookmarks` are all
-empty and `skip_tags` is false. For a full clone the server MAY answer:
+A request is a **full clone** when `haves`, `wants`, `bookmarks` and
+`proposals` are all empty and `skip_tags` is false. A full clone therefore
+carries no proposal refs. For a full clone the server MAY answer:
 
 ```text
 303 See Other
@@ -1169,8 +1205,8 @@ path-rewriting proxies.
   default.
 * If the GET answers `404 clone_expired`, the client repeats the POST once.
 * The snapshot's view is consistent. Its `op_seq` may be older than the
-  latest operation if only non-ref operations, such as compaction, happened
-  since.
+  latest operation if only operations that change neither bookmarks nor
+  tags, such as compaction or proposal ref updates, happened since.
 
 The reference server redirects whenever the clone cache is enabled. It
 builds the snapshot on first request, serializing builders per project,
@@ -1190,9 +1226,10 @@ streaming one aborts the connection.
 * `404 clone_expired` once the snapshot is deleted, conditional or not.
 
 *(Reference behavior.)* The pointer key is `hex(BLAKE3(View{op_seq: 0,
-bookmarks, tags} as protobuf)[0..16])`, so it depends only on refs. The body
-is written before the pointer. When a new snapshot is built, older pointers
-are deleted at once and older bodies after a grace of 600 seconds.
+bookmarks, tags} as protobuf)[0..16])`, so it depends only on bookmarks and
+tags, the refs a full clone sends. The Git HTTP clone cache uses the same key.
+The body is written before the pointer. When a new snapshot is built, older
+pointers are deleted at once and older bodies after a grace of 600 seconds.
 
 ### 5.8 `POST …/-/has`
 
@@ -1313,6 +1350,7 @@ were evaluated, or an error.
 | `packs` | Pack IDs from `…/-/packs` to publish. IDs already published are ignored. |
 | `pack` | Optional inline pack, ingested like §5.10 with `packs` as its `?base=` list. |
 | `bookmarks`, `tags` | Compare-and-swap updates. |
+| `proposals` | Compare-and-swap moves of existing proposal refs (§2.10). A push never creates or deletes one. |
 | `description` | Stored in the operation log. Empty means a generated description. |
 | `client` | Free-form, unauthenticated, stored as given. The reference client sends `shelter-cli/0.1.0 jj/0.44.0`. |
 | `capabilities` | Response features the client handles (§4.9). None are defined for push in version 1. |
@@ -1323,9 +1361,9 @@ In a `RefUpdate`, unset `expected` means "the ref must not exist", unset
 #### 5.11.2 Server algorithm
 
 ```text
-1. For every update (bookmarks, then tags), validate expected and new_target
-   if set (§2.11)                                   → 400 bad_ref_target, nothing evaluated
-   message: "{field} of {bookmark|tag} \"{name}\": {reason}"
+1. For every update (bookmarks, then tags, then proposals), validate
+   expected and new_target if set (§2.11)          → 400 bad_ref_target, nothing evaluated
+   message: "{field} of {bookmark|tag|proposal} \"{name}\": {reason}"
 2. If pack is non-empty:
      len(pack) > max_inline_pack_size               → 413 too_large
      ingest it (§5.10) with bases = packs           → any §5.10 error
@@ -1346,14 +1384,19 @@ In a `RefUpdate`, unset `expected` means "the ref must not exist", unset
 
 #### 5.11.3 Evaluating one update
 
-Updates are evaluated in request order, bookmarks first, then tags, each
-against the current view of its own kind. `actual` is the current target, or
-unset.
+Updates are evaluated in request order, bookmarks first, then tags, then
+proposals, each against the current view of its own kind. `actual` is the
+current target, or unset.
 
 | Step | Check | Outcome on failure | Message |
 | --- | --- | --- | --- |
 | 1 | the name is valid (§2.10) | `INVALID` | `invalid ref name` |
 | 2 | the name hasn't appeared earlier among updates of the same kind | `INVALID` | `ref updated twice in one push` |
+| 2a | a bookmark update that creates a ref (`actual` unset, `new_target` set) doesn't use a reserved proposal name (§2.10) | `INVALID` | `bookmark name {name} is reserved for proposal refs` |
+| 2b | a proposal update's name has the form `pr-N` | `INVALID` | `proposal ref names have the form pr-N` |
+| 2c | …the proposal ref exists (`actual` set) | `INVALID` | `proposal {name} does not exist; proposals are opened through the REST API` |
+| 2d | …`new_target` is set | `INVALID` | `proposal refs cannot be deleted by a push; close the proposal instead` |
+| 2e | …the caller may update the proposal (its author or a project maintainer) | `INVALID` | `not authorized to update proposal {name}` |
 | 3 | `new_target`, if set, is resolved | `INVALID` | `conflicted ref targets cannot be pushed` |
 | 4 | …and is not the root commit | `INVALID` | `refs cannot point at the root commit` |
 | 5 | …and is published or among the overlay's commits | `INVALID` | `commit {hex} is not on the server and not in the pushed packs` |
@@ -1364,8 +1407,13 @@ unset.
 Step 6 makes a retried push succeed after its response was lost. Deleting a
 ref that doesn't exist is `UNCHANGED`.
 
-Every result carries `name`, `is_tag`, `outcome`, `actual` and `message`, in
+Every result carries `name`, `kind`, `outcome`, `actual` and `message`, in
 request order.
+
+Steps 2c–2e make proposal refs server-owned: the server creates `pr-N` when
+the proposal is opened (through the REST API, not the protocol) and deletes
+it when the proposal is merged or closed, each in its own operation, so a
+push racing a close fails its compare-and-swap.
 
 #### 5.11.4 Prefix conflicts
 
@@ -1378,7 +1426,7 @@ for:
 * a ref whose name starts with `{new name}/`.
 
 If one exists, the result becomes `INVALID` with message
-`conflicts with {bookmark|tag} {other}`. Only the result matters, so one
+`conflicts with {bookmark|tag|proposal} {other}`. Only the result matters, so one
 push may delete `a` and create `a/b`.
 
 #### 5.11.5 Responses
@@ -1395,8 +1443,9 @@ because no ref points into them. Every target is already on the server, and
 nothing else needs the objects.
 
 The generated description, used when `description` is empty, is
-`push: ` followed by a comma-separated list of `{create|delete|move} [tag ]{name}`,
-one entry per changed ref, for example `push: move main, create tag v1`.
+`push: ` followed by a comma-separated list of
+`{create|delete|move} [tag |proposal ]{name}`, one entry per changed ref, for
+example `push: move main, create tag v1`.
 
 #### 5.11.6 Closure verification
 
@@ -1423,6 +1472,24 @@ valid hint, because the server holds its closure. Hints make the check read
 fewer trees for rewritten commits. They don't change its outcome, since the
 planner only skips objects the server has.
 
+#### 5.11.6a Proposal history pins *(reference behavior)*
+
+The reference server keeps the history of proposals readable after their
+refs moved: each stored operation carries `pinned_commits`, commits that are
+never part of a `View` and never fetched, but that prune keeps like ref
+targets. An operation written by a push pins, in addition to the previous
+operation's pins:
+
+* the old target of every changed proposal ref;
+* the old target of every changed bookmark that is an open proposal's
+  source;
+* the old target of every bookmark that is an open proposal's target and
+  that the push deletes, or moves to a commit that doesn't descend from it.
+
+Server-side operations (opening, closing and merging proposals) may pin
+further commits. Compaction, prune, edits and moves carry the pins forward
+unchanged.
+
 #### 5.11.7 Linearizability *(interop)*
 
 Pushes are atomic and linearizable per project, across any number of
@@ -1437,6 +1504,7 @@ Response: `OperationLog`, newest first.
 * Without `before`, the log starts at the latest operation. With `before=S`
   it starts at `min(S − 1, latest)`. `before=0` returns an empty log.
 * Operation 0 is the project's creation.
+* Each `RefChange` names the ref's `kind`: bookmark, tag or proposal.
 * Operation descriptions written by the reference server itself are
   `create project`, `compact N packs`, `prune`, `edit project` and
   `move project from {old path}`. Compaction and prune change `op_seq` and
@@ -1785,9 +1853,14 @@ Server-only commands (project listing) probe `k = 0 … n` instead.
 
 ### 7.2 Credentials
 
-* The reference server does not yet check credentials on the protocol
-  endpoints. A deployment that needs access control puts an authenticating
-  proxy in front.
+* A POST with `Authorization: Bearer {token}` acts as the user of the
+  server's API token (`shelter-server token create` issues one);
+  a wrong, expired or revoked token answers `401 unauthorized`. A POST
+  without a bearer token, and every other request, is anonymous: requests
+  with another scheme, such as `Basic`, are left to an authenticating proxy.
+  The reference server does not yet restrict what an anonymous or an
+  authenticated caller may push. A deployment that needs access control puts
+  an authenticating proxy in front.
 * The client looks up credentials by `{root}/api/shelter/v1`. The longest stored
   server URL that is a prefix on a `/` boundary wins.
 * A bearer token is sent as `Authorization: Bearer {token}`. A user name and
@@ -2260,9 +2333,9 @@ Roughly in order of importance:
 
 1. **Authentication and authorization** on the protocol endpoints:
    per-project permissions, and an authenticated identity in the operation
-   log. The server signs web users in (GitHub) but does not yet check the
-   bearer or basic credentials the CLI sends; today only an authenticating
-   proxy checks them.
+   log. The server identifies a POST's caller by its bearer API token (§7.2)
+   but does not yet restrict pushes by it; today only an authenticating
+   proxy restricts access.
 2. **Tag push** in the CLI. The protocol and server already accept tag
    updates.
 3. **Partial and lazy clones** using `GET …/-/objects/{kind}/{id}`, since

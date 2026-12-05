@@ -21,23 +21,40 @@
 //! | `conflicts/{rev}/{path…}` | [`ConflictDetail`](crate::server::reads::ConflictDetail): the conflict at the path, as regions |
 //! | `flake/{rev}` | [`FlakeView`](crate::server::reads::FlakeView) of the one commit `rev` names; `no_flake` (404) when it has neither `flake.nix` nor `flake.lock` |
 //!
+//! Writes (`POST`, `PATCH`, `DELETE`) need a caller ([`ApiCaller`](crate::server::auth::ApiCaller):
+//! a browser session or a bearer token) and route like the reads. A `POST` or `PATCH` body is
+//! JSON of at most [`MAX_JSON_BODY`] bytes (`413 too_large`, else `400 bad_json`); an empty body
+//! reads as `null`. The project must exist (`404 project_not_found`). No write resource exists
+//! yet, so every write answers `404 not_found`.
+//!
 //! Every error is a JSON body `{"code": "...", "message": "..."}` with its status.
 
 use jj_lib::object_id::ObjectId as _;
+use sea_orm::ColumnTrait as _;
+use sea_orm::EntityTrait as _;
+use sea_orm::QueryFilter as _;
 use serde::Serialize;
 use treat::axum::Json;
+use treat::axum::body::Body;
 use treat::axum::http::HeaderValue;
+use treat::axum::http::Method;
 use treat::axum::http::StatusCode;
 use treat::axum::http::header;
 use treat::axum::response::IntoResponse as _;
 use treat::axum::response::Response;
 
 use crate::AppState;
+use crate::server::api;
 use crate::server::api::QueryPairs;
+use crate::server::entities::project;
+use crate::server::entities::user;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::reads;
 use crate::server::repo::files;
+
+/// Largest JSON body of a REST write.
+pub const MAX_JSON_BODY: u64 = 1 << 20;
 
 /// The JSON body of every REST error.
 #[derive(Serialize)]
@@ -74,11 +91,7 @@ async fn resource(
     segments: &[String],
     query: &QueryPairs,
 ) -> ApiResult<Response> {
-    let separator = segments.iter().position(|segment| segment == "-");
-    let (path, resource) = match separator {
-        Some(at) => (&segments[..at], &segments[at + 1..]),
-        None => (segments, &[][..]),
-    };
+    let (path, resource) = split_resource(segments);
     let path = reads::project_path(&path.join("/"))?;
     match resource {
         [name] if name == "refs" => Ok(json(&reads::refs(state, &path).await?)),
@@ -121,12 +134,103 @@ async fn resource(
             let raw = reads::raw(state, &path, rev, &file_path).await?;
             Ok(raw_response(rev, &file_path, raw))
         }
-        _ => Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            format!("unknown project resource {:?}", resource.join("/")),
-        )),
+        _ => Err(unknown_resource(&Method::GET, resource)),
     }
+}
+
+/// `POST /api/v1/projects/{segments…}` by `caller`, with a JSON body.
+pub async fn project_post(
+    state: &AppState,
+    caller: &user::Model,
+    segments: &[String],
+    body: Body,
+) -> Response {
+    write(state, caller, Method::POST, segments, Some(body))
+        .await
+        .unwrap_or_else(error_response)
+}
+
+/// `PATCH /api/v1/projects/{segments…}` by `caller`, with a JSON body.
+pub async fn project_patch(
+    state: &AppState,
+    caller: &user::Model,
+    segments: &[String],
+    body: Body,
+) -> Response {
+    write(state, caller, Method::PATCH, segments, Some(body))
+        .await
+        .unwrap_or_else(error_response)
+}
+
+/// `DELETE /api/v1/projects/{segments…}` by `caller`.
+pub async fn project_delete(
+    state: &AppState,
+    caller: &user::Model,
+    segments: &[String],
+) -> Response {
+    write(state, caller, Method::DELETE, segments, None)
+        .await
+        .unwrap_or_else(error_response)
+}
+
+/// A write by `caller` to the project resource that `segments` name. It checks the project path,
+/// reads the JSON body (none for `DELETE`), and finds the project before it dispatches on the
+/// resource.
+async fn write(
+    state: &AppState,
+    caller: &user::Model,
+    method: Method,
+    segments: &[String],
+    body: Option<Body>,
+) -> ApiResult<Response> {
+    let (path, resource) = split_resource(segments);
+    let path = reads::project_path(&path.join("/"))?;
+    if let Some(body) = body {
+        read_json(body).await?;
+    }
+    let project = project::Entity::find()
+        .filter(project::Column::Path.eq(path.as_str()))
+        .one(&state.db)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| {
+            ApiError::not_found("project_not_found", format!("project {path} not found"))
+        })?;
+    tracing::info!(
+        user = %caller.id,
+        project = %project.id,
+        %method,
+        resource = resource.join("/"),
+        "REST write"
+    );
+    Err(unknown_resource(&method, resource))
+}
+
+/// Reads a JSON body of at most [`MAX_JSON_BODY`] bytes; an empty body is `null`.
+async fn read_json(body: Body) -> ApiResult<serde_json::Value> {
+    let bytes = api::read_body(body, MAX_JSON_BODY).await?;
+    if bytes.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|err| ApiError::bad_request("bad_json", format!("invalid JSON body: {err}")))
+}
+
+/// Splits the path segments at the first `-` segment into the project path and the resource.
+fn split_resource(segments: &[String]) -> (&[String], &[String]) {
+    match segments.iter().position(|segment| segment == "-") {
+        Some(at) => (&segments[..at], &segments[at + 1..]),
+        None => (segments, &[]),
+    }
+}
+
+/// The `404 not_found` of a resource that `method` does not serve.
+fn unknown_resource(method: &Method, resource: &[String]) -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        format!("unknown project resource {method} {:?}", resource.join("/")),
+    )
 }
 
 /// The response of a raw file. Content that a browser would run (HTML, script) is never sent

@@ -19,7 +19,7 @@ Status: P and M0–M5 are implemented (`src/server/repo/`: `ShelterBackend`, the
 - `pb::Commit.root_tree` is jj's `Merge<TreeId>`, with `conflict_labels` and `change_id`. Ref targets in `pb::View` are merges too. `Project::read_op(seq)` gives the view of any stored operation.
 - `shelter_proto::git` decodes raw Git commits and trees the way jj's Git backend does. `shelter-proto` stays independent of `jj-lib`.
 - The UI is ready for the data: `DiffView` wants a unified `patch` per file and a status `added | modified | deleted | renamed | binary`; `ConflictView` takes `ConflictFile { fileConflict?, regions }` with `resolved` regions and `conflict` regions of `sides`/`bases`. The `files`, `flake`, and `proposals` sections are stubs.
-- `projects.trunk_merge_no_conflicts`, `trunk_merge_changes_signed`, and `proposals.from_bookmark`/`to_bookmark` need conflict, signature, and range queries.
+- `projects.trunk_merge_no_conflicts`, `trunk_merge_changes_signed`, and `proposals.source_ref`/`to_bookmark` need conflict, signature, and range queries.
 
 ## Architecture
 
@@ -54,7 +54,7 @@ A `jj_lib::backend::Backend` over one `Project`:
 ### Per-project jj repo (`src/server/repo/jj_repo.rs`)
 
 - A `ReadonlyRepo` per project in `<data>/jj/<project id>/`: `ShelterBackend`, jj's `SimpleOpStore`, `SimpleOpHeadsStore`, `DefaultIndexStore`, and `DefaultSubmoduleStore`. The directory is a cache: deleting it loses nothing, and the next read rebuilds it. With S3 storage it stays on the local data directory, like the SQLite database.
-- Operation mirroring: a Shelter operation becomes a jj operation whose view holds the bookmarks and tags (`RefTarget` merges) and whose heads are their added terms. Every commit of the project's graph is indexed first, so commits no ref reaches are hidden commits, also at older operations. Its metadata attribute (`OperationMetadata::attributes`) `shelter.op_seq` maps it back to the Shelter operation. The current operation is mirrored on the first read after a push. An older one is mirrored on demand when the internal API asks for it.
+- Operation mirroring: a Shelter operation becomes a jj operation whose view holds the bookmarks and tags (`RefTarget` merges) and whose heads are their added terms plus those of the proposal refs (`View.proposals`, which are not jj refs, so `refs()` doesn't list them). Every commit of the project's graph is indexed first, so commits no ref reaches are hidden commits, also at older operations. Its metadata attribute (`OperationMetadata::attributes`) `shelter.op_seq` maps it back to the Shelter operation. The current operation is mirrored on the first read after a push. An older one is mirrored on demand when the internal API asks for it.
 - An operation that drops commits (`prune`) leaves the jj index listing commits the project no longer has. The next read finds them missing and clears and rebuilds the cache directory. Compaction drops no commits.
 - A small per-project LRU of loaded repos, keyed by `op_seq`.
 - `UserSettings` is built in: user name `Shelter`, email `shelter@invalid`, default merge options, no signing.

@@ -13,6 +13,7 @@ mod entities;
 mod git_http;
 mod prune;
 mod projects;
+mod proposals_stack;
 mod reads;
 
 use std::path::PathBuf;
@@ -23,15 +24,22 @@ use prost::Message as _;
 use sha2::Digest as _;
 use shelter_proto::pb;
 use tempfile::TempDir;
+use treat::RequestContext;
 use treat::assets::sqlx;
 use treat::axum::Router;
 use treat::axum::body::Body;
 use treat::axum::extract::Path;
 use treat::axum::extract::Query;
+use treat::axum::extract::Request;
 use treat::axum::extract::State;
 use treat::axum::http::HeaderMap;
 use treat::axum::http::StatusCode;
+use treat::axum::http::request::Parts;
+use treat::axum::response::IntoResponse as _;
+use treat::axum::response::Response;
 use treat::axum::routing::get;
+use treat::axum::routing::post;
+use treat::extract::FromTreatRequest;
 
 use crate::AppState;
 use crate::server::api::QueryPairs;
@@ -42,6 +50,8 @@ use crate::server::api::project_get;
 use crate::server::api::project_patch;
 use crate::server::api::project_post;
 use crate::server::api::protobuf_errors;
+use crate::server::auth::ApiCaller;
+use crate::server::auth::MaybeApiCaller;
 use crate::server::git_http::middleware as git_http_middleware;
 use crate::server::project::Limits;
 use crate::server::project::Registry;
@@ -49,6 +59,7 @@ use crate::server::project::STORAGE_VERSION;
 use crate::server::storage::Blobs;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
+use crate::server::rest;
 use crate::server::storage::Storage;
 
 /// A temporary store. Every app built on it shares it, like server processes sharing a database
@@ -172,6 +183,44 @@ pub(crate) async fn temp_project(storage: &Storage, path: &str) -> ProjectId {
     ProjectId::new(id)
 }
 
+/// Runs the Treat extractor `T` on a request with the method, URI, and headers of `parts`, as a
+/// native route behind the auth layer of `main.rs` does.
+async fn extract<T: FromTreatRequest<AppState, Rejection = treat::Error>>(
+    state: &AppState,
+    parts: &Parts,
+) -> Result<T, treat::Error> {
+    let mut request = treat::axum::http::Request::builder()
+        .method(parts.method.clone())
+        .uri(parts.uri.clone())
+        .body(())
+        .unwrap();
+    *request.headers_mut() = parts.headers.clone();
+    request.extensions_mut().insert(state.auth.clone());
+    T::from_treat_request(&RequestContext::for_test(request), state).await
+}
+
+/// The REST write `write` by the caller of `request`, as the routes of `src/routes/api/v1` run it.
+async fn rest_write(state: AppState, rest: String, request: Request, write: RestWrite) -> Response {
+    let (parts, body) = request.into_parts();
+    let caller = match extract::<ApiCaller>(&state, &parts).await {
+        Ok(caller) => caller.0.into_user(),
+        Err(err) => return err.into_response(),
+    };
+    let segments: Vec<String> = rest.split('/').map(str::to_owned).collect();
+    match write {
+        RestWrite::Post => rest::project_post(&state, &caller, &segments, body).await,
+        RestWrite::Patch => rest::project_patch(&state, &caller, &segments, body).await,
+        RestWrite::Delete => rest::project_delete(&state, &caller, &segments).await,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RestWrite {
+    Post,
+    Patch,
+    Delete,
+}
+
 /// The API of `state`.
 fn router(state: AppState) -> Router {
     Router::new()
@@ -202,7 +251,15 @@ fn router(state: AppState) -> Router {
                 |State(state): State<AppState>,
                  Path(rest): Path<String>,
                  Query(query): Query<QueryPairs>,
-                 body: Body| async move { project_post(&state, &rest, query, body).await },
+                 request: Request| async move {
+                    let (parts, body) = request.into_parts();
+                    match extract::<MaybeApiCaller>(&state, &parts).await {
+                        Ok(caller) => project_post(&state, &rest, query, body, caller.into_user())
+                            .await
+                            .into_response(),
+                        Err(err) => err.into_response(),
+                    }
+                },
             )
             .patch(
                 |State(state): State<AppState>, Path(rest): Path<String>, body: Body| async move {
@@ -214,6 +271,24 @@ fn router(state: AppState) -> Router {
                  Path(rest): Path<String>,
                  Query(query): Query<QueryPairs>| async move {
                     project_delete(&state, &rest, &query).await
+                },
+            ),
+        )
+        .route(
+            "/api/v1/projects/{*rest}",
+            post(
+                |State(state): State<AppState>, Path(rest): Path<String>, request: Request| {
+                    rest_write(state, rest, request, RestWrite::Post)
+                },
+            )
+            .patch(
+                |State(state): State<AppState>, Path(rest): Path<String>, request: Request| {
+                    rest_write(state, rest, request, RestWrite::Patch)
+                },
+            )
+            .delete(
+                |State(state): State<AppState>, Path(rest): Path<String>, request: Request| {
+                    rest_write(state, rest, request, RestWrite::Delete)
                 },
             ),
         )

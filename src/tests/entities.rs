@@ -5,8 +5,8 @@ use chrono::{Duration, Utc};
 use http_body_util::BodyExt as _;
 use prost::Message as _;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, EntityTrait, IntoActiveModel, ModelTrait, QueryOrder,
-    TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, EntityTrait, IntoActiveModel, ModelTrait,
+    QueryOrder, Statement, TransactionTrait,
 };
 use serde_json::json;
 use shelter_proto::http::CONTENT_TYPE_PROTOBUF;
@@ -22,17 +22,22 @@ use crate::AppState;
 use crate::server::{db, projects, viewer};
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
-    label, project, project_collaborator, proposal, proposal_issue, proposal_review,
+    label, project, project_collaborator, proposal, proposal_change_review, proposal_diff_comment,
+    proposal_diff_thread, proposal_event, proposal_file_view, proposal_issue,
+    proposal_merge_group, proposal_review, proposal_review_commit, proposal_revision,
     thread_comment, thread_comment_revision, user, work_item, work_item_label,
 };
 use crate::server::enums::{
-    FormFieldType, IssueState, ProjectRole, ProposalReviewState, ProposalState, WorkItemKind,
+    DiffSide, FormFieldType, IssueState, ProjectRole, ProposalEventKind, ProposalGroupState,
+    ProposalMergeStrategy, ProposalReviewState, ProposalRevisionTrigger, ProposalSourceKind,
+    ProposalState, WorkItemKind,
 };
 use crate::server::project::Limits;
 use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::typeid::{
-    self, IssueId, IssueTypeId, LabelId, ProjectCollaboratorId, ProjectId, ProposalId,
-    ProposalReviewId, ThreadCommentId, ThreadCommentRevisionId, TypeIdError, UserId, WorkItemId,
+    self, IssueId, IssueTypeId, LabelId, ProjectCollaboratorId, ProjectId, ProposalDiffCommentId,
+    ProposalDiffThreadId, ProposalEventId, ProposalId, ProposalMergeGroupId, ProposalReviewId,
+    ProposalRevisionId, ThreadCommentId, ThreadCommentRevisionId, TypeIdError, UserId, WorkItemId,
 };
 
 async fn patch_project(app: &Router, path: &str, req: pb::UpdateProjectRequest) -> pb::ProjectInfo {
@@ -89,8 +94,54 @@ fn active_project(
         trunk_merge_no_conflicts: Set(true),
         trunk_moved_by_admin_push: Set(true),
         op_seq: Set(0),
+        proposals_op_seq: Set(0),
         created_at: Set(now),
         updated_at: Set(now),
+    }
+}
+
+fn active_proposal(
+    id: ProposalId,
+    work_item_id: WorkItemId,
+    author_id: UserId,
+    state: ProposalState,
+    source_ref: &str,
+) -> proposal::ActiveModel {
+    let now = Utc::now();
+    proposal::ActiveModel {
+        id: Set(id),
+        work_item_id: Set(work_item_id),
+        author_id: Set(author_id),
+        name: Set("A proposal".to_owned()),
+        body: Set(String::new()),
+        state: Set(state),
+        source_kind: Set(ProposalSourceKind::Bookmark),
+        source_ref: Set(source_ref.to_owned()),
+        to_bookmark: Set("main".to_owned()),
+        last_op_seq: Set(None),
+        pending_merge: Set(None),
+        merged_at: Set(None),
+        closed_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+}
+
+fn active_review(
+    id: ProposalReviewId,
+    proposal_id: ProposalId,
+    user_id: UserId,
+    state: ProposalReviewState,
+) -> proposal_review::ActiveModel {
+    proposal_review::ActiveModel {
+        id: Set(id),
+        proposal_id: Set(proposal_id),
+        user_id: Set(user_id),
+        state: Set(state),
+        content: Set(None),
+        op_seq: Set(1),
+        target_group_id: Set(None),
+        created_at: Set(Utc::now()),
     }
 }
 
@@ -127,6 +178,11 @@ fn typeid_spec_vector_and_typed_wrappers() {
     check_typeid_wrapper!(LabelId, typeid::PREFIX_LABEL);
     check_typeid_wrapper!(ProposalId, typeid::PREFIX_PROPOSAL);
     check_typeid_wrapper!(ProposalReviewId, typeid::PREFIX_PROPOSAL_REVIEW);
+    check_typeid_wrapper!(ProposalMergeGroupId, typeid::PREFIX_PROPOSAL_MERGE_GROUP);
+    check_typeid_wrapper!(ProposalRevisionId, typeid::PREFIX_PROPOSAL_REVISION);
+    check_typeid_wrapper!(ProposalEventId, typeid::PREFIX_PROPOSAL_EVENT);
+    check_typeid_wrapper!(ProposalDiffThreadId, typeid::PREFIX_PROPOSAL_DIFF_THREAD);
+    check_typeid_wrapper!(ProposalDiffCommentId, typeid::PREFIX_PROPOSAL_DIFF_COMMENT);
     check_typeid_wrapper!(ThreadCommentId, typeid::PREFIX_THREAD_COMMENT);
     check_typeid_wrapper!(
         ThreadCommentRevisionId,
@@ -857,34 +913,30 @@ async fn work_items_composite_pks_constraints_and_relations() {
     // Proposal + ProposalReview + Composite PK 6: ProposalIssue (proposal_id, issue_id).
     let proposal_id = ProposalId::new();
     let prop = proposal::ActiveModel {
-        id: Set(proposal_id.clone()),
-        work_item_id: Set(wi_a2.clone()),
-        author_id: Set(alice_id.clone()),
         name: Set("Fix empty pack panic".to_owned()),
         body: Set("Handles 0-object streams".to_owned()),
-        state: Set(ProposalState::Open),
-        from_bookmark: Set("fix/empty-pack".to_owned()),
-        to_bookmark: Set("main".to_owned()),
-        created_at: Set(now),
-        updated_at: Set(now),
+        ..active_proposal(
+            proposal_id.clone(),
+            wi_a2.clone(),
+            alice_id.clone(),
+            ProposalState::Open,
+            "fix/empty-pack",
+        )
     }
     .insert(&state.db)
     .await
     .unwrap();
+    assert_eq!(prop.source_kind, ProposalSourceKind::Bookmark);
+    assert_eq!(prop.source_ref, "fix/empty-pack");
 
     assert!(
-        proposal::ActiveModel {
-            id: Set(ProposalId::new()),
-            work_item_id: Set(wi_a2.clone()),
-            author_id: Set(alice_id.clone()),
-            name: Set("Dup WI".to_owned()),
-            body: Set(String::new()),
-            state: Set(ProposalState::Draft),
-            from_bookmark: Set("a".to_owned()),
-            to_bookmark: Set("main".to_owned()),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
+        active_proposal(
+            ProposalId::new(),
+            wi_a2.clone(),
+            alice_id.clone(),
+            ProposalState::Draft,
+            "a",
+        )
         .insert(&state.db)
         .await
         .is_err()
@@ -892,12 +944,13 @@ async fn work_items_composite_pks_constraints_and_relations() {
 
     let review_id = ProposalReviewId::new();
     proposal_review::ActiveModel {
-        id: Set(review_id.clone()),
-        proposal_id: Set(proposal_id.clone()),
-        user_id: Set(bob_id.clone()),
-        state: Set(ProposalReviewState::Approved),
         content: Set(Some("LGTM".to_owned())),
-        created_at: Set(now),
+        ..active_review(
+            review_id.clone(),
+            proposal_id.clone(),
+            bob_id.clone(),
+            ProposalReviewState::Approved,
+        )
     }
     .insert(&state.db)
     .await
@@ -1202,30 +1255,23 @@ async fn shell_reads_count_open_work_and_who_maintains() {
     ] {
         let work_item_id = insert_work_item(&state, project_id, WorkItemKind::Proposal).await;
         let proposal_id = ProposalId::new();
-        proposal::ActiveModel {
-            id: Set(proposal_id.clone()),
-            work_item_id: Set(work_item_id),
-            author_id: Set(alice.id.clone()),
-            name: Set("A proposal".to_owned()),
-            body: Set(String::new()),
-            state: Set(proposal_state),
-            from_bookmark: Set("feature".to_owned()),
-            to_bookmark: Set("main".to_owned()),
-            created_at: Set(now),
-            updated_at: Set(now),
-        }
+        active_proposal(
+            proposal_id.clone(),
+            work_item_id,
+            alice.id.clone(),
+            proposal_state,
+            "feature",
+        )
         .insert(&state.db)
         .await
         .unwrap();
         for reviewer in reviewers {
-            proposal_review::ActiveModel {
-                id: Set(ProposalReviewId::new()),
-                proposal_id: Set(proposal_id.clone()),
-                user_id: Set(reviewer.id.clone()),
-                state: Set(ProposalReviewState::Commented),
-                content: Set(None),
-                created_at: Set(now),
-            }
+            active_review(
+                ProposalReviewId::new(),
+                proposal_id.clone(),
+                reviewer.id.clone(),
+                ProposalReviewState::Commented,
+            )
             .insert(&state.db)
             .await
             .unwrap();
@@ -1262,4 +1308,582 @@ async fn shell_reads_count_open_work_and_who_maintains() {
     let bob_viewer = viewer::read_shell_viewer(&state.db, &bob).await.unwrap();
     assert_eq!((bob_viewer.open_proposals, bob_viewer.assigned_issues), (2, 3));
     assert_eq!(bob_viewer.username, "bob");
+}
+
+/// Every proposal table, children first.
+const PROPOSAL_TABLES: [&str; 11] = [
+    "proposal_events",
+    "proposal_revisions",
+    "proposal_change_reviews",
+    "proposal_file_views",
+    "proposal_diff_comments",
+    "proposal_diff_threads",
+    "proposal_review_commits",
+    "proposal_issues",
+    "proposal_reviews",
+    "proposal_merge_groups",
+    "proposals",
+];
+
+async fn execute_sql(state: &AppState, sql: &str) {
+    state
+        .db
+        .execute_unprepared(sql)
+        .await
+        .unwrap_or_else(|err| panic!("{sql}: {err}"));
+}
+
+async fn count_rows(state: &AppState, table: &str) -> i64 {
+    let row = state
+        .db
+        .query_one_raw(Statement::from_string(
+            state.db.get_database_backend(),
+            format!("SELECT COUNT(*) AS n FROM {table}"),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    row.try_get("", "n").unwrap()
+}
+
+#[tokio::test]
+async fn proposal_tables_constraints_cascades_and_set_null() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let now = Utc::now();
+
+    // A fresh schema syncs again without changes, keeping the composite thread index.
+    db::sync_schema(&state.db).await.unwrap();
+    let index = state
+        .db
+        .query_one_raw(Statement::from_string(
+            state.db.get_database_backend(),
+            "SELECT name FROM sqlite_master WHERE type = 'index' \
+             AND name = 'idx-proposal_diff_threads-proposal_change'",
+        ))
+        .await
+        .unwrap();
+    assert!(index.is_some());
+
+    let alice = active_user(UserId::new(), "alice", "Alice", "alice@example.org", None)
+        .insert(&state.db)
+        .await
+        .unwrap();
+    let bob = active_user(UserId::new(), "bob", "Bob", "bob@example.org", None)
+        .insert(&state.db)
+        .await
+        .unwrap();
+    let project_id = ProjectId::new();
+    let project = active_project(project_id.clone(), Some(alice.id.clone()), "alice/p", "p")
+        .insert(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(project.proposals_op_seq, 0);
+
+    let proposal_id = ProposalId::new();
+    let work_item_id = insert_work_item(&state, &project_id, WorkItemKind::Proposal).await;
+    let prop = proposal::ActiveModel {
+        source_kind: Set(ProposalSourceKind::Anonymous),
+        pending_merge: Set(Some(json!({ "targets": ["main"] }))),
+        ..active_proposal(
+            proposal_id.clone(),
+            work_item_id,
+            alice.id.clone(),
+            ProposalState::Open,
+            "pr-1",
+        )
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(prop.pending_merge, Some(json!({ "targets": ["main"] })));
+    assert_eq!((prop.last_op_seq, prop.merged_at, prop.closed_at), (None, None, None));
+
+    // `source_ref` is not unique: a closed proposal keeps the bookmark a new one reuses.
+    let other_id = ProposalId::new();
+    let other_work_item = insert_work_item(&state, &project_id, WorkItemKind::Proposal).await;
+    active_proposal(
+        other_id.clone(),
+        other_work_item,
+        alice.id.clone(),
+        ProposalState::Closed,
+        "feature",
+    )
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let reuse_work_item = insert_work_item(&state, &project_id, WorkItemKind::Proposal).await;
+    active_proposal(
+        ProposalId::new(),
+        reuse_work_item,
+        alice.id.clone(),
+        ProposalState::Open,
+        "feature",
+    )
+    .insert(&state.db)
+    .await
+    .unwrap();
+
+    // Merge groups: the unmerged tail, a cut point, and a frozen merged group.
+    let group = |state: ProposalGroupState, boundary: Option<&str>| proposal_merge_group::ActiveModel {
+        id: Set(ProposalMergeGroupId::new()),
+        proposal_id: Set(proposal_id.clone()),
+        title: Set(None),
+        state: Set(state),
+        boundary_change_id: Set(boundary.map(str::to_owned)),
+        merge_order: Set(None),
+        merge_strategy: Set(None),
+        merged_by_id: Set(None),
+        merged_op_seq: Set(None),
+        merged_base_commit_id: Set(None),
+        merged_head_commit_id: Set(None),
+        merged_change_ids: Set(None),
+        merged_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    };
+    let tail = group(ProposalGroupState::Open, None)
+        .insert(&state.db)
+        .await
+        .unwrap();
+    let cut = group(ProposalGroupState::Draft, Some("zzzz"))
+        .insert(&state.db)
+        .await
+        .unwrap();
+    let merged = proposal_merge_group::ActiveModel {
+        merge_order: Set(Some(1)),
+        merge_strategy: Set(Some(ProposalMergeStrategy::Squash)),
+        merged_by_id: Set(Some(bob.id.clone())),
+        merged_op_seq: Set(Some(7)),
+        merged_base_commit_id: Set(Some("aa".repeat(20))),
+        merged_head_commit_id: Set(Some("bb".repeat(20))),
+        merged_change_ids: Set(Some(json!(["yyyy"]))),
+        merged_at: Set(Some(now)),
+        ..group(ProposalGroupState::Merged, Some("yyyy"))
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(tail.boundary_change_id, None);
+
+    // A review of the cut group, with its reviewed commits (composite PK).
+    let review_id = ProposalReviewId::new();
+    let review = proposal_review::ActiveModel {
+        target_group_id: Set(Some(cut.id.clone())),
+        op_seq: Set(3),
+        ..active_review(
+            review_id.clone(),
+            proposal_id.clone(),
+            alice.id.clone(),
+            ProposalReviewState::Approved,
+        )
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let review_commit = |change_id: &str| proposal_review_commit::ActiveModel {
+        review_id: Set(review_id.clone()),
+        change_id: Set(change_id.to_owned()),
+        commit_id: Set("cc".repeat(20)),
+    };
+    review_commit("zzzz").insert(&state.db).await.unwrap();
+    review_commit("xxxx").insert(&state.db).await.unwrap();
+    assert!(review_commit("zzzz").insert(&state.db).await.is_err());
+    assert_eq!(
+        review
+            .find_related(proposal_review_commit::Entity)
+            .all(&state.db)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        review
+            .find_related(proposal_merge_group::Entity)
+            .one(&state.db)
+            .await
+            .unwrap()
+            .map(|group| group.id),
+        Some(cut.id.clone())
+    );
+
+    // A diff thread resolved by Bob and a comment of Alice's review.
+    let thread_id = ProposalDiffThreadId::new();
+    proposal_diff_thread::ActiveModel {
+        id: Set(thread_id.clone()),
+        proposal_id: Set(proposal_id.clone()),
+        change_id: Set("zzzz".to_owned()),
+        file_path: Set("src/lib.rs".to_owned()),
+        side: Set(DiffSide::New),
+        line: Set(12),
+        original_commit_id: Set("cc".repeat(20)),
+        original_revision_version: Set(1),
+        resolved_at: Set(Some(now)),
+        resolved_by_id: Set(Some(bob.id.clone())),
+        created_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let comment_id = ProposalDiffCommentId::new();
+    proposal_diff_comment::ActiveModel {
+        id: Set(comment_id.clone()),
+        thread_id: Set(thread_id.clone()),
+        author_id: Set(alice.id.clone()),
+        review_id: Set(Some(review_id.clone())),
+        is_pending: Set(true),
+        body: Set("Nit".to_owned()),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+
+    // File views and change reviews: three-column composite PKs.
+    let file_view = |path: &str| proposal_file_view::ActiveModel {
+        proposal_id: Set(proposal_id.clone()),
+        user_id: Set(alice.id.clone()),
+        file_path: Set(path.to_owned()),
+        commit_id: Set("cc".repeat(20)),
+        viewed_at: Set(now),
+    };
+    file_view("a.rs").insert(&state.db).await.unwrap();
+    file_view("b.rs").insert(&state.db).await.unwrap();
+    assert!(file_view("a.rs").insert(&state.db).await.is_err());
+    assert!(
+        proposal_file_view::Entity::find_by_id((
+            proposal_id.clone(),
+            alice.id.clone(),
+            "a.rs".to_owned()
+        ))
+        .one(&state.db)
+        .await
+        .unwrap()
+        .is_some()
+    );
+    let change_review = |change_id: &str| proposal_change_review::ActiveModel {
+        proposal_id: Set(proposal_id.clone()),
+        user_id: Set(alice.id.clone()),
+        change_id: Set(change_id.to_owned()),
+        commit_id: Set("cc".repeat(20)),
+        reviewed_at: Set(now),
+    };
+    change_review("zzzz").insert(&state.db).await.unwrap();
+    assert!(change_review("zzzz").insert(&state.db).await.is_err());
+
+    // Revision versions are unique per proposal, not across proposals.
+    let revision = |proposal_id: &ProposalId, version: i32| proposal_revision::ActiveModel {
+        id: Set(ProposalRevisionId::new()),
+        proposal_id: Set(proposal_id.clone()),
+        version: Set(version),
+        op_seq: Set(i64::from(version)),
+        head_commit_id: Set("dd".repeat(20)),
+        base_commit_id: Set("ee".repeat(20)),
+        trigger: Set(if version == 1 {
+            ProposalRevisionTrigger::Opened
+        } else {
+            ProposalRevisionTrigger::AutoRebased
+        }),
+        actor_id: Set(Some(bob.id.clone())),
+        created_at: Set(now),
+    };
+    let first_revision = revision(&proposal_id, 1).insert(&state.db).await.unwrap();
+    revision(&proposal_id, 2).insert(&state.db).await.unwrap();
+    assert!(revision(&proposal_id, 1).insert(&state.db).await.is_err());
+    revision(&other_id, 1).insert(&state.db).await.unwrap();
+
+    let event_id = ProposalEventId::new();
+    proposal_event::ActiveModel {
+        id: Set(event_id.clone()),
+        proposal_id: Set(proposal_id.clone()),
+        actor_id: Set(Some(bob.id.clone())),
+        kind: Set(ProposalEventKind::CutAdded),
+        payload: Set(Some(json!({ "change_id": "zzzz" }))),
+        created_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+
+    // Deleting Bob nulls every actor column that points at him.
+    user::Entity::delete_by_id(bob.id.clone())
+        .exec(&state.db)
+        .await
+        .unwrap();
+    let merged = proposal_merge_group::Entity::find_by_id(merged.id)
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(merged.merged_by_id, None);
+    assert_eq!(merged.merge_strategy, Some(ProposalMergeStrategy::Squash));
+    let thread = proposal_diff_thread::Entity::find_by_id(thread_id.clone())
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(thread.resolved_by_id, None);
+    assert!(thread.resolved_at.is_some());
+    let first_revision = proposal_revision::Entity::find_by_id(first_revision.id)
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_revision.actor_id, None);
+    let event = proposal_event::Entity::find_by_id(event_id.clone())
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.actor_id, None);
+
+    // Deleting the cut group unlinks the review; deleting the review keeps its comment.
+    proposal_merge_group::Entity::delete_by_id(cut.id)
+        .exec(&state.db)
+        .await
+        .unwrap();
+    let review = proposal_review::Entity::find_by_id(review_id.clone())
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(review.target_group_id, None);
+    proposal_review::Entity::delete_by_id(review_id.clone())
+        .exec(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(count_rows(&state, "proposal_review_commits").await, 0);
+    let comment = proposal_diff_comment::Entity::find_by_id(comment_id.clone())
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(comment.review_id, None);
+
+    // Deleting the proposal cascades to every proposal table; the other proposals stay.
+    proposal::Entity::delete_by_id(proposal_id.clone())
+        .exec(&state.db)
+        .await
+        .unwrap();
+    for table in [
+        "proposal_merge_groups",
+        "proposal_reviews",
+        "proposal_diff_threads",
+        "proposal_diff_comments",
+        "proposal_file_views",
+        "proposal_change_reviews",
+        "proposal_events",
+    ] {
+        assert_eq!(count_rows(&state, table).await, 0, "{table}");
+    }
+    assert_eq!(count_rows(&state, "proposal_revisions").await, 1);
+    assert_eq!(count_rows(&state, "proposals").await, 2);
+}
+
+#[tokio::test]
+async fn sync_schema_drops_legacy_proposal_tables() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let now = Utc::now();
+
+    let alice = active_user(UserId::new(), "alice", "Alice", "alice@example.org", None)
+        .insert(&state.db)
+        .await
+        .unwrap();
+    let project_id = ProjectId::new();
+    active_project(project_id.clone(), Some(alice.id.clone()), "alice/p", "p")
+        .insert(&state.db)
+        .await
+        .unwrap();
+    let issue_item = insert_work_item(&state, &project_id, WorkItemKind::Issue).await;
+    let issue_id = IssueId::new();
+    issue::ActiveModel {
+        id: Set(issue_id.clone()),
+        work_item_id: Set(issue_item.clone()),
+        author_id: Set(alice.id.clone()),
+        issue_type_id: Set(None),
+        name: Set("An issue".to_owned()),
+        body: Set(String::new()),
+        form_values: Set(None),
+        state: Set(IssueState::Open),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let proposal_item = insert_work_item(&state, &project_id, WorkItemKind::Proposal).await;
+    let comment = |work_item_id: &WorkItemId| thread_comment::ActiveModel {
+        id: Set(ThreadCommentId::new()),
+        work_item_id: Set(work_item_id.clone()),
+        author_id: Set(alice.id.clone()),
+        content: Set("A comment".to_owned()),
+        created_at: Set(now),
+        updated_at: Set(now),
+    };
+    let issue_comment = comment(&issue_item).insert(&state.db).await.unwrap();
+    let proposal_comment = comment(&proposal_item).insert(&state.db).await.unwrap();
+
+    // Rewind the database to the first proposal schema.
+    for table in PROPOSAL_TABLES {
+        execute_sql(&state, &format!("DROP TABLE {table}")).await;
+    }
+    execute_sql(&state, "ALTER TABLE projects DROP COLUMN proposals_op_seq").await;
+    execute_sql(
+        &state,
+        "CREATE TABLE proposals (
+            id TEXT NOT NULL PRIMARY KEY,
+            work_item_id TEXT NOT NULL UNIQUE REFERENCES work_items (id) ON DELETE CASCADE,
+            author_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            body TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL,
+            from_bookmark TEXT NOT NULL,
+            to_bookmark TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )",
+    )
+    .await;
+    execute_sql(
+        &state,
+        "CREATE TABLE proposal_reviews (
+            id TEXT NOT NULL PRIMARY KEY,
+            proposal_id TEXT NOT NULL REFERENCES proposals (id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            state TEXT NOT NULL,
+            content TEXT,
+            created_at TEXT NOT NULL
+        )",
+    )
+    .await;
+    execute_sql(
+        &state,
+        "CREATE TABLE proposal_issues (
+            proposal_id TEXT NOT NULL REFERENCES proposals (id) ON DELETE CASCADE,
+            issue_id TEXT NOT NULL REFERENCES issues (id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (proposal_id, issue_id)
+        )",
+    )
+    .await;
+    let legacy_proposal = ProposalId::new();
+    execute_sql(
+        &state,
+        &format!(
+            "INSERT INTO proposals VALUES ('{legacy_proposal}', '{proposal_item}', '{}', 'Old', \
+             '', 'open', 'feature', 'main', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            alice.id
+        ),
+    )
+    .await;
+    execute_sql(
+        &state,
+        &format!(
+            "INSERT INTO proposal_reviews VALUES ('{}', '{legacy_proposal}', '{}', 'approved', \
+             NULL, '2026-01-01T00:00:00Z')",
+            ProposalReviewId::new(),
+            alice.id
+        ),
+    )
+    .await;
+    execute_sql(
+        &state,
+        &format!(
+            "INSERT INTO proposal_issues VALUES ('{legacy_proposal}', '{issue_id}', \
+             '2026-01-01T00:00:00Z')"
+        ),
+    )
+    .await;
+
+    db::sync_schema(&state.db).await.unwrap();
+
+    // The proposal's work item and comment are gone; the issue, its comment, and the project stay.
+    assert!(
+        work_item::Entity::find_by_id(proposal_item)
+            .one(&state.db)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        thread_comment::Entity::find_by_id(proposal_comment.id)
+            .one(&state.db)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        work_item::Entity::find_by_id(issue_item)
+            .one(&state.db)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        issue::Entity::find_by_id(issue_id.clone())
+            .one(&state.db)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        thread_comment::Entity::find_by_id(issue_comment.id)
+            .one(&state.db)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let project = project::Entity::find_by_id(project_id.clone())
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(project.proposals_op_seq, 0);
+    for table in PROPOSAL_TABLES {
+        assert_eq!(count_rows(&state, table).await, 0, "{table}");
+    }
+
+    // The recreated tables take the new shape, and the next sync leaves them alone.
+    let work_item_id = insert_work_item(&state, &project_id, WorkItemKind::Proposal).await;
+    let proposal_id = ProposalId::new();
+    active_proposal(
+        proposal_id.clone(),
+        work_item_id,
+        alice.id.clone(),
+        ProposalState::Open,
+        "feature",
+    )
+    .insert(&state.db)
+    .await
+    .unwrap();
+    active_review(
+        ProposalReviewId::new(),
+        proposal_id.clone(),
+        alice.id.clone(),
+        ProposalReviewState::Commented,
+    )
+    .insert(&state.db)
+    .await
+    .unwrap();
+    proposal_issue::ActiveModel {
+        proposal_id: Set(proposal_id.clone()),
+        issue_id: Set(issue_id),
+        created_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    db::sync_schema(&state.db).await.unwrap();
+    assert!(
+        proposal::Entity::find_by_id(proposal_id)
+            .one(&state.db)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(count_rows(&state, "proposal_reviews").await, 1);
+    assert_eq!(count_rows(&state, "proposal_issues").await, 1);
 }

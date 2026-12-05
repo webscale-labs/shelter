@@ -165,6 +165,211 @@ impl ProposalReviewState {
     }
 }
 
+/// Where the head of a [`crate::server::entities::proposal::Model`] lives: a bookmark, or the
+/// hidden `pr-N` proposal ref of an anonymous proposal.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum)]
+#[sea_orm(
+    rs_type = "String",
+    db_type = "String(StringLen::None)",
+    rename_all = "snake_case"
+)]
+pub enum ProposalSourceKind {
+    Bookmark,
+    Anonymous,
+}
+
+impl ProposalSourceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bookmark => "bookmark",
+            Self::Anonymous => "anonymous",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "bookmark" => Some(Self::Bookmark),
+            "anonymous" => Some(Self::Anonymous),
+            _ => None,
+        }
+    }
+}
+
+/// State of a [`crate::server::entities::proposal_merge_group::Model`].
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum)]
+#[sea_orm(
+    rs_type = "String",
+    db_type = "String(StringLen::None)",
+    rename_all = "snake_case"
+)]
+pub enum ProposalGroupState {
+    Open,
+    Draft,
+    Merged,
+}
+
+impl ProposalGroupState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Draft => "draft",
+            Self::Merged => "merged",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "open" => Some(Self::Open),
+            "draft" => Some(Self::Draft),
+            "merged" => Some(Self::Merged),
+            _ => None,
+        }
+    }
+}
+
+/// How a merged [`crate::server::entities::proposal_merge_group::Model`] landed on its target.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum)]
+#[sea_orm(
+    rs_type = "String",
+    db_type = "String(StringLen::None)",
+    rename_all = "snake_case"
+)]
+pub enum ProposalMergeStrategy {
+    Rebase,
+    Squash,
+}
+
+impl ProposalMergeStrategy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rebase => "rebase",
+            Self::Squash => "squash",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "rebase" => Some(Self::Rebase),
+            "squash" => Some(Self::Squash),
+            _ => None,
+        }
+    }
+}
+
+/// What recorded a [`crate::server::entities::proposal_revision::Model`].
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum)]
+#[sea_orm(
+    rs_type = "String",
+    db_type = "String(StringLen::None)",
+    rename_all = "snake_case"
+)]
+pub enum ProposalRevisionTrigger {
+    Opened,
+    Pushed,
+    AutoRebased,
+    GroupMerged,
+}
+
+impl ProposalRevisionTrigger {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Opened => "opened",
+            Self::Pushed => "pushed",
+            Self::AutoRebased => "auto_rebased",
+            Self::GroupMerged => "group_merged",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "opened" => Some(Self::Opened),
+            "pushed" => Some(Self::Pushed),
+            "auto_rebased" => Some(Self::AutoRebased),
+            "group_merged" => Some(Self::GroupMerged),
+            _ => None,
+        }
+    }
+}
+
+/// Kind of a [`crate::server::entities::proposal_event::Model`] in a proposal's activity timeline.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum)]
+#[sea_orm(
+    rs_type = "String",
+    db_type = "String(StringLen::None)",
+    rename_all = "snake_case"
+)]
+pub enum ProposalEventKind {
+    CutAdded,
+    CutMoved,
+    CutRemoved,
+    CutReconciled,
+    GroupUpdated,
+    GroupMerged,
+    StateChanged,
+}
+
+impl ProposalEventKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CutAdded => "cut_added",
+            Self::CutMoved => "cut_moved",
+            Self::CutRemoved => "cut_removed",
+            Self::CutReconciled => "cut_reconciled",
+            Self::GroupUpdated => "group_updated",
+            Self::GroupMerged => "group_merged",
+            Self::StateChanged => "state_changed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "cut_added" => Some(Self::CutAdded),
+            "cut_moved" => Some(Self::CutMoved),
+            "cut_removed" => Some(Self::CutRemoved),
+            "cut_reconciled" => Some(Self::CutReconciled),
+            "group_updated" => Some(Self::GroupUpdated),
+            "group_merged" => Some(Self::GroupMerged),
+            "state_changed" => Some(Self::StateChanged),
+            _ => None,
+        }
+    }
+}
+
+/// Side of a diff a [`crate::server::entities::proposal_diff_thread::Model`] is anchored to.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum)]
+#[sea_orm(
+    rs_type = "String",
+    db_type = "String(StringLen::None)",
+    rename_all = "snake_case"
+)]
+pub enum DiffSide {
+    Old,
+    New,
+}
+
+impl DiffSide {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Old => "old",
+            Self::New => "new",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "old" => Some(Self::Old),
+            "new" => Some(Self::New),
+            _ => None,
+        }
+    }
+}
+
 /// Input control kind of an [`crate::server::entities::issue_type_form_field::Model`].
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum)]

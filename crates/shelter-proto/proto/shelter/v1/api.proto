@@ -120,6 +120,16 @@ message Ref {
   RefTarget target = 2;
 }
 
+// The namespace a ref lives in. Encoded as field 2 of `RefUpdateResult` and
+// `RefChange`, which older versions declared as `bool is_tag`: the values
+// are wire-compatible (BOOKMARK = false, TAG = true).
+enum RefKind {
+  BOOKMARK = 0;
+  TAG = 1;
+  // An anonymous proposal ref `pr-N` (`View.proposals`).
+  PROPOSAL = 2;
+}
+
 // The server's refs at a given operation.
 message View {
   // Sequence number of the operation this view belongs to.
@@ -128,6 +138,9 @@ message View {
   repeated Ref bookmarks = 2;
   // Sorted by name.
   repeated Ref tags = 3;
+  // Anonymous proposal refs (`pr-N`), sorted by name. Only fetches that
+  // name them (`FetchRequest.proposals`) and `GET .../-/view` include them.
+  repeated Ref proposals = 4;
 }
 
 // ---------------------------------------------------------------------------
@@ -150,6 +163,10 @@ message FetchRequest {
   // Optional features the client can handle. The server MUST NOT use an
   // optional feature that is not listed; unknown entries are ignored.
   repeated string capabilities = 5;
+  // Proposal refs (`pr-N`) to fetch, by exact name. Empty means none.
+  // `View.proposals` of the response holds exactly the requested names that
+  // exist; a requested name that is absent has been deleted.
+  repeated string proposals = 6;
 }
 
 // First part of the `fetch` response, sent as a length-delimited message
@@ -159,7 +176,9 @@ message FetchResponseHeader {
   // unless `skip_tags` was set).
   View view = 1;
   // True if `view.bookmarks` only contains the requested subset. Clients
-  // MUST NOT treat bookmarks missing from a partial view as deleted.
+  // MUST NOT treat bookmarks missing from a partial view as deleted. It
+  // does not apply to `view.proposals`, which always holds exactly the
+  // requested proposals that exist.
   bool partial = 2;
 }
 
@@ -221,6 +240,9 @@ message PushRequest {
   // MUST NOT use an optional feature that is not listed; unknown entries are
   // ignored.
   repeated string capabilities = 7;
+  // Updates of existing proposal refs (`pr-N`). A push can only move a
+  // proposal ref the caller may update; it never creates or deletes one.
+  repeated RefUpdate proposals = 8;
 }
 
 message RefUpdateResult {
@@ -237,7 +259,7 @@ message RefUpdateResult {
     NOT_ATTEMPTED = 4;
   }
   string name = 1;
-  bool is_tag = 2;
+  RefKind kind = 2;
   Outcome outcome = 3;
   // The server's target at the time of the push (unset = absent).
   RefTarget actual = 4;
@@ -262,7 +284,7 @@ message PushResponse {
 
 message RefChange {
   string name = 1;
-  bool is_tag = 2;
+  RefKind kind = 2;
   RefTarget old_target = 3;
   RefTarget new_target = 4;
 }

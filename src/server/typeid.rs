@@ -24,6 +24,11 @@ pub const PREFIX_ISSUE: &str = "issue";
 pub const PREFIX_LABEL: &str = "label";
 pub const PREFIX_PROPOSAL: &str = "proposal";
 pub const PREFIX_PROPOSAL_REVIEW: &str = "proposal_review";
+pub const PREFIX_PROPOSAL_MERGE_GROUP: &str = "proposal_merge_group";
+pub const PREFIX_PROPOSAL_REVISION: &str = "proposal_revision";
+pub const PREFIX_PROPOSAL_EVENT: &str = "proposal_event";
+pub const PREFIX_PROPOSAL_DIFF_THREAD: &str = "proposal_diff_thread";
+pub const PREFIX_PROPOSAL_DIFF_COMMENT: &str = "proposal_diff_comment";
 pub const PREFIX_THREAD_COMMENT: &str = "thread_comment";
 pub const PREFIX_THREAD_COMMENT_REVISION: &str = "thread_comment_revision";
 pub const PREFIX_ISSUE_TYPE: &str = "issue_type";
@@ -232,6 +237,31 @@ define_typeid!(
     ProposalReviewId,
     PREFIX_PROPOSAL_REVIEW,
     "Typed TypeID (`proposal_review_...`) for `proposal_reviews`."
+);
+define_typeid!(
+    ProposalMergeGroupId,
+    PREFIX_PROPOSAL_MERGE_GROUP,
+    "Typed TypeID (`proposal_merge_group_...`) for `proposal_merge_groups`."
+);
+define_typeid!(
+    ProposalRevisionId,
+    PREFIX_PROPOSAL_REVISION,
+    "Typed TypeID (`proposal_revision_...`) for `proposal_revisions`."
+);
+define_typeid!(
+    ProposalEventId,
+    PREFIX_PROPOSAL_EVENT,
+    "Typed TypeID (`proposal_event_...`) for `proposal_events`."
+);
+define_typeid!(
+    ProposalDiffThreadId,
+    PREFIX_PROPOSAL_DIFF_THREAD,
+    "Typed TypeID (`proposal_diff_thread_...`) for `proposal_diff_threads`."
+);
+define_typeid!(
+    ProposalDiffCommentId,
+    PREFIX_PROPOSAL_DIFF_COMMENT,
+    "Typed TypeID (`proposal_diff_comment_...`) for `proposal_diff_comments`."
 );
 define_typeid!(
     ThreadCommentId,

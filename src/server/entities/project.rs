@@ -33,6 +33,9 @@ pub struct Model {
     pub trunk_moved_by_admin_push: bool,
     #[sea_orm(default_value = 0)]
     pub op_seq: i64,
+    /// Last operation the proposal operation-log indexer has processed.
+    #[sea_orm(default_value = 0)]
+    pub proposals_op_seq: i64,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "owner_id", to = "id", on_delete = "SetNull")]

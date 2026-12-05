@@ -289,6 +289,12 @@ impl Snapshot {
         self.repo.op_seq
     }
 
+    /// The project, for jobs outside this module that run on [`Snapshot::repo`] under the
+    /// project's limits.
+    pub fn project(&self) -> &Arc<Project> {
+        &self.project
+    }
+
     /// The jj repository, for code that needs jj directly. Use it through
     /// [`Snapshot::with_repo`]: jj's store waits for the backend on the calling thread.
     pub fn repo(&self) -> &Arc<ReadonlyRepo> {

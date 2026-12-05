@@ -30,9 +30,23 @@ Shelter authenticates web users with `treat-auth` using **GitHub OAuth2** (`Prov
 | `SignedIn` | Yes | Requires a valid full `treat-auth` session. Redirects page/form requests to `/sign-in`; returns `401` on native handlers. |
 | `Admin` | Yes | Requires `SignedIn` **and** `user.is_admin == true`, else `403 refused`. |
 | `Visitor` | No | Wraps `MaybeSignedIn`; never rejects (used on `/sign-in` to redirect already signed-in visitors to `/`). |
-| `ApiCaller` | Yes | Wraps `Caller` (cookie session **or** bearer API token) for upcoming `shelter-cli` auth on `/api/shelter/v1/*`. |
+| `ApiCaller` | Yes | Wraps `Caller`: a cookie session, or a bearer API token when the request has an `Authorization` header (the cookie is then not read). Guards the REST API under `/api/v1/*` (reads and writes). `401` on failure. |
+| `MaybeApiCaller` | No | The optional caller of `/api/shelter/v1/*` POSTs (D1 in [proposals.md](proposals.md)): `None` without an `Authorization: Bearer …` header (also for `Basic` credentials meant for an authenticating proxy); with one, it must authenticate like `ApiCaller`, else `401` (protocol code `unauthorized`). `into_user()` gives `Option<user::Model>`. |
 
-All protected web RPCs (`overview`, `all_projects`, `current_user`, etc.) take `Extract<SignedIn>` or `Extract<Admin>` directly (per Treat DR-20). `/healthz`, `/sign-in`, `/sign-in/github/callback`, `/api/shelter/v1/*`, and Git HTTP routes remain accessible without a browser session until CLI token auth is wired up.
+All protected web RPCs (`overview`, `all_projects`, `current_user`, etc.) take `Extract<SignedIn>` or `Extract<Admin>` directly (per Treat DR-20). `/healthz`, `/sign-in`, `/sign-in/github/callback`, the protocol's GETs, PATCH and DELETE, and Git HTTP routes stay anonymous.
+
+## Callers of the Protocol and REST API
+
+- **Protocol POSTs** (`src/routes/api/shelter/v1/projects/[...rest]/post.rs`) extract `MaybeApiCaller` and hand `caller: Option<user::Model>` to `api::project_post(state, rest, params, body, caller)`, which hands it to the push (logged as `user` in the `push` span). Bookmark and tag pushes do not check it yet (D1).
+- **REST writes** (`src/routes/api/v1/projects/[...rest]/{post,patch,delete}.rs`) extract `ApiCaller` and call `rest::project_post` / `project_patch` / `project_delete` with the caller's `user::Model`. `rest::write` checks the project path, reads a JSON body of at most `rest::MAX_JSON_BODY` (1 MiB; `413 too_large`, `400 bad_json`, empty = `null`), finds the project (`404 project_not_found`), and dispatches on the resource; none exists yet (`404 not_found`).
+- **Role check:** `projects::can_maintain(db, project_id, user)` is true for a server admin, the project's owner, or an `admin`/`maintainer` collaborator whose invite is accepted. RPCs (`project_header`), REST, and push share it.
+
+## API Tokens (`src/server/tokens.rs`)
+
+`treat-auth` keeps API tokens in its auth store as SHA-256 hashes, tied to the user's session version: a ban, or anything else that replaces the session version, ends them. A token is a 64-hex-digit secret sent as `Authorization: Bearer <token>`; `shl auth login` stores it. A token needs a `treat_auth_accounts` row, so its user must have signed in once.
+
+- **RPCs** (`#[treat::rpc(browser)]`, `SignedIn`): `api_tokens()` lists the user's live tokens (`ApiTokenSummary`: `key`, `name`, `created_at`, `expires_at`); `create_api_token(name)` returns `CreatedApiToken { token, summary }` (`token` is `#[form(sensitive)]`), the token shown only then, valid 90 days, and needs a fresh session (else `reauth-required`); `revoke_api_token(key)` returns whether the user had it.
+- **Server subcommand** (operators, beside `prune`): `shelter-server token create --user <github-login> [--name N]` prints the token once on stdout (90 days); `token list --user <login>` prints key, name, creation, and end; `token revoke --user <login> <key>`. Logins compare case-insensitively, with an optional `@`.
 
 ## App Shell
 

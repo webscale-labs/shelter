@@ -1,31 +1,49 @@
 //! End-to-end tests for Shelter's GitHub OAuth2 flow, `treat-auth` sessions,
 //! `SHELTER_ADMIN_GITHUB_LOGINS` bootstrap, `server_invites` gate, email fallback,
-//! and `SignedIn` / `Admin` guards.
+//! `SignedIn` / `Admin` guards, API tokens on protocol POSTs and REST writes, and
+//! `can_maintain`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+use http_body_util::BodyExt as _;
+use prost::Message as _;
+use sea_orm::{
+    ActiveModelTrait,
+    ActiveValue::{Set, Unchanged},
+    ColumnTrait, EntityTrait, QueryFilter,
+};
 use serde_json::json;
+use shelter_proto::pb;
 use tokio::net::TcpListener;
+use tower::ServiceExt as _;
+use treat::RequestContext;
+use treat::axum::body::Body;
 use treat::axum::extract::{Path, State};
-use treat::axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use treat::axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use treat::axum::routing::{get, post};
 use treat::axum::{Form, Json, Router};
-use treat::extract::FromTreatRequest;
-use treat::RequestContext;
-use treat_auth::{Callback, NativeResponse};
+use treat::extract::{Extract, FromTreatRequest};
+use treat_auth::{Callback, NativeResponse, SqlStore};
 
-use super::TestStore;
+use super::api::create_project;
+use super::{TestStore, router, temp_project};
 use crate::AppState;
 use crate::server::auth::{
     Admin, AuthConfig, GITHUB_PROVIDER, GitHubEndpoints, SignedIn, parse_github_logins,
     sync_github_profile,
 };
-use crate::server::entities::{server_invite, user};
+use crate::server::entities::{project, project_collaborator, server_invite, user};
+use crate::server::enums::ProjectRole;
 use crate::server::project::Limits;
-use crate::server::typeid::ServerInviteId;
+use crate::server::projects::{can_maintain, read_project_header};
+use crate::server::rest::MAX_JSON_BODY;
+use crate::server::tokens::{
+    api_tokens, create_api_token, find_user, issue, revoke_api_token,
+};
+use crate::server::typeid::{ProjectCollaboratorId, ProjectId, ServerInviteId, UserId};
 
 #[derive(Clone)]
 struct MockGitHubUser {
@@ -375,4 +393,230 @@ async fn github_oauth_admin_invites_email_fallback_and_guards() {
         parse_github_logins(" @Alice , bob, , "),
         BTreeSet::from(["alice".to_owned(), "bob".to_owned()])
     );
+}
+
+/// Sends `body` to `uri` through the test API, with `Authorization: Bearer <token>` when
+/// `token` is given, and gives the status, the `shelter-error-code` header, and the body.
+async fn send(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Vec<u8>,
+) -> (StatusCode, Option<String>, Bytes) {
+    let mut request = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let code = response
+        .headers()
+        .get("shelter-error-code")
+        .map(|code| code.to_str().unwrap().to_owned());
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, code, body)
+}
+
+/// The `code` of a REST error body.
+fn rest_code(body: &Bytes) -> String {
+    let error: serde_json::Value = serde_json::from_slice(body).unwrap();
+    error["code"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
+    let mock_base = spawn_mock_github(vec![(
+        "code_leah",
+        MockGitHubUser {
+            id: 1001,
+            login: "LeahAdmin".to_owned(),
+            name: Some("Leah".to_owned()),
+            avatar_url: None,
+            bio: None,
+            email: Some("leah@example.test".to_owned()),
+            emails: vec![],
+        },
+    )])
+    .await;
+    let store = TestStore::new().await;
+    let state = store
+        .state_with_auth(
+            Limits::default(),
+            AuthConfig {
+                origin: "http://localhost:7070".to_owned(),
+                auth_key: vec![0xAB; 32],
+                github_client_id: Some("gh_client_id".to_owned()),
+                github_client_secret: Some("gh_client_secret".to_owned()),
+                admin_github_logins: parse_github_logins("LeahAdmin"),
+                github_endpoints: GitHubEndpoints {
+                    authorization_url: format!("{mock_base}/login/oauth/authorize"),
+                    token_url: format!("{mock_base}/login/oauth/access_token"),
+                    api_base: mock_base,
+                },
+            },
+        )
+        .await;
+    let (leah, cookies) = run_github_oauth_flow(&state, "code_leah").await.unwrap();
+    let context = context_with_cookies(&state, &cookies);
+    let signed_in = || async {
+        Extract::for_test(SignedIn::from_treat_request(&context, &state).await.unwrap())
+    };
+
+    // A token from the RPC, and one from `shelter-server token create`.
+    let created = create_api_token(&state, &context, signed_in().await, " laptop ".to_owned())
+        .await
+        .unwrap();
+    assert_eq!(created.summary.name, "laptop");
+    let operator = find_user(&state.db, "@leahadmin").await.unwrap();
+    assert_eq!(operator.id, leah.id);
+    let auth_store = SqlStore::new(store.storage.pool().clone());
+    let now = Utc::now().timestamp().try_into().unwrap();
+    let issued = issue(&auth_store, &operator, "ci", now).await.unwrap();
+    let listed = api_tokens(&state, signed_in().await).await.unwrap();
+    let mut names: Vec<_> = listed.iter().map(|token| token.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["ci", "laptop"]);
+
+    let app = router(state.clone());
+    // An anonymous protocol POST (no `Authorization` header) creates the project.
+    create_project(&app, "/api/shelter/v1/projects/alice/demo").await;
+    let has = pb::HasRequest::default().encode_to_vec();
+    let has_uri = "/api/shelter/v1/projects/alice/demo/-/has";
+
+    // Protocol POSTs: anonymous without a header, the user with a token, 401 with a wrong one.
+    for token in [None, Some(created.token.as_str()), Some(issued.token.as_str())] {
+        let (status, _, body) = send(&app, "POST", has_uri, token, has.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{token:?}: {body:?}");
+    }
+    let (status, code, _) = send(&app, "POST", has_uri, Some("wrong"), has.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(code.as_deref(), Some("unauthorized"));
+    // Basic credentials are an authenticating proxy's: the request stays anonymous.
+    let basic = Request::builder()
+        .method("POST")
+        .uri(has_uri)
+        .header(header::AUTHORIZATION, "Basic YWxpY2U6c2VjcmV0")
+        .body(Body::from(has.clone()))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(basic).await.unwrap().status(), StatusCode::OK);
+
+    // REST writes: a token passes authentication (no write resource exists yet).
+    let rest_uri = "/api/v1/projects/alice/demo/-/proposals";
+    let json = br#"{"title": "A proposal"}"#.to_vec();
+    let (status, _, body) = send(&app, "POST", rest_uri, Some(&created.token), json.clone()).await;
+    assert_eq!((status, rest_code(&body)), (StatusCode::NOT_FOUND, "not_found".to_owned()));
+    let (status, _, body) = send(&app, "PATCH", rest_uri, Some(&issued.token), b"{".to_vec()).await;
+    assert_eq!((status, rest_code(&body)), (StatusCode::BAD_REQUEST, "bad_json".to_owned()));
+    let too_large = vec![b' '; usize::try_from(MAX_JSON_BODY).unwrap() + 1];
+    let (status, _, _) = send(&app, "POST", rest_uri, Some(&issued.token), too_large).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let missing = "/api/v1/projects/alice/missing/-/proposals/1";
+    let (status, _, body) = send(&app, "DELETE", missing, Some(&issued.token), vec![]).await;
+    assert_eq!(
+        (status, rest_code(&body)),
+        (StatusCode::NOT_FOUND, "project_not_found".to_owned())
+    );
+    let (status, _, _) = send(&app, "POST", rest_uri, Some("wrong"), json.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Without credentials the session path rejects it: `401` on a native route. A test request
+    // context is not native, so treat-auth answers with its `on_signed_out` redirect instead.
+    let (status, _, _) = send(&app, "POST", rest_uri, None, json.clone()).await;
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+
+    // A revoked token is a wrong token.
+    let key = created.summary.key.clone();
+    assert!(revoke_api_token(&state, signed_in().await, key.clone()).await.unwrap());
+    assert!(!revoke_api_token(&state, signed_in().await, key).await.unwrap());
+    let (status, _, _) = send(&app, "POST", has_uri, Some(&created.token), has).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn can_maintain_is_admin_owner_or_accepted_maintainer() {
+    let store = TestStore::new().await;
+    temp_project(&store.storage, "alice/demo").await;
+    let state = store.state(Limits::default()).await;
+    let project = project::Entity::find()
+        .filter(project::Column::Path.eq("alice/demo"))
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut users = HashMap::new();
+    for (name, is_admin) in [
+        ("admin", true),
+        ("owner", false),
+        ("maintainer", false),
+        ("project_admin", false),
+        ("invited", false),
+        ("contributor", false),
+        ("plain", false),
+    ] {
+        let model = user::ActiveModel {
+            id: Set(UserId::new()),
+            display_name: Set(name.to_owned()),
+            username: Set(name.to_owned()),
+            email: Set(format!("{name}@example.test")),
+            bio: Set(String::new()),
+            avatar_url: Set(None),
+            is_admin: Set(is_admin),
+            created_at: Set(Utc::now()),
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+        users.insert(name, model);
+    }
+    project::ActiveModel {
+        id: Unchanged(project.id.clone()),
+        owner_id: Set(Some(users["owner"].id.clone())),
+        ..Default::default()
+    }
+    .update(&state.db)
+    .await
+    .unwrap();
+    for (name, role, pending_invite) in [
+        ("maintainer", ProjectRole::Maintainer, false),
+        ("project_admin", ProjectRole::Admin, false),
+        ("invited", ProjectRole::Maintainer, true),
+        ("contributor", ProjectRole::Contributor, false),
+    ] {
+        project_collaborator::ActiveModel {
+            id: Set(ProjectCollaboratorId::new()),
+            project_id: Set(project.id.clone()),
+            user_id: Set(users[name].id.clone()),
+            role: Set(role),
+            pending_invite: Set(pending_invite),
+            created_at: Set(Utc::now()),
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+    }
+
+    for (name, expected) in [
+        ("admin", true),
+        ("owner", true),
+        ("maintainer", true),
+        ("project_admin", true),
+        ("invited", false),
+        ("contributor", false),
+        ("plain", false),
+    ] {
+        let maintains = can_maintain(&state.db, &project.id, &users[name]).await.unwrap();
+        assert_eq!(maintains, expected, "{name}");
+        let header = read_project_header(&state.db, &users[name], "alice/demo")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(header.can_maintain, expected, "{name}");
+    }
+    let elsewhere = ProjectId::new();
+    assert!(!can_maintain(&state.db, &elsewhere, &users["owner"]).await.unwrap());
 }

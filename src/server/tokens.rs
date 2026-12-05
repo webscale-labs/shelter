@@ -1,0 +1,311 @@
+//! API tokens: the bearer tokens that `shl` sends (`Authorization: Bearer <token>`), which
+//! [`ApiCaller`](crate::server::auth::ApiCaller) and
+//! [`MaybeApiCaller`](crate::server::auth::MaybeApiCaller) accept.
+//!
+//! `treat-auth` keeps them in its auth store, only as SHA-256 hashes, each with its user's
+//! session version: a ban or a sign-out of every session ends them. Two ways issue one:
+//!
+//! - the `SignedIn` RPCs [`api_tokens`], [`create_api_token`] (which needs a fresh session, else
+//!   `reauth-required`), and [`revoke_api_token`], for the signed-in user's own tokens;
+//! - the server subcommand `shelter-server token create --user <login> [--name N]`, with
+//!   `token list --user <login>` and `token revoke --user <login> <key>`, for an operator.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::Context as _;
+use chrono::{DateTime, Utc};
+use clap::{Args, Subcommand};
+use sea_orm::sea_query::{Expr, ExprTrait as _, Func};
+use sea_orm::{DatabaseConnection, EntityTrait, QueryFilter};
+use sha2::Digest as _;
+use treat::extract::Extract;
+use treat::{FailureStatus, RequestContext};
+use treat_auth::{ApiToken, ApiTokenKey, AuthStore as _, IssuedApiToken, NewApiToken, SqlStore};
+
+use crate::AppState;
+use crate::server::auth::{ShelterUsers, SignedIn, normalize_github_login};
+use crate::server::db;
+use crate::server::entities::user;
+use crate::server::storage::Storage;
+
+/// The lifetime of a token that `token create` issues: `treat-auth`'s default for
+/// [`ApiTokens::create`](treat_auth::ApiTokens::create), which the RPC uses.
+const CLI_TOKEN_LIFETIME: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+
+/// Longest token name, in characters.
+const MAX_NAME_CHARS: usize = 100;
+
+/// One live API token, without the token itself.
+#[treat::schema]
+#[derive(Clone, Debug)]
+pub struct ApiTokenSummary {
+    /// The SHA-256 hash of the token, 64 lower-case hex digits: the handle to revoke it by.
+    pub key: String,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl From<&ApiToken> for ApiTokenSummary {
+    fn from(token: &ApiToken) -> Self {
+        Self {
+            key: token.key.to_string(),
+            name: token.name.clone(),
+            created_at: from_seconds(token.created),
+            expires_at: from_seconds(token.expires),
+        }
+    }
+}
+
+/// A new API token: the token, shown this one time, and its summary.
+#[treat::schema]
+#[derive(Clone)]
+pub struct CreatedApiToken {
+    /// The bearer token. No later call gives it again.
+    #[form(sensitive)]
+    pub token: String,
+    pub summary: ApiTokenSummary,
+}
+
+impl From<IssuedApiToken> for CreatedApiToken {
+    fn from(issued: IssuedApiToken) -> Self {
+        Self {
+            summary: ApiTokenSummary::from(&issued.api_token),
+            token: issued.token,
+        }
+    }
+}
+
+/// The live API tokens of the signed-in user, the oldest first.
+#[treat::rpc(browser)]
+pub async fn api_tokens(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+) -> treat::Result<Vec<ApiTokenSummary>> {
+    let tokens = state.auth.api_tokens().list(signed_in.0.0.user()).await?;
+    Ok(tokens.iter().map(ApiTokenSummary::from).collect())
+}
+
+/// Creates an API token named `name` for the signed-in user. Its token is in this answer only.
+/// A session that is not fresh fails with `reauth-required`.
+#[treat::rpc(browser)]
+pub async fn create_api_token(
+    state: &AppState,
+    request: &RequestContext,
+    signed_in: Extract<SignedIn>,
+    name: String,
+) -> treat::Result<CreatedApiToken> {
+    let name = token_name(&name)
+        .map_err(|message| treat::Error::public(message).with_status(FailureStatus::BAD_REQUEST))?;
+    let issued = state
+        .auth
+        .api_tokens()
+        .create(request, &signed_in.0.0, name, &[], None)
+        .await?;
+    Ok(issued.into())
+}
+
+/// Revokes the signed-in user's API token with the key `key`, and tells whether the user had it.
+#[treat::rpc(browser)]
+pub async fn revoke_api_token(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    key: String,
+) -> treat::Result<bool> {
+    let key = parse_key(&key)
+        .map_err(|message| treat::Error::public(message).with_status(FailureStatus::BAD_REQUEST))?;
+    state
+        .auth
+        .api_tokens()
+        .revoke(signed_in.0.0.user(), &key)
+        .await
+}
+
+/// Manages the API tokens of a user.
+#[derive(Args, Debug)]
+pub struct TokenArgs {
+    #[command(subcommand)]
+    pub command: TokenCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TokenCommand {
+    /// Creates an API token for a user who has signed in before, and prints it once. It lives
+    /// 90 days.
+    Create {
+        /// The user's GitHub login (Shelter username), case-insensitive.
+        #[arg(long)]
+        user: String,
+        /// A name to tell the token apart, such as the machine it is for.
+        #[arg(long, default_value = "shl")]
+        name: String,
+    },
+    /// Lists a user's live API tokens: key, name, creation, and end.
+    List {
+        /// The user's GitHub login (Shelter username), case-insensitive.
+        #[arg(long)]
+        user: String,
+    },
+    /// Revokes a user's API token by the key that `token list` prints.
+    Revoke {
+        /// The user's GitHub login (Shelter username), case-insensitive.
+        #[arg(long)]
+        user: String,
+        /// The token's key: 64 hex digits.
+        key: String,
+    },
+}
+
+/// Runs `shelter-server token …` on the database of `storage`.
+pub async fn run(storage: Arc<Storage>, args: TokenArgs) -> anyhow::Result<()> {
+    let db = db::connect_sqlite(storage.pool().clone());
+    db::sync_schema(&db).await?;
+    treat_auth::Auth::<ShelterUsers>::migrate(storage.pool()).await?;
+    let store = SqlStore::new(storage.pool().clone());
+    match args.command {
+        TokenCommand::Create { user, name } => {
+            let user = find_user(&db, &user).await?;
+            let name = token_name(&name).map_err(anyhow::Error::msg)?;
+            let issued = issue(&store, &user, name, now()).await?;
+            let summary = ApiTokenSummary::from(&issued.api_token);
+            eprintln!(
+                "Created API token {} ({:?}) for {}, valid until {}. It is shown only this once:",
+                summary.key, summary.name, user.username, summary.expires_at
+            );
+            println!("{}", issued.token);
+        }
+        TokenCommand::List { user } => {
+            let user = find_user(&db, &user).await?;
+            let tokens = store
+                .api_tokens(user.id.as_ref(), now())
+                .await
+                .map_err(|err| anyhow::anyhow!("failed to list API tokens: {err}"))?;
+            if tokens.is_empty() {
+                println!("{} has no API tokens", user.username);
+            }
+            for token in &tokens {
+                let summary = ApiTokenSummary::from(token);
+                println!(
+                    "{}  {:?}  created {}  expires {}",
+                    summary.key, summary.name, summary.created_at, summary.expires_at
+                );
+            }
+        }
+        TokenCommand::Revoke { user, key } => {
+            let user = find_user(&db, &user).await?;
+            let key = parse_key(&key).map_err(anyhow::Error::msg)?;
+            let removed = store
+                .remove_api_token(user.id.as_ref(), &key)
+                .await
+                .map_err(|err| anyhow::anyhow!("failed to revoke the API token: {err}"))?;
+            anyhow::ensure!(removed, "{} has no API token {key}", user.username);
+            println!("Revoked API token {key} of {}", user.username);
+        }
+    }
+    Ok(())
+}
+
+/// Issues an API token for `user` named `name` at `now` (seconds since the Unix epoch), as
+/// [`ApiTokens::create`](treat_auth::ApiTokens::create) does for a fresh session: a random
+/// 256-bit token whose SHA-256 hash the store keeps with the user's current session version.
+/// The user needs an account in the auth store (they signed in before) without a ban.
+pub async fn issue(
+    store: &SqlStore,
+    user: &user::Model,
+    name: &str,
+    now: u64,
+) -> anyhow::Result<IssuedApiToken> {
+    let user_id = user.id.as_ref();
+    let version = store
+        .session_version(user_id)
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to read the auth account: {err}"))?
+        .with_context(|| {
+            format!(
+                "{} has never signed in, or is banned: tokens need an auth account",
+                user.username
+            )
+        })?;
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).map_err(|err| anyhow::anyhow!("random token failed: {err}"))?;
+    let token = hex::encode(bytes);
+    let key = ApiTokenKey(sha2::Sha256::digest(token.as_bytes()).into());
+    let expires = now.saturating_add(CLI_TOKEN_LIFETIME.as_secs());
+    let added = store
+        .add_api_token(NewApiToken {
+            key,
+            user: user_id,
+            name,
+            scopes: &[],
+            created: now,
+            expires,
+            signup: None,
+            session_version: version,
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to add the API token: {err}"))?;
+    anyhow::ensure!(
+        added,
+        "{}'s auth account changed while the token was issued; try again",
+        user.username
+    );
+    Ok(IssuedApiToken {
+        token,
+        api_token: ApiToken {
+            key,
+            user: user_id.to_owned(),
+            name: name.to_owned(),
+            scopes: Vec::new(),
+            created: now,
+            expires,
+            signup: None,
+        },
+    })
+}
+
+/// The user whose username is `login`, compared case-insensitively, with an optional `@`.
+pub async fn find_user(db: &DatabaseConnection, login: &str) -> anyhow::Result<user::Model> {
+    let login = normalize_github_login(login);
+    user::Entity::find()
+        .filter(Expr::expr(Func::lower(Expr::col(user::Column::Username))).eq(login.as_str()))
+        .one(db)
+        .await?
+        .with_context(|| format!("no user {login}"))
+}
+
+/// The trimmed token name `name`: not empty, at most [`MAX_NAME_CHARS`] characters.
+fn token_name(name: &str) -> Result<&str, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("a token name cannot be empty".to_owned());
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(format!(
+            "a token name has at most {MAX_NAME_CHARS} characters"
+        ));
+    }
+    Ok(name)
+}
+
+/// The key `key` of an API token: 64 hex digits.
+fn parse_key(key: &str) -> Result<ApiTokenKey, String> {
+    key.trim()
+        .parse()
+        .map_err(|_| format!("invalid API token key {key:?}: expected 64 hex digits"))
+}
+
+/// The current time in seconds since the Unix epoch.
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// The time `seconds` after the Unix epoch.
+fn from_seconds(seconds: u64) -> DateTime<Utc> {
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC)
+}

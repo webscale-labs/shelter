@@ -1,9 +1,10 @@
 //! `shelter-server prune`: removes everything a project's view can't reach.
 //!
-//! Prune plans a full clone of the current view (every term of every bookmark
-//! and tag) with the shared [`Planner`], copies the stored frames of every
-//! planned object into one new pack, and publishes an operation that keeps the
-//! view and lists only that pack. Server processes that pick the operation up
+//! Prune plans a full clone of the current view (every term of every
+//! bookmark, tag and proposal ref) and of the operation's pinned commits with
+//! the shared [`Planner`], copies the stored frames of every planned object
+//! into one new pack, and publishes an operation that keeps the view and the
+//! pins and lists only that pack. Server processes that pick the operation up
 //! rebuild their index from the new pack list. The replaced packs stay
 //! readable for the superseded grace period, so in-flight reads keep working;
 //! then the serving process releases them and the asset collection removes
@@ -32,7 +33,8 @@ use crate::server::storage::ProjectPath;
 use crate::server::storage::Storage;
 use crate::server::storage::now_millis;
 
-/// Removes objects that are unreachable from a project's bookmarks and tags.
+/// Removes objects that are unreachable from a project's bookmarks, tags,
+/// proposal refs and pinned commits.
 #[derive(clap::Args, Debug)]
 pub struct PruneArgs {
     /// Project path, e.g. `alice/project`.
@@ -126,6 +128,7 @@ pub async fn prune(
             packs: vec![pack_id.clone()],
             changes: vec![],
             added_packs: vec![pack_id],
+            pinned_commits: current.pinned_commits.clone(),
         };
         if !storage.publish_op(project.id, &op).await? {
             tracing::info!(project = %key, attempt, "another writer published operation {seq}; starting over");
@@ -152,7 +155,7 @@ struct FrameCopy {
     delta: bool,
 }
 
-/// Builds the pack of every object reachable from the current view.
+/// Builds the pack of every object reachable from the current view and pins.
 async fn plan_rewrite(project: &Project) -> anyhow::Result<Rewrite> {
     let op = project.current_op();
     let view = op.view.clone().unwrap_or_default();
@@ -162,6 +165,7 @@ async fn plan_rewrite(project: &Project) -> anyhow::Result<Rewrite> {
             .bookmarks
             .iter()
             .chain(&view.tags)
+            .chain(&view.proposals)
             .filter_map(|r| r.target.as_ref())
         {
             for id in target.terms.iter().filter(|id| !id.is_empty()) {
@@ -170,6 +174,12 @@ async fn plan_rewrite(project: &Project) -> anyhow::Result<Rewrite> {
                 })?;
                 wants.push(node);
             }
+        }
+        for id in &op.pinned_commits {
+            let node = graph.lookup(id).with_context(|| {
+                format!("pinned commit {} is not in the commit graph", to_hex(id))
+            })?;
+            wants.push(node);
         }
         Ok(graph
             .missing(&wants, &[])

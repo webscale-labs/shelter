@@ -337,6 +337,46 @@ impl Guard for ApiCaller {}
 
 treat_auth::guard!(ApiCaller, Caller<ShelterUsers>, AppState);
 
+/// The optional caller of a Shelter protocol request (D1 of `agent-docs/proposals.md`). A
+/// request with an `Authorization: Bearer …` header must authenticate as [`ApiCaller`] does,
+/// else it fails with `401 signed-out`. Every other request is anonymous (`None`): one without
+/// the header, and one with another scheme, such as the `Basic` credentials that an
+/// authenticating proxy in front of the server checks (`docs/operations.md`). No `impl Guard`:
+/// an anonymous request passes.
+#[derive(Clone)]
+pub struct MaybeApiCaller(pub Option<Caller<ShelterUsers>>);
+
+impl MaybeApiCaller {
+    /// The authenticated user, or `None` for an anonymous request.
+    pub fn into_user(self) -> Option<user::Model> {
+        self.0.map(Caller::into_user)
+    }
+}
+
+impl FromTreatRequest<AppState> for MaybeApiCaller {
+    type Rejection = treat::Error;
+
+    const RUN: Run<Self> = Run::per_request();
+
+    async fn from_treat_request(
+        context: &RequestContext,
+        _state: &AppState,
+    ) -> treat::Result<Self> {
+        let bearer = context
+            .headers()
+            .get(treat::axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split_whitespace().next())
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"));
+        if !bearer {
+            return Ok(Self(None));
+        }
+        Caller::<ShelterUsers>::from_request_context(context)
+            .await
+            .map(|caller| Self(Some(caller)))
+    }
+}
+
 /// Guard proof of a signed-in server administrator (`user.is_admin == true`).
 #[derive(Clone, Debug)]
 pub struct Admin(pub Session<ShelterUsers>);

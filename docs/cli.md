@@ -201,9 +201,11 @@ Without `SERVER`, `login` and `logout` use the default server.
 * `SHELTER_TOKEN` overrides the file with a bearer token.
 * A bearer token is sent as `Authorization: Bearer …`, a user name and
   password as `Authorization: Basic …`.
-* The server does not yet check these credentials on the protocol endpoints
-  (see the [specification](protocol/specification.md#72-credentials)); an
-  authenticating proxy in front of it can.
+* The server identifies the user of a bearer token on its POSTs (an operator
+  issues one with `shelter-server token create --user <login>`), and answers
+  `401` for a wrong one; it ignores Basic credentials, which an
+  authenticating proxy in front of it can check (see the
+  [specification](protocol/specification.md#72-credentials)).
 
 ## Behaviour
 

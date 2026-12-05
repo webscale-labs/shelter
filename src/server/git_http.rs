@@ -13,7 +13,8 @@
 //! bookmarks to `refs/heads/*`, tags to `refs/tags/*`, `default_bookmark` to `HEAD`, negotiates
 //! commits against `CommitGraph`, plans missing objects with `Planner`, and streams a Git
 //! Packfile v2 built by [`git_pack`]. Conflicted bookmarks and tags have no single target, so
-//! they are not advertised.
+//! they are not advertised. Proposal refs (`pr-N`) are never advertised, and the clone cache key
+//! ([`view_key`]) covers bookmarks and tags only, so proposal updates keep cached clones valid.
 //!
 //! Shallow fetches (`--depth`) are supported; `--shallow-since`, `--shallow-exclude`,
 //! `--deepen` and partial clone (`--filter`) are refused with an error the client prints. Full

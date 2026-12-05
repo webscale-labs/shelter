@@ -5,8 +5,10 @@
 //! the next read rebuilds it.
 //!
 //! Each Shelter operation that a read asks for is mirrored into one jj operation. Its view holds
-//! the bookmarks and tags (`RefTarget` merges), its heads are their added terms (the root commit
-//! when there are none), and its metadata attribute [`OP_SEQ_ATTRIBUTE`] names the Shelter
+//! the bookmarks and tags (`RefTarget` merges), its heads are their added terms and those of the
+//! proposal refs (the root commit when there are none; proposal refs are not jj bookmarks, so
+//! their commits are visible to revsets without showing up as refs), and its metadata attribute
+//! [`OP_SEQ_ATTRIBUTE`] names the Shelter
 //! operation. Before each mirrored operation, every commit of the project's commit graph is
 //! indexed, so commits that no ref reaches are known to jj as hidden commits whatever reads came
 //! before. Operations are mirrored in the order they are asked for, each on top of the last one.
@@ -570,7 +572,13 @@ impl Mirror {
         let store = base.store().clone();
         let bookmarks = ref_targets(&self.view.bookmarks);
         let tags = ref_targets(&self.view.tags);
-        let targets = || bookmarks.values().chain(tags.values());
+        let proposals = ref_targets(&self.view.proposals);
+        let targets = || {
+            bookmarks
+                .values()
+                .chain(tags.values())
+                .chain(proposals.values())
+        };
         // Every term must be in the project: a prune may have dropped an older view's commits.
         let terms: Vec<&CommitId> = targets()
             .flat_map(|target| target.as_merge().iter().flatten())

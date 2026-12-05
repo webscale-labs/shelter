@@ -509,7 +509,7 @@ pub async fn cmd_project(
                     writeln!(out, "       client (unauthenticated): {}", op.client)?;
                 }
                 for change in &op.changes {
-                    let kind = if change.is_tag { "tag" } else { "bookmark" };
+                    let kind = change.kind().noun();
                     writeln!(
                         out,
                         "       {kind} {}: {} -> {}",

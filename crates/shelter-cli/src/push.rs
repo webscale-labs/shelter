@@ -253,6 +253,7 @@ pub async fn cmd_push(
             client: client_id(),
             pack: Bytes::new(),
             capabilities: vec![],
+            proposals: vec![],
         };
         match send(ui, &client, &entry, packs, request, &updates, &mut pending).await {
             Ok(response) => break response,
@@ -1378,7 +1379,7 @@ fn report_rejection(
     response: &pb::PushResponse,
 ) -> Result<(), CommandError> {
     for result in &response.results {
-        if result.is_tag {
+        if result.kind() != pb::RefKind::Bookmark {
             continue;
         }
         let Some((name, update)) = updates

@@ -58,6 +58,31 @@ pub fn same_target(a: Option<&pb::RefTarget>, b: Option<&pb::RefTarget>) -> bool
     a == b
 }
 
+impl pb::RefKind {
+    /// The kind as a lower-case noun: `bookmark`, `tag` or `proposal`.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Bookmark => "bookmark",
+            Self::Tag => "tag",
+            Self::Proposal => "proposal",
+        }
+    }
+}
+
+/// The name of proposal `#n`'s ref: `pr-{n}`.
+pub fn proposal_ref_name(n: u64) -> String {
+    format!("pr-{n}")
+}
+
+/// Whether `name` has the form of a proposal ref, `^pr-[1-9][0-9]*$`.
+/// Bookmarks can't be created with such a name.
+pub fn is_proposal_ref_name(name: &str) -> bool {
+    name.strip_prefix("pr-").is_some_and(|number| {
+        number.starts_with(|c: char| matches!(c, '1'..='9'))
+            && number.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 /// Looks up a ref by name in a list sorted by name.
 pub fn find_ref<'a>(refs: &'a [pb::Ref], name: &str) -> Option<&'a pb::Ref> {
     refs.binary_search_by(|r| r.name.as_str().cmp(name))
@@ -117,5 +142,55 @@ mod tests {
         ];
         assert_eq!(find_ref(&refs, "b").unwrap().name, "b");
         assert!(find_ref(&refs, "c").is_none());
+    }
+
+    #[test]
+    fn proposal_names() {
+        assert_eq!(proposal_ref_name(42), "pr-42");
+        assert!(is_proposal_ref_name(&proposal_ref_name(1)));
+        for name in ["pr-1", "pr-42", "pr-10", "pr-18446744073709551615"] {
+            assert!(is_proposal_ref_name(name), "{name:?}");
+        }
+        for name in [
+            "pr-", "pr-0", "pr-01", "pr-1a", "pr-+1", "pr--1", "pr-1/x", "x/pr-1", "PR-1", "pr1",
+        ] {
+            assert!(!is_proposal_ref_name(name), "{name:?}");
+        }
+    }
+
+    /// `RefKind` took over field 2 from `bool is_tag`, so old and new peers
+    /// read each other's messages.
+    #[test]
+    fn ref_kind_is_wire_compatible_with_is_tag() {
+        use prost::Message as _;
+
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct OldRefChange {
+            #[prost(string, tag = "1")]
+            name: String,
+            #[prost(bool, tag = "2")]
+            is_tag: bool,
+        }
+
+        for (is_tag, kind) in [(false, pb::RefKind::Bookmark), (true, pb::RefKind::Tag)] {
+            let old = OldRefChange {
+                name: "v1".into(),
+                is_tag,
+            };
+            let new = pb::RefChange::decode(old.encode_to_vec().as_slice()).unwrap();
+            assert_eq!(new.kind(), kind);
+            let result = pb::RefUpdateResult::decode(old.encode_to_vec().as_slice()).unwrap();
+            assert_eq!(result.kind(), kind);
+
+            let new = pb::RefChange {
+                name: "v1".into(),
+                kind: kind as i32,
+                ..Default::default()
+            };
+            assert_eq!(
+                OldRefChange::decode(new.encode_to_vec().as_slice()).unwrap(),
+                old
+            );
+        }
     }
 }

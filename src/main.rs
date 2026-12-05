@@ -75,6 +75,8 @@ enum Command {
     /// Rewrites a project so it only contains objects reachable from its
     /// bookmarks and tags.
     Prune(server::prune::PruneArgs),
+    /// Creates, lists, and revokes a user's API tokens (bearer tokens for `shl`).
+    Token(server::tokens::TokenArgs),
 }
 
 /// Keeps pack files and clone snapshots in an S3 bucket instead of the data
@@ -262,6 +264,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         None => serve(storage, &cli.data, cli.serve).await,
         Some(Command::Prune(args)) => server::prune::run(storage, args).await,
+        Some(Command::Token(args)) => server::tokens::run(storage, args).await,
     }
 }
 

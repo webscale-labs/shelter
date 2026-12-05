@@ -18,6 +18,11 @@
 //! (CI, mirrors, scrapers) cost one sequential read instead of a walk of
 //! the whole project.
 //!
+//! Proposal refs (`View.proposals`) are sent only when requested by name
+//! (`FetchRequest.proposals`): the response holds exactly the requested
+//! names that exist, and their commits join the wants. Full clones request
+//! none, so the clone cache key covers bookmarks and tags only.
+//!
 //! `FetchRequest.capabilities` lists optional features the client handles;
 //! with `abort-record`, a failure after the response started ends the pack
 //! with an abort record carrying the error instead of cutting the
@@ -84,6 +89,7 @@ pub async fn fetch(project: Arc<Project>, request: pb::FetchRequest) -> ApiResul
     let full_clone = request.haves.is_empty()
         && request.wants.is_empty()
         && request.bookmarks.is_empty()
+        && request.proposals.is_empty()
         && !request.skip_tags;
     if full_clone && project.limits().clone_cache_max > 0 {
         return cached_clone(project, request).await;
@@ -110,6 +116,12 @@ fn select(project: &Project, request: &pb::FetchRequest) -> ApiResult<Selection>
     } else {
         view.tags
     };
+    let requested_proposals: HashSet<&str> = request.proposals.iter().map(String::as_str).collect();
+    let proposals: Vec<pb::Ref> = view
+        .proposals
+        .into_iter()
+        .filter(|r| requested_proposals.contains(r.name.as_str()))
+        .collect();
 
     let (commits, hints) =
         project.with_graph(|graph| -> ApiResult<(Vec<Bytes>, PredecessorHints)> {
@@ -117,6 +129,7 @@ fn select(project: &Project, request: &pb::FetchRequest) -> ApiResult<Selection>
             for target in bookmarks
                 .iter()
                 .chain(&tags)
+                .chain(&proposals)
                 .filter_map(|r| r.target.as_ref())
             {
                 for id in target.added_ids() {
@@ -173,6 +186,7 @@ fn select(project: &Project, request: &pb::FetchRequest) -> ApiResult<Selection>
                 op_seq: view.op_seq,
                 bookmarks,
                 tags,
+                proposals,
             }),
             partial,
         },
@@ -439,14 +453,16 @@ fn clone_expired() -> ApiError {
     )
 }
 
-/// A stable name for the refs of a view (the op sequence number is left out
-/// so that operations that don't change refs, like compaction, keep the
-/// cache warm).
+/// A stable name for the bookmarks and tags of a view, the refs a full clone
+/// sends (the op sequence number and the proposals are left out so that
+/// operations that don't change them, like compaction or a proposal update,
+/// keep the cache warm).
 pub(crate) fn view_key(view: &pb::View) -> String {
     let refs = pb::View {
         op_seq: 0,
         bookmarks: view.bookmarks.clone(),
         tags: view.tags.clone(),
+        proposals: Vec::new(),
     };
     let hash = blake3::hash(&refs.encode_to_vec());
     hex::encode(&hash.as_bytes()[..16])

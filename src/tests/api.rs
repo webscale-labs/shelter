@@ -18,7 +18,9 @@ use treat::axum::http::StatusCode;
 
 use super::TestStore;
 use crate::server::project::Limits;
+use crate::server::push;
 use crate::server::storage::ProjectId;
+use crate::server::storage::ProjectPath;
 
 const PROJECT: &str = "/api/shelter/v1/projects/alice/demo";
 const ROOT: [u8; 20] = [0; 20];
@@ -1485,4 +1487,256 @@ async fn clones_redirect_to_immutable_snapshots_and_listing_is_cheap() {
     assert_eq!(list.projects[0].op_seq, 1);
     assert!(list.next_after.is_empty());
     assert_eq!(registry.loaded_count().await, 0);
+}
+
+/// A server-side publish of `updates` (no packs, no pins).
+async fn publish(
+    project: &crate::server::project::Project,
+    updates: Vec<(pb::RefKind, pb::RefUpdate)>,
+    context: &push::PushContext,
+    authority: push::Authority,
+) -> pb::PushResponse {
+    push::publish(
+        project,
+        push::Publish {
+            packs: vec![],
+            pack: Bytes::new(),
+            updates,
+            pins: vec![],
+            description: String::new(),
+            client: "test".into(),
+            context,
+            authority,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// The `(kind, outcome, message)` of every result of a push.
+fn outcomes(response: &pb::PushResponse) -> Vec<(pb::RefKind, Outcome, &str)> {
+    response
+        .results
+        .iter()
+        .map(|r| (r.kind(), r.outcome(), r.message.as_str()))
+        .collect()
+}
+
+#[tokio::test]
+async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writers() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let registry = state.registry.clone();
+    let app = super::router(state);
+    create_project(&app, PROJECT).await;
+    let mut objects = Objects::new();
+    let file = objects.file(b"hello\n", None);
+    let tree = objects.tree(vec![("f", file)]);
+    let c1 = objects.commit(1, &ROOT, tree.clone(), "one");
+    let c2 = objects.commit(2, &c1, tree.clone(), "two");
+    let c3 = objects.commit(3, &c2, tree, "three");
+    let pack = upload(&app, objects.finish()).await;
+    let pushed = push(&app, vec![pack.pack_id], vec![update("main", None, Some(&c1))]).await;
+    assert!(pushed.accepted, "{pushed:?}");
+    let project = registry
+        .get(&ProjectPath::parse("alice/demo").unwrap())
+        .await
+        .unwrap();
+    let app_ref = &app;
+    let clone_location = move || async move {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("{PROJECT}/-/fetch"))
+            .body(Body::from(pb::FetchRequest::default().encode_to_vec()))
+            .unwrap();
+        let response = app_ref.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        response.headers()["location"].to_str().unwrap().to_owned()
+    };
+    let clone_before = clone_location().await;
+
+    // A protocol push cannot create a proposal ref or a bookmark named like one.
+    let response = push_request(
+        &app,
+        pb::PushRequest {
+            bookmarks: vec![update("pr-2", None, Some(&c1))],
+            proposals: vec![update("pr-1", None, Some(&c2))],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(!response.accepted);
+    assert_eq!(
+        outcomes(&response),
+        [
+            (
+                pb::RefKind::Bookmark,
+                Outcome::Invalid,
+                "bookmark name pr-2 is reserved for proposal refs"
+            ),
+            (
+                pb::RefKind::Proposal,
+                Outcome::Invalid,
+                "proposal pr-1 does not exist; proposals are opened through the REST API"
+            ),
+        ]
+    );
+
+    // The server creates one.
+    let created = publish(
+        &project,
+        vec![(pb::RefKind::Proposal, update("pr-1", None, Some(&c2)))],
+        &push::PushContext::default(),
+        push::Authority::Server,
+    )
+    .await;
+    assert!(created.accepted, "{created:?}");
+    let (status, body) = call(&app, "GET", &format!("{PROJECT}/-/view"), vec![]).await;
+    assert_eq!(status, StatusCode::OK);
+    let view = pb::View::decode(body).unwrap();
+    assert_eq!(
+        view.proposals,
+        [pb::Ref {
+            name: "pr-1".into(),
+            target: Some(pb::RefTarget::normal(c2.clone())),
+        }]
+    );
+    assert_eq!(view.bookmarks.len(), 1);
+    let (_, body) = call(&app, "GET", &format!("{PROJECT}/-/ops?limit=1"), vec![]).await;
+    let log = pb::OperationLog::decode(body).unwrap();
+    assert_eq!(log.operations[0].description, "push: create proposal pr-1");
+    assert_eq!(log.operations[0].changes[0].kind(), pb::RefKind::Proposal);
+
+    // Without write access (the protocol's default), a push can't move it.
+    let response = push_request(
+        &app,
+        pb::PushRequest {
+            proposals: vec![update("pr-1", Some(&c2), Some(&c3))],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        outcomes(&response),
+        [(
+            pb::RefKind::Proposal,
+            Outcome::Invalid,
+            "not authorized to update proposal pr-1"
+        )]
+    );
+
+    // A writer can move it with a compare-and-swap, but not delete it.
+    let writer = push::PushContext {
+        writable_proposals: ["pr-1".to_owned()].into(),
+        ..Default::default()
+    };
+    let (project_ref, writer_ref): (&crate::server::project::Project, _) = (&project, &writer);
+    let as_writer = move |proposals| {
+        push::push(
+            project_ref,
+            pb::PushRequest {
+                proposals,
+                ..Default::default()
+            },
+            writer_ref,
+        )
+    };
+    let response = as_writer(vec![update("pr-1", Some(&c2), None)]).await.unwrap();
+    assert_eq!(
+        outcomes(&response),
+        [(
+            pb::RefKind::Proposal,
+            Outcome::Invalid,
+            "proposal refs cannot be deleted by a push; close the proposal instead"
+        )]
+    );
+    let response = as_writer(vec![update("pr-1", Some(&c1), Some(&c3))]).await.unwrap();
+    assert_eq!(
+        outcomes(&response),
+        [(
+            pb::RefKind::Proposal,
+            Outcome::Stale,
+            "the ref changed on the server; fetch first"
+        )]
+    );
+    let response = as_writer(vec![update("pr-1", Some(&c2), Some(&c3))]).await.unwrap();
+    assert!(response.accepted, "{response:?}");
+    assert_eq!(
+        outcomes(&response),
+        [(pb::RefKind::Proposal, Outcome::Updated, "")]
+    );
+    // The replaced head is pinned.
+    assert_eq!(project.current_op().pinned_commits, [c2.clone()]);
+
+    // Extra pins must be commits the server has.
+    let err = push::publish(
+        &project,
+        push::Publish {
+            packs: vec![],
+            pack: Bytes::new(),
+            updates: vec![],
+            pins: vec![Bytes::from(vec![7; 20])],
+            description: String::new(),
+            client: "test".into(),
+            context: &push::PushContext::default(),
+            authority: push::Authority::Server,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "unknown_commit");
+
+    // A default fetch (and clone) leaves proposals out; the clone snapshot
+    // didn't change.
+    assert_eq!(clone_location().await, clone_before);
+    let (header, objects) = fetch(&app, vec![]).await;
+    let view = header.view.unwrap();
+    assert!(view.proposals.is_empty());
+    assert_eq!(view.bookmarks.len(), 1);
+    assert_eq!(commit_count(&objects), 1);
+
+    // A named fetch returns exactly the requested proposals that exist, with
+    // their commits.
+    let request = pb::FetchRequest {
+        proposals: vec!["pr-1".into(), "pr-9".into()],
+        skip_tags: true,
+        ..Default::default()
+    };
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("{PROJECT}/-/fetch"),
+        request.encode_to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (header, objects) = parse_fetch(&body);
+    let view = header.view.unwrap();
+    assert_eq!(
+        view.proposals,
+        [pb::Ref {
+            name: "pr-1".into(),
+            target: Some(pb::RefTarget::normal(c3.clone())),
+        }]
+    );
+    assert!(!header.partial);
+    let commits: Vec<&Bytes> = objects
+        .iter()
+        .filter(|(kind, _)| *kind == ObjectKind::Commit)
+        .map(|(_, id)| id)
+        .collect();
+    assert_eq!(commits, [&c1, &c2, &c3]);
+
+    // The server deletes it (closing the proposal).
+    let closed = publish(
+        &project,
+        vec![(pb::RefKind::Proposal, update("pr-1", Some(&c3), None))],
+        &push::PushContext::default(),
+        push::Authority::Server,
+    )
+    .await;
+    assert!(closed.accepted, "{closed:?}");
+    assert!(project.current_view().proposals.is_empty());
+    assert_eq!(project.current_op().pinned_commits.len(), 2);
+    assert_eq!(clone_location().await, clone_before);
 }

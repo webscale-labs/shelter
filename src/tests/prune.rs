@@ -21,8 +21,14 @@ use treat::axum::http::header;
 
 use super::TestStore;
 use crate::server::pack_file;
-use crate::server::prune;
 use crate::server::project::Limits;
+use crate::server::project::Project;
+use crate::server::project::Registry;
+use crate::server::prune;
+use crate::server::push;
+use crate::server::push::Authority;
+use crate::server::push::Publish;
+use crate::server::push::PushContext;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
 use crate::server::storage::Released;
@@ -492,4 +498,149 @@ async fn release_keeps_published_packs() {
         Released::default()
     );
     assert_eq!(pack_indexes(&store, project).await.len(), 1);
+}
+
+fn ref_update(name: &str, old: Option<&Bytes>, new: Option<&Bytes>) -> pb::RefUpdate {
+    pb::RefUpdate {
+        name: name.into(),
+        expected: old.and_then(target),
+        new_target: new.and_then(target),
+        force: false,
+    }
+}
+
+/// Publishes `pack` inline with one ref update; it must be accepted.
+async fn publish(
+    project: &Project,
+    pack: Vec<u8>,
+    kind: pb::RefKind,
+    update: pb::RefUpdate,
+    context: &PushContext,
+    authority: Authority,
+) {
+    let response = push::publish(
+        project,
+        Publish {
+            packs: vec![],
+            pack: pack.into(),
+            updates: vec![(kind, update)],
+            pins: vec![],
+            description: String::new(),
+            client: "test".into(),
+            context,
+            authority,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(response.accepted, "{response:?}");
+}
+
+fn sorted(ids: &[&Bytes]) -> Vec<Bytes> {
+    let mut ids: Vec<Bytes> = ids.iter().map(|&id| id.clone()).collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
+    let store = TestStore::new().await;
+    let storage = store.storage.clone();
+    let key = ProjectPath::parse("alice/demo").unwrap();
+    let app = server(&store).await;
+    create(&app).await;
+    let registry = Registry::new(
+        storage.clone(),
+        Limits {
+            compact_min_packs: 2,
+            ..Limits::default()
+        },
+    );
+    let project = registry.get(&key).await.unwrap();
+    let commit = |message: &'static str, parent: Option<&Bytes>| {
+        Commit {
+            message,
+            parent: parent.cloned(),
+            ..Default::default()
+        }
+        .file("f.txt", message.as_bytes(), None)
+        .pack()
+    };
+    let none = PushContext::default();
+    let context = PushContext {
+        writable_proposals: ["pr-1".to_owned()].into(),
+        source_bookmarks: ["feature".to_owned()].into(),
+        target_bookmarks: ["main".to_owned()].into(),
+    };
+    let (bookmark, proposal) = (pb::RefKind::Bookmark, pb::RefKind::Proposal);
+    let pinned = || project.current_op().pinned_commits.clone();
+
+    let (pack, t1) = commit("trunk 1", None);
+    publish(&project, pack, bookmark, ref_update("main", None, Some(&t1)), &context, Authority::Protocol).await;
+    let (pack, s1) = commit("source 1", None);
+    publish(&project, pack, bookmark, ref_update("feature", None, Some(&s1)), &context, Authority::Protocol).await;
+    let (pack, p1) = commit("proposal 1", None);
+    publish(&project, pack, proposal, ref_update("pr-1", None, Some(&p1)), &none, Authority::Server).await;
+    // Creating refs pins nothing; neither does fast-forwarding the target.
+    let (pack, t2) = commit("trunk 2", Some(&t1));
+    publish(&project, pack, bookmark, ref_update("main", Some(&t1), Some(&t2)), &context, Authority::Protocol).await;
+    assert!(pinned().is_empty());
+
+    // Any change of a source bookmark pins its old target.
+    let (pack, s2) = commit("source 2", Some(&s1));
+    publish(&project, pack, bookmark, ref_update("feature", Some(&s1), Some(&s2)), &context, Authority::Protocol).await;
+    assert_eq!(pinned(), sorted(&[&s1]));
+
+    // A non-fast-forward move of a target bookmark pins its old target.
+    let (pack, x) = commit("rewritten trunk", None);
+    publish(&project, pack, bookmark, ref_update("main", Some(&t2), Some(&x)), &context, Authority::Protocol).await;
+    assert_eq!(pinned(), sorted(&[&s1, &t2]));
+
+    // Any change of a proposal ref pins its old target.
+    let (pack, p2) = commit("proposal 2", None);
+    publish(&project, pack, proposal, ref_update("pr-1", Some(&p1), Some(&p2)), &context, Authority::Protocol).await;
+    let pins = sorted(&[&s1, &t2, &p1]);
+    assert_eq!(pinned(), pins);
+
+    // Unrelated pushes carry the pins forward.
+    let (pack, d) = commit("dropped", None);
+    publish(&project, pack, bookmark, ref_update("scratch", None, Some(&d)), &none, Authority::Protocol).await;
+    publish(&project, vec![], bookmark, ref_update("scratch", Some(&d), None), &none, Authority::Protocol).await;
+    assert_eq!(pinned(), pins);
+    // So does compaction.
+    let compacted = project.maybe_compact().await.unwrap();
+    assert!(compacted.is_some());
+    assert_eq!(pinned(), pins);
+    let ops_before_prune = project.current_op().seq;
+
+    // Prune keeps the refs' and the pins' history and drops the rest.
+    let report = prune::prune(storage.clone(), &key, false).await.unwrap();
+    assert_eq!(report.op_seq, Some(ops_before_prune + 1));
+    assert_eq!(report.removed_commits, 1);
+    // Every commit but `d` (t1 is t2's parent).
+    assert_eq!(report.retained_commits, 7);
+    let op = storage.latest_op(project.id).await.unwrap().unwrap();
+    assert_eq!(op.pinned_commits, pins);
+    let view = op.view.unwrap();
+    assert_eq!(view.proposals[0].target, target(&p2));
+    let fresh = server(&store).await;
+    for (id, status) in [
+        (&t1, StatusCode::OK),
+        (&t2, StatusCode::OK),
+        (&x, StatusCode::OK),
+        (&s1, StatusCode::OK),
+        (&s2, StatusCode::OK),
+        (&p1, StatusCode::OK),
+        (&p2, StatusCode::OK),
+        (&d, StatusCode::NOT_FOUND),
+    ] {
+        let uri = format!("{PROJECT}/-/objects/commit/{}", hex::encode(id));
+        let (actual, _) = call(&fresh, "GET", &uri, CONTENT_TYPE_PROTOBUF, vec![]).await;
+        assert_eq!(actual, status, "commit {}", hex::encode(id));
+    }
+
+    // A later push still carries them forward.
+    let (pack, p3) = commit("proposal 3", Some(&p2));
+    publish(&project, pack, proposal, ref_update("pr-1", Some(&p2), Some(&p3)), &context, Authority::Protocol).await;
+    assert_eq!(pinned(), sorted(&[&s1, &t2, &p1, &p2]));
 }

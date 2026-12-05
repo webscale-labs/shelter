@@ -1,31 +1,44 @@
 //! `POST .../-/push`: publishing uploaded packs and updating refs atomically.
 //!
-//! A push is a compare-and-swap over the whole view:
+//! A push is a compare-and-swap over the whole view. Protocol pushes
+//! ([`push`]) and the server's own ref changes (opening, closing, reopening
+//! and merging proposals) share [`publish`]:
 //!
 //! 1. An inline `pack`, if any, is ingested exactly like `POST .../-/packs`
 //!    and joins the named `packs`.
-//! 2. Every ref update is evaluated against the current view, in this
-//!    order: valid name, not updated twice, valid new target (a single
-//!    commit on the server or in the pushed packs, not the root) else
-//!    INVALID; already at the new target: UNCHANGED (so retrying a push
-//!    whose response was lost succeeds); unless forced, `expected` must be
-//!    the current target else STALE; otherwise UPDATED. Any STALE or
-//!    INVALID result rejects the entire push (still HTTP 200).
-//!    Finally, a ref created by the push is INVALID if, in the view after
-//!    the push, its name is a path prefix of another ref of the same kind
-//!    or vice versa (bookmark `a` and bookmark `a/b`): names must coexist
-//!    as Git refs, which the CLI mirrors them to.
+//! 2. Every ref update is evaluated against the current view of its kind
+//!    (bookmarks, tags, proposals), in this order: valid name, not updated
+//!    twice; a bookmark created with a reserved proposal name (`pr-N`) is
+//!    INVALID; a proposal ref must have the form `pr-N`, and a protocol push
+//!    may only move an existing proposal ref the caller may update
+//!    ([`PushContext::writable_proposals`]), never create or delete one;
+//!    valid new target (a single commit on the server or in the pushed
+//!    packs, not the root) else INVALID; already at the new target:
+//!    UNCHANGED (so retrying a push whose response was lost succeeds);
+//!    unless forced, `expected` must be the current target else STALE;
+//!    otherwise UPDATED. Any STALE or INVALID result rejects the entire push
+//!    (still HTTP 200). Finally, a ref created by the push is INVALID if, in
+//!    the view after the push, its name is a path prefix of another ref of
+//!    the same kind or vice versa (bookmark `a` and bookmark `a/b`): names
+//!    must coexist as Git refs, which the CLI mirrors them to.
 //! 3. The pushed packs are loaded as an *overlay* and every commit in them
 //!    that the server doesn't already have is checked for closure: parents
 //!    must exist, and every object the planner would send for the commit
 //!    must exist. This keeps the invariant that the server has the complete
 //!    closure of every commit it knows, which `has` and fetch negotiation
 //!    rely on.
-//! 4. A new operation `seq + 1` is written with create-if-absent. If another
+//! 4. The operation's `pinned_commits` are the previous operation's plus the
+//!    old target of every changed proposal ref, of every changed bookmark in
+//!    [`PushContext::source_bookmarks`], and of every bookmark in
+//!    [`PushContext::target_bookmarks`] that is deleted or moved to a commit
+//!    that doesn't descend from it, plus the publisher's extra pins. Prune
+//!    keeps pinned commits, so proposal history stays readable.
+//! 5. A new operation `seq + 1` is written with create-if-absent. If another
 //!    server process won the race, the push is re-evaluated against the new
 //!    state and retried.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Bound;
@@ -36,7 +49,9 @@ use shelter_proto::ObjectKind;
 use shelter_proto::http::is_valid_ref_name;
 use shelter_proto::ids::to_hex;
 use shelter_proto::pb;
+use shelter_proto::pb::RefKind;
 use shelter_proto::pb::ref_update_result::Outcome;
+use shelter_proto::refs::is_proposal_ref_name;
 use shelter_proto::refs::same_target;
 use shelter_proto::refs::validate_ref_target;
 use shelter_proto::walk::Planner;
@@ -52,19 +67,111 @@ use crate::server::storage::now_millis;
 
 const MAX_ATTEMPTS: usize = 5;
 
-pub async fn push(project: &Project, request: pb::PushRequest) -> ApiResult<pb::PushResponse> {
+/// Facts from the database that a push needs, gathered before the write lock.
+#[derive(Default)]
+pub struct PushContext {
+    /// Proposal refs (`pr-N`) the caller may update through the protocol.
+    pub writable_proposals: HashSet<String>,
+    /// Bookmarks that are an open proposal's `source_ref`: their old target is pinned on any change.
+    pub source_bookmarks: HashSet<String>,
+    /// Bookmarks that are an open proposal's `to_bookmark`: their old target is pinned on a non-fast-forward move.
+    pub target_bookmarks: HashSet<String>,
+}
+
+/// Who asks for a [`publish`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Authority {
+    /// A protocol push: proposal refs may only be moved, and only those in
+    /// [`PushContext::writable_proposals`].
+    Protocol,
+    /// The server itself (opening, closing, reopening or merging a
+    /// proposal): any proposal ref may be created, moved or deleted.
+    Server,
+}
+
+/// A request to [`publish`]: packs to publish and ref updates to apply in
+/// one operation.
+pub struct Publish<'a> {
+    /// Uploaded packs (`POST .../-/packs`) to publish.
+    pub packs: Vec<String>,
+    /// An inline pack, ingested with `packs` as its bases; empty for none.
+    pub pack: Bytes,
+    /// Compare-and-swap updates, evaluated and reported in this order.
+    pub updates: Vec<(RefKind, pb::RefUpdate)>,
+    /// Extra commits to pin, e.g. the heads a merge rewrote. Each must be on
+    /// the server or in the published packs.
+    pub pins: Vec<Bytes>,
+    /// Recorded in the operation log; empty for a generated description.
+    pub description: String,
+    /// Recorded in the operation log.
+    pub client: String,
+    pub context: &'a PushContext,
+    pub authority: Authority,
+}
+
+/// `POST .../-/push`: a [`publish`] of the request's updates (bookmarks,
+/// then tags, then proposals) with [`Authority::Protocol`].
+pub async fn push(
+    project: &Project,
+    request: pb::PushRequest,
+    context: &PushContext,
+) -> ApiResult<pb::PushResponse> {
+    let pb::PushRequest {
+        packs,
+        bookmarks,
+        tags,
+        description,
+        client,
+        pack,
+        capabilities: _,
+        proposals,
+    } = request;
+    let updates = bookmarks
+        .into_iter()
+        .map(|update| (RefKind::Bookmark, update))
+        .chain(tags.into_iter().map(|update| (RefKind::Tag, update)))
+        .chain(
+            proposals
+                .into_iter()
+                .map(|update| (RefKind::Proposal, update)),
+        )
+        .collect();
+    publish(
+        project,
+        Publish {
+            packs,
+            pack,
+            updates,
+            pins: Vec::new(),
+            description,
+            client,
+            context,
+            authority: Authority::Protocol,
+        },
+    )
+    .await
+}
+
+/// Publishes `request.packs` (and the inline pack) and applies
+/// `request.updates` atomically in operation `seq + 1`, as described in the
+/// module documentation. With [`Authority::Server`], proposal refs may also
+/// be created and deleted. Returns the push response: `accepted` and the
+/// new operation's `op_seq`, or the rejection with per-update results (a
+/// STALE result means a concurrent change; re-read and retry). Nothing is
+/// written when every update is UNCHANGED and `request.pins` are all
+/// pinned already.
+pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::PushResponse> {
     let id_len = project.id_len();
-    for (is_tag, update) in all_updates(&request) {
+    for (kind, update) in &request.updates {
         for (field, target) in [
             ("expected", &update.expected),
             ("new_target", &update.new_target),
         ] {
             if let Some(target) = target {
                 validate_ref_target(target, id_len).map_err(|err| {
-                    let kind = if is_tag { "tag" } else { "bookmark" };
                     ApiError::bad_request(
                         "bad_ref_target",
-                        format!("{field} of {kind} {:?}: {err}", update.name),
+                        format!("{field} of {} {:?}: {err}", kind.noun(), update.name),
                     )
                 })?;
             }
@@ -94,34 +201,51 @@ pub async fn push(project: &Project, request: pb::PushRequest) -> ApiResult<pb::
         if let Some((meta, index)) = &inline {
             project.add_loaded_to_overlay(&mut overlay, meta.clone(), index.clone())?;
         }
+        for id in &request.pins {
+            if !project.with_graph(|graph| graph.contains(id)) && !overlay.commits.contains_key(id)
+            {
+                return Err(ApiError::bad_request(
+                    "unknown_commit",
+                    format!(
+                        "pinned commit {} is not on the server and not in the published packs",
+                        to_hex(id)
+                    ),
+                ));
+            }
+        }
 
-        let bookmarks = to_map(&view.bookmarks);
-        let tags = to_map(&view.tags);
+        // Indexed by `RefKind`.
+        let mut refs = [
+            to_map(&view.bookmarks),
+            to_map(&view.tags),
+            to_map(&view.proposals),
+        ];
         let mut results = Vec::new();
         let mut changes = Vec::new();
         let mut seen = HashSet::new();
-        for (is_tag, update) in all_updates(&request) {
-            let refs = if is_tag { &tags } else { &bookmarks };
-            let actual = refs.get(&update.name).cloned();
+        for (kind, update) in &request.updates {
+            let kind = *kind;
+            let actual = refs[kind as usize].get(&update.name).cloned();
             let (outcome, message) = check_update(
                 project,
                 &overlay,
+                &request,
+                kind,
                 update,
                 actual.as_ref(),
                 &mut seen,
-                is_tag,
             );
             if outcome == Outcome::Updated {
                 changes.push(pb::RefChange {
                     name: update.name.clone(),
-                    is_tag,
+                    kind: kind as i32,
                     old_target: actual.clone(),
                     new_target: update.new_target.clone(),
                 });
             }
             results.push(pb::RefUpdateResult {
                 name: update.name.clone(),
-                is_tag,
+                kind: kind as i32,
                 outcome: outcome as i32,
                 actual,
                 message,
@@ -129,25 +253,23 @@ pub async fn push(project: &Project, request: pb::PushRequest) -> ApiResult<pb::
         }
 
         // The view after the push, used to check directory/file conflicts.
-        let mut after = [bookmarks, tags];
         for change in &changes {
-            let refs = &mut after[usize::from(change.is_tag)];
+            let kind_refs = &mut refs[change.kind() as usize];
             match &change.new_target {
-                Some(target) => refs.insert(change.name.clone(), target.clone()),
-                None => refs.remove(&change.name),
+                Some(target) => kind_refs.insert(change.name.clone(), target.clone()),
+                None => kind_refs.remove(&change.name),
             };
         }
         for result in &mut results {
             if result.outcome() != Outcome::Updated || result.actual.is_some() {
                 continue;
             }
-            let refs = &after[usize::from(result.is_tag)];
-            if !refs.contains_key(&result.name) {
+            let kind_refs = &refs[result.kind() as usize];
+            if !kind_refs.contains_key(&result.name) {
                 continue;
             }
-            if let Some(other) = path_conflict(refs, &result.name) {
-                let kind = if result.is_tag { "tag" } else { "bookmark" };
-                result.message = format!("conflicts with {kind} {other}");
+            if let Some(other) = path_conflict(kind_refs, &result.name) {
+                result.message = format!("conflicts with {} {other}", result.kind().noun());
                 result.set_outcome(Outcome::Invalid);
             }
         }
@@ -168,7 +290,20 @@ pub async fn push(project: &Project, request: pb::PushRequest) -> ApiResult<pb::
                 message: "push rejected; no refs were updated".into(),
             });
         }
-        if changes.is_empty() {
+
+        let mut pinned: BTreeSet<Bytes> = current.pinned_commits.iter().cloned().collect();
+        let pinned_before = pinned.len();
+        for change in &changes {
+            if pins_old_target(project, &overlay, request.context, change) {
+                let old = change
+                    .old_target
+                    .as_ref()
+                    .expect("checked by pins_old_target");
+                pinned.extend(old.added_ids().cloned());
+            }
+        }
+        pinned.extend(request.pins.iter().cloned());
+        if changes.is_empty() && pinned.len() == pinned_before {
             return Ok(pb::PushResponse {
                 accepted: true,
                 op_seq: current.seq,
@@ -179,7 +314,7 @@ pub async fn push(project: &Project, request: pb::PushRequest) -> ApiResult<pb::
 
         verify_closure(project, &overlay).await?;
 
-        let [bookmarks, tags] = after;
+        let [bookmarks, tags, proposals] = refs;
         let seq = current.seq + 1;
         let added_packs: Vec<String> = overlay
             .packs
@@ -202,10 +337,12 @@ pub async fn push(project: &Project, request: pb::PushRequest) -> ApiResult<pb::
                 op_seq: seq,
                 bookmarks: from_map(bookmarks),
                 tags: from_map(tags),
+                proposals: from_map(proposals),
             }),
             packs,
             changes,
             added_packs,
+            pinned_commits: pinned.into_iter().collect(),
         };
         if !project.storage.publish_op(project.id, &op).await? {
             tracing::info!(project = %project.key, seq, "lost race for operation; retrying push");
@@ -228,12 +365,62 @@ pub async fn push(project: &Project, request: pb::PushRequest) -> ApiResult<pb::
     ))
 }
 
-fn all_updates(request: &pb::PushRequest) -> impl Iterator<Item = (bool, &pb::RefUpdate)> {
-    request
-        .bookmarks
-        .iter()
-        .map(|u| (false, u))
-        .chain(request.tags.iter().map(|u| (true, u)))
+/// Whether `change` pins the commits of its old target (see the module
+/// documentation).
+fn pins_old_target(
+    project: &Project,
+    overlay: &Overlay,
+    context: &PushContext,
+    change: &pb::RefChange,
+) -> bool {
+    let Some(old) = &change.old_target else {
+        return false;
+    };
+    match change.kind() {
+        RefKind::Proposal => true,
+        RefKind::Tag => false,
+        RefKind::Bookmark => {
+            context.source_bookmarks.contains(&change.name)
+                || (context.target_bookmarks.contains(&change.name)
+                    && !is_fast_forward(project, overlay, old, change.new_target.as_ref()))
+        }
+    }
+}
+
+/// Whether moving a ref from `old` to `new` keeps `old` in its history:
+/// both are single commits and `old` is an ancestor of `new` (or `new`
+/// itself). `new` may be a commit of the overlay.
+fn is_fast_forward(
+    project: &Project,
+    overlay: &Overlay,
+    old: &pb::RefTarget,
+    new: Option<&pb::RefTarget>,
+) -> bool {
+    let (Some(old), Some(new)) = (old.as_normal(), new.and_then(pb::RefTarget::as_normal)) else {
+        return false;
+    };
+    project.with_graph(|graph| {
+        let Some(old) = graph.lookup(old) else {
+            return false;
+        };
+        // Walk the overlay's new commits down to the graph.
+        let mut from = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![new];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(node) = graph.lookup(id) {
+                from.push(node);
+            } else if let Some(commit) = overlay.commits.get(id) {
+                stack.extend(&commit.parents);
+            }
+        }
+        let targets = HashSet::from([old]);
+        from.into_iter()
+            .any(|node| graph.all_reach(&[node], &targets, usize::MAX))
+    })
 }
 
 /// Returns a ref in `refs` whose name is a `/`-path prefix of `name`, or of
@@ -254,16 +441,60 @@ fn path_conflict<'a>(refs: &'a BTreeMap<String, pb::RefTarget>, name: &str) -> O
 fn check_update(
     project: &Project,
     overlay: &Overlay,
+    request: &Publish<'_>,
+    kind: RefKind,
     update: &pb::RefUpdate,
     actual: Option<&pb::RefTarget>,
-    seen: &mut HashSet<(bool, String)>,
-    is_tag: bool,
+    seen: &mut HashSet<(RefKind, String)>,
 ) -> (Outcome, String) {
-    if !is_valid_ref_name(&update.name) {
+    let name = &update.name;
+    if !is_valid_ref_name(name) {
         return (Outcome::Invalid, "invalid ref name".into());
     }
-    if !seen.insert((is_tag, update.name.clone())) {
+    if !seen.insert((kind, name.clone())) {
         return (Outcome::Invalid, "ref updated twice in one push".into());
+    }
+    match kind {
+        RefKind::Bookmark
+            if actual.is_none() && update.new_target.is_some() && is_proposal_ref_name(name) =>
+        {
+            return (
+                Outcome::Invalid,
+                format!("bookmark name {name} is reserved for proposal refs"),
+            );
+        }
+        RefKind::Proposal => {
+            if !is_proposal_ref_name(name) {
+                return (
+                    Outcome::Invalid,
+                    "proposal ref names have the form pr-N".into(),
+                );
+            }
+            if request.authority == Authority::Protocol {
+                if actual.is_none() {
+                    return (
+                        Outcome::Invalid,
+                        format!(
+                            "proposal {name} does not exist; proposals are opened through the REST API"
+                        ),
+                    );
+                }
+                if update.new_target.is_none() {
+                    return (
+                        Outcome::Invalid,
+                        "proposal refs cannot be deleted by a push; close the proposal instead"
+                            .into(),
+                    );
+                }
+                if !request.context.writable_proposals.contains(name) {
+                    return (
+                        Outcome::Invalid,
+                        format!("not authorized to update proposal {name}"),
+                    );
+                }
+            }
+        }
+        _ => {}
     }
     if let Some(target) = &update.new_target {
         let Some(id) = target.as_normal() else {
@@ -405,10 +636,17 @@ fn from_map(refs: BTreeMap<String, pb::RefTarget>) -> Vec<pb::Ref> {
 }
 
 fn default_description(changes: &[pb::RefChange]) -> String {
+    if changes.is_empty() {
+        return "pin commits".into();
+    }
     let names: Vec<String> = changes
         .iter()
         .map(|c| {
-            let prefix = if c.is_tag { "tag " } else { "" };
+            let prefix = match c.kind() {
+                RefKind::Bookmark => "",
+                RefKind::Tag => "tag ",
+                RefKind::Proposal => "proposal ",
+            };
             let verb = match (&c.old_target, &c.new_target) {
                 (None, Some(_)) => "create",
                 (Some(_), None) => "delete",
