@@ -13,6 +13,15 @@
 //! fetch. They are applied by hand after the bookmarks, the same way as
 //! jj-lib does it, except that jj-lib's API for synthetic predecessors is
 //! private, so commits rewritten on the remote are only recorded as rewrites.
+//!
+//! Proposal refs (`pr-N`) are only fetched when tracked
+//! (`.jj/repo/shelter/proposals.toml`, see [`crate::proposals_file`]). They
+//! are applied by hand too, between the bookmarks and the tags: each becomes
+//! the untracked remote bookmark `pr-N@<remote>` (never a local bookmark,
+//! never auto-tracked) and the Git ref `refs/remotes/<remote>/pr-N`, both
+//! in the fetch's transaction under `lock_refs`. Their names are excluded
+//! from the bookmark import and from the Git refs a full fetch deletes. A
+//! tracked proposal the server omits was merged or closed: it is untracked.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -57,6 +66,8 @@ use jj_lib::view::View;
 use shelter_proto::http::CAPABILITY_ABORT_RECORD;
 use shelter_proto::http::is_valid_ref_name;
 use shelter_proto::pb;
+use shelter_proto::refs::is_proposal_ref_name;
+use shelter_proto::refs::proposal_ref_name;
 
 use crate::client::Client;
 use crate::convert;
@@ -64,6 +75,9 @@ use crate::load_remote;
 use crate::objects::FetchOutcome;
 use crate::objects::GitObjects;
 use crate::objects::fetch_and_import;
+use crate::proposals_file::ProposalsFile;
+use crate::proposals_file::TrackedProposal;
+use crate::proposals_file::proposal_number;
 use crate::remotes;
 use crate::remotes::RemoteEntry;
 use crate::runtime::net;
@@ -83,12 +97,25 @@ pub struct FetchArgs {
     no_tags: bool,
 }
 
+/// Which bookmarks a fetch asks for.
+#[derive(Clone, Debug, Default)]
+pub enum BookmarkScope {
+    #[default]
+    All,
+    /// These exact names.
+    Named(Vec<String>),
+    /// No bookmark: a fetch of proposals only.
+    None,
+}
+
 /// Which refs a fetch asks for.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct FetchScope {
-    /// Exact bookmark names; empty = all.
-    pub bookmarks: Vec<String>,
+    pub bookmarks: BookmarkScope,
     pub skip_tags: bool,
+    /// Proposal refs (`pr-N`) to fetch; every one ends up in
+    /// [`Fetched::proposals`].
+    pub proposals: Vec<String>,
 }
 
 pub async fn cmd_fetch(
@@ -99,11 +126,21 @@ pub async fn cmd_fetch(
     let mut workspace_command = command.workspace_helper(ui).await?;
     let (name, entry) = load_remote(&workspace_command, args.remote.as_deref())?;
     let options = import_options(ui, &workspace_command)?;
-    let scope = FetchScope {
-        bookmarks: args.bookmarks.clone(),
-        skip_tags: args.no_tags,
-    };
     let repo_path = workspace_command.repo_path().to_owned();
+    let tracked = ProposalsFile::load(&repo_path).map_err(user_err)?;
+    let scope = FetchScope {
+        bookmarks: if args.bookmarks.is_empty() {
+            BookmarkScope::All
+        } else {
+            BookmarkScope::Named(args.bookmarks.clone())
+        },
+        skip_tags: args.no_tags,
+        proposals: tracked
+            .tracked(&name)
+            .iter()
+            .map(TrackedProposal::ref_name)
+            .collect(),
+    };
     let mut tx = workspace_command.start_transaction();
     let remote = RemoteName::new(&name);
     let fetched = fetch_into(tx.repo_mut(), &repo_path, remote, &entry, &scope, &options).await?;
@@ -111,8 +148,42 @@ pub async fn cmd_fetch(
     print_git_import_stats(ui, &tx, &fetched.stats)?;
     tx.finish(ui, format!("fetch from shelter remote {name}"))
         .await?;
+    record_tracked_proposals(ui, &repo_path, &name, &fetched.proposals)?;
     drop(fetched.lock);
     Ok(())
+}
+
+/// Records in the tracking file what a committed fetch saw of the requested
+/// proposal refs: the new targets, and the untracking of the ones the server
+/// omitted.
+pub fn record_tracked_proposals(
+    ui: &Ui,
+    repo_path: &Path,
+    remote: &str,
+    proposals: &BTreeMap<String, Option<CommitId>>,
+) -> Result<(), CommandError> {
+    if proposals.is_empty() {
+        return Ok(());
+    }
+    let mut file = ProposalsFile::load(repo_path).map_err(user_err)?;
+    for (name, target) in proposals {
+        let Some(number) = proposal_number(name) else {
+            continue;
+        };
+        match target {
+            Some(id) => file.track(remote, number, id),
+            None => {
+                if file.untrack(remote, number) {
+                    writeln!(
+                        ui.status(),
+                        "Untracked proposal #{number}: {name} is gone from the server (merged or \
+                         closed)."
+                    )?;
+                }
+            }
+        }
+    }
+    file.save(repo_path).map_err(user_err)
 }
 
 /// Import options from the user's settings, like `jj git fetch`.
@@ -189,7 +260,11 @@ fn server_bookmarks<'a>(
         if !is_valid_ref_name(&r.name) {
             bail!("the server sent an invalid bookmark name {:?}", r.name);
         }
-        if requested.is_some_and(|requested| !requested.contains(r.name.as_str())) {
+        // Proposal ref names are reserved; a bookmark of that name (from
+        // before the reservation) would collide with `pr-N@<remote>`.
+        if is_proposal_ref_name(&r.name)
+            || requested.is_some_and(|requested| !requested.contains(r.name.as_str()))
+        {
             continue;
         }
         let target = convert::ref_target_from_pb(r.target.as_ref(), id_len)?;
@@ -206,8 +281,36 @@ fn server_bookmarks<'a>(
     Ok(bookmarks)
 }
 
+/// The server's targets of the `requested` proposal refs (`None` = absent,
+/// i.e. deleted).
+fn server_proposals(
+    refs: &[pb::Ref],
+    requested: &[String],
+    id_len: usize,
+) -> anyhow::Result<BTreeMap<String, Option<CommitId>>> {
+    let mut proposals: BTreeMap<String, Option<CommitId>> =
+        requested.iter().map(|name| (name.clone(), None)).collect();
+    for r in refs {
+        let Some(slot) = proposals.get_mut(&r.name) else {
+            bail!("the server sent proposal {:?}, which wasn't requested", r.name);
+        };
+        let target = convert::ref_target_from_pb(r.target.as_ref(), id_len)?;
+        let Some(id) = target.as_normal() else {
+            bail!(
+                "the server sent proposal {:?} without a resolved target",
+                r.name
+            );
+        };
+        if slot.replace(id.clone()).is_some() {
+            bail!("the server sent proposal {:?} twice", r.name);
+        }
+    }
+    Ok(proposals)
+}
+
 /// Makes `refs/remotes/<remote>/*` match `bookmarks` (only the `requested`
-/// names, if given). Deletions go first so that `a` can turn into `a/b`.
+/// names, if given). Proposal refs (`pr-N`) are left alone. Deletions go
+/// first so that `a` can turn into `a/b`.
 fn write_bookmark_refs(
     git_repo: &gix::Repository,
     remote: &RemoteName,
@@ -229,7 +332,10 @@ fn write_bookmark_refs(
             continue;
         };
         let name = &full_name[prefix.len()..];
-        if name == "HEAD" || requested.is_some_and(|requested| !requested.contains(name)) {
+        if name == "HEAD"
+            || is_proposal_ref_name(name)
+            || requested.is_some_and(|requested| !requested.contains(name))
+        {
             continue;
         }
         current.insert(name.to_owned(), reference.target().into_owned());
@@ -285,6 +391,10 @@ fn write_bookmark_refs(
 pub struct Fetched {
     pub stats: GitImportStats,
     pub outcome: FetchOutcome,
+    /// Every requested proposal ref with its server target (`None` = gone);
+    /// record it with [`record_tracked_proposals`] once the transaction is
+    /// committed.
+    pub proposals: BTreeMap<String, Option<CommitId>>,
     /// Shelter's ref lock. Hold it until the transaction is committed.
     pub lock: FileLock,
 }
@@ -303,11 +413,17 @@ pub async fn fetch_into(
     let objects = GitObjects::new(mut_repo.store()).map_err(user_err)?;
     let request = pb::FetchRequest {
         haves: haves(mut_repo)?,
-        bookmarks: scope.bookmarks.clone(),
+        bookmarks: match &scope.bookmarks {
+            BookmarkScope::All => vec![],
+            BookmarkScope::Named(names) => names.clone(),
+            // No bookmark has a proposal ref's name, so naming one asks for
+            // a partial view without bookmarks.
+            BookmarkScope::None => vec![proposal_ref_name(1)],
+        },
         skip_tags: scope.skip_tags,
         wants: vec![],
         capabilities: vec![CAPABILITY_ABORT_RECORD.to_owned()],
-        proposals: vec![],
+        proposals: scope.proposals.clone(),
     };
     let outcome = net(fetch_and_import(&client, &objects, request))
         .await
@@ -315,14 +431,26 @@ pub async fn fetch_into(
 
     let id_len = mut_repo.store().commit_id_length();
     let view = outcome.header.view.clone().unwrap_or_default();
-    let requested: Option<HashSet<&str>> = outcome
-        .header
-        .partial
-        .then(|| scope.bookmarks.iter().map(String::as_str).collect());
+    let requested: Option<HashSet<&str>> = match &scope.bookmarks {
+        BookmarkScope::All => None,
+        BookmarkScope::Named(names) => outcome
+            .header
+            .partial
+            .then(|| names.iter().map(String::as_str).collect()),
+        BookmarkScope::None => Some(HashSet::new()),
+    };
     let bookmarks =
         server_bookmarks(&view.bookmarks, requested.as_ref(), id_len).map_err(user_err)?;
+    let proposals =
+        server_proposals(&view.proposals, &scope.proposals, id_len).map_err(user_err)?;
     let git_repo = git::get_git_repo(mut_repo.store())?;
-    for (name, id) in &bookmarks {
+    let sent = itertools::chain(
+        bookmarks.iter().map(|(&name, id)| (name, id)),
+        proposals
+            .iter()
+            .filter_map(|(name, id)| Some((name.as_str(), id.as_ref()?))),
+    );
+    for (name, id) in sent {
         let is_commit = git_repo
             .find_header(
                 gix::ObjectId::try_from(id.as_bytes()).map_err(|err| user_err(err.into()))?,
@@ -339,21 +467,47 @@ pub async fn fetch_into(
 
     let lock = remotes::lock_refs(repo_path)?;
     mut_repo.ensure_remote(remote);
+    let old_visible_heads: Vec<CommitId> = mut_repo.view().heads().iter().cloned().collect();
     write_bookmark_refs(&git_repo, remote, &bookmarks, requested.as_ref()).map_err(user_err)?;
-    // Bookmarks first: their abandonment then still pins the old tag targets,
-    // which the tag import below abandons itself.
+    // Bookmarks first: their abandonment then still pins the old proposal and
+    // tag targets, which the imports below abandon themselves.
     let mut stats = git::import_some_refs(mut_repo, options, |kind, symbol| {
         kind == GitRefKind::Bookmark
             && symbol.remote == remote
+            && !is_proposal_ref_name(symbol.name.as_str())
             && requested
                 .as_ref()
                 .is_none_or(|requested| requested.contains(symbol.name.as_str()))
     })
     .await?;
+    let new_bookmark_heads: Vec<CommitId> = stats
+        .changed_remote_bookmarks
+        .iter()
+        .flat_map(|update| update.new_target.added_ids().cloned())
+        .collect();
+    let proposal_stats = import_proposals(
+        mut_repo,
+        remote,
+        &proposals,
+        options,
+        old_visible_heads,
+        &new_bookmark_heads,
+    )
+    .await?;
+    merge_import_stats(&mut stats, proposal_stats);
     if !scope.skip_tags {
         let changed_tags =
             diff_tags(remote, mut_repo.view(), &view.tags, id_len).map_err(user_err)?;
-        let (abandoned, rewritten) = import_tags(mut_repo, &changed_tags, options).await?;
+        let old_visible_heads: Vec<CommitId> = mut_repo.view().heads().iter().cloned().collect();
+        let (abandoned, rewritten) = import_remote_refs(
+            mut_repo,
+            &changed_tags,
+            HandImported::Tag,
+            options,
+            old_visible_heads,
+            &[],
+        )
+        .await?;
         stats.abandoned_commits.extend(abandoned);
         stats.rewritten_commit_ids.extend(rewritten);
         stats.changed_remote_tags = changed_tags;
@@ -361,7 +515,83 @@ pub async fn fetch_into(
     Ok(Fetched {
         stats,
         outcome,
+        proposals,
         lock,
+    })
+}
+
+/// Adds the changes of a proposal import to `stats`.
+pub fn merge_import_stats(stats: &mut GitImportStats, proposals: GitImportStats) {
+    stats.abandoned_commits.extend(proposals.abandoned_commits);
+    stats
+        .rewritten_commit_ids
+        .extend(proposals.rewritten_commit_ids);
+    stats
+        .changed_remote_bookmarks
+        .extend(proposals.changed_remote_bookmarks);
+    stats
+        .changed_remote_bookmarks
+        .sort_unstable_by(|a, b| a.symbol.cmp(&b.symbol));
+    stats
+        .abandoned_commits
+        .retain(|commit| !stats.rewritten_commit_ids.contains(commit.id()));
+}
+
+/// Sets the remote-tracking proposal refs `pr-N@<remote>` to `targets`
+/// (`None` removes one), untracked (`RemoteRefState::New`, never merged into
+/// a local bookmark), and mirrors them as the Git refs
+/// `refs/remotes/<remote>/pr-N`. Commits only the old targets reached are
+/// abandoned (`git.abandon-unreachable-commits`), and commits rewritten on
+/// the server are recorded as rewrites, so `@` and other local descendants
+/// are rebased onto the new versions. `old_visible_heads` are the visible
+/// heads before the operation changed any ref, `other_new_heads` the new
+/// targets of the other refs it changed: a proposal commit that reappears
+/// there (e.g. merged into its target bookmark) counts as rewritten too. The
+/// caller holds `lock_refs`. Returns the changes, abandoned and rewritten
+/// commits as import stats.
+pub async fn import_proposals(
+    mut_repo: &mut MutableRepo,
+    remote: &RemoteName,
+    targets: &BTreeMap<String, Option<CommitId>>,
+    options: &GitImportOptions,
+    old_visible_heads: Vec<CommitId>,
+    other_new_heads: &[CommitId],
+) -> Result<GitImportStats, CommandError> {
+    let mut changes = Vec::new();
+    for (name, target) in targets {
+        let symbol = RefName::new(name).to_remote_symbol(remote);
+        let old = mut_repo.view().get_remote_bookmark(symbol);
+        let new_target = RefTarget::resolved(target.clone());
+        if old.target != new_target {
+            changes.push(GitImportRefUpdate::new(
+                symbol.to_owned(),
+                old.clone(),
+                new_target,
+            ));
+        }
+    }
+    if changes.is_empty() {
+        return Ok(GitImportStats::default());
+    }
+    let (abandoned_commits, rewritten_commit_ids) = import_remote_refs(
+        mut_repo,
+        &changes,
+        HandImported::Proposal,
+        options,
+        old_visible_heads,
+        other_new_heads,
+    )
+    .await?;
+    let changed: HashSet<&RefName> = changes
+        .iter()
+        .map(|update| update.symbol.name.as_ref())
+        .collect();
+    remotes::export_remote_bookmarks(mut_repo, remote, |name| changed.contains(name))?;
+    Ok(GitImportStats {
+        abandoned_commits,
+        rewritten_commit_ids,
+        changed_remote_bookmarks: changes,
+        ..GitImportStats::default()
     })
 }
 
@@ -401,23 +631,37 @@ fn diff_tags(
     Ok(updates)
 }
 
-/// Applies remote tag changes like jj-lib's `git::import_refs`. New tags are
-/// tracked. Returns the abandoned commits and the rewritten commit IDs.
-async fn import_tags(
+/// The remote refs Shelter imports by hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandImported {
+    /// Remote tags; new ones are tracked and merged into local tags.
+    Tag,
+    /// Proposal refs `pr-N`, remote bookmarks that are never tracked.
+    Proposal,
+}
+
+/// Applies remote ref changes like jj-lib's `git::import_refs`.
+/// `old_visible_heads` are the visible heads before the refs changed;
+/// commits of `other_new_heads` (new targets of refs changed beforehand)
+/// may replace old commits too. Returns the abandoned commits and the
+/// rewritten commit IDs.
+async fn import_remote_refs(
     mut_repo: &mut MutableRepo,
-    changed_tags: &[GitImportRefUpdate],
+    changes: &[GitImportRefUpdate],
+    kind: HandImported,
     options: &GitImportOptions,
+    old_visible_heads: Vec<CommitId>,
+    other_new_heads: &[CommitId],
 ) -> Result<(Vec<Commit>, HashSet<CommitId>), CommandError> {
     let mut old_referenced_heads = Vec::new();
-    let mut new_referenced_heads = Vec::new();
-    for update in changed_tags {
+    let mut new_referenced_heads = other_new_heads.to_vec();
+    for update in changes {
         old_referenced_heads.extend(update.old_remote_ref.target.added_ids().cloned());
         new_referenced_heads.extend(update.new_target.added_ids().cloned());
     }
-    let old_visible_heads: Vec<CommitId> = mut_repo.view().heads().iter().cloned().collect();
 
     let mut head_commits = Vec::new();
-    for update in changed_tags {
+    for update in changes {
         for id in update.new_target.added_ids() {
             let commit = mut_repo.store().get_commit_async(id).await.map_err(|err| {
                 user_error(format!(
@@ -431,24 +675,39 @@ async fn import_tags(
     }
     mut_repo.add_heads(&head_commits).await?;
 
-    for update in changed_tags {
+    for update in changes {
         let symbol = update.symbol.as_ref();
-        let base_target = update.old_remote_ref.tracked_target();
-        let state = if &update.old_remote_ref != RemoteRef::absent_ref() {
-            update.old_remote_ref.state
-        } else {
-            RemoteRefState::Tracked
-        };
-        let new_remote_ref = RemoteRef {
-            target: update.new_target.clone(),
-            state,
-        };
-        if new_remote_ref.is_tracked() {
-            mut_repo
-                .merge_local_tag(symbol.name, base_target, &new_remote_ref.target)
-                .await?;
+        match kind {
+            HandImported::Tag => {
+                let base_target = update.old_remote_ref.tracked_target();
+                let state = if &update.old_remote_ref != RemoteRef::absent_ref() {
+                    update.old_remote_ref.state
+                } else {
+                    RemoteRefState::Tracked
+                };
+                let new_remote_ref = RemoteRef {
+                    target: update.new_target.clone(),
+                    state,
+                };
+                if new_remote_ref.is_tracked() {
+                    mut_repo
+                        .merge_local_tag(symbol.name, base_target, &new_remote_ref.target)
+                        .await?;
+                }
+                mut_repo.set_remote_tag(symbol, new_remote_ref);
+            }
+            HandImported::Proposal => {
+                let new_remote_ref = if update.new_target.is_absent() {
+                    RemoteRef::absent()
+                } else {
+                    RemoteRef {
+                        target: update.new_target.clone(),
+                        state: RemoteRefState::New,
+                    }
+                };
+                mut_repo.set_remote_bookmark(symbol, new_remote_ref);
+            }
         }
-        mut_repo.set_remote_tag(symbol, new_remote_ref);
     }
 
     let any_old_referenced = !old_referenced_heads.is_empty();

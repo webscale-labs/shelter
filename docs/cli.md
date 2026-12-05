@@ -36,6 +36,8 @@ shl fetch [--remote R] [-b NAME]… [--no-tags]
 shl push  [--remote R] [-b PATTERN]… [--all] [--tracked] [--deleted]
           [-c REVSET]… [-r REVSET]… [--named NAME=REVSET]…
           [--dry-run] [--allow-empty-description] [--allow-private] [--allow-conflicts]
+shl proposal fetch NUMBER [--remote R]         alias: shl pr; track and fetch pr-NUMBER
+shl proposal untrack NUMBER [--remote R]
 shl remote add NAME PROJECT | remove NAME | set-url NAME PROJECT | list
 shl project create PROJECT [--remote NAME] [--default-bookmark main] [--description TEXT]
 shl project info   [TARGET]
@@ -244,17 +246,19 @@ Bookmarks therefore behave exactly as with `jj git fetch`:
 * If `@` moved as a result, the working copy is updated.
 
 `-b NAME` fetches only the named bookmarks. Other bookmarks are left alone
-and are not treated as deleted. `--no-tags` skips tags.
+and are not treated as deleted. `--no-tags` skips tags. Tracked proposals
+(see [Proposals](#proposals)) are fetched either way.
 
 Objects are written as they arrive, with progress on stderr. An interrupted
 fetch resumes from the last complete commit, up to 3 times.
 
 ### Git refs
 
-* Shelter mirrors every remote-tracking bookmark of a Shelter remote as the
-  Git ref `refs/remotes/<remote>/<name>` in the backing Git repository.
-* `fetch`, `push`, `remote remove` and `remote set-url` update these refs in
-  the same jj operation that changes the bookmarks.
+* Shelter mirrors every remote-tracking bookmark of a Shelter remote, and
+  every tracked proposal ref `pr-N@<remote>`, as the Git ref
+  `refs/remotes/<remote>/<name>` in the backing Git repository.
+* `fetch`, `push`, `proposal`, `remote remove` and `remote set-url` update
+  these refs in the same jj operation that changes the bookmarks.
 * In a colocated workspace, jj imports Git refs before each command and
   exports them after it. The mirrored refs keep that import from changing
   Shelter's bookmarks, and Git tools see them as remote-tracking branches.
@@ -309,6 +313,7 @@ anything.
 | A commit's jj metadata isn't reproducible from its Git object | Refused | Pushed, metadata lost |
 | `git.sign-on-push` is set | Your unsigned commits are signed before planning (not on `--dry-run`) | Same |
 | `-c`/`--named` and the push fails or is a dry run | No bookmark is created | Bookmarks may be kept |
+| A bookmark has a proposal ref's name (`pr-N`) | Refused with `-b`, `-c` and `--named`; skipped with a warning otherwise (`pr-N@<remote>` refs are skipped silently) | n/a |
 
 Rewriting a pushed commit and pushing again is allowed, because the lease
 still matches. This is the normal jj workflow.
@@ -321,6 +326,48 @@ the leases first, then upload packs of at most the server's `max-pack-size`.
 Uploaded packs are remembered in `.jj/repo/shelter/pending/<remote>.toml` for
 24 hours, so a push retried after a rejection or a dropped connection
 doesn't upload them again.
+
+### Proposals
+
+An anonymous proposal `#N` lives on the server as the proposal ref `pr-N`,
+which the server only sends to repositories that ask for it. `shl proposal`
+(alias `shl pr`) opts in per proposal:
+
+```sh
+shl pr fetch 42      # track proposal #42 and fetch pr-42
+shl pr untrack 42    # stop tracking it
+```
+
+* `fetch N` fetches only `pr-N` (no bookmarks, no tags) and fails if the
+  server has no such ref. Only open anonymous proposals have one; a
+  proposal from a bookmark comes with `shl fetch`.
+* Tracked proposals are recorded per remote in
+  `.jj/repo/shelter/proposals.toml`, with the commit `pr-N` was last seen at
+  (the expected value when the proposal is next updated):
+
+  ```toml
+  [[remotes.origin.proposals]]
+  number = 42
+  last-seen-commit = "<hex>"
+  ```
+* A tracked proposal is the remote bookmark `pr-42@origin`, **untracked**
+  in jj's sense: it never becomes a local bookmark, auto-tracking doesn't
+  apply to it, and `shl push` never pushes it. It works in revsets
+  (`jj log -r 'pr-42@origin'`, `jj diff --from pr-42@origin`) and keeps its
+  commits visible. Like any untracked remote bookmark, its commits are in
+  `immutable_heads()`.
+* Every `shl fetch` asks for the tracked proposals of its remote. When the
+  server rebased one, `pr-42@origin` moves and, as with bookmarks, `@` and
+  your other descendants of the old commits are rebased onto the new
+  versions (a commit that reappears on a bookmark fetched in the same
+  operation, e.g. after a merge, counts too). When the server no longer has
+  `pr-42` (merged or closed), the fetch untracks it, removes `pr-42@origin`
+  and its Git ref, and says so.
+* `untrack N` removes `pr-N@<remote>` and its Git ref like a deletion on
+  the server: commits only it kept visible are abandoned unless
+  `git.abandon-unreachable-commits = false`.
+* `remote remove` and a `remote set-url` to another project forget the
+  remote's tracked proposals.
 
 ### Configuration
 

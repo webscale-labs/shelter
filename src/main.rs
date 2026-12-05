@@ -306,6 +306,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         auth_runtime,
     };
     projects::reconcile(&state).await?;
+    server::proposals::indexer::reconcile(&state).await?;
 
     // Before Treat's release packaging, the local launcher supplies the verified artifact.
     let path = std::env::var("TREAT_TEST_BUN_ARTIFACT")

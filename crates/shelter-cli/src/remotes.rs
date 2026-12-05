@@ -48,6 +48,7 @@ use jj_lib::git;
 use jj_lib::git::GitRefKind;
 use jj_lib::lock::FileLock;
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::ref_name::RefName;
 use jj_lib::ref_name::RemoteName;
 use jj_lib::repo::MutableRepo;
 use jj_lib::repo::Repo as _;
@@ -57,6 +58,7 @@ use serde::Serialize;
 use shelter_proto::pb;
 
 use crate::client::Client;
+use crate::proposals_file::ProposalsFile;
 use crate::runtime::net;
 use crate::servers;
 use crate::user_err;
@@ -168,15 +170,25 @@ pub fn lock_refs(repo_path: &Path) -> Result<FileLock, CommandError> {
     FileLock::lock(dir.join("refs.lock")).map_err(internal_error)
 }
 
-/// Writes `remote`'s remote-tracking bookmarks to the Git refs
+/// Writes `remote`'s remote-tracking bookmarks (proposal refs `pr-N@remote`
+/// included, which jj's view holds as remote bookmarks) to the Git refs
 /// `refs/remotes/<remote>/*`, like jj does after each transaction in a
 /// colocated workspace.
 pub fn export_bookmarks(
     mut_repo: &mut MutableRepo,
     remote: &RemoteName,
 ) -> Result<(), CommandError> {
+    export_remote_bookmarks(mut_repo, remote, |_| true)
+}
+
+/// [`export_bookmarks`] restricted to the names `filter` accepts.
+pub fn export_remote_bookmarks(
+    mut_repo: &mut MutableRepo,
+    remote: &RemoteName,
+    filter: impl Fn(&RefName) -> bool,
+) -> Result<(), CommandError> {
     let stats = git::export_some_refs(mut_repo, |kind, symbol| {
-        kind == GitRefKind::Bookmark && symbol.remote == remote
+        kind == GitRefKind::Bookmark && symbol.remote == remote && filter(symbol.name)
     })?;
     if stats.failed_bookmarks.is_empty() {
         return Ok(());
@@ -454,6 +466,7 @@ pub async fn cmd_remote(
                         entry.url
                     )?;
                 }
+                forget_tracked_proposals(&repo_path, &name)?;
             }
             writeln!(
                 ui.status(),
@@ -485,6 +498,7 @@ pub async fn cmd_remote(
                     .await?;
                 drop(lock);
             }
+            forget_tracked_proposals(&repo_path, &name)?;
             remotes.remotes.remove(&name);
             remotes.save(&repo_path).map_err(user_err)?;
             writeln!(ui.status(), "Removed Shelter remote {name}")?;
@@ -499,6 +513,17 @@ pub async fn cmd_remote(
         }
     }
     Ok(())
+}
+
+/// Forgets the proposals tracked on remote `name`, whose `pr-N@name` refs
+/// are gone with the remote's other remote-tracking refs.
+fn forget_tracked_proposals(repo_path: &Path, name: &str) -> Result<(), CommandError> {
+    let mut proposals = ProposalsFile::load(repo_path).map_err(user_err)?;
+    if proposals.tracked(name).is_empty() {
+        return Ok(());
+    }
+    proposals.remove_remote(name);
+    proposals.save(repo_path).map_err(user_err)
 }
 
 /// Makes a new Shelter remote known to jj's view, so that

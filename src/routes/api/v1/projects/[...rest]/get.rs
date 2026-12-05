@@ -14,9 +14,9 @@ use crate::server::rest;
 /// session or a bearer token.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
-    _caller: Extract<ApiCaller>,
+    caller: Extract<ApiCaller>,
     params: super::Params,
     Query(query): Query<QueryPairs>,
 ) -> Response {
-    rest::project_get(&state, &params.rest, &query).await
+    rest::project_get(&state, caller.0.0.user(), &params.rest, &query).await
 }

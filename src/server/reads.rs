@@ -1014,7 +1014,7 @@ pub async fn flake(
 
 /// The error of a read RPC: the message (internal for a server error), status, and code of an
 /// API error. Treat's codes are kebab-case, so `bad_revset` is `bad-revset`.
-fn rpc_error(err: ApiError) -> treat::Error {
+pub(crate) fn rpc_error(err: ApiError) -> treat::Error {
     let error = if err.status.is_server_error() {
         tracing::error!(code = err.code, "{}", err.message);
         treat::Error::internal(err.message)

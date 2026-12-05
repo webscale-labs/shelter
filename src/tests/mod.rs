@@ -13,6 +13,7 @@ mod entities;
 mod git_http;
 mod prune;
 mod projects;
+mod proposals;
 mod proposals_stack;
 mod reads;
 

@@ -1108,6 +1108,43 @@ fn rest_segments(resource: &str) -> Vec<String> {
         .collect()
 }
 
+/// A REST read of `segments` by a signed-in user without a role in the project.
+async fn rest_read(
+    state: &AppState,
+    segments: &[String],
+    query: &crate::server::api::QueryPairs,
+) -> treat::axum::response::Response {
+    use crate::server::entities::user;
+    use sea_orm::ActiveModelTrait as _;
+    use sea_orm::ActiveValue::Set;
+    use sea_orm::ColumnTrait as _;
+    use sea_orm::EntityTrait as _;
+    use sea_orm::QueryFilter as _;
+
+    let found = user::Entity::find()
+        .filter(user::Column::Username.eq("viewer"))
+        .one(&state.db)
+        .await
+        .unwrap();
+    let viewer = match found {
+        Some(viewer) => viewer,
+        None => user::ActiveModel {
+            id: Set(crate::server::typeid::UserId::new()),
+            display_name: Set("viewer".to_owned()),
+            username: Set("viewer".to_owned()),
+            email: Set("viewer@example.test".to_owned()),
+            bio: Set(String::new()),
+            avatar_url: Set(None),
+            is_admin: Set(false),
+            created_at: Set(chrono::Utc::now()),
+        }
+        .insert(&state.db)
+        .await
+        .unwrap(),
+    };
+    crate::server::rest::project_get(state, &viewer, segments, query).await
+}
+
 /// The JSON body and status of a REST request for `resource` of the fixture's project.
 async fn rest_get(
     fixture: &Fixture,
@@ -1118,8 +1155,7 @@ async fn rest_get(
         .iter()
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
         .collect();
-    let response =
-        crate::server::rest::project_get(&fixture.state, &rest_segments(resource), &query).await;
+    let response = rest_read(&fixture.state, &rest_segments(resource), &query).await;
     let status = response.status();
     assert_eq!(response.headers()["content-type"], "application/json");
     (status, serde_json::from_slice(&body_bytes(response).await).unwrap())
@@ -1241,7 +1277,7 @@ async fn rest_serves_json_and_json_errors() {
         assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
     }
     let segments = ["nobody", "nothing", "-", "refs"].map(str::to_owned);
-    let response = crate::server::rest::project_get(&fixture.state, &segments, &vec![]).await;
+    let response = rest_read(&fixture.state, &segments, &vec![]).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
@@ -1346,7 +1382,7 @@ async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
 
     // A revision with a slash is one segment when its slash is encoded.
     let segments = ["alice", "reads", "-", "raw", "feature/x", "tool"].map(str::to_owned);
-    let response = crate::server::rest::project_get(&fixture.state, &segments, &vec![]).await;
+    let response = rest_read(&fixture.state, &segments, &vec![]).await;
     assert_eq!(response.status(), StatusCode::OK);
     let headers = response.headers().clone();
     assert_eq!(headers["content-type"], "application/octet-stream");
@@ -1356,7 +1392,7 @@ async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
     assert_eq!(&body_bytes(response).await[..], b"\x7fELF\0\0\x01");
     let resource = format!("raw/{}/README.md", hex::encode(&a));
     let response =
-        crate::server::rest::project_get(&fixture.state, &rest_segments(&resource), &vec![]).await;
+        rest_read(&fixture.state, &rest_segments(&resource), &vec![]).await;
     assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
     // A full commit ID that names the commit it resolves to is immutable, and so is
     // `commit_id(…)` of it; nothing is for shared caches.
@@ -1366,7 +1402,7 @@ async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
     );
     let resource = format!("raw/commit_id({})/README.md", hex::encode(&a));
     let response =
-        crate::server::rest::project_get(&fixture.state, &rest_segments(&resource), &vec![]).await;
+        rest_read(&fixture.state, &rest_segments(&resource), &vec![]).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers()["cache-control"],
@@ -2225,7 +2261,7 @@ async fn large_files_are_decoded_only_up_to_the_cap() {
     }
     // The raw endpoint sends all of it.
     let segments = ["alice", "reads", "-", "raw", "main", "big.txt"].map(str::to_owned);
-    let response = crate::server::rest::project_get(&state, &segments, &vec![]).await;
+    let response = rest_read(&state, &segments, &vec![]).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_bytes(response).await, text);
 }
@@ -2413,7 +2449,7 @@ async fn rest_takes_decoded_segments_guards_callers_and_sandboxes_raw_files() {
             .map(|segment| (*segment).to_owned())
             .collect();
         let state = fixture.state.clone();
-        async move { crate::server::rest::project_get(&state, &segments, &vec![]).await }
+        async move { rest_read(&state, &segments, &vec![]).await }
     };
     for resource in [
         &["files", "feature/x", "logo.svg"][..],

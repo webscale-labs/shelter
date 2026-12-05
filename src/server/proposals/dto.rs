@@ -1,0 +1,163 @@
+//! Wire DTOs of proposals, shared by the REST API (`/api/v1/projects/{path}/-/proposals…`) and
+//! the Treat RPCs ([`super::rpc`]). Names are snake_case on the wire; change IDs are jj's reverse
+//! hex unless a field says otherwise, commit IDs hex.
+
+use chrono::{DateTime, Utc};
+
+use super::stack::{CutProblem, MergeGates};
+use crate::server::enums::{
+    IssueState, ProposalGroupState, ProposalMergeStrategy, ProposalRevisionTrigger,
+    ProposalSourceKind, ProposalState,
+};
+
+/// Why the merge gates of a draft or open proposal cannot be evaluated.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateError {
+    /// The target bookmark does not exist (or is conflicted); the stack shown is the latest
+    /// revision's.
+    TargetMissing,
+    /// The source ref does not exist (or is conflicted); the stack shown is the latest
+    /// revision's.
+    SourceMissing,
+    /// The stack cannot be read: too large, or its commits were pruned.
+    StackUnavailable,
+}
+
+/// A proposal in a list, and the head of its detail.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalSummary {
+    pub id: String,
+    /// The project-scoped number (`#N`).
+    pub number: i64,
+    pub title: String,
+    pub state: ProposalState,
+    pub source_kind: ProposalSourceKind,
+    /// The source bookmark, or `pr-N` for an anonymous proposal.
+    pub source_ref: String,
+    pub to_bookmark: String,
+    /// The author's username.
+    pub author: String,
+    /// The head of the stack: the source ref's commit for a draft or open proposal whose ref
+    /// exists, else the latest revision's.
+    pub head_commit_id: Option<String>,
+    /// The change ID of `head_commit_id`, when the stack could be read.
+    pub head_change_id: Option<String>,
+    /// The base of the stack: the target bookmark's commit for a draft or open proposal whose
+    /// bookmark exists, else the latest revision's.
+    pub base_commit_id: Option<String>,
+    /// The latest revision's version; none before the indexer recorded the first.
+    pub revision: Option<i64>,
+    /// Commits of the stack `base..head`, when it could be read.
+    pub change_count: Option<i64>,
+    /// Merge groups: the merged ones plus the unmerged ones of the stack.
+    pub group_count: i64,
+    pub merged_groups: i64,
+    /// The next group to merge passes every gate for the caller.
+    pub next_group_mergeable: bool,
+    pub gate_error: Option<GateError>,
+    /// Numbers of the issues the proposal closes.
+    pub closes: Vec<i64>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub merged_at: Option<DateTime<Utc>>,
+    pub closed_at: Option<DateTime<Utc>>,
+}
+
+/// One page of a proposal list, most recently updated first.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalPage {
+    pub proposals: Vec<ProposalSummary>,
+    /// More proposals follow this page.
+    pub more: bool,
+}
+
+/// An issue a proposal closes.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedIssue {
+    pub number: i64,
+    pub title: String,
+    pub state: IssueState,
+}
+
+/// A revision of a proposal's stack, recorded by the operation-log indexer.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalRevisionView {
+    pub version: i64,
+    pub op_seq: i64,
+    pub head_commit_id: String,
+    pub base_commit_id: String,
+    pub trigger: ProposalRevisionTrigger,
+    /// Username of who pushed it, when known.
+    pub actor: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// A commit of a proposal's stack.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalCommit {
+    pub commit_id: String,
+    /// Reverse hex.
+    pub change_id: String,
+    /// The same change ID in hex.
+    pub change_id_hex: String,
+    /// The first line of the description.
+    pub description: String,
+    pub conflicted: bool,
+    pub signed: bool,
+}
+
+/// A merge group: a frozen merged one, or an unmerged one of the current stack.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalGroup {
+    pub id: String,
+    pub title: Option<String>,
+    pub state: ProposalGroupState,
+    /// The cut point that ends the group; none for the tail group.
+    pub boundary_change_id: Option<String>,
+    /// The group's changes, oldest first.
+    pub change_ids: Vec<String>,
+    /// The group's last commit, which checks and merges target.
+    pub tip_commit_id: Option<String>,
+    /// Usernames whose latest reviews approve exactly the group's commits (the author excluded).
+    pub approved_by: Vec<String>,
+    /// The gates of an unmerged group of a draft or open proposal whose stack could be read.
+    pub gates: Option<MergeGates>,
+    pub merge_order: Option<i64>,
+    pub merge_strategy: Option<ProposalMergeStrategy>,
+    pub merged_by: Option<String>,
+    pub merged_base_commit_id: Option<String>,
+    pub merged_head_commit_id: Option<String>,
+    pub merged_at: Option<DateTime<Utc>>,
+}
+
+/// A stored cut point that does not apply to the current stack.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalCutIssue {
+    pub change_id: String,
+    pub problem: CutProblem,
+}
+
+/// Everything the proposal page shows about a proposal.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalDetail {
+    pub proposal: ProposalSummary,
+    pub body: String,
+    pub issues: Vec<LinkedIssue>,
+    pub latest_revision: Option<ProposalRevisionView>,
+    /// The stack `base..head`, oldest first; empty when it could not be read.
+    pub commits: Vec<ProposalCommit>,
+    /// Merged groups in merge order, then the unmerged groups in merge order.
+    pub groups: Vec<ProposalGroup>,
+    pub cut_issues: Vec<ProposalCutIssue>,
+    /// The caller may edit the proposal: its author or a maintainer.
+    pub can_edit: bool,
+}

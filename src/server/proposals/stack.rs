@@ -518,14 +518,14 @@ pub struct GroupStatus {
 }
 
 /// The role a merge needs, and whether the caller has it.
-#[treat::schema]
+#[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoleGate {
     pub required: ProjectRole,
     pub satisfied: bool,
 }
 
-#[treat::schema]
+#[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalGate {
     pub count: i64,
@@ -543,13 +543,13 @@ pub enum ChecksStatus {
     NotConfigured,
 }
 
-#[treat::schema]
+#[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChecksGate {
     pub status: ChecksStatus,
 }
 
-#[treat::schema]
+#[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictGate {
     /// The project forbids merging conflicts.
@@ -559,7 +559,7 @@ pub struct ConflictGate {
     pub satisfied: bool,
 }
 
-#[treat::schema]
+#[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignatureGate {
     /// The project requires signed changes.
@@ -571,7 +571,7 @@ pub struct SignatureGate {
 }
 
 /// The merge gates of one unmerged group.
-#[treat::schema]
+#[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeGates {
     pub role: RoleGate,

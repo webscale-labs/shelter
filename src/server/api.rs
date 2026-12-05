@@ -52,6 +52,7 @@ use crate::server::ingest;
 use crate::server::project::Project;
 use crate::server::project::Registry;
 use crate::server::projects;
+use crate::server::proposals;
 use crate::server::push;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
@@ -401,10 +402,22 @@ pub async fn project_post(
         _ => {
             let request: pb::PushRequest = decode(body)?;
             let project = registry.get(&key).await?;
-            let response = push(project.clone(), request, caller.as_ref()).await?;
+            let response = push(state, project.clone(), request, caller.as_ref()).await?;
             if response.accepted {
                 let updated_at = project.current_op().timestamp_millis;
                 mirror(state, &project.info(), updated_at, projects::advance).await;
+                // The caller wrote the operation only when a ref changed.
+                let wrote = response
+                    .results
+                    .iter()
+                    .any(|result| result.outcome() == pb::ref_update_result::Outcome::Updated);
+                let actor = caller
+                    .as_ref()
+                    .filter(|_| wrote)
+                    .map(|user| (response.op_seq, user.id.clone()));
+                if let Err(err) = proposals::indexer::index_project(state, &project, actor).await {
+                    tracing::warn!(project = %key, "proposal indexing failed: {err}");
+                }
             }
             Ok(Proto(response).into_response())
         }
@@ -549,8 +562,10 @@ async fn has(project: &Project, request: pb::HasRequest) -> ApiResult<pb::HasRes
     })
 }
 
-/// Publishes a push by `caller` (`None` when anonymous), then compacts in the background.
+/// Publishes a push by `caller` (`None` when anonymous), with the proposal facts of the database
+/// ([`proposals::access::push_context`]), then compacts in the background.
 async fn push(
+    state: &AppState,
     project: Arc<Project>,
     request: pb::PushRequest,
     caller: Option<&user::Model>,
@@ -560,8 +575,11 @@ async fn push(
         project = %project.key,
         user = caller.map(|user| tracing::field::display(&user.id)),
     );
-    // Proposal refs are not yet tied to proposals in the database, so a push may update none.
-    let response = push::push(&project, request, &push::PushContext::default())
+    let project_id = proposals::rows::project_id(&project);
+    let context = proposals::access::push_context(&state.db, &project_id, caller)
+        .await
+        .map_err(proposals::rows::db_err)?;
+    let response = push::push(&project, request, &context)
         .instrument(span)
         .await?;
     if response.accepted && project.current_op().packs.len() > project.limits().compact_min_packs {

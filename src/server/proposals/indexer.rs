@@ -1,0 +1,612 @@
+//! The proposal operation-log indexer (G5): derives `proposal_revisions` from the operation log,
+//! since no transaction spans the log (in `Storage`) and the proposal rows (in SeaORM).
+//!
+//! [`index_project`] walks the operations after the project's cursor `projects.proposals_op_seq`
+//! up to the current one, serialized per project by [`lock`]:
+//!
+//! - A change of `proposals["pr-N"]`, or of a bookmark that is the `source_ref` of a draft or
+//!   open bookmark proposal, records a revision: the next version, the operation, the new head,
+//!   the base (the `to_bookmark` target at that operation, else the previous revision's), the
+//!   trigger ([`revision_trigger`]), and the actor (the caller of the protocol push that wrote the
+//!   operation, when the caller of [`index_project`] names it; else none). Operations older than
+//!   the proposal are skipped, and a head equal to the latest revision's records nothing.
+//! - A revision after the first reconciles the proposal's cut points against the previous
+//!   revision's stack ([`stack::reconcile`]): each broken cut moves or is dropped, with a
+//!   `cut_reconciled` event. A stack that cannot be loaded (pruned commits, too large) is logged
+//!   and leaves the cuts alone.
+//! - A deleted source bookmark closes its proposal (`state_changed`, `closed_at`,
+//!   `last_op_seq`). A deleted `pr-N` is the server's own close or merge, which updates the rows
+//!   itself.
+//!
+//! The rows of one operation and the cursor advance commit in one transaction, so a rerun after a
+//! crash records nothing twice. After the walk, every draft or open proposal is caught up with the
+//! current view: a source ref whose head has no revision yet records one at the current operation
+//! (the first revision of a bookmark proposal, or a bookmark that moved while its proposal was
+//! closed), and a missing source bookmark closes the proposal.
+//!
+//! [`reconcile`] runs at startup: it deletes anonymous proposals whose create crashed between the
+//! database rows and the `pr-N` publish (no revision, `pr-N` absent), then indexes each project.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::LazyLock;
+
+use chrono::Utc;
+use jj_lib::backend::ChangeId;
+use jj_lib::backend::CommitId;
+use sea_orm::sea_query::Expr;
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait, EntityTrait,
+    QueryFilter, TransactionTrait,
+};
+use serde_json::json;
+use shelter_proto::ids::to_hex;
+use shelter_proto::pb;
+
+use super::rows;
+use super::rows::Row;
+use super::rows::db_err;
+use super::stack;
+use super::stack::Stack;
+use crate::AppState;
+use crate::server::entities::{project, proposal, proposal_merge_group, proposal_revision};
+use crate::server::enums::{
+    ProposalEventKind, ProposalRevisionTrigger, ProposalSourceKind, ProposalState,
+};
+use crate::server::error::ApiResult;
+use crate::server::project::Project;
+use crate::server::repo::snapshot::Snapshot;
+use crate::server::storage::ProjectPath;
+use crate::server::typeid::{ProjectId, ProposalId, ProposalRevisionId, UserId};
+
+type Locks = parking_lot::Mutex<HashMap<ProjectId, Arc<tokio::sync::Mutex<()>>>>;
+
+static LOCKS: LazyLock<Locks> = LazyLock::new(Locks::default);
+
+/// Serializes the indexer and the proposal writes of one project within this process.
+pub async fn lock(project_id: &ProjectId) -> tokio::sync::OwnedMutexGuard<()> {
+    let mutex = LOCKS.lock().entry(project_id.clone()).or_default().clone();
+    mutex.lock_owned().await
+}
+
+/// Indexes the operations of `project` after its cursor (see the module documentation).
+/// `actor`: the operation a protocol push just wrote and its caller, who becomes the actor of the
+/// revisions that operation records. Call it after every accepted publish; P5's merges call it
+/// after their operation too.
+pub async fn index_project(
+    state: &AppState,
+    project: &Arc<Project>,
+    actor: Option<(u64, UserId)>,
+) -> ApiResult<()> {
+    let project_id = rows::project_id(project);
+    let _guard = lock(&project_id).await;
+    index_locked(state, project, &project_id, actor.as_ref()).await
+}
+
+/// [`index_project`] for a caller that holds the project's [`lock`].
+pub(super) async fn index_locked(
+    state: &AppState,
+    project: &Project,
+    project_id: &ProjectId,
+    actor: Option<&(u64, UserId)>,
+) -> ApiResult<()> {
+    project.refresh().await?;
+    let current = project.current_op();
+    let Some(row) = project::Entity::find_by_id(project_id.clone())
+        .one(&state.db)
+        .await
+        .map_err(db_err)?
+    else {
+        return Ok(());
+    };
+    let cursor = u64::try_from(row.proposals_op_seq).unwrap_or(0);
+    let active = rows::active(&state.db, project_id).await.map_err(db_err)?;
+    let mut run = Run {
+        state,
+        project,
+        actor,
+        active,
+        latest: HashMap::new(),
+        snapshot: None,
+    };
+    for seq in cursor.saturating_add(1)..=current.seq {
+        if run.active.is_empty() {
+            break;
+        }
+        let op = if seq == current.seq {
+            current.clone()
+        } else {
+            match project.read_op(seq).await? {
+                Some(op) => Arc::new(op),
+                None => {
+                    tracing::warn!(project = %project.key, seq, "operation missing; not indexed");
+                    continue;
+                }
+            }
+        };
+        let view = op.view.clone().unwrap_or_default();
+        let mut steps = Vec::new();
+        for change in &op.changes {
+            if let Some(step) = run.plan_change(&op, &view, change).await? {
+                steps.push(step);
+            }
+        }
+        if !steps.is_empty() {
+            run.write(project_id, seq, steps).await?;
+        }
+    }
+    let view = current.view.clone().unwrap_or_default();
+    let mut steps = Vec::new();
+    for row in run.active.clone() {
+        if let Some(step) = run.plan_current(&row.proposal, current.seq, &view).await? {
+            steps.push(step);
+        }
+    }
+    if !steps.is_empty() || cursor < current.seq {
+        run.write(project_id, current.seq, steps).await?;
+    }
+    Ok(())
+}
+
+/// The trigger of a new revision: `opened` for a proposal's first, else `pushed`. The one place
+/// P5 extends: an operation matching a `proposals.pending_merge` intent records `auto_rebased` or
+/// `group_merged` instead.
+fn revision_trigger(first: bool) -> ProposalRevisionTrigger {
+    if first {
+        ProposalRevisionTrigger::Opened
+    } else {
+        ProposalRevisionTrigger::Pushed
+    }
+}
+
+/// The head and base of a proposal's latest revision.
+#[derive(Clone, Debug)]
+struct Latest {
+    version: i32,
+    head: String,
+    base: String,
+}
+
+impl From<proposal_revision::Model> for Latest {
+    fn from(revision: proposal_revision::Model) -> Self {
+        Self {
+            version: revision.version,
+            head: revision.head_commit_id,
+            base: revision.base_commit_id,
+        }
+    }
+}
+
+/// A cut that broke, and where [`stack::reconcile`] moved it (`None`: dropped).
+struct CutFix {
+    group: proposal_merge_group::Model,
+    new: Option<String>,
+}
+
+/// The rows one change writes.
+enum Step {
+    Record {
+        proposal_id: ProposalId,
+        latest: Latest,
+        revision: proposal_revision::ActiveModel,
+        actor: Option<UserId>,
+        cuts: Vec<CutFix>,
+    },
+    Close {
+        proposal_id: ProposalId,
+        from: ProposalState,
+        seq: u64,
+        actor: Option<UserId>,
+    },
+}
+
+/// One run of the indexer over a project.
+struct Run<'a> {
+    state: &'a AppState,
+    project: &'a Project,
+    actor: Option<&'a (u64, UserId)>,
+    /// The draft and open proposals, updated as the run closes them.
+    active: Vec<Row>,
+    /// Latest revisions, loaded on first use and updated as the run records them.
+    latest: HashMap<ProposalId, Option<Latest>>,
+    /// The current snapshot, opened on first use: stacks of past revisions are read by commit ID,
+    /// as hidden commits.
+    snapshot: Option<Snapshot>,
+}
+
+impl Run<'_> {
+    fn actor_at(&self, seq: u64) -> Option<UserId> {
+        self.actor
+            .filter(|(at, _)| *at == seq)
+            .map(|(_, user)| user.clone())
+    }
+
+    /// The step of a change in operation `op`, if it is a proposal's source ref.
+    async fn plan_change(
+        &mut self,
+        op: &pb::StoredOperation,
+        view: &pb::View,
+        change: &pb::RefChange,
+    ) -> ApiResult<Option<Step>> {
+        let Some(row) = self.active.iter().find(|row| {
+            rows::source_kind(&row.proposal) == change.kind()
+                && row.proposal.source_ref == change.name
+        }) else {
+            return Ok(None);
+        };
+        let proposal = row.proposal.clone();
+        if op.timestamp_millis < proposal.created_at.timestamp_millis() {
+            return Ok(None);
+        }
+        match &change.new_target {
+            None if change.kind() == pb::RefKind::Bookmark => Ok(Some(Step::Close {
+                proposal_id: proposal.id,
+                from: proposal.state,
+                seq: op.seq,
+                actor: self.actor_at(op.seq),
+            })),
+            None => Ok(None),
+            Some(target) => self.plan_revision(&proposal, op.seq, view, target).await,
+        }
+    }
+
+    /// The step that catches a proposal up with the current view at operation `seq`.
+    async fn plan_current(
+        &mut self,
+        proposal: &proposal::Model,
+        seq: u64,
+        view: &pb::View,
+    ) -> ApiResult<Option<Step>> {
+        match rows::view_target(view, rows::source_kind(proposal), &proposal.source_ref) {
+            None if proposal.source_kind == ProposalSourceKind::Bookmark => Ok(Some(Step::Close {
+                proposal_id: proposal.id.clone(),
+                from: proposal.state,
+                seq,
+                actor: self.actor_at(seq),
+            })),
+            None => Ok(None),
+            Some(target) => self.plan_revision(proposal, seq, view, target).await,
+        }
+    }
+
+    /// The revision of `proposal` whose source ref is at `target` in operation `seq`, if its head
+    /// is new.
+    async fn plan_revision(
+        &mut self,
+        proposal: &proposal::Model,
+        seq: u64,
+        view: &pb::View,
+        target: &pb::RefTarget,
+    ) -> ApiResult<Option<Step>> {
+        let Some(head) = target.as_normal() else {
+            tracing::warn!(
+                project = %self.project.key,
+                seq,
+                source = proposal.source_ref,
+                "the source ref of a proposal is conflicted; no revision recorded"
+            );
+            return Ok(None);
+        };
+        let head = to_hex(head);
+        let previous = self.latest(&proposal.id).await?;
+        if previous.as_ref().is_some_and(|latest| latest.head == head) {
+            return Ok(None);
+        }
+        let base = match rows::view_target(view, pb::RefKind::Bookmark, &proposal.to_bookmark)
+            .and_then(pb::RefTarget::as_normal)
+        {
+            Some(base) => to_hex(base),
+            None => match &previous {
+                Some(latest) => latest.base.clone(),
+                None => {
+                    tracing::warn!(
+                        project = %self.project.key,
+                        seq,
+                        target = proposal.to_bookmark,
+                        "the target bookmark of a proposal is missing; no first revision recorded"
+                    );
+                    return Ok(None);
+                }
+            },
+        };
+        let latest = Latest {
+            version: previous.as_ref().map_or(1, |latest| latest.version + 1),
+            head,
+            base,
+        };
+        let actor = self.actor_at(seq);
+        let revision = proposal_revision::ActiveModel {
+            id: Set(ProposalRevisionId::new()),
+            proposal_id: Set(proposal.id.clone()),
+            version: Set(latest.version),
+            op_seq: Set(i64::try_from(seq).unwrap_or(i64::MAX)),
+            head_commit_id: Set(latest.head.clone()),
+            base_commit_id: Set(latest.base.clone()),
+            trigger: Set(revision_trigger(previous.is_none())),
+            actor_id: Set(actor.clone()),
+            created_at: Set(Utc::now()),
+        };
+        let cuts = match &previous {
+            Some(previous) => self.reconcile_cuts(proposal, previous, &latest).await?,
+            None => Vec::new(),
+        };
+        Ok(Some(Step::Record {
+            proposal_id: proposal.id.clone(),
+            latest,
+            revision,
+            actor,
+            cuts,
+        }))
+    }
+
+    async fn latest(&mut self, proposal_id: &ProposalId) -> ApiResult<Option<Latest>> {
+        if let Some(latest) = self.latest.get(proposal_id) {
+            return Ok(latest.clone());
+        }
+        let latest = rows::latest_revision(&self.state.db, proposal_id)
+            .await
+            .map_err(db_err)?
+            .map(Latest::from);
+        self.latest.insert(proposal_id.clone(), latest.clone());
+        Ok(latest)
+    }
+
+    /// The cuts of `proposal` that break from the `previous` revision's stack to the `current`
+    /// one, and where they go.
+    async fn reconcile_cuts(
+        &mut self,
+        proposal: &proposal::Model,
+        previous: &Latest,
+        current: &Latest,
+    ) -> ApiResult<Vec<CutFix>> {
+        let groups = rows::groups(&self.state.db, &proposal.id)
+            .await
+            .map_err(db_err)?;
+        let cuts: Vec<(ChangeId, &proposal_merge_group::Model)> = rows::cut_rows(&groups)
+            .filter_map(|group| {
+                let boundary = group.boundary_change_id.as_deref()?;
+                Some((ChangeId::try_from_reverse_hex(boundary)?, group))
+            })
+            .collect();
+        if cuts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(before) = self.stack(&previous.base, &previous.head).await else {
+            return Ok(Vec::new());
+        };
+        let Some(after) = self.stack(&current.base, &current.head).await else {
+            return Ok(Vec::new());
+        };
+        let ids: Vec<ChangeId> = cuts.iter().map(|(id, _)| id.clone()).collect();
+        let reconciliation = stack::reconcile(&before, &after, &ids);
+        Ok(reconciliation
+            .decisions
+            .into_iter()
+            .filter_map(|decision| {
+                let (_, group) = cuts.iter().find(|(id, _)| *id == decision.old)?;
+                Some(CutFix {
+                    group: (*group).clone(),
+                    new: decision.new.map(|id| id.reverse_hex()),
+                })
+            })
+            .collect())
+    }
+
+    /// The stack `base..head` (hex commit IDs), or `None` (logged) when it cannot be loaded.
+    async fn stack(&mut self, base: &str, head: &str) -> Option<Stack> {
+        let (Some(base_id), Some(head_id)) =
+            (CommitId::try_from_hex(base), CommitId::try_from_hex(head))
+        else {
+            tracing::warn!(project = %self.project.key, base, head, "bad commit ID in a revision");
+            return None;
+        };
+        if self.snapshot.is_none() {
+            match self.state.registry.snapshot(&self.project.key, None).await {
+                Ok(snapshot) => self.snapshot = Some(snapshot),
+                Err(err) => {
+                    tracing::warn!(project = %self.project.key, "cannot open a snapshot: {err}");
+                    return None;
+                }
+            }
+        }
+        match stack::load(self.snapshot.as_ref()?, &base_id, &head_id).await {
+            Ok(stack) => Some(stack),
+            Err(err) => {
+                tracing::warn!(
+                    project = %self.project.key,
+                    base,
+                    head,
+                    "cannot load a proposal stack; cuts not reconciled: {err}"
+                );
+                None
+            }
+        }
+    }
+
+    /// Writes `steps` and moves the cursor to `seq` in one transaction.
+    async fn write(&mut self, project_id: &ProjectId, seq: u64, steps: Vec<Step>) -> ApiResult<()> {
+        let now = Utc::now();
+        let txn = self.state.db.begin().await.map_err(db_err)?;
+        for step in &steps {
+            match step {
+                Step::Record {
+                    proposal_id,
+                    latest,
+                    revision,
+                    actor,
+                    cuts,
+                } => {
+                    revision.clone().insert(&txn).await.map_err(db_err)?;
+                    for fix in cuts {
+                        match &fix.new {
+                            Some(new) => {
+                                proposal_merge_group::ActiveModel {
+                                    id: Unchanged(fix.group.id.clone()),
+                                    boundary_change_id: Set(Some(new.clone())),
+                                    updated_at: Set(now),
+                                    ..Default::default()
+                                }
+                                .update(&txn)
+                                .await
+                                .map_err(db_err)?;
+                            }
+                            None => {
+                                proposal_merge_group::Entity::delete_by_id(fix.group.id.clone())
+                                    .exec(&txn)
+                                    .await
+                                    .map_err(db_err)?;
+                            }
+                        }
+                        let payload = json!({
+                            "from": fix.group.boundary_change_id,
+                            "to": fix.new,
+                            "version": latest.version,
+                        });
+                        rows::event(
+                            &txn,
+                            proposal_id,
+                            actor.clone(),
+                            ProposalEventKind::CutReconciled,
+                            payload,
+                        )
+                        .await
+                        .map_err(db_err)?;
+                    }
+                    proposal::ActiveModel {
+                        id: Unchanged(proposal_id.clone()),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .update(&txn)
+                    .await
+                    .map_err(db_err)?;
+                }
+                Step::Close {
+                    proposal_id,
+                    from,
+                    seq,
+                    actor,
+                } => {
+                    proposal::ActiveModel {
+                        id: Unchanged(proposal_id.clone()),
+                        state: Set(ProposalState::Closed),
+                        closed_at: Set(Some(now)),
+                        last_op_seq: Set(Some(i64::try_from(*seq).unwrap_or(i64::MAX))),
+                        updated_at: Set(now),
+                        ..Default::default()
+                    }
+                    .update(&txn)
+                    .await
+                    .map_err(db_err)?;
+                    let payload = json!({
+                        "from": from.as_str(),
+                        "to": ProposalState::Closed.as_str(),
+                        "reason": "source_deleted",
+                        "op_seq": seq,
+                    });
+                    rows::event(
+                        &txn,
+                        proposal_id,
+                        actor.clone(),
+                        ProposalEventKind::StateChanged,
+                        payload,
+                    )
+                    .await
+                    .map_err(db_err)?;
+                }
+            }
+        }
+        advance_cursor(&txn, project_id, seq).await?;
+        txn.commit().await.map_err(db_err)?;
+        for step in steps {
+            match step {
+                Step::Record {
+                    proposal_id,
+                    latest,
+                    ..
+                } => {
+                    self.latest.insert(proposal_id, Some(latest));
+                }
+                Step::Close { proposal_id, .. } => {
+                    self.active.retain(|row| row.proposal.id != proposal_id);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Moves the cursor of a project forward to `seq`, never backwards.
+async fn advance_cursor<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    project_id: &ProjectId,
+    seq: u64,
+) -> ApiResult<()> {
+    let seq = i64::try_from(seq).unwrap_or(i64::MAX);
+    project::Entity::update_many()
+        .col_expr(project::Column::ProposalsOpSeq, Expr::value(seq))
+        .filter(project::Column::Id.eq(project_id.clone()))
+        .filter(project::Column::ProposalsOpSeq.lt(seq))
+        .exec(db)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+/// Startup reconciliation: deletes the anonymous proposals of crashed creates (no revision, and
+/// their `pr-N` absent from the current view), then indexes every project with draft or open
+/// proposals. A project without them only has its cursor moved to its `op_seq`. A project that
+/// fails is logged and skipped.
+pub async fn reconcile(state: &AppState) -> anyhow::Result<()> {
+    for row in project::Entity::find().all(&state.db).await? {
+        let active = rows::active(&state.db, &row.id).await?;
+        if active.is_empty() {
+            advance_cursor(&state.db, &row.id, u64::try_from(row.op_seq).unwrap_or(0)).await?;
+            continue;
+        }
+        let Some(path) = ProjectPath::parse(&row.path) else {
+            tracing::warn!(
+                project = row.path,
+                "bad project path; proposals not indexed"
+            );
+            continue;
+        };
+        if let Err(err) = recover(state, &path, &row.id, &active).await {
+            tracing::warn!(project = row.path, "proposal indexing failed: {err}");
+        }
+    }
+    Ok(())
+}
+
+async fn recover(
+    state: &AppState,
+    path: &ProjectPath,
+    project_id: &ProjectId,
+    active: &[Row],
+) -> ApiResult<()> {
+    let project = state.registry.get(path).await?;
+    let _guard = lock(project_id).await;
+    project.refresh().await?;
+    let view = project.current_view();
+    for row in active {
+        let proposal = &row.proposal;
+        if proposal.source_kind != ProposalSourceKind::Anonymous
+            || rows::view_target(&view, pb::RefKind::Proposal, &proposal.source_ref).is_some()
+            || rows::latest_revision(&state.db, &proposal.id)
+                .await
+                .map_err(db_err)?
+                .is_some()
+        {
+            continue;
+        }
+        tracing::info!(
+            project = %path,
+            number = row.number,
+            "deleting a proposal whose create never published its ref"
+        );
+        let txn = state.db.begin().await.map_err(db_err)?;
+        rows::delete(&txn, proposal).await.map_err(db_err)?;
+        txn.commit().await.map_err(db_err)?;
+    }
+    index_locked(state, &project, project_id, None).await
+}

@@ -1,0 +1,702 @@
+//! End-to-end tests of proposal tracking (`shl proposal fetch`/`untrack` and
+//! `shl fetch`) and of `shl push` against an in-process mock of the Shelter
+//! protocol. The mock keeps every object it receives and answers `info`, the
+//! project, `view`, `has`, `packs`, `push` (compare-and-swap of bookmarks and
+//! existing proposal refs) and `fetch` (the requested refs and every object
+//! as one pack). Tests stand in for the server's own proposal writes (create,
+//! rebase, delete) by editing its refs directly.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::io::Read as _;
+use std::io::Write as _;
+use std::net::TcpListener;
+use std::net::TcpStream;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Output;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use bytes::Bytes;
+use prost::Message as _;
+use shelter_proto::ObjectKind;
+use shelter_proto::pack::PackReader;
+use shelter_proto::pack::PackWriter;
+use shelter_proto::pb;
+use shelter_proto::pb::ref_update_result::Outcome;
+
+const PROJECT: &str = "alice/demo";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "shl-proposals-test-{}-{label}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Runs `shl` with an isolated configuration.
+struct Shl {
+    config: PathBuf,
+    credentials: PathBuf,
+    servers: PathBuf,
+}
+
+impl Shl {
+    fn new(tmp: &TempDir) -> Self {
+        let config = tmp.path().join("jj-config.toml");
+        std::fs::write(&config, "[ui]\npaginate = \"never\"\n").unwrap();
+        Self {
+            config,
+            credentials: tmp.path().join("credentials.toml"),
+            servers: tmp.path().join("servers.toml"),
+        }
+    }
+
+    fn run(&self, cwd: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_shl"))
+            .current_dir(cwd)
+            .env("JJ_CONFIG", &self.config)
+            .env("JJ_USER", "Alice")
+            .env("JJ_EMAIL", "alice@example.com")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("SHELTER_CREDENTIALS", &self.credentials)
+            .env("SHELTER_SERVERS", &self.servers)
+            .env_remove("SHELTER_TOKEN")
+            .args(args)
+            .output()
+            .expect("failed to execute shl")
+    }
+
+    /// Runs `shl` and returns its stdout and stderr; panics on failure.
+    fn ok(&self, cwd: &Path, args: &[&str]) -> (String, String) {
+        let out = self.run(cwd, args);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success(),
+            "shl {args:?} failed:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        (stdout, stderr)
+    }
+
+    /// Runs `shl` and returns its stderr; panics on success.
+    fn fails(&self, cwd: &Path, args: &[&str]) -> String {
+        let out = self.run(cwd, args);
+        assert!(
+            !out.status.success(),
+            "shl {args:?} succeeded:\nstdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    /// The template `template` for the single revision `revset`.
+    fn show(&self, cwd: &Path, revset: &str, template: &str) -> String {
+        self.ok(
+            cwd,
+            &["log", "--no-graph", "-r", revset, "-T", template],
+        )
+        .0
+    }
+}
+
+fn git_refs(repo: &Path) -> String {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["show-ref"])
+        .output()
+        .expect("failed to execute git");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn tracking_file(repo: &Path) -> Option<String> {
+    std::fs::read_to_string(repo.join(".jj/repo/shelter/proposals.toml")).ok()
+}
+
+#[derive(Default)]
+struct ServerState {
+    /// Every object received, by ID.
+    objects: HashMap<Vec<u8>, (ObjectKind, Vec<u8>)>,
+    /// Object IDs in the order they arrived (parents before children).
+    order: Vec<Vec<u8>>,
+    bookmarks: BTreeMap<String, Vec<u8>>,
+    proposals: BTreeMap<String, Vec<u8>>,
+    op_seq: u64,
+    packs: u64,
+}
+
+impl ServerState {
+    fn ingest(&mut self, pack: &[u8]) {
+        let mut reader = PackReader::new(pack).unwrap();
+        while let Some(located) = reader.next_frame().unwrap() {
+            let frame = located.frame;
+            let base = frame
+                .base
+                .map(|base| self.objects[base].1.clone());
+            let payload = frame.decode(base.as_deref(), 1 << 30).unwrap();
+            if self
+                .objects
+                .insert(frame.id.to_vec(), (frame.kind, payload))
+                .is_none()
+            {
+                self.order.push(frame.id.to_vec());
+            }
+        }
+    }
+
+    fn has_commit(&self, id: &[u8]) -> bool {
+        self.objects
+            .get(id)
+            .is_some_and(|(kind, _)| *kind == ObjectKind::Commit)
+    }
+
+    fn refs(refs: &BTreeMap<String, Vec<u8>>) -> Vec<pb::Ref> {
+        refs.iter()
+            .map(|(name, id)| pb::Ref {
+                name: name.clone(),
+                target: Some(target(id)),
+            })
+            .collect()
+    }
+
+    fn view(&self) -> pb::View {
+        pb::View {
+            op_seq: self.op_seq,
+            bookmarks: Self::refs(&self.bookmarks),
+            tags: vec![],
+            proposals: Self::refs(&self.proposals),
+        }
+    }
+
+    fn fetch(&self, request: &pb::FetchRequest) -> Vec<u8> {
+        let partial = !request.bookmarks.is_empty();
+        let mut view = self.view();
+        view.bookmarks
+            .retain(|r| !partial || request.bookmarks.contains(&r.name));
+        view.proposals.retain(|r| request.proposals.contains(&r.name));
+        let mut out = pb::FetchResponseHeader {
+            view: Some(view),
+            partial,
+        }
+        .encode_length_delimited_to_vec();
+        let mut writer = PackWriter::new();
+        for id in &self.order {
+            let (kind, payload) = &self.objects[id];
+            writer.push_object(*kind, id, payload, None, 3).unwrap();
+        }
+        out.extend_from_slice(&writer.finish_to_vec().0);
+        out
+    }
+
+    fn push(&mut self, request: &pb::PushRequest) -> pb::PushResponse {
+        if !request.pack.is_empty() {
+            self.ingest(&request.pack);
+        }
+        let mut results = vec![];
+        let mut accepted = true;
+        for (kind, updates) in [
+            (pb::RefKind::Bookmark, &request.bookmarks),
+            (pb::RefKind::Proposal, &request.proposals),
+        ] {
+            for update in updates {
+                let refs = match kind {
+                    pb::RefKind::Proposal => &self.proposals,
+                    _ => &self.bookmarks,
+                };
+                let actual = refs.get(&update.name).map(|id| target(id));
+                let new = update.new_target.as_ref().map(|t| t.terms[0].to_vec());
+                let (outcome, message) = if actual != update.expected {
+                    (Outcome::Stale, String::new())
+                } else if new.as_ref().is_some_and(|id| !self.has_commit(id)) {
+                    (Outcome::Invalid, "missing commit".to_owned())
+                } else if kind == pb::RefKind::Proposal && (actual.is_none() || new.is_none()) {
+                    (Outcome::Invalid, "can't create or delete".to_owned())
+                } else if kind == pb::RefKind::Bookmark && update.name.starts_with("pr-") {
+                    (Outcome::Invalid, "reserved name".to_owned())
+                } else {
+                    (Outcome::Updated, String::new())
+                };
+                accepted &= outcome == Outcome::Updated;
+                results.push(pb::RefUpdateResult {
+                    name: update.name.clone(),
+                    kind: kind as i32,
+                    outcome: outcome as i32,
+                    actual,
+                    message,
+                });
+            }
+        }
+        if accepted {
+            for (kind, updates) in [
+                (pb::RefKind::Bookmark, &request.bookmarks),
+                (pb::RefKind::Proposal, &request.proposals),
+            ] {
+                let refs = match kind {
+                    pb::RefKind::Proposal => &mut self.proposals,
+                    _ => &mut self.bookmarks,
+                };
+                for update in updates {
+                    match &update.new_target {
+                        Some(new) => refs.insert(update.name.clone(), new.terms[0].to_vec()),
+                        None => refs.remove(&update.name),
+                    };
+                }
+            }
+            self.op_seq += 1;
+        }
+        pb::PushResponse {
+            accepted,
+            op_seq: self.op_seq,
+            results,
+            message: String::new(),
+        }
+    }
+}
+
+fn target(id: &[u8]) -> pb::RefTarget {
+    pb::RefTarget {
+        terms: vec![Bytes::copy_from_slice(id)],
+    }
+}
+
+struct MockServer {
+    url: String,
+    state: Arc<Mutex<ServerState>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.url.trim_start_matches("http://"));
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl MockServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(ServerState::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let state = state.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { break };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let Some((method, path, body)) = read_request(&mut stream) else {
+                        continue;
+                    };
+                    let (status, content_type, body) = handle(&state, &method, &path, &body);
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: \
+                         {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+            })
+        };
+        Self {
+            url: format!("http://{addr}"),
+            state,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn project_url(&self) -> String {
+        format!("{}/{PROJECT}", self.url)
+    }
+
+    /// Turns bookmark `bookmark` into proposal ref `proposal`, like the
+    /// server's create (or rebase) of an anonymous proposal.
+    fn move_bookmark_to_proposal(&self, bookmark: &str, proposal: &str) {
+        let mut state = self.state.lock().unwrap();
+        let id = state.bookmarks.remove(bookmark).unwrap();
+        state.proposals.insert(proposal.to_owned(), id);
+        state.op_seq += 1;
+    }
+
+    fn proposal(&self, name: &str) -> Option<String> {
+        self.state.lock().unwrap().proposals.get(name).map(hex::encode)
+    }
+
+    fn delete_proposal(&self, name: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.proposals.remove(name).unwrap();
+        state.op_seq += 1;
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.lines();
+    let mut request_line = lines.next()?.split_whitespace();
+    let method = request_line.next()?.to_owned();
+    let path = request_line.next()?.split('?').next()?.to_owned();
+    let length = lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < length {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Some((method, path, body))
+}
+
+fn handle(
+    state: &Mutex<ServerState>,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (&'static str, &'static str, Vec<u8>) {
+    const PROTOBUF: &str = "application/x-protobuf";
+    let ok = |message: Vec<u8>| ("200 OK", PROTOBUF, message);
+    let git_format = pb::ObjectFormat {
+        name: "git".into(),
+        object_id_length: 20,
+        change_id_length: 16,
+        root_commit_id: Bytes::from(vec![0; 20]),
+        root_change_id: Bytes::from(vec![0; 16]),
+        empty_tree_id: Bytes::from(
+            hex::decode("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap(),
+        ),
+    };
+    let project_prefix = format!("/api/shelter/v1/projects/{PROJECT}");
+    let mut state = state.lock().unwrap();
+    match (method, path) {
+        ("GET", "/api/shelter/v1/info") => ok(pb::ServerInfo {
+            server_version: "mock/0.1".into(),
+            api_versions: vec![1],
+            capabilities: vec!["abort-record".into()],
+            max_pack_size: 1 << 30,
+            max_inline_pack_size: 8 << 20,
+            object_formats: vec!["git".into()],
+        }
+        .encode_to_vec()),
+        ("GET", path) if path == project_prefix => ok(pb::ProjectInfo {
+            path: PROJECT.into(),
+            project_id: Bytes::from(vec![7; 16]),
+            object_format: Some(git_format),
+            default_bookmark: "main".into(),
+            ..Default::default()
+        }
+        .encode_to_vec()),
+        (method, path) if path.starts_with(&format!("{project_prefix}/-/")) => {
+            let endpoint = &path[project_prefix.len() + 3..];
+            match (method, endpoint) {
+                ("GET", "view") => ok(state.view().encode_to_vec()),
+                ("POST", "has") => {
+                    let request = pb::HasRequest::decode(body).unwrap();
+                    let mut bitmap = vec![0u8; request.commit_ids.len().div_ceil(8)];
+                    for (i, id) in request.commit_ids.iter().enumerate() {
+                        if state.has_commit(id) {
+                            bitmap[i / 8] |= 1 << (i % 8);
+                        }
+                    }
+                    ok(pb::HasResponse {
+                        bitmap: Bytes::from(bitmap),
+                    }
+                    .encode_to_vec())
+                }
+                ("POST", "packs") => {
+                    state.ingest(body);
+                    state.packs += 1;
+                    ok(pb::PackUploadResponse {
+                        pack_id: format!("pack-{}", state.packs),
+                        ..Default::default()
+                    }
+                    .encode_to_vec())
+                }
+                ("POST", "push") => {
+                    let request = pb::PushRequest::decode(body).unwrap();
+                    ok(state.push(&request).encode_to_vec())
+                }
+                ("POST", "fetch") => {
+                    let request = pb::FetchRequest::decode(body).unwrap();
+                    ("200 OK", "application/x-shelter-fetch", state.fetch(&request))
+                }
+                _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+            }
+        }
+        _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+    }
+}
+
+/// A tracked proposal is fetched as the untracked `pr-1@origin`, survives
+/// full fetches, carries local descendants along when the server rewrites
+/// it, never gets pushed as a bookmark, and is untracked once the server
+/// deletes it.
+#[test]
+fn tracked_proposal_lifecycle() {
+    let server = MockServer::start();
+    let tmp = TempDir::new("lifecycle");
+    let shl = Shl::new(&tmp);
+    let url = server.project_url();
+
+    // Alice publishes `main`.
+    shl.ok(tmp.path(), &["init", "alice"]);
+    let alice = tmp.path().join("alice");
+    shl.ok(&alice, &["remote", "add", "origin", &url]);
+    std::fs::write(alice.join("base.txt"), "base\n").unwrap();
+    shl.ok(&alice, &["describe", "-m", "base"]);
+    shl.ok(&alice, &["bookmark", "create", "main", "-r", "@"]);
+    shl.ok(&alice, &["push", "-b", "main"]);
+    shl.ok(&alice, &["new"]);
+
+    // Bob proposes a change; the server turns it into the anonymous
+    // proposal #1 (`pr-1`).
+    shl.ok(tmp.path(), &["clone", &url, "bob"]);
+    let bob = tmp.path().join("bob");
+    shl.ok(&bob, &["new", "main", "-m", "feature"]);
+    std::fs::write(bob.join("feature.txt"), "feature\n").unwrap();
+    shl.ok(&bob, &["push", "--named", "tmp=@"]);
+    server.move_bookmark_to_proposal("tmp", "pr-1");
+
+    // A plain fetch doesn't see proposals; a missing proposal is an error.
+    shl.ok(&alice, &["fetch"]);
+    assert!(!git_refs(&alice).contains("refs/remotes/origin/pr-1"));
+    let stderr = shl.fails(&alice, &["proposal", "fetch", "2"]);
+    assert!(stderr.contains("has no proposal ref pr-2"), "{stderr}");
+    assert_eq!(tracking_file(&alice), None);
+
+    // Tracking the proposal brings `pr-1@origin`, untracked, without a
+    // local bookmark, mirrored as a Git ref.
+    let (_, stderr) = shl.ok(&alice, &["pr", "fetch", "1"]);
+    assert!(stderr.contains("Tracking proposal #1 as pr-1@origin"), "{stderr}");
+    assert_eq!(shl.show(&alice, "pr-1@origin", "description"), "feature\n");
+    assert_eq!(
+        shl.show(&alice, "untracked_remote_bookmarks(exact:\"pr-1\")", "description"),
+        "feature\n"
+    );
+    assert_eq!(shl.show(&alice, "bookmarks(exact:\"pr-1\")", "description"), "");
+    let head = server.proposal("pr-1").unwrap();
+    assert!(
+        git_refs(&alice).contains(&format!("{head} refs/remotes/origin/pr-1")),
+        "{}",
+        git_refs(&alice)
+    );
+    let file = tracking_file(&alice).unwrap();
+    assert!(file.contains("number = 1"), "{file}");
+    assert!(file.contains(&head), "{file}");
+
+    // Alice builds on the proposal; a full fetch keeps it.
+    shl.ok(&alice, &["new", "pr-1@origin", "-m", "local"]);
+    shl.ok(&alice, &["fetch"]);
+    assert_eq!(shl.show(&alice, "pr-1@origin", "description"), "feature\n");
+    assert!(git_refs(&alice).contains("refs/remotes/origin/pr-1"));
+
+    // The server rewrites the proposal (Bob's amended version stands in for
+    // a server-side rebase); Alice's descendant follows.
+    shl.ok(&bob, &["pr", "fetch", "1"]);
+    shl.ok(
+        &bob,
+        &[
+            "describe",
+            "-r",
+            "pr-1@origin",
+            "--ignore-immutable",
+            "-m",
+            "feature v2",
+        ],
+    );
+    shl.ok(
+        &bob,
+        &["push", "--named", "tmp2=description(substring:\"feature v2\")"],
+    );
+    {
+        let mut state = server.state.lock().unwrap();
+        let id = state.bookmarks.remove("tmp2").unwrap();
+        state.proposals.insert("pr-1".to_owned(), id);
+    }
+    let new_head = server.proposal("pr-1").unwrap();
+    assert_ne!(new_head, head);
+    shl.ok(&alice, &["fetch"]);
+    assert_eq!(shl.show(&alice, "pr-1@origin", "commit_id"), new_head);
+    assert_eq!(shl.show(&alice, "@", "description"), "local\n");
+    assert_eq!(shl.show(&alice, "@-", "description"), "feature v2\n");
+    assert_eq!(shl.show(&alice, "@-", "commit_id"), new_head);
+    assert!(tracking_file(&alice).unwrap().contains(&new_head));
+    assert!(git_refs(&alice).contains(&format!("{new_head} refs/remotes/origin/pr-1")));
+
+    // `pr-N` is never pushed as a bookmark, even after tracking it locally.
+    let (stdout, stderr) = shl.ok(&alice, &["push", "--tracked"]);
+    assert!(stderr.contains("Nothing changed."), "{stdout}{stderr}");
+    shl.ok(&alice, &["bookmark", "track", "pr-1@origin"]);
+    shl.ok(&alice, &["bookmark", "set", "pr-1", "-r", "@"]);
+    let (_, stderr) = shl.ok(&alice, &["push", "--tracked"]);
+    assert!(
+        stderr.contains("Won't push bookmark pr-1: the name is reserved"),
+        "{stderr}"
+    );
+    let stderr = shl.fails(&alice, &["push", "-b", "pr-1"]);
+    assert!(stderr.contains("reserved for proposal refs"), "{stderr}");
+    assert_eq!(server.proposal("pr-1").unwrap(), new_head);
+    assert!(!server.state.lock().unwrap().bookmarks.contains_key("pr-1"));
+    shl.ok(&alice, &["bookmark", "untrack", "pr-1@origin"]);
+    shl.ok(&alice, &["bookmark", "delete", "pr-1"]);
+
+    // `shl push` still pushes regular bookmarks.
+    shl.ok(&alice, &["bookmark", "set", "main", "-r", "@"]);
+    let local = shl.show(&alice, "@", "commit_id");
+    shl.ok(&alice, &["push"]);
+    assert_eq!(
+        hex::encode(&server.state.lock().unwrap().bookmarks["main"]),
+        local
+    );
+
+    // Bob untracks the proposal by hand.
+    let (_, stderr) = shl.ok(&bob, &["pr", "untrack", "1"]);
+    assert!(stderr.contains("Stopped tracking proposal #1"), "{stderr}");
+    shl.fails(&bob, &["log", "-r", "pr-1@origin"]);
+    assert!(!git_refs(&bob).contains("refs/remotes/origin/pr-1"));
+    assert_eq!(tracking_file(&bob), None);
+
+    // The server deletes the proposal (merged: its commits are on `main`
+    // now): the next fetch untracks it and keeps the merged commits.
+    server.delete_proposal("pr-1");
+    let (_, stderr) = shl.ok(&alice, &["fetch"]);
+    assert!(
+        stderr.contains("Untracked proposal #1: pr-1 is gone from the server"),
+        "{stderr}"
+    );
+    shl.fails(&alice, &["log", "-r", "pr-1@origin"]);
+    assert!(!git_refs(&alice).contains("refs/remotes/origin/pr-1"));
+    assert_eq!(tracking_file(&alice), None);
+    assert_eq!(shl.show(&alice, "main", "description"), "local\n");
+    assert_eq!(shl.show(&alice, "main-", "commit_id"), new_head);
+}
+
+/// When the server deletes a tracked proposal, local descendants of its
+/// commits follow a rebase-merge onto the target bookmark (same change ID),
+/// and fall back onto the proposal's base when it was closed.
+#[test]
+fn deleted_proposal_moves_local_descendants() {
+    let server = MockServer::start();
+    let tmp = TempDir::new("deleted");
+    let shl = Shl::new(&tmp);
+    let url = server.project_url();
+
+    shl.ok(tmp.path(), &["init", "alice"]);
+    let alice = tmp.path().join("alice");
+    shl.ok(&alice, &["remote", "add", "origin", &url]);
+    std::fs::write(alice.join("base.txt"), "base\n").unwrap();
+    shl.ok(&alice, &["describe", "-m", "base"]);
+    shl.ok(&alice, &["bookmark", "create", "main", "-r", "@"]);
+    shl.ok(&alice, &["push", "-b", "main"]);
+    let base = shl.show(&alice, "main", "commit_id");
+
+    // Bob proposes #1 and #2.
+    shl.ok(tmp.path(), &["clone", &url, "bob"]);
+    let bob = tmp.path().join("bob");
+    for (n, file) in [(1, "one.txt"), (2, "two.txt")] {
+        shl.ok(&bob, &["new", "main", "-m", &format!("feature {n}")]);
+        std::fs::write(bob.join(file), "x\n").unwrap();
+        shl.ok(&bob, &["push", "--named", &format!("tmp{n}=@")]);
+        server.move_bookmark_to_proposal(&format!("tmp{n}"), &format!("pr-{n}"));
+    }
+
+    // Alice builds on both.
+    shl.ok(&alice, &["pr", "fetch", "1"]);
+    shl.ok(&alice, &["pr", "fetch", "2"]);
+    shl.ok(&alice, &["new", "pr-1@origin", "-m", "on one"]);
+    shl.ok(&alice, &["new", "pr-2@origin", "-m", "on two"]);
+
+    // The server rebase-merges #1 into `main` (Bob's rewritten commit stands
+    // in for it) and closes #2.
+    shl.ok(&bob, &["pr", "fetch", "1"]);
+    shl.ok(
+        &bob,
+        &[
+            "describe",
+            "-r",
+            "pr-1@origin",
+            "--ignore-immutable",
+            "-m",
+            "feature 1 (merged)",
+        ],
+    );
+    shl.ok(
+        &bob,
+        &["push", "--named", "merged=description(substring:\"feature 1 (merged)\")"],
+    );
+    let merged = {
+        let mut state = server.state.lock().unwrap();
+        let id = state.bookmarks.remove("merged").unwrap();
+        state.bookmarks.insert("main".to_owned(), id.clone());
+        state.proposals.clear();
+        hex::encode(id)
+    };
+
+    let (_, stderr) = shl.ok(&alice, &["fetch"]);
+    assert!(stderr.contains("Untracked proposal #1"), "{stderr}");
+    assert!(stderr.contains("Untracked proposal #2"), "{stderr}");
+    assert_eq!(tracking_file(&alice), None);
+    assert_eq!(
+        shl.show(&alice, "description(substring:\"on one\")-", "commit_id"),
+        merged
+    );
+    assert_eq!(
+        shl.show(&alice, "description(substring:\"on two\")-", "commit_id"),
+        base
+    );
+    assert_eq!(
+        shl.show(&alice, "description(substring:\"feature 2\")", "commit_id"),
+        ""
+    );
+}

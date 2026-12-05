@@ -1,9 +1,10 @@
 //! `shl`: jj, plus commands for hosting projects on Shelter.
 //!
 //! The binary is a complete jj CLI (jj-cli's `CliRunner`) with extra
-//! top-level commands: `init`, `clone`, `fetch`, `push`, `remote`, `project`,
-//! `server` and `auth`. Repositories use jj's Git backend, colocated or not.
-//! Shelter remotes' remote-tracking bookmarks are mirrored as Git refs
+//! top-level commands: `init`, `clone`, `fetch`, `push`, `proposal` (`pr`),
+//! `remote`, `project`, `server` and `auth`. Repositories use jj's Git
+//! backend, colocated or not. Shelter remotes' remote-tracking bookmarks and
+//! tracked proposal refs (`pr-N@<remote>`) are mirrored as Git refs
 //! `refs/remotes/<remote>/*`; nothing is ever sent over the Git protocol.
 
 mod auth;
@@ -14,8 +15,10 @@ mod credentials;
 mod fetch;
 mod objects;
 mod pending;
-mod push;
 mod project;
+mod proposal;
+mod proposals_file;
+mod push;
 mod remotes;
 mod runtime;
 mod servers;
@@ -74,6 +77,9 @@ enum ShelterCommand {
     Fetch(fetch::FetchArgs),
     /// Push bookmarks to a Shelter remote
     Push(push::PushArgs),
+    /// Work with proposals (Shelter's pull requests)
+    #[command(visible_alias = "pr")]
+    Proposal(proposal::ProposalArgs),
     /// Manage Shelter remotes
     #[command(subcommand)]
     Remote(remotes::RemoteCommand),
@@ -193,6 +199,7 @@ async fn run_shelter_command(
         ShelterCommand::Clone(args) => clone::cmd_clone(ui, command, &args).await,
         ShelterCommand::Fetch(args) => fetch::cmd_fetch(ui, command, &args).await,
         ShelterCommand::Push(args) => push::cmd_push(ui, command, &args).await,
+        ShelterCommand::Proposal(args) => proposal::cmd_proposal(ui, command, &args).await,
         ShelterCommand::Remote(subcommand) => remotes::cmd_remote(ui, command, subcommand).await,
         ShelterCommand::Project(subcommand) => project::cmd_project(ui, command, subcommand).await,
         ShelterCommand::Server(subcommand) => servers::cmd_server(ui, subcommand),

@@ -505,11 +505,12 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
         .unwrap();
     assert_eq!(app.clone().oneshot(basic).await.unwrap().status(), StatusCode::OK);
 
-    // REST writes: a token passes authentication (no write resource exists yet).
+    // REST writes: a token passes authentication and reaches the resource (a create without a
+    // source is a bad body).
     let rest_uri = "/api/v1/projects/alice/demo/-/proposals";
     let json = br#"{"title": "A proposal"}"#.to_vec();
     let (status, _, body) = send(&app, "POST", rest_uri, Some(&created.token), json.clone()).await;
-    assert_eq!((status, rest_code(&body)), (StatusCode::NOT_FOUND, "not_found".to_owned()));
+    assert_eq!((status, rest_code(&body)), (StatusCode::BAD_REQUEST, "bad_json".to_owned()));
     let (status, _, body) = send(&app, "PATCH", rest_uri, Some(&issued.token), b"{".to_vec()).await;
     assert_eq!((status, rest_code(&body)), (StatusCode::BAD_REQUEST, "bad_json".to_owned()));
     let too_large = vec![b' '; usize::try_from(MAX_JSON_BODY).unwrap() + 1];

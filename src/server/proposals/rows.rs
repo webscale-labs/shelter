@@ -1,0 +1,174 @@
+//! Database reads and ref lookups shared by the proposal lifecycle ([`super::service`]), the
+//! operation-log indexer ([`super::indexer`]), and push access ([`super::access`]).
+
+use chrono::Utc;
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
+    QueryFilter, QueryOrder,
+};
+use shelter_proto::pb;
+
+use crate::server::entities::{
+    proposal, proposal_event, proposal_merge_group, proposal_revision, work_item,
+};
+use crate::server::enums::{
+    ProposalEventKind, ProposalGroupState, ProposalSourceKind, ProposalState, WorkItemKind,
+};
+use crate::server::error::ApiError;
+use crate::server::project::Project;
+use crate::server::typeid::{ProjectId, ProposalEventId, ProposalId, UserId};
+
+/// The states of a proposal that can still change: its revisions are indexed and its source ref
+/// is guarded by pushes.
+pub const ACTIVE: [ProposalState; 2] = [ProposalState::Draft, ProposalState::Open];
+
+/// A proposal with its project-scoped number (`#N`, `work_items.scoped_id`).
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub proposal: proposal::Model,
+    pub number: i32,
+}
+
+impl Row {
+    pub fn is_active(&self) -> bool {
+        ACTIVE.contains(&self.proposal.state)
+    }
+}
+
+/// The database ID of a stored project (the same UUID as its storage ID).
+pub fn project_id(project: &Project) -> ProjectId {
+    ProjectId::from_uuid(project.id.uuid())
+}
+
+/// The internal error of a failed database call.
+pub fn db_err(err: DbErr) -> ApiError {
+    ApiError::internal(format!("database error: {err}"))
+}
+
+fn rows(found: Vec<(proposal::Model, Option<work_item::Model>)>) -> Vec<Row> {
+    found
+        .into_iter()
+        .filter_map(|(proposal, item)| {
+            item.map(|item| Row {
+                proposal,
+                number: item.scoped_id,
+            })
+        })
+        .collect()
+}
+
+/// The draft and open proposals of a project, oldest first.
+pub async fn active<C: ConnectionTrait>(db: &C, project_id: &ProjectId) -> Result<Vec<Row>, DbErr> {
+    let found = proposal::Entity::find()
+        .find_also_related(work_item::Entity)
+        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
+        .filter(proposal::Column::State.is_in(ACTIVE))
+        .order_by_asc(work_item::Column::ScopedId)
+        .all(db)
+        .await?;
+    Ok(rows(found))
+}
+
+/// The proposal `#number` of a project.
+pub async fn by_number<C: ConnectionTrait>(
+    db: &C,
+    project_id: &ProjectId,
+    number: i32,
+) -> Result<Option<Row>, DbErr> {
+    let found = proposal::Entity::find()
+        .find_also_related(work_item::Entity)
+        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
+        .filter(work_item::Column::ScopedId.eq(number))
+        .filter(work_item::Column::Kind.eq(WorkItemKind::Proposal))
+        .all(db)
+        .await?;
+    Ok(rows(found).pop())
+}
+
+/// The latest revision of a proposal.
+pub async fn latest_revision<C: ConnectionTrait>(
+    db: &C,
+    proposal_id: &ProposalId,
+) -> Result<Option<proposal_revision::Model>, DbErr> {
+    proposal_revision::Entity::find()
+        .filter(proposal_revision::Column::ProposalId.eq(proposal_id.clone()))
+        .order_by_desc(proposal_revision::Column::Version)
+        .one(db)
+        .await
+}
+
+/// The merge group rows of a proposal, oldest first.
+pub async fn groups<C: ConnectionTrait>(
+    db: &C,
+    proposal_id: &ProposalId,
+) -> Result<Vec<proposal_merge_group::Model>, DbErr> {
+    proposal_merge_group::Entity::find()
+        .filter(proposal_merge_group::Column::ProposalId.eq(proposal_id.clone()))
+        .order_by_asc(proposal_merge_group::Column::CreatedAt)
+        .order_by_asc(proposal_merge_group::Column::Id)
+        .all(db)
+        .await
+}
+
+/// The unmerged cut rows among `groups` (every row with a boundary that has not landed).
+pub fn cut_rows(
+    groups: &[proposal_merge_group::Model],
+) -> impl Iterator<Item = &proposal_merge_group::Model> {
+    groups.iter().filter(|group| {
+        group.state != ProposalGroupState::Merged && group.boundary_change_id.is_some()
+    })
+}
+
+/// The target of the ref `name` of `kind` in `view`.
+pub fn view_target<'a>(
+    view: &'a pb::View,
+    kind: pb::RefKind,
+    name: &str,
+) -> Option<&'a pb::RefTarget> {
+    let refs = match kind {
+        pb::RefKind::Bookmark => &view.bookmarks,
+        pb::RefKind::Tag => &view.tags,
+        pb::RefKind::Proposal => &view.proposals,
+    };
+    shelter_proto::refs::find_ref(refs, name).and_then(|found| found.target.as_ref())
+}
+
+/// The kind of ref a proposal's `source_ref` names.
+pub fn source_kind(proposal: &proposal::Model) -> pb::RefKind {
+    match proposal.source_kind {
+        ProposalSourceKind::Bookmark => pb::RefKind::Bookmark,
+        ProposalSourceKind::Anonymous => pb::RefKind::Proposal,
+    }
+}
+
+/// Appends an event to a proposal's activity timeline.
+pub async fn event<C: ConnectionTrait>(
+    db: &C,
+    proposal_id: &ProposalId,
+    actor: Option<UserId>,
+    kind: ProposalEventKind,
+    payload: serde_json::Value,
+) -> Result<(), DbErr> {
+    proposal_event::ActiveModel {
+        id: Set(ProposalEventId::new()),
+        proposal_id: Set(proposal_id.clone()),
+        actor_id: Set(actor),
+        kind: Set(kind),
+        payload: Set(Some(payload)),
+        created_at: Set(Utc::now()),
+    }
+    .insert(db)
+    .await?;
+    Ok(())
+}
+
+/// Deletes a proposal with its work item; its groups, revisions, events, and links cascade.
+pub async fn delete<C: ConnectionTrait>(db: &C, proposal: &proposal::Model) -> Result<(), DbErr> {
+    proposal::Entity::delete_by_id(proposal.id.clone())
+        .exec(db)
+        .await?;
+    work_item::Entity::delete_by_id(proposal.work_item_id.clone())
+        .exec(db)
+        .await?;
+    Ok(())
+}
