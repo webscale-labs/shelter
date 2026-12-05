@@ -64,7 +64,7 @@ import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
 import { Kbd, KbdGroup } from "@/components/ui/kbd"
-import { Skeleton, SkeletonSwap } from "@/components/ui/skeleton"
+import { Skeleton, SkeletonBox } from "@/components/ui/skeleton"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Toggle } from "@/components/ui/toggle"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
@@ -723,7 +723,7 @@ class ImageWidget extends WidgetType {
   }
 }
 
-/* Same sweep as Skeleton. Reduced motion hides it. */
+/* A sweep across the pill while the upload runs. Reduced motion hides it. */
 class UploadWidget extends WidgetType {
   constructor(readonly label: string) {
     super()
@@ -1634,6 +1634,22 @@ function MarkdownEditor({
       state: EditorState.create({
         doc: lastValue.current,
         extensions: [
+          // Base UI closes an enclosing Dialog or Popover from a keydown listener on the document.
+          // An Escape this editor visibly uses (closing the completion list, or cancel) stops there,
+          // so one press closes one layer. This runs before the keymaps, which would close the list
+          // first. A completion still pending with no list shown lets Escape through.
+          Prec.highest(
+            EditorView.domEventHandlers({
+              keydown(event, view) {
+                if (event.key !== "Escape" || event.isComposing) return false
+                const { variant: current, onCancel: cancelHandler } = latest.current
+                if (view.dom.querySelector(".cm-tooltip-autocomplete") || (current === "comment" && cancelHandler)) {
+                  event.stopPropagation()
+                }
+                return false
+              },
+            })
+          ),
           Prec.high(
             keymap.of([
               { key: "Mod-b", run: toggleBold },
@@ -2096,18 +2112,25 @@ function MarkdownEditor({
               className={cn(frameClassName, "px-2.5 py-2 font-sans text-body")}
               style={{ minHeight: previewHeight }}
             >
-              <SkeletonSwap
+              {/*
+               * A skeleton measured from the last preview, which is usually close to the next one.
+               * Before the first preview there's nothing to measure, so three lines stand in.
+               */}
+              <Skeleton
                 loading={previewLoading}
-                fallback={
-                  <div className="flex flex-col gap-2 py-1">
-                    <Skeleton className="h-4 w-3/4" />
-                    <Skeleton className="h-4 w-full" />
-                    <Skeleton className="h-4 w-1/2" />
-                  </div>
+                label="Rendering preview"
+                skeleton={
+                  preview?.content == null ? (
+                    <div className="flex flex-col gap-2 py-1">
+                      <SkeletonBox className="h-4 w-3/4" />
+                      <SkeletonBox className="h-4 w-full" />
+                      <SkeletonBox className="h-4 w-1/2" />
+                    </div>
+                  ) : undefined
                 }
               >
                 {preview?.content ?? <p className="text-muted-foreground">Nothing to preview</p>}
-              </SkeletonSwap>
+              </Skeleton>
             </div>
           </TabsContent>
         )}

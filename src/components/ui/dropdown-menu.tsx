@@ -2,12 +2,14 @@
 
 import * as React from "react"
 import { Menu as MenuPrimitive } from "@base-ui/react/menu"
+import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon"
 import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon"
+import ArrowUp01Icon from "@hugeicons/core-free-icons/ArrowUp01Icon"
 import { HugeiconsIcon } from "@hugeicons/react"
 import { motion, useReducedMotion } from "motion/react"
 
-import { Highlight } from "@/components/ui/highlight"
-import { cn, duration } from "@/lib/utils"
+import { blinkOnPick, Highlight } from "@/components/ui/highlight"
+import { cn, duration, isSecondaryClick } from "@/lib/utils"
 
 /* Wrappers take plain class strings so they compose with `cn`. */
 type WithClassName<T> = Omit<T, "className"> & { className?: string }
@@ -18,7 +20,7 @@ type PositionerProps = Pick<
 >
 
 const menuSurface = [
-  "flex min-w-40 flex-col overflow-hidden rounded-md border bg-popover text-label text-popover-foreground shadow-floating outline-hidden",
+  "relative flex min-w-40 flex-col overflow-hidden rounded-md border bg-popover text-label text-popover-foreground shadow-floating outline-hidden",
   "max-h-(--available-height)",
   "origin-(--transform-origin)",
   /* Grows in from 4px toward the trigger; closing only fades. */
@@ -30,9 +32,137 @@ const menuSurface = [
   "rtl:data-starting-style:data-[side=inline-start]:-translate-x-1 rtl:data-starting-style:data-[side=inline-end]:translate-x-1",
 ]
 
-/* The rows scroll inside the surface, so the edge fade leaves its border and shadow whole. */
+/*
+ * The rows scroll inside the surface, so the edge fade leaves its border and shadow whole.
+ * While a scroll arrow moves them, they ignore the pointer, which rests on the arrow.
+ */
 const menuViewport =
-  "relative isolate min-h-0 overflow-x-hidden overflow-y-auto p-1 scrollbar-thin scroll-fade-y"
+  "relative isolate min-h-0 overflow-x-hidden overflow-y-auto p-1 scrollbar-thin scroll-fade-y data-arrow-scrolling:pointer-events-none"
+
+/* Lies over one end of the rows, covering what scrolled past it. */
+const scrollArrow =
+  "absolute inset-x-0 z-10 flex h-5 items-center justify-center bg-popover text-muted-foreground"
+
+/* While a scroll arrow is hovered, the rows move about one row per this many milliseconds. */
+const SCROLL_ARROW_ROW_MS = 40
+
+/*
+ * The pointer type of the latest press on the page, so a menu can tell whether a touch opened it.
+ * One capture listener, added the first time a menu renders, serves every menu.
+ */
+let lastPressPointerType = ""
+let pressPointerTypeTracked = false
+
+function trackPressPointerType() {
+  if (pressPointerTypeTracked) return
+  pressPointerTypeTracked = true
+  document.addEventListener(
+    "pointerdown",
+    (event) => {
+      lastPressPointerType = event.pointerType
+    },
+    { capture: true, passive: true }
+  )
+}
+
+/*
+ * Base UI menus have no scroll arrows, so these stand in. An arrow covers the end of the rows
+ * while more of them lie past it, and hovering it scrolls that way until the end, where it goes.
+ * They are for the pointer: hidden from assistive tech, and left out of menus a touch opened,
+ * where the rows scroll under the finger. They sit outside the scrolling rows, so the edge fade
+ * leaves them whole. The rows stop taking the pointer while an arrow scrolls them, so the
+ * Highlight's re-hit-test after each scroll can't light the row the pointer crossed last.
+ */
+function MenuScrollArrows({ viewportRef }: { viewportRef: React.RefObject<HTMLDivElement | null> }) {
+  const [touchOpened] = React.useState(() => lastPressPointerType === "touch")
+  const [canScroll, setCanScroll] = React.useState({ up: false, down: false })
+  const frameRef = React.useRef(0)
+
+  React.useLayoutEffect(() => {
+    const viewport = viewportRef.current
+    if (touchOpened || !viewport) return
+
+    const update = () => {
+      const up = viewport.scrollTop > 1
+      const down = viewport.scrollTop + viewport.clientHeight < viewport.scrollHeight - 1
+      setCanScroll((previous) => (previous.up === up && previous.down === down ? previous : { up, down }))
+    }
+    // Rows come and go and change height, which changes how far the list scrolls.
+    const resize = new ResizeObserver(update)
+    const observeRows = () => {
+      resize.disconnect()
+      resize.observe(viewport)
+      for (const child of viewport.children) resize.observe(child)
+    }
+    const rows = new MutationObserver(observeRows)
+    observeRows()
+    rows.observe(viewport, { childList: true })
+    viewport.addEventListener("scroll", update, { passive: true })
+    update()
+
+    return () => {
+      cancelAnimationFrame(frameRef.current)
+      resize.disconnect()
+      rows.disconnect()
+      viewport.removeEventListener("scroll", update)
+    }
+  }, [viewportRef, touchOpened])
+
+  const stop = () => {
+    cancelAnimationFrame(frameRef.current)
+    viewportRef.current?.removeAttribute("data-arrow-scrolling")
+  }
+
+  const scroll = (direction: 1 | -1) => (event: React.PointerEvent<HTMLDivElement>) => {
+    const viewport = viewportRef.current
+    if (!viewport || event.pointerType === "touch") return
+    cancelAnimationFrame(frameRef.current)
+    viewport.setAttribute("data-arrow-scrolling", "")
+    const row = viewport.querySelector<HTMLElement>("[role^=menuitem]")
+    const speed = (row?.offsetHeight || 28) / SCROLL_ARROW_ROW_MS
+    let last: number | null = null
+    const step = (now: number) => {
+      viewport.scrollTop += direction * speed * (now - (last ?? now))
+      last = now
+      const end =
+        direction > 0
+          ? viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 1
+          : viewport.scrollTop <= 1
+      if (end) stop()
+      else frameRef.current = requestAnimationFrame(step)
+    }
+    frameRef.current = requestAnimationFrame(step)
+  }
+
+  if (touchOpened) return null
+
+  return (
+    <>
+      {canScroll.up && (
+        <div
+          aria-hidden
+          data-slot="dropdown-menu-scroll-up-arrow"
+          className={cn(scrollArrow, "top-0")}
+          onPointerEnter={scroll(-1)}
+          onPointerLeave={stop}
+        >
+          <HugeiconsIcon icon={ArrowUp01Icon} strokeWidth={2} className="size-3.5" />
+        </div>
+      )}
+      {canScroll.down && (
+        <div
+          aria-hidden
+          data-slot="dropdown-menu-scroll-down-arrow"
+          className={cn(scrollArrow, "bottom-0")}
+          onPointerEnter={scroll(1)}
+          onPointerLeave={stop}
+        >
+          <HugeiconsIcon icon={ArrowDown01Icon} strokeWidth={2} className="size-3.5" />
+        </div>
+      )}
+    </>
+  )
+}
 
 /* Rows paint no hover of their own; the menu's Highlight box glides behind them. */
 const menuRow = [
@@ -60,8 +190,18 @@ function DropdownMenuPortal({ ...props }: React.ComponentProps<typeof MenuPrimit
   return <MenuPrimitive.Portal data-slot="dropdown-menu-portal" {...props} />
 }
 
-function DropdownMenuTrigger({ ...props }: React.ComponentProps<typeof MenuPrimitive.Trigger>) {
-  return <MenuPrimitive.Trigger data-slot="dropdown-menu-trigger" {...props} />
+/* Base UI opens a menu on mousedown; a secondary click only brings up the context menu. */
+function DropdownMenuTrigger({ onMouseDown, ...props }: React.ComponentProps<typeof MenuPrimitive.Trigger>) {
+  return (
+    <MenuPrimitive.Trigger
+      data-slot="dropdown-menu-trigger"
+      onMouseDown={(event) => {
+        if (isSecondaryClick(event)) event.preventBaseUIHandler()
+        onMouseDown?.(event)
+      }}
+      {...props}
+    />
+  )
 }
 
 function DropdownMenuPopup({
@@ -74,10 +214,14 @@ function DropdownMenuPopup({
   children,
   ...props
 }: WithClassName<React.ComponentProps<typeof MenuPrimitive.Popup>> & PositionerProps) {
+  const viewportRef = React.useRef<HTMLDivElement>(null)
+  React.useEffect(trackPressPointerType, [])
+
   return (
     <MenuPrimitive.Portal>
+      {/* A menu whose trigger scrolled out of view hides until it scrolls back. */}
       <MenuPrimitive.Positioner
-        className="z-50 outline-hidden"
+        className="z-50 outline-hidden data-anchor-hidden:pointer-events-none data-anchor-hidden:opacity-0"
         side={side}
         sideOffset={sideOffset}
         align={align}
@@ -85,10 +229,11 @@ function DropdownMenuPopup({
         collisionPadding={collisionPadding}
       >
         <MenuPrimitive.Popup className={cn(menuSurface, className)} {...props}>
-          <div data-slot="dropdown-menu-viewport" className={menuViewport}>
+          <div ref={viewportRef} data-slot="dropdown-menu-viewport" className={menuViewport}>
             {children}
             <Highlight itemSelector="[role^=menuitem]" activeSelector="[data-highlighted]" />
           </div>
+          <MenuScrollArrows viewportRef={viewportRef} />
         </MenuPrimitive.Popup>
       </MenuPrimitive.Positioner>
     </MenuPrimitive.Portal>
@@ -121,6 +266,8 @@ function DropdownMenuItem({
   className,
   inset,
   variant = "default",
+  closeOnClick = true,
+  onClick,
   ...props
 }: WithClassName<React.ComponentProps<typeof MenuPrimitive.Item>> & {
   inset?: boolean
@@ -131,6 +278,8 @@ function DropdownMenuItem({
       data-slot="dropdown-menu-item"
       data-inset={inset}
       data-variant={variant}
+      closeOnClick={closeOnClick}
+      onClick={closeOnClick ? blinkOnPick(onClick) : onClick}
       className={cn(menuItemClassName, className)}
       {...props}
     />
@@ -145,6 +294,7 @@ function DropdownMenuLinkItem({
   className,
   inset,
   closeOnClick = true,
+  onClick,
   ...props
 }: WithClassName<React.ComponentProps<typeof MenuPrimitive.LinkItem>> & {
   inset?: boolean
@@ -155,6 +305,7 @@ function DropdownMenuLinkItem({
       data-inset={inset}
       data-variant="default"
       closeOnClick={closeOnClick}
+      onClick={closeOnClick ? blinkOnPick(onClick) : onClick}
       className={cn(menuItemClassName, className)}
       {...props}
     />
@@ -180,12 +331,14 @@ function DropdownMenuCheckboxItem({
   className,
   children,
   closeOnClick = false,
+  onClick,
   ...props
 }: WithClassName<React.ComponentProps<typeof MenuPrimitive.CheckboxItem>>) {
   return (
     <MenuPrimitive.CheckboxItem
       data-slot="dropdown-menu-checkbox-item"
       closeOnClick={closeOnClick}
+      onClick={closeOnClick ? blinkOnPick(onClick) : onClick}
       className={cn("group/dropdown-menu-checkbox-item", menuRow, "ps-8", className)}
       {...props}
     >
@@ -284,6 +437,7 @@ function DropdownMenuRadioItem({
   children,
   value,
   closeOnClick = false,
+  onClick,
   ...props
 }: WithClassName<React.ComponentProps<typeof MenuPrimitive.RadioItem>>) {
   return (
@@ -291,6 +445,7 @@ function DropdownMenuRadioItem({
       data-slot="dropdown-menu-radio-item"
       value={value}
       closeOnClick={closeOnClick}
+      onClick={closeOnClick ? blinkOnPick(onClick) : onClick}
       className={cn(menuRow, "group/dropdown-menu-radio-item ps-8", className)}
       {...props}
     >
@@ -459,6 +614,7 @@ function DropdownMenuSubTrigger({
   className,
   inset,
   children,
+  onMouseDown,
   onPointerMove,
   onPointerLeave,
   ...props
@@ -477,6 +633,11 @@ function DropdownMenuSubTrigger({
         "data-inset:ps-8 data-popup-open:bg-secondary [&_svg:not([class*='text-'])]:text-muted-foreground",
         className
       )}
+      onMouseDown={(event) => {
+        // Base UI opens a submenu on mousedown; a secondary click only brings up the context menu.
+        if (isSecondaryClick(event)) event.preventBaseUIHandler()
+        onMouseDown?.(event)
+      }}
       onPointerMove={(event) => {
         onPointerMove?.(event)
         safeArea.onPointerMove(event)

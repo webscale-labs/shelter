@@ -20,6 +20,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Separator } from "@/components/ui/separator";
+import { forgetShapes } from "@/components/ui/skeleton";
 
 import { siteLinks } from "./links";
 import { MenuSheetRow, MenuSheetSection } from "./menu-sheet";
@@ -65,11 +66,16 @@ function useSignOut() {
 
 /**
  * Holds the one sign-out form of a shell. The menus that submit it unmount when they close, so
- * the form lives here, outside them, and they call its `submit`.
+ * the form lives here, outside them, and they call its `submit`. Signing out also clears the
+ * skeleton shapes Skullet keeps in localStorage, so the next person on this device doesn't see
+ * the outline of this account's pages.
  */
 export function AccountProvider({ children }: { children: React.ReactNode }) {
   const form = useForm(signOut);
-  const submit = React.useCallback(() => void form.submit(), [form]);
+  const submit = React.useCallback(() => {
+    forgetShapes();
+    void form.submit();
+  }, [form]);
 
   return (
     <SignOutContext value={submit}>

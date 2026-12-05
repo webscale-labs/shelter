@@ -61,7 +61,7 @@ function ResizableHandle({
         "transition-(--theme-color-properties) duration-base ease-out motion-reduce:transition-none",
         "data-[separator=hover]:bg-accent/50 data-[separator=hover]:text-accent",
         "data-[separator=active]:bg-accent data-[separator=active]:text-accent",
-        "focus-visible:bg-accent focus-visible:text-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+        "focus-visible:bg-accent focus-visible:text-accent focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
         "aria-disabled:cursor-default aria-disabled:opacity-50",
         className
       )}

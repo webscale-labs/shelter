@@ -8,7 +8,7 @@ import { cva, type VariantProps } from "class-variance-authority"
 import { useAnimate, useReducedMotion } from "motion/react"
 
 import { AnimatedNumber } from "@/components/ui/animated-number"
-import { cn, duration } from "@/lib/utils"
+import { cn, duration, followPress } from "@/lib/utils"
 
 const upvoteVariants = cva(
   [
@@ -16,7 +16,7 @@ const upvoteVariants = cva(
     "border-border bg-background text-foreground hover:bg-secondary",
     "focus-ring outline-transparent focus-visible:outline-ring",
     "transition-[var(--theme-color-properties),outline-width,outline-offset,scale] duration-base ease-out",
-    "active:scale-[0.985]",
+    "active:not-data-press-off:scale-[0.985] press-hit-[0.985]",
     "data-pressed:not-disabled:border-primary data-pressed:not-disabled:bg-primary data-pressed:not-disabled:text-primary-foreground",
     "data-pressed:not-disabled:hover:border-primary-hover data-pressed:not-disabled:hover:bg-primary-hover",
     "data-pressed:focus-visible:outline-ring-primary",
@@ -49,6 +49,7 @@ function Upvote({
   pressed: pressedProp,
   defaultPressed = false,
   onPressedChange,
+  onPointerDown,
   ...props
 }: Omit<TogglePrimitive.Props, "children" | "className"> &
   VariantProps<typeof upvoteVariants> & {
@@ -79,6 +80,10 @@ function Upvote({
       data-size={size ?? "default"}
       pressed={pressed}
       onPressedChange={handlePressedChange}
+      onPointerDown={(event) => {
+        onPointerDown?.(event)
+        followPress(event)
+      }}
       className={cn(upvoteVariants({ size, className }))}
       {...props}
     >

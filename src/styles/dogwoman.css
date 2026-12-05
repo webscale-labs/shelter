@@ -148,10 +148,19 @@
   --duration-indeterminate: 1.4s; /* one pass of an indeterminate progress segment */
   --duration-status-pulse: 1.8s; /* one ring of a live status dot */
   --duration-flash: 700ms; /* tint fading out on copied text and touched file rows */
+  --duration-blink: 200ms; /* a picked menu row blinks off and back on before its menu closes */
   --delay-reveal: 150ms; /* hover intent before a short change ID widens to its full length */
   --duration-bump: 240ms; /* one pulse of a dialog that refuses to close */
   --delay-toast-icon: 200ms; /* lets a toast slide most of the way in before its icon animates */
   --duration-gesture: 420ms; /* one hop, tilt, or shake of a status icon */
+
+  /*
+   * Skeletons (Skullet, skeleton.tsx): sand bars with a darker sand shimmer, rounded like
+   * controls. Both colours follow the theme, so dark mode needs nothing of its own.
+   */
+  --skullet-base: var(--secondary);
+  --skullet-highlight: var(--secondary-hover);
+  --skullet-radius: var(--radius-sm);
 
   /*
    * Charts. Series alternate plum and persimmon as they lighten, so neighbours stay apart.
@@ -838,6 +847,24 @@
   &[data-popup-open] {
     outline-width: 2px;
     outline-offset: -2px;
+  }
+}
+
+/*
+ * Keeps a press clicking at the edge of a control that shrinks while held. While pressed, an
+ * invisible `::after` covers the unscaled box, so a release near the edge still lands on the
+ * control. The value is the press scale: `press-hit-[0.985]` beside `scale-[0.985]`, under the
+ * same conditions. The insets resolve against the width and the height, so the cover is exact at
+ * any size; the `1px` allows for a border. The scale makes the control the containing block, so
+ * it needs no `relative`. HoldButton's fill keeps `::before`.
+ */
+@utility press-hit-* {
+  --press-hit-scale: --value([number]);
+
+  &:active:not([data-press-off])::after {
+    content: "";
+    position: absolute;
+    inset: calc((50% + 1px) * (1 - 1 / var(--press-hit-scale)) - 1px);
   }
 }
 

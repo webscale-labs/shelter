@@ -7,17 +7,38 @@ import { ChangeId } from "@/components/ui/change-id";
 import { DiffView } from "@/components/ui/diff-view";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
+import { SkeletonSuspense } from "@/components/ui/skeleton";
 import { toConflictFile } from "@/lib/conflicts";
 import { commitRev, projectHref } from "@/lib/project-route";
 
 const PAGE_ROWS = 50;
+
+/* A full page of placeholder commits, measured into the list's skeleton while the log loads. */
+const SAMPLE_AUTHOR = { name: "Xxxxx Xxxxxx", email: "", timestamp: "2026-01-01T00:00:00Z", tzOffsetMinutes: 0 };
+const SAMPLE_PAGE: Pick<LogPage, "revset" | "commits" | "more"> = {
+  revset: "",
+  more: true,
+  commits: Array.from({ length: PAGE_ROWS }, (_, i) => ({
+    commitId: i.toString(16).padStart(40, "0"),
+    commitPrefixLen: 8,
+    changeId: "x".repeat(32),
+    changePrefixLen: 4,
+    parents: [],
+    description: "Xxxxxx xxx xxxxxxxx xxxxx xx xxx xxxx",
+    author: SAMPLE_AUTHOR,
+    committer: SAMPLE_AUTHOR,
+    conflicted: false,
+    divergent: false,
+    signed: false,
+  })),
+};
 
 /**
  * The Commits section: `/{path}/-/commits` lists the commits of a revset (`?revset=`, every
  * visible commit by default) a page at a time (`?offset=`), and `/{path}/-/commits/{rev}` shows
  * one commit with its changes against its parents.
  */
-export async function ProjectCommits({
+export function ProjectCommits({
   path,
   segments,
   searchParams,
@@ -29,17 +50,45 @@ export async function ProjectCommits({
   if (segments.length > 0) return <CommitDiff path={path} rev={segments.join("/")} />;
   const revset = searchParams.get("revset") ?? "";
   const offset = Math.max(0, Number.parseInt(searchParams.get("offset") ?? "0", 10) || 0);
+  return (
+    <div className="flex min-w-0 flex-col gap-3">
+      <RevsetForm path={path} revset={revset} />
+      {/*
+       * A new boundary for each page of each revset, so moving to one shows a skeleton of a
+       * sample page at once, instead of keeping the old page up while the log loads.
+       */}
+      <SkeletonSuspense
+        key={`${path}\n${revset}\n${offset}`}
+        label="Loading commits"
+        skeleton={<CommitLog path={path} revset={revset} offset={offset} page={SAMPLE_PAGE} />}
+      >
+        <LoadedCommitLog path={path} revset={revset} offset={offset} />
+      </SkeletonSuspense>
+    </div>
+  );
+}
+
+async function LoadedCommitLog({ path, revset, offset }: { path: string; revset: string; offset: number }) {
   let page: LogPage;
   try {
     page = await projectLog(path, revset || null, offset, PAGE_ROWS);
   } catch (error) {
-    return (
-      <div className="flex flex-col gap-3">
-        <RevsetForm path={path} revset={revset} />
-        <Problem error={error} />
-      </div>
-    );
+    return <Problem error={error} />;
   }
+  return <CommitLog path={path} revset={revset} offset={offset} page={page} />;
+}
+
+function CommitLog({
+  path,
+  revset,
+  offset,
+  page,
+}: {
+  path: string;
+  revset: string;
+  offset: number;
+  page: Pick<LogPage, "revset" | "commits" | "more">;
+}) {
   const pageHref = (next: number) => {
     const search = new URLSearchParams();
     if (revset) search.set("revset", revset);
@@ -49,7 +98,6 @@ export async function ProjectCommits({
   };
   return (
     <div className="flex min-w-0 flex-col gap-3">
-      <RevsetForm path={path} revset={revset} />
       {page.commits.length === 0 ? (
         <Empty className="border border-dashed border-border bg-card">
           <EmptyHeader>

@@ -36,16 +36,20 @@ function widestDigit(element: HTMLElement) {
  * shrinks. Columns are keyed by place from the right, so a carry only rolls the digits it changes.
  * Digit columns are as wide as the font's widest digit, so the width holds steady even in fonts
  * without tabular figures and only changes with the digit count. Under reduced motion digits
- * crossfade in place.
+ * crossfade in place. With `still`, digits swap instantly and keep their steady slots, for values
+ * that follow the pointer, such as chart tooltips, where a roll would trail behind.
  */
 function AnimatedNumber({
   value,
   format = defaultFormat,
+  still = false,
   className,
   ...props
 }: Omit<React.ComponentProps<"span">, "children"> & {
   value: number
   format?: (value: number) => string
+  /** Swap digits instantly instead of rolling them. */
+  still?: boolean
 }) {
   const reduceMotion = useReducedMotion() ?? false
   const digitsRef = React.useRef<HTMLSpanElement>(null)
@@ -83,20 +87,24 @@ function AnimatedNumber({
             className="relative inline-flex justify-center"
             style={char >= "0" && char <= "9" && digitWidth ? { minWidth: `${digitWidth}em` } : undefined}
           >
-            <AnimatePresence mode="popLayout" initial={false} custom={rollState}>
-              <motion.span
-                key={char}
-                custom={rollState}
-                variants={roll}
-                initial="enter"
-                animate="center"
-                exit="exit"
-                transition={rollTransition}
-                className="inline-block whitespace-pre"
-              >
-                {char}
-              </motion.span>
-            </AnimatePresence>
+            {still ? (
+              <span className="inline-block whitespace-pre">{char}</span>
+            ) : (
+              <AnimatePresence mode="popLayout" initial={false} custom={rollState}>
+                <motion.span
+                  key={char}
+                  custom={rollState}
+                  variants={roll}
+                  initial="enter"
+                  animate="center"
+                  exit="exit"
+                  transition={rollTransition}
+                  className="inline-block whitespace-pre"
+                >
+                  {char}
+                </motion.span>
+              </AnimatePresence>
+            )}
           </span>
         ))}
       </span>

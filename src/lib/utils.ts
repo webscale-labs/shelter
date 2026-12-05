@@ -1,3 +1,4 @@
+import type { PointerEvent as ReactPointerEvent } from "react"
 import { createCn } from "cn/config"
 
 /*
@@ -21,7 +22,7 @@ export const cn = createCn({
   },
 })
 
-type DurationToken = "fast" | "base" | "slow" | "slower" | "hold" | "bump" | "flash"
+type DurationToken = "fast" | "base" | "slow" | "slower" | "hold" | "bump" | "flash" | "blink"
 
 const DEFAULT_DURATIONS: Record<DurationToken, number> = {
   fast: 100,
@@ -31,6 +32,7 @@ const DEFAULT_DURATIONS: Record<DurationToken, number> = {
   hold: 1000,
   bump: 240,
   flash: 700,
+  blink: 200,
 }
 
 /**
@@ -49,4 +51,55 @@ export function durationMs(token: DurationToken): number {
 /** `durationMs` in seconds, the unit `motion` takes. */
 export function duration(token: DurationToken): number {
   return durationMs(token) / 1000
+}
+
+/*
+ * Whether a point lies inside an element's box at rest. The box keeps its layout size around its
+ * on-screen center, so a press scale can't move the edge under a resting pointer.
+ */
+export function isOverAtRest(element: HTMLElement, x: number, y: number): boolean {
+  const box = element.getBoundingClientRect()
+  const centerX = box.left + box.width / 2
+  const centerY = box.top + box.height / 2
+  return Math.abs(x - centerX) <= element.offsetWidth / 2 && Math.abs(y - centerY) <= element.offsetHeight / 2
+}
+
+/*
+ * Whether a press is a secondary click: the right button, or Control with the primary button on
+ * macOS, where that gesture opens the context menu. Controls that act on press skip these, so a
+ * secondary click only brings up the context menu.
+ */
+export function isSecondaryClick(event: { button: number; ctrlKey: boolean }): boolean {
+  if (event.button === 2) return true
+  return event.button === 0 && event.ctrlKey && typeof navigator !== "undefined" && /^(Mac|iP)/.test(navigator.platform)
+}
+
+/*
+ * Keeps a pressed control's look honest while the pointer wanders. A press clicks only if it ends
+ * over the control, but `:active` holds while the pointer is off it. Call this from `onPointerDown`:
+ * until that pointer comes up, the control carries `data-press-off` whenever the pointer is outside
+ * it, so press styles written `active:not-data-press-off:` let go there and come back with the
+ * pointer. It checks coordinates rather than `pointerleave`, because a touch stays captured by the
+ * element it started on and never leaves it. Keyboard presses and secondary clicks never set it.
+ */
+export function followPress(event: ReactPointerEvent<HTMLElement>) {
+  if (event.button !== 0 || !event.isPrimary || isSecondaryClick(event)) return
+  const control = event.currentTarget
+  const { pointerId } = event
+  const doc = control.ownerDocument
+
+  const onMove = (move: PointerEvent) => {
+    if (move.pointerId !== pointerId) return
+    control.toggleAttribute("data-press-off", !isOverAtRest(control, move.clientX, move.clientY))
+  }
+  const onEnd = (end: PointerEvent) => {
+    if (end.pointerId !== pointerId) return
+    control.removeAttribute("data-press-off")
+    doc.removeEventListener("pointermove", onMove, true)
+    doc.removeEventListener("pointerup", onEnd, true)
+    doc.removeEventListener("pointercancel", onEnd, true)
+  }
+  doc.addEventListener("pointermove", onMove, true)
+  doc.addEventListener("pointerup", onEnd, true)
+  doc.addEventListener("pointercancel", onEnd, true)
 }

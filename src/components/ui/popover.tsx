@@ -34,7 +34,7 @@ function PopoverContent({
     <PopoverPrimitive.Portal>
       <PopoverPrimitive.Positioner
         data-slot="popover-positioner"
-        className="z-50"
+        className="z-50 data-anchor-hidden:pointer-events-none data-anchor-hidden:opacity-0"
         side={side}
         align={align}
         sideOffset={sideOffset}
@@ -45,7 +45,7 @@ function PopoverContent({
         <PopoverPrimitive.Popup
           data-slot="popover-content"
           className={cn(
-            "flex w-72 flex-col gap-3 rounded-md border bg-popover p-3 text-label text-popover-foreground shadow-floating outline-hidden",
+            "flex w-72 max-w-(--available-width) max-h-(--available-height) flex-col gap-3 overflow-y-auto rounded-md border bg-popover p-3 text-label text-popover-foreground shadow-floating outline-hidden",
             "origin-(--transform-origin)",
             "transition-[opacity,scale,translate,var(--theme-color-properties)] duration-base ease-out",
             "data-starting-style:scale-[0.97] data-starting-style:opacity-0",

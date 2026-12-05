@@ -45,6 +45,7 @@
     "react-server-dom-webpack": "19.2.8",
     "react-use-measure": "^2.1.7",
     "shiki": "4.5.0",
+    "skullet": "0.0.3",
     "sonner": "^2.0.8",
     "vite": "8.1.3"
   },

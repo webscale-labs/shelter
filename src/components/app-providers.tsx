@@ -2,15 +2,17 @@
 
 import type { ReactNode } from "react";
 
+import { SkulletProvider } from "@/components/ui/skeleton";
 import { Toaster } from "@/components/ui/sonner";
 import { ThemeProvider } from "@/components/ui/theme-switcher";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
+/* `SkulletProvider` sends the script that measures server-rendered skeletons once per page. */
 export function AppProviders({ children }: { children: ReactNode }) {
   return (
     <ThemeProvider>
       <TooltipProvider>
-        {children}
+        <SkulletProvider>{children}</SkulletProvider>
         <Toaster />
       </TooltipProvider>
     </ThemeProvider>

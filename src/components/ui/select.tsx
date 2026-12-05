@@ -3,11 +3,12 @@
 import * as React from "react"
 import { Select as SelectPrimitive } from "@base-ui/react/select"
 import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon"
+import ArrowUp01Icon from "@hugeicons/core-free-icons/ArrowUp01Icon"
 import { HugeiconsIcon } from "@hugeicons/react"
 
-import { Highlight } from "@/components/ui/highlight"
+import { blinkOnPick, Highlight } from "@/components/ui/highlight"
 import { naturalWidth, textStyleOf, useFontsVersion } from "@/lib/text-layout"
-import { cn } from "@/lib/utils"
+import { cn, isSecondaryClick } from "@/lib/utils"
 
 /* Wrappers take plain class strings so they compose with `cn`. */
 type WithClassName<T> = Omit<T, "className"> & { className?: string }
@@ -106,9 +107,40 @@ function SelectValue({ ...props }: React.ComponentProps<typeof SelectPrimitive.V
 }
 
 /*
+ * WebKit at a fractional device pixel ratio (Safari page zoom, Tern panes) reports `offsetWidth`
+ * and `offsetHeight` snapped away from the layout size: 33 for a 31.99px trigger. Floating UI
+ * reads that mismatch as a CSS scale (32/33), and Base UI's item-aligned select divides every
+ * rect by it, which opened the list about 3% of the trigger's page offset too low (14px at
+ * 495px). The trigger and positioner report their rounded layout size instead, which is what
+ * the offset sizes are in other engines.
+ */
+const roundedOffsetSize = new WeakSet<HTMLElement>()
+
+function roundOffsetSize(element: HTMLElement | null) {
+  if (!element || roundedOffsetSize.has(element)) return
+  roundedOffsetSize.add(element)
+  for (const [property, dimension] of [
+    ["offsetWidth", "width"],
+    ["offsetHeight", "height"],
+  ] as const) {
+    const native = Object.getOwnPropertyDescriptor(HTMLElement.prototype, property)?.get
+    if (!native) continue
+    Object.defineProperty(element, property, {
+      configurable: true,
+      get() {
+        /* Border-box size, as every element here is `box-sizing: border-box`. */
+        const size = parseFloat(getComputedStyle(element)[dimension])
+        return Number.isFinite(size) ? Math.round(size) : native.call(element)
+      },
+    })
+  }
+}
+
+/*
  * `fit="widest"` sizes the trigger to its widest text label from the root's `items`, or the
  * placeholder, so picking an option never resizes it. The container's width still caps it;
  * below that the value truncates. Multiple selection joins labels and can still truncate.
+ * A secondary click (right button, or Control-click on macOS) leaves the popup closed.
  */
 function SelectTrigger({
   className,
@@ -116,6 +148,7 @@ function SelectTrigger({
   fit,
   style,
   children,
+  onMouseDown,
   ...props
 }: WithClassName<React.ComponentProps<typeof SelectPrimitive.Trigger>> & {
   size?: "sm" | "default"
@@ -155,6 +188,10 @@ function SelectTrigger({
     setFitWidth(Math.ceil(widest + chrome))
   }, [texts, size, className, fontsVersion])
 
+  React.useLayoutEffect(() => {
+    roundOffsetSize(iconRef.current?.parentElement ?? null)
+  })
+
   return (
     <SelectPrimitive.Trigger
       data-slot="select-trigger"
@@ -178,6 +215,10 @@ function SelectTrigger({
           ? style
           : (state) => ({ ...(typeof style === "function" ? style(state) : style), width: fitWidth })
       }
+      onMouseDown={(event) => {
+        if (isSecondaryClick(event)) event.preventBaseUIHandler()
+        onMouseDown?.(event)
+      }}
       {...props}
     >
       {children}
@@ -193,14 +234,36 @@ function SelectTrigger({
 }
 
 /*
- * `position="popper"` opens the list below the trigger; `"item-aligned"` lays it over the
- * trigger so the selected item sits on the value. Side and align apply to popper mode and
- * to the fallback when item alignment lacks room.
+ * An arrow over the list's end while more rows lie that way. Hovering it scrolls a row
+ * at a time. Base UI hides it for touch, where the list scrolls by swiping.
+ */
+function SelectScrollArrow({ direction }: { direction: "up" | "down" }) {
+  const Arrow = direction === "up" ? SelectPrimitive.ScrollUpArrow : SelectPrimitive.ScrollDownArrow
+  return (
+    <Arrow
+      data-slot={`select-scroll-${direction}-arrow`}
+      className={cn(
+        "inset-x-0 z-10 flex h-5 cursor-default items-center justify-center bg-popover text-muted-foreground",
+        direction === "up" ? "top-0" : "bottom-0",
+        "transition-opacity duration-fast ease-out data-starting-style:opacity-0 data-ending-style:opacity-0"
+      )}
+    >
+      <HugeiconsIcon icon={direction === "up" ? ArrowUp01Icon : ArrowDown01Icon} strokeWidth={2} className="size-3.5" />
+    </Arrow>
+  )
+}
+
+/*
+ * The default `position="item-aligned"` lays the list over the trigger with the selected
+ * item, or the first one, on the value, as a native select does. Base UI falls back to
+ * popper placement near a viewport edge, when the list would be too short, and for touch.
+ * `position="popper"` always opens the list beside the trigger. Side and align apply to
+ * popper placement, including the fallback.
  */
 function SelectContent({
   className,
   children,
-  position = "popper",
+  position = "item-aligned",
   side,
   sideOffset = 4,
   align = "start",
@@ -216,8 +279,16 @@ function SelectContent({
   }) {
   return (
     <SelectPrimitive.Portal>
+      {/*
+       * The positioner caps popper placement to the available height. Item alignment (side
+       * `none`) sets its own height, which a popup `max-h-*` still caps, leaving the positioner
+       * taller than the popup. Only the open popup takes the pointer, so a press below a capped
+       * popup reaches the page and dismisses it. Hidden while the trigger is scrolled out of
+       * view; opacity keeps focus inside the list.
+       */}
       <SelectPrimitive.Positioner
-        className="z-50 outline-hidden"
+        ref={roundOffsetSize}
+        className="pointer-events-none z-50 flex flex-col outline-hidden not-data-[side=none]:max-h-(--available-height) data-anchor-hidden:opacity-0"
         alignItemWithTrigger={position === "item-aligned"}
         side={side}
         sideOffset={sideOffset}
@@ -228,9 +299,13 @@ function SelectContent({
         <SelectPrimitive.Popup
           data-slot="select-content"
           className={cn(
-            "flex max-h-(--available-height) min-w-[max(8rem,var(--anchor-width))] flex-col overflow-hidden origin-(--transform-origin)",
+            "relative flex min-h-0 min-w-[max(8rem,var(--anchor-width))] flex-col overflow-hidden origin-(--transform-origin)",
+            "[:not([data-anchor-hidden])>&]:data-open:pointer-events-auto",
             "rounded-md border border-border bg-popover font-sans text-label text-popover-foreground shadow-floating outline-hidden",
-            /* Grows in from 4px toward the trigger; closing fades and shrinks back. */
+            /*
+             * Grows from the selected row when item-aligned; in popper placement it also slides in
+             * from 4px toward the trigger. Closing fades and shrinks back.
+             */
             "transition-[opacity,scale,translate,var(--theme-color-properties)] duration-base ease-out data-ending-style:duration-fast",
             "data-starting-style:scale-[0.97] data-starting-style:opacity-0",
             "data-ending-style:scale-[0.97] data-ending-style:opacity-0",
@@ -242,6 +317,7 @@ function SelectContent({
           )}
           {...props}
         >
+          <SelectScrollArrow direction="up" />
           {/* The list scrolls inside the surface, so the edge fade leaves its border and shadow whole. */}
           <SelectPrimitive.List
             data-slot="select-list"
@@ -250,6 +326,7 @@ function SelectContent({
             {children}
             <Highlight itemSelector="[role=option]" activeSelector="[data-highlighted]" />
           </SelectPrimitive.List>
+          <SelectScrollArrow direction="down" />
         </SelectPrimitive.Popup>
       </SelectPrimitive.Positioner>
     </SelectPrimitive.Portal>
@@ -270,14 +347,17 @@ function SelectLabel({
   )
 }
 
+/* A pick in a single select blinks its row before the popup closes, as menu picks do. */
 function SelectItem({
   className,
   children,
+  onClick,
   ...props
 }: WithClassName<React.ComponentProps<typeof SelectPrimitive.Item>>) {
   return (
     <SelectPrimitive.Item
       data-slot="select-item"
+      onClick={blinkOnPick(onClick, (item) => !item.closest("[aria-multiselectable=true]"))}
       className={cn(
         "group/select-item relative flex h-7 w-full cursor-default items-center gap-2 rounded-sm ps-2 pe-8 text-label outline-none select-none",
         "data-disabled:pointer-events-none data-disabled:text-disabled-foreground",

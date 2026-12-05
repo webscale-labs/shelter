@@ -3,7 +3,7 @@
 import * as React from "react"
 
 import { Button } from "@/components/ui/button"
-import { cn, durationMs } from "@/lib/utils"
+import { cn, durationMs, isOverAtRest, isSecondaryClick } from "@/lib/utils"
 
 type HoldPhase = "idle" | "holding" | "released" | "confirmed"
 
@@ -43,6 +43,7 @@ function HoldButton({
   "aria-describedby": describedBy,
   onPointerDown,
   onPointerUp,
+  onPointerMove,
   onPointerLeave,
   onPointerCancel,
   onKeyDown,
@@ -102,11 +103,19 @@ function HoldButton({
       }
       onPointerDown={(event) => {
         onPointerDown?.(event)
-        if (event.button === 0 && event.isPrimary) start()
+        if (event.button === 0 && event.isPrimary && !isSecondaryClick(event)) start()
       }}
       onPointerUp={(event) => {
         onPointerUp?.(event)
         release()
+      }}
+      onPointerMove={(event) => {
+        onPointerMove?.(event)
+        /*
+         * Sliding off cancels the hold for good. Coordinates catch it on touch too, where the
+         * finger stays captured by the button and `pointerleave` waits for the lift.
+         */
+        if (!isOverAtRest(event.currentTarget, event.clientX, event.clientY)) release()
       }}
       onPointerLeave={(event) => {
         onPointerLeave?.(event)

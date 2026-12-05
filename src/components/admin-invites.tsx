@@ -1,11 +1,12 @@
 "use client";
 
-import { FormErrors, useField, useForm } from "@treatjs/vite/forms";
+import { FieldErrors, FormErrors, useField, useForm } from "@treatjs/vite/forms";
 import { createInvite, revokeInvite, type ServerInviteSummary } from "$/auth";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Field, FieldError } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 
 function RevokeInviteButton({ inviteId }: { readonly inviteId: string }) {
@@ -95,12 +96,28 @@ export function AdminInvites({
           <CardContent className="p-0">
             <form {...form.props} className="flex flex-col gap-2.5">
               {form.hidden}
-              <Input
-                {...loginField.input({
-                  type: "text",
-                  placeholder: "GitHub username (e.g. octocat)",
-                })}
-              />
+              <Field>
+                <Input
+                  {...loginField.input({
+                    type: "text",
+                    placeholder: "GitHub username (e.g. octocat)",
+                  })}
+                />
+                {/* treat's list carries the `${id}-errors` ID that the input's aria-describedby names.
+                    FieldError keeps the last list while it collapses; each view holds its own issues. */}
+                <FieldError>
+                  {loginField.issues.length > 0 && (
+                    <FieldErrors
+                      field={loginField}
+                      className={
+                        loginField.issues.length > 1
+                          ? "flex list-disc flex-col gap-0.5 ps-4"
+                          : undefined
+                      }
+                    />
+                  )}
+                </FieldError>
+              </Field>
               <FormErrors form={form} />
               <Button type="submit" variant="primary" className="w-full">
                 Approve &amp; invite

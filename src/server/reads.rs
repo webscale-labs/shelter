@@ -1084,6 +1084,19 @@ const RPC_CODES: [(&str, treat::ErrorCode); 22] = [
     ),
 ];
 
+/// Development only: `SHELTER_DEV_READ_DELAY_MS` holds back the reads of the Overview, Files,
+/// Commits, and Flake sections by that many milliseconds, so their loading states can be seen on
+/// a fast machine. Release builds ignore it.
+async fn dev_read_delay() {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("SHELTER_DEV_READ_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+}
+
 /// The bookmarks and tags of the project at `path`.
 #[treat::rpc]
 pub async fn project_refs(
@@ -1120,6 +1133,7 @@ pub async fn project_log(
     offset: Option<i64>,
     limit: Option<i64>,
 ) -> treat::Result<LogPage> {
+    dev_read_delay().await;
     async {
         let offset = count(offset, "offset")?.unwrap_or(0);
         let limit = count(limit, "limit")?;
@@ -1159,6 +1173,7 @@ pub async fn browse_files(
     rev: Option<String>,
     file: String,
 ) -> treat::Result<PathView> {
+    dev_read_delay().await;
     async { browse(state, &project_path(&path)?, rev.as_deref(), &file).await }
         .await
         .map_err(rpc_error)
@@ -1171,6 +1186,7 @@ pub async fn project_readme(
     _signed_in: treat::extract::Extract<SignedIn>,
     path: String,
 ) -> treat::Result<Option<ReadmeView>> {
+    dev_read_delay().await;
     async { readme(state, &project_path(&path)?).await }
         .await
         .map_err(rpc_error)
@@ -1244,6 +1260,7 @@ pub async fn flake_info(
     path: String,
     rev: Option<String>,
 ) -> treat::Result<Option<FlakeView>> {
+    dev_read_delay().await;
     async { flake(state, &project_path(&path)?, rev.as_deref()).await }
         .await
         .map_err(rpc_error)

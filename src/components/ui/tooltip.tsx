@@ -77,25 +77,48 @@ function TooltipProvider({ delay = 400, timeout = 600, ...props }: React.Compone
 /*
  * Joins the nearest TooltipProvider so skip-delay works across siblings; brings its own otherwise.
  * Open state is mirrored here so the content knows when it opens, including a reopen mid-exit.
+ *
+ * Escape closes an open tooltip before anything else hears it. Base UI's own Escape listener
+ * sits on the document, after an enclosing dialog's, and a hover-opened tooltip isn't that
+ * dialog's child, so the dialog would close first and take the tooltip with it.
  */
 function Tooltip({
   open: openProp,
   defaultOpen = false,
   onOpenChange,
   disableHoverablePopup = true,
+  actionsRef: actionsRefProp,
   ...props
 }: React.ComponentProps<typeof TooltipPrimitive.Root>) {
   const group = React.useContext(TooltipGroupContext)
   const [uncontrolledOpen, setUncontrolledOpen] = React.useState(defaultOpen)
   const open = openProp ?? uncontrolledOpen
+  const ownActionsRef = React.useRef<TooltipPrimitive.Root.Actions | null>(null)
+  const actionsRef = actionsRefProp ?? ownActionsRef
+  const canceledRef = React.useRef(false)
+  // A tooltip held open by `open` with nothing to close it lets Escape through.
+  const listening = open && !props.disabled && (openProp === undefined || onOpenChange !== undefined)
 
   const handleOpenChange = React.useCallback(
     (next: boolean, eventDetails: TooltipPrimitive.Root.ChangeEventDetails) => {
       onOpenChange?.(next, eventDetails)
+      canceledRef.current = eventDetails.isCanceled
       if (!eventDetails.isCanceled) setUncontrolledOpen(next)
     },
     [onOpenChange]
   )
+
+  React.useEffect(() => {
+    if (!listening) return
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return
+      canceledRef.current = false
+      actionsRef.current?.close()
+      if (!canceledRef.current) event.stopPropagation()
+    }
+    window.addEventListener("keydown", closeOnEscape, true)
+    return () => window.removeEventListener("keydown", closeOnEscape, true)
+  }, [listening, actionsRef])
 
   const root = (
     <TooltipOpenContext value={open}>
@@ -103,6 +126,7 @@ function Tooltip({
         open={open}
         onOpenChange={handleOpenChange}
         disableHoverablePopup={disableHoverablePopup}
+        actionsRef={actionsRef}
         {...props}
       />
     </TooltipOpenContext>
@@ -397,7 +421,7 @@ function TooltipContent({
     <TooltipPrimitive.Portal>
       <TooltipPrimitive.Positioner
         data-slot="tooltip-positioner"
-        className="z-50"
+        className="z-50 data-anchor-hidden:pointer-events-none data-anchor-hidden:opacity-0"
         side={side}
         align={align}
         sideOffset={offset}
@@ -407,7 +431,8 @@ function TooltipContent({
           ref={popupRef}
           data-slot="tooltip-content"
           className={cn(
-            "w-fit max-w-xs rounded-sm bg-primary px-2 py-1 text-caption text-balance text-primary-foreground shadow-floating",
+            // The available width is unset until the first placement, so the first fit uses the full cap.
+            "w-fit max-w-[min(var(--container-xs),var(--available-width,var(--container-xs)))] rounded-sm bg-primary px-2 py-1 text-caption text-balance text-primary-foreground shadow-floating",
             "origin-(--transform-origin)",
             "transition-[opacity,scale,translate,var(--theme-color-properties)] duration-base ease-out data-ending-style:duration-fast",
             "not-data-travel:data-starting-style:scale-[0.97] not-data-travel:data-starting-style:opacity-0",

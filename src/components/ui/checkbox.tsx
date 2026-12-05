@@ -2,7 +2,7 @@
 
 import { Checkbox as CheckboxPrimitive } from "@base-ui/react/checkbox"
 
-import { cn } from "@/lib/utils"
+import { cn, followPress } from "@/lib/utils"
 
 /*
  * Each mark is one stroke normalised to `pathLength="1"`, so the dash offset draws it.
@@ -13,19 +13,24 @@ const markClassName =
 
 function Checkbox({
   className,
+  onPointerDown,
   ...props
 }: Omit<CheckboxPrimitive.Root.Props, "className"> & { className?: string }) {
   return (
     <CheckboxPrimitive.Root
       data-slot="checkbox"
+      onPointerDown={(event) => {
+        onPointerDown?.(event)
+        followPress(event)
+      }}
       className={cn(
         "peer group/checkbox inline-flex size-4 shrink-0 items-center justify-center rounded-sm border border-input bg-background text-primary-foreground",
         "focus-ring outline-transparent focus-visible:outline-ring",
-        "transition-[var(--theme-color-properties),outline-width,outline-offset,scale] duration-base ease-out active:scale-90",
+        "transition-[var(--theme-color-properties),outline-width,outline-offset,scale] duration-base ease-out active:not-data-press-off:not-data-disabled:scale-90 not-data-disabled:press-hit-[0.9]",
         "data-checked:not-data-disabled:border-primary data-checked:not-data-disabled:bg-primary data-checked:focus-visible:outline-ring-primary",
         "data-indeterminate:not-data-disabled:border-primary data-indeterminate:not-data-disabled:bg-primary data-indeterminate:focus-visible:outline-ring-primary",
         "aria-invalid:outline-destructive",
-        "data-disabled:cursor-not-allowed data-disabled:border-disabled data-disabled:bg-disabled data-disabled:text-disabled-foreground data-disabled:active:scale-100",
+        "data-disabled:cursor-not-allowed data-disabled:border-disabled data-disabled:bg-disabled data-disabled:text-disabled-foreground",
         className
       )}
       {...props}

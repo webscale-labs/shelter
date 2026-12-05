@@ -85,8 +85,9 @@ const tabsIndicatorVariants = cva(
   {
     variants: {
       variant: {
-        // Straddles the bottom edge of the active tab, covering the list border.
-        line: "h-0.5 translate-y-[calc(var(--active-tab-top)_+_var(--active-tab-height)_-_1px)] bg-accent",
+        // Straddles the bottom edge of the active tab, covering the list border. Forced colours
+        // paint backgrounds as Canvas, so there it takes a system colour.
+        line: "h-0.5 translate-y-[calc(var(--active-tab-top)_+_var(--active-tab-height)_-_1px)] bg-accent forced-colors:bg-[Highlight]",
 
         // Sits under every trigger's label: the list isolates, the pill goes negative.
         segmented:
@@ -206,6 +207,8 @@ function TabsContent({ className, ...props }: WithClassName<TabsPrimitive.Panel.
       data-slot="tabs-content"
       className={cn(
         "flex-1 rounded-sm outline-2 outline-offset-2 outline-transparent focus-visible:outline-ring",
+        // Forced colours would paint the transparent ring, so it rests at no width there.
+        "forced-colors:not-focus-visible:outline-0",
         "transition-[opacity,translate,var(--theme-color-properties)] duration-slow ease-out",
 
         // The incoming panel arrives from the side of the newly picked tab. A first render rises 2px.

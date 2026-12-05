@@ -8,7 +8,7 @@ import { HugeiconsIcon } from "@hugeicons/react"
 
 import { Highlight } from "@/components/ui/highlight"
 import { MiddleTruncate } from "@/components/ui/middle-truncate"
-import { cn } from "@/lib/utils"
+import { cn, isSecondaryClick } from "@/lib/utils"
 
 type WithClassName<T> = Omit<T, "className"> & { className?: string }
 
@@ -56,8 +56,10 @@ function ComboboxInputGroup({
   )
 }
 
+/* A secondary click (right button, or Control-click on macOS) on the input or trigger leaves the popup closed. */
 function ComboboxInput({
   className,
+  onMouseDown,
   ...props
 }: WithClassName<React.ComponentProps<typeof ComboboxPrimitive.Input>>) {
   return (
@@ -72,6 +74,10 @@ function ComboboxInput({
         "[&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:appearance-none",
         className
       )}
+      onMouseDown={(event) => {
+        if (isSecondaryClick(event)) event.preventBaseUIHandler()
+        onMouseDown?.(event)
+      }}
       {...props}
     />
   )
@@ -88,6 +94,7 @@ const controlButton = [
 function ComboboxTrigger({
   className,
   children,
+  onMouseDown,
   ...props
 }: WithClassName<React.ComponentProps<typeof ComboboxPrimitive.Trigger>>) {
   return (
@@ -95,6 +102,10 @@ function ComboboxTrigger({
       data-slot="combobox-trigger"
       aria-label="Show options"
       className={cn("group/combobox-trigger", controlButton, className)}
+      onMouseDown={(event) => {
+        if (isSecondaryClick(event)) event.preventBaseUIHandler()
+        onMouseDown?.(event)
+      }}
       {...props}
     >
       {children ?? (
@@ -145,8 +156,9 @@ function ComboboxContent({
   >) {
   return (
     <ComboboxPrimitive.Portal>
+      {/* Hidden while the input scrolls out of view; opacity keeps focus where it is. */}
       <ComboboxPrimitive.Positioner
-        className="z-50 outline-hidden"
+        className="z-50 outline-hidden data-anchor-hidden:pointer-events-none data-anchor-hidden:opacity-0"
         side={side}
         sideOffset={sideOffset}
         align={align}

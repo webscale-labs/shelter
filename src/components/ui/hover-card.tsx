@@ -90,7 +90,7 @@ function HoverCardContent({
     <HoverCardPrimitive.Portal>
       <HoverCardPrimitive.Positioner
         data-slot="hover-card-positioner"
-        className="z-50"
+        className="z-50 data-anchor-hidden:pointer-events-none data-anchor-hidden:opacity-0"
         side={side}
         align={align}
         sideOffset={sideOffset}

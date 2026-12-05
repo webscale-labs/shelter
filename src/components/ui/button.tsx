@@ -6,24 +6,29 @@ import Loading03Icon from "@hugeicons/core-free-icons/Loading03Icon"
 import { HugeiconsIcon } from "@hugeicons/react"
 import { cva, type VariantProps } from "class-variance-authority"
 
-import { cn } from "@/lib/utils"
+import { cn, followPress } from "@/lib/utils"
 
 /* Fill variants flash green on success. `!` beats their hover fill. */
 const successFill =
   "data-[status=success]:border-success! data-[status=success]:bg-success! data-[status=success]:text-success-foreground!"
 
 /*
- * Text buttons shrink slightly while pressed. Icon buttons stay still, because a scale that
- * small only resamples the glyph and makes it wobble.
+ * Text buttons shrink slightly while pressed, and let go while the pointer is off them, where
+ * releasing won't click. Icon buttons stay still, because a scale that small only resamples the
+ * glyph and makes it wobble. A loading button doesn't press. While pressed, `press-hit` keeps the
+ * unscaled box clickable, so a release at the very edge still clicks.
  */
-const pressScale = "active:not-aria-[haspopup]:scale-[0.985]"
+const pressScale = [
+  "active:not-aria-[haspopup]:not-data-press-off:not-data-[status=loading]:scale-[0.985]",
+  "not-aria-[haspopup]:not-data-[status=loading]:press-hit-[0.985]",
+]
 
 const buttonVariants = cva(
   [
     "group/button inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-sm font-sans text-label select-none",
     "focus-ring outline-transparent",
     "transition-[var(--theme-color-properties),outline-width,outline-offset,scale] duration-base ease-out",
-    "data-[status=loading]:cursor-progress data-[status=loading]:active:scale-100",
+    "data-[status=loading]:cursor-progress",
     "data-[status=error]:animate-shake",
     "disabled:pointer-events-none aria-disabled:pointer-events-none",
     "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
@@ -171,6 +176,7 @@ function Button({
   render,
   children,
   onClick,
+  onPointerDown,
   ...props
 }: useRender.ComponentProps<"button"> &
   VariantProps<typeof buttonVariants> & {
@@ -189,6 +195,10 @@ function Button({
       "data-status": status,
       "aria-busy": loading || undefined,
       className: cn(buttonVariants({ variant, size, className })),
+      onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => {
+        onPointerDown?.(event)
+        followPress(event)
+      },
       // A loading button stays focusable but ignores clicks, including Enter and form submits.
       onClick: (event: React.MouseEvent<HTMLButtonElement>) => {
         if (loading) {

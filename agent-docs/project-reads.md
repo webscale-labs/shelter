@@ -135,6 +135,7 @@ One rule decides binary content for files, diffs, conflicts and flakes (`files::
   - Errors use one JSON body (`{ "code", "message" }`). The protocol's protobuf `Error` and its `protobuf_errors` layer cover only `/api/shelter/`.
   - Access: projects have no visibility setting, so every signed-in user (RPCs) and every API caller (REST: `ApiCaller`, a cookie session or a bearer token) may read every project; the guards are the whole check. Per-project read permissions will add one check shared by both surfaces when projects get visibility.
 - No RPC or REST endpoint takes `at_op`.
+- Development only: `SHELTER_DEV_READ_DELAY_MS=<ms>` in a debug build delays `project_log`, `browse_files`, `project_readme`, and `flake_info` by that much, to see the sections' loading states (the Commits list shows a Skullet skeleton). Release builds ignore it.
 
 ## Protocol prefix move
 

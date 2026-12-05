@@ -1,14 +1,15 @@
 "use client"
 
 import * as React from "react"
+import type { BaseUIEvent } from "@base-ui/react/types"
 
-import { cn } from "@/lib/utils"
+import { cn, durationMs } from "@/lib/utils"
 
 /*
  * Attributes that menu and list primitives toggle on their active item.
  * Base UI menus and selects set `data-highlighted`; cmdk sets `data-selected`.
  */
-const OBSERVED_ATTRIBUTES = ["data-highlighted", "data-selected", "aria-selected", "data-disabled"]
+const OBSERVED_ATTRIBUTES = ["data-highlighted", "data-selected", "aria-selected", "data-disabled", "data-picked"]
 
 /**
  * A hover box that glides between items instead of each item painting its own hover.
@@ -18,6 +19,8 @@ const OBSERVED_ATTRIBUTES = ["data-highlighted", "data-selected", "aria-selected
  *
  * - `activeSelector` follows an item the primitive marks, such as `[data-highlighted]`
  *   in Base UI menus or `[data-selected=true]` in cmdk. Keyboard moves follow too.
+ *   An item marked `data-picked` holds the box until the mark goes, so a picked menu row
+ *   can blink in place while the pointer moves on.
  * - Without it, the box follows the pointer over `itemSelector` and keyboard focus.
  */
 function Highlight({
@@ -108,9 +111,11 @@ function Highlight({
     }
 
     if (activeSelector) {
-      const sync = () => setActive(container.querySelector<HTMLElement>(activeSelector))
+      const current = () =>
+        container.querySelector<HTMLElement>("[data-picked]") ?? container.querySelector<HTMLElement>(activeSelector)
+      const sync = () => setActive(current())
       const observer = new MutationObserver(() => {
-        const next = container.querySelector<HTMLElement>(activeSelector)
+        const next = current()
         if (next === active) place()
         else setActive(next)
       })
@@ -262,4 +267,76 @@ function Highlight({
   )
 }
 
-export { Highlight }
+/*
+ * A pick that closes its list blinks the row first, as macOS menus do: the box goes off and back
+ * on, then the list closes and the pick goes through. The blink confirms which row the click or
+ * Enter landed on before the pick changes anything else on screen.
+ *
+ * Wrap a Base UI item's `onClick` with it, inside a container that renders a Highlight. The first
+ * click is held back from Base UI and the item's own handlers. When the blink ends, a copy of that
+ * click is dispatched and goes through as usual, so `onClick`, link navigation, value changes and
+ * the close all come after the blink. Pass `closes` when only some picks close the list; the rest
+ * don't blink. The blink runs through the Web Animations API, which reduced motion leaves alone:
+ * it is a flash in place, not movement.
+ */
+const blinkKeyframes: Keyframe[] = [
+  { opacity: 1, easing: "step-end" },
+  { opacity: 0, easing: "step-end", offset: 1 / 3 },
+  { opacity: 1, offset: 2 / 3 },
+  { opacity: 1 },
+]
+
+const replayingPicks = new WeakSet<Element>()
+
+function blinkOnPick<T extends HTMLElement>(
+  onClick: ((event: BaseUIEvent<React.MouseEvent<T>>) => void) | undefined,
+  closes?: (item: T) => boolean
+) {
+  return (event: BaseUIEvent<React.MouseEvent<T>>) => {
+    const item = event.currentTarget
+    const container = item.closest(":has(> [data-slot=highlight])")
+    const box = container?.querySelector<HTMLElement>(":scope > [data-slot=highlight]")
+    if (replayingPicks.has(item) || !container || !box || (closes && !closes(item))) {
+      onClick?.(event)
+      return
+    }
+
+    event.preventBaseUIHandler()
+    event.preventDefault()
+    // One pick per list: clicks and Enter presses during the blink do nothing.
+    if (container.querySelector("[data-picked]")) return
+
+    /*
+     * The copy keeps the click's pointer type and count: Base UI reads them to tell a keyboard
+     * or press-drag-release pick from a plain click.
+     */
+    const { detail, button, shiftKey, ctrlKey, altKey, metaKey } = event.nativeEvent
+    const pointerType = event.nativeEvent instanceof PointerEvent ? event.nativeEvent.pointerType : ""
+    item.dataset.picked = ""
+    const replay = () => {
+      delete item.dataset.picked
+      if (!item.isConnected) return
+      const click = new PointerEvent("click", {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        detail,
+        button,
+        pointerType,
+        shiftKey,
+        ctrlKey,
+        altKey,
+        metaKey,
+      })
+      replayingPicks.add(item)
+      try {
+        item.dispatchEvent(click)
+      } finally {
+        replayingPicks.delete(item)
+      }
+    }
+    box.animate(blinkKeyframes, { duration: durationMs("blink") }).finished.then(replay, replay)
+  }
+}
+
+export { blinkOnPick, Highlight }

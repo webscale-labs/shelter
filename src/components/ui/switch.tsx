@@ -18,6 +18,9 @@ function Switch({
         "transition-[var(--theme-color-properties),outline-width,outline-offset] duration-base ease-out",
         "aria-invalid:outline-destructive",
         "data-disabled:cursor-not-allowed data-disabled:bg-disabled data-disabled:data-checked:bg-disabled-foreground",
+        // Forced colours paint backgrounds as Canvas, so the track gets a border and the thumb a system colour.
+        "forced-colors:border forced-colors:border-[CanvasText] forced-colors:p-px",
+        "forced-colors:data-checked:border-[Highlight] forced-colors:data-disabled:border-[GrayText]",
         className
       )}
       {...props}
@@ -31,7 +34,9 @@ function Switch({
           "transition-[translate,width,var(--theme-color-properties)] duration-slow ease-out",
           "group-not-data-disabled/switch:group-active/switch:w-[18px] data-checked:group-not-data-disabled/switch:group-active/switch:translate-x-2.5",
           "rtl:data-checked:group-not-data-disabled/switch:group-active/switch:-translate-x-2.5",
-          "group-data-disabled/switch:bg-secondary group-data-disabled/switch:data-checked:bg-disabled"
+          "group-data-disabled/switch:bg-secondary group-data-disabled/switch:data-checked:bg-disabled",
+          "forced-colors:bg-[CanvasText] forced-colors:data-checked:bg-[Highlight]",
+          "forced-colors:group-data-disabled/switch:bg-[GrayText] forced-colors:group-data-disabled/switch:data-checked:bg-[GrayText]"
         )}
       />
     </SwitchPrimitive.Root>

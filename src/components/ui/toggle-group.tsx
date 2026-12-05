@@ -56,7 +56,12 @@ const toggleGroupItemVariants = cva(
     variants: {
       type: {
         single: "",
-        multiple: ["border border-transparent", "data-pressed:border-border data-pressed:bg-background"],
+        // Forced colours draw every border alike, so a pressed item adds an inset ring there.
+        multiple: [
+          "border border-transparent",
+          "data-pressed:border-border data-pressed:bg-background",
+          "forced-colors:data-pressed:outline-2 forced-colors:data-pressed:-outline-offset-2 forced-colors:data-pressed:outline-[Highlight]",
+        ],
       },
       size: {
         default: "h-7 px-3 text-label",

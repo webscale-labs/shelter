@@ -47,6 +47,8 @@ function BreadcrumbLink({ className, render, children, ...props }: useRender.Com
         "link-underline rounded-sm outline-2 outline-offset-1 outline-transparent",
         "transition-[var(--theme-color-properties)] duration-base ease-out",
         "hover:text-foreground focus-visible:outline-ring",
+        // Forced colours would paint the transparent ring, so it rests at no width there.
+        "forced-colors:not-focus-visible:outline-0",
         className
       ),
       children: React.Children.map(children, (child) =>
