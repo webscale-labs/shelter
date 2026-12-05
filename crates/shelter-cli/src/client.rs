@@ -15,6 +15,7 @@ use shelter_proto::PROTOCOL_VERSION;
 use shelter_proto::http::API_PREFIX;
 use shelter_proto::http::CONTENT_TYPE_PACK;
 use shelter_proto::http::CONTENT_TYPE_PROTOBUF;
+use shelter_proto::http::CAPABILITY_PROPOSALS;
 use shelter_proto::http::ERROR_CODE_HEADER;
 use shelter_proto::http::MAX_HAS_IDS;
 use shelter_proto::http::is_valid_project_path;
@@ -109,10 +110,19 @@ async fn check(response: reqwest::Response) -> anyhow::Result<reqwest::Response>
         .unwrap_or_else(|| "unknown".to_owned());
     Err(ServerError {
         status,
-        code,
-        message,
+        code: strip_controls(&code),
+        message: strip_controls(&message),
     }
     .into())
+}
+
+/// `text` from the server without control characters (C0, DEL and C1)
+/// other than newline and tab, so that printing it can't inject terminal
+/// escape sequences.
+pub fn strip_controls(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect()
 }
 
 /// The body of a REST error.
@@ -421,6 +431,16 @@ impl Client {
         self.get(&self.api_url("/info", &[])?).await
     }
 
+    /// Whether the server hosts proposals (advertises
+    /// [`CAPABILITY_PROPOSALS`]).
+    pub async fn supports_proposals(&self) -> anyhow::Result<bool> {
+        let info = self.server_info().await?;
+        Ok(info
+            .capabilities
+            .iter()
+            .any(|capability| capability == CAPABILITY_PROPOSALS))
+    }
+
     /// Returns `None` if the project does not exist.
     pub async fn project_info(&self) -> anyhow::Result<Option<pb::ProjectInfo>> {
         match self.get(&self.project_url("")).await {
@@ -698,22 +718,50 @@ impl ProposalPatch {
     }
 }
 
+/// Deserializes a server-supplied string through [`strip_controls`].
+fn clean<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(strip_controls(&text))
+}
+
+/// [`clean`] for an optional string.
+fn clean_option<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let text = <Option<String> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(text.map(|text| strip_controls(&text)))
+}
+
+/// [`clean`] for a list of strings.
+fn clean_vec<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let texts = <Vec<String> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(texts.iter().map(|text| strip_controls(text)).collect())
+}
+
 /// The fields of a proposal list entry (and a detail's head) the CLI uses.
+/// Every string the CLI may print is stripped of control characters.
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct ProposalSummary {
     pub number: u64,
+    #[serde(deserialize_with = "clean")]
     pub title: String,
+    #[serde(deserialize_with = "clean")]
     pub state: String,
     /// `bookmark` or `anonymous`.
+    #[serde(deserialize_with = "clean")]
     pub source_kind: String,
+    #[serde(deserialize_with = "clean")]
     pub source_ref: String,
+    #[serde(deserialize_with = "clean")]
     pub to_bookmark: String,
+    #[serde(deserialize_with = "clean")]
     pub author: String,
     pub head_commit_id: Option<String>,
     pub revision: Option<i64>,
     pub group_count: i64,
     pub merged_groups: i64,
     pub next_group_mergeable: bool,
+    #[serde(default, deserialize_with = "clean_option")]
     pub gate_error: Option<String>,
 }
 
@@ -726,6 +774,7 @@ pub struct ProposalPage {
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct ProposalDetail {
     pub proposal: ProposalSummary,
+    #[serde(deserialize_with = "clean")]
     pub body: String,
     pub commits: Vec<ProposalCommit>,
     pub groups: Vec<ProposalGroup>,
@@ -733,21 +782,27 @@ pub struct ProposalDetail {
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct ProposalCommit {
+    #[serde(deserialize_with = "clean")]
     pub commit_id: String,
     /// Reverse hex.
+    #[serde(deserialize_with = "clean")]
     pub change_id: String,
     /// The first line of the description.
+    #[serde(deserialize_with = "clean")]
     pub description: String,
     pub conflicted: bool,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct ProposalGroup {
+    #[serde(default, deserialize_with = "clean_option")]
     pub title: Option<String>,
     /// `open`, `draft`, or `merged`.
+    #[serde(deserialize_with = "clean")]
     pub state: String,
     pub change_ids: Vec<String>,
     pub tip_commit_id: Option<String>,
+    #[serde(deserialize_with = "clean_vec")]
     pub approved_by: Vec<String>,
     pub merged_head_commit_id: Option<String>,
 }
@@ -827,6 +882,25 @@ mod tests {
             server_candidates("https://host/").unwrap(),
             ["https://host"]
         );
+    }
+
+    #[test]
+    fn strips_control_characters() {
+        assert_eq!(
+            strip_controls("a\u{1b}[31mb\u{7}\u{7f}\u{9b}c\n\td\r"),
+            "a[31mbc\n\td"
+        );
+        let summary: ProposalSummary = serde_json::from_value(serde_json::json!({
+            "number": 1, "title": "x\u{1b}]52;c;y\u{7}", "state": "open",
+            "source_kind": "anonymous", "source_ref": "pr-1", "to_bookmark": "main",
+            "author": "a\u{85}b", "head_commit_id": null, "revision": null,
+            "group_count": 0, "merged_groups": 0, "next_group_mergeable": false,
+        }))
+        .unwrap();
+        assert_eq!(summary.title, "x]52;c;y");
+        assert_eq!(summary.author, "ab");
+        assert_eq!(summary.revision, None);
+        assert_eq!(summary.gate_error, None);
     }
 
     #[test]

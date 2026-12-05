@@ -3,10 +3,10 @@
 //! ```text
 //! shelter_projects     path → project_id, ProjectConfig
 //! shelter_operations   (project_id, seq) → StoredOperation, inserted once
+//! shelter_pins         the pinned commits of a project (the deltas of its operations, applied)
 //! shelter_packs        the pack files of a project and when each may be released
 //! shelter_clones       cached full-clone responses and the view each one answers
 //! Assets               pack files and clone snapshots, one namespace per project
-//! ```
 //!
 //! A pack file is an Asset whose ID, the SHA-256 of its bytes, is the pack ID. Each project has
 //! its own asset namespace, the hex of its `project_id`. A pack is referenced by the referrer
@@ -17,9 +17,10 @@
 //!
 //! Publishing an operation is an insert of `(project_id, seq)`: exactly one writer creates a
 //! given sequence number, and a writer that loses the race reloads and retries, as before on
-//! object stores. The insert also records which packs the operation lists, in the same
-//! transaction.
+//! object stores. The insert also records which packs the operation lists, and applies the
+//! operation's `added_pins` and `removed_pins` to `shelter_pins`, in the same transaction.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
@@ -99,6 +100,11 @@ CREATE TABLE IF NOT EXISTS shelter_operations (
     seq INTEGER NOT NULL,
     operation BLOB NOT NULL,
     PRIMARY KEY (project_id, seq)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS shelter_pins (
+    project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
+    commit_id BLOB NOT NULL,
+    PRIMARY KEY (project_id, commit_id)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS shelter_packs (
     project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
@@ -396,9 +402,7 @@ impl Storage {
                 ..view
             }),
             packs: latest.packs,
-            changes: vec![],
-            added_packs: vec![],
-            pinned_commits: latest.pinned_commits,
+            ..Default::default()
         };
         if !insert_op(&mut *tx, project, &op).await? {
             return Err(ApiError::internal(format!(
@@ -434,10 +438,15 @@ impl Storage {
                     .await?;
             }
         }
-        sqlx::query("DELETE FROM shelter_operations WHERE project_id = ?")
-            .bind(project.as_bytes())
-            .execute(&mut *tx)
-            .await?;
+        for delete in [
+            "DELETE FROM shelter_operations WHERE project_id = ?",
+            "DELETE FROM shelter_pins WHERE project_id = ?",
+        ] {
+            sqlx::query(delete)
+                .bind(project.as_bytes())
+                .execute(&mut *tx)
+                .await?;
+        }
         let deleted = sqlx::query("DELETE FROM shelter_projects WHERE project_id = ?")
             .bind(project.as_bytes())
             .execute(&mut *tx)
@@ -504,6 +513,35 @@ impl Storage {
         .fetch_optional(&self.pool)
         .await?;
         bytes.map(|bytes| decode_op(&bytes)).transpose()
+    }
+
+    /// Reads the latest operation of a project and its pinned commits as of that operation, in
+    /// one read transaction.
+    pub async fn latest_op_with_pins(
+        &self,
+        project: ProjectId,
+    ) -> ApiResult<Option<(pb::StoredOperation, BTreeSet<Bytes>)>> {
+        let mut tx = self.pool.begin().await?;
+        let bytes: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT operation FROM shelter_operations WHERE project_id = ? \
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(project.as_bytes())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let pins: Vec<Vec<u8>> =
+            sqlx::query_scalar("SELECT commit_id FROM shelter_pins WHERE project_id = ?")
+                .bind(project.as_bytes())
+                .fetch_all(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(Some((
+            decode_op(&bytes)?,
+            pins.into_iter().map(Bytes::from).collect(),
+        )))
     }
 
     /// The sequence number of the latest operation of a project.
@@ -767,7 +805,8 @@ impl Storage {
     }
 }
 
-/// Inserts an operation. Returns `false` if operation `op.seq` already exists.
+/// Inserts an operation and applies its pin deltas to `shelter_pins`. Returns `false` (and
+/// changes nothing) if operation `op.seq` already exists.
 async fn insert_op(
     tx: &mut sqlx::SqliteConnection,
     project: ProjectId,
@@ -780,11 +819,30 @@ async fn insert_op(
     .bind(project.as_bytes())
     .bind(op.seq as i64)
     .bind(op.encode_to_vec())
-    .execute(tx)
+    .execute(&mut *tx)
     .await
     .map_err(|err| written(err, project))?
     .rows_affected();
-    Ok(inserted == 1)
+    if inserted != 1 {
+        return Ok(false);
+    }
+    for id in &op.removed_pins {
+        sqlx::query("DELETE FROM shelter_pins WHERE project_id = ? AND commit_id = ?")
+            .bind(project.as_bytes())
+            .bind(&id[..])
+            .execute(&mut *tx)
+            .await?;
+    }
+    for id in &op.added_pins {
+        sqlx::query(
+            "INSERT INTO shelter_pins (project_id, commit_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(project.as_bytes())
+        .bind(&id[..])
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(true)
 }
 
 /// The error of a write for `project`: a foreign key violation means the project was deleted

@@ -22,6 +22,11 @@
 //! in the fetch's transaction under `lock_refs`. Their names are excluded
 //! from the bookmark import and from the Git refs a full fetch deletes. A
 //! tracked proposal the server omits was merged or closed: it is untracked.
+//! A plain `shl fetch` only asks for tracked proposals when the server
+//! advertises the `proposals` capability; otherwise they stay as they are.
+//! Server bookmarks with names reserved for proposal refs (`pr-N`,
+//! `pr-N/...`) are skipped with a warning: they would clash with
+//! `pr-N@<remote>` and its Git ref.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -67,6 +72,7 @@ use shelter_proto::http::CAPABILITY_ABORT_RECORD;
 use shelter_proto::http::is_valid_ref_name;
 use shelter_proto::pb;
 use shelter_proto::refs::is_proposal_ref_name;
+use shelter_proto::refs::is_reserved_bookmark_name;
 use shelter_proto::refs::proposal_ref_name;
 
 use crate::client::Client;
@@ -128,6 +134,24 @@ pub async fn cmd_fetch(
     let options = import_options(ui, &workspace_command)?;
     let repo_path = workspace_command.repo_path().to_owned();
     let tracked = ProposalsFile::load(&repo_path).map_err(user_err)?;
+    let mut proposals: Vec<String> = tracked
+        .tracked(&name)
+        .iter()
+        .map(TrackedProposal::ref_name)
+        .collect();
+    // A server without proposals would omit every requested `pr-N`, which
+    // reads as "merged or closed": don't ask it, and keep them tracked.
+    if !proposals.is_empty()
+        && !net(entry.client().map_err(user_err)?.supports_proposals())
+            .await
+            .map_err(user_err)?
+    {
+        writeln!(
+            ui.warning_default(),
+            "Shelter remote {name} doesn't support proposals; not fetching the tracked proposals."
+        )?;
+        proposals.clear();
+    }
     let scope = FetchScope {
         bookmarks: if args.bookmarks.is_empty() {
             BookmarkScope::All
@@ -135,15 +159,12 @@ pub async fn cmd_fetch(
             BookmarkScope::Named(args.bookmarks.clone())
         },
         skip_tags: args.no_tags,
-        proposals: tracked
-            .tracked(&name)
-            .iter()
-            .map(TrackedProposal::ref_name)
-            .collect(),
+        proposals,
     };
     let mut tx = workspace_command.start_transaction();
     let remote = RemoteName::new(&name);
-    let fetched = fetch_into(tx.repo_mut(), &repo_path, remote, &entry, &scope, &options).await?;
+    let fetched =
+        fetch_into(ui, tx.repo_mut(), &repo_path, remote, &entry, &scope, &options).await?;
     print_transfer(ui, &fetched.outcome)?;
     print_git_import_stats(ui, &tx, &fetched.stats)?;
     tx.finish(ui, format!("fetch from shelter remote {name}"))
@@ -249,22 +270,27 @@ fn haves(repo: &dyn Repo) -> Result<Vec<bytes::Bytes>, CommandError> {
 
 /// The server's bookmarks as commit IDs. Server views only hold resolved
 /// targets, so anything else is a protocol error. With `requested`, other
-/// names are ignored.
+/// names are ignored. Bookmarks with names reserved for proposal refs are
+/// left out and listed in `reserved`.
 fn server_bookmarks<'a>(
     refs: &'a [pb::Ref],
     requested: Option<&HashSet<&str>>,
     id_len: usize,
+    reserved: &mut Vec<&'a str>,
 ) -> anyhow::Result<BTreeMap<&'a str, CommitId>> {
     let mut bookmarks = BTreeMap::new();
     for r in refs {
         if !is_valid_ref_name(&r.name) {
             bail!("the server sent an invalid bookmark name {:?}", r.name);
         }
-        // Proposal ref names are reserved; a bookmark of that name (from
-        // before the reservation) would collide with `pr-N@<remote>`.
-        if is_proposal_ref_name(&r.name)
-            || requested.is_some_and(|requested| !requested.contains(r.name.as_str()))
-        {
+        if requested.is_some_and(|requested| !requested.contains(r.name.as_str())) {
+            continue;
+        }
+        // A bookmark `pr-N` or `pr-N/...` (from before the reservation, or
+        // from a server that doesn't reserve them) would collide with
+        // `pr-N@<remote>` and its Git ref.
+        if is_reserved_bookmark_name(&r.name) {
+            reserved.push(&r.name);
             continue;
         }
         let target = convert::ref_target_from_pb(r.target.as_ref(), id_len)?;
@@ -400,8 +426,10 @@ pub struct Fetched {
 }
 
 /// Fetches from `entry` and applies the server's view to `mut_repo` of the
-/// repository at `repo_path`.
+/// repository at `repo_path`. Server bookmarks with names reserved for
+/// proposal refs are skipped with a warning.
 pub async fn fetch_into(
+    ui: &Ui,
     mut_repo: &mut MutableRepo,
     repo_path: &Path,
     remote: &RemoteName,
@@ -439,8 +467,16 @@ pub async fn fetch_into(
             .then(|| names.iter().map(String::as_str).collect()),
         BookmarkScope::None => Some(HashSet::new()),
     };
-    let bookmarks =
-        server_bookmarks(&view.bookmarks, requested.as_ref(), id_len).map_err(user_err)?;
+    let mut reserved = vec![];
+    let bookmarks = server_bookmarks(&view.bookmarks, requested.as_ref(), id_len, &mut reserved)
+        .map_err(user_err)?;
+    for name in reserved {
+        writeln!(
+            ui.warning_default(),
+            "Ignoring bookmark {}: the name is reserved for proposal refs",
+            RefName::new(name).to_remote_symbol(remote)
+        )?;
+    }
     let proposals =
         server_proposals(&view.proposals, &scope.proposals, id_len).map_err(user_err)?;
     let git_repo = git::get_git_repo(mut_repo.store())?;
@@ -492,6 +528,7 @@ pub async fn fetch_into(
         options,
         old_visible_heads,
         &new_bookmark_heads,
+        &[],
     )
     .await?;
     merge_import_stats(&mut stats, proposal_stats);
@@ -505,6 +542,7 @@ pub async fn fetch_into(
             HandImported::Tag,
             options,
             old_visible_heads,
+            &[],
             &[],
         )
         .await?;
@@ -546,9 +584,10 @@ pub fn merge_import_stats(stats: &mut GitImportStats, proposals: GitImportStats)
 /// are rebased onto the new versions. `old_visible_heads` are the visible
 /// heads before the operation changed any ref, `other_new_heads` the new
 /// targets of the other refs it changed: a proposal commit that reappears
-/// there (e.g. merged into its target bookmark) counts as rewritten too. The
-/// caller holds `lock_refs`. Returns the changes, abandoned and rewritten
-/// commits as import stats.
+/// there (e.g. merged into its target bookmark) counts as rewritten too.
+/// Commits `kept_heads` reach are never abandoned. The caller holds
+/// `lock_refs`. Returns the changes, abandoned and rewritten commits as
+/// import stats.
 pub async fn import_proposals(
     mut_repo: &mut MutableRepo,
     remote: &RemoteName,
@@ -556,6 +595,7 @@ pub async fn import_proposals(
     options: &GitImportOptions,
     old_visible_heads: Vec<CommitId>,
     other_new_heads: &[CommitId],
+    kept_heads: &[CommitId],
 ) -> Result<GitImportStats, CommandError> {
     let mut changes = Vec::new();
     for (name, target) in targets {
@@ -580,6 +620,7 @@ pub async fn import_proposals(
         options,
         old_visible_heads,
         other_new_heads,
+        kept_heads,
     )
     .await?;
     let changed: HashSet<&RefName> = changes
@@ -643,8 +684,8 @@ enum HandImported {
 /// Applies remote ref changes like jj-lib's `git::import_refs`.
 /// `old_visible_heads` are the visible heads before the refs changed;
 /// commits of `other_new_heads` (new targets of refs changed beforehand)
-/// may replace old commits too. Returns the abandoned commits and the
-/// rewritten commit IDs.
+/// may replace old commits too, and commits `kept_heads` reach are never
+/// abandoned. Returns the abandoned commits and the rewritten commit IDs.
 async fn import_remote_refs(
     mut_repo: &mut MutableRepo,
     changes: &[GitImportRefUpdate],
@@ -652,6 +693,7 @@ async fn import_remote_refs(
     options: &GitImportOptions,
     old_visible_heads: Vec<CommitId>,
     other_new_heads: &[CommitId],
+    kept_heads: &[CommitId],
 ) -> Result<(Vec<Commit>, HashSet<CommitId>), CommandError> {
     let mut old_referenced_heads = Vec::new();
     let mut new_referenced_heads = other_new_heads.to_vec();
@@ -716,7 +758,7 @@ async fn import_remote_refs(
     let old_referenced_heads = RevsetExpression::commits(old_referenced_heads);
     let new_referenced_heads = RevsetExpression::commits(new_referenced_heads);
     let mut abandoned_commits = if options.abandon_unreachable_commits && any_old_referenced {
-        abandon_unreachable_commits(mut_repo, &old_referenced_heads).await?
+        abandon_unreachable_commits(mut_repo, &old_referenced_heads, kept_heads).await?
     } else {
         vec![]
     };
@@ -754,15 +796,18 @@ fn remotely_pinned_commit_ids(view: &View) -> Vec<CommitId> {
         .collect()
 }
 
-/// Abandons commits that were only reachable from old remote ref targets.
+/// Abandons commits that were only reachable from old remote ref targets
+/// (and not from `kept_heads`).
 async fn abandon_unreachable_commits(
     mut_repo: &mut MutableRepo,
     hidable_heads: &Arc<ResolvedRevsetExpression>,
+    kept_heads: &[CommitId],
 ) -> Result<Vec<Commit>, CommandError> {
     let pinned_expression = RevsetExpression::union_all(&[
         RevsetExpression::commits(pinned_commit_ids(mut_repo.view())),
         RevsetExpression::commits(remotely_pinned_commit_ids(mut_repo.view()))
             .intersection(&RevsetExpression::visible_heads().ancestors()),
+        RevsetExpression::commits(kept_heads.to_vec()),
         RevsetExpression::root(),
     ]);
     let abandoned_expression = pinned_expression

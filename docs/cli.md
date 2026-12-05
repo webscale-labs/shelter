@@ -254,7 +254,13 @@ Bookmarks therefore behave exactly as with `jj git fetch`:
 
 `-b NAME` fetches only the named bookmarks. Other bookmarks are left alone
 and are not treated as deleted. `--no-tags` skips tags. Tracked proposals
-(see [Proposals](#proposals)) are fetched either way.
+(see [Proposals](#proposals)) are fetched either way, unless the server
+doesn't advertise the `proposals` capability: then they aren't requested
+(nor untracked), with a warning.
+
+Server bookmarks whose name is reserved for proposal refs (`pr-N`, or
+`pr-N/...`, which would clash with the Git ref `refs/remotes/<remote>/pr-N`)
+are skipped with a warning.
 
 Objects are written as they arrive, with progress on stderr. An interrupted
 fetch resumes from the last complete commit, up to 3 times.
@@ -320,7 +326,7 @@ anything.
 | A commit's jj metadata isn't reproducible from its Git object | Refused | Pushed, metadata lost |
 | `git.sign-on-push` is set | Your unsigned commits are signed before planning (not on `--dry-run`) | Same |
 | `-c`/`--named` and the push fails or is a dry run | No bookmark is created | Bookmarks may be kept |
-| A bookmark has a proposal ref's name (`pr-N`) | Refused with `-b`, `-c` and `--named`; skipped with a warning otherwise (`pr-N@<remote>` refs are skipped silently) | n/a |
+| A bookmark name is reserved for proposal refs (`pr-N` or `pr-N/...`) | Refused with `-b`, `-c` and `--named`; skipped with a warning otherwise (`pr-N@<remote>` refs are skipped silently) | n/a |
 
 Rewriting a pushed commit and pushing again is allowed, because the lease
 still matches. This is the normal jj workflow.
@@ -340,7 +346,8 @@ doesn't upload them again.
 requests). Without a subcommand it proposes a stack: the target revision
 (`-r`, default `@` if it has changes, else `@-`) and its ancestors that
 aren't in the target bookmark (`--to`, default the project's default
-bookmark):
+bookmark) as last fetched, `BOOKMARK@<remote>` (not jj's `trunk()`). The
+same base gives the title, body and change count, and `view`'s stack.
 
 ```sh
 shl pr                    # open a proposal for the stack of @, or update its proposal
@@ -355,25 +362,50 @@ shl pr checkout 42 --group 1
 Which proposal `shl pr` updates:
 
 1. A tracked `pr-N@<remote>` whose change is the target revision (rewritten
-   or not) → update `#N`.
+   or not) → update `#N` to the target. Otherwise, a tracked
+   `pr-N@<remote>` whose change has a visible commit among the target's
+   descendants (the target is inside the proposal, e.g. after `jj edit`ing
+   or squashing into a change below its head) → update `#N` to that
+   commit, the rebased head, not to the target, which would cut the
+   proposal short. The status line says so.
 2. Otherwise, a tracked `pr-N@<remote>` whose change is in
-   `trunk()..TARGET` → update `#N`, extending it to the target. `--new`
-   skips rules 1 and 2.
-3. No tracked proposal in `trunk()..TARGET` → open a new anonymous
-   proposal: the push safety checks run (empty descriptions, private
-   commits, signing per `git.sign-on-push`, conflict warnings), the commits
-   are uploaded as packs, `POST /api/v1/projects/{path}/-/proposals` opens
-   `#N`, and `pr-N@<remote>` is tracked at once.
-4. Several tracked proposals in `trunk()..TARGET` → refused, listing them;
+   `BOOKMARK@<remote>..TARGET` → update `#N`, extending it to the target.
+   `--new` skips rules 1 and 2.
+3. No tracked proposal found → open a new anonymous proposal: the push
+   safety checks run (empty descriptions, private commits, signing per
+   `git.sign-on-push`, conflict warnings), the commits are uploaded as
+   packs, `POST /api/v1/projects/{path}/-/proposals` opens `#N`, and
+   `pr-N@<remote>` is tracked at once.
+4. A rule that finds several tracked proposals → refused, listing them;
    pass `shl pr NUMBER` or `--new`.
+
+Opening a proposal survives lost answers and local failures:
+
+* Without `--new`, `shl pr` first looks for an open or draft anonymous
+  proposal of yours into the same bookmark whose head is the commit it
+  would propose and that isn't tracked here (an earlier `shl pr` whose
+  answer was lost or that failed locally), and tracks it instead of
+  opening another one. The same lookup runs when the create gets no answer
+  (timeout, dropped connection); if it finds nothing, the error says to run
+  `shl pr` again.
+* If tracking a just-opened proposal fails locally, the output still says
+  `Created proposal #N` and hints `shl pr fetch N`.
+* If the server doesn't know a pack an earlier upload left pending
+  (`unknown_pack`, e.g. after `remote set-url` to another host of the same
+  project), the packs are uploaded again once, like `shl push` does.
+
+Updates, options and subcommands:
 
 * Updating `#N` is a compare-and-swap push of `pr-N` from its last seen
   commit (like `shl push`, so a concurrent update fails as stale); then `-t`,
   `-m`, `--draft` and `--cut` edit the proposal, and the new revision is
   printed. `--to` only applies to new proposals.
 * `-b BOOKMARK` proposes a bookmark: it is pushed first when it differs from
-  `BOOKMARK@<remote>`, then a proposal is opened for it unless it already
-  has an open or draft one (which the push updated).
+  `BOOKMARK@<remote>`, with the checks of `shl push -b` (an untracked or
+  conflicted `BOOKMARK@<remote>` is refused with the same hint), then a
+  proposal is opened for it unless it already has an open or draft one
+  (which the push updated). Proposing the target bookmark itself is
+  refused before anything is pushed.
 * The title defaults to the first line of the oldest change's description
   (an empty one is an error asking for `-t`); the body defaults to the rest
   of the description when the stack is a single change, else it is empty.
@@ -385,16 +417,21 @@ Which proposal `shl pr` updates:
   `<server>/<project>/-/proposals/<N>`.
 * `list` shows the project's proposals, most recently updated first;
   `--mine` keeps yours (the server resolves `author=@me` to the caller).
-  `view` shows a proposal's state, body, changes and merge groups.
+  `view` shows a proposal's state, body, changes and merge groups; the
+  unmerged groups are numbered from 1 (the next to merge), merged ones are
+  marked `-`.
 * `checkout N` starts a new change (`jj new`) on the proposal's head, or on
-  the tip of merge group `--group N` (1 is the next to merge). An open
-  anonymous proposal that isn't tracked (or whose commit is missing) is
-  fetched and tracked first; a bookmark proposal's commits come with
-  `shl fetch`.
+  the tip of unmerged merge group `--group N` (1 is the next to merge, as
+  numbered by `view`). An open anonymous proposal that isn't tracked (or
+  whose commit is missing) is fetched and tracked first; a bookmark
+  proposal's commits come with `shl fetch`.
 
 Proposals use the REST API under `<server>/api/v1` with the remote's
 credentials (`shl auth login`); errors show the server's code (e.g.
-`bad_cut`).
+`bad_cut`). Every proposal command but `untrack` first checks that the
+server advertises the `proposals` capability and refuses otherwise. Text
+from the server (titles, bodies, names, error messages) is printed without
+control characters other than newline and tab.
 
 An anonymous proposal `#N` lives on the server as the proposal ref `pr-N`,
 which the server only sends to repositories that ask for it. Creating or
@@ -427,6 +464,13 @@ shl pr untrack 42    # stop tracking it
   so authors can amend a proposal and `shl pr` it. Your own
   `immutable_heads()` (or `builtin_immutable_heads()`) still overrides it;
   plain `jj` keeps its own default.
+* The exemption goes by name only: it applies to every untracked remote
+  bookmark named `pr-N`, on **every** remote, Shelter or Git (a Git remote's
+  branch `pr-12` fetched by `jj git fetch` is mutable under `shl` too), and
+  to other people's proposals you fetched with `shl pr fetch` or
+  `checkout`. Rewriting those only changes your copy; the server's `pr-N`
+  moves only with `shl pr`, which the server allows for the author and
+  maintainers.
 * Every `shl fetch` asks for the tracked proposals of its remote. When the
   server rebased one, `pr-42@origin` moves and, as with bookmarks, `@` and
   your other descendants of the old commits are rebased onto the new
@@ -434,11 +478,14 @@ shl pr untrack 42    # stop tracking it
   operation, e.g. after a merge, counts too). When the server no longer has
   `pr-42` (merged or closed), the fetch untracks it, removes `pr-42@origin`
   and its Git ref, and says so.
-* `untrack N` removes `pr-N@<remote>` and its Git ref like a deletion on
-  the server: commits only it kept visible are abandoned unless
-  `git.abandon-unreachable-commits = false`.
+* `untrack N` removes `pr-N@<remote>` and its Git ref. Commits only it kept
+  visible are abandoned unless `git.abandon-unreachable-commits = false`;
+  commits that another visible head reaches (your work on top of the
+  proposal, including an empty `@` from `checkout`) stay.
 * `remote remove` and a `remote set-url` to another project forget the
   remote's tracked proposals.
+* `proposals.toml` is read and written under `.jj/repo/shelter/refs.lock`,
+  so concurrent Shelter commands don't lose each other's changes.
 
 ### Configuration
 

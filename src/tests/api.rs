@@ -1041,7 +1041,7 @@ async fn errors_are_protobuf() {
     assert_eq!(status, StatusCode::OK);
     let info = pb::ServerInfo::decode(body).unwrap();
     assert_eq!(info.api_versions, [1]);
-    assert_eq!(info.capabilities, ["abort-record"]);
+    assert_eq!(info.capabilities, ["abort-record", "proposals"]);
     assert_eq!(info.max_pack_size, 1024);
     assert_eq!(info.max_inline_pack_size, 8 << 20);
 }
@@ -1555,11 +1555,14 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
     };
     let clone_before = clone_location().await;
 
-    // A protocol push cannot create a proposal ref or a bookmark named like one.
+    // A protocol push cannot create a proposal ref or a bookmark named like one, or below one.
     let response = push_request(
         &app,
         pb::PushRequest {
-            bookmarks: vec![update("pr-2", None, Some(&c1))],
+            bookmarks: vec![
+                update("pr-2", None, Some(&c1)),
+                update("pr-1/x", None, Some(&c1)),
+            ],
             proposals: vec![update("pr-1", None, Some(&c2))],
             ..Default::default()
         },
@@ -1573,6 +1576,11 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
                 pb::RefKind::Bookmark,
                 Outcome::Invalid,
                 "bookmark name pr-2 is reserved for proposal refs"
+            ),
+            (
+                pb::RefKind::Bookmark,
+                Outcome::Invalid,
+                "bookmark name pr-1/x is reserved for proposal refs"
             ),
             (
                 pb::RefKind::Proposal,
@@ -1659,14 +1667,27 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
             "the ref changed on the server; fetch first"
         )]
     );
+    // Never forced, even by a writer: a proposal update is a compare-and-swap.
+    let mut forced = update("pr-1", Some(&c1), Some(&c3));
+    forced.force = true;
+    let response = as_writer(vec![forced]).await.unwrap();
+    assert_eq!(
+        outcomes(&response),
+        [(
+            pb::RefKind::Proposal,
+            Outcome::Invalid,
+            "proposal refs cannot be force-pushed; push with the expected target"
+        )]
+    );
     let response = as_writer(vec![update("pr-1", Some(&c2), Some(&c3))]).await.unwrap();
     assert!(response.accepted, "{response:?}");
     assert_eq!(
         outcomes(&response),
         [(pb::RefKind::Proposal, Outcome::Updated, "")]
     );
-    // The replaced head is pinned.
-    assert_eq!(project.current_op().pinned_commits, [c2.clone()]);
+    // A fast-forward pins nothing: the replaced head stays reachable.
+    assert!(project.pinned_commits().is_empty());
+    assert!(project.current_op().added_pins.is_empty());
 
     // Extra pins must be commits the server has.
     let err = push::publish(
@@ -1727,16 +1748,42 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
         .collect();
     assert_eq!(commits, [&c1, &c2, &c3]);
 
-    // The server deletes it (closing the proposal).
+    // A move to a commit that doesn't descend from the head pins the head.
+    let response = as_writer(vec![update("pr-1", Some(&c3), Some(&c1))]).await.unwrap();
+    assert!(response.accepted, "{response:?}");
+    assert_eq!(project.current_op().added_pins, [c3.clone()]);
+    assert_eq!(*project.pinned_commits(), [c3.clone()].into());
+
+    // Extra pins that are pinned already write nothing.
+    let seq = project.current_op().seq;
+    let unchanged = push::publish(
+        &project,
+        push::Publish {
+            packs: vec![],
+            pack: Bytes::new(),
+            updates: vec![],
+            pins: vec![c3.clone()],
+            description: String::new(),
+            client: "test".into(),
+            context: &push::PushContext::default(),
+            authority: push::Authority::Server,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(unchanged.op_seq, seq);
+
+    // The server deletes it (closing the proposal); a deletion pins the head.
     let closed = publish(
         &project,
-        vec![(pb::RefKind::Proposal, update("pr-1", Some(&c3), None))],
+        vec![(pb::RefKind::Proposal, update("pr-1", Some(&c1), None))],
         &push::PushContext::default(),
         push::Authority::Server,
     )
     .await;
     assert!(closed.accepted, "{closed:?}");
     assert!(project.current_view().proposals.is_empty());
-    assert_eq!(project.current_op().pinned_commits.len(), 2);
+    assert_eq!(project.current_op().added_pins, [c1.clone()]);
+    assert_eq!(*project.pinned_commits(), [c1.clone(), c3.clone()].into());
     assert_eq!(clone_location().await, clone_before);
 }

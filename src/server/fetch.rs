@@ -94,7 +94,7 @@ pub async fn fetch(project: Arc<Project>, request: pb::FetchRequest) -> ApiResul
     if full_clone && project.limits().clone_cache_max > 0 {
         return cached_clone(project, request).await;
     }
-    let selection = select(&project, &request)?;
+    let selection = select(&project, project.current_view(), &request)?;
     let abort_record = request
         .capabilities
         .iter()
@@ -102,8 +102,8 @@ pub async fn fetch(project: Arc<Project>, request: pb::FetchRequest) -> ApiResul
     Ok(stream_response(project, selection, abort_record))
 }
 
-fn select(project: &Project, request: &pb::FetchRequest) -> ApiResult<Selection> {
-    let view = project.current_view();
+/// Selects what a fetch of `view` (the project's current view) sends.
+fn select(project: &Project, view: pb::View, request: &pb::FetchRequest) -> ApiResult<Selection> {
     let partial = !request.bookmarks.is_empty();
     let requested: HashSet<&str> = request.bookmarks.iter().map(String::as_str).collect();
     let bookmarks: Vec<pb::Ref> = view
@@ -363,7 +363,9 @@ fn stream_response(project: Arc<Project>, selection: Selection, abort_record: bo
 /// instead. Storing an entry retires the entries of earlier views; they stay
 /// downloadable for the superseded grace period.
 async fn cached_clone(project: Arc<Project>, request: pb::FetchRequest) -> ApiResult<Response> {
-    let view_key = view_key(&project.current_view());
+    // One read of the view: the snapshot must hold exactly the view it is stored under.
+    let view = project.current_view();
+    let view_key = view_key(&view);
     let storage = &project.storage;
     if let Some(hash) = storage
         .clone_for_view(project.id, CloneKind::Shelter, &view_key)
@@ -378,7 +380,7 @@ async fn cached_clone(project: Arc<Project>, request: pb::FetchRequest) -> ApiRe
     {
         return Ok(redirect_to_clone(&hash));
     }
-    let selection = select(&project, &request)?;
+    let selection = select(&project, view, &request)?;
     // Snapshots are shared by every cloner, so they never carry an abort
     // record.
     let mut rx = spawn_producer(project.clone(), selection, false);

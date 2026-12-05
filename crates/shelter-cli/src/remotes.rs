@@ -443,13 +443,13 @@ pub async fn cmd_remote(
             let (_, entry) = discover_project(&project).await.map_err(user_err)?;
             if entry.project_id != old.project_id {
                 let remote = RemoteName::new(&name);
+                let lock = lock_refs(&repo_path)?;
                 if workspace_command
                     .repo()
                     .view()
                     .get_remote_view(remote)
                     .is_some()
                 {
-                    let lock = lock_refs(&repo_path)?;
                     let mut tx = workspace_command.start_transaction();
                     tx.repo_mut().remove_remote(remote);
                     tx.repo_mut().ensure_remote(remote);
@@ -459,7 +459,6 @@ pub async fn cmd_remote(
                         format!("forget remote-tracking bookmarks of shelter remote {name}"),
                     )
                     .await?;
-                    drop(lock);
                     writeln!(
                         ui.status(),
                         "{} is a different project; removed the remote-tracking bookmarks of {name}.",
@@ -467,6 +466,7 @@ pub async fn cmd_remote(
                     )?;
                 }
                 forget_tracked_proposals(&repo_path, &name)?;
+                drop(lock);
             }
             writeln!(
                 ui.status(),
@@ -484,21 +484,21 @@ pub async fn cmd_remote(
                 return Err(user_error(format!("No Shelter remote named {name:?}")));
             }
             let remote = RemoteName::new(&name);
+            let lock = lock_refs(&repo_path)?;
             if workspace_command
                 .repo()
                 .view()
                 .get_remote_view(remote)
                 .is_some()
             {
-                let lock = lock_refs(&repo_path)?;
                 let mut tx = workspace_command.start_transaction();
                 tx.repo_mut().remove_remote(remote);
                 export_bookmarks(tx.repo_mut(), remote)?;
                 tx.finish(ui, format!("remove shelter remote {name}"))
                     .await?;
-                drop(lock);
             }
             forget_tracked_proposals(&repo_path, &name)?;
+            drop(lock);
             remotes.remotes.remove(&name);
             remotes.save(&repo_path).map_err(user_err)?;
             writeln!(ui.status(), "Removed Shelter remote {name}")?;
@@ -516,7 +516,8 @@ pub async fn cmd_remote(
 }
 
 /// Forgets the proposals tracked on remote `name`, whose `pr-N@name` refs
-/// are gone with the remote's other remote-tracking refs.
+/// are gone with the remote's other remote-tracking refs. The caller holds
+/// `lock_refs`.
 fn forget_tracked_proposals(repo_path: &Path, name: &str) -> Result<(), CommandError> {
     let mut proposals = ProposalsFile::load(repo_path).map_err(user_err)?;
     if proposals.tracked(name).is_empty() {

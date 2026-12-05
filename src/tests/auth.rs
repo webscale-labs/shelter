@@ -504,6 +504,22 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
         .body(Body::from(has.clone()))
         .unwrap();
     assert_eq!(app.clone().oneshot(basic).await.unwrap().status(), StatusCode::OK);
+    // A header that isn't visible ASCII can't be read as another scheme: it fails closed.
+    let unreadable = Request::builder()
+        .method("POST")
+        .uri(has_uri)
+        .header(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_bytes(b"Bearer \xfftoken").unwrap(),
+        )
+        .body(Body::from(has.clone()))
+        .unwrap();
+    let response = app.clone().oneshot(unreadable).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response.headers().get("shelter-error-code").unwrap(),
+        "unauthorized"
+    );
 
     // REST writes: a token passes authentication and reaches the resource (a create without a
     // source is a bad body).
@@ -620,4 +636,32 @@ async fn can_maintain_is_admin_owner_or_accepted_maintainer() {
     }
     let elsewhere = ProjectId::new();
     assert!(!can_maintain(&state.db, &elsewhere, &users["owner"]).await.unwrap());
+}
+
+/// `token create --user` matches logins case-insensitively, but usernames are unique only
+/// case-sensitively: a login that matches several users fails instead of picking one.
+#[tokio::test]
+async fn find_user_refuses_ambiguous_logins() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    for name in ["Alice", "alice", "bob"] {
+        user::ActiveModel {
+            id: Set(UserId::new()),
+            display_name: Set(name.to_owned()),
+            username: Set(name.to_owned()),
+            email: Set(format!("{name}@example.test")),
+            bio: Set(String::new()),
+            avatar_url: Set(None),
+            is_admin: Set(false),
+            created_at: Set(Utc::now()),
+        }
+        .insert(&state.db)
+        .await
+        .unwrap();
+    }
+    assert_eq!(find_user(&state.db, "@BOB").await.unwrap().username, "bob");
+    let err = find_user(&state.db, "alice").await.unwrap_err().to_string();
+    assert!(err.contains("matches several users"), "{err}");
+    let err = find_user(&state.db, "carol").await.unwrap_err().to_string();
+    assert!(err.contains("no user carol"), "{err}");
 }

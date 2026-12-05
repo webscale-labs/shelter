@@ -56,7 +56,7 @@ scripts/e2e.sh           # the CLI, stock jj, and git against a real release ser
 
 Before D is complete, `build`/`start` are local-machine workflows, not distributable deployment artifacts. Move this checkout to another computer by rerunning setup on the destination, not by copying binaries.
 
-`npm start` passes its arguments to the server. Without a subcommand it serves. `prune <project-path>` removes content no bookmark or tag reaches; it needs no Treat runtime, so `cargo run -- prune <project-path>` works too. Each option also reads its environment variable; a new option also needs its entry in `SERVER_OPTIONS` of `scripts/treat.mjs` for `npm run dev`:
+`npm start` passes its arguments to the server. Without a subcommand it serves. `prune <project-path>` removes content no bookmark, tag, proposal ref or pinned commit reaches, and `unpin --project <project-path> <commit-id>...` releases commits pinned for proposal history so the next prune can remove them ([docs/storage.md](docs/storage.md#prune)); neither needs a Treat runtime, so `cargo run -- prune <project-path>` works too. Upgrade every process on a data directory together ([docs/operations.md](docs/operations.md#upgrades)). Each option also reads its environment variable; a new option also needs its entry in `SERVER_OPTIONS` of `scripts/treat.mjs` for `npm run dev`:
 
 | Option | Variable | Default |
 | --- | --- | --- |
@@ -150,6 +150,6 @@ Shallow clones and fetches (`--depth`, `--unshallow`) work; `--shallow-since`, `
 - `src/server/storage.rs`: the SQLite records and the Treat Assets of each project, and the release of expired packs.
 - `src/server/{project,ingest,pack_file,push,fetch,graph,cache}.rs`: the per-project index and commit graph, pack uploads, push, and fetch.
 - `src/server/git_http.rs`, `git_pack.rs`: read-only Git Smart HTTP, and the Git packs it sends.
-- `src/server/prune.rs`: the `prune` command.
+- `src/server/prune.rs`: the `prune` and `unpin` commands.
 - `src/server/repo/`: project reads with jj's semantics (no `mod.rs`: `treat::modules!()` makes each directory under `src/server` a module of its files), bounded by the read fields of `Limits` (see `agent-docs/project-reads.md`). `backend.rs` is `ShelterBackend`, jj's commit backend over a project, with file sizes from frame headers and reads of a file's first bytes that decode no more; `job.rs` runs jj work on blocking threads within process and project limits, with deadlines, cancellation, and a scratch session for the objects jj writes; `jj_repo.rs` the per-project jj repository in `<data>/jj` and the mirroring of operations; `snapshot.rs` `Registry::snapshot` and `Snapshot`, which resolves revisions and evaluates revsets at one operation, refusing revsets too long or too deeply nested for jj's recursive parser; `files.rs` reads a path of a commit, a merged directory listing or a file (a conflicted one as `jj file show` prints it), and holds the one rule for binary content; `diffs.rs` a commit's diff against its parents and comparisons, as unified patches with Git-quoted paths; `conflicts.rs` a commit's conflicted paths and their kinds, a conflicted file as resolved and conflicted regions, and the conflicted commits of a revset (for merge checks).
 - `src/tests`: API, conformance, prune and release, project read, and live table tests on a temporary store.

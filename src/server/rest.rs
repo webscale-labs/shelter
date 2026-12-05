@@ -65,11 +65,13 @@
 //! | `DELETE proposals/{n}/changes/{change_id}/reviewed` | — | clears the mark |
 //!
 //! `POST proposals/{n}/merge?dry_run=true|false` takes a
-//! [`MergeRequest`](crate::server::proposals::merge::MergeRequest) (`groups`, `strategy`,
-//! `message`, `delete_bookmark`, `close_issues`) and answers a
+//! [`MergeRequest`](crate::server::proposals::merge::MergeRequest) (`head_commit_id`, required:
+//! the proposal head the caller saw; `groups`, `strategy`, `message`, `delete_bookmark`,
+//! `close_issues`) and answers a
 //! [`MergeResult`](crate::server::proposals::merge::MergeResult); a dry run publishes nothing.
-//! It fails with `409` `not_mergeable`, `merge_conflict`, `signature_required`, or
-//! `stale_state` ([`merge`](crate::server::proposals::merge)).
+//! It fails with `409` `not_mergeable`, `merge_conflict`, `signature_required`,
+//! `bookmark_in_use`, or `stale_state` (also when the head is no longer `head_commit_id`)
+//! ([`merge`](crate::server::proposals::merge)).
 //!
 //! Other writes answer `404 not_found`.
 //!

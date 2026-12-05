@@ -5733,7 +5733,7 @@
     ]
   },
   {
-    "description": "proposal refs: names must be pr-N (step 2b: INVALID) and a push cannot create one, they are opened through the REST API (step 2c: INVALID); bookmarks named like proposal refs (^pr-[1-9][0-9]*$) cannot be created (step 2a: INVALID), similar names can",
+    "description": "proposal refs: names must be pr-N (step 2b: INVALID) and a push cannot create one, they are opened through the REST API (step 2c: INVALID); bookmarks named like proposal refs (^pr-[1-9][0-9]*$), or below one (pr-N/...), cannot be created (step 2a: INVALID), similar names can",
     "name": "proposal_refs",
     "objects": [
       {
@@ -5840,6 +5840,13 @@
               "message": "bookmark name pr-7 is reserved for proposal refs",
               "name": "pr-7",
               "outcome": "INVALID"
+            },
+            {
+              "actual": null,
+              "kind": "BOOKMARK",
+              "message": "bookmark name pr-8/x is reserved for proposal refs",
+              "name": "pr-8/x",
+              "outcome": "INVALID"
             }
           ],
           "status": 200
@@ -5850,6 +5857,13 @@
             {
               "expected": null,
               "name": "pr-7",
+              "new_target": [
+                "87c61b852493c6d5369ae02ac98c4d065d6285a4"
+              ]
+            },
+            {
+              "expected": null,
+              "name": "pr-8/x",
               "new_target": [
                 "87c61b852493c6d5369ae02ac98c4d065d6285a4"
               ]
@@ -5886,6 +5900,13 @@
               "message": "",
               "name": "pr-7a",
               "outcome": "UPDATED"
+            },
+            {
+              "actual": null,
+              "kind": "BOOKMARK",
+              "message": "",
+              "name": "x/pr-7",
+              "outcome": "UPDATED"
             }
           ],
           "status": 200
@@ -5913,6 +5934,13 @@
               "new_target": [
                 "87c61b852493c6d5369ae02ac98c4d065d6285a4"
               ]
+            },
+            {
+              "expected": null,
+              "name": "x/pr-7",
+              "new_target": [
+                "87c61b852493c6d5369ae02ac98c4d065d6285a4"
+              ]
             }
           ],
           "packs": [
@@ -5930,6 +5958,9 @@
               "87c61b852493c6d5369ae02ac98c4d065d6285a4"
             ],
             "pr-7a": [
+              "87c61b852493c6d5369ae02ac98c4d065d6285a4"
+            ],
+            "x/pr-7": [
               "87c61b852493c6d5369ae02ac98c4d065d6285a4"
             ]
           },

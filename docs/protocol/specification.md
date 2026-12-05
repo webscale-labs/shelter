@@ -468,19 +468,25 @@ Valid examples are `main`, `feature/x`, `v1.2.3`, `user@host`, `a@b{c}`,
 **Proposal refs.** A third namespace holds the refs of anonymous proposals
 (pull requests without a bookmark): `pr-N`, where `N` is the proposal's
 number, so every proposal ref name matches `^pr-[1-9][0-9]*$` (and is a valid
-ref name). Such names are **reserved**: a push that creates a bookmark with
-one is rejected (§5.11.3), because a client mirrors bookmark `pr-42` and
-proposal `pr-42` to the same remote-tracking ref. Existing bookmarks with such
-names can still be moved and deleted. Proposal refs are created and deleted
-only by the server (when a proposal is opened, closed, reopened or merged);
-a push can only move an existing one (§5.11.3). They are fetched only by
-name (§5.6) and never advertised over Git HTTP.
+ref name). Such names are **reserved** for bookmarks, and so is every name
+whose first `/`-component is one (`pr-42/x`): a push that creates a bookmark
+with one is rejected (§5.11.3), because a client mirrors bookmarks and
+proposals into the same remote-tracking ref namespace, where bookmark `pr-42`
+and proposal `pr-42` would be the same Git ref, and bookmark `pr-42/x` could
+not coexist with proposal `pr-42`. Existing bookmarks with such names can still
+be moved and deleted, and clients skip them. A project's default bookmark
+can't have a reserved name either. Proposal refs are created and deleted only
+by the server (when a proposal is opened, closed, reopened or merged); a push
+can only move an existing one, and never with `force` (§5.11.3). They are
+fetched only by name (§5.6) and never advertised over Git HTTP. A server that
+hosts proposals advertises the `proposals` capability (§4.9).
 
 **Prefix conflicts.** Bookmarks, tags and proposal refs are separate
 namespaces. Within one namespace, no name may be a `/`-component prefix of
 another, so bookmark `a` and bookmark `a/b` cannot coexist. This lets each
 name exist as a Git ref file. The server enforces the rule on the view a push
-would produce (§5.11.4).
+would produce (§5.11.4). Across bookmarks and proposals, the reserved names
+above prevent the same conflict.
 
 ### 2.11 Ref targets
 
@@ -940,7 +946,7 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 400 | `bad_project_path` | The path fails §2.9, or so does `UpdateProjectRequest.path`. |
 | 400 | `bad_project_id` | `UpdateProjectRequest.project_id` is neither empty nor 16 bytes, or the `project_id` query parameter of `DELETE` is not 32 lower-case hex characters. |
 | 400 | `bad_object_format` | `CreateProjectRequest.object_format` is missing or fails §5.4.1. |
-| 400 | `bad_ref_name` | The default bookmark of a new or updated project is invalid. |
+| 400 | `bad_ref_name` | The default bookmark of a new or updated project is invalid, or reserved for proposal refs (§2.10). |
 | 400 | `bad_ref_target` | A push's `expected` or `new_target` fails §2.11. |
 | 400 | `bad_pack` | Pack framing, magic, version, flags, varint, count, checksum, size limit, or decompression error, including zstd data that isn't exactly one frame. |
 | 400 | `bad_object_id` | A frame ID or base ID has the wrong length, or an object URL ID is bad. |
@@ -952,7 +958,8 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 400 | `missing_object` | The push is not closed (§5.11.6). |
 | 400 | `bad_kind` | Unknown kind in the object URL. |
 | 400 | `bad_clone_id` | The clone hash is not 64 lower-case hex characters. |
-| 401 | `unauthorized` | A POST carries `Authorization: Bearer {token}` and the token is wrong, expired or revoked (§7.2). |
+| 401 | `unauthorized` | A POST carries `Authorization: Bearer {token}` and the token is wrong, expired or revoked, or carries an `Authorization` header that isn't visible ASCII (§7.2). |
+| 403 | `forbidden` | A POST's bearer token is valid but its user is refused (banned). |
 | 404 | `not_found` | Unknown route or endpoint. |
 | 404 | `project_not_found` | The project doesn't exist, was moved away or deleted (§5.13, §5.14), or is still being moved to this path. |
 | 404 | `unknown_commit` | `FetchRequest.wants` names a commit the server lacks. |
@@ -963,6 +970,7 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 409 | `project_id_mismatch` | The project at the path doesn't have the `project_id` a `PATCH` or `DELETE` names. |
 | 409 | `concurrent_push` | The push, or a `PATCH` or `DELETE`, lost the race for the next operation 5 times. |
 | 413 | `too_large` | A body exceeds its limit (§4.6), or a `has` request lists more than 50,000 IDs. |
+| 429 | `rate_limited` | Too many authentication attempts; retry after the `Retry-After` header. |
 | 500 | `internal` | Storage failure or another server-side fault. |
 
 Clients SHOULD read the code from the body when it decodes, otherwise from
@@ -1047,8 +1055,9 @@ direction:
 | Capability | Direction | Meaning |
 | --- | --- | --- |
 | `abort-record` | fetch response | The pack may end with an abort record (§3.10). |
+| `proposals` | fetch and push requests | The server hosts proposals: views carry `proposals`, and `FetchRequest.proposals` and `PushRequest.proposals` are honored (§2.10). A client MUST NOT send proposal names to a server without it, which would ignore them. |
 
-Push, `has` and uploads define no capabilities in version 1.
+Push, `has` and uploads define no response capabilities in version 1.
 
 ---
 
@@ -1064,7 +1073,7 @@ Response: `ServerInfo`.
 | --- | --- |
 | `server_version` | `shelter-server/0.1.0` |
 | `api_versions` | `[1]` |
-| `capabilities` | `["abort-record"]` |
+| `capabilities` | `["abort-record", "proposals"]` |
 | `max_pack_size` | `1073741824` by default |
 | `max_inline_pack_size` | `8388608` by default |
 | `object_formats` | `["git"]` |
@@ -1392,11 +1401,12 @@ current target, or unset.
 | --- | --- | --- | --- |
 | 1 | the name is valid (§2.10) | `INVALID` | `invalid ref name` |
 | 2 | the name hasn't appeared earlier among updates of the same kind | `INVALID` | `ref updated twice in one push` |
-| 2a | a bookmark update that creates a ref (`actual` unset, `new_target` set) doesn't use a reserved proposal name (§2.10) | `INVALID` | `bookmark name {name} is reserved for proposal refs` |
+| 2a | a bookmark update that creates a ref (`actual` unset, `new_target` set) doesn't use a reserved name: `pr-N`, or a name whose first `/`-component is `pr-N` (§2.10) | `INVALID` | `bookmark name {name} is reserved for proposal refs` |
 | 2b | a proposal update's name has the form `pr-N` | `INVALID` | `proposal ref names have the form pr-N` |
 | 2c | …the proposal ref exists (`actual` set) | `INVALID` | `proposal {name} does not exist; proposals are opened through the REST API` |
 | 2d | …`new_target` is set | `INVALID` | `proposal refs cannot be deleted by a push; close the proposal instead` |
 | 2e | …the caller may update the proposal (its author or a project maintainer) | `INVALID` | `not authorized to update proposal {name}` |
+| 2f | …`force` is not set | `INVALID` | `proposal refs cannot be force-pushed; push with the expected target` |
 | 3 | `new_target`, if set, is resolved | `INVALID` | `conflicted ref targets cannot be pushed` |
 | 4 | …and is not the root commit | `INVALID` | `refs cannot point at the root commit` |
 | 5 | …and is published or among the overlay's commits | `INVALID` | `commit {hex} is not on the server and not in the pushed packs` |
@@ -1410,10 +1420,11 @@ ref that doesn't exist is `UNCHANGED`.
 Every result carries `name`, `kind`, `outcome`, `actual` and `message`, in
 request order.
 
-Steps 2c–2e make proposal refs server-owned: the server creates `pr-N` when
+Steps 2c–2f make proposal refs server-owned: the server creates `pr-N` when
 the proposal is opened (through the REST API, not the protocol) and deletes
 it when the proposal is merged or closed, each in its own operation, so a
-push racing a close fails its compare-and-swap.
+push racing a close fails its compare-and-swap. A proposal update is always a
+compare-and-swap, so it can't silently overwrite a server-side rebase.
 
 #### 5.11.4 Prefix conflicts
 
@@ -1475,20 +1486,25 @@ planner only skips objects the server has.
 #### 5.11.6a Proposal history pins *(reference behavior)*
 
 The reference server keeps the history of proposals readable after their
-refs moved: each stored operation carries `pinned_commits`, commits that are
-never part of a `View` and never fetched, but that prune keeps like ref
-targets. An operation written by a push pins, in addition to the previous
-operation's pins:
+refs moved: it keeps a set of **pinned commits**, never part of a `View` and
+never fetched, that prune keeps like ref targets. An operation written by a
+push pins (records in its `added_pins`) the commits of:
 
-* the old target of every changed proposal ref;
-* the old target of every changed bookmark that is an open proposal's
-  source;
-* the old target of every bookmark that is an open proposal's target and
-  that the push deletes, or moves to a commit that doesn't descend from it.
+* the old target of every proposal ref,
+* the old target of every bookmark that is an open proposal's source, and
+* the old target of every bookmark that is an open proposal's target,
+
+that the push deletes or moves to a commit that doesn't descend from it. A
+fast-forward pins nothing, since the old target stays reachable from the new
+one. Pushes pin whoever the caller is, anonymous included. Only commits not
+pinned yet are recorded.
 
 Server-side operations (opening, closing and merging proposals) may pin
-further commits. Compaction, prune, edits and moves carry the pins forward
-unchanged.
+further commits. Operations store only these deltas; the pin set is kept
+beside the operation log and survives compaction, prune, edits and moves. Pins
+last forever unless an operator removes them with `shelter-server unpin`
+(recorded as the operation's `removed_pins`), after which a prune can remove
+the commits (see `docs/storage.md`).
 
 #### 5.11.7 Linearizability *(interop)*
 
@@ -1855,12 +1871,14 @@ Server-only commands (project listing) probe `k = 0 … n` instead.
 
 * A POST with `Authorization: Bearer {token}` acts as the user of the
   server's API token (`shelter-server token create` issues one);
-  a wrong, expired or revoked token answers `401 unauthorized`. A POST
-  without a bearer token, and every other request, is anonymous: requests
-  with another scheme, such as `Basic`, are left to an authenticating proxy.
-  The reference server does not yet restrict what an anonymous or an
-  authenticated caller may push. A deployment that needs access control puts
-  an authenticating proxy in front.
+  a wrong, expired or revoked token answers `401 unauthorized`, and so does an
+  `Authorization` header that isn't visible ASCII. A POST without a bearer
+  token, and every other request, is anonymous: requests with another scheme,
+  such as `Basic`, are left to an authenticating proxy. The reference server
+  restricts only proposal ref updates by the caller (§5.11.3, step 2e);
+  bookmark and tag pushes are open to anonymous and authenticated callers
+  alike. A deployment that needs more access control puts an authenticating
+  proxy in front.
 * The client looks up credentials by `{root}/api/shelter/v1`. The longest stored
   server URL that is a prefix on a `/` boundary wins.
 * A bearer token is sent as `Authorization: Bearer {token}`. A user name and
@@ -2334,8 +2352,8 @@ Roughly in order of importance:
 1. **Authentication and authorization** on the protocol endpoints:
    per-project permissions, and an authenticated identity in the operation
    log. The server identifies a POST's caller by its bearer API token (§7.2)
-   but does not yet restrict pushes by it; today only an authenticating
-   proxy restricts access.
+   and restricts proposal ref updates by it, but not bookmark and tag pushes;
+   today only an authenticating proxy restricts those.
 2. **Tag push** in the CLI. The protocol and server already accept tag
    updates.
 3. **Partial and lazy clones** using `GET …/-/objects/{kind}/{id}`, since

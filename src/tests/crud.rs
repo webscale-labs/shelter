@@ -189,7 +189,8 @@ async fn edits_description_and_default_bookmark() {
     let other = store.app(Limits::default()).await;
     assert_eq!(info(&other, "alice/demo").await, edited);
 
-    for bookmark in ["bad..name", "-x", "HEAD"] {
+    // Invalid names, and names reserved for proposal refs (no push could create them).
+    for bookmark in ["bad..name", "-x", "HEAD", "pr-1", "pr-2/x"] {
         let request = pb::UpdateProjectRequest {
             default_bookmark: Some(bookmark.into()),
             description: Some("not written".into()),

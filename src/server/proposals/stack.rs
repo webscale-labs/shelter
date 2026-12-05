@@ -18,7 +18,8 @@
 //!   surviving choke point among its ancestors in the previous stack, or drops it; each
 //!   [`CutDecision`] is one `cut_reconciled` event.
 //! - [`approvals`]: per group, the users whose latest reviews approve exactly its commits
-//!   ([`Review`]).
+//!   ([`Review`]). Which of them count toward the gate (maintainers, the author excluded) is
+//!   the caller's [`GroupStatus`].
 //! - [`gates`] → [`MergeGates`] per group: role, approvals, checks (`not_configured`, never
 //!   blocking, decision D2), conflicts, signatures, next in line, and drafts above. The gate
 //!   types are wire DTOs with snake_case names.
@@ -513,8 +514,10 @@ impl MergeSettings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupStatus {
     pub draft: bool,
-    /// Approvers that count, from [`approvals`].
+    /// Approvers that count toward the gate: maintainers of the project, the author excluded.
     pub approvals: usize,
+    /// Every approver from [`approvals`], the author excluded, whether or not they count.
+    pub total_approvals: usize,
 }
 
 /// The role a merge needs, and whether the caller has it.
@@ -525,10 +528,15 @@ pub struct RoleGate {
     pub satisfied: bool,
 }
 
+/// The approvals of a group: only approvals by maintainers of the project count toward
+/// `required`; `total` also has the others, which are shown but do not count.
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalGate {
+    /// Approvals that count: by maintainers, the author excluded.
     pub count: i64,
+    /// Every approval, the author excluded.
+    pub total: i64,
     pub required: i64,
     pub satisfied: bool,
 }
@@ -637,6 +645,7 @@ pub fn gates(
         };
         let approvals = ApprovalGate {
             count: i64::try_from(status.approvals).unwrap_or(i64::MAX),
+            total: i64::try_from(status.total_approvals).unwrap_or(i64::MAX),
             required: i64::from(settings.approvals_required),
             satisfied: status.approvals >= settings.approvals_required as usize,
         };
@@ -1006,14 +1015,17 @@ mod tests {
             GroupStatus {
                 draft: false,
                 approvals: 1,
+                total_approvals: 2,
             },
             GroupStatus {
                 draft: true,
                 approvals: 2,
+                total_approvals: 2,
             },
             GroupStatus {
                 draft: false,
                 approvals: 1,
+                total_approvals: 1,
             },
         ];
         let reports = gates(
@@ -1031,6 +1043,7 @@ mod tests {
             first.approvals,
             ApprovalGate {
                 count: 1,
+                total: 2,
                 required: 1,
                 satisfied: true,
             }
@@ -1066,10 +1079,12 @@ mod tests {
             GroupStatus {
                 draft: false,
                 approvals: 0,
+                total_approvals: 2,
             },
             GroupStatus {
                 draft: false,
                 approvals: 3,
+                total_approvals: 3,
             },
         ];
         let settings = MergeSettings {

@@ -573,7 +573,8 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
         target_bookmarks: ["main".to_owned()].into(),
     };
     let (bookmark, proposal) = (pb::RefKind::Bookmark, pb::RefKind::Proposal);
-    let pinned = || project.current_op().pinned_commits.clone();
+    let pinned = || -> Vec<Bytes> { project.pinned_commits().iter().cloned().collect() };
+    let added = || project.current_op().added_pins.clone();
 
     let (pack, t1) = commit("trunk 1", None);
     publish(&project, pack, bookmark, ref_update("main", None, Some(&t1)), &context, Authority::Protocol).await;
@@ -581,46 +582,60 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
     publish(&project, pack, bookmark, ref_update("feature", None, Some(&s1)), &context, Authority::Protocol).await;
     let (pack, p1) = commit("proposal 1", None);
     publish(&project, pack, proposal, ref_update("pr-1", None, Some(&p1)), &none, Authority::Server).await;
-    // Creating refs pins nothing; neither does fast-forwarding the target.
+    // Creating refs pins nothing; neither does fast-forwarding the target or the source.
     let (pack, t2) = commit("trunk 2", Some(&t1));
     publish(&project, pack, bookmark, ref_update("main", Some(&t1), Some(&t2)), &context, Authority::Protocol).await;
-    assert!(pinned().is_empty());
-
-    // Any change of a source bookmark pins its old target.
     let (pack, s2) = commit("source 2", Some(&s1));
     publish(&project, pack, bookmark, ref_update("feature", Some(&s1), Some(&s2)), &context, Authority::Protocol).await;
-    assert_eq!(pinned(), sorted(&[&s1]));
+    assert!(pinned().is_empty());
+
+    // A non-fast-forward move of a source bookmark pins its old target (the push context of an
+    // anonymous push has the same source bookmarks).
+    let (pack, s3) = commit("rewritten source", None);
+    publish(&project, pack, bookmark, ref_update("feature", Some(&s2), Some(&s3)), &context, Authority::Protocol).await;
+    assert_eq!(pinned(), sorted(&[&s2]));
+    assert_eq!(added(), [s2.clone()]);
 
     // A non-fast-forward move of a target bookmark pins its old target.
     let (pack, x) = commit("rewritten trunk", None);
     publish(&project, pack, bookmark, ref_update("main", Some(&t2), Some(&x)), &context, Authority::Protocol).await;
-    assert_eq!(pinned(), sorted(&[&s1, &t2]));
+    assert_eq!(pinned(), sorted(&[&s2, &t2]));
+    // Each operation stores only what it pinned, never the whole set.
+    assert_eq!(added(), [t2.clone()]);
 
-    // Any change of a proposal ref pins its old target.
+    // A non-fast-forward move of a proposal ref pins its old target.
     let (pack, p2) = commit("proposal 2", None);
     publish(&project, pack, proposal, ref_update("pr-1", Some(&p1), Some(&p2)), &context, Authority::Protocol).await;
-    let pins = sorted(&[&s1, &t2, &p1]);
+    let pins = sorted(&[&s2, &t2, &p1]);
     assert_eq!(pinned(), pins);
 
-    // Unrelated pushes carry the pins forward.
+    // Unrelated pushes keep the pins.
     let (pack, d) = commit("dropped", None);
     publish(&project, pack, bookmark, ref_update("scratch", None, Some(&d)), &none, Authority::Protocol).await;
     publish(&project, vec![], bookmark, ref_update("scratch", Some(&d), None), &none, Authority::Protocol).await;
     assert_eq!(pinned(), pins);
+    assert!(added().is_empty());
     // So does compaction.
     let compacted = project.maybe_compact().await.unwrap();
     assert!(compacted.is_some());
     assert_eq!(pinned(), pins);
     let ops_before_prune = project.current_op().seq;
+    // Another process, loaded now, sees them too.
+    let other = Registry::new(storage.clone(), Limits::default())
+        .get(&key)
+        .await
+        .unwrap();
+    assert_eq!(other.pinned_commits(), project.pinned_commits());
 
     // Prune keeps the refs' and the pins' history and drops the rest.
     let report = prune::prune(storage.clone(), &key, false).await.unwrap();
     assert_eq!(report.op_seq, Some(ops_before_prune + 1));
     assert_eq!(report.removed_commits, 1);
-    // Every commit but `d` (t1 is t2's parent).
-    assert_eq!(report.retained_commits, 7);
-    let op = storage.latest_op(project.id).await.unwrap().unwrap();
-    assert_eq!(op.pinned_commits, pins);
+    // Every commit but `d` (t1 is t2's parent, s1 is s2's).
+    assert_eq!(report.retained_commits, 8);
+    let (op, stored_pins) = storage.latest_op_with_pins(project.id).await.unwrap().unwrap();
+    assert!(op.added_pins.is_empty() && op.removed_pins.is_empty());
+    assert_eq!(stored_pins.into_iter().collect::<Vec<_>>(), pins);
     let view = op.view.unwrap();
     assert_eq!(view.proposals[0].target, target(&p2));
     let fresh = server(&store).await;
@@ -630,6 +645,7 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
         (&x, StatusCode::OK),
         (&s1, StatusCode::OK),
         (&s2, StatusCode::OK),
+        (&s3, StatusCode::OK),
         (&p1, StatusCode::OK),
         (&p2, StatusCode::OK),
         (&d, StatusCode::NOT_FOUND),
@@ -639,8 +655,35 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
         assert_eq!(actual, status, "commit {}", hex::encode(id));
     }
 
-    // A later push still carries them forward.
+    // A later fast-forward of the proposal keeps them and pins nothing.
     let (pack, p3) = commit("proposal 3", Some(&p2));
     publish(&project, pack, proposal, ref_update("pr-1", Some(&p2), Some(&p3)), &context, Authority::Protocol).await;
-    assert_eq!(pinned(), sorted(&[&s1, &t2, &p1, &p2]));
+    assert_eq!(pinned(), pins);
+    assert!(added().is_empty());
+
+    // Unpinning a commit that isn't pinned fails and changes nothing.
+    let seq = storage.latest_seq(project.id).await.unwrap();
+    let err = prune::unpin(storage.clone(), &key, &[p1.clone(), x.clone()])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("is not pinned"), "{err}");
+    assert_eq!(storage.latest_seq(project.id).await.unwrap(), seq);
+
+    // Unpin, then prune, removes the old proposal head.
+    let unpinned = prune::unpin(storage.clone(), &key, &[p1.clone()]).await.unwrap();
+    other.refresh().await.unwrap();
+    assert_eq!(other.current_op().seq, unpinned);
+    assert_eq!(other.current_op().removed_pins, [p1.clone()]);
+    assert_eq!(
+        other.pinned_commits().iter().cloned().collect::<Vec<_>>(),
+        sorted(&[&s2, &t2])
+    );
+    let report = prune::prune(storage.clone(), &key, false).await.unwrap();
+    assert_eq!(report.removed_commits, 1);
+    let fresh = server(&store).await;
+    for (id, status) in [(&p1, StatusCode::NOT_FOUND), (&s2, StatusCode::OK)] {
+        let uri = format!("{PROJECT}/-/objects/commit/{}", hex::encode(id));
+        let (actual, _) = call(&fresh, "GET", &uri, CONTENT_TYPE_PROTOBUF, vec![]).await;
+        assert_eq!(actual, status, "commit {}", hex::encode(id));
+    }
 }

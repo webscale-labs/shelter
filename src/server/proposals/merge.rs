@@ -4,15 +4,22 @@
 //! A merge lands the next `groups` merge groups `G_1..G_m` of a proposal on its target bookmark
 //! and rebases the rest of the stack onto the new target, in one operation:
 //!
-//! 1. **Pre-flight**, under the project's [`indexer::lock`]: a leftover intent is finished first
-//!    ([`recover`]). The proposal must be draft or open; its stack and gates come from the
-//!    current view ([`service::evaluate`]). A missing or conflicted target or source is
-//!    `409 target_missing` / `source_missing`, an unreadable stack `409 not_mergeable`. Each of
-//!    `G_1..G_m` must be `mergeable` for the caller, else `409 not_mergeable` with the gate report
-//!    of those groups as `details.groups`.
+//! 1. **Pre-flight**, under the project's [`indexer::lock`]: the indexer runs first
+//!    ([`indexer::index_locked`], which also finishes leftover intents with [`recover`]), so the
+//!    plan sees every push with its cuts reconciled. The proposal must be draft or open; its
+//!    stack and gates come from one snapshot and the view of its operation
+//!    ([`service::evaluate`]). A missing or conflicted target or source is
+//!    `409 target_missing` / `source_missing`, an unreadable stack `409 not_mergeable`. The
+//!    stack's head must be the request's `head_commit_id` (the head the caller saw), else
+//!    `409 stale_state`. Each of `G_1..G_m` must be `mergeable` for the caller (approvals count
+//!    only maintainers, [`service::evaluate`]), else `409 not_mergeable` with the gate report of
+//!    those groups as `details.groups`. A final merge with `delete_bookmark` may not delete the
+//!    project's default bookmark or a bookmark another draft or open proposal uses
+//!    (`409 bookmark_in_use`).
 //! 2. **Rewrite**, a job on the current snapshot under the revset timeout. Commits that already
 //!    sit where they belong are kept: a group whose base is the target is fast-forwarded, so its
-//!    commits (and signatures) stay. With `rebase`, every other commit of the landed groups is
+//!    commits (and signatures) stay; so does a root of the stack that has the target among its
+//!    parents. With `rebase`, every other commit of the landed groups is
 //!    rebased with `jj_lib::rewrite` (change IDs kept): a commit with no parent in the stack
 //!    moves onto the target, the others onto their rewritten parents. With `squash`, each group
 //!    becomes one new commit on the target whose tree is the 3-way merge of the target with the
@@ -26,13 +33,16 @@
 //!    ends with it, so the job hands back the objects it wrote.
 //! 3. **Publish**: the objects are packed and ingested, the intent is stored in
 //!    `proposals.pending_merge` ([`PendingMerge`], G5), and one operation is published with
-//!    [`Authority::Server`]: the target bookmark moves (compare-and-swap) to the new target; an
+//!    [`Authority::Server`]: the target bookmark moves (compare-and-swap) to the new target; the
+//!    source ref is always compare-and-swapped from the planned head, also when it stays (an
 //!    anonymous proposal's `pr-N` moves to the new head, or is deleted after its final group; a
-//!    bookmark source moves, or is deleted after the final group with `delete_bookmark`. The old
-//!    head and the original tip of each landed group are pinned, so the commits a merge
-//!    replaced stay readable. A concurrent change (a `STALE` result) clears the intent and
-//!    retries from step 1, at most [`ATTEMPTS`] times, then `409 stale_state`. The intent then
-//!    records the operation.
+//!    bookmark source moves, or is deleted after the final group with `delete_bookmark`). The
+//!    old head and the original tip of each landed group are pinned, so the commits a merge
+//!    replaced stay readable. A `STALE` target (a concurrent push to it) clears the intent and
+//!    retries from step 1, at most [`ATTEMPTS`] times, then `409 stale_state`; a `STALE` source
+//!    (the proposal moved) clears it and is `409 stale_state` at once. An error from the publish
+//!    keeps the intent for [`recover`], since the operation may have been written. The intent
+//!    then records the operation.
 //! 4. **Finalize** ([`finalize`]), one transaction: the landed groups freeze (`merged`, order,
 //!    strategy, merger, operation, base and head, change IDs), approvals of remaining commits
 //!    that rebased without conflicts move to their new commits (`proposal_review_commits`), each
@@ -51,10 +61,12 @@
 //! A dry run plans the same way (the job runs, gates and conflicts are checked) and returns the
 //! [`MergeResult`] without publishing.
 //!
-//! [`recover`] finishes an intent that a crash left behind, before every merge and every indexer
-//! run (so also at startup): if the operation log holds an operation that moved the target
-//! bookmark from the intent's old target to its new one, the intent is finalized with it, else
-//! it is dropped.
+//! [`recover`] finishes an intent that a crash or a failed publish left behind, whatever state
+//! its proposal is in now, before every merge and every indexer run (so also at startup): if
+//! the operation log holds an operation the server published (`client` `shelter-server`) that
+//! moved the target bookmark from the intent's old target to its new one and the source ref
+//! from the old head to the new one (or left it alone when it stays), the intent is finalized
+//! with it, else it is dropped.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -85,7 +97,7 @@ use shelter_proto::pb::ref_update_result::Outcome;
 use super::dto::{GateError, ProposalDetail};
 use super::indexer;
 use super::rows;
-use super::rows::{Row, db_err};
+use super::rows::db_err;
 use super::service;
 use super::stack::{Group, MergeGates, MergeSettings, Stack};
 use crate::AppState;
@@ -116,6 +128,9 @@ pub const ATTEMPTS: usize = 3;
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeRequest {
+    /// The proposal head the caller saw (hex): a merge whose source ref is elsewhere by the time
+    /// it plans is `409 stale_state`, never re-planned onto another head.
+    pub head_commit_id: String,
     /// How many consecutive groups to land, from the next one; defaults to 1.
     pub groups: Option<u32>,
     /// Defaults to `rebase`.
@@ -123,8 +138,10 @@ pub struct MergeRequest {
     /// The description of the squashed commit (`squash` of one group only); defaults to the
     /// titles of the group's changes.
     pub message: Option<String>,
-    /// Deletes a bookmark proposal's source bookmark when its final group lands. An anonymous
-    /// proposal's `pr-N` is always deleted then.
+    /// Deletes a bookmark proposal's source bookmark when its final group lands; refused for
+    /// the project's default bookmark and for a bookmark another draft or open proposal uses as
+    /// its source or target (`409 bookmark_in_use`). An anonymous proposal's `pr-N` is always
+    /// deleted then.
     #[serde(default)]
     pub delete_bookmark: bool,
     /// Closes the linked issues when the final group lands; defaults to true.
@@ -198,6 +215,12 @@ pub struct PendingMerge {
     /// The last group lands: the proposal merges.
     pub final_merge: bool,
     pub close_issues: bool,
+    /// The proposal's source ref, and whether it is a proposal ref (`pr-N`) or a bookmark.
+    pub source_ref: String,
+    pub source_is_proposal: bool,
+    /// Hex commit IDs of the source ref before and after; `None` after: deleted.
+    pub old_head: String,
+    pub new_head: Option<String>,
 }
 
 /// A group of a [`PendingMerge`].
@@ -237,21 +260,44 @@ impl PendingMerge {
         serde_json::to_value(self).map_err(ApiError::internal)
     }
 
-    /// Whether `op` is this merge's operation: it moved the target bookmark from the old target
-    /// to the new one.
+    /// Whether `op` is this merge's operation: the server published it, it moved the target
+    /// bookmark from the old target to the new one, and it moved the source ref from the old
+    /// head to the new one (or left it alone when the head stays).
     fn matches(&self, op: &pb::StoredOperation) -> bool {
+        if op.client != service::CLIENT {
+            return false;
+        }
         let hex = |target: &Option<pb::RefTarget>| {
             target
                 .as_ref()
                 .and_then(pb::RefTarget::as_normal)
                 .map(|id| to_hex(id))
         };
-        op.changes.iter().any(|change| {
-            change.kind() == pb::RefKind::Bookmark
-                && change.name == self.to_bookmark
-                && hex(&change.old_target).as_deref() == Some(self.old_target.as_str())
-                && hex(&change.new_target).as_deref() == Some(self.new_target.as_str())
-        })
+        let source_kind = if self.source_is_proposal {
+            pb::RefKind::Proposal
+        } else {
+            pb::RefKind::Bookmark
+        };
+        let changed = |kind: pb::RefKind, name: &str| {
+            op.changes
+                .iter()
+                .find(|change| change.kind() == kind && change.name == name)
+        };
+        let target_moved =
+            changed(pb::RefKind::Bookmark, &self.to_bookmark).is_some_and(|change| {
+                hex(&change.old_target).as_deref() == Some(self.old_target.as_str())
+                    && hex(&change.new_target).as_deref() == Some(self.new_target.as_str())
+            });
+        let source = changed(source_kind, &self.source_ref);
+        let source_moved = if self.new_head.as_deref() == Some(self.old_head.as_str()) {
+            source.is_none()
+        } else {
+            source.is_some_and(|change| {
+                hex(&change.old_target).as_deref() == Some(self.old_head.as_str())
+                    && hex(&change.new_target) == self.new_head
+            })
+        };
+        target_moved && source_moved
     }
 }
 
@@ -306,15 +352,17 @@ pub async fn merge(
     let project_id = target.row.id.clone();
     let (pending, op_seq) = {
         let _guard = indexer::lock(&project_id).await;
-        recover(state, &target.project, &project_id).await?;
         let mut attempt = 1;
         loop {
+            // Indexing first (which also finishes leftover intents) reconciles the cuts of every
+            // push the plan is about to see.
+            indexer::index_locked(state, &target.project, &project_id, None).await?;
             let plan = plan(state, caller, &target, number, &request, strategy, count).await?;
             if dry_run {
                 break (plan.pending, None);
             }
-            match publish(state, &target.project, &plan).await? {
-                Some(seq) => {
+            match publish(state, &target.project, &project_id, &plan).await? {
+                Published::Done(seq) => {
                     let mut pending = plan.pending;
                     pending.op_seq = Some(seq);
                     finalize(state, &plan.proposal_id, &pending, seq).await?;
@@ -335,13 +383,20 @@ pub async fn merge(
                     }
                     break (pending, Some(seq));
                 }
-                None if attempt < ATTEMPTS => attempt += 1,
-                None => {
+                Published::TargetMoved if attempt < ATTEMPTS => attempt += 1,
+                Published::TargetMoved => {
                     return Err(ApiError::conflict(
                         "stale_state",
                         format!(
-                            "proposal #{number} or its target changed during the merge; try again"
+                            "the target of proposal #{number} kept changing during the merge; \
+                             try again"
                         ),
+                    ));
+                }
+                Published::SourceMoved => {
+                    return Err(ApiError::conflict(
+                        "stale_state",
+                        format!("proposal #{number} changed during the merge; review it again"),
                     ));
                 }
             }
@@ -414,10 +469,8 @@ async fn plan(
         .await
         .map_err(db_err)?;
     let role = service::role(state, &target.row, caller).await?;
-    // The view first: the snapshot is at least as new, so it knows every commit the view names.
-    let view = project.current_view();
+    let (snapshot, view) = service::snapshot_view(state, project).await?;
     let base_seq = view.op_seq;
-    let snapshot = state.registry.snapshot(&project.key, None).await?;
     let evaluation = service::evaluate(
         state,
         &snapshot,
@@ -459,6 +512,16 @@ async fn plan(
             format!("the stack of proposal #{number} cannot be read"),
         ));
     };
+    if stack.head().hex() != request.head_commit_id.to_ascii_lowercase() {
+        return Err(ApiError::conflict(
+            "stale_state",
+            format!(
+                "proposal #{number} is at {} now, not {}; review it again",
+                stack.head().hex(),
+                request.head_commit_id
+            ),
+        ));
+    }
     let count = count as usize;
     if count > partition.groups.len() {
         return Err(ApiError::bad_request(
@@ -496,6 +559,12 @@ async fn plan(
             ApiError::internal(format!("proposal #{number} lacks the row of a merge group"))
         })?;
         group_rows.push(found.id.clone());
+    }
+    if count == partition.groups.len()
+        && request.delete_bookmark
+        && proposal.source_kind == ProposalSourceKind::Bookmark
+    {
+        ensure_deletable(state, target, row.number, &proposal.source_ref).await?;
     }
 
     let rewritten = rewrite(
@@ -537,6 +606,8 @@ async fn plan(
         .filter(|group| group.state == ProposalGroupState::Merged)
         .count();
     let final_merge = count == partition.groups.len();
+    let delete_source = final_merge
+        && (proposal.source_kind == ProposalSourceKind::Anonymous || request.delete_bookmark);
     let old_head = stack.head().clone();
     let new_head = rewritten
         .new_head
@@ -575,6 +646,10 @@ async fn plan(
         remaining: rewritten.remaining,
         final_merge,
         close_issues: request.close_issues.unwrap_or(true),
+        source_ref: proposal.source_ref.clone(),
+        source_is_proposal: proposal.source_kind == ProposalSourceKind::Anonymous,
+        old_head: old_head.hex(),
+        new_head: (!delete_source).then(|| new_head.hex()),
     };
 
     let source_kind = rows::source_kind(proposal);
@@ -587,23 +662,21 @@ async fn plan(
             force: false,
         },
     )];
-    let delete_source = final_merge
-        && (proposal.source_kind == ProposalSourceKind::Anonymous || request.delete_bookmark);
-    if delete_source || new_head != old_head {
-        updates.push((
-            source_kind,
-            pb::RefUpdate {
-                name: proposal.source_ref.clone(),
-                expected: normal(&old_head),
-                new_target: if delete_source {
-                    None
-                } else {
-                    normal(&new_head)
-                },
-                force: false,
+    // The source ref is always compare-and-swapped, also when its head stays: a push to it after
+    // the plan makes the merge stale instead of landing commits nobody approved.
+    updates.push((
+        source_kind,
+        pb::RefUpdate {
+            name: proposal.source_ref.clone(),
+            expected: normal(&old_head),
+            new_target: if delete_source {
+                None
+            } else {
+                normal(&new_head)
             },
-        ));
-    }
+            force: false,
+        },
+    ));
     let mut pins = vec![bytes_of(&old_head)];
     for group in landed {
         if let Some(tip) = stack.tip(group) {
@@ -638,6 +711,41 @@ async fn plan(
     })
 }
 
+/// Fails unless a final merge may delete the source bookmark `bookmark` of proposal
+/// `#number`: not the project's default bookmark, and no other draft or open proposal uses it as
+/// its source or target (`409 bookmark_in_use`).
+async fn ensure_deletable(
+    state: &AppState,
+    target: &service::Target,
+    number: i32,
+    bookmark: &str,
+) -> ApiResult<()> {
+    if bookmark == target.row.default_bookmark {
+        return Err(ApiError::conflict(
+            "bookmark_in_use",
+            format!("{bookmark} is the project's default bookmark and cannot be deleted"),
+        ));
+    }
+    let active = rows::active(&state.db, &target.row.id)
+        .await
+        .map_err(db_err)?;
+    if let Some(other) = active.iter().find(|other| {
+        other.number != number
+            && (other.proposal.to_bookmark == bookmark
+                || (other.proposal.source_kind == ProposalSourceKind::Bookmark
+                    && other.proposal.source_ref == bookmark))
+    }) {
+        return Err(ApiError::conflict(
+            "bookmark_in_use",
+            format!(
+                "proposal #{} uses {bookmark}, so merging #{number} cannot delete it",
+                other.number
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Why a group's gates fail, for a `not_mergeable` message.
 fn blockers(gates: &MergeGates) -> Vec<String> {
     let mut reasons = Vec::new();
@@ -646,7 +754,7 @@ fn blockers(gates: &MergeGates) -> Vec<String> {
     }
     if !gates.approvals.satisfied {
         reasons.push(format!(
-            "has {} of {} approvals",
+            "has {} of {} approvals by maintainers",
             gates.approvals.count, gates.approvals.required
         ));
     }
@@ -863,7 +971,9 @@ async fn rewrite(
 
 /// Rebases `old` onto the rewritten versions of its parents in the stack (`mapping`), or onto
 /// `onto` when it has no parent in the stack; parents outside the stack stay, unless they are
-/// ancestors of the others. `None` when its parents stay the same, so it is kept as it is.
+/// ancestors of the others. `None` when its parents stay the same, so it is kept as it is; also
+/// for a root that already has `onto` among its parents (its other parents are outside the
+/// stack, so ancestors of `onto`): it already sits on the target.
 async fn rebase(
     mut_repo: &mut MutableRepo,
     old: &Commit,
@@ -881,6 +991,8 @@ async fn rebase(
                 new_parents.push(parent.clone());
             }
         }
+    } else if parents.contains(onto) {
+        return Ok(None);
     } else {
         new_parents.push(onto.clone());
     }
@@ -990,9 +1102,25 @@ fn default_message(commits: &[Commit]) -> String {
     message
 }
 
-/// Stores the intent, publishes the plan's operation, and records it (step 3); `None` when a
-/// concurrent change made it stale (the intent is cleared).
-async fn publish(state: &AppState, project: &Project, plan: &Plan) -> ApiResult<Option<u64>> {
+/// How a merge's publish went.
+enum Published {
+    /// The operation published as `seq`.
+    Done(u64),
+    /// The target bookmark moved since the plan (the intent is cleared): plan again.
+    TargetMoved,
+    /// The source ref moved since the plan (the intent is cleared): `stale_state`.
+    SourceMoved,
+}
+
+/// Stores the intent, publishes the plan's operation, and records it (step 3). A rejection
+/// clears the intent. An error keeps it, since the operation may have published before the
+/// error: [`recover`] decides from the operation log, right away and again on later runs.
+async fn publish(
+    state: &AppState,
+    project: &Project,
+    project_id: &ProjectId,
+    plan: &Plan,
+) -> ApiResult<Published> {
     let packs = if plan.pack.is_empty() {
         Vec::new()
     } else {
@@ -1024,19 +1152,35 @@ async fn publish(state: &AppState, project: &Project, plan: &Plan) -> ApiResult<
     let response = match response {
         Ok(response) => response,
         Err(err) => {
-            set_pending(state, &plan.proposal_id, None).await?;
+            if let Err(recovery) = recover(state, project, project_id).await {
+                tracing::warn!(
+                    project = %project.key,
+                    number = plan.number,
+                    "cannot settle the intent of a failed merge yet: {recovery}"
+                );
+            }
             return Err(err);
         }
     };
     if !response.accepted {
         set_pending(state, &plan.proposal_id, None).await?;
-        if response
-            .results
-            .iter()
-            .any(|result| result.outcome() == Outcome::Stale)
-        {
+        let stale = |kind: pb::RefKind, name: &str| {
+            response.results.iter().any(|result| {
+                result.outcome() == Outcome::Stale && result.kind() == kind && result.name == name
+            })
+        };
+        let source_kind = if plan.pending.source_is_proposal {
+            pb::RefKind::Proposal
+        } else {
+            pb::RefKind::Bookmark
+        };
+        if stale(source_kind, &plan.pending.source_ref) {
+            tracing::info!(project = %project.key, number = plan.number, "merge went stale: the proposal moved");
+            return Ok(Published::SourceMoved);
+        }
+        if stale(pb::RefKind::Bookmark, &plan.pending.to_bookmark) {
             tracing::info!(project = %project.key, number = plan.number, "merge went stale; retrying");
-            return Ok(None);
+            return Ok(Published::TargetMoved);
         }
         let reasons: Vec<&str> = response
             .results
@@ -1059,7 +1203,7 @@ async fn publish(state: &AppState, project: &Project, plan: &Plan) -> ApiResult<
     {
         tracing::warn!(project = %project.key, "the projects table missed an update: {err}");
     }
-    Ok(Some(seq))
+    Ok(Published::Done(seq))
 }
 
 async fn set_pending(
@@ -1202,6 +1346,7 @@ pub(super) async fn finalize(
     if pending.final_merge {
         edit.state = Set(ProposalState::Merged);
         edit.merged_at = Set(Some(now));
+        edit.closed_at = Set(None);
         edit.last_op_seq = Set(Some(op_seq));
         rows::event(
             &txn,
@@ -1242,24 +1387,21 @@ pub(super) async fn finalize(
     Ok(())
 }
 
-/// Finishes or drops the intents that crashed merges of the project left (see the module
-/// documentation). The caller holds the project's [`indexer::lock`].
+/// Finishes or drops the intents that crashed or failed merges of the project left, whatever
+/// state their proposal is in now (see the module documentation). The caller holds the
+/// project's [`indexer::lock`].
 pub(super) async fn recover(
     state: &AppState,
     project: &Project,
     project_id: &ProjectId,
 ) -> ApiResult<()> {
-    let active = rows::active(&state.db, project_id).await.map_err(db_err)?;
-    let pending: Vec<&Row> = active
-        .iter()
-        .filter(|row| row.proposal.pending_merge.is_some())
-        .collect();
+    let pending = rows::pending(&state.db, project_id).await.map_err(db_err)?;
     if pending.is_empty() {
         return Ok(());
     }
     project.refresh().await?;
     let current = project.current_op();
-    for row in pending {
+    for row in &pending {
         let proposal = &row.proposal;
         let json = proposal.pending_merge.clone().unwrap_or_default();
         let intent: PendingMerge = match serde_json::from_value(json) {

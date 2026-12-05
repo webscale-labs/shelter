@@ -106,7 +106,7 @@ impl Fixture {
             packs: current.packs.clone(),
             changes: vec![],
             added_packs: vec![],
-            pinned_commits: vec![],
+            ..Default::default()
         };
         assert!(self.store.storage.publish_op(project.id, &op).await.unwrap());
     }
@@ -392,7 +392,7 @@ async fn conflicted_bookmarks_are_kept_as_merges() {
         packs: current.packs.clone(),
         changes: vec![],
         added_packs: vec![],
-        pinned_commits: vec![],
+        ..Default::default()
     };
     assert!(fixture.store.storage.publish_op(project.id, &op).await.unwrap());
 

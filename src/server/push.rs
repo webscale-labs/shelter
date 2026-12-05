@@ -8,11 +8,12 @@
 //!    and joins the named `packs`.
 //! 2. Every ref update is evaluated against the current view of its kind
 //!    (bookmarks, tags, proposals), in this order: valid name, not updated
-//!    twice; a bookmark created with a reserved proposal name (`pr-N`) is
-//!    INVALID; a proposal ref must have the form `pr-N`, and a protocol push
-//!    may only move an existing proposal ref the caller may update
-//!    ([`PushContext::writable_proposals`]), never create or delete one;
-//!    valid new target (a single commit on the server or in the pushed
+//!    twice; a bookmark created with a name reserved for proposal refs
+//!    (`pr-N`, or `pr-N/...`: [`is_reserved_bookmark_name`]) is INVALID; a
+//!    proposal ref must have the form `pr-N`, and a protocol push may only
+//!    move an existing proposal ref the caller may update
+//!    ([`PushContext::writable_proposals`]), never create, delete or force
+//!    one; valid new target (a single commit on the server or in the pushed
 //!    packs, not the root) else INVALID; already at the new target:
 //!    UNCHANGED (so retrying a push whose response was lost succeeds);
 //!    unless forced, `expected` must be the current target else STALE;
@@ -27,12 +28,13 @@
 //!    must exist. This keeps the invariant that the server has the complete
 //!    closure of every commit it knows, which `has` and fetch negotiation
 //!    rely on.
-//! 4. The operation's `pinned_commits` are the previous operation's plus the
-//!    old target of every changed proposal ref, of every changed bookmark in
-//!    [`PushContext::source_bookmarks`], and of every bookmark in
-//!    [`PushContext::target_bookmarks`] that is deleted or moved to a commit
-//!    that doesn't descend from it, plus the publisher's extra pins. Prune
-//!    keeps pinned commits, so proposal history stays readable.
+//! 4. The operation's `added_pins` are the commits of the old target of
+//!    every changed proposal ref, of every changed bookmark in
+//!    [`PushContext::source_bookmarks`] or [`PushContext::target_bookmarks`],
+//!    that is deleted or moved to a commit that doesn't descend from it (a
+//!    fast-forward keeps the old target reachable), plus the publisher's
+//!    extra pins; only commits not pinned yet. Prune keeps pinned commits
+//!    ([`Project::pinned_commits`]), so proposal history stays readable.
 //! 5. A new operation `seq + 1` is written with create-if-absent. If another
 //!    server process won the race, the push is re-evaluated against the new
 //!    state and retried.
@@ -52,6 +54,7 @@ use shelter_proto::pb;
 use shelter_proto::pb::RefKind;
 use shelter_proto::pb::ref_update_result::Outcome;
 use shelter_proto::refs::is_proposal_ref_name;
+use shelter_proto::refs::is_reserved_bookmark_name;
 use shelter_proto::refs::same_target;
 use shelter_proto::refs::validate_ref_target;
 use shelter_proto::walk::Planner;
@@ -72,7 +75,7 @@ const MAX_ATTEMPTS: usize = 5;
 pub struct PushContext {
     /// Proposal refs (`pr-N`) the caller may update through the protocol.
     pub writable_proposals: HashSet<String>,
-    /// Bookmarks that are an open proposal's `source_ref`: their old target is pinned on any change.
+    /// Bookmarks that are an open proposal's `source_ref`: their old target is pinned on a non-fast-forward move.
     pub source_bookmarks: HashSet<String>,
     /// Bookmarks that are an open proposal's `to_bookmark`: their old target is pinned on a non-fast-forward move.
     pub target_bookmarks: HashSet<String>,
@@ -291,19 +294,25 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
             });
         }
 
-        let mut pinned: BTreeSet<Bytes> = current.pinned_commits.iter().cloned().collect();
-        let pinned_before = pinned.len();
+        let pinned = project.pinned_commits();
+        let mut added_pins = BTreeSet::new();
         for change in &changes {
             if pins_old_target(project, &overlay, request.context, change) {
                 let old = change
                     .old_target
                     .as_ref()
                     .expect("checked by pins_old_target");
-                pinned.extend(old.added_ids().cloned());
+                added_pins.extend(old.added_ids().filter(|id| !pinned.contains(*id)).cloned());
             }
         }
-        pinned.extend(request.pins.iter().cloned());
-        if changes.is_empty() && pinned.len() == pinned_before {
+        added_pins.extend(
+            request
+                .pins
+                .iter()
+                .filter(|id| !pinned.contains(*id))
+                .cloned(),
+        );
+        if changes.is_empty() && added_pins.is_empty() {
             return Ok(pb::PushResponse {
                 accepted: true,
                 op_seq: current.seq,
@@ -342,7 +351,8 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
             packs,
             changes,
             added_packs,
-            pinned_commits: pinned.into_iter().collect(),
+            added_pins: added_pins.into_iter().collect(),
+            removed_pins: Vec::new(),
         };
         if !project.storage.publish_op(project.id, &op).await? {
             tracing::info!(project = %project.key, seq, "lost race for operation; retrying push");
@@ -377,12 +387,12 @@ fn pins_old_target(
         return false;
     };
     match change.kind() {
-        RefKind::Proposal => true,
         RefKind::Tag => false,
+        RefKind::Proposal => !is_fast_forward(project, overlay, old, change.new_target.as_ref()),
         RefKind::Bookmark => {
-            context.source_bookmarks.contains(&change.name)
-                || (context.target_bookmarks.contains(&change.name)
-                    && !is_fast_forward(project, overlay, old, change.new_target.as_ref()))
+            (context.source_bookmarks.contains(&change.name)
+                || context.target_bookmarks.contains(&change.name))
+                && !is_fast_forward(project, overlay, old, change.new_target.as_ref())
         }
     }
 }
@@ -456,7 +466,9 @@ fn check_update(
     }
     match kind {
         RefKind::Bookmark
-            if actual.is_none() && update.new_target.is_some() && is_proposal_ref_name(name) =>
+            if actual.is_none()
+                && update.new_target.is_some()
+                && is_reserved_bookmark_name(name) =>
         {
             return (
                 Outcome::Invalid,
@@ -490,6 +502,13 @@ fn check_update(
                     return (
                         Outcome::Invalid,
                         format!("not authorized to update proposal {name}"),
+                    );
+                }
+                if update.force {
+                    return (
+                        Outcome::Invalid,
+                        "proposal refs cannot be force-pushed; push with the expected target"
+                            .into(),
                     );
                 }
             }

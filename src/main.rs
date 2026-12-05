@@ -73,8 +73,11 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Rewrites a project so it only contains objects reachable from its
-    /// bookmarks and tags.
+    /// bookmarks, tags, proposal refs and pinned commits.
     Prune(server::prune::PruneArgs),
+    /// Releases commits pinned for proposal history, so the next prune can
+    /// remove them (e.g. a secret pushed by mistake).
+    Unpin(server::prune::UnpinArgs),
     /// Creates, lists, and revokes a user's API tokens (bearer tokens for `shl`).
     Token(server::tokens::TokenArgs),
 }
@@ -264,6 +267,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         None => serve(storage, &cli.data, cli.serve).await,
         Some(Command::Prune(args)) => server::prune::run(storage, args).await,
+        Some(Command::Unpin(args)) => server::prune::run_unpin(storage, args).await,
         Some(Command::Token(args)) => server::tokens::run(storage, args).await,
     }
 }

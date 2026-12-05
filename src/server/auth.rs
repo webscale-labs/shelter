@@ -339,10 +339,11 @@ treat_auth::guard!(ApiCaller, Caller<ShelterUsers>, AppState);
 
 /// The optional caller of a Shelter protocol request (D1 of `agent-docs/proposals.md`). A
 /// request with an `Authorization: Bearer …` header must authenticate as [`ApiCaller`] does,
-/// else it fails with `401 signed-out`. Every other request is anonymous (`None`): one without
-/// the header, and one with another scheme, such as the `Basic` credentials that an
-/// authenticating proxy in front of the server checks (`docs/operations.md`). No `impl Guard`:
-/// an anonymous request passes.
+/// else it fails with status 401 (protocol code `unauthorized`); so does an `Authorization`
+/// header that isn't visible ASCII, whose scheme can't be read. Every other request is
+/// anonymous (`None`): one without the header, and one with another scheme, such as the
+/// `Basic` credentials that an authenticating proxy in front of the server checks
+/// (`docs/operations.md`). No `impl Guard`: an anonymous request passes.
 #[derive(Clone)]
 pub struct MaybeApiCaller(pub Option<Caller<ShelterUsers>>);
 
@@ -365,9 +366,15 @@ impl FromTreatRequest<AppState> for MaybeApiCaller {
         let bearer = context
             .headers()
             .get(treat::axum::http::header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split_whitespace().next())
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"));
+            .is_some_and(|value| {
+                // An unreadable header takes the bearer path, which rejects it.
+                value.to_str().map_or(true, |value| {
+                    value
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
+                })
+            });
         if !bearer {
             return Ok(Self(None));
         }

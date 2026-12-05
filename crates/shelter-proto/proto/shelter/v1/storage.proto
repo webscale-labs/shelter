@@ -38,13 +38,18 @@ message StoredOperation {
   // What changed relative to operation `seq - 1`.
   repeated RefChange changes = 7;
   repeated string added_packs = 8;
-  // Commits kept for proposal history although the view may no longer
-  // reach them (never part of a `View`, never fetched): replaced proposal
-  // heads, replaced heads of bookmarks that are a proposal's source, and
-  // replaced positions of proposal target bookmarks that were not
-  // fast-forwarded. Sorted and deduplicated; every operation carries the
-  // previous operation's pins forward, and prune keeps them.
-  repeated bytes pinned_commits = 9;
+  // Commits this operation pins for proposal history, kept although the view
+  // may no longer reach them (never part of a `View`, never fetched): a
+  // replaced proposal head, a replaced head of a bookmark that is an open
+  // proposal's source, or a replaced position of an open proposal's target
+  // bookmark, each only when the ref was deleted or moved to a commit that
+  // doesn't descend from it, plus the extra pins of server operations
+  // (merges). Only commits not pinned before. Operations carry deltas, not
+  // the pin set: the set is the table `shelter_pins`, updated in the
+  // transaction that inserts the operation.
+  repeated bytes added_pins = 9;
+  // Commits this operation unpins (`shelter-server unpin`).
+  repeated bytes removed_pins = 10;
 }
 
 // The index of a stored pack. It is stored in front of the pack in the same

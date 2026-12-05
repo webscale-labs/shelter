@@ -43,10 +43,10 @@ All protected web RPCs (`overview`, `all_projects`, `current_user`, etc.) take `
 
 ## API Tokens (`src/server/tokens.rs`)
 
-`treat-auth` keeps API tokens in its auth store as SHA-256 hashes, tied to the user's session version: a ban, or anything else that replaces the session version, ends them. A token is a 64-hex-digit secret sent as `Authorization: Bearer <token>`; `shl auth login` stores it. A token needs a `treat_auth_accounts` row, so its user must have signed in once.
+`treat-auth` keeps API tokens in its auth store as SHA-256 hashes, tied to the user's token version: a ban or a password reset (which change it), the token's expiry, or a revocation ends them; signing out of sessions does not. A token is a 64-hex-digit secret sent as `Authorization: Bearer <token>`; `shl auth login` stores it. A token needs a `treat_auth_accounts` row, so its user must have signed in once.
 
 - **RPCs** (`#[treat::rpc(browser)]`, `SignedIn`): `api_tokens()` lists the user's live tokens (`ApiTokenSummary`: `key`, `name`, `created_at`, `expires_at`); `create_api_token(name)` returns `CreatedApiToken { token, summary }` (`token` is `#[form(sensitive)]`), the token shown only then, valid 90 days, and needs a fresh session (else `reauth-required`); `revoke_api_token(key)` returns whether the user had it.
-- **Server subcommand** (operators, beside `prune`): `shelter-server token create --user <github-login> [--name N]` prints the token once on stdout (90 days); `token list --user <login>` prints key, name, creation, and end; `token revoke --user <login> <key>`. Logins compare case-insensitively, with an optional `@`.
+- **Server subcommand** (operators, beside `prune` and `unpin`): `shelter-server token create --user <github-login> [--name N]` prints the token once on stdout (90 days); `token list --user <login>` prints key, name, creation, and end; `token revoke --user <login> <key>`. Logins compare case-insensitively, with an optional `@`; a login that matches several users (`Alice` and `alice`) fails instead of picking one.
 
 ## App Shell
 

@@ -1,14 +1,22 @@
-//! `shelter-server prune`: removes everything a project's view can't reach.
+//! `shelter-server prune`: removes everything a project's view can't reach;
+//! `shelter-server unpin`: releases pinned commits so a later prune can remove
+//! them.
 //!
 //! Prune plans a full clone of the current view (every term of every
-//! bookmark, tag and proposal ref) and of the operation's pinned commits with
-//! the shared [`Planner`], copies the stored frames of every planned object
-//! into one new pack, and publishes an operation that keeps the view and the
-//! pins and lists only that pack. Server processes that pick the operation up
-//! rebuild their index from the new pack list. The replaced packs stay
-//! readable for the superseded grace period, so in-flight reads keep working;
-//! then the serving process releases them and the asset collection removes
-//! their bytes.
+//! bookmark, tag and proposal ref) and of the project's pinned commits
+//! ([`Project::pinned_commits`]) with the shared [`Planner`], copies the
+//! stored frames of every planned object into one new pack, and publishes an
+//! operation that keeps the view and lists only that pack. Server processes
+//! that pick the operation up rebuild their index from the new pack list. The
+//! replaced packs stay readable for the superseded grace period, so in-flight
+//! reads keep working; then the serving process releases them and the asset
+//! collection removes their bytes.
+//!
+//! Pins keep proposal history forever (D4 of `agent-docs/proposals.md`). Unpin
+//! is the operator's way out, e.g. for a secret that was pushed by mistake: it
+//! publishes an operation whose `removed_pins` are the given commits. Proposal
+//! revisions and threads that refer to them become unreadable once a prune
+//! removed them.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -43,6 +51,19 @@ pub struct PruneArgs {
     /// Report what would be removed without changing anything.
     #[arg(long)]
     pub dry_run: bool,
+}
+
+/// Releases pinned commits (kept for proposal history), so that the next
+/// prune removes them unless a ref still reaches them.
+#[derive(clap::Args, Debug)]
+pub struct UnpinArgs {
+    /// Project path, e.g. `alice/project`.
+    #[arg(long)]
+    pub project: String,
+
+    /// Full commit IDs (hex) to unpin.
+    #[arg(required = true)]
+    pub commits: Vec<String>,
 }
 
 /// How often prune starts over after another writer published an operation
@@ -126,9 +147,8 @@ pub async fn prune(
                 ..view
             }),
             packs: vec![pack_id.clone()],
-            changes: vec![],
             added_packs: vec![pack_id],
-            pinned_commits: current.pinned_commits.clone(),
+            ..Default::default()
         };
         if !storage.publish_op(project.id, &op).await? {
             tracing::info!(project = %key, attempt, "another writer published operation {seq}; starting over");
@@ -137,6 +157,64 @@ pub async fn prune(
         report.op_seq = Some(seq);
         report.removed_cache_entries = storage.drop_clones(project.id).await?;
         return Ok(report);
+    }
+    bail!("project {key} kept changing; gave up after {MAX_ATTEMPTS} attempts")
+}
+
+pub async fn run_unpin(storage: Arc<Storage>, args: UnpinArgs) -> anyhow::Result<()> {
+    let key = ProjectPath::parse(&args.project)
+        .with_context(|| format!("invalid project path {:?}", args.project))?;
+    let commits = args
+        .commits
+        .iter()
+        .map(|id| {
+            hex::decode(id)
+                .map(Bytes::from)
+                .with_context(|| format!("invalid commit ID {id:?}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let seq = unpin(storage, &key, &commits).await?;
+    println!(
+        "{key}: unpinned {} commits at operation {seq}; run `shelter-server prune {key}` to \
+         remove those no ref reaches",
+        commits.len()
+    );
+    Ok(())
+}
+
+/// Unpins `commits` of `key` in a new operation and returns its sequence
+/// number. Fails, changing nothing, if one of them isn't pinned.
+pub async fn unpin(
+    storage: Arc<Storage>,
+    key: &ProjectPath,
+    commits: &[Bytes],
+) -> anyhow::Result<u64> {
+    for attempt in 1..=MAX_ATTEMPTS {
+        let registry = Registry::new(storage.clone(), Limits::default());
+        let project = registry.get(key).await?;
+        let pinned = project.pinned_commits();
+        if let Some(id) = commits.iter().find(|id| !pinned.contains(*id)) {
+            bail!("commit {} is not pinned in {key}", to_hex(id));
+        }
+        let current = project.current_op();
+        let seq = current.seq + 1;
+        let op = pb::StoredOperation {
+            seq,
+            timestamp_millis: now_millis(),
+            description: format!("unpin {} commits", commits.len()),
+            client: "shelter-server unpin".into(),
+            view: current.view.clone().map(|view| pb::View {
+                op_seq: seq,
+                ..view
+            }),
+            packs: current.packs.clone(),
+            removed_pins: commits.to_vec(),
+            ..Default::default()
+        };
+        if storage.publish_op(project.id, &op).await? {
+            return Ok(seq);
+        }
+        tracing::info!(project = %key, attempt, "another writer published operation {seq}; starting over");
     }
     bail!("project {key} kept changing; gave up after {MAX_ATTEMPTS} attempts")
 }
@@ -175,7 +253,7 @@ async fn plan_rewrite(project: &Project) -> anyhow::Result<Rewrite> {
                 wants.push(node);
             }
         }
-        for id in &op.pinned_commits {
+        for id in project.pinned_commits().iter() {
             let node = graph.lookup(id).with_context(|| {
                 format!("pinned commit {} is not in the commit graph", to_hex(id))
             })?;

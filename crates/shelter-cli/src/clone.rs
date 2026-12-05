@@ -203,6 +203,7 @@ async fn clone_into(
     let repo_path = workspace_command.repo_path().to_owned();
     let mut tx = workspace_command.start_transaction();
     let fetched = fetch::fetch_into(
+        ui,
         tx.repo_mut(),
         &repo_path,
         remote,

@@ -118,6 +118,14 @@ impl PendingPacks {
         self.save()
     }
 
+    /// Forgets the uploads that hold any of the packs `pack_ids` (after the
+    /// server reported one of them unknown).
+    pub fn forget_packs(&mut self, pack_ids: &[String]) -> anyhow::Result<()> {
+        self.uploads
+            .retain(|upload| !upload.packs.iter().any(|pack| pack_ids.contains(pack)));
+        self.save()
+    }
+
     /// Forgets every upload (after an accepted push published them).
     pub fn clear(&mut self) -> anyhow::Result<()> {
         self.uploads.clear();

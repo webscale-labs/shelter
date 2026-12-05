@@ -5,7 +5,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use jj_lib::backend::ChangeId;
 use prost::Message as _;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{Value, json};
 use shelter_proto::ObjectKind;
 use shelter_proto::git;
@@ -18,7 +18,7 @@ use super::TestStore;
 use super::api::create_project;
 use crate::AppState;
 use crate::server::api;
-use crate::server::entities::user;
+use crate::server::entities::{proposal_revision, user};
 use crate::server::project::Limits;
 use crate::server::rest;
 use crate::server::typeid::UserId;
@@ -50,12 +50,26 @@ impl Objects {
 
     /// A commit with the change ID `[seed; 16]` whose tree holds `files`.
     fn commit(&mut self, seed: u8, parents: &[&Bytes], files: &[(&str, &str)]) -> Bytes {
+        let entries: Vec<(&str, &str, &str)> = files
+            .iter()
+            .map(|(name, content)| (*name, *content, "100644"))
+            .collect();
+        self.commit_modes(seed, parents, &entries)
+    }
+
+    /// A commit with the change ID `[seed; 16]` whose tree holds `(name, content, mode)`
+    /// entries (`120000` for a symlink to `content`).
+    fn commit_modes(&mut self, seed: u8, parents: &[&Bytes], files: &[(&str, &str, &str)]) -> Bytes {
         let mut files = files.to_vec();
         files.sort();
         let mut tree = Vec::new();
-        for (name, content) in files {
-            let blob = self.raw(ObjectKind::File, content.as_bytes());
-            tree.extend_from_slice(format!("100644 {name}\0").as_bytes());
+        for (name, content, mode) in files {
+            let kind = match mode {
+                "120000" => ObjectKind::Symlink,
+                _ => ObjectKind::File,
+            };
+            let blob = self.raw(kind, content.as_bytes());
+            tree.extend_from_slice(format!("{mode} {name}\0").as_bytes());
             tree.extend_from_slice(&blob);
         }
         let tree = self.raw(ObjectKind::Tree, &tree);
@@ -474,4 +488,145 @@ async fn pending_comments_stay_private_and_resolving_is_restricted() {
         .rest(&f.bob, "PUT", &format!("proposals/1/threads/{}/resolved", draft["id"].as_str().unwrap()), None)
         .await;
     assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "thread_not_found"));
+}
+
+/// Pushes trunk `t1` and bookmark `feature` at `head`, and opens proposal #1 from it.
+async fn propose(f: &Fixture, objects: Objects, t1: &Bytes, head: &Bytes) {
+    f.push(objects, vec![
+        update("main", None, Some(t1)),
+        update("feature", None, Some(head)),
+    ])
+    .await;
+    let (status, detail) = f
+        .rest(&f.alice, "POST", "proposals", Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{detail}");
+}
+
+/// A reply racing the deletion of a thread's only comment either lands, keeping the thread, or
+/// finds the thread gone: a deletion never takes an acknowledged reply with it.
+#[tokio::test]
+async fn replies_racing_the_deletion_of_the_last_comment_are_never_lost() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit(1, &[], &[("f.txt", "1\n2\n")]);
+    let a = objects.commit(10, &[&t1], &[("f.txt", "1\n2\nA\n")]);
+    propose(&f, objects, &t1, &a).await;
+    for round in 0..10 {
+        let opened = f
+            .open(&f.bob, new_thread(&a, &change(10), "new", 1, &format!("round {round}")))
+            .await;
+        let id = opened["id"].as_str().unwrap();
+        let comment = opened["comments"][0]["id"].as_str().unwrap();
+        let comments = format!("proposals/1/threads/{id}/comments");
+        let reply = f.rest(&f.alice, "POST", &comments, Some(json!({ "body": "Reply" })));
+        let own = format!("{comments}/{comment}");
+        let delete = f.rest(&f.bob, "DELETE", &own, None);
+        let ((replied, reply_body), (deleted, delete_body)) = tokio::join!(reply, delete);
+        assert_eq!(deleted, StatusCode::OK, "{delete_body}");
+        let list = f.threads(&f.alice, None).await;
+        let found = list["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|thread| thread["id"] == opened["id"]);
+        match replied {
+            StatusCode::CREATED => {
+                assert_eq!(delete_body["thread_deleted"], false, "round {round}");
+                let found = found.unwrap_or_else(|| panic!("round {round}: the reply is gone"));
+                assert_eq!(found["comments"].as_array().unwrap().len(), 1);
+                assert_eq!(found["comments"][0]["id"], reply_body["id"]);
+            }
+            StatusCode::NOT_FOUND => {
+                assert_eq!(code(&reply_body), "thread_not_found");
+                assert_eq!(delete_body["thread_deleted"], true, "round {round}");
+                assert!(found.is_none(), "round {round}");
+            }
+            other => panic!("round {round}: {other} {reply_body}"),
+        }
+    }
+}
+
+/// Blame never reads a version of the file over the side limit: the line anchors to the
+/// commented change instead.
+#[tokio::test]
+async fn blame_skips_files_with_a_too_large_version() {
+    let f = Fixture::new().await;
+    let big = format!("1\n{}\n", "x".repeat(MAX_SIDE as usize + 1));
+    let mut objects = Objects::new();
+    let t1 = objects.commit(1, &[], &[("f.txt", "0\n")]);
+    let a = objects.commit(10, &[&t1], &[("f.txt", &big)]);
+    let b = objects.commit(11, &[&a], &[("f.txt", "1\n2\n")]);
+    propose(&f, objects, &t1, &b).await;
+    // Line 1 came from A, whose version is too large to read.
+    let thread = f.open(&f.bob, new_thread(&b, &change(11), "new", 1, "One")).await;
+    assert_eq!(thread["change_id"], change(11));
+    assert_eq!(thread["original_commit_id"], hex::encode(&b));
+    assert_eq!(thread["line"], 1);
+}
+
+/// A symlink's target is attributed to the change that last set it, and follows that change.
+#[tokio::test]
+async fn symlink_threads_anchor_to_the_change_that_set_the_target() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit_modes(1, &[], &[("f.txt", "f\n", "100644"), ("link", "a", "120000")]);
+    let a = objects.commit_modes(10, &[&t1], &[("f.txt", "f\n", "100644"), ("link", "b", "120000")]);
+    let b = objects.commit_modes(11, &[&a], &[("f.txt", "g\n", "100644"), ("link", "b", "120000")]);
+    propose(&f, objects, &t1, &b).await;
+    let mut on_link = new_thread(&b, &change(11), "new", 1, "Why b?");
+    on_link["file_path"] = json!("link");
+    let opened = f.open(&f.bob, on_link).await;
+    assert_eq!(opened["change_id"], change(10));
+    assert_eq!(opened["original_commit_id"], hex::encode(&a));
+    assert_eq!(opened["position"], json!({ "commit_id": hex::encode(&a), "line": 1 }));
+
+    // Revision 2 drops B: the thread stays on A.
+    f.push(Objects::new(), vec![update("feature", Some(&b), Some(&a))]).await;
+    let list = f.threads(&f.bob, None).await;
+    assert_eq!(list["revision"], 2);
+    let kept = thread(&list, &opened["id"]);
+    assert_eq!(kept["outdated"], Value::Null);
+    assert_eq!(kept["position"], json!({ "commit_id": hex::encode(&a), "line": 1 }));
+}
+
+/// A revision whose stack cannot be read any more leaves threads `anchor_lost` there instead of
+/// failing the list, and opening a thread skips it.
+#[tokio::test]
+async fn unreadable_revision_stacks_do_not_fail_threads() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit(1, &[], &[("f.txt", "1\n2\n3\n")]);
+    let a = objects.commit(10, &[&t1], &[("f.txt", "1\nA\n2\n3\n")]);
+    propose(&f, objects, &t1, &a).await;
+    let on_a = f.open(&f.bob, new_thread(&a, &change(10), "new", 2, "Why A?")).await;
+    assert_eq!(on_a["change_id"], change(10));
+    // Revision 2 keeps the line; revision 3 rewrites it.
+    let mut objects = Objects::new();
+    let a2 = objects.commit(10, &[&t1], &[("f.txt", "1\nA\n2\n3\n4\n")]);
+    f.push(objects, vec![update("feature", Some(&a), Some(&a2))]).await;
+    let mut objects = Objects::new();
+    let a3 = objects.commit(10, &[&t1], &[("f.txt", "1\nA2\n2\n3\n4\n")]);
+    f.push(objects, vec![update("feature", Some(&a2), Some(&a3))]).await;
+    // Revision 2's head is gone from the store.
+    let revision = proposal_revision::Entity::find()
+        .filter(proposal_revision::Column::Version.eq(2))
+        .one(&f.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut gone: proposal_revision::ActiveModel = revision.into();
+    gone.head_commit_id = Set("f".repeat(40));
+    gone.update(&f.state.db).await.unwrap();
+
+    let list = f.threads(&f.bob, None).await;
+    assert_eq!(list["revision"], 3);
+    let latest = thread(&list, &on_a["id"]);
+    assert_eq!(latest["outdated"], "rewritten");
+    assert_eq!(latest["addressed_in"], 2);
+    let second = f.threads(&f.bob, Some(2)).await;
+    assert_eq!(thread(&second, &on_a["id"])["outdated"], "anchor_lost");
+    // A thread on revision 1's commit is still found past revision 2.
+    let again = f.open(&f.bob, new_thread(&a, &change(10), "new", 1, "One")).await;
+    assert_eq!(again["original_revision"], 1);
 }

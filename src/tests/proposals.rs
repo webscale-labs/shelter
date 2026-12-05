@@ -360,7 +360,8 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
         .await;
     assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "proposal_exists"));
 
-    // A push moving the bookmark records revision 2 and pins the old head.
+    // A push moving the bookmark records revision 2; a fast-forward keeps the old head
+    // reachable, so it pins nothing.
     let mut objects = Objects::new();
     let d = objects.commit(13, &[&c], "d");
     let pushed = f
@@ -373,7 +374,7 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
     assert_eq!(detail["latest_revision"]["actor"], "alice");
     assert_eq!(detail["latest_revision"]["op_seq"], pushed.op_seq);
     assert_eq!(detail["latest_revision"]["head_commit_id"], hex::encode(&d));
-    assert!(f.project().await.current_op().pinned_commits.contains(&c));
+    assert!(f.project().await.current_op().added_pins.is_empty());
 
     // An anonymous proposal from an uploaded pack.
     let mut objects = Objects::new();
@@ -619,7 +620,7 @@ async fn closing_deletes_the_anonymous_ref_and_reopening_recreates_it() {
     assert_eq!(detail["proposal"]["state"], "closed");
     assert_eq!(detail["proposal"]["title"], "Closed");
     assert!(f.view().await.proposals.is_empty());
-    assert!(f.project().await.current_op().pinned_commits.contains(&e));
+    assert!(f.project().await.pinned_commits().contains(&e));
     let (status, body) = f
         .rest(&f.alice, "PUT", &format!("proposals/1/cuts/{}", change(20)), None)
         .await;
@@ -792,4 +793,185 @@ async fn the_indexer_is_idempotent_and_recovers_crashed_creates() {
         crate::server::enums::ProposalRevisionTrigger::Opened
     );
     assert_eq!(ids(f.revisions(1).await), before);
+}
+
+/// Whether the project pins `id`.
+fn pinned(project: &Project, id: &Bytes) -> bool {
+    project.pinned_commits().contains(id)
+}
+
+/// The `reason`s of the `state_changed` events of proposal `#number`, oldest first.
+async fn close_reasons(f: &Fixture, number: i64) -> Vec<Value> {
+    let row = f.row(number).await.unwrap();
+    let mut events = proposal_event::Entity::find()
+        .filter(proposal_event::Column::ProposalId.eq(row.proposal.id))
+        .filter(proposal_event::Column::Kind.eq(ProposalEventKind::StateChanged))
+        .all(&f.state.db)
+        .await
+        .unwrap();
+    events.sort_by_key(|event| event.created_at);
+    events
+        .into_iter()
+        .map(|event| event.payload.unwrap_or_default()["reason"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn creates_and_closes_pin_and_crashed_closes_and_reopens_converge() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit(1, &[], "trunk");
+    let a = objects.commit(10, &[&t1], "a");
+    let a2 = objects.commit(11, &[&t1], "a2");
+    f.push_bookmarks(objects, vec![
+        update("main", None, Some(&t1)),
+        update("feature", None, Some(&a)),
+        update("spare", None, Some(&a2)),
+    ])
+    .await;
+    let project = f.project().await;
+
+    // A create pins the head and base it recorded; closing a bookmark proposal keeps them
+    // pinned, so rewriting the bookmark afterwards loses nothing.
+    let (status, detail) = f
+        .rest(&f.alice, "POST", "proposals", Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    assert!(pinned(&project, &a) && pinned(&project, &t1));
+    let (status, detail) = f
+        .rest(&f.alice, "PATCH", "proposals/1", Some(json!({ "state": "closed" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    f.push_bookmarks(Objects::new(), vec![update("feature", Some(&a), Some(&a2))])
+        .await;
+    assert!(pinned(&project, &a) && pinned(&project, &t1));
+
+    // An anonymous proposal whose `pr-N` was deleted by a close that never committed its rows
+    // closes when the indexer next runs.
+    let mut objects = Objects::new();
+    let e = objects.commit(20, &[&t1], "e");
+    let pack = f.upload(objects).await;
+    let source = json!({ "anonymous": { "head_commit_id": hex::encode(&e), "packs": [pack] } });
+    let (status, detail) = f
+        .rest(&f.alice, "POST", "proposals", Some(json!({ "title": "Anon", "source": source })))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    assert_eq!(detail["proposal"]["source_ref"], "pr-2");
+    let deleted = push::publish(&project, push::Publish {
+        packs: Vec::new(),
+        pack: Bytes::new(),
+        updates: vec![(pb::RefKind::Proposal, update("pr-2", Some(&e), None))],
+        pins: Vec::new(),
+        description: "close proposal #2".into(),
+        client: "shelter-server".into(),
+        context: &push::PushContext::default(),
+        authority: push::Authority::Server,
+    })
+    .await
+    .unwrap();
+    assert!(deleted.accepted, "{deleted:?}");
+    assert_eq!(f.row(2).await.unwrap().proposal.state, ProposalState::Open);
+    indexer::index_project(&f.state, &project, None).await.unwrap();
+    let row = f.row(2).await.unwrap();
+    assert_eq!(row.proposal.state, ProposalState::Closed);
+    assert_eq!(close_reasons(&f, 2).await, [json!("ref_deleted")]);
+
+    // A reopen whose row committed but whose `pr-N` never published closes again.
+    proposal::ActiveModel {
+        id: sea_orm::ActiveValue::Unchanged(row.proposal.id.clone()),
+        state: Set(ProposalState::Open),
+        closed_at: Set(None),
+        ..Default::default()
+    }
+    .update(&f.state.db)
+    .await
+    .unwrap();
+    indexer::index_project(&f.state, &project, None).await.unwrap();
+    assert_eq!(f.row(2).await.unwrap().proposal.state, ProposalState::Closed);
+
+    // A real reopen brings `pr-2` back at the recorded head, and stays open.
+    let (status, detail) = f
+        .rest(&f.alice, "PATCH", "proposals/2", Some(json!({ "state": "open" })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["proposal"]["state"], "open");
+    indexer::index_project(&f.state, &project, None).await.unwrap();
+    assert_eq!(f.row(2).await.unwrap().proposal.state, ProposalState::Open);
+    let view = f.view().await;
+    assert_eq!(
+        rows::view_target(&view, pb::RefKind::Proposal, "pr-2").and_then(pb::RefTarget::as_normal),
+        Some(&e)
+    );
+}
+
+#[tokio::test]
+async fn creates_skip_orphaned_proposal_refs_and_startup_deletes_them() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit(1, &[], "trunk");
+    f.push_bookmarks(objects, vec![update("main", None, Some(&t1))])
+        .await;
+    let project = f.project().await;
+    // `pr-1` without a proposal: a create whose rows were deleted after its ref published.
+    let mut objects = Objects::new();
+    let orphan = objects.commit(20, &[&t1], "orphan");
+    let pack = f.upload(objects).await;
+    let published = push::publish(&project, push::Publish {
+        packs: vec![pack],
+        pack: Bytes::new(),
+        updates: vec![(pb::RefKind::Proposal, update("pr-1", None, Some(&orphan)))],
+        pins: Vec::new(),
+        description: "open proposal #1".into(),
+        client: "shelter-server".into(),
+        context: &push::PushContext::default(),
+        authority: push::Authority::Server,
+    })
+    .await
+    .unwrap();
+    assert!(published.accepted, "{published:?}");
+
+    // A new anonymous proposal with the same head does not inherit `pr-1`.
+    let source = json!({ "anonymous": { "head_commit_id": hex::encode(&orphan), "packs": [] } });
+    let (status, detail) = f
+        .rest(&f.alice, "POST", "proposals", Some(json!({ "title": "Anon", "source": source })))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    assert_eq!(detail["proposal"]["number"], 2);
+    assert_eq!(detail["proposal"]["source_ref"], "pr-2");
+
+    indexer::reconcile(&f.state).await.unwrap();
+    let view = f.view().await;
+    let names: Vec<&str> = view.proposals.iter().map(|found| found.name.as_str()).collect();
+    assert_eq!(names, ["pr-2"]);
+    assert!(pinned(&project, &orphan));
+    assert_eq!(f.row(2).await.unwrap().proposal.state, ProposalState::Open);
+}
+
+#[tokio::test]
+async fn concurrent_creates_from_one_bookmark_open_one_proposal() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit(1, &[], "trunk");
+    let a = objects.commit(10, &[&t1], "a");
+    f.push_bookmarks(objects, vec![
+        update("main", None, Some(&t1)),
+        update("feature", None, Some(&a)),
+    ])
+    .await;
+    let body = json!({ "title": "Feature", "source": { "bookmark": "feature" } });
+    let (one, two) = tokio::join!(
+        f.rest(&f.alice, "POST", "proposals", Some(body.clone())),
+        f.rest(&f.bob, "POST", "proposals", Some(body)),
+    );
+    let mut statuses = [one.0, two.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT], "{} {}", one.1, two.1);
+
+    // Moving a cut that is not one is refused, also onto itself.
+    let author = if one.0 == StatusCode::CREATED { &f.alice } else { &f.bob };
+    let resource = format!("proposals/1/cuts/{}", change(10));
+    let (status, body) = f
+        .rest(author, "PUT", &resource, Some(json!({ "replaces": change(10) })))
+        .await;
+    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "cut_not_found"), "{body}");
 }

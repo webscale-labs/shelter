@@ -22,7 +22,7 @@ use crate::server::error::ApiError;
 use crate::server::reads;
 
 /// The Treat error codes of the API error codes that only proposal calls return.
-const RPC_CODES: [(&str, ErrorCode); 28] = [
+const RPC_CODES: [(&str, ErrorCode); 29] = [
     ("bad_cut", ErrorCode::new("bad-cut")),
     ("bad_groups", ErrorCode::new("bad-groups")),
     ("bad_message", ErrorCode::new("bad-message")),
@@ -30,6 +30,7 @@ const RPC_CODES: [(&str, ErrorCode); 28] = [
     ("bad_state", ErrorCode::new("bad-state")),
     ("bad_title", ErrorCode::new("bad-title")),
     ("bookmark_conflicted", ErrorCode::new("bookmark-conflicted")),
+    ("bookmark_in_use", ErrorCode::new("bookmark-in-use")),
     ("bookmark_not_found", ErrorCode::new("bookmark-not-found")),
     ("change_not_found", ErrorCode::new("change-not-found")),
     ("cut_not_found", ErrorCode::new("cut-not-found")),
@@ -239,7 +240,8 @@ pub async fn remove_proposal_cut(
 
 /// Submits a review of proposal `#number`: `approved`, `changes_requested`, or `commented`, of
 /// the unmerged group `group_id` or of the whole unmerged stack. It submits the caller's pending
-/// diff comments.
+/// diff comments. With `head_commit_id` (the head the reviewer saw), it fails `stale_state`
+/// when the proposal's head moved since.
 #[treat::rpc(browser)]
 pub async fn submit_proposal_review(
     state: &AppState,
@@ -249,6 +251,7 @@ pub async fn submit_proposal_review(
     review_state: ProposalReviewState,
     body: Option<String>,
     group_id: Option<String>,
+    head_commit_id: Option<String>,
 ) -> treat::Result<ProposalReviewView> {
     async {
         let path = reads::project_path(&path)?;
@@ -256,6 +259,7 @@ pub async fn submit_proposal_review(
             state: review_state,
             body,
             scope: group_id.map(|group_id| ReviewScope { group_id }),
+            head_commit_id,
         };
         let number = self::number(number)?;
         reviews::submit(state, signed_in.0.0.user(), &path, number, input).await
@@ -401,15 +405,16 @@ pub async fn proposal_interdiff(
 
 /// Merges the next `groups` (default 1) groups of proposal `#number` into its target bookmark with
 /// `strategy` (default `rebase`), auto-rebasing the rest of the stack; with `dry_run`, only plans
-/// it. `message` describes a squashed single group; `delete_bookmark` deletes a bookmark
-/// proposal's source after its final group; `close_issues` (default true) closes the linked
-/// issues then.
+/// it. `head_commit_id` is the proposal head the caller saw: a different head is `stale_state`.
+/// `message` describes a squashed single group; `delete_bookmark` deletes a bookmark proposal's
+/// source after its final group; `close_issues` (default true) closes the linked issues then.
 #[treat::rpc(browser)]
 pub async fn merge_proposal(
     state: &AppState,
     signed_in: Extract<SignedIn>,
     path: String,
     number: i64,
+    head_commit_id: String,
     groups: Option<i64>,
     strategy: Option<ProposalMergeStrategy>,
     message: Option<String>,
@@ -428,6 +433,7 @@ pub async fn merge_proposal(
             })
             .transpose()?;
         let request = MergeRequest {
+            head_commit_id,
             groups,
             strategy,
             message,

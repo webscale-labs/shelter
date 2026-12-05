@@ -3,7 +3,8 @@
 Setting up, building and configuring the server is in the
 [README](../README.md); web sign-in is in
 [agent-docs/authentication.md](../agent-docs/authentication.md). This page
-covers access control and heavy read traffic.
+covers access control, heavy read traffic, upgrades and removing pushed
+secrets.
 
 ## Access control
 
@@ -96,3 +97,21 @@ that:
   or a proof-of-work gate such as Anubis.
 * **Rate limiting** per client IP belongs in the reverse proxy, e.g. Caddy's
   `rate_limit` or nginx `limit_req`.
+
+## Upgrades
+
+Upgrade every process that uses a data directory at once: stop the serving
+processes and any `shelter-server prune`, `unpin` or `token` jobs (cron
+included), install the new binary, start again. Rolling upgrades are not
+supported. An older binary reads newer operations without the fields it
+doesn't know, such as proposal refs, and its next write (a push, compaction
+or prune) would drop them for good. See [storage.md](storage.md#records).
+
+## Removing a pushed secret
+
+Force-push the refs that reach it away, then run
+`shelter-server prune <project>`. If the commit was pinned for proposal
+history (a proposal's old head, or an old position of an open proposal's
+source or target bookmark), prune keeps it: release it first with
+`shelter-server unpin --project <project> <commit-id>...`. See
+[storage.md](storage.md#prune), including purging CDN caches.

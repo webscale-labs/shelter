@@ -22,18 +22,22 @@
 //!   revision's stack ([`stack::reconcile`]): each broken cut moves or is dropped, with a
 //!   `cut_reconciled` event. A stack that cannot be loaded (pruned commits, too large) is logged
 //!   and leaves the cuts alone.
-//! - A deleted source bookmark closes its proposal (`state_changed`, `closed_at`,
-//!   `last_op_seq`). A deleted `pr-N` is the server's own close or merge, which updates the rows
-//!   itself.
+//! - A deleted source bookmark closes its proposal (`state_changed` with reason
+//!   `source_deleted`, `closed_at`, `last_op_seq`). A deleted `pr-N` is the server's own close or
+//!   merge, which updates the rows itself.
 //!
 //! The rows of one operation and the cursor advance commit in one transaction, so a rerun after a
 //! crash records nothing twice. After the walk, every draft or open proposal is caught up with the
 //! current view: a source ref whose head has no revision yet records one at the current operation
 //! (the first revision of a bookmark proposal, or a bookmark that moved while its proposal was
-//! closed), and a missing source bookmark closes the proposal.
+//! closed), a missing source bookmark closes the proposal, and so does a missing `pr-N` of an
+//! anonymous proposal that has a revision and no merge in flight (reason `ref_deleted`: a close
+//! whose rows never committed, or a reopen whose ref never published). A proposal the indexer
+//! closes has its latest head and base pinned ([`service::pin_latest`]).
 //!
-//! [`reconcile`] runs at startup: it deletes anonymous proposals whose create crashed between the
-//! database rows and the `pr-N` publish (no revision, `pr-N` absent), then indexes each project.
+//! [`reconcile`] runs at startup: it deletes the `pr-N` refs no proposal owns, and the anonymous
+//! proposals whose create crashed between the database rows and the `pr-N` publish (no
+//! revision, `pr-N` absent), then indexes each project.
 //!
 //! Every run first finishes or drops the merge intents (`proposals.pending_merge`) that a crash
 //! left behind ([`merge::recover`]), so a merge's operation never indexes as a plain push.
@@ -58,6 +62,7 @@ use super::merge;
 use super::rows;
 use super::rows::Row;
 use super::rows::db_err;
+use super::service;
 use super::stack;
 use super::stack::Stack;
 use crate::AppState;
@@ -68,6 +73,7 @@ use crate::server::enums::{
 use crate::server::error::ApiResult;
 use crate::server::project::Project;
 use crate::server::repo::snapshot::Snapshot;
+use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{ProjectId, ProposalId, ProposalRevisionId, UserId};
 
@@ -178,7 +184,7 @@ pub(super) async fn index_locked(
     let view = current.view.clone().unwrap_or_default();
     let mut steps = Vec::new();
     for row in run.active.clone() {
-        if let Some(step) = run.plan_current(&row.proposal, current.seq, &view).await? {
+        if let Some(step) = run.plan_current(&row, current.seq, &view).await? {
             steps.push(step);
         }
     }
@@ -236,7 +242,11 @@ enum Step {
     },
     Close {
         proposal_id: ProposalId,
+        number: i32,
         from: ProposalState,
+        /// `source_deleted` (a source bookmark was deleted) or `ref_deleted` (an anonymous
+        /// proposal's `pr-N` is gone while its row is open: a close or reopen that crashed).
+        reason: &'static str,
         seq: u64,
         actor: Option<UserId>,
     },
@@ -300,6 +310,7 @@ impl Run<'_> {
         }) else {
             return Ok(None);
         };
+        let number = row.number;
         let proposal = row.proposal.clone();
         if op.timestamp_millis < proposal.created_at.timestamp_millis() {
             return Ok(None);
@@ -307,32 +318,51 @@ impl Run<'_> {
         match &change.new_target {
             None if change.kind() == pb::RefKind::Bookmark => Ok(Some(Step::Close {
                 proposal_id: proposal.id,
+                number,
                 from: proposal.state,
+                reason: "source_deleted",
                 seq: op.seq,
                 actor: self.actor_at(op.seq),
             })),
+            // A deleted `pr-N` is the server's own close or merge; a crashed one is caught up
+            // by `plan_current`.
             None => Ok(None),
             Some(target) => self.plan_revision(&proposal, op.seq, view, target).await,
         }
     }
 
-    /// The step that catches a proposal up with the current view at operation `seq`.
+    /// The step that catches a proposal up with the current view at operation `seq`: a new head
+    /// records a revision; a missing source bookmark closes the proposal, and so does a missing
+    /// `pr-N` of an anonymous proposal that has a revision and no merge in flight (a close
+    /// whose rows never committed, or a reopen whose ref never published).
     async fn plan_current(
         &mut self,
-        proposal: &proposal::Model,
+        row: &Row,
         seq: u64,
         view: &pb::View,
     ) -> ApiResult<Option<Step>> {
-        match rows::view_target(view, rows::source_kind(proposal), &proposal.source_ref) {
-            None if proposal.source_kind == ProposalSourceKind::Bookmark => Ok(Some(Step::Close {
+        let proposal = &row.proposal;
+        let Some(target) =
+            rows::view_target(view, rows::source_kind(proposal), &proposal.source_ref)
+        else {
+            let reason = if proposal.source_kind == ProposalSourceKind::Bookmark {
+                "source_deleted"
+            } else if proposal.pending_merge.is_none() && self.latest(&proposal.id).await?.is_some()
+            {
+                "ref_deleted"
+            } else {
+                return Ok(None);
+            };
+            return Ok(Some(Step::Close {
                 proposal_id: proposal.id.clone(),
+                number: row.number,
                 from: proposal.state,
+                reason,
                 seq,
                 actor: self.actor_at(seq),
-            })),
-            None => Ok(None),
-            Some(target) => self.plan_revision(proposal, seq, view, target).await,
-        }
+            }));
+        };
+        self.plan_revision(proposal, seq, view, target).await
     }
 
     /// The revision of `proposal` whose source ref is at `target` in operation `seq`, if its head
@@ -606,8 +636,10 @@ impl Run<'_> {
                 Step::Close {
                     proposal_id,
                     from,
+                    reason,
                     seq,
                     actor,
+                    ..
                 } => {
                     proposal::ActiveModel {
                         id: Unchanged(proposal_id.clone()),
@@ -623,7 +655,7 @@ impl Run<'_> {
                     let payload = json!({
                         "from": from.as_str(),
                         "to": ProposalState::Closed.as_str(),
-                        "reason": "source_deleted",
+                        "reason": reason,
                         "op_seq": seq,
                     });
                     rows::event(
@@ -649,8 +681,15 @@ impl Run<'_> {
                 } => {
                     self.latest.insert(proposal_id, Some(latest));
                 }
-                Step::Close { proposal_id, .. } => {
+                Step::Close {
+                    proposal_id,
+                    number,
+                    ..
+                } => {
                     self.active.retain(|row| row.proposal.id != proposal_id);
+                    // A closed proposal's recorded history stays readable (D4), even when its
+                    // target moves on without it.
+                    service::pin_latest(self.state, self.project, &proposal_id, number).await;
                 }
             }
         }
@@ -675,17 +714,18 @@ async fn advance_cursor<C: sea_orm::ConnectionTrait>(
     Ok(())
 }
 
-/// Startup reconciliation: deletes the anonymous proposals of crashed creates (no revision, and
-/// their `pr-N` absent from the current view), then indexes every project with draft or open
-/// proposals. A project without them only has its cursor moved to its `op_seq`. A project that
-/// fails is logged and skipped.
+/// Startup reconciliation, per project (a project that fails is logged and skipped):
+///
+/// - deletes the `pr-N` refs that no draft or open proposal (or merge in flight) owns: the
+///   orphans of creates whose rows were deleted after their ref published;
+/// - deletes the anonymous proposals of crashed creates (no revision, and their `pr-N` absent
+///   from the current view);
+/// - indexes the project, which also finishes merge intents.
+///
+/// A project with no draft or open proposal, no merge intent, no proposal merged after its
+/// cursor, and no orphan `pr-N` only has its cursor moved to its `op_seq`.
 pub async fn reconcile(state: &AppState) -> anyhow::Result<()> {
     for row in project::Entity::find().all(&state.db).await? {
-        let active = rows::active(&state.db, &row.id).await?;
-        if active.is_empty() {
-            advance_cursor(&state.db, &row.id, u64::try_from(row.op_seq).unwrap_or(0)).await?;
-            continue;
-        }
         let Some(path) = ProjectPath::parse(&row.path) else {
             tracing::warn!(
                 project = row.path,
@@ -693,24 +733,92 @@ pub async fn reconcile(state: &AppState) -> anyhow::Result<()> {
             );
             continue;
         };
-        if let Err(err) = recover(state, &path, &row.id, &active).await {
+        if let Err(err) = reconcile_project(state, &path, &row).await {
             tracing::warn!(project = row.path, "proposal indexing failed: {err}");
         }
     }
     Ok(())
 }
 
-async fn recover(
+/// The source refs of the proposals of a project that may own a `pr-N`: draft or open ones, and
+/// ones with a merge in flight.
+fn owned_refs(active: &[Row], pending: &[Row]) -> HashSet<String> {
+    active
+        .iter()
+        .chain(pending)
+        .filter(|row| row.proposal.source_kind == ProposalSourceKind::Anonymous)
+        .map(|row| row.proposal.source_ref.clone())
+        .collect()
+}
+
+/// The `pr-N` refs of `view` that no proposal among `owned` owns.
+fn orphans(view: &pb::View, owned: &HashSet<String>) -> Vec<pb::Ref> {
+    view.proposals
+        .iter()
+        .filter(|found| !owned.contains(&found.name))
+        .cloned()
+        .collect()
+}
+
+async fn reconcile_project(
     state: &AppState,
     path: &ProjectPath,
-    project_id: &ProjectId,
-    active: &[Row],
+    row: &project::Model,
 ) -> ApiResult<()> {
+    let project_id = &row.id;
+    let active = rows::active(&state.db, project_id).await.map_err(db_err)?;
+    let pending = rows::pending(&state.db, project_id).await.map_err(db_err)?;
+    let finished = rows::merged_after(&state.db, project_id, row.proposals_op_seq)
+        .await
+        .map_err(db_err)?;
+    // The stored view, without loading the project.
+    let storage_id = StorageProjectId::new(*project_id.uuid().as_bytes());
+    let stored = state.registry.storage().latest_op(storage_id).await?;
+    let stored_view = stored.and_then(|op| op.view).unwrap_or_default();
+    let unowned = !orphans(&stored_view, &owned_refs(&active, &pending)).is_empty();
+    if active.is_empty() && pending.is_empty() && finished.is_empty() && !unowned {
+        advance_cursor(
+            &state.db,
+            project_id,
+            u64::try_from(row.op_seq).unwrap_or(0),
+        )
+        .await?;
+        return Ok(());
+    }
     let project = state.registry.get(path).await?;
     let _guard = lock(project_id).await;
     project.refresh().await?;
     let view = project.current_view();
-    for row in active {
+    let orphaned = orphans(&view, &owned_refs(&active, &pending));
+    if !orphaned.is_empty() {
+        let names: Vec<&str> = orphaned.iter().map(|found| found.name.as_str()).collect();
+        tracing::info!(project = %path, refs = ?names, "deleting proposal refs no proposal owns");
+        let updates = orphaned
+            .iter()
+            .map(|found| {
+                (
+                    pb::RefKind::Proposal,
+                    pb::RefUpdate {
+                        name: found.name.clone(),
+                        expected: found.target.clone(),
+                        new_target: None,
+                        force: false,
+                    },
+                )
+            })
+            .collect();
+        service::publish_server(
+            state,
+            &project,
+            updates,
+            Vec::new(),
+            Vec::new(),
+            "delete orphaned proposal refs".to_owned(),
+        )
+        .await?;
+    }
+    let view = project.current_view();
+    for row in &active {
         let proposal = &row.proposal;
         if proposal.source_kind != ProposalSourceKind::Anonymous
             || rows::view_target(&view, pb::RefKind::Proposal, &proposal.source_ref).is_some()

@@ -9,13 +9,21 @@
 //!   read ([`FileText::TooLarge`]).
 //! - [`Snapshot::line_origin`]: blame (`jj file annotate`, [`FileAnnotator`]) of one line of a
 //!   commit within `base..commit`: the commit of that range that last changed the line, and the
-//!   line's number there, or `None` when no commit of the range touched it.
-//! - [`map_line`]: where a line of one text is in another, by jj's line diff; `None` when the
-//!   line was changed or removed.
+//!   line's number there, or `None` when no commit of the range touched it. Every version of the
+//!   file that blame would read (the commits of the range that touched the path, their parents)
+//!   is checked against `max_diff_side_bytes` first; when one is over, there is no blame and the
+//!   result is `None`. A symlink or submodule is not a regular file, whose history jj's
+//!   annotation reads as empty: its one text is attributed to the newest commit of the range that
+//!   touched the path.
+//! - [`Snapshot::map_lines`]: where lines of one text are in another, by jj's line diff
+//!   ([`map_line`]), in one job.
 //!
 //! Lines are 0-based here; the API numbers them from 1.
 
+use std::collections::{HashMap, HashSet};
+
 use bytes::Bytes;
+use futures::StreamExt as _;
 use jj_lib::annotate::FileAnnotator;
 use jj_lib::backend::CommitId;
 use jj_lib::backend::TreeValue;
@@ -26,11 +34,14 @@ use jj_lib::conflicts::materialize_merge_result_to_bytes;
 use jj_lib::conflicts::materialize_tree_value;
 use jj_lib::diff::ContentDiff;
 use jj_lib::diff::DiffHunkKind;
+use jj_lib::fileset::FilesetExpression;
 use jj_lib::merged_tree::MergedTree;
+use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::revset::ResolvedRevsetExpression;
+use jj_lib::revset::RevsetFilterPredicate;
 use jj_lib::rewrite::merge_commit_trees;
 use jj_lib::store::Store;
 
@@ -66,6 +77,34 @@ pub enum FileText {
     TooLarge,
 }
 
+impl FileText {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Text(text) => text.len() as u64,
+            Self::Binary | Self::TooLarge => 0,
+        }
+    }
+}
+
+/// Line `line` of the text of `from`, to map to the text of `to`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LineQuery {
+    pub from: TextRead,
+    pub to: TextRead,
+    pub line: usize,
+}
+
+/// Where a [`LineQuery`]'s line is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mapped {
+    /// At this 0-based line of `to`.
+    Line(usize),
+    /// Changed or removed.
+    Gone,
+    /// A side is binary or too large to read.
+    Unreadable,
+}
+
 impl Snapshot {
     /// The texts of `reads`, in order, read in one job under
     /// [`Limits::revset_timeout`](crate::server::project::Limits::revset_timeout).
@@ -74,26 +113,10 @@ impl Snapshot {
         let limits = self.project.limits().clone();
         job::run(&self.project, Some(limits.revset_timeout), move || {
             futures::executor::block_on(async {
-                let store = repo.store();
                 let mut texts = Vec::with_capacity(reads.len());
                 for read in reads {
                     stop_if_cancelled()?;
-                    let commit = store
-                        .get_commit_async(&read.commit)
-                        .await
-                        .map_err(backend_err)?;
-                    let tree = match read.side {
-                        DiffSide::New => commit.tree(),
-                        DiffSide::Old => {
-                            let parents = commit.parents().await.map_err(backend_err)?;
-                            merge_commit_trees(repo.as_ref(), &parents)
-                                .await
-                                .map_err(backend_err)?
-                        }
-                    };
-                    texts.push(
-                        tree_text(store, &tree, &read.path, limits.max_diff_side_bytes).await?,
-                    );
+                    texts.push(read_text(&repo, &read, limits.max_diff_side_bytes).await?);
                 }
                 Ok(texts)
             })
@@ -101,10 +124,64 @@ impl Snapshot {
         .await
     }
 
+    /// Maps the lines of `queries`, in order, in one job under
+    /// [`Limits::revset_timeout`](crate::server::project::Limits::revset_timeout). The job keeps
+    /// the texts it read while they total at most `cache_bytes`, and reads the others again
+    /// when another query needs them.
+    pub async fn map_lines(
+        &self,
+        queries: Vec<LineQuery>,
+        cache_bytes: u64,
+    ) -> ApiResult<Vec<Mapped>> {
+        let repo = self.repo.repo.clone();
+        let limits = self.project.limits().clone();
+        job::run(&self.project, Some(limits.revset_timeout), move || {
+            futures::executor::block_on(async {
+                let max_side = limits.max_diff_side_bytes;
+                let mut cache: HashMap<TextRead, FileText> = HashMap::new();
+                let mut cached = 0u64;
+                let mut mapped = Vec::with_capacity(queries.len());
+                for query in queries {
+                    stop_if_cancelled()?;
+                    let mut texts = Vec::with_capacity(2);
+                    for read in [&query.from, &query.to] {
+                        let text = match cache.get(read) {
+                            Some(text) => text.clone(),
+                            None => {
+                                let text = read_text(&repo, read, max_side).await?;
+                                if cached + text.size() <= cache_bytes {
+                                    cached += text.size();
+                                    cache.insert(read.clone(), text.clone());
+                                }
+                                text
+                            }
+                        };
+                        texts.push(text);
+                    }
+                    stop_if_cancelled()?;
+                    mapped.push(match (&texts[0], &texts[1]) {
+                        (FileText::Text(from), FileText::Text(to)) => {
+                            match map_line(from, to, query.line) {
+                                Some(line) => Mapped::Line(line),
+                                None => Mapped::Gone,
+                            }
+                        }
+                        _ => Mapped::Unreadable,
+                    });
+                }
+                Ok(mapped)
+            })
+        })
+        .await
+    }
+
     /// The commit of `base..commit` that last changed line `line` of `text`, the content of
     /// `path` in `commit`, and the line's number in that commit; `None` when no commit of the
-    /// range changed it (it comes from `base` or another ancestor outside the range). Runs as a
-    /// job under [`Limits::revset_timeout`](crate::server::project::Limits::revset_timeout).
+    /// range changed it (it comes from `base` or another ancestor outside the range), or when a
+    /// version of the file blame would read is over
+    /// [`Limits::max_diff_side_bytes`](crate::server::project::Limits::max_diff_side_bytes) (see
+    /// the module documentation). Runs as a job under
+    /// [`Limits::revset_timeout`](crate::server::project::Limits::revset_timeout).
     pub async fn line_origin(
         &self,
         base: &CommitId,
@@ -115,12 +192,57 @@ impl Snapshot {
     ) -> ApiResult<Option<(CommitId, usize)>> {
         let repo = self.repo.repo.clone();
         let (base, commit, path) = (base.clone(), commit.clone(), path.to_owned());
-        let timeout = self.project.limits().revset_timeout;
-        job::run(&self.project, Some(timeout), move || {
+        let limits = self.project.limits().clone();
+        job::run(&self.project, Some(limits.revset_timeout), move || {
             futures::executor::block_on(async {
-                let mut annotator = FileAnnotator::with_file_content(&commit, &path, text.to_vec());
+                let store = repo.store();
                 let domain = ResolvedRevsetExpression::commits(vec![base])
-                    .range(&ResolvedRevsetExpression::commits(vec![commit]));
+                    .range(&ResolvedRevsetExpression::commits(vec![commit.clone()]));
+                // The commits of the range that touched the path, newest first: the ones blame
+                // visits besides `commit`.
+                let touching = domain.filtered(RevsetFilterPredicate::File(
+                    FilesetExpression::file_path(path.clone()),
+                ));
+                let evaluated = touching
+                    .evaluate(repo.as_ref())
+                    .map_err(|err| ApiError::from(ResolveError::from(err)))?;
+                let mut touched = Vec::new();
+                let mut stream = evaluated.stream();
+                while let Some(id) = stream.next().await {
+                    stop_if_cancelled()?;
+                    touched.push(id.map_err(|err| ApiError::from(ResolveError::from(err)))?);
+                }
+                drop(stream);
+
+                let head = store.get_commit_async(&commit).await.map_err(backend_err)?;
+                let value = head.tree().path_value(&path).await.map_err(backend_err)?;
+                if matches!(
+                    value.as_resolved(),
+                    Some(Some(TreeValue::Symlink(_) | TreeValue::GitSubmodule(_)))
+                ) {
+                    return Ok(touched.into_iter().next().map(|origin| (origin, line)));
+                }
+
+                // Every version blame reads: the parents of each commit it visits.
+                let mut checked = HashSet::from([commit.clone()]);
+                for id in std::iter::once(&commit).chain(&touched) {
+                    let visited = store.get_commit_async(id).await.map_err(backend_err)?;
+                    for parent in visited.parent_ids() {
+                        if !checked.insert(parent.clone()) {
+                            continue;
+                        }
+                        stop_if_cancelled()?;
+                        let parent = store.get_commit_async(parent).await.map_err(backend_err)?;
+                        let value = parent.tree().path_value(&path).await.map_err(backend_err)?;
+                        if file_terms_size(store, &value).await?.unwrap_or(0)
+                            > limits.max_diff_side_bytes
+                        {
+                            return Ok(None);
+                        }
+                    }
+                }
+
+                let mut annotator = FileAnnotator::with_file_content(&commit, &path, text.to_vec());
                 annotator
                     .compute(repo.as_ref(), &domain)
                     .await
@@ -137,6 +259,25 @@ impl Snapshot {
         })
         .await
     }
+}
+
+/// The text of `read`, unless its file terms are over `max_side` bytes together.
+async fn read_text(repo: &ReadonlyRepo, read: &TextRead, max_side: u64) -> ApiResult<FileText> {
+    let store = repo.store();
+    let commit = store
+        .get_commit_async(&read.commit)
+        .await
+        .map_err(backend_err)?;
+    let tree = match read.side {
+        DiffSide::New => commit.tree(),
+        DiffSide::Old => {
+            let parents = commit.parents().await.map_err(backend_err)?;
+            merge_commit_trees(repo, &parents)
+                .await
+                .map_err(backend_err)?
+        }
+    };
+    tree_text(store, &tree, &read.path, max_side).await
 }
 
 /// The text of `path` in `tree`, unless its file terms are over `max_side` bytes together.

@@ -6,7 +6,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use jj_lib::backend::ChangeId;
 use prost::Message as _;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{Value, json};
 use shelter_proto::ObjectKind;
 use shelter_proto::git;
@@ -20,15 +20,17 @@ use super::api::create_project;
 use crate::AppState;
 use crate::server::api;
 use crate::server::entities::{
-    proposal_diff_comment, proposal_diff_thread, thread_comment, user,
+    project_collaborator, proposal_diff_comment, proposal_diff_thread, proposal_merge_group,
+    proposal_revision, thread_comment, user,
 };
-use crate::server::enums::DiffSide;
+use crate::server::enums::{DiffSide, ProjectRole, ProposalGroupState, ProposalMergeStrategy};
 use crate::server::project::Limits;
 use crate::server::proposals::rows;
 use crate::server::rest;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{
-    ProposalDiffCommentId, ProposalDiffThreadId, ThreadCommentId, UserId,
+    ProjectCollaboratorId, ProposalDiffCommentId, ProposalDiffThreadId, ProposalMergeGroupId,
+    ThreadCommentId, UserId,
 };
 
 const PATH: &str = "alice/reviews";
@@ -121,8 +123,12 @@ struct Fixture {
     _store: TestStore,
     state: AppState,
     alice: user::Model,
+    /// A maintainer.
     bob: user::Model,
+    /// A maintainer.
     carol: user::Model,
+    /// Neither author nor maintainer.
+    dave: user::Model,
 }
 
 impl Fixture {
@@ -134,12 +140,34 @@ impl Fixture {
         let alice = insert_user(&state, "alice").await;
         let bob = insert_user(&state, "bob").await;
         let carol = insert_user(&state, "carol").await;
+        let dave = insert_user(&state, "dave").await;
+        let project_id = rows::project_id(
+            &state
+                .registry
+                .get(&ProjectPath::parse(PATH).unwrap())
+                .await
+                .unwrap(),
+        );
+        for maintainer in [&bob, &carol] {
+            project_collaborator::ActiveModel {
+                id: Set(ProjectCollaboratorId::new()),
+                project_id: Set(project_id.clone()),
+                user_id: Set(maintainer.id.clone()),
+                role: Set(ProjectRole::Maintainer),
+                pending_invite: Set(false),
+                created_at: Set(Utc::now()),
+            }
+            .insert(&state.db)
+            .await
+            .unwrap();
+        }
         Self {
             _store: store,
             state,
             alice,
             bob,
             carol,
+            dave,
         }
     }
 
@@ -286,6 +314,7 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
     assert_eq!(status, StatusCode::CREATED, "{own}");
     assert_eq!(own["author"], "alice");
     assert_eq!(own["revision"], 1);
+    assert_eq!(own["counts"], false);
 
     // Bob approves group 1, carol the whole stack.
     let (status, body) = f
@@ -297,6 +326,7 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{bob_review}");
     assert_eq!(bob_review["group_id"], group1.as_str());
+    assert_eq!(bob_review["counts"], true);
     assert_eq!(bob_review["commits"], json!([{ "change_id": change(10), "commit_id": hex::encode(&c1) }]));
     let detail = f.get(&f.alice, "proposals/1", &[]).await;
     assert_eq!(approvals(&detail), [1, 0]);
@@ -498,6 +528,7 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
             .collect()
     };
     let latest = f.get(&f.bob, "proposals/1/interdiff", &[]).await;
+    assert_eq!(latest["truncated"], false);
     assert_eq!((latest["from"]["version"].as_i64(), latest["to"]["version"].as_i64()), (Some(2), Some(3)));
     assert_eq!(statuses(&latest), [
         (change(10), "changed".to_owned()),
@@ -567,4 +598,190 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
         .rest(&f.bob, "PUT", "proposals/1/files/viewed/a.txt", &[], None)
         .await;
     assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "proposal_closed"));
+}
+
+/// Creates proposal #1 from bookmark `feature` as alice.
+async fn create_proposal(f: &Fixture) {
+    let create = json!({ "title": "Feature", "source": { "bookmark": "feature" } });
+    let (status, detail) = f
+        .rest(&f.alice, "POST", "proposals", &[], Some(create))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{detail}");
+}
+
+/// Proposal #1's row.
+async fn proposal_row(f: &Fixture) -> rows::Row {
+    let project = f
+        .state
+        .registry
+        .get(&ProjectPath::parse(PATH).unwrap())
+        .await
+        .unwrap();
+    rows::by_number(&f.state.db, &rows::project_id(&project), 1)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn reviews_check_the_head_and_count_only_maintainer_approvals() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit(1, &[], &[("a.txt", "a\n")], "trunk");
+    let c1 = objects.commit(10, &[&t1], &[("a.txt", "a1\n")], "edit a");
+    f.push(objects, vec![
+        update("main", None, Some(&t1)),
+        update("feature", None, Some(&c1)),
+    ])
+    .await;
+    create_proposal(&f).await;
+
+    // A non-maintainer's approval is recorded and shown, but does not count.
+    let (status, review) = f.review(&f.dave, json!({ "state": "approved" })).await;
+    assert_eq!(status, StatusCode::CREATED, "{review}");
+    assert_eq!(review["counts"], false);
+    let (status, review) = f
+        .review(&f.bob, json!({ "state": "approved", "head_commit_id": hex::encode(&c1) }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{review}");
+    assert_eq!(review["counts"], true);
+    let reviews = f.get(&f.alice, "proposals/1/reviews", &[]).await;
+    let counts: Vec<(&str, bool)> = reviews
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|review| (review["author"].as_str().unwrap(), review["counts"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(counts, [("dave", false), ("bob", true)]);
+
+    // A push moves the head: a review of the head the reviewer saw is stale, and not recorded.
+    let mut objects = Objects::new();
+    let c2 = objects.commit(10, &[&t1], &[("a.txt", "a2\n")], "edit a");
+    f.push(objects, vec![update("feature", Some(&c1), Some(&c2))])
+        .await;
+    let (status, body) = f
+        .review(&f.carol, json!({ "state": "approved", "head_commit_id": hex::encode(&c1) }))
+        .await;
+    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "stale_state"), "{body}");
+    let reviews = f.get(&f.alice, "proposals/1/reviews", &[]).await;
+    assert_eq!(reviews.as_array().unwrap().len(), 2);
+    let (status, review) = f
+        .review(&f.carol, json!({ "state": "approved", "head_commit_id": hex::encode(&c2) }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{review}");
+    assert_eq!(review["commits"], json!([{ "change_id": change(10), "commit_id": hex::encode(&c2) }]));
+}
+
+/// A review racing a close either lands while the proposal is open or is refused: submitting
+/// holds the project's indexer lock from reading the state through its commit.
+#[tokio::test]
+async fn a_review_racing_a_close_never_lands_on_the_closed_proposal() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit(1, &[], &[("a.txt", "a\n")], "trunk");
+    let c1 = objects.commit(10, &[&t1], &[("a.txt", "a1\n")], "edit a");
+    f.push(objects, vec![
+        update("main", None, Some(&t1)),
+        update("feature", None, Some(&c1)),
+    ])
+    .await;
+    create_proposal(&f).await;
+    for round in 0..6 {
+        if round > 0 {
+            let (status, body) = f
+                .rest(&f.alice, "PATCH", "proposals/1", &[], Some(json!({ "state": "open" })))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let close = f.rest(&f.alice, "PATCH", "proposals/1", &[], Some(json!({ "state": "closed" })));
+        let review = f.review(&f.bob, json!({ "state": "approved", "body": format!("round {round}") }));
+        let ((closed, close_body), (reviewed, review_body)) = tokio::join!(close, review);
+        assert_eq!(closed, StatusCode::OK, "{close_body}");
+        match reviewed {
+            StatusCode::CREATED => {
+                let closed_at = proposal_row(&f).await.proposal.closed_at.unwrap();
+                let created =
+                    chrono::DateTime::parse_from_rfc3339(review_body["created_at"].as_str().unwrap())
+                        .unwrap();
+                assert!(created <= closed_at, "review {created} after the close {closed_at}");
+            }
+            StatusCode::CONFLICT => assert_eq!(code(&review_body), "proposal_closed"),
+            other => panic!("{other}: {review_body}"),
+        }
+    }
+}
+
+/// A change that left a revision is `merged` there only when a group that had merged by the
+/// revision's operation holds it; a later merge does not rewrite earlier history.
+#[tokio::test]
+async fn evolution_classifies_a_missing_change_by_the_merges_of_its_time() {
+    let f = Fixture::new().await;
+    // Revision 1: changes 10 and 11; revision 2 abandons 10; revision 3 restores it.
+    let mut objects = Objects::new();
+    let t1 = objects.commit(1, &[], &[("a.txt", "a\n"), ("b.txt", "b\n")], "trunk");
+    let a = objects.commit(10, &[&t1], &[("a.txt", "a1\n"), ("b.txt", "b\n")], "edit a");
+    let b = objects.commit(11, &[&a], &[("a.txt", "a1\n"), ("b.txt", "b1\n")], "edit b");
+    f.push(objects, vec![
+        update("main", None, Some(&t1)),
+        update("feature", None, Some(&b)),
+    ])
+    .await;
+    create_proposal(&f).await;
+    let mut objects = Objects::new();
+    let b2 = objects.commit(11, &[&t1], &[("a.txt", "a\n"), ("b.txt", "b1\n")], "edit b");
+    f.push(objects, vec![update("feature", Some(&b), Some(&b2))])
+        .await;
+    f.push(Objects::new(), vec![update("feature", Some(&b2), Some(&b))])
+        .await;
+    let row = proposal_row(&f).await;
+    let revisions = proposal_revision::Entity::find()
+        .filter(proposal_revision::Column::ProposalId.eq(row.proposal.id.clone()))
+        .all(&f.state.db)
+        .await
+        .unwrap();
+    let op_seq = |version: i32| {
+        revisions
+            .iter()
+            .find(|revision| revision.version == version)
+            .unwrap()
+            .op_seq
+    };
+    // Change 10 lands after revision 3.
+    let now = Utc::now();
+    let group = proposal_merge_group::ActiveModel {
+        id: Set(ProposalMergeGroupId::new()),
+        proposal_id: Set(row.proposal.id.clone()),
+        title: Set(None),
+        state: Set(ProposalGroupState::Merged),
+        boundary_change_id: Set(None),
+        merge_order: Set(Some(1)),
+        merge_strategy: Set(Some(ProposalMergeStrategy::Rebase)),
+        merged_by_id: Set(None),
+        merged_op_seq: Set(Some(op_seq(3) + 1)),
+        merged_base_commit_id: Set(None),
+        merged_head_commit_id: Set(None),
+        merged_change_ids: Set(Some(json!([change(10)]))),
+        merged_at: Set(Some(now)),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&f.state.db)
+    .await
+    .unwrap();
+    let row_of = |evolution: &Value| -> Vec<Value> {
+        let rows = evolution["changes"].as_array().unwrap();
+        let found = rows
+            .iter()
+            .find(|row| row["change_id"] == change(10))
+            .unwrap_or_else(|| panic!("no change 10 in {evolution}"));
+        transitions(found)
+    };
+    let evolution = f.get(&f.bob, "proposals/1/evolution", &[]).await;
+    assert_eq!(row_of(&evolution), [json!("new"), json!("abandoned"), json!("new")]);
+    // Had it landed before revision 2, it would be merged there.
+    let mut early: proposal_merge_group::ActiveModel = group.into();
+    early.merged_op_seq = Set(Some(op_seq(2)));
+    early.update(&f.state.db).await.unwrap();
+    let evolution = f.get(&f.bob, "proposals/1/evolution", &[]).await;
+    assert_eq!(row_of(&evolution), [json!("new"), json!("merged"), json!("new")]);
 }

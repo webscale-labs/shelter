@@ -7,10 +7,16 @@
 //!   commits of the unmerged group `scope.group_id`, or of the whole unmerged stack. The
 //!   author may only comment (`403 not_allowed`); a merged or closed proposal takes no review
 //!   (`409 proposal_merged` / `proposal_closed`); a review needs a readable stack
-//!   (`409 stack_unavailable`). It attaches the reviewer's pending diff comments of the proposal
-//!   (`review_id` set, `is_pending` cleared). A `commented` review needs a body or a pending
-//!   comment (`400 empty_review`). Approvals feed the merge gates through
-//!   [`super::stack::approvals`].
+//!   (`409 stack_unavailable`); a review given the `head_commit_id` its reviewer saw fails when
+//!   the stack's head is another commit now (`409 stale_state`). Submitting holds the project's
+//!   [`indexer::lock`](super::indexer::lock) from loading the proposal through the commit, so it
+//!   never interleaves with a lifecycle change, a merge's pre-flight, or the indexer. It
+//!   attaches the reviewer's pending diff comments of the proposal (`review_id` set,
+//!   `is_pending` cleared). A `commented` review needs a body or a pending comment
+//!   (`400 empty_review`). Approvals feed the merge gates through [`super::stack::approvals`];
+//!   only those of project maintainers ([`can_maintain`]) other than the author count toward
+//!   `trunk_merge_approvals_required`, the others are recorded and shown
+//!   ([`ProposalReviewView::counts`]).
 //! - A `Viewed` mark keys a file of the stack's combined diff (the tree of `base` to the tree of
 //!   `head`) by a content fingerprint stored in `proposal_file_views.commit_id`: a BLAKE3 hash of
 //!   the path's tree values (content IDs, executable bits, conflict terms) on both sides. It
@@ -21,7 +27,8 @@
 //!   stack holds that commit, so any rewrite or rebase of the change drops it. Only a change of
 //!   the stack can be marked (`404 change_not_found`).
 //! - Marks need a draft or open proposal. Each mark answers with the caller's
-//!   [`ProposalReviewProgress`] (valid marks and totals, as in `2 of 4 reviewed`).
+//!   [`ProposalReviewProgress`] (valid marks and totals, as in `2 of 4 reviewed`). The jj work
+//!   of a mark (the combined diff) runs before its database transaction, never inside it.
 //! - The timeline merges the work item's `thread_comments`, the reviews, `proposal_events`, and
 //!   the revisions (`pushed revision V`), oldest first.
 
@@ -51,10 +58,11 @@ use crate::AppState;
 use crate::server::entities::{
     proposal, proposal_change_review, proposal_diff_comment, proposal_diff_thread, proposal_event,
     proposal_file_view, proposal_review, proposal_review_commit, proposal_revision, thread_comment,
-    user,
+    user, work_item,
 };
 use crate::server::enums::{ProposalEventKind, ProposalReviewState, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::projects::can_maintain;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::repo::job::JobError;
@@ -70,6 +78,10 @@ pub struct SubmitReview {
     pub body: Option<String>,
     /// The unmerged group reviewed; the whole unmerged stack when unset.
     pub scope: Option<ReviewScope>,
+    /// The head commit the reviewer saw; the review fails (`409 stale_state`) when the stack's
+    /// head is another commit now.
+    #[serde(default)]
+    pub head_commit_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -93,6 +105,10 @@ pub struct ProposalReviewView {
     pub id: String,
     /// The reviewer's username.
     pub author: String,
+    /// An approval that counts toward the merge gates' `trunk_merge_approvals_required`: by a
+    /// project maintainer other than the proposal's author, as of now. Other approvals are
+    /// recorded and shown, not counted.
+    pub counts: bool,
     pub state: ProposalReviewState,
     pub body: Option<String>,
     /// The operation the reviewer saw.
@@ -230,14 +246,14 @@ fn count(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-/// The reviews of a proposal, oldest first.
+/// The reviews of `proposal`, oldest first.
 pub(super) async fn load_reviews(
     state: &AppState,
-    proposal_id: &ProposalId,
+    proposal: &proposal::Model,
     revisions: &[proposal_revision::Model],
 ) -> ApiResult<Vec<ProposalReviewView>> {
     let found = proposal_review::Entity::find()
-        .filter(proposal_review::Column::ProposalId.eq(proposal_id.clone()))
+        .filter(proposal_review::Column::ProposalId.eq(proposal.id.clone()))
         .order_by_asc(proposal_review::Column::CreatedAt)
         .order_by_asc(proposal_review::Column::Id)
         .all(&state.db)
@@ -267,7 +283,30 @@ pub(super) async fn load_reviews(
             *comments.entry(review).or_default() += 1;
         }
     }
-    let names = usernames(state, found.iter().map(|review| review.user_id.clone())).await?;
+    let reviewers: HashSet<UserId> = found.iter().map(|review| review.user_id.clone()).collect();
+    let reviewers = user::Entity::find()
+        .filter(user::Column::Id.is_in(reviewers))
+        .all(&state.db)
+        .await
+        .map_err(db_err)?;
+    let project_id = work_item::Entity::find_by_id(proposal.work_item_id.clone())
+        .one(&state.db)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| ApiError::internal(format!("proposal {} has no work item", proposal.id)))?
+        .project_id;
+    let mut names = HashMap::new();
+    let mut counted = HashSet::new();
+    for reviewer in reviewers {
+        if reviewer.id != proposal.author_id
+            && can_maintain(&state.db, &project_id, &reviewer)
+                .await
+                .map_err(db_err)?
+        {
+            counted.insert(reviewer.id.clone());
+        }
+        names.insert(reviewer.id, reviewer.username);
+    }
     Ok(found
         .into_iter()
         .map(|review| {
@@ -276,6 +315,8 @@ pub(super) async fn load_reviews(
             ProposalReviewView {
                 id: review.id.to_string(),
                 author: names.get(&review.user_id).cloned().unwrap_or_default(),
+                counts: review.state == ProposalReviewState::Approved
+                    && counted.contains(&review.user_id),
                 state: review.state,
                 body: review.content,
                 op_seq: review.op_seq,
@@ -342,6 +383,9 @@ pub async fn submit(
     number: i32,
     input: SubmitReview,
 ) -> ApiResult<ProposalReviewView> {
+    let target = service::target(state, path).await?;
+    // Held through the commit: no lifecycle change, merge pre-flight, or indexer run interleaves.
+    let _guard = super::indexer::lock(&target.row.id).await;
     let current = service::current(state, caller, path, number).await?;
     let row = &current.row;
     ensure_active(row)?;
@@ -356,6 +400,15 @@ pub async fn submit(
         ));
     }
     let stack = stack_of(&current)?;
+    if let Some(expected) = &input.head_commit_id {
+        let head = stack.head().hex();
+        if *expected != head {
+            return Err(ApiError::conflict(
+                "stale_state",
+                format!("proposal #{number} is at {head} now, not {expected}: review the new head"),
+            ));
+        }
+    }
     let (scope, group_id): (&[StackCommit], _) = match &input.scope {
         None => (stack.commits(), None),
         Some(scope) => {
@@ -451,7 +504,7 @@ pub async fn submit(
     txn.commit().await.map_err(db_err)?;
 
     let revisions = revisions(state, &row.proposal.id).await?;
-    load_reviews(state, &row.proposal.id, &revisions)
+    load_reviews(state, &row.proposal, &revisions)
         .await?
         .into_iter()
         .find(|review| review.id == id.to_string())
@@ -466,7 +519,7 @@ pub async fn list(
 ) -> ApiResult<Vec<ProposalReviewView>> {
     let row = service::find_row(state, path, number).await?;
     let revisions = revisions(state, &row.proposal.id).await?;
-    load_reviews(state, &row.proposal.id, &revisions).await
+    load_reviews(state, &row.proposal, &revisions).await
 }
 
 /// The content fingerprint of a side of a path: its tree values, conflict terms included.
@@ -613,6 +666,18 @@ pub async fn set_file_viewed(
     let current = service::current(state, caller, path, number).await?;
     ensure_active(&current.row)?;
     let proposal_id = &current.row.proposal.id;
+    // The combined diff is jj work: it runs before the transaction, which stays short.
+    let fingerprint = if viewed {
+        let files = combined_files(&current.snapshot, stack_of(&current)?).await?;
+        Some(files.get(file_path).cloned().ok_or_else(|| {
+            ApiError::not_found(
+                "file_not_changed",
+                format!("proposal #{number} does not change {file_path}"),
+            )
+        })?)
+    } else {
+        None
+    };
     let txn = state.db.begin().await.map_err(db_err)?;
     proposal_file_view::Entity::delete_many()
         .filter(proposal_file_view::Column::ProposalId.eq(proposal_id.clone()))
@@ -621,19 +686,12 @@ pub async fn set_file_viewed(
         .exec(&txn)
         .await
         .map_err(db_err)?;
-    if viewed {
-        let files = combined_files(&current.snapshot, stack_of(&current)?).await?;
-        let fingerprint = files.get(file_path).ok_or_else(|| {
-            ApiError::not_found(
-                "file_not_changed",
-                format!("proposal #{number} does not change {file_path}"),
-            )
-        })?;
+    if let Some(fingerprint) = fingerprint {
         proposal_file_view::ActiveModel {
             proposal_id: Set(proposal_id.clone()),
             user_id: Set(caller.id.clone()),
             file_path: Set(file_path.to_owned()),
-            commit_id: Set(fingerprint.clone()),
+            commit_id: Set(fingerprint),
             viewed_at: Set(Utc::now()),
         }
         .insert(&txn)
@@ -702,7 +760,7 @@ pub async fn timeline(
     let row = service::find_row(state, path, number).await?;
     let proposal = &row.proposal;
     let revisions = revisions(state, &proposal.id).await?;
-    let reviews = load_reviews(state, &proposal.id, &revisions).await?;
+    let reviews = load_reviews(state, proposal, &revisions).await?;
     let comments = thread_comment::Entity::find()
         .filter(thread_comment::Column::WorkItemId.eq(proposal.work_item_id.clone()))
         .all(&state.db)

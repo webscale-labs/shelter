@@ -75,12 +75,20 @@ pub fn proposal_ref_name(n: u64) -> String {
 }
 
 /// Whether `name` has the form of a proposal ref, `^pr-[1-9][0-9]*$`.
-/// Bookmarks can't be created with such a name.
+/// Bookmarks can't be created with such a name ([`is_reserved_bookmark_name`]).
 pub fn is_proposal_ref_name(name: &str) -> bool {
     name.strip_prefix("pr-").is_some_and(|number| {
         number.starts_with(|c: char| matches!(c, '1'..='9'))
             && number.bytes().all(|b| b.is_ascii_digit())
     })
+}
+
+/// Whether a new bookmark may not have `name`: a proposal ref name, or a
+/// name whose first `/` component is one (`pr-N/...`). Clients keep
+/// bookmarks and proposals in one Git ref namespace, where `pr-N` and
+/// `pr-N/x` can't coexist.
+pub fn is_reserved_bookmark_name(name: &str) -> bool {
+    is_proposal_ref_name(name.split_once('/').map_or(name, |(first, _)| first))
 }
 
 /// Looks up a ref by name in a list sorted by name.
@@ -155,6 +163,16 @@ mod tests {
             "pr-", "pr-0", "pr-01", "pr-1a", "pr-+1", "pr--1", "pr-1/x", "x/pr-1", "PR-1", "pr1",
         ] {
             assert!(!is_proposal_ref_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn reserved_bookmark_names() {
+        for name in ["pr-1", "pr-42/x", "pr-7/a/b"] {
+            assert!(is_reserved_bookmark_name(name), "{name:?}");
+        }
+        for name in ["pr-0/x", "x/pr-1", "pr-1a/x", "PR-1/x", "main", "pr-"] {
+            assert!(!is_reserved_bookmark_name(name), "{name:?}");
         }
     }
 

@@ -3,7 +3,8 @@
 //! [`MaybeApiCaller`](crate::server::auth::MaybeApiCaller) accept.
 //!
 //! `treat-auth` keeps them in its auth store, only as SHA-256 hashes, each with its user's
-//! session version: a ban or a sign-out of every session ends them. Two ways issue one:
+//! token version: a ban or a password reset (which change it) ends them, as do their expiry
+//! and a revocation; signing out of sessions does not. Two ways issue one:
 //!
 //! - the `SignedIn` RPCs [`api_tokens`], [`create_api_token`] (which needs a fresh session, else
 //!   `reauth-required`), and [`revoke_api_token`], for the signed-in user's own tokens;
@@ -265,13 +266,25 @@ pub async fn issue(
 }
 
 /// The user whose username is `login`, compared case-insensitively, with an optional `@`.
+/// Usernames are unique only case-sensitively (after GitHub renames, `Alice` and `alice` can
+/// both exist), so a login that matches several users fails instead of picking one.
 pub async fn find_user(db: &DatabaseConnection, login: &str) -> anyhow::Result<user::Model> {
     let login = normalize_github_login(login);
-    user::Entity::find()
+    let mut users = user::Entity::find()
         .filter(Expr::expr(Func::lower(Expr::col(user::Column::Username))).eq(login.as_str()))
-        .one(db)
-        .await?
-        .with_context(|| format!("no user {login}"))
+        .all(db)
+        .await?;
+    match users.len() {
+        0 => anyhow::bail!("no user {login}"),
+        1 => Ok(users.remove(0)),
+        _ => {
+            let names: Vec<&str> = users.iter().map(|user| user.username.as_str()).collect();
+            anyhow::bail!(
+                "{login} matches several users ({}); rename one of them first",
+                names.join(", ")
+            )
+        }
+    }
 }
 
 /// The trimmed token name `name`: not empty, at most [`MAX_NAME_CHARS`] characters.

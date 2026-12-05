@@ -12,6 +12,7 @@
 //! (one ranged read, at most one decompression), and fetches forward stored
 //! frames verbatim. All compression happens once, when a pack is ingested.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -272,6 +273,9 @@ pub struct Project {
     objects: RwLock<HashMap<ObjKey, ObjLoc>>,
     graph: RwLock<CommitGraph>,
     op: RwLock<Arc<pb::StoredOperation>>,
+    /// The pinned commits as of `op`: the table `shelter_pins` at load, then the pin deltas of
+    /// every later operation (see [`apply_pins`]).
+    pins: RwLock<Arc<BTreeSet<Bytes>>>,
     /// Serializes pushes and op-log refreshes within this process.
     pub(crate) write_lock: tokio::sync::Mutex<()>,
     /// Ensures only one full-clone response is built at a time.
@@ -380,7 +384,7 @@ impl Project {
         key: ProjectPath,
         id: ProjectId,
         config: pb::ProjectConfig,
-        op: pb::StoredOperation,
+        (op, pins): (pb::StoredOperation, BTreeSet<Bytes>),
         storage: Arc<Storage>,
         limits: Arc<Limits>,
         caches: Arc<Caches>,
@@ -403,6 +407,7 @@ impl Project {
                 format.empty_tree_id,
             )),
             op: RwLock::new(Arc::new(op)),
+            pins: RwLock::new(Arc::new(pins)),
             write_lock: tokio::sync::Mutex::new(()),
             clone_lock: tokio::sync::Mutex::new(()),
             cache_id: AtomicU64::new(next_cache_id()),
@@ -433,12 +438,12 @@ impl Project {
         }
         let id = ProjectId::from_bytes(&config.project_id)
             .ok_or_else(|| ApiError::internal(format!("project {key} has a bad project_id")))?;
-        let Some(op) = storage.latest_op(id).await? else {
+        let Some(state) = storage.latest_op_with_pins(id).await? else {
             return Err(ApiError::internal(format!(
                 "project {key} has no readable operation"
             )));
         };
-        let project = Self::new(key, id, config, op, storage, limits, caches);
+        let project = Self::new(key, id, config, state, storage, limits, caches);
         let packs = project.current_op().packs.clone();
         project.install(project.load_pack_set(&packs).await?);
         tracing::info!(
@@ -489,7 +494,15 @@ impl Project {
             ));
         }
         let id = ProjectId::new(project_id);
-        Ok(Self::new(key, id, config, op, storage, limits, caches))
+        Ok(Self::new(
+            key,
+            id,
+            config,
+            (op, BTreeSet::new()),
+            storage,
+            limits,
+            caches,
+        ))
     }
 
     pub fn format(&self) -> &pb::ObjectFormat {
@@ -522,6 +535,11 @@ impl Project {
 
     pub fn current_op(&self) -> Arc<pb::StoredOperation> {
         self.op.read().clone()
+    }
+
+    /// The commits pinned for proposal history as of [`Project::current_op`]; prune keeps them.
+    pub fn pinned_commits(&self) -> Arc<BTreeSet<Bytes>> {
+        self.pins.read().clone()
     }
 
     pub fn current_view(&self) -> pb::View {
@@ -565,6 +583,7 @@ impl Project {
         let mut rebuild = false;
         let mut current = self.current_op();
         let mut added: Vec<String> = Vec::new();
+        let mut pins: Option<BTreeSet<Bytes>> = None;
         while let Some(op) = self.storage.read_op(self.id, current.seq + 1).await? {
             if op.changes.is_empty() && op.description.starts_with(MOVE_PREFIX) {
                 // This state serves the old path, which no request may use after the move.
@@ -578,6 +597,12 @@ impl Project {
                 rebuild = true;
             }
             added.extend(op.added_packs.iter().cloned());
+            if !op.added_pins.is_empty() || !op.removed_pins.is_empty() {
+                apply_pins(
+                    pins.get_or_insert_with(|| (*self.pinned_commits()).clone()),
+                    &op,
+                );
+            }
             current = Arc::new(op);
         }
         if Arc::ptr_eq(&current, &self.current_op()) {
@@ -596,6 +621,9 @@ impl Project {
             self.apply_packs(&packs)?;
         }
         *self.op.write() = current;
+        if let Some(pins) = pins {
+            *self.pins.write() = Arc::new(pins);
+        }
         Ok(())
     }
 
@@ -794,7 +822,7 @@ impl Project {
             packs,
             changes: vec![],
             added_packs: vec![pack_id.clone()],
-            pinned_commits: current.pinned_commits.clone(),
+            ..Default::default()
         };
         if !self.storage.publish_op(self.id, &op).await? {
             // Another server process wrote an operation; try again later.
@@ -857,7 +885,14 @@ impl Project {
         self.apply_packs(&overlay.packs)
     }
 
+    /// Installs `op`, just published by this process on top of the current operation, and
+    /// applies its pin deltas.
     pub(crate) fn set_op(&self, op: pb::StoredOperation) {
+        if !op.added_pins.is_empty() || !op.removed_pins.is_empty() {
+            let mut pins = (*self.pinned_commits()).clone();
+            apply_pins(&mut pins, &op);
+            *self.pins.write() = Arc::new(pins);
+        }
         *self.op.write() = Arc::new(op);
     }
 
@@ -1196,21 +1231,35 @@ fn project_not_found(key: &ProjectPath) -> ApiError {
     ApiError::not_found("project_not_found", format!("project {key} not found"))
 }
 
-/// Validates the bookmark that clones check out; `""` means `main`.
+/// Applies the pin deltas of `op` to `pins`, as `Storage` applies them to `shelter_pins`.
+fn apply_pins(pins: &mut BTreeSet<Bytes>, op: &pb::StoredOperation) {
+    for id in &op.removed_pins {
+        pins.remove(id);
+    }
+    pins.extend(op.added_pins.iter().cloned());
+}
+
+/// Validates the bookmark that clones check out; `""` means `main`. A name reserved for
+/// proposals (`pr-N`, `pr-N/…`) is refused: no push could create that bookmark.
 fn validate_default_bookmark(name: String) -> ApiResult<String> {
     let name = if name.is_empty() {
         "main".to_owned()
     } else {
         name
     };
-    if shelter_proto::http::is_valid_ref_name(&name) {
-        Ok(name)
-    } else {
-        Err(ApiError::bad_request(
+    if !shelter_proto::http::is_valid_ref_name(&name) {
+        return Err(ApiError::bad_request(
             "bad_ref_name",
             format!("invalid default bookmark {name:?}"),
-        ))
+        ));
     }
+    if shelter_proto::refs::is_reserved_bookmark_name(&name) {
+        return Err(ApiError::bad_request(
+            "bad_ref_name",
+            format!("default bookmark {name:?} is reserved for proposal refs"),
+        ));
+    }
+    Ok(name)
 }
 
 fn project_info(key: &ProjectPath, config: &pb::ProjectConfig, op_seq: u64) -> pb::ProjectInfo {

@@ -22,6 +22,7 @@ use shelter_proto::PROTOCOL_VERSION;
 use shelter_proto::http::API_PREFIX;
 use shelter_proto::http::API_ROOT;
 use shelter_proto::http::CAPABILITY_ABORT_RECORD;
+use shelter_proto::http::CAPABILITY_PROPOSALS;
 use shelter_proto::http::CONTENT_TYPE_OBJECT;
 use shelter_proto::http::CONTENT_TYPE_PROTOBUF;
 use shelter_proto::http::ENDPOINT_SEPARATOR;
@@ -219,6 +220,8 @@ async fn with_error_body(response: Response) -> Response {
     let code = match status {
         StatusCode::NOT_FOUND => "not_found",
         StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
         StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
         StatusCode::PAYLOAD_TOO_LARGE => "too_large",
         status if status.is_server_error() => "internal",
@@ -240,7 +243,7 @@ pub fn info(registry: &Registry) -> Proto<pb::ServerInfo> {
     Proto(pb::ServerInfo {
         server_version: concat!("shelter-server/", env!("CARGO_PKG_VERSION")).into(),
         api_versions: vec![PROTOCOL_VERSION],
-        capabilities: vec![CAPABILITY_ABORT_RECORD.into()],
+        capabilities: vec![CAPABILITY_ABORT_RECORD.into(), CAPABILITY_PROPOSALS.into()],
         max_pack_size: limits.max_pack_size,
         max_inline_pack_size: limits.max_inline_pack_size,
         object_formats: vec![shelter_proto::git::FORMAT_NAME.into()],
@@ -711,4 +714,25 @@ pub fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
         .flat_map(|value| value.split(','))
         .map(str::trim)
         .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == etag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Failures from outside the handlers, such as treat-auth's (a refused user, a rate-limited
+    /// bearer token), get protocol codes for their statuses.
+    #[tokio::test]
+    async fn error_bodies_name_auth_failures() {
+        for (status, code) in [
+            (StatusCode::UNAUTHORIZED, "unauthorized"),
+            (StatusCode::FORBIDDEN, "forbidden"),
+            (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+            (StatusCode::IM_A_TEAPOT, "bad_message"),
+        ] {
+            let response = with_error_body((status, "no").into_response()).await;
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()[ERROR_CODE_HEADER], code);
+        }
+    }
 }

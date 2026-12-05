@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::io::Read as _;
 use std::io::Write as _;
 use std::net::TcpListener;
@@ -150,8 +151,21 @@ struct ServerState {
     proposals: BTreeMap<String, Vec<u8>>,
     op_seq: u64,
     packs: u64,
+    /// Pack IDs this server issued.
+    uploaded: HashSet<String>,
     /// Proposals opened over REST.
     rest: Vec<MockProposal>,
+    /// The pack lists of the accepted anonymous creates.
+    created_packs: Vec<Vec<String>>,
+    /// Fail the next `POST proposals` with this error code.
+    fail_next_create: Option<String>,
+    /// Close the connection instead of answering the next successful
+    /// `POST proposals` (a lost response).
+    lose_next_create_response: bool,
+    /// Close the connection without answering the current request.
+    drop_response: bool,
+    /// Don't advertise the `proposals` capability.
+    no_proposals: bool,
     /// Requests that change something (`METHOD path`).
     writes: Vec<String>,
 }
@@ -169,6 +183,8 @@ struct MockProposal {
     cuts: Vec<String>,
     /// Heads of the recorded revisions.
     revisions: Vec<Vec<u8>>,
+    /// How many of the merge groups are merged.
+    merged: usize,
 }
 
 /// A commit as the mock reads it from its Git object.
@@ -251,9 +267,9 @@ impl ServerState {
             "to_bookmark": proposal.to_bookmark,
             "author": "alice",
             "head_commit_id": self.rest_head(proposal).map(hex::encode),
-            "revision": proposal.revisions.len(),
+            "revision": (!proposal.revisions.is_empty()).then_some(proposal.revisions.len()),
             "group_count": groups.len(),
-            "merged_groups": 0,
+            "merged_groups": proposal.merged.min(groups.len()),
             "next_group_mergeable": false,
             "gate_error": null,
         })
@@ -278,7 +294,8 @@ impl ServerState {
         stack
     }
 
-    /// The merge groups: the stack split after every cut.
+    /// The merge groups: the stack split after every cut; the first
+    /// `proposal.merged` are merged.
     fn groups(&self, proposal: &MockProposal) -> Vec<serde_json::Value> {
         let mut groups = vec![];
         let mut changes = vec![];
@@ -286,13 +303,14 @@ impl ServerState {
         for (index, (id, commit)) in stack.iter().enumerate() {
             changes.push(commit.change_id.clone());
             if index + 1 == stack.len() || proposal.cuts.contains(&commit.change_id) {
+                let merged = groups.len() < proposal.merged;
                 groups.push(serde_json::json!({
                     "title": null,
-                    "state": "open",
+                    "state": if merged { "merged" } else { "open" },
                     "change_ids": std::mem::take(&mut changes),
-                    "tip_commit_id": hex::encode(id),
+                    "tip_commit_id": (!merged).then(|| hex::encode(id)),
                     "approved_by": [],
-                    "merged_head_commit_id": null,
+                    "merged_head_commit_id": merged.then(|| hex::encode(id)),
                 }));
             }
         }
@@ -320,16 +338,30 @@ impl ServerState {
         })
     }
 
-    /// `POST …/-/proposals`.
+    /// `POST …/-/proposals`. Like the server, an anonymous create accepts an
+    /// empty pack list when the head is already there, and rejects pack IDs
+    /// it didn't issue.
     fn create_proposal(&mut self, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+        if let Some(code) = self.fail_next_create.take() {
+            return Err(code);
+        }
         let number = self.rest.len() as u64 + 1;
         let source = &request["source"];
         let (anonymous, source_ref) = if let Some(anonymous) = source.get("anonymous") {
             let head = hex::decode(anonymous["head_commit_id"].as_str().unwrap()).unwrap();
-            assert!(!anonymous["packs"].as_array().unwrap().is_empty());
+            let packs: Vec<String> = anonymous["packs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|pack| pack.as_str().unwrap().to_owned())
+                .collect();
+            if packs.iter().any(|pack| !self.uploaded.contains(pack)) {
+                return Err("unknown_pack".to_owned());
+            }
             if !self.has_commit(&head) {
                 return Err("unknown_commit".to_owned());
             }
+            self.created_packs.push(packs);
             let name = format!("pr-{number}");
             self.proposals.insert(name.clone(), head);
             self.op_seq += 1;
@@ -357,6 +389,7 @@ impl ServerState {
                 .map(|cut| cut.as_str().unwrap().to_owned())
                 .collect(),
             revisions: vec![],
+            merged: 0,
         });
         self.index_revisions();
         Ok(self.detail(&self.rest[number as usize - 1]))
@@ -404,7 +437,10 @@ impl ServerState {
             }
             ("POST", ["proposals"]) => {
                 match self.create_proposal(&serde_json::from_slice(body).unwrap()) {
-                    Ok(detail) => ("201 Created", detail),
+                    Ok(detail) => {
+                        self.drop_response = std::mem::take(&mut self.lose_next_create_response);
+                        ("201 Created", detail)
+                    }
                     Err(code) => (
                         "409 Conflict",
                         serde_json::json!({"code": code, "message": "create failed"}),
@@ -513,7 +549,9 @@ impl ServerState {
                     (Outcome::Invalid, "missing commit".to_owned())
                 } else if kind == pb::RefKind::Proposal && (actual.is_none() || new.is_none()) {
                     (Outcome::Invalid, "can't create or delete".to_owned())
-                } else if kind == pb::RefKind::Bookmark && update.name.starts_with("pr-") {
+                } else if kind == pb::RefKind::Bookmark
+                    && shelter_proto::refs::is_reserved_bookmark_name(&update.name)
+                {
                     (Outcome::Invalid, "reserved name".to_owned())
                 } else {
                     (Outcome::Updated, String::new())
@@ -598,6 +636,9 @@ impl MockServer {
                         continue;
                     };
                     let (status, content_type, body) = handle(&state, &method, &path, &body);
+                    if std::mem::take(&mut state.lock().unwrap().drop_response) {
+                        continue;
+                    }
                     let header = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: \
                          {}\r\nConnection: close\r\n\r\n",
@@ -715,7 +756,11 @@ fn handle(
         ("GET", "/api/shelter/v1/info") => ok(pb::ServerInfo {
             server_version: "mock/0.1".into(),
             api_versions: vec![1],
-            capabilities: vec!["abort-record".into()],
+            capabilities: if state.no_proposals {
+                vec!["abort-record".into()]
+            } else {
+                vec!["abort-record".into(), "proposals".into()]
+            },
             max_pack_size: 1 << 30,
             max_inline_pack_size: 8 << 20,
             object_formats: vec!["git".into()],
@@ -749,6 +794,8 @@ fn handle(
                 ("POST", "packs") => {
                     state.ingest(body);
                     state.packs += 1;
+                    let pack_id = format!("pack-{}", state.packs);
+                    state.uploaded.insert(pack_id);
                     ok(pb::PackUploadResponse {
                         pack_id: format!("pack-{}", state.packs),
                         ..Default::default()
@@ -1020,7 +1067,9 @@ fn smart_create_and_update() {
     std::fs::write(alice.join("one.txt"), "one\n").unwrap();
     let (stdout, stderr) = shl.ok(&alice, &["pr", "--web"]);
     assert!(
-        stderr.contains("Created proposal #1: feature one (tracked as pr-1@origin)."),
+        stderr.contains(
+            "Created proposal #1: feature one.\nTracking proposal #1 as pr-1@origin."
+        ),
         "{stderr}"
     );
     assert_eq!(stdout, format!("{}/-/proposals/1\n", server.project_url()));
@@ -1212,9 +1261,367 @@ fn checkout_groups() {
     shl.ok(&bob, &["pr", "checkout", "1"]);
     assert_eq!(shl.show(&bob, "@-", "commit_id"), two);
     let stderr = shl.fails(&bob, &["pr", "checkout", "1", "--group", "3"]);
-    assert!(stderr.contains("Proposal #1 has 2 merge groups"), "{stderr}");
+    assert!(
+        stderr.contains("Proposal #1 has 2 unmerged merge groups"),
+        "{stderr}"
+    );
 
     shl.ok(&bob, &["describe", "-r", "pr-1@origin", "-m", "two, reworded"]);
     let stderr = shl.fails(&bob, &["describe", "-r", "main", "-m", "nope"]);
     assert!(stderr.contains("immutable"), "{stderr}");
+}
+
+/// Runs `git` in `repo` (a colocated workspace); panics on failure.
+fn git(repo: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args)
+        .output()
+        .expect("failed to execute git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `shl pr -b` refuses what `shl push -b` refuses (an untracked remote
+/// bookmark someone else pushed) and a bookmark proposed into itself, before
+/// pushing anything.
+#[test]
+fn bookmark_proposal_push_checks() {
+    let server = MockServer::start();
+    let tmp = TempDir::new("bookmark-checks");
+    let shl = Shl::new(&tmp);
+    let url = server.project_url();
+    let alice = published_repo(&shl, &tmp, &url);
+    shl.ok(tmp.path(), &["clone", &url, "bob"]);
+    let bob = tmp.path().join("bob");
+    shl.ok(&bob, &["new", "main", "-m", "bob's feature"]);
+    std::fs::write(bob.join("bob.txt"), "bob\n").unwrap();
+    shl.ok(&bob, &["bookmark", "create", "feature", "-r", "@"]);
+    shl.ok(&bob, &["push", "-b", "feature"]);
+    let bobs = server.state.lock().unwrap().bookmarks["feature"].clone();
+
+    // Alice fetches Bob's `feature` (untracked) and makes her own.
+    shl.ok(&alice, &["fetch"]);
+    shl.ok(&alice, &["new", "main", "-m", "alice's feature"]);
+    std::fs::write(alice.join("alice.txt"), "alice\n").unwrap();
+    shl.run(&alice, &["bookmark", "create", "feature", "-r", "@"]);
+    let writes = server.writes();
+    let stderr = shl.fails(&alice, &["push", "-b", "feature"]);
+    assert!(stderr.contains("Non-tracking remote bookmark feature@origin exists"), "{stderr}");
+    let stderr = shl.fails(&alice, &["pr", "-b", "feature", "-t", "Alice"]);
+    assert!(stderr.contains("Non-tracking remote bookmark feature@origin exists"), "{stderr}");
+    assert!(stderr.contains("jj bookmark track feature@origin"), "{stderr}");
+    assert_eq!(server.state.lock().unwrap().bookmarks["feature"], bobs);
+    assert!(server.state.lock().unwrap().rest.is_empty());
+
+    // The target bookmark can't be its own proposal.
+    shl.ok(&alice, &["bookmark", "set", "main", "-r", "@", "--allow-backwards"]);
+    let stderr = shl.fails(&alice, &["pr", "-b", "main"]);
+    assert!(stderr.contains("Bookmark main can't be proposed into itself"), "{stderr}");
+    assert_eq!(server.writes(), writes);
+}
+
+/// A target inside a tracked proposal (after amending a change below its
+/// head) updates that proposal to its rebased head instead of opening a
+/// duplicate; `view` finds it too.
+#[test]
+fn target_inside_tracked_proposal() {
+    let server = MockServer::start();
+    let tmp = TempDir::new("inside");
+    let shl = Shl::new(&tmp);
+    let alice = published_repo(&shl, &tmp, &server.project_url());
+    shl.ok(&alice, &["describe", "-m", "one"]);
+    std::fs::write(alice.join("one.txt"), "one\n").unwrap();
+    shl.ok(&alice, &["new", "-m", "two"]);
+    std::fs::write(alice.join("two.txt"), "two\n").unwrap();
+    shl.ok(&alice, &["pr"]);
+
+    // `jj edit` the lower change and amend it.
+    shl.ok(&alice, &["edit", "@-"]);
+    std::fs::write(alice.join("one.txt"), "one, amended\n").unwrap();
+    let (stdout, _) = shl.ok(&alice, &["pr", "view"]);
+    assert!(stdout.starts_with("#1 one\n"), "{stdout}");
+    let (_, stderr) = shl.ok(&alice, &["pr"]);
+    assert!(stderr.contains("is inside proposal #1; proposing its head"), "{stderr}");
+    assert!(stderr.contains("Updated proposal #1: one (revision 2)."), "{stderr}");
+    assert_eq!(server.proposal("pr-1").unwrap(), shl.show(&alice, "@+", "commit_id"));
+
+    // Squash a fix into the lower change from a new change on it.
+    shl.ok(&alice, &["new", "@"]);
+    std::fs::write(alice.join("one.txt"), "one, amended twice\n").unwrap();
+    shl.ok(&alice, &["squash"]);
+    let (_, stderr) = shl.ok(&alice, &["pr"]);
+    assert!(stderr.contains("Updated proposal #1: one (revision 3)."), "{stderr}");
+    assert_eq!(
+        server.proposal("pr-1").unwrap(),
+        shl.show(&alice, "description(exact:\"two\\n\")", "commit_id")
+    );
+    assert_eq!(server.state.lock().unwrap().rest.len(), 1);
+}
+
+/// The stack starts at the target bookmark on the remote, whatever the
+/// remote is called (jj's `trunk()` only knows `origin` and `upstream`).
+#[test]
+fn stack_base_is_the_target_bookmark() {
+    let server = MockServer::start();
+    let tmp = TempDir::new("base");
+    let shl = Shl::new(&tmp);
+    shl.ok(tmp.path(), &["init", "alice"]);
+    let alice = tmp.path().join("alice");
+    shl.ok(&alice, &["remote", "add", "shelter", &server.project_url()]);
+    std::fs::write(alice.join("base.txt"), "base\n").unwrap();
+    shl.ok(&alice, &["describe", "-m", "base"]);
+    shl.ok(&alice, &["bookmark", "create", "main", "-r", "@"]);
+    shl.ok(&alice, &["push", "-b", "main"]);
+    shl.ok(&alice, &["new", "-m", "feature"]);
+    std::fs::write(alice.join("feature.txt"), "feature\n").unwrap();
+    let (_, stderr) = shl.ok(&alice, &["pr", "--dry-run"]);
+    assert!(
+        stderr.contains("Would create proposal \"feature\" (1 changes into main)."),
+        "{stderr}"
+    );
+    let (_, stderr) = shl.ok(&alice, &["pr"]);
+    assert!(stderr.contains("Created proposal #1: feature."), "{stderr}");
+    let stderr = shl.fails(&alice, &["pr", "--new", "--to", "develop"]);
+    assert!(
+        stderr.contains("The target bookmark develop@shelter doesn't exist here"),
+        "{stderr}"
+    );
+}
+
+/// Server bookmarks named `pr-N/...` are skipped with a warning, so they
+/// can't break the Git ref of a tracked `pr-N`; `shl` refuses to push them.
+#[test]
+fn reserved_bookmark_names_are_skipped() {
+    let server = MockServer::start();
+    let tmp = TempDir::new("reserved");
+    let shl = Shl::new(&tmp);
+    let url = server.project_url();
+    let alice = published_repo(&shl, &tmp, &url);
+    shl.ok(&alice, &["describe", "-m", "one"]);
+    std::fs::write(alice.join("one.txt"), "one\n").unwrap();
+    shl.ok(&alice, &["pr"]);
+
+    shl.ok(tmp.path(), &["clone", &url, "bob"]);
+    let bob = tmp.path().join("bob");
+    shl.ok(&bob, &["new", "main", "-m", "fix"]);
+    std::fs::write(bob.join("fix.txt"), "fix\n").unwrap();
+    let stderr = shl.fails(&bob, &["push", "--named", "pr-1/fix=@"]);
+    assert!(stderr.contains("reserved for proposal refs"), "{stderr}");
+
+    // A server that doesn't reserve the name (or one from before).
+    {
+        let mut state = server.state.lock().unwrap();
+        let main = state.bookmarks["main"].clone();
+        state.bookmarks.insert("pr-1/fix".to_owned(), main);
+        state.op_seq += 1;
+    }
+    let (_, stderr) = shl.ok(&alice, &["fetch"]);
+    assert!(
+        stderr.contains("Ignoring bookmark pr-1/fix@origin: the name is reserved"),
+        "{stderr}"
+    );
+    let refs = git_refs(&alice);
+    assert!(refs.contains("refs/remotes/origin/pr-1\n"), "{refs}");
+    assert!(!refs.contains("pr-1/fix"), "{refs}");
+}
+
+/// A create whose answer is lost, or whose local steps fail, leaves a
+/// proposal on the server; `shl pr` tracks it instead of opening another.
+#[test]
+fn create_recovers_untracked_proposals() {
+    let server = MockServer::start();
+    let tmp = TempDir::new("recover");
+    let shl = Shl::new(&tmp);
+    let alice = published_repo(&shl, &tmp, &server.project_url());
+    let main = shl.show(&alice, "main", "commit_id");
+
+    // The connection drops after the server opened #1.
+    shl.ok(&alice, &["describe", "-m", "one"]);
+    std::fs::write(alice.join("one.txt"), "one\n").unwrap();
+    server.state.lock().unwrap().lose_next_create_response = true;
+    let (_, stderr) = shl.ok(&alice, &["pr"]);
+    assert!(
+        stderr.contains("The server's answer was lost, but it opened proposal #1."),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Tracking proposal #1 as pr-1@origin."), "{stderr}");
+    assert_eq!(server.state.lock().unwrap().rest.len(), 1);
+    assert!(tracking_file(&alice).unwrap().contains("number = 1"));
+
+    // Tracking #2 fails locally (its Git ref can't be written): the error
+    // says that #2 exists, and the next `shl pr` tracks it.
+    shl.ok(&alice, &["new", "main", "-m", "two"]);
+    std::fs::write(alice.join("two.txt"), "two\n").unwrap();
+    git(&alice, &["update-ref", "refs/remotes/origin/pr-2/x", &main]);
+    let stderr = shl.fails(&alice, &["pr"]);
+    assert!(stderr.contains("Created proposal #2: two."), "{stderr}");
+    assert!(stderr.contains("Run `shl pr fetch 2` to track it."), "{stderr}");
+    assert!(!tracking_file(&alice).unwrap().contains("number = 2"));
+    git(&alice, &["update-ref", "-d", "refs/remotes/origin/pr-2/x"]);
+    let (_, stderr) = shl.ok(&alice, &["pr"]);
+    assert!(
+        stderr.contains("Proposal #2 already has head"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Tracking proposal #2 as pr-2@origin."), "{stderr}");
+    assert_eq!(server.state.lock().unwrap().rest.len(), 2);
+    assert!(tracking_file(&alice).unwrap().contains("number = 2"));
+}
+
+/// A create naming pending packs the server doesn't have (here: another
+/// host of the same project) sends them again, like `shl push`.
+#[test]
+fn create_resends_unknown_packs() {
+    let server1 = MockServer::start();
+    let server2 = MockServer::start();
+    let tmp = TempDir::new("unknown-pack");
+    let shl = Shl::new(&tmp);
+    let alice = published_repo(&shl, &tmp, &server1.project_url());
+    {
+        let s1 = server1.state.lock().unwrap();
+        let mut s2 = server2.state.lock().unwrap();
+        s2.objects = s1.objects.clone();
+        s2.order = s1.order.clone();
+        s2.bookmarks = s1.bookmarks.clone();
+        s2.op_seq = s1.op_seq;
+    }
+    shl.ok(&alice, &["describe", "-m", "one"]);
+    std::fs::write(alice.join("one.txt"), "one\n").unwrap();
+    server1.state.lock().unwrap().fail_next_create = Some("not_allowed".to_owned());
+    shl.fails(&alice, &["pr"]);
+    shl.ok(
+        &alice,
+        &["remote", "set-url", "origin", &server2.project_url()],
+    );
+    let (_, stderr) = shl.ok(&alice, &["pr"]);
+    assert!(
+        stderr.contains("The server no longer has packs uploaded earlier; sending them again."),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Created proposal #1: one."), "{stderr}");
+    assert_eq!(server2.state.lock().unwrap().rest.len(), 1);
+}
+
+/// `untrack` keeps the commits the user's own work sits on.
+#[test]
+fn untrack_keeps_local_work() {
+    let server = MockServer::start();
+    let tmp = TempDir::new("untrack");
+    let shl = Shl::new(&tmp);
+    let url = server.project_url();
+    let alice = published_repo(&shl, &tmp, &url);
+    shl.ok(&alice, &["describe", "-m", "alice's proposal"]);
+    std::fs::write(alice.join("a.txt"), "a\n").unwrap();
+    shl.ok(&alice, &["pr"]);
+
+    shl.ok(tmp.path(), &["clone", &url, "bob"]);
+    let bob = tmp.path().join("bob");
+    shl.ok(&bob, &["pr", "checkout", "1"]);
+    std::fs::write(bob.join("b.txt"), "bob's work\n").unwrap();
+    shl.ok(&bob, &["describe", "-m", "bob local"]);
+    let (_, stderr) = shl.ok(&bob, &["pr", "untrack", "1"]);
+    assert!(!stderr.contains("Abandoned"), "{stderr}");
+    assert_eq!(shl.show(&bob, "@-", "description"), "alice's proposal\n");
+    assert!(bob.join("a.txt").exists());
+    shl.fails(&bob, &["log", "-r", "pr-1@origin"]);
+
+    // Without work on top, untracking abandons the proposal's commits.
+    shl.ok(&bob, &["pr", "fetch", "1"]);
+    shl.ok(&bob, &["abandon", "@"]);
+    shl.ok(&bob, &["new", "main"]);
+    let (_, stderr) = shl.ok(&bob, &["pr", "untrack", "1"]);
+    assert!(stderr.contains("Abandoned 1 commits"), "{stderr}");
+}
+
+/// `--group N` and `view` count the unmerged groups: 1 is the next to merge.
+#[test]
+fn group_numbers_skip_merged_groups() {
+    let server = MockServer::start();
+    let tmp = TempDir::new("groups");
+    let shl = Shl::new(&tmp);
+    let url = server.project_url();
+    let alice = published_repo(&shl, &tmp, &url);
+    shl.ok(&alice, &["describe", "-m", "one"]);
+    std::fs::write(alice.join("one.txt"), "one\n").unwrap();
+    shl.ok(&alice, &["new", "-m", "two"]);
+    std::fs::write(alice.join("two.txt"), "two\n").unwrap();
+    shl.ok(&alice, &["pr", "--cut", "@-"]);
+    let two = shl.show(&alice, "@", "commit_id");
+    server.state.lock().unwrap().rest[0].merged = 1;
+
+    let (stdout, _) = shl.ok(&alice, &["pr", "view", "1"]);
+    assert!(stdout.contains("Merge groups (1 of 2 merged):"), "{stdout}");
+    assert!(stdout.contains("  -. merged 1 changes"), "{stdout}");
+    assert!(stdout.contains("  1. open   1 changes"), "{stdout}");
+    shl.ok(&alice, &["pr", "checkout", "1", "--group", "1"]);
+    assert_eq!(shl.show(&alice, "@-", "commit_id"), two);
+    let stderr = shl.fails(&alice, &["pr", "checkout", "1", "--group", "2"]);
+    assert!(
+        stderr.contains("Proposal #1 has 1 unmerged merge groups"),
+        "{stderr}"
+    );
+}
+
+/// Text from the server is printed without control characters; a create
+/// whose head is already on the server sends no packs.
+#[test]
+fn server_text_is_stripped_of_control_characters() {
+    let server = MockServer::start();
+    let tmp = TempDir::new("controls");
+    let shl = Shl::new(&tmp);
+    let alice = published_repo(&shl, &tmp, &server.project_url());
+    shl.ok(&alice, &["describe", "-m", "one"]);
+    std::fs::write(alice.join("one.txt"), "one\n").unwrap();
+    shl.ok(&alice, &["push", "--named", "side=@"]);
+    shl.ok(&alice, &["pr"]);
+    assert_eq!(
+        server.state.lock().unwrap().created_packs,
+        [Vec::<String>::new()]
+    );
+    server.state.lock().unwrap().rest[0].title =
+        "\u{1b}[31mred\u{1b}]52;c;aGk=\u{7}\u{9b}31m title".to_owned();
+    let (stdout, _) = shl.ok(&alice, &["pr", "list"]);
+    assert!(stdout.contains("[31mred]52;c;aGk=31m title"), "{stdout:?}");
+    assert!(!stdout.contains(['\u{1b}', '\u{7}', '\u{9b}']), "{stdout:?}");
+    let (stdout, _) = shl.ok(&alice, &["pr", "view", "1"]);
+    assert!(!stdout.contains(['\u{1b}', '\u{7}', '\u{9b}']), "{stdout:?}");
+}
+
+/// Against a server without proposals, proposal commands refuse to run and
+/// `shl fetch` keeps the tracked proposals instead of untracking them.
+#[test]
+fn server_without_proposals() {
+    let server = MockServer::start();
+    let tmp = TempDir::new("no-proposals");
+    let shl = Shl::new(&tmp);
+    let alice = published_repo(&shl, &tmp, &server.project_url());
+    shl.ok(&alice, &["describe", "-m", "one"]);
+    std::fs::write(alice.join("one.txt"), "one\n").unwrap();
+    shl.ok(&alice, &["pr"]);
+    let head = shl.show(&alice, "pr-1@origin", "commit_id");
+
+    server.state.lock().unwrap().no_proposals = true;
+    let (_, stderr) = shl.ok(&alice, &["fetch"]);
+    assert!(stderr.contains("doesn't support proposals"), "{stderr}");
+    assert!(!stderr.contains("Untracked proposal"), "{stderr}");
+    assert!(tracking_file(&alice).unwrap().contains("number = 1"));
+    assert_eq!(shl.show(&alice, "pr-1@origin", "commit_id"), head);
+    for args in [
+        &["pr", "list"][..],
+        &["pr", "view", "1"],
+        &["pr", "fetch", "1"],
+        &["pr"],
+    ] {
+        let stderr = shl.fails(&alice, args);
+        assert!(
+            stderr.contains("The server of Shelter remote origin doesn't support proposals"),
+            "{args:?}: {stderr}"
+        );
+    }
 }

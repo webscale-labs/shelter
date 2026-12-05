@@ -28,6 +28,11 @@ pub const ERROR_CODE_HEADER: &str = "shelter-error-code";
 /// the server's error (see `pack::abort_record`).
 pub const CAPABILITY_ABORT_RECORD: &str = "abort-record";
 
+/// Capability: the server hosts proposals: `View.proposals`,
+/// `FetchRequest.proposals` and `PushRequest.proposals` (§2.10). A client
+/// must not send proposal requests to a server that doesn't advertise it.
+pub const CAPABILITY_PROPOSALS: &str = "proposals";
+
 /// Most commit IDs in one `has` request.
 pub const MAX_HAS_IDS: usize = 50_000;
 

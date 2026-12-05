@@ -16,6 +16,7 @@ Implementation: [`storage.rs`](../src/server/storage.rs),
 ```text
 shelter_projects     project_id → path, ProjectConfig
 shelter_operations   (project_id, seq) → StoredOperation, inserted once
+shelter_pins         (project_id, commit_id): the commits pinned for proposal history
 shelter_packs        the pack files of a project, and when each may be released
 shelter_clones       cached full-clone responses and the view each one answers
 Assets               pack files and clone snapshots, one namespace per project
@@ -34,25 +35,43 @@ Assets               pack files and clone snapshots, one namespace per project
   the web UI; see the [README](../README.md#storage) and
   [agent-docs/database-schemas.md](../agent-docs/database-schemas.md).
 
+**Upgrades.** Every server process sharing a data directory (serving
+processes, and `prune`, `unpin` or `token` runs from cron) must run the same
+version: stop them all, upgrade, start again. The storage version is not bumped
+for every new field, and an older binary decodes newer operations without the
+fields it doesn't know (for example `View.proposals`), so its next write would
+drop them for good. There is no rolling upgrade.
+
 ## The operation log
 
 The state of a project is the **operation with the highest sequence
-number**. Each `StoredOperation` is self-contained:
+number**. Each `StoredOperation` holds:
 
 * `view`: all bookmarks, tags and proposal refs after the operation;
 * `packs`: the full list of live packs;
 * `changes` and `added_packs`: what changed relative to the previous
   operation (for the audit log and for incremental reloads);
-* `pinned_commits`: commits kept for proposal history although no ref may
-  reach them (§5.11.6a of the [specification](protocol/specification.md)),
-  carried forward by every operation;
+* `added_pins` and `removed_pins`: the commits the operation pins for
+  proposal history (§5.11.6a of the
+  [specification](protocol/specification.md)) or unpins (`shelter-server
+  unpin`);
 * `timestamp_millis`, `description`, `client`.
+
+**Pins** are stored as deltas, not copied into every operation: the
+transaction that inserts an operation applies its `added_pins` and
+`removed_pins` to `shelter_pins`, which therefore always holds the pin set as
+of the latest operation. Loading a project reads the latest operation and
+`shelter_pins` in one read transaction; refreshing applies the deltas of each
+newer operation to the in-memory set; prune and the push path read that set.
+An operation pins only commits that are not pinned yet, and only when a ref
+stops reaching them (a deletion or a move that is not a fast-forward), so a
+fast-forward pins nothing.
 
 **Committing** a push means inserting `(project_id, seq + 1)`. Exactly one
 writer can create a given sequence number. A writer that loses the race
 reloads the new operation, re-validates its push against it, and tries
 again. The same transaction marks the packs the operation lists as
-published.
+published and applies its pin deltas.
 
 **Refreshing.** When a newer operation only adds packs, the server loads the
 indexes of the added packs into its in-memory state. When the new
@@ -174,11 +193,11 @@ the same insert-once log, so compaction is safe alongside concurrent pushes.
 
 `shelter-server prune <project-path>` (or `cargo run -- prune
 <project-path>`, which needs no Treat runtime) removes pushed content that no
-ref reaches any more, such as a secret pushed by mistake and then
+ref and no pin reaches any more, such as a secret pushed by mistake and then
 force-pushed away. It:
 
 1. reads the current operation and plans every commit reachable from its
-   bookmarks, tags, proposal refs and pinned commits;
+   bookmarks, tags, proposal refs and the project's pinned commits;
 2. writes one new pack with those objects: their full frames, plus the
    stored delta frames whose base is also kept;
 3. commits operation `seq + 1`: an unchanged view and pins,
@@ -190,6 +209,24 @@ force-pushed away. It:
 If every object is reachable, prune writes nothing. `--dry-run` reports the
 counts without writing anything. A running server rebuilds the project's
 index when it sees the operation.
+
+**Pinned commits.** Proposal history is pinned forever: a force-push that
+replaces a proposal head, or a non-fast-forward move of an open proposal's
+source or target bookmark, pins the old head, and prune keeps it. A secret
+that reached such a ref is therefore not removed by prune alone. Unpin it
+first, then prune:
+
+```sh
+shelter-server unpin --project alice/project <commit-id>...
+shelter-server prune alice/project
+```
+
+`unpin` takes full hex commit IDs, fails without changing anything if one of
+them isn't pinned, and commits an operation whose `removed_pins` are those
+commits. Unpinning a commit that is an ancestor of another pin, or of a ref,
+does not remove it: unpin every pin and move every ref that reaches it.
+Proposal revisions, reviews and threads that refer to a pruned commit can no
+longer show its contents.
 
 **Caches.** Clone snapshots and object URLs are served as immutable. A CDN
 or caching proxy may keep serving pruned content from its cache. Purge the

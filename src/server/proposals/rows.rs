@@ -86,6 +86,22 @@ pub async fn merged_after<C: ConnectionTrait>(
     Ok(rows(found))
 }
 
+/// The proposals of a project with a merge intent (`pending_merge`), whatever their state,
+/// oldest first.
+pub async fn pending<C: ConnectionTrait>(
+    db: &C,
+    project_id: &ProjectId,
+) -> Result<Vec<Row>, DbErr> {
+    let found = proposal::Entity::find()
+        .find_also_related(work_item::Entity)
+        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
+        .filter(proposal::Column::PendingMerge.is_not_null())
+        .order_by_asc(work_item::Column::ScopedId)
+        .all(db)
+        .await?;
+    Ok(rows(found))
+}
+
 /// The proposal `#number` of a project.
 pub async fn by_number<C: ConnectionTrait>(
     db: &C,

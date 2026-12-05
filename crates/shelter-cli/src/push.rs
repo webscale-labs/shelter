@@ -18,7 +18,7 @@
 //! lease check against `/view` and the rejection report. `shl proposal`
 //! uses it through [`push_refs`] (a CAS update of `pr-N`) and
 //! [`upload_head`] (packs for a proposal created over REST). Bookmarks with
-//! a proposal ref's name are never pushed.
+//! a name reserved for proposal refs (`pr-N`, `pr-N/...`) are never pushed.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -83,7 +83,7 @@ use jj_lib::view::View;
 use shelter_proto::pb;
 use shelter_proto::pb::ref_update_result::Outcome;
 use shelter_proto::refs::find_ref;
-use shelter_proto::refs::is_proposal_ref_name;
+use shelter_proto::refs::is_reserved_bookmark_name;
 use shelter_proto::walk::Planner;
 
 use crate::client::Client;
@@ -772,16 +772,17 @@ async fn select_updates(
     Ok((updates, tx_description))
 }
 
-/// Whether a bulk selection skips bookmark `name` because it has the name of
-/// a proposal ref. The remote-tracking proposal refs `pr-N@remote` that
-/// `shl fetch` imports are skipped silently; a local bookmark of that name
-/// (e.g. after `jj bookmark track pr-N@remote`) gets a warning.
+/// Whether a bulk selection skips bookmark `name` because the name is
+/// reserved for proposal refs (`pr-N` or `pr-N/...`). The remote-tracking
+/// proposal refs `pr-N@remote` that `shl fetch` imports are skipped
+/// silently; a local bookmark of such a name (e.g. after
+/// `jj bookmark track pr-N@remote`) gets a warning.
 fn skip_proposal_name(
     ui: &Ui,
     name: &RefName,
     targets: &LocalAndRemoteRef,
 ) -> io::Result<bool> {
-    if !is_proposal_ref_name(name.as_str()) {
+    if !is_reserved_bookmark_name(name.as_str()) {
         return Ok(false);
     }
     if targets.local_target.is_present() {
@@ -794,9 +795,9 @@ fn skip_proposal_name(
     Ok(true)
 }
 
-/// Refuses to push a bookmark with the name of a proposal ref.
+/// Refuses to push a bookmark whose name is reserved for proposal refs.
 fn ensure_not_proposal_name(name: &RefName) -> Result<(), CommandError> {
-    if is_proposal_ref_name(name.as_str()) {
+    if is_reserved_bookmark_name(name.as_str()) {
         return Err(user_error(format!(
             "Won't push bookmark {}: the name is reserved for proposal refs",
             name.as_symbol()
@@ -804,6 +805,32 @@ fn ensure_not_proposal_name(name: &RefName) -> Result<(), CommandError> {
         .hinted("Proposals are updated with `shl proposal`; rename the bookmark to push it."));
     }
     Ok(())
+}
+
+/// The update `shl push -b NAME` would push for the existing local bookmark
+/// `name` to `remote`, with the same refusals: a reserved name, a conflicted
+/// local or remote bookmark, an untracked remote bookmark, or a new remote
+/// bookmark when `name` already tracks another remote. `None` if the remote
+/// bookmark already matches.
+pub fn named_bookmark_update(
+    repo: &dyn Repo,
+    remote: &RemoteName,
+    name: &RefName,
+) -> Result<Option<Diff<Option<CommitId>>>, CommandError> {
+    ensure_not_proposal_name(name)?;
+    let view = repo.view();
+    let remote_symbol = name.to_remote_symbol(remote);
+    let targets = LocalAndRemoteRef {
+        local_target: view.get_local_bookmark(name),
+        remote_ref: view.get_remote_bookmark(remote_symbol),
+    };
+    let allow_new = !has_tracked_remote_bookmarks(repo, name);
+    Ok(classify_bookmark_update(
+        remote_symbol,
+        targets,
+        allow_new,
+        false,
+    )?)
 }
 
 struct RejectedRefUpdateReason {
