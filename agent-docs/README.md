@@ -4,11 +4,11 @@ This directory documents Shelter's SeaORM database architecture, entity relation
 
 ## Index
 
-- [database-schemas.md](database-schemas.md) — Architecture and inventory of all SeaORM 2.0 entities (17 ERD entities + `server_invites`), composite primary keys, TypeID `DeriveValueType` newtypes, native `DeriveActiveEnum` enums, SQL foreign keys/unique constraints, `db::sync_schema` startup synchronization, and Treat-module discovery rules.
+- [database-schemas.md](database-schemas.md) — Architecture and inventory of all 26 SeaORM 2.0 entities (including `server_invites` and the proposal tables), composite primary keys, TypeID `DeriveValueType` newtypes, native `DeriveActiveEnum` enums, SQL foreign keys/unique constraints, `db::sync_schema` startup synchronization (with the one-time legacy proposal drop), and Treat-module discovery rules.
 - [authentication.md](authentication.md) — `treat-auth` GitHub OAuth2 integration, server-backed sessions, `SHELTER_ADMIN_GITHUB_LOGINS` bootstrap, `server_invites` allowlist, GitHub profile/email sync, and `SignedIn`/`Admin`/`Visitor`/`ApiCaller` guards.
 - [project-reads.md](project-reads.md) — Project read APIs (refs, revisions, commits, files, diffs, conflicts, `flake.nix`): `jj-lib` on the server through a custom backend and per-project jj repo cache, the internal `Snapshot` API with `at_op`, its limits, Treat RPCs, and the JSON REST API under `/api/v1`, outside the protocol.
 - [flake-page.md](flake-page.md) — Handoff for building the Flake page: the static `flakeInfo` RPC and REST `flake/{rev}` data (`FlakeView`, `NixValue`, lock graph), what needs evaluation (F2) and can't be shown yet, the `nealol/flake-states` test bookmarks and how to recreate them, and the parser's stack-safety rule.
-- [proposals.md](proposals.md) — Design spec for jujutsu-native Proposals: named & anonymous (`pr-<N>`) source refs, Tier 2 choke-point Merge Groups, `shl pr` CLI flow, SeaORM schema changes, server-side merge + auto-rebase pipeline, and draft Web UI walkthrough; plus the backend implementation plan (decisions D1–D4, codebase amendments G1–G10, milestones P0–P7).
+- [proposals.md](proposals.md) — Jujutsu-native Proposals: named & anonymous (`pr-<N>`) source refs, Tier 2 choke-point Merge Groups, `shl pr` CLI flow, SeaORM schema, server-side merge + auto-rebase pipeline, and the draft Web UI walkthrough. The backend (P0–P7: identity and API tokens, proposal refs and pins, schema, stack engine, lifecycle and indexer, merge, reviews and diff threads, `shl pr`) is implemented, with "Implemented" notes per milestone; the React UI is not.
 
 ## Database & Treat Sync Workflow
 

@@ -1,0 +1,1312 @@
+//! Server merges of proposals with auto-rebase (P5, `agent-docs/proposals.md`, Section 4, write
+//! path): `POST …/-/proposals/{n}/merge` and the `merge_proposal` RPC (C7).
+//!
+//! A merge lands the next `groups` merge groups `G_1..G_m` of a proposal on its target bookmark
+//! and rebases the rest of the stack onto the new target, in one operation:
+//!
+//! 1. **Pre-flight**, under the project's [`indexer::lock`]: a leftover intent is finished first
+//!    ([`recover`]). The proposal must be draft or open; its stack and gates come from the
+//!    current view ([`service::evaluate`]). A missing or conflicted target or source is
+//!    `409 target_missing` / `source_missing`, an unreadable stack `409 not_mergeable`. Each of
+//!    `G_1..G_m` must be `mergeable` for the caller, else `409 not_mergeable` with the gate report
+//!    of those groups as `details.groups`.
+//! 2. **Rewrite**, a job on the current snapshot under the revset timeout. Commits that already
+//!    sit where they belong are kept: a group whose base is the target is fast-forwarded, so its
+//!    commits (and signatures) stay. With `rebase`, every other commit of the landed groups is
+//!    rebased with `jj_lib::rewrite` (change IDs kept): a commit with no parent in the stack
+//!    moves onto the target, the others onto their rewritten parents. With `squash`, each group
+//!    becomes one new commit on the target whose tree is the 3-way merge of the target with the
+//!    group's changes (its tip against the merged parents outside the group), described by the
+//!    request's `message` or the titles of its changes, authored by its first change's author.
+//!    The rest of the stack is rebased onto the new target; this always succeeds, recording per
+//!    commit whether it came out conflicted. Rewritten commits name the merging user as
+//!    committer and are never signed (G8). With `trunk_merge_no_conflicts`, a conflicted landed
+//!    commit is `409 merge_conflict` (`details.paths`); with `trunk_merge_changes_signed`, a
+//!    merge that rewrites a landed commit is `409 signature_required`. The job's scratch session
+//!    ends with it, so the job hands back the objects it wrote.
+//! 3. **Publish**: the objects are packed and ingested, the intent is stored in
+//!    `proposals.pending_merge` ([`PendingMerge`], G5), and one operation is published with
+//!    [`Authority::Server`]: the target bookmark moves (compare-and-swap) to the new target; an
+//!    anonymous proposal's `pr-N` moves to the new head, or is deleted after its final group; a
+//!    bookmark source moves, or is deleted after the final group with `delete_bookmark`. The old
+//!    head and the original tip of each landed group are pinned, so the commits a merge
+//!    replaced stay readable. A concurrent change (a `STALE` result) clears the intent and
+//!    retries from step 1, at most [`ATTEMPTS`] times, then `409 stale_state`. The intent then
+//!    records the operation.
+//! 4. **Finalize** ([`finalize`]), one transaction: the landed groups freeze (`merged`, order,
+//!    strategy, merger, operation, base and head, change IDs), approvals of remaining commits
+//!    that rebased without conflicts move to their new commits (`proposal_review_commits`), each
+//!    group records a `group_merged` event, and the final group merges the proposal (`merged_at`,
+//!    `last_op_seq`, a `state_changed` event, and with `close_issues` its linked issues close).
+//!    The intent is cleared. The indexer then runs with the merger as actor and records the
+//!    operation's revision as `group_merged` ([`indexer`]).
+//!
+//!    A frozen group's fields mean exactly: `merged_base_commit_id` is the target before the
+//!    group landed, `merged_head_commit_id` the target after it (the group's own tip for a
+//!    fast-forward, its rebased tip for `rebase`, the squashed commit for `squash`), so
+//!    `merged_base_commit_id..merged_head_commit_id` is exactly the commits the group put on
+//!    the target; `merged_change_ids` are the group's original change IDs (reverse hex, oldest
+//!    first), also for `squash`; `merged_op_seq` is the merge's operation.
+//!
+//! A dry run plans the same way (the job runs, gates and conflicts are checked) and returns the
+//! [`MergeResult`] without publishing.
+//!
+//! [`recover`] finishes an intent that a crash left behind, before every merge and every indexer
+//! run (so also at startup): if the operation log holds an operation that moved the target
+//! bookmark from the intent's old target to its new one, the intent is finalized with it, else
+//! it is dropped.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+
+use bytes::Bytes;
+use chrono::Utc;
+use jj_lib::backend::{CommitId, Signature, Timestamp};
+use jj_lib::commit::Commit;
+use jj_lib::merge::Merge;
+use jj_lib::merged_tree::MergedTree;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::{MutableRepo, Repo as _};
+use jj_lib::rewrite::{CommitRewriter, merge_commit_trees};
+use jj_lib::signing::SignBehavior;
+use sea_orm::sea_query::Expr;
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait, EntityTrait,
+    QueryFilter, TransactionTrait,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use shelter_proto::ObjectKind;
+use shelter_proto::ids::to_hex;
+use shelter_proto::pack::PackWriter;
+use shelter_proto::pb;
+use shelter_proto::pb::ref_update_result::Outcome;
+
+use super::dto::{GateError, ProposalDetail};
+use super::indexer;
+use super::rows;
+use super::rows::{Row, db_err};
+use super::service;
+use super::stack::{Group, MergeGates, MergeSettings, Stack};
+use crate::AppState;
+use crate::server::entities::{
+    issue, proposal, proposal_issue, proposal_merge_group, proposal_review, proposal_review_commit,
+    user,
+};
+use crate::server::enums::{
+    IssueState, ProposalEventKind, ProposalGroupState, ProposalMergeStrategy, ProposalSourceKind,
+    ProposalState,
+};
+use crate::server::error::{ApiError, ApiResult};
+use crate::server::ingest::ingest_pack;
+use crate::server::project::Project;
+use crate::server::projects;
+use crate::server::push;
+use crate::server::push::{Authority, PushContext};
+use crate::server::repo::jj_repo::{backend_err, jj_err};
+use crate::server::repo::job;
+use crate::server::repo::snapshot::Snapshot;
+use crate::server::storage::ProjectPath;
+use crate::server::typeid::{ProjectId, ProposalId, ProposalMergeGroupId, UserId};
+
+/// Plans a merge publishes before it gives up on concurrent changes (`409 stale_state`).
+pub const ATTEMPTS: usize = 3;
+
+/// The body of `POST …/-/proposals/{n}/merge` (C7).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeRequest {
+    /// How many consecutive groups to land, from the next one; defaults to 1.
+    pub groups: Option<u32>,
+    /// Defaults to `rebase`.
+    pub strategy: Option<ProposalMergeStrategy>,
+    /// The description of the squashed commit (`squash` of one group only); defaults to the
+    /// titles of the group's changes.
+    pub message: Option<String>,
+    /// Deletes a bookmark proposal's source bookmark when its final group lands. An anonymous
+    /// proposal's `pr-N` is always deleted then.
+    #[serde(default)]
+    pub delete_bookmark: bool,
+    /// Closes the linked issues when the final group lands; defaults to true.
+    pub close_issues: Option<bool>,
+}
+
+/// A commit a merge landed or rebased.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergedCommit {
+    /// Reverse hex.
+    pub change_id: String,
+    pub old_commit_id: String,
+    /// The same as `old_commit_id` when the commit stayed.
+    pub new_commit_id: String,
+    pub conflicted: bool,
+}
+
+/// A group a merge landed.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergedGroup {
+    pub group_id: String,
+    pub merge_order: i64,
+    pub strategy: ProposalMergeStrategy,
+    /// The target before the group landed.
+    pub base_commit_id: String,
+    /// The target after it landed.
+    pub head_commit_id: String,
+    /// The group's changes, oldest first.
+    pub change_ids: Vec<String>,
+    /// Each original commit and the commit it landed as (the squashed commit for `squash`).
+    pub commits: Vec<MergedCommit>,
+    /// Nothing was rewritten: the target moved forward to the group's own tip.
+    pub fast_forward: bool,
+}
+
+/// The outcome of a merge, or its plan for a dry run.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeResult {
+    pub dry_run: bool,
+    /// The operation that published the merge; none for a dry run.
+    pub op_seq: Option<i64>,
+    /// The target bookmark's commit before and after the merge.
+    pub old_target: String,
+    pub new_target: String,
+    pub merged_groups: Vec<MergedGroup>,
+    /// The rest of the stack, rebased onto the new target, oldest first.
+    pub remaining: Vec<MergedCommit>,
+    /// The proposal after the merge (before it, for a dry run).
+    pub proposal: ProposalDetail,
+}
+
+/// The intent of a merge in flight, stored in `proposals.pending_merge` between planning and
+/// finalizing (G5): everything [`finalize`] needs, so a crash can be finished from it alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMerge {
+    pub actor: UserId,
+    pub strategy: ProposalMergeStrategy,
+    /// The operation the merge was planned at; its own operation comes after.
+    pub base_seq: u64,
+    /// The operation that published it, once known.
+    pub op_seq: Option<u64>,
+    pub to_bookmark: String,
+    /// Hex commit IDs of the target bookmark before and after.
+    pub old_target: String,
+    pub new_target: String,
+    pub groups: Vec<PendingGroup>,
+    pub remaining: Vec<PendingCommit>,
+    /// The last group lands: the proposal merges.
+    pub final_merge: bool,
+    pub close_issues: bool,
+}
+
+/// A group of a [`PendingMerge`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingGroup {
+    pub group_id: ProposalMergeGroupId,
+    pub merge_order: i32,
+    pub base_commit_id: String,
+    pub head_commit_id: String,
+    pub change_ids: Vec<String>,
+    pub commits: Vec<PendingCommit>,
+    pub fast_forward: bool,
+}
+
+/// A commit of a [`PendingMerge`] (IDs as in [`MergedCommit`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCommit {
+    pub change_id: String,
+    pub old_commit_id: String,
+    pub new_commit_id: String,
+    pub conflicted: bool,
+}
+
+impl From<&PendingCommit> for MergedCommit {
+    fn from(commit: &PendingCommit) -> Self {
+        Self {
+            change_id: commit.change_id.clone(),
+            old_commit_id: commit.old_commit_id.clone(),
+            new_commit_id: commit.new_commit_id.clone(),
+            conflicted: commit.conflicted,
+        }
+    }
+}
+
+impl PendingMerge {
+    fn to_json(&self) -> ApiResult<serde_json::Value> {
+        serde_json::to_value(self).map_err(ApiError::internal)
+    }
+
+    /// Whether `op` is this merge's operation: it moved the target bookmark from the old target
+    /// to the new one.
+    fn matches(&self, op: &pb::StoredOperation) -> bool {
+        let hex = |target: &Option<pb::RefTarget>| {
+            target
+                .as_ref()
+                .and_then(pb::RefTarget::as_normal)
+                .map(|id| to_hex(id))
+        };
+        op.changes.iter().any(|change| {
+            change.kind() == pb::RefKind::Bookmark
+                && change.name == self.to_bookmark
+                && hex(&change.old_target).as_deref() == Some(self.old_target.as_str())
+                && hex(&change.new_target).as_deref() == Some(self.new_target.as_str())
+        })
+    }
+}
+
+/// Test hooks of the merge pipeline.
+#[cfg(test)]
+pub mod hooks {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+
+    use futures::future::BoxFuture;
+
+    pub type BeforePublish = Box<dyn FnMut() -> BoxFuture<'static, ()> + Send>;
+
+    /// Runs right before a merge of the project at the key's path publishes its operation (after
+    /// the intent is stored), e.g. to push concurrently.
+    pub static BEFORE_PUBLISH: LazyLock<parking_lot::Mutex<HashMap<String, BeforePublish>>> =
+        LazyLock::new(Default::default);
+
+    pub(super) async fn before_publish(key: &str) {
+        let future = BEFORE_PUBLISH.lock().get_mut(key).map(|hook| hook());
+        if let Some(future) = future {
+            future.await;
+        }
+    }
+}
+
+/// Merges the next `request.groups` groups of proposal `#number` as `caller` (see the module
+/// documentation); with `dry_run`, only plans it.
+pub async fn merge(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+    request: MergeRequest,
+    dry_run: bool,
+) -> ApiResult<MergeResult> {
+    let strategy = request.strategy.unwrap_or(ProposalMergeStrategy::Rebase);
+    let count = request.groups.unwrap_or(1);
+    if count == 0 {
+        return Err(ApiError::bad_request(
+            "bad_groups",
+            "a merge lands at least one group",
+        ));
+    }
+    if request.message.is_some() && (strategy != ProposalMergeStrategy::Squash || count != 1) {
+        return Err(ApiError::bad_request(
+            "bad_message",
+            "a merge message describes the squashed commit of a single group",
+        ));
+    }
+    let target = service::target(state, path).await?;
+    let project_id = target.row.id.clone();
+    let (pending, op_seq) = {
+        let _guard = indexer::lock(&project_id).await;
+        recover(state, &target.project, &project_id).await?;
+        let mut attempt = 1;
+        loop {
+            let plan = plan(state, caller, &target, number, &request, strategy, count).await?;
+            if dry_run {
+                break (plan.pending, None);
+            }
+            match publish(state, &target.project, &plan).await? {
+                Some(seq) => {
+                    let mut pending = plan.pending;
+                    pending.op_seq = Some(seq);
+                    finalize(state, &plan.proposal_id, &pending, seq).await?;
+                    tracing::info!(
+                        project = %path,
+                        number,
+                        user = %caller.id,
+                        seq,
+                        groups = pending.groups.len(),
+                        "merged proposal groups"
+                    );
+                    let actor = (seq, caller.id.clone());
+                    if let Err(err) =
+                        indexer::index_locked(state, &target.project, &project_id, Some(&actor))
+                            .await
+                    {
+                        tracing::warn!(project = %path, "proposal indexing failed: {err}");
+                    }
+                    break (pending, Some(seq));
+                }
+                None if attempt < ATTEMPTS => attempt += 1,
+                None => {
+                    return Err(ApiError::conflict(
+                        "stale_state",
+                        format!(
+                            "proposal #{number} or its target changed during the merge; try again"
+                        ),
+                    ));
+                }
+            }
+        }
+    };
+    let proposal = service::detail(state, caller, path, number).await?;
+    Ok(MergeResult {
+        dry_run,
+        op_seq: op_seq.map(|seq| i64::try_from(seq).unwrap_or(i64::MAX)),
+        old_target: pending.old_target,
+        new_target: pending.new_target,
+        merged_groups: pending
+            .groups
+            .iter()
+            .map(|group| MergedGroup {
+                group_id: group.group_id.to_string(),
+                merge_order: i64::from(group.merge_order),
+                strategy: pending.strategy,
+                base_commit_id: group.base_commit_id.clone(),
+                head_commit_id: group.head_commit_id.clone(),
+                change_ids: group.change_ids.clone(),
+                commits: group.commits.iter().map(MergedCommit::from).collect(),
+                fast_forward: group.fast_forward,
+            })
+            .collect(),
+        remaining: pending.remaining.iter().map(MergedCommit::from).collect(),
+        proposal,
+    })
+}
+
+/// A planned merge: the intent, and what its operation publishes.
+struct Plan {
+    proposal_id: ProposalId,
+    number: i32,
+    pending: PendingMerge,
+    /// The new objects, packed; empty when nothing was rewritten.
+    pack: Bytes,
+    updates: Vec<(pb::RefKind, pb::RefUpdate)>,
+    pins: Vec<Bytes>,
+    context: PushContext,
+}
+
+fn bytes_of(id: &CommitId) -> Bytes {
+    Bytes::copy_from_slice(id.as_bytes())
+}
+
+fn normal(id: &CommitId) -> Option<pb::RefTarget> {
+    Some(pb::RefTarget::normal(bytes_of(id)))
+}
+
+/// Pre-flight and rewrite (steps 1 and 2).
+async fn plan(
+    state: &AppState,
+    caller: &user::Model,
+    target: &service::Target,
+    number: i32,
+    request: &MergeRequest,
+    strategy: ProposalMergeStrategy,
+    count: u32,
+) -> ApiResult<Plan> {
+    let project = &target.project;
+    project.refresh().await?;
+    let row = service::find(state, target, number).await?;
+    service::ensure_mutable(&row, true)?;
+    let proposal = &row.proposal;
+    let groups = rows::groups(&state.db, &proposal.id)
+        .await
+        .map_err(db_err)?;
+    let latest = rows::latest_revision(&state.db, &proposal.id)
+        .await
+        .map_err(db_err)?;
+    let role = service::role(state, &target.row, caller).await?;
+    // The view first: the snapshot is at least as new, so it knows every commit the view names.
+    let view = project.current_view();
+    let base_seq = view.op_seq;
+    let snapshot = state.registry.snapshot(&project.key, None).await?;
+    let evaluation = service::evaluate(
+        state,
+        &snapshot,
+        &view,
+        &target.row,
+        &row,
+        latest.as_ref(),
+        &groups,
+        role,
+    )
+    .await?;
+    match evaluation.gate_error {
+        Some(GateError::TargetMissing) => {
+            return Err(ApiError::conflict(
+                "target_missing",
+                format!(
+                    "target bookmark {} is missing or conflicted",
+                    proposal.to_bookmark
+                ),
+            ));
+        }
+        Some(GateError::SourceMissing) => {
+            return Err(ApiError::conflict(
+                "source_missing",
+                format!("source {} is missing or conflicted", proposal.source_ref),
+            ));
+        }
+        Some(GateError::StackUnavailable) => {
+            return Err(ApiError::conflict(
+                "not_mergeable",
+                format!("the stack of proposal #{number} cannot be read"),
+            ));
+        }
+        None => {}
+    }
+    let (Some(stack), Some(partition)) = (&evaluation.stack, &evaluation.partition) else {
+        return Err(ApiError::conflict(
+            "not_mergeable",
+            format!("the stack of proposal #{number} cannot be read"),
+        ));
+    };
+    let count = count as usize;
+    if count > partition.groups.len() {
+        return Err(ApiError::bad_request(
+            "bad_groups",
+            format!(
+                "proposal #{number} has {} unmerged groups, not {count}",
+                partition.groups.len()
+            ),
+        ));
+    }
+    let landed = &partition.groups[..count];
+    let gates = evaluation.gates.get(..count).unwrap_or_default();
+    if gates.len() < count || gates.iter().any(|gates| !gates.mergeable) {
+        let reasons: Vec<String> = gates
+            .iter()
+            .enumerate()
+            .filter(|(_, gates)| !gates.mergeable)
+            .map(|(index, gates)| format!("group {}: {}", index + 1, blockers(gates).join(", ")))
+            .collect();
+        let message = if reasons.is_empty() {
+            format!("proposal #{number} is not ready to merge")
+        } else {
+            format!(
+                "proposal #{number} is not ready to merge: {}",
+                reasons.join("; ")
+            )
+        };
+        return Err(
+            ApiError::conflict("not_mergeable", message).with_details(json!({ "groups": gates }))
+        );
+    }
+    let mut group_rows = Vec::with_capacity(count);
+    for group in landed {
+        let found = service::row_of(&groups, group).ok_or_else(|| {
+            ApiError::internal(format!("proposal #{number} lacks the row of a merge group"))
+        })?;
+        group_rows.push(found.id.clone());
+    }
+
+    let rewritten = rewrite(
+        &snapshot,
+        stack,
+        landed,
+        strategy,
+        request.message.clone(),
+        signature(caller),
+    )
+    .await?;
+    let settings = MergeSettings::of(&target.row);
+    if settings.no_conflicts && !rewritten.conflicts.is_empty() {
+        return Err(ApiError::conflict(
+            "merge_conflict",
+            format!(
+                "landing proposal #{number} conflicts in {}",
+                rewritten.conflicts.join(", ")
+            ),
+        )
+        .with_details(json!({
+            "paths": rewritten.conflicts,
+            "truncated": rewritten.conflicts_truncated,
+        })));
+    }
+    if settings.changes_signed && rewritten.rewrote_landed {
+        return Err(ApiError::conflict(
+            "signature_required",
+            format!(
+                "the project requires signed changes, and merging proposal #{number} would \
+                 rewrite them; rebase it onto {} and push it again",
+                proposal.to_bookmark
+            ),
+        ));
+    }
+
+    let merged_before = groups
+        .iter()
+        .filter(|group| group.state == ProposalGroupState::Merged)
+        .count();
+    let final_merge = count == partition.groups.len();
+    let old_head = stack.head().clone();
+    let new_head = rewritten
+        .new_head
+        .clone()
+        .unwrap_or_else(|| rewritten.new_target.clone());
+    let pending = PendingMerge {
+        actor: caller.id.clone(),
+        strategy,
+        base_seq,
+        op_seq: None,
+        to_bookmark: proposal.to_bookmark.clone(),
+        old_target: stack.base().hex(),
+        new_target: rewritten.new_target.hex(),
+        groups: rewritten
+            .groups
+            .iter()
+            .zip(landed)
+            .zip(group_rows)
+            .enumerate()
+            .map(
+                |(index, ((group, partition_group), group_id))| PendingGroup {
+                    group_id,
+                    merge_order: i32::try_from(merged_before + index + 1).unwrap_or(i32::MAX),
+                    base_commit_id: group.base.hex(),
+                    head_commit_id: group.head.hex(),
+                    change_ids: stack
+                        .group_commits(partition_group)
+                        .iter()
+                        .map(|commit| commit.change_id.reverse_hex())
+                        .collect(),
+                    commits: group.commits.clone(),
+                    fast_forward: group.fast_forward,
+                },
+            )
+            .collect(),
+        remaining: rewritten.remaining,
+        final_merge,
+        close_issues: request.close_issues.unwrap_or(true),
+    };
+
+    let source_kind = rows::source_kind(proposal);
+    let mut updates = vec![(
+        pb::RefKind::Bookmark,
+        pb::RefUpdate {
+            name: proposal.to_bookmark.clone(),
+            expected: normal(stack.base()),
+            new_target: normal(&rewritten.new_target),
+            force: false,
+        },
+    )];
+    let delete_source = final_merge
+        && (proposal.source_kind == ProposalSourceKind::Anonymous || request.delete_bookmark);
+    if delete_source || new_head != old_head {
+        updates.push((
+            source_kind,
+            pb::RefUpdate {
+                name: proposal.source_ref.clone(),
+                expected: normal(&old_head),
+                new_target: if delete_source {
+                    None
+                } else {
+                    normal(&new_head)
+                },
+                force: false,
+            },
+        ));
+    }
+    let mut pins = vec![bytes_of(&old_head)];
+    for group in landed {
+        if let Some(tip) = stack.tip(group) {
+            pins.push(bytes_of(&tip.commit_id));
+        }
+    }
+    let mut context = PushContext::default();
+    context
+        .target_bookmarks
+        .insert(proposal.to_bookmark.clone());
+    if proposal.source_kind == ProposalSourceKind::Bookmark {
+        context.source_bookmarks.insert(proposal.source_ref.clone());
+    }
+    let pack = if rewritten.objects.is_empty() {
+        Bytes::new()
+    } else {
+        let level = project.limits().compression_level;
+        let mut writer = PackWriter::new();
+        for (kind, id, payload) in &rewritten.objects {
+            writer.push_object(*kind, id, payload, None, level)?;
+        }
+        Bytes::from(writer.finish_to_vec().0)
+    };
+    Ok(Plan {
+        proposal_id: proposal.id.clone(),
+        number,
+        pending,
+        pack,
+        updates,
+        pins,
+        context,
+    })
+}
+
+/// Why a group's gates fail, for a `not_mergeable` message.
+fn blockers(gates: &MergeGates) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if !gates.role.satisfied {
+        reasons.push(format!("needs the {} role", gates.role.required.as_str()));
+    }
+    if !gates.approvals.satisfied {
+        reasons.push(format!(
+            "has {} of {} approvals",
+            gates.approvals.count, gates.approvals.required
+        ));
+    }
+    if !gates.conflicts.satisfied {
+        reasons.push("has conflicted changes".to_owned());
+    }
+    if !gates.signatures.satisfied {
+        reasons.push("has unsigned changes".to_owned());
+    }
+    if gates.draft {
+        reasons.push("is a draft".to_owned());
+    }
+    if gates.draft_above {
+        reasons.push("follows a draft group".to_owned());
+    }
+    if gates.blocked_above {
+        reasons.push("follows a group that is not ready".to_owned());
+    }
+    if reasons.is_empty() {
+        reasons.push("has no changes".to_owned());
+    }
+    reasons
+}
+
+/// The merging user as a committer.
+fn signature(user: &user::Model) -> Signature {
+    let name = if user.display_name.trim().is_empty() {
+        user.username.clone()
+    } else {
+        user.display_name.clone()
+    };
+    Signature {
+        name,
+        email: user.email.clone(),
+        timestamp: Timestamp::now(),
+    }
+}
+
+/// A landed group, as the rewrite job leaves it.
+struct LandedGroup {
+    base: CommitId,
+    head: CommitId,
+    commits: Vec<PendingCommit>,
+    fast_forward: bool,
+}
+
+/// What the rewrite job did.
+struct Rewritten {
+    groups: Vec<LandedGroup>,
+    remaining: Vec<PendingCommit>,
+    new_target: CommitId,
+    /// The rewritten head; none when nothing remains.
+    new_head: Option<CommitId>,
+    /// Conflicted paths of the landed commits, sorted.
+    conflicts: Vec<String>,
+    conflicts_truncated: bool,
+    /// A landed commit was rewritten (not fast-forwarded).
+    rewrote_landed: bool,
+    /// The objects the job wrote: `(kind, id, payload)`.
+    objects: Vec<(ObjectKind, Bytes, Bytes)>,
+}
+
+fn pending_commit(old: &Commit, new: &Commit) -> PendingCommit {
+    PendingCommit {
+        change_id: old.change_id().reverse_hex(),
+        old_commit_id: old.id().hex(),
+        new_commit_id: new.id().hex(),
+        conflicted: new.has_conflict(),
+    }
+}
+
+/// Lands `landed` (the first groups of `stack`) and rebases the rest, as a job on `snapshot`
+/// (step 2 of the module documentation).
+async fn rewrite(
+    snapshot: &Snapshot,
+    stack: &Stack,
+    landed: &[Group],
+    strategy: ProposalMergeStrategy,
+    message: Option<String>,
+    committer: Signature,
+) -> ApiResult<Rewritten> {
+    let project = snapshot.project().clone();
+    let repo = snapshot.repo().clone();
+    let ids: Vec<CommitId> = stack
+        .commits()
+        .iter()
+        .map(|commit| commit.commit_id.clone())
+        .collect();
+    let ranges: Vec<Range<usize>> = landed.iter().map(|group| group.commits.clone()).collect();
+    let base = stack.base().clone();
+    let limits = project.limits();
+    let (timeout, max_paths) = (limits.revset_timeout, limits.max_conflicted_paths);
+    job::run(&project, Some(timeout), move || {
+        futures::executor::block_on(async move {
+            let store = repo.store().clone();
+            let mut tx = repo.start_transaction();
+            let mut_repo = tx.repo_mut();
+            let in_stack: HashSet<CommitId> = ids.iter().cloned().collect();
+            let mut mapping: HashMap<CommitId, CommitId> = HashMap::new();
+            let mut target = base;
+            let mut groups = Vec::with_capacity(ranges.len());
+            let mut landed_new: Vec<Commit> = Vec::new();
+            for range in &ranges {
+                let group_base = target.clone();
+                let mut old_commits = Vec::with_capacity(range.len());
+                for id in &ids[range.clone()] {
+                    old_commits.push(store.get_commit_async(id).await.map_err(backend_err)?);
+                }
+                let mut commits = Vec::with_capacity(range.len());
+                let mut fast_forward = true;
+                match strategy {
+                    ProposalMergeStrategy::Rebase => {
+                        for old in &old_commits {
+                            let new =
+                                rebase(mut_repo, old, &group_base, &in_stack, &mapping, &committer)
+                                    .await?;
+                            match new {
+                                Some(new) => {
+                                    fast_forward = false;
+                                    commits.push(pending_commit(old, &new));
+                                    mapping.insert(old.id().clone(), new.id().clone());
+                                    landed_new.push(new);
+                                }
+                                None => commits.push(pending_commit(old, old)),
+                            }
+                        }
+                        let tip = old_commits.last().map(Commit::id).unwrap_or(&group_base);
+                        target = mapping.get(tip).unwrap_or(tip).clone();
+                    }
+                    ProposalMergeStrategy::Squash => {
+                        let new = squash(
+                            mut_repo,
+                            &old_commits,
+                            &group_base,
+                            message.as_deref(),
+                            &committer,
+                        )
+                        .await?;
+                        match new {
+                            Some(new) => {
+                                fast_forward = false;
+                                for old in &old_commits {
+                                    commits.push(pending_commit(old, &new));
+                                    mapping.insert(old.id().clone(), new.id().clone());
+                                }
+                                target = new.id().clone();
+                                landed_new.push(new);
+                            }
+                            None => {
+                                for old in &old_commits {
+                                    commits.push(pending_commit(old, old));
+                                }
+                                if let Some(tip) = old_commits.last() {
+                                    target = tip.id().clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                groups.push(LandedGroup {
+                    base: group_base,
+                    head: target.clone(),
+                    commits,
+                    fast_forward,
+                });
+            }
+
+            let end = ranges.last().map_or(0, |range| range.end);
+            let mut remaining = Vec::with_capacity(ids.len() - end);
+            for id in &ids[end..] {
+                let old = store.get_commit_async(id).await.map_err(backend_err)?;
+                let new = rebase(mut_repo, &old, &target, &in_stack, &mapping, &committer).await?;
+                match new {
+                    Some(new) => {
+                        remaining.push(pending_commit(&old, &new));
+                        mapping.insert(old.id().clone(), new.id().clone());
+                    }
+                    None => remaining.push(pending_commit(&old, &old)),
+                }
+            }
+            let new_head = ids[end..]
+                .last()
+                .map(|head| mapping.get(head).unwrap_or(head).clone());
+
+            let mut paths = BTreeSet::new();
+            let mut truncated = false;
+            for commit in landed_new.iter().filter(|commit| commit.has_conflict()) {
+                for (path, _) in commit.tree().conflicts() {
+                    job::check().map_err(|_| ApiError::from(job::JobError::TimedOut))?;
+                    if paths.len() == max_paths {
+                        truncated = true;
+                        break;
+                    }
+                    paths.insert(path.as_internal_file_string().to_owned());
+                }
+            }
+            let objects = job::current()
+                .map(|job| job.scratch().objects())
+                .unwrap_or_default();
+            Ok(Rewritten {
+                rewrote_landed: !landed_new.is_empty(),
+                groups,
+                remaining,
+                new_target: target,
+                new_head,
+                conflicts: paths.into_iter().collect(),
+                conflicts_truncated: truncated,
+                objects,
+            })
+        })
+    })
+    .await
+}
+
+/// Rebases `old` onto the rewritten versions of its parents in the stack (`mapping`), or onto
+/// `onto` when it has no parent in the stack; parents outside the stack stay, unless they are
+/// ancestors of the others. `None` when its parents stay the same, so it is kept as it is.
+async fn rebase(
+    mut_repo: &mut MutableRepo,
+    old: &Commit,
+    onto: &CommitId,
+    in_stack: &HashSet<CommitId>,
+    mapping: &HashMap<CommitId, CommitId>,
+    committer: &Signature,
+) -> ApiResult<Option<Commit>> {
+    let parents = old.parent_ids();
+    let mut new_parents: Vec<CommitId> = Vec::with_capacity(parents.len());
+    if parents.iter().any(|parent| in_stack.contains(parent)) {
+        for parent in parents {
+            let parent = mapping.get(parent).unwrap_or(parent);
+            if !new_parents.contains(parent) {
+                new_parents.push(parent.clone());
+            }
+        }
+    } else {
+        new_parents.push(onto.clone());
+    }
+    if new_parents == parents {
+        return Ok(None);
+    }
+    let mut rewriter = CommitRewriter::new(mut_repo, old.clone(), new_parents);
+    if rewriter.new_parents().len() > 1 {
+        rewriter.simplify_ancestor_merge().await.map_err(jj_err)?;
+    }
+    if !rewriter.parents_changed() {
+        return Ok(None);
+    }
+    let commit = rewriter
+        .rebase()
+        .await
+        .map_err(backend_err)?
+        .set_committer(committer.clone())
+        .set_sign_behavior(SignBehavior::Drop)
+        .write()
+        .await
+        .map_err(backend_err)?;
+    Ok(Some(commit))
+}
+
+/// Squashes a group (`commits`, parents first) into one commit on `onto`; `None` when the group
+/// is one commit already on `onto` that keeps its description.
+async fn squash(
+    mut_repo: &mut MutableRepo,
+    commits: &[Commit],
+    onto: &CommitId,
+    message: Option<&str>,
+    committer: &Signature,
+) -> ApiResult<Option<Commit>> {
+    let (Some(first), Some(tip)) = (commits.first(), commits.last()) else {
+        return Err(ApiError::internal("a merge group without commits"));
+    };
+    if commits.len() == 1
+        && first.parent_ids() == std::slice::from_ref(onto)
+        && message.is_none_or(|message| message == first.description())
+    {
+        return Ok(None);
+    }
+    let store = mut_repo.store().clone();
+    let inside: HashSet<&CommitId> = commits.iter().map(Commit::id).collect();
+    let mut outside: Vec<CommitId> = Vec::new();
+    for commit in commits {
+        for parent in commit.parent_ids() {
+            if !inside.contains(parent) && !outside.contains(parent) {
+                outside.push(parent.clone());
+            }
+        }
+    }
+    let mut outside_commits = Vec::with_capacity(outside.len());
+    for id in &outside {
+        outside_commits.push(store.get_commit_async(id).await.map_err(backend_err)?);
+    }
+    let base_tree = merge_commit_trees(mut_repo, &outside_commits)
+        .await
+        .map_err(backend_err)?;
+    let target = store.get_commit_async(onto).await.map_err(backend_err)?;
+    let tree = MergedTree::merge(Merge::from_vec(vec![
+        (
+            target.tree(),
+            format!("{} (merge target)", target.conflict_label()),
+        ),
+        (base_tree, "parents of the merge group".to_owned()),
+        (
+            tip.tree(),
+            format!("{} (merge group)", tip.conflict_label()),
+        ),
+    ]))
+    .await
+    .map_err(backend_err)?;
+    let description = match message {
+        Some(message) => message.to_owned(),
+        None => default_message(commits),
+    };
+    let commit = mut_repo
+        .new_commit(vec![onto.clone()], tree)
+        .set_description(description)
+        .set_author(first.author().clone())
+        .set_committer(committer.clone())
+        .set_sign_behavior(SignBehavior::Drop)
+        .write()
+        .await
+        .map_err(backend_err)?;
+    Ok(Some(commit))
+}
+
+/// The description of a squashed group: a single change's own, else the titles of its changes,
+/// one per line.
+fn default_message(commits: &[Commit]) -> String {
+    if let [commit] = commits {
+        return commit.description().to_owned();
+    }
+    let titles: Vec<&str> = commits
+        .iter()
+        .filter_map(|commit| commit.description().lines().next())
+        .filter(|title| !title.trim().is_empty())
+        .collect();
+    if titles.is_empty() {
+        return String::new();
+    }
+    let mut message = titles.join("\n");
+    message.push('\n');
+    message
+}
+
+/// Stores the intent, publishes the plan's operation, and records it (step 3); `None` when a
+/// concurrent change made it stale (the intent is cleared).
+async fn publish(state: &AppState, project: &Project, plan: &Plan) -> ApiResult<Option<u64>> {
+    let packs = if plan.pack.is_empty() {
+        Vec::new()
+    } else {
+        let ingested = ingest_pack(project, plan.pack.clone(), &[]).await?;
+        let pack_id = ingested.response.pack_id;
+        if pack_id.is_empty() {
+            Vec::new()
+        } else {
+            vec![pack_id]
+        }
+    };
+    set_pending(state, &plan.proposal_id, Some(plan.pending.to_json()?)).await?;
+    #[cfg(test)]
+    hooks::before_publish(project.key.as_str()).await;
+    let response = push::publish(
+        project,
+        push::Publish {
+            packs,
+            pack: Bytes::new(),
+            updates: plan.updates.clone(),
+            pins: plan.pins.clone(),
+            description: format!("merge proposal #{}", plan.number),
+            client: service::CLIENT.to_owned(),
+            context: &plan.context,
+            authority: Authority::Server,
+        },
+    )
+    .await;
+    let response = match response {
+        Ok(response) => response,
+        Err(err) => {
+            set_pending(state, &plan.proposal_id, None).await?;
+            return Err(err);
+        }
+    };
+    if !response.accepted {
+        set_pending(state, &plan.proposal_id, None).await?;
+        if response
+            .results
+            .iter()
+            .any(|result| result.outcome() == Outcome::Stale)
+        {
+            tracing::info!(project = %project.key, number = plan.number, "merge went stale; retrying");
+            return Ok(None);
+        }
+        let reasons: Vec<&str> = response
+            .results
+            .iter()
+            .map(|result| result.message.as_str())
+            .filter(|message| !message.is_empty())
+            .collect();
+        return Err(ApiError::conflict(
+            "stale_state",
+            format!("{}: {}", response.message, reasons.join("; ")),
+        ));
+    }
+    let seq = response.op_seq;
+    let mut pending = plan.pending.clone();
+    pending.op_seq = Some(seq);
+    set_pending(state, &plan.proposal_id, Some(pending.to_json()?)).await?;
+    let op = project.current_op();
+    if let Some(row) = projects::from_info(&project.info(), op.timestamp_millis)
+        && let Err(err) = projects::advance(state, row).await
+    {
+        tracing::warn!(project = %project.key, "the projects table missed an update: {err}");
+    }
+    Ok(Some(seq))
+}
+
+async fn set_pending(
+    state: &AppState,
+    proposal_id: &ProposalId,
+    pending: Option<serde_json::Value>,
+) -> ApiResult<()> {
+    proposal::ActiveModel {
+        id: Unchanged(proposal_id.clone()),
+        pending_merge: Set(pending),
+        ..Default::default()
+    }
+    .update(&state.db)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// Records a published merge in one transaction (step 4 of the module documentation) and clears
+/// the intent.
+pub(super) async fn finalize(
+    state: &AppState,
+    proposal_id: &ProposalId,
+    pending: &PendingMerge,
+    seq: u64,
+) -> ApiResult<()> {
+    let now = Utc::now();
+    let op_seq = i64::try_from(seq).unwrap_or(i64::MAX);
+    let actor = Some(pending.actor.clone());
+    let txn = state.db.begin().await.map_err(db_err)?;
+    for group in &pending.groups {
+        proposal_merge_group::Entity::update_many()
+            .col_expr(
+                proposal_merge_group::Column::State,
+                Expr::value(ProposalGroupState::Merged),
+            )
+            .col_expr(
+                proposal_merge_group::Column::MergeOrder,
+                Expr::value(group.merge_order),
+            )
+            .col_expr(
+                proposal_merge_group::Column::MergeStrategy,
+                Expr::value(pending.strategy),
+            )
+            .col_expr(
+                proposal_merge_group::Column::MergedById,
+                Expr::value(pending.actor.clone()),
+            )
+            .col_expr(
+                proposal_merge_group::Column::MergedOpSeq,
+                Expr::value(op_seq),
+            )
+            .col_expr(
+                proposal_merge_group::Column::MergedBaseCommitId,
+                Expr::value(group.base_commit_id.clone()),
+            )
+            .col_expr(
+                proposal_merge_group::Column::MergedHeadCommitId,
+                Expr::value(group.head_commit_id.clone()),
+            )
+            .col_expr(
+                proposal_merge_group::Column::MergedChangeIds,
+                Expr::value(json!(group.change_ids)),
+            )
+            .col_expr(proposal_merge_group::Column::MergedAt, Expr::value(now))
+            .col_expr(proposal_merge_group::Column::UpdatedAt, Expr::value(now))
+            .filter(proposal_merge_group::Column::Id.eq(group.group_id.clone()))
+            .exec(&txn)
+            .await
+            .map_err(db_err)?;
+        let payload = json!({
+            "group_id": group.group_id,
+            "merge_order": group.merge_order,
+            "strategy": pending.strategy.as_str(),
+            "op_seq": seq,
+            "to_bookmark": pending.to_bookmark,
+            "base_commit_id": group.base_commit_id,
+            "head_commit_id": group.head_commit_id,
+            "change_ids": group.change_ids,
+            "fast_forward": group.fast_forward,
+            "final": pending.final_merge,
+            "rebased": pending.remaining.len(),
+            "conflicted": pending
+                .remaining
+                .iter()
+                .filter(|commit| commit.conflicted)
+                .map(|commit| commit.change_id.as_str())
+                .collect::<Vec<_>>(),
+        });
+        rows::event(
+            &txn,
+            proposal_id,
+            actor.clone(),
+            ProposalEventKind::GroupMerged,
+            payload,
+        )
+        .await
+        .map_err(db_err)?;
+    }
+
+    let reviews: Vec<_> = proposal_review::Entity::find()
+        .filter(proposal_review::Column::ProposalId.eq(proposal_id.clone()))
+        .all(&txn)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|review| review.id)
+        .collect();
+    if !reviews.is_empty() {
+        for commit in pending
+            .remaining
+            .iter()
+            .filter(|commit| !commit.conflicted && commit.old_commit_id != commit.new_commit_id)
+        {
+            proposal_review_commit::Entity::update_many()
+                .col_expr(
+                    proposal_review_commit::Column::CommitId,
+                    Expr::value(commit.new_commit_id.clone()),
+                )
+                .filter(proposal_review_commit::Column::ReviewId.is_in(reviews.clone()))
+                .filter(proposal_review_commit::Column::ChangeId.eq(commit.change_id.clone()))
+                .filter(proposal_review_commit::Column::CommitId.eq(commit.old_commit_id.clone()))
+                .exec(&txn)
+                .await
+                .map_err(db_err)?;
+        }
+    }
+
+    let found = proposal::Entity::find_by_id(proposal_id.clone())
+        .one(&txn)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| ApiError::internal("a merged proposal disappeared"))?;
+    let mut edit = proposal::ActiveModel {
+        id: Unchanged(proposal_id.clone()),
+        pending_merge: Set(None),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    if pending.final_merge {
+        edit.state = Set(ProposalState::Merged);
+        edit.merged_at = Set(Some(now));
+        edit.last_op_seq = Set(Some(op_seq));
+        rows::event(
+            &txn,
+            proposal_id,
+            actor.clone(),
+            ProposalEventKind::StateChanged,
+            json!({
+                "from": found.state.as_str(),
+                "to": ProposalState::Merged.as_str(),
+                "op_seq": seq,
+            }),
+        )
+        .await
+        .map_err(db_err)?;
+        if pending.close_issues {
+            let issues: Vec<_> = proposal_issue::Entity::find()
+                .filter(proposal_issue::Column::ProposalId.eq(proposal_id.clone()))
+                .all(&txn)
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .map(|link| link.issue_id)
+                .collect();
+            if !issues.is_empty() {
+                issue::Entity::update_many()
+                    .col_expr(issue::Column::State, Expr::value(IssueState::Closed))
+                    .col_expr(issue::Column::UpdatedAt, Expr::value(now))
+                    .filter(issue::Column::Id.is_in(issues))
+                    .filter(issue::Column::State.eq(IssueState::Open))
+                    .exec(&txn)
+                    .await
+                    .map_err(db_err)?;
+            }
+        }
+    }
+    edit.update(&txn).await.map_err(db_err)?;
+    txn.commit().await.map_err(db_err)?;
+    Ok(())
+}
+
+/// Finishes or drops the intents that crashed merges of the project left (see the module
+/// documentation). The caller holds the project's [`indexer::lock`].
+pub(super) async fn recover(
+    state: &AppState,
+    project: &Project,
+    project_id: &ProjectId,
+) -> ApiResult<()> {
+    let active = rows::active(&state.db, project_id).await.map_err(db_err)?;
+    let pending: Vec<&Row> = active
+        .iter()
+        .filter(|row| row.proposal.pending_merge.is_some())
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    project.refresh().await?;
+    let current = project.current_op();
+    for row in pending {
+        let proposal = &row.proposal;
+        let json = proposal.pending_merge.clone().unwrap_or_default();
+        let intent: PendingMerge = match serde_json::from_value(json) {
+            Ok(intent) => intent,
+            Err(err) => {
+                tracing::warn!(
+                    project = %project.key,
+                    number = row.number,
+                    "dropping an unreadable merge intent: {err}"
+                );
+                set_pending(state, &proposal.id, None).await?;
+                continue;
+            }
+        };
+        let mut published = intent.op_seq;
+        if published.is_none() {
+            for seq in intent.base_seq.saturating_add(1)..=current.seq {
+                let op = if seq == current.seq {
+                    Some(current.as_ref().clone())
+                } else {
+                    project.read_op(seq).await?
+                };
+                if op.is_some_and(|op| intent.matches(&op)) {
+                    published = Some(seq);
+                    break;
+                }
+            }
+        }
+        match published {
+            Some(seq) => {
+                tracing::info!(
+                    project = %project.key,
+                    number = row.number,
+                    seq,
+                    "finishing an interrupted merge"
+                );
+                finalize(state, &proposal.id, &intent, seq).await?;
+            }
+            None => {
+                tracing::info!(
+                    project = %project.key,
+                    number = row.number,
+                    "dropping a merge intent that never published"
+                );
+                set_pending(state, &proposal.id, None).await?;
+            }
+        }
+    }
+    Ok(())
+}

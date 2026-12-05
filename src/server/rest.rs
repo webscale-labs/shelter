@@ -20,8 +20,14 @@
 //! | `conflicts/{rev}` | [`CommitConflicts`](crate::server::reads::CommitConflicts): the conflicted paths of the one commit `rev` names |
 //! | `conflicts/{rev}/{path…}` | [`ConflictDetail`](crate::server::reads::ConflictDetail): the conflict at the path, as regions |
 //! | `flake/{rev}` | [`FlakeView`](crate::server::reads::FlakeView) of the one commit `rev` names; `no_flake` (404) when it has neither `flake.nix` nor `flake.lock` |
-//! | `proposals?state=open\|draft\|merged\|closed&author=U&source_ref=R&offset=N&limit=N` | [`ProposalPage`](crate::server::proposals::dto::ProposalPage), most recently updated first (at most 100 per page) |
+//! | `proposals?state=open\|draft\|merged\|closed&author=U&source_ref=R&offset=N&limit=N` | [`ProposalPage`](crate::server::proposals::dto::ProposalPage), most recently updated first (at most 100 per page); `author=@me` is the caller |
 //! | `proposals/{n}` | [`ProposalDetail`](crate::server::proposals::dto::ProposalDetail) of proposal `#n` (`proposal_not_found`, 404) |
+//! | `proposals/{n}/threads?revision=V` | [`DiffThreads`](crate::server::proposals::threads::DiffThreads): the diff threads positioned at revision `V` (default: the latest), with per-file counts |
+//! | `proposals/{n}/reviews` | [`ProposalReviewView`](crate::server::proposals::reviews::ProposalReviewView)s of proposal `#n`, oldest first |
+//! | `proposals/{n}/progress` | the caller's [`ProposalReviewProgress`](crate::server::proposals::reviews::ProposalReviewProgress): files viewed and changes reviewed that are still valid |
+//! | `proposals/{n}/timeline` | [`ProposalTimelineItem`](crate::server::proposals::reviews::ProposalTimelineItem)s: comments, reviews, events, and revisions, oldest first |
+//! | `proposals/{n}/evolution` | [`ProposalEvolution`](crate::server::proposals::evolution::ProposalEvolution): each change across the revisions |
+//! | `proposals/{n}/interdiff?from=V&to=V&hide_rebase_only=true` | [`ProposalInterdiff`](crate::server::proposals::evolution::ProposalInterdiff) (`to` defaults to the latest revision, `from` to the one before; `revision_not_found`, 404) |
 //!
 //! Every request needs a caller ([`ApiCaller`](crate::server::auth::ApiCaller): a browser
 //! session or a bearer token), who is also the viewer of a proposal's merge gates.
@@ -39,10 +45,36 @@
 //! | `PATCH proposals/{n}` | [`ProposalPatch`](crate::server::proposals::service::ProposalPatch) | edits the title, body, or state (`draft`, `open` also reopening, `closed`) |
 //! | `PUT proposals/{n}/cuts/{change_id}` | `{ "replaces"?: change_id }` | adds a cut point, or moves the one at `replaces` |
 //! | `DELETE proposals/{n}/cuts/{change_id}` | — | removes a cut point |
+//! | `POST proposals/{n}/threads` | [`NewThread`](crate::server::proposals::threads::NewThread) | opens a diff thread (`201`, [`DiffThread`](crate::server::proposals::threads::DiffThread)) |
+//! | `POST proposals/{n}/threads/{id}/comments` | [`NewComment`](crate::server::proposals::threads::NewComment) | replies (`201`, [`DiffComment`](crate::server::proposals::threads::DiffComment)) |
+//! | `PATCH proposals/{n}/threads/{id}/comments/{comment_id}` | `{ "body" }` | edits the caller's comment ([`DiffComment`](crate::server::proposals::threads::DiffComment)) |
+//! | `DELETE proposals/{n}/threads/{id}/comments/{comment_id}` | — | deletes the caller's comment ([`DeletedComment`](crate::server::proposals::threads::DeletedComment)) |
+//! | `PUT`/`DELETE proposals/{n}/threads/{id}/resolved` | — | resolves or unresolves a thread ([`DiffThread`](crate::server::proposals::threads::DiffThread)) |
+//!
+//! The thread writes answer with the thread or comment instead of a `ProposalDetail` (see
+//! [`threads`](crate::server::proposals::threads)).
+//!
+//! Review writes ([`reviews`](crate::server::proposals::reviews)) answer with their own types:
+//!
+//! | Write | Body | Effect |
+//! | --- | --- | --- |
+//! | `POST proposals/{n}/reviews` | [`SubmitReview`](crate::server::proposals::reviews::SubmitReview) | submits a review (`201`, a [`ProposalReviewView`](crate::server::proposals::reviews::ProposalReviewView)) |
+//! | `PUT proposals/{n}/files/viewed/{path…}` | — | marks the file viewed at its current content ([`ProposalReviewProgress`](crate::server::proposals::reviews::ProposalReviewProgress)) |
+//! | `DELETE proposals/{n}/files/viewed/{path…}` | — | clears the mark |
+//! | `PUT proposals/{n}/changes/{change_id}/reviewed` | — | marks the change reviewed at its current commit ([`ProposalReviewProgress`](crate::server::proposals::reviews::ProposalReviewProgress)) |
+//! | `DELETE proposals/{n}/changes/{change_id}/reviewed` | — | clears the mark |
+//!
+//! `POST proposals/{n}/merge?dry_run=true|false` takes a
+//! [`MergeRequest`](crate::server::proposals::merge::MergeRequest) (`groups`, `strategy`,
+//! `message`, `delete_bookmark`, `close_issues`) and answers a
+//! [`MergeResult`](crate::server::proposals::merge::MergeResult); a dry run publishes nothing.
+//! It fails with `409` `not_mergeable`, `merge_conflict`, `signature_required`, or
+//! `stale_state` ([`merge`](crate::server::proposals::merge)).
 //!
 //! Other writes answer `404 not_found`.
 //!
-//! Every error is a JSON body `{"code": "...", "message": "..."}` with its status.
+//! Every error is a JSON body `{"code": "...", "message": "..."}` with its status, plus
+//! `details` when the error has structured data (a merge's gate report or conflicted paths).
 
 use jj_lib::object_id::ObjectId as _;
 use sea_orm::ColumnTrait as _;
@@ -68,21 +100,29 @@ use crate::server::entities::user;
 use crate::server::enums::ProposalState;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::proposals::evolution;
+use crate::server::proposals::merge;
+use crate::server::proposals::merge::MergeRequest;
+use crate::server::proposals::reviews;
+use crate::server::proposals::reviews::SubmitReview;
 use crate::server::proposals::service;
 use crate::server::proposals::service::CreateProposal;
 use crate::server::proposals::service::ProposalFilter;
 use crate::server::proposals::service::ProposalPatch;
+use crate::server::proposals::threads;
 use crate::server::reads;
 use crate::server::repo::files;
 
 /// Largest JSON body of a REST write.
 pub const MAX_JSON_BODY: u64 = 1 << 20;
 
-/// The JSON body of every REST error.
+/// The JSON body of every REST error; `details` only when the error has them.
 #[derive(Serialize)]
 struct ErrorBody<'a> {
     code: &'a str,
     message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<&'a serde_json::Value>,
 }
 
 /// The response of a REST error.
@@ -93,6 +133,7 @@ pub fn error_response(err: ApiError) -> Response {
     let body = ErrorBody {
         code: err.code,
         message: &err.message,
+        details: err.details.as_ref(),
     };
     (err.status, Json(body)).into_response()
 }
@@ -126,7 +167,10 @@ async fn resource(
         [name] if name == "proposals" => {
             let filter = ProposalFilter {
                 state: param(query, "state").map(proposal_state).transpose()?,
-                author: param(query, "author").map(str::to_owned),
+                author: param(query, "author").map(|author| match author {
+                    "@me" => caller.username.clone(),
+                    author => author.to_owned(),
+                }),
                 source_ref: param(query, "source_ref").map(str::to_owned),
                 offset: number(query, "offset")?.map_or(0, |offset| offset as u64),
                 limit: number(query, "limit")?.map(|limit| limit as u64),
@@ -136,6 +180,43 @@ async fn resource(
         [name, n] if name == "proposals" => {
             let number = proposal_number(n)?;
             Ok(json(&service::detail(state, caller, &path, number).await?))
+        }
+        [name, n, sub] if name == "proposals" && sub == "threads" => {
+            let revision = number(query, "revision")?.map(|version| version as i64);
+            let number = proposal_number(n)?;
+            Ok(json(
+                &threads::list(state, caller, &path, number, revision).await?,
+            ))
+        }
+        [name, n, sub] if name == "proposals" && sub == "reviews" => {
+            let number = proposal_number(n)?;
+            Ok(json(&reviews::list(state, &path, number).await?))
+        }
+        [name, n, sub] if name == "proposals" && sub == "progress" => {
+            let number = proposal_number(n)?;
+            Ok(json(
+                &reviews::progress(state, caller, &path, number).await?,
+            ))
+        }
+        [name, n, sub] if name == "proposals" && sub == "timeline" => {
+            let number = proposal_number(n)?;
+            Ok(json(&reviews::timeline(state, &path, number).await?))
+        }
+        [name, n, sub] if name == "proposals" && sub == "evolution" => {
+            let number = proposal_number(n)?;
+            Ok(json(
+                &evolution::evolution(state, caller, &path, number).await?,
+            ))
+        }
+        [name, n, sub] if name == "proposals" && sub == "interdiff" => {
+            let number = proposal_number(n)?;
+            let version = |name| -> ApiResult<Option<i32>> {
+                Ok(self::number(query, name)?.map(|v| i32::try_from(v).unwrap_or(i32::MAX)))
+            };
+            let hide = param(query, "hide_rebase_only").is_some_and(|value| value == "true");
+            let (from, to) = (version("from")?, version("to")?);
+            let interdiff = evolution::interdiff(state, &path, number, from, to, hide).await?;
+            Ok(json(&interdiff))
         }
         [name] if name == "refs" => Ok(json(&reads::refs(state, &path).await?)),
         [name] if name == "log" => {
@@ -181,14 +262,15 @@ async fn resource(
     }
 }
 
-/// `POST /api/v1/projects/{segments…}` by `caller`, with a JSON body.
+/// `POST /api/v1/projects/{segments…}?{query}` by `caller`, with a JSON body.
 pub async fn project_post(
     state: &AppState,
     caller: &user::Model,
     segments: &[String],
+    query: &QueryPairs,
     body: Body,
 ) -> Response {
-    write(state, caller, Method::POST, segments, Some(body))
+    write(state, caller, Method::POST, segments, query, Some(body))
         .await
         .unwrap_or_else(error_response)
 }
@@ -200,9 +282,16 @@ pub async fn project_patch(
     segments: &[String],
     body: Body,
 ) -> Response {
-    write(state, caller, Method::PATCH, segments, Some(body))
-        .await
-        .unwrap_or_else(error_response)
+    write(
+        state,
+        caller,
+        Method::PATCH,
+        segments,
+        &QueryPairs::new(),
+        Some(body),
+    )
+    .await
+    .unwrap_or_else(error_response)
 }
 
 /// `PUT /api/v1/projects/{segments…}` by `caller`, with a JSON body.
@@ -212,9 +301,16 @@ pub async fn project_put(
     segments: &[String],
     body: Body,
 ) -> Response {
-    write(state, caller, Method::PUT, segments, Some(body))
-        .await
-        .unwrap_or_else(error_response)
+    write(
+        state,
+        caller,
+        Method::PUT,
+        segments,
+        &QueryPairs::new(),
+        Some(body),
+    )
+    .await
+    .unwrap_or_else(error_response)
 }
 
 /// `DELETE /api/v1/projects/{segments…}` by `caller`.
@@ -223,9 +319,16 @@ pub async fn project_delete(
     caller: &user::Model,
     segments: &[String],
 ) -> Response {
-    write(state, caller, Method::DELETE, segments, None)
-        .await
-        .unwrap_or_else(error_response)
+    write(
+        state,
+        caller,
+        Method::DELETE,
+        segments,
+        &QueryPairs::new(),
+        None,
+    )
+    .await
+    .unwrap_or_else(error_response)
 }
 
 /// A write by `caller` to the project resource that `segments` name. It checks the project path,
@@ -236,6 +339,7 @@ async fn write(
     caller: &user::Model,
     method: Method,
     segments: &[String],
+    query: &QueryPairs,
     body: Option<Body>,
 ) -> ApiResult<Response> {
     let (path, resource) = split_resource(segments);
@@ -285,6 +389,82 @@ async fn write(
                 &service::remove_cut(state, caller, &path, number, change).await?,
             ))
         }
+        (&Method::POST, [name, n, action]) if name == "proposals" && action == "merge" => {
+            let request: MergeRequest = from_json(value)?;
+            let number = proposal_number(n)?;
+            let dry_run = flag(query, "dry_run")?;
+            let result = merge::merge(state, caller, &path, number, request, dry_run).await?;
+            Ok(json(&result))
+        }
+        (&Method::POST, [name, n, sub]) if name == "proposals" && sub == "threads" => {
+            let input: threads::NewThread = from_json(value)?;
+            let number = proposal_number(n)?;
+            let thread = threads::create(state, caller, &path, number, input).await?;
+            Ok((StatusCode::CREATED, Json(thread)).into_response())
+        }
+        (&Method::POST, [name, n, sub, thread, comments])
+            if name == "proposals" && sub == "threads" && comments == "comments" =>
+        {
+            let input: threads::NewComment = from_json(value)?;
+            let number = proposal_number(n)?;
+            let comment = threads::reply(state, caller, &path, number, thread, input).await?;
+            Ok((StatusCode::CREATED, Json(comment)).into_response())
+        }
+        (&Method::PATCH, [name, n, sub, thread, comments, comment])
+            if name == "proposals" && sub == "threads" && comments == "comments" =>
+        {
+            let input: threads::CommentEdit = from_json(value)?;
+            let number = proposal_number(n)?;
+            Ok(json(
+                &threads::edit_comment(state, caller, &path, number, thread, comment, input)
+                    .await?,
+            ))
+        }
+        (&Method::DELETE, [name, n, sub, thread, comments, comment])
+            if name == "proposals" && sub == "threads" && comments == "comments" =>
+        {
+            let number = proposal_number(n)?;
+            Ok(json(
+                &threads::delete_comment(state, caller, &path, number, thread, comment).await?,
+            ))
+        }
+        (&Method::PUT | &Method::DELETE, [name, n, sub, thread, resolved])
+            if name == "proposals" && sub == "threads" && resolved == "resolved" =>
+        {
+            let number = proposal_number(n)?;
+            let resolved = method == Method::PUT;
+            Ok(json(
+                &threads::set_resolved(state, caller, &path, number, thread, resolved).await?,
+            ))
+        }
+        (&Method::POST, [name, n, sub]) if name == "proposals" && sub == "reviews" => {
+            let input: SubmitReview = from_json(value)?;
+            let number = proposal_number(n)?;
+            let review = reviews::submit(state, caller, &path, number, input).await?;
+            Ok((StatusCode::CREATED, Json(review)).into_response())
+        }
+        (&Method::PUT | &Method::DELETE, [name, n, files, viewed, file @ ..])
+            if name == "proposals"
+                && files == "files"
+                && viewed == "viewed"
+                && !file.is_empty() =>
+        {
+            let number = proposal_number(n)?;
+            let mark = method == Method::PUT;
+            let file = file.join("/");
+            let progress =
+                reviews::set_file_viewed(state, caller, &path, number, &file, mark).await?;
+            Ok(json(&progress))
+        }
+        (&Method::PUT | &Method::DELETE, [name, n, changes, change, reviewed])
+            if name == "proposals" && changes == "changes" && reviewed == "reviewed" =>
+        {
+            let number = proposal_number(n)?;
+            let mark = method == Method::PUT;
+            let progress =
+                reviews::set_change_reviewed(state, caller, &path, number, change, mark).await?;
+            Ok(json(&progress))
+        }
         _ => Err(unknown_resource(&method, resource)),
     }
 }
@@ -295,6 +475,18 @@ async fn write(
 struct CutBody {
     /// The cut point to move to `change_id`.
     replaces: Option<String>,
+}
+
+/// The query parameter `name` as a boolean (`true`/`false`, `1`/`0`); absent is false.
+fn flag(query: &QueryPairs, name: &str) -> ApiResult<bool> {
+    match param(query, name) {
+        None | Some("false" | "0") => Ok(false),
+        Some("true" | "1") => Ok(true),
+        Some(value) => Err(ApiError::bad_request(
+            "bad_parameter",
+            format!("{name} must be true or false, not {value:?}"),
+        )),
+    }
 }
 
 /// Decodes a JSON body; `null` (an empty body) reads as `{}`.

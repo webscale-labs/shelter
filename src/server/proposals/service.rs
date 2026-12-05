@@ -78,7 +78,7 @@ const DEFAULT_LIST_LIMIT: u64 = 50;
 /// Attempts to allocate a scoped number before a create gives up.
 const CREATE_ATTEMPTS: usize = 5;
 /// The `client` of the operations the server publishes for proposals.
-const CLIENT: &str = "shelter-server";
+pub(super) const CLIENT: &str = "shelter-server";
 
 /// The body of `POST …/-/proposals` (C5).
 #[derive(Clone, Debug, Deserialize)]
@@ -141,12 +141,12 @@ pub struct ProposalFilter {
 }
 
 /// A project as both stores know it.
-struct Target {
-    row: project::Model,
-    project: Arc<Project>,
+pub(super) struct Target {
+    pub(super) row: project::Model,
+    pub(super) project: Arc<Project>,
 }
 
-async fn target(state: &AppState, path: &ProjectPath) -> ApiResult<Target> {
+pub(super) async fn target(state: &AppState, path: &ProjectPath) -> ApiResult<Target> {
     let row = project::Entity::find()
         .filter(project::Column::Path.eq(path.as_str()))
         .one(&state.db)
@@ -160,7 +160,7 @@ async fn target(state: &AppState, path: &ProjectPath) -> ApiResult<Target> {
     Ok(Target { row, project })
 }
 
-async fn find(state: &AppState, target: &Target, number: i32) -> ApiResult<Row> {
+pub(super) async fn find(state: &AppState, target: &Target, number: i32) -> ApiResult<Row> {
     rows::by_number(&state.db, &target.row.id, number)
         .await
         .map_err(db_err)?
@@ -197,7 +197,7 @@ async fn authorize(
 }
 
 /// Fails for a merged proposal, and with `active` also for a closed one.
-fn ensure_mutable(row: &Row, active: bool) -> ApiResult<()> {
+pub(super) fn ensure_mutable(row: &Row, active: bool) -> ApiResult<()> {
     match row.proposal.state {
         ProposalState::Merged => Err(ApiError::conflict(
             "proposal_merged",
@@ -213,7 +213,7 @@ fn ensure_mutable(row: &Row, active: bool) -> ApiResult<()> {
 
 /// The caller's role for the merge gates: `admin` for a server admin or the owner, else an
 /// accepted collaborator's role.
-async fn role(
+pub(super) async fn role(
     state: &AppState,
     project: &project::Model,
     caller: &user::Model,
@@ -281,7 +281,7 @@ fn bookmark_head<'a>(view: &'a pb::View, name: &str) -> ApiResult<&'a Bytes> {
     })
 }
 
-fn commit_id(hex: &str) -> ApiResult<CommitId> {
+pub(super) fn commit_id(hex: &str) -> ApiResult<CommitId> {
     CommitId::try_from_hex(hex)
         .ok_or_else(|| ApiError::internal(format!("bad commit ID {hex:?} in a proposal row")))
 }
@@ -1070,16 +1070,16 @@ async fn touch<C: sea_orm::ConnectionTrait>(
 }
 
 /// A proposal's stack and gates as the current view sees them.
-struct Evaluation {
-    head: Option<String>,
-    base: Option<String>,
-    gate_error: Option<GateError>,
-    stack: Option<Stack>,
-    partition: Option<Partition>,
+pub(super) struct Evaluation {
+    pub(super) head: Option<String>,
+    pub(super) base: Option<String>,
+    pub(super) gate_error: Option<GateError>,
+    pub(super) stack: Option<Stack>,
+    pub(super) partition: Option<Partition>,
     /// Per unmerged group: who approves it (the author excluded).
-    approvals: Vec<Vec<UserId>>,
+    pub(super) approvals: Vec<Vec<UserId>>,
     /// Per unmerged group, for a draft or open proposal whose stack is readable.
-    gates: Vec<MergeGates>,
+    pub(super) gates: Vec<MergeGates>,
 }
 
 impl Evaluation {
@@ -1096,7 +1096,7 @@ impl Evaluation {
 }
 
 /// The unmerged row of a partition group: its cut's row, or the tail row.
-fn row_of<'a>(
+pub(super) fn row_of<'a>(
     groups: &'a [proposal_merge_group::Model],
     group: &stack::Group,
 ) -> Option<&'a proposal_merge_group::Model> {
@@ -1149,7 +1149,7 @@ async fn reviews(
 }
 
 /// Evaluates a proposal against the current view (see [`GateError`] for what can be missing).
-async fn evaluate(
+pub(super) async fn evaluate(
     state: &AppState,
     snapshot: &Snapshot,
     view: &pb::View,
@@ -1663,4 +1663,67 @@ pub async fn detail(
         cut_issues,
         can_edit,
     })
+}
+
+/// Proposal `#number` with its stack as the current view sees it, for the review data
+/// ([`super::reviews`], [`super::evolution`]).
+pub(super) struct Current {
+    pub row: Row,
+    pub groups: Vec<proposal_merge_group::Model>,
+    pub snapshot: Snapshot,
+    /// The stack, when it could be read (the latest revision's when a ref is missing).
+    pub stack: Option<Stack>,
+    pub partition: Option<Partition>,
+}
+
+/// Loads proposal `#number` of the project at `path` with its current stack.
+pub(super) async fn current(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+) -> ApiResult<Current> {
+    let target = target(state, path).await?;
+    let row = find(state, &target, number).await?;
+    let role = role(state, &target.row, caller).await?;
+    let latest = rows::latest_revision(&state.db, &row.proposal.id)
+        .await
+        .map_err(db_err)?;
+    let groups = rows::groups(&state.db, &row.proposal.id)
+        .await
+        .map_err(db_err)?;
+    let snapshot = state.registry.snapshot(path, None).await?;
+    let view = target.project.current_view();
+    let evaluation = evaluate(
+        state,
+        &snapshot,
+        &view,
+        &target.row,
+        &row,
+        latest.as_ref(),
+        &groups,
+        role,
+    )
+    .await?;
+    Ok(Current {
+        row,
+        groups,
+        snapshot,
+        stack: evaluation.stack,
+        partition: evaluation.partition,
+    })
+}
+
+/// The unmerged group row of `group` among `groups` (see [`row_of`]).
+pub(super) fn unmerged_row<'a>(
+    groups: &'a [proposal_merge_group::Model],
+    group: &stack::Group,
+) -> Option<&'a proposal_merge_group::Model> {
+    row_of(groups, group)
+}
+
+/// Proposal `#number` of the project at `path`, without its stack.
+pub(super) async fn find_row(state: &AppState, path: &ProjectPath, number: i32) -> ApiResult<Row> {
+    let target = target(state, path).await?;
+    find(state, &target, number).await
 }

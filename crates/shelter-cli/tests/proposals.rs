@@ -150,6 +150,32 @@ struct ServerState {
     proposals: BTreeMap<String, Vec<u8>>,
     op_seq: u64,
     packs: u64,
+    /// Proposals opened over REST.
+    rest: Vec<MockProposal>,
+    /// Requests that change something (`METHOD path`).
+    writes: Vec<String>,
+}
+
+/// A proposal of the mock's REST API.
+#[derive(Clone, Debug)]
+struct MockProposal {
+    number: u64,
+    title: String,
+    body: String,
+    state: String,
+    anonymous: bool,
+    source_ref: String,
+    to_bookmark: String,
+    cuts: Vec<String>,
+    /// Heads of the recorded revisions.
+    revisions: Vec<Vec<u8>>,
+}
+
+/// A commit as the mock reads it from its Git object.
+struct MockCommit {
+    parents: Vec<Vec<u8>>,
+    change_id: String,
+    description: String,
 }
 
 impl ServerState {
@@ -168,6 +194,255 @@ impl ServerState {
             {
                 self.order.push(frame.id.to_vec());
             }
+        }
+    }
+
+    fn commit(&self, id: &[u8]) -> Option<MockCommit> {
+        let (kind, payload) = self.objects.get(id)?;
+        if *kind != ObjectKind::Commit {
+            return None;
+        }
+        let text = String::from_utf8_lossy(payload);
+        let (headers, message) = text.split_once("\n\n").unwrap_or((&text, ""));
+        let mut commit = MockCommit {
+            parents: vec![],
+            change_id: String::new(),
+            description: message.lines().next().unwrap_or("").to_owned(),
+        };
+        for line in headers.lines() {
+            if let Some(parent) = line.strip_prefix("parent ") {
+                commit.parents.push(hex::decode(parent).unwrap());
+            } else if let Some(change_id) = line.strip_prefix("change-id ") {
+                commit.change_id = change_id.to_owned();
+            }
+        }
+        Some(commit)
+    }
+
+    fn rest_head(&self, proposal: &MockProposal) -> Option<Vec<u8>> {
+        let refs = if proposal.anonymous {
+            &self.proposals
+        } else {
+            &self.bookmarks
+        };
+        refs.get(&proposal.source_ref).cloned()
+    }
+
+    /// Records a revision for every proposal whose head moved.
+    fn index_revisions(&mut self) {
+        let heads: Vec<_> = self.rest.iter().map(|p| self.rest_head(p)).collect();
+        for (proposal, head) in self.rest.iter_mut().zip(heads) {
+            if let Some(head) = head
+                && proposal.revisions.last() != Some(&head)
+            {
+                proposal.revisions.push(head);
+            }
+        }
+    }
+
+    fn summary(&self, proposal: &MockProposal) -> serde_json::Value {
+        let groups = self.groups(proposal);
+        serde_json::json!({
+            "number": proposal.number,
+            "title": proposal.title,
+            "state": proposal.state,
+            "source_kind": if proposal.anonymous { "anonymous" } else { "bookmark" },
+            "source_ref": proposal.source_ref,
+            "to_bookmark": proposal.to_bookmark,
+            "author": "alice",
+            "head_commit_id": self.rest_head(proposal).map(hex::encode),
+            "revision": proposal.revisions.len(),
+            "group_count": groups.len(),
+            "merged_groups": 0,
+            "next_group_mergeable": false,
+            "gate_error": null,
+        })
+    }
+
+    /// The stack `to_bookmark..head` along first parents, oldest first.
+    fn stack(&self, proposal: &MockProposal) -> Vec<(Vec<u8>, MockCommit)> {
+        let base = self.bookmarks.get(&proposal.to_bookmark);
+        let mut stack = vec![];
+        let mut next = self.rest_head(proposal);
+        while let Some(id) = next {
+            if Some(&id) == base {
+                break;
+            }
+            let Some(commit) = self.commit(&id) else {
+                break;
+            };
+            next = commit.parents.first().cloned();
+            stack.push((id, commit));
+        }
+        stack.reverse();
+        stack
+    }
+
+    /// The merge groups: the stack split after every cut.
+    fn groups(&self, proposal: &MockProposal) -> Vec<serde_json::Value> {
+        let mut groups = vec![];
+        let mut changes = vec![];
+        let stack = self.stack(proposal);
+        for (index, (id, commit)) in stack.iter().enumerate() {
+            changes.push(commit.change_id.clone());
+            if index + 1 == stack.len() || proposal.cuts.contains(&commit.change_id) {
+                groups.push(serde_json::json!({
+                    "title": null,
+                    "state": "open",
+                    "change_ids": std::mem::take(&mut changes),
+                    "tip_commit_id": hex::encode(id),
+                    "approved_by": [],
+                    "merged_head_commit_id": null,
+                }));
+            }
+        }
+        groups
+    }
+
+    fn detail(&self, proposal: &MockProposal) -> serde_json::Value {
+        let commits: Vec<_> = self
+            .stack(proposal)
+            .into_iter()
+            .map(|(id, commit)| {
+                serde_json::json!({
+                    "commit_id": hex::encode(id),
+                    "change_id": commit.change_id,
+                    "description": commit.description,
+                    "conflicted": false,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "proposal": self.summary(proposal),
+            "body": proposal.body,
+            "commits": commits,
+            "groups": self.groups(proposal),
+        })
+    }
+
+    /// `POST …/-/proposals`.
+    fn create_proposal(&mut self, request: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let number = self.rest.len() as u64 + 1;
+        let source = &request["source"];
+        let (anonymous, source_ref) = if let Some(anonymous) = source.get("anonymous") {
+            let head = hex::decode(anonymous["head_commit_id"].as_str().unwrap()).unwrap();
+            assert!(!anonymous["packs"].as_array().unwrap().is_empty());
+            if !self.has_commit(&head) {
+                return Err("unknown_commit".to_owned());
+            }
+            let name = format!("pr-{number}");
+            self.proposals.insert(name.clone(), head);
+            self.op_seq += 1;
+            (true, name)
+        } else {
+            let bookmark = source["bookmark"].as_str().unwrap().to_owned();
+            if !self.bookmarks.contains_key(&bookmark) {
+                return Err("bookmark_not_found".to_owned());
+            }
+            (false, bookmark)
+        };
+        let draft = request["draft"].as_bool().unwrap();
+        self.rest.push(MockProposal {
+            number,
+            title: request["title"].as_str().unwrap().to_owned(),
+            body: request["body"].as_str().unwrap().to_owned(),
+            state: if draft { "draft" } else { "open" }.to_owned(),
+            anonymous,
+            source_ref,
+            to_bookmark: request["to_bookmark"].as_str().unwrap_or("main").to_owned(),
+            cuts: request["cuts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|cut| cut.as_str().unwrap().to_owned())
+                .collect(),
+            revisions: vec![],
+        });
+        self.index_revisions();
+        Ok(self.detail(&self.rest[number as usize - 1]))
+    }
+
+    /// The REST API under `/api/v1/projects/{PROJECT}/-/`.
+    fn rest(
+        &mut self,
+        method: &str,
+        resource: &str,
+        query: &str,
+        body: &[u8],
+    ) -> (&'static str, serde_json::Value) {
+        self.index_revisions();
+        let not_found = || {
+            (
+                "404 Not Found",
+                serde_json::json!({"code": "proposal_not_found", "message": "no such proposal"}),
+            )
+        };
+        let segments: Vec<&str> = resource.split('/').collect();
+        let find = |n: &str| n.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+        match (method, segments.as_slice()) {
+            ("GET", ["proposals"]) => {
+                let params: Vec<(&str, &str)> = query
+                    .split('&')
+                    .filter_map(|pair| pair.split_once('='))
+                    .collect();
+                let param = |name: &str| {
+                    params
+                        .iter()
+                        .find(|(key, _)| *key == name)
+                        .map(|(_, value)| value.replace("%40", "@"))
+                };
+                let proposals: Vec<_> = self
+                    .rest
+                    .iter()
+                    .rev()
+                    .filter(|p| param("state").is_none_or(|state| p.state == state))
+                    .filter(|p| param("source_ref").is_none_or(|r| p.source_ref == r))
+                    .filter(|_| param("author").is_none_or(|a| a == "@me" || a == "alice"))
+                    .map(|p| self.summary(p))
+                    .collect();
+                ("200 OK", serde_json::json!({"proposals": proposals, "more": false}))
+            }
+            ("POST", ["proposals"]) => {
+                match self.create_proposal(&serde_json::from_slice(body).unwrap()) {
+                    Ok(detail) => ("201 Created", detail),
+                    Err(code) => (
+                        "409 Conflict",
+                        serde_json::json!({"code": code, "message": "create failed"}),
+                    ),
+                }
+            }
+            ("GET", ["proposals", n]) => match find(n).and_then(|i| self.rest.get(i)) {
+                Some(proposal) => ("200 OK", self.detail(proposal)),
+                None => not_found(),
+            },
+            ("PATCH", ["proposals", n]) => {
+                let Some(index) = find(n).filter(|i| *i < self.rest.len()) else {
+                    return not_found();
+                };
+                let patch: serde_json::Value = serde_json::from_slice(body).unwrap();
+                let proposal = &mut self.rest[index];
+                if let Some(title) = patch["title"].as_str() {
+                    proposal.title = title.to_owned();
+                }
+                if let Some(body) = patch["body"].as_str() {
+                    proposal.body = body.to_owned();
+                }
+                if let Some(state) = patch["state"].as_str() {
+                    proposal.state = state.to_owned();
+                }
+                ("200 OK", self.detail(&self.rest[index]))
+            }
+            ("PUT", ["proposals", n, "cuts", change_id]) => {
+                let Some(index) = find(n).filter(|i| *i < self.rest.len()) else {
+                    return not_found();
+                };
+                self.rest[index].cuts.push((*change_id).to_owned());
+                ("200 OK", self.detail(&self.rest[index]))
+            }
+            _ => (
+                "404 Not Found",
+                serde_json::json!({"code": "not_found", "message": "no such resource"}),
+            ),
         }
     }
 
@@ -363,6 +638,14 @@ impl MockServer {
         state.proposals.remove(name).unwrap();
         state.op_seq += 1;
     }
+
+    fn rest_proposal(&self, number: u64) -> MockProposal {
+        self.state.lock().unwrap().rest[number as usize - 1].clone()
+    }
+
+    fn writes(&self) -> Vec<String> {
+        self.state.lock().unwrap().writes.clone()
+    }
 }
 
 fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
@@ -382,7 +665,7 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
     let mut lines = head.lines();
     let mut request_line = lines.next()?.split_whitespace();
     let method = request_line.next()?.to_owned();
-    let path = request_line.next()?.split('?').next()?.to_owned();
+    let path = request_line.next()?.to_owned();
     let length = lines
         .filter_map(|line| line.split_once(':'))
         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
@@ -402,7 +685,7 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
 fn handle(
     state: &Mutex<ServerState>,
     method: &str,
-    path: &str,
+    target: &str,
     body: &[u8],
 ) -> (&'static str, &'static str, Vec<u8>) {
     const PROTOBUF: &str = "application/x-protobuf";
@@ -417,8 +700,17 @@ fn handle(
             hex::decode("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap(),
         ),
     };
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let project_prefix = format!("/api/shelter/v1/projects/{PROJECT}");
+    let rest_prefix = format!("/api/v1/projects/{PROJECT}/-/");
     let mut state = state.lock().unwrap();
+    if method != "GET" && !path.ends_with("/-/has") && !path.ends_with("/-/fetch") {
+        state.writes.push(format!("{method} {path}"));
+    }
+    if let Some(resource) = path.strip_prefix(&rest_prefix) {
+        let (status, json) = state.rest(method, resource, query, body);
+        return (status, "application/json", serde_json::to_vec(&json).unwrap());
+    }
     match (method, path) {
         ("GET", "/api/shelter/v1/info") => ok(pb::ServerInfo {
             server_version: "mock/0.1".into(),
@@ -550,7 +842,6 @@ fn tracked_proposal_lifecycle() {
             "describe",
             "-r",
             "pr-1@origin",
-            "--ignore-immutable",
             "-m",
             "feature v2",
         ],
@@ -666,7 +957,6 @@ fn deleted_proposal_moves_local_descendants() {
             "describe",
             "-r",
             "pr-1@origin",
-            "--ignore-immutable",
             "-m",
             "feature 1 (merged)",
         ],
@@ -699,4 +989,232 @@ fn deleted_proposal_moves_local_descendants() {
         shl.show(&alice, "description(substring:\"feature 2\")", "commit_id"),
         ""
     );
+}
+
+/// Alice's repository with `main` published and `@` a new empty change on
+/// it.
+fn published_repo(shl: &Shl, tmp: &TempDir, url: &str) -> PathBuf {
+    shl.ok(tmp.path(), &["init", "alice"]);
+    let alice = tmp.path().join("alice");
+    shl.ok(&alice, &["remote", "add", "origin", url]);
+    std::fs::write(alice.join("base.txt"), "base\n").unwrap();
+    shl.ok(&alice, &["describe", "-m", "base"]);
+    shl.ok(&alice, &["bookmark", "create", "main", "-r", "@"]);
+    shl.ok(&alice, &["push", "-b", "main"]);
+    alice
+}
+
+/// `shl pr` opens an anonymous proposal for a fresh stack and tracks it,
+/// updates it after a rewrite (rule 1) and an extension (rule 2), opens
+/// another with `--new`, and refuses an ambiguous stack (rule 4).
+#[test]
+fn smart_create_and_update() {
+    let server = MockServer::start();
+    let tmp = TempDir::new("smart");
+    let shl = Shl::new(&tmp);
+    let alice = published_repo(&shl, &tmp, &server.project_url());
+
+    // Rule 3: a fresh stack opens an anonymous proposal, titled after its
+    // change, and tracks it.
+    shl.ok(&alice, &["describe", "-m", "feature one\n\nWhy it matters."]);
+    std::fs::write(alice.join("one.txt"), "one\n").unwrap();
+    let (stdout, stderr) = shl.ok(&alice, &["pr", "--web"]);
+    assert!(
+        stderr.contains("Created proposal #1: feature one (tracked as pr-1@origin)."),
+        "{stderr}"
+    );
+    assert_eq!(stdout, format!("{}/-/proposals/1\n", server.project_url()));
+    let proposal = server.rest_proposal(1);
+    assert!(proposal.anonymous);
+    assert_eq!(proposal.title, "feature one");
+    assert_eq!(proposal.body, "Why it matters.");
+    let head = shl.show(&alice, "@", "commit_id");
+    assert_eq!(server.proposal("pr-1").unwrap(), head);
+    assert_eq!(shl.show(&alice, "pr-1@origin", "commit_id"), head);
+    assert!(tracking_file(&alice).unwrap().contains(&head));
+    assert_eq!(
+        server.state.lock().unwrap().bookmarks.keys().collect::<Vec<_>>(),
+        ["main"]
+    );
+
+    // Rule 1: the proposal's commit stays mutable; amending it updates #1.
+    std::fs::write(alice.join("one.txt"), "one, amended\n").unwrap();
+    let (_, stderr) = shl.ok(&alice, &["pr"]);
+    assert!(
+        stderr.contains("Updated proposal #1: feature one (revision 2)."),
+        "{stderr}"
+    );
+    let amended = shl.show(&alice, "@", "commit_id");
+    assert_ne!(amended, head);
+    assert_eq!(server.proposal("pr-1").unwrap(), amended);
+
+    // Rule 2: a child extends #1.
+    shl.ok(&alice, &["new", "-m", "feature two"]);
+    std::fs::write(alice.join("two.txt"), "two\n").unwrap();
+    let (_, stderr) = shl.ok(&alice, &["pr"]);
+    assert!(
+        stderr.contains("Updated proposal #1: feature one (revision 3)."),
+        "{stderr}"
+    );
+    let two = shl.show(&alice, "@", "commit_id");
+    assert_eq!(server.proposal("pr-1").unwrap(), two);
+
+    // An empty `@` proposes `@-`, which is up to date.
+    shl.ok(&alice, &["new"]);
+    let (_, stderr) = shl.ok(&alice, &["pr"]);
+    assert!(stderr.contains("Nothing changed."), "{stderr}");
+
+    // `view` finds the proposal of `@`'s stack; `list` filters.
+    let (stdout, _) = shl.ok(&alice, &["pr", "view"]);
+    assert!(
+        stdout.starts_with(
+            "#1 feature one\nopen · alice wants to merge pr-1 into main · revision 3\n"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\n    Why it matters.\n"), "{stdout}");
+    assert!(stdout.contains(" feature two\n"), "{stdout}");
+    assert!(stdout.contains("  1. open   2 changes"), "{stdout}");
+    let (stdout, _) = shl.ok(&alice, &["pr", "view", "1", "--web"]);
+    assert_eq!(stdout, format!("{}/-/proposals/1\n", server.project_url()));
+    let (stdout, _) = shl.ok(&alice, &["pr", "list", "--mine"]);
+    assert_eq!(stdout, "#1     open    feature one  (pr-1 → main, by alice)\n");
+    let (stdout, stderr) = shl.ok(&alice, &["pr", "list", "--state", "merged"]);
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("No proposals."), "{stderr}");
+
+    // `--new` opens another proposal although the stack contains #1.
+    shl.ok(&alice, &["describe", "-m", "feature three"]);
+    std::fs::write(alice.join("three.txt"), "three\n").unwrap();
+    let (_, stderr) = shl.ok(&alice, &["pr", "--new", "-t", "Third"]);
+    assert!(stderr.contains("Created proposal #2: Third"), "{stderr}");
+    let three = shl.show(&alice, "@", "commit_id");
+    assert_eq!(server.proposal("pr-2").unwrap(), three);
+    assert_eq!(server.proposal("pr-1").unwrap(), two);
+    assert_eq!(server.rest_proposal(2).body, "");
+
+    // Rule 4: two tracked proposals in the stack are ambiguous; a number
+    // picks one.
+    shl.ok(&alice, &["new", "-m", "feature four"]);
+    std::fs::write(alice.join("four.txt"), "four\n").unwrap();
+    let stderr = shl.fails(&alice, &["pr"]);
+    assert!(
+        stderr.contains("Several tracked proposals are in the stack"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("#1, #2"), "{stderr}");
+    assert_eq!(server.proposal("pr-2").unwrap(), three);
+    let (_, stderr) = shl.ok(&alice, &["pr", "2"]);
+    assert!(
+        stderr.contains("Updated proposal #2: Third (revision 2)."),
+        "{stderr}"
+    );
+    assert_eq!(
+        server.proposal("pr-2").unwrap(),
+        shl.show(&alice, "@", "commit_id")
+    );
+
+    // A stack without a title source needs `-t`.
+    shl.ok(&alice, &["new", "main"]);
+    std::fs::write(alice.join("untitled.txt"), "x\n").unwrap();
+    let stderr = shl.fails(&alice, &["pr"]);
+    assert!(stderr.contains("no description to use as the title"), "{stderr}");
+}
+
+/// Dry runs send nothing; `-b` pushes the bookmark and opens a proposal for
+/// it, and proposing it again after moving it pushes to the same proposal.
+#[test]
+fn bookmark_proposal_and_dry_run() {
+    let server = MockServer::start();
+    let tmp = TempDir::new("bookmark");
+    let shl = Shl::new(&tmp);
+    let alice = published_repo(&shl, &tmp, &server.project_url());
+    shl.ok(&alice, &["describe", "-m", "feature"]);
+    std::fs::write(alice.join("feature.txt"), "feature\n").unwrap();
+    shl.ok(&alice, &["bookmark", "create", "feat", "-r", "@"]);
+
+    let writes = server.writes();
+    let (_, stderr) = shl.ok(&alice, &["pr", "--dry-run"]);
+    assert!(
+        stderr.contains("Would create proposal \"feature\" (1 changes into main)."),
+        "{stderr}"
+    );
+    let (_, stderr) = shl.ok(&alice, &["pr", "-b", "feat", "--dry-run"]);
+    assert!(
+        stderr.contains("Would create proposal \"feature\" (1 changes of bookmark feat into main)."),
+        "{stderr}"
+    );
+    assert_eq!(server.writes(), writes);
+    assert_eq!(tracking_file(&alice), None);
+    assert!(server.state.lock().unwrap().rest.is_empty());
+
+    let (_, stderr) = shl.ok(&alice, &["pr", "-b", "feat", "-t", "Feature"]);
+    assert!(
+        stderr.contains("Created proposal #1: Feature (bookmark feat)."),
+        "{stderr}"
+    );
+    let head = shl.show(&alice, "feat", "commit_id");
+    assert_eq!(
+        hex::encode(&server.state.lock().unwrap().bookmarks["feat"]),
+        head
+    );
+    let proposal = server.rest_proposal(1);
+    assert!(!proposal.anonymous);
+    assert_eq!(proposal.source_ref, "feat");
+    assert_eq!(tracking_file(&alice), None);
+    assert!(server.state.lock().unwrap().proposals.is_empty());
+
+    shl.ok(&alice, &["new", "-m", "more"]);
+    std::fs::write(alice.join("more.txt"), "more\n").unwrap();
+    shl.ok(&alice, &["bookmark", "set", "feat", "-r", "@"]);
+    let (_, stderr) = shl.ok(&alice, &["pr", "-b", "feat"]);
+    assert!(stderr.contains("Bookmark feat is proposal #1."), "{stderr}");
+    assert!(
+        stderr.contains("Updated proposal #1: Feature (revision 2)."),
+        "{stderr}"
+    );
+    assert_eq!(server.state.lock().unwrap().rest.len(), 1);
+    assert_eq!(
+        hex::encode(&server.state.lock().unwrap().bookmarks["feat"]),
+        shl.show(&alice, "feat", "commit_id")
+    );
+}
+
+/// `checkout` fetches and tracks an untracked proposal and starts a change on
+/// a merge group's tip or the head; tracked proposal commits are mutable,
+/// `trunk()` is not.
+#[test]
+fn checkout_groups() {
+    let server = MockServer::start();
+    let tmp = TempDir::new("checkout");
+    let shl = Shl::new(&tmp);
+    let url = server.project_url();
+    let alice = published_repo(&shl, &tmp, &url);
+    shl.ok(&alice, &["describe", "-m", "one"]);
+    std::fs::write(alice.join("one.txt"), "one\n").unwrap();
+    shl.ok(&alice, &["new", "-m", "two"]);
+    std::fs::write(alice.join("two.txt"), "two\n").unwrap();
+    let (_, stderr) = shl.ok(&alice, &["pr", "--cut", "@-"]);
+    assert!(stderr.contains("Created proposal #1: one"), "{stderr}");
+    let one = shl.show(&alice, "@-", "commit_id");
+    let two = shl.show(&alice, "@", "commit_id");
+    assert_eq!(
+        server.rest_proposal(1).cuts,
+        [shl.show(&alice, "@-", "change_id")]
+    );
+
+    shl.ok(tmp.path(), &["clone", &url, "bob"]);
+    let bob = tmp.path().join("bob");
+    let (_, stderr) = shl.ok(&bob, &["pr", "checkout", "1", "--group", "1"]);
+    assert!(stderr.contains("Tracking proposal #1 as pr-1@origin"), "{stderr}");
+    assert_eq!(shl.show(&bob, "@-", "commit_id"), one);
+    assert!(tracking_file(&bob).unwrap().contains("number = 1"));
+    shl.ok(&bob, &["pr", "checkout", "1"]);
+    assert_eq!(shl.show(&bob, "@-", "commit_id"), two);
+    let stderr = shl.fails(&bob, &["pr", "checkout", "1", "--group", "3"]);
+    assert!(stderr.contains("Proposal #1 has 2 merge groups"), "{stderr}");
+
+    shl.ok(&bob, &["describe", "-r", "pr-1@origin", "-m", "two, reworded"]);
+    let stderr = shl.fails(&bob, &["describe", "-r", "main", "-m", "nope"]);
+    assert!(stderr.contains("immutable"), "{stderr}");
 }

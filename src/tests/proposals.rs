@@ -245,7 +245,7 @@ impl Fixture {
         let state = &self.state;
         let response = match method {
             "GET" => rest::project_get(state, caller, &segments, &query).await,
-            "POST" => rest::project_post(state, caller, &segments, body).await,
+            "POST" => rest::project_post(state, caller, &segments, &query, body).await,
             "PATCH" => rest::project_patch(state, caller, &segments, body).await,
             "PUT" => rest::project_put(state, caller, &segments, body).await,
             "DELETE" => rest::project_delete(state, caller, &segments).await,
@@ -460,6 +460,20 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
     assert_eq!(numbers(&page), [1]);
     let (_, page) = f
         .rest_query(&f.bob, "GET", "proposals", &[("author", "bob")], None)
+        .await;
+    assert_eq!(numbers(&page), Vec::<i64>::new());
+    // `@me` names the caller.
+    let (_, by_name) = f
+        .rest_query(&f.bob, "GET", "proposals", &[("author", "alice")], None)
+        .await;
+    let (status, mine) = f
+        .rest_query(&f.alice, "GET", "proposals", &[("author", "@me")], None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{mine}");
+    assert_eq!(numbers(&mine), numbers(&by_name));
+    assert!(!numbers(&mine).is_empty());
+    let (_, page) = f
+        .rest_query(&f.bob, "GET", "proposals", &[("author", "@me")], None)
         .await;
     assert_eq!(numbers(&page), Vec::<i64>::new());
     let (status, body) = f.rest(&f.bob, "GET", "proposals/9", None).await;

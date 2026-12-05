@@ -5,31 +5,51 @@ use treat::ErrorCode;
 use treat::extract::Extract;
 
 use super::dto::{ProposalDetail, ProposalPage};
+use super::evolution;
+use super::evolution::{ProposalEvolution, ProposalInterdiff};
+use super::merge;
+use super::merge::{MergeRequest, MergeResult};
+use super::reviews;
+use super::reviews::{
+    ProposalReviewProgress, ProposalReviewView, ProposalTimelineItem, ReviewScope, SubmitReview,
+};
 use super::service;
 use super::service::{CreateProposal, ProposalFilter, ProposalPatch, ProposalSource};
 use crate::AppState;
 use crate::server::auth::SignedIn;
-use crate::server::enums::ProposalState;
+use crate::server::enums::{ProposalMergeStrategy, ProposalReviewState, ProposalState};
 use crate::server::error::ApiError;
 use crate::server::reads;
 
 /// The Treat error codes of the API error codes that only proposal calls return.
-const RPC_CODES: [(&str, ErrorCode); 16] = [
+const RPC_CODES: [(&str, ErrorCode); 28] = [
     ("bad_cut", ErrorCode::new("bad-cut")),
+    ("bad_groups", ErrorCode::new("bad-groups")),
+    ("bad_message", ErrorCode::new("bad-message")),
     ("bad_source", ErrorCode::new("bad-source")),
     ("bad_state", ErrorCode::new("bad-state")),
     ("bad_title", ErrorCode::new("bad-title")),
     ("bookmark_conflicted", ErrorCode::new("bookmark-conflicted")),
     ("bookmark_not_found", ErrorCode::new("bookmark-not-found")),
+    ("change_not_found", ErrorCode::new("change-not-found")),
     ("cut_not_found", ErrorCode::new("cut-not-found")),
     ("empty_proposal", ErrorCode::new("empty-proposal")),
+    ("empty_review", ErrorCode::new("empty-review")),
+    ("file_not_changed", ErrorCode::new("file-not-changed")),
+    ("group_not_found", ErrorCode::new("group-not-found")),
     ("issue_not_found", ErrorCode::new("issue-not-found")),
+    ("merge_conflict", ErrorCode::new("merge-conflict")),
     ("not_allowed", ErrorCode::new("not-allowed")),
+    ("not_mergeable", ErrorCode::new("not-mergeable")),
     ("proposal_closed", ErrorCode::new("proposal-closed")),
     ("proposal_exists", ErrorCode::new("proposal-exists")),
     ("proposal_merged", ErrorCode::new("proposal-merged")),
     ("proposal_not_found", ErrorCode::new("proposal-not-found")),
+    ("revision_not_found", ErrorCode::new("revision-not-found")),
+    ("signature_required", ErrorCode::new("signature-required")),
     ("source_missing", ErrorCode::new("source-missing")),
+    ("stack_unavailable", ErrorCode::new("stack-unavailable")),
+    ("stale_state", ErrorCode::new("stale-state")),
     ("target_missing", ErrorCode::new("target-missing")),
 ];
 
@@ -212,6 +232,209 @@ pub async fn remove_proposal_cut(
         let path = reads::project_path(&path)?;
         let number = self::number(number)?;
         service::remove_cut(state, signed_in.0.0.user(), &path, number, &change_id).await
+    }
+    .await
+    .map_err(rpc_error)
+}
+
+/// Submits a review of proposal `#number`: `approved`, `changes_requested`, or `commented`, of
+/// the unmerged group `group_id` or of the whole unmerged stack. It submits the caller's pending
+/// diff comments.
+#[treat::rpc(browser)]
+pub async fn submit_proposal_review(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i64,
+    review_state: ProposalReviewState,
+    body: Option<String>,
+    group_id: Option<String>,
+) -> treat::Result<ProposalReviewView> {
+    async {
+        let path = reads::project_path(&path)?;
+        let input = SubmitReview {
+            state: review_state,
+            body,
+            scope: group_id.map(|group_id| ReviewScope { group_id }),
+        };
+        let number = self::number(number)?;
+        reviews::submit(state, signed_in.0.0.user(), &path, number, input).await
+    }
+    .await
+    .map_err(rpc_error)
+}
+
+/// The reviews of proposal `#number`, oldest first.
+#[treat::rpc]
+pub async fn proposal_reviews(
+    state: &AppState,
+    _signed_in: Extract<SignedIn>,
+    path: String,
+    number: i64,
+) -> treat::Result<Vec<ProposalReviewView>> {
+    async {
+        let path = reads::project_path(&path)?;
+        reviews::list(state, &path, self::number(number)?).await
+    }
+    .await
+    .map_err(rpc_error)
+}
+
+/// The caller's files viewed and changes reviewed on proposal `#number` that are still valid.
+#[treat::rpc]
+pub async fn proposal_review_progress(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i64,
+) -> treat::Result<ProposalReviewProgress> {
+    async {
+        let path = reads::project_path(&path)?;
+        reviews::progress(state, signed_in.0.0.user(), &path, self::number(number)?).await
+    }
+    .await
+    .map_err(rpc_error)
+}
+
+/// Marks the file `file_path` of proposal `#number` viewed at its current content, or clears
+/// the mark.
+#[treat::rpc(browser)]
+pub async fn set_proposal_file_viewed(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i64,
+    file_path: String,
+    viewed: bool,
+) -> treat::Result<ProposalReviewProgress> {
+    async {
+        let path = reads::project_path(&path)?;
+        let number = self::number(number)?;
+        let caller = signed_in.0.0.user();
+        reviews::set_file_viewed(state, caller, &path, number, &file_path, viewed).await
+    }
+    .await
+    .map_err(rpc_error)
+}
+
+/// Marks the change `change_id` of proposal `#number` reviewed at its current commit, or clears
+/// the mark.
+#[treat::rpc(browser)]
+pub async fn set_proposal_change_reviewed(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i64,
+    change_id: String,
+    reviewed: bool,
+) -> treat::Result<ProposalReviewProgress> {
+    async {
+        let path = reads::project_path(&path)?;
+        let number = self::number(number)?;
+        let caller = signed_in.0.0.user();
+        reviews::set_change_reviewed(state, caller, &path, number, &change_id, reviewed).await
+    }
+    .await
+    .map_err(rpc_error)
+}
+
+/// The activity timeline of proposal `#number`: comments, reviews, events, and revisions,
+/// oldest first.
+#[treat::rpc]
+pub async fn proposal_timeline(
+    state: &AppState,
+    _signed_in: Extract<SignedIn>,
+    path: String,
+    number: i64,
+) -> treat::Result<Vec<ProposalTimelineItem>> {
+    async {
+        let path = reads::project_path(&path)?;
+        reviews::timeline(state, &path, self::number(number)?).await
+    }
+    .await
+    .map_err(rpc_error)
+}
+
+/// The Evolution matrix of proposal `#number`: each change across the revisions.
+#[treat::rpc]
+pub async fn proposal_evolution(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i64,
+) -> treat::Result<ProposalEvolution> {
+    async {
+        let path = reads::project_path(&path)?;
+        evolution::evolution(state, signed_in.0.0.user(), &path, self::number(number)?).await
+    }
+    .await
+    .map_err(rpc_error)
+}
+
+/// The interdiff of proposal `#number` from revision `from` (default: the one before `to`) to
+/// revision `to` (default: the latest).
+#[treat::rpc]
+pub async fn proposal_interdiff(
+    state: &AppState,
+    _signed_in: Extract<SignedIn>,
+    path: String,
+    number: i64,
+    from: Option<i64>,
+    to: Option<i64>,
+    hide_rebase_only: bool,
+) -> treat::Result<ProposalInterdiff> {
+    async {
+        let path = reads::project_path(&path)?;
+        let number = self::number(number)?;
+        let version = |version: i64| {
+            i32::try_from(version).map_err(|_| {
+                ApiError::not_found("revision_not_found", format!("no revision {version}"))
+            })
+        };
+        let from = from.map(version).transpose()?;
+        let to = to.map(version).transpose()?;
+        evolution::interdiff(state, &path, number, from, to, hide_rebase_only).await
+    }
+    .await
+    .map_err(rpc_error)
+}
+
+/// Merges the next `groups` (default 1) groups of proposal `#number` into its target bookmark with
+/// `strategy` (default `rebase`), auto-rebasing the rest of the stack; with `dry_run`, only plans
+/// it. `message` describes a squashed single group; `delete_bookmark` deletes a bookmark
+/// proposal's source after its final group; `close_issues` (default true) closes the linked
+/// issues then.
+#[treat::rpc(browser)]
+pub async fn merge_proposal(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i64,
+    groups: Option<i64>,
+    strategy: Option<ProposalMergeStrategy>,
+    message: Option<String>,
+    delete_bookmark: Option<bool>,
+    close_issues: Option<bool>,
+    dry_run: bool,
+) -> treat::Result<MergeResult> {
+    async {
+        let path = reads::project_path(&path)?;
+        let number = self::number(number)?;
+        let groups = groups
+            .map(|groups| {
+                u32::try_from(groups).map_err(|_| {
+                    ApiError::bad_request("bad_groups", format!("{groups} is not a group count"))
+                })
+            })
+            .transpose()?;
+        let request = MergeRequest {
+            groups,
+            strategy,
+            message,
+            delete_bookmark: delete_bookmark.unwrap_or(false),
+            close_issues,
+        };
+        merge::merge(state, signed_in.0.0.user(), &path, number, request, dry_run).await
     }
     .await
     .map_err(rpc_error)

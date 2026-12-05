@@ -14,7 +14,10 @@ mod git_http;
 mod prune;
 mod projects;
 mod proposals;
+mod proposals_merge;
+mod proposals_reviews;
 mod proposals_stack;
+mod proposals_threads;
 mod reads;
 
 use std::path::PathBuf;
@@ -209,7 +212,12 @@ async fn rest_write(state: AppState, rest: String, request: Request, write: Rest
     };
     let segments: Vec<String> = rest.split('/').map(str::to_owned).collect();
     match write {
-        RestWrite::Post => rest::project_post(&state, &caller, &segments, body).await,
+        RestWrite::Post => {
+            let query = Query::<QueryPairs>::try_from_uri(&parts.uri)
+                .map(|Query(query)| query)
+                .unwrap_or_default();
+            rest::project_post(&state, &caller, &segments, &query, body).await
+        }
         RestWrite::Patch => rest::project_patch(&state, &caller, &segments, body).await,
         RestWrite::Delete => rest::project_delete(&state, &caller, &segments).await,
     }

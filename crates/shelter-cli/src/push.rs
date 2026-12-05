@@ -398,7 +398,6 @@ pub async fn push_refs(
 /// included), or `None` for a dry run. The uploads stay in the pending file
 /// until a push publishes them or the caller clears it
 /// (`PendingPacks::clear`) after the server published them.
-#[expect(dead_code, reason = "called by `shl pr` create")]
 pub async fn upload_head(
     ui: &Ui,
     repo: &dyn Repo,

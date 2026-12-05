@@ -39,6 +39,7 @@ use jj_lib::merged_tree::MergedTree;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::rewrite::merge_commit_trees;
+use jj_lib::rewrite::rebase_to_dest_parent;
 use jj_lib::store::Store;
 
 use crate::server::error::ApiError;
@@ -164,6 +165,28 @@ impl Snapshot {
                 let from = store.get_commit_async(&from).await.map_err(backend_err)?;
                 let to = store.get_commit_async(&to).await.map_err(backend_err)?;
                 diff_trees(store, &from.tree(), &to.tree(), limits).await
+            })
+        })
+        .await
+    }
+
+    /// The interdiff of two commits of one change, as `jj interdiff --from --to` shows it: from
+    /// the tree of `from` rebased onto the parents of `to` (jj's `rebase_to_dest_parent`) to the
+    /// tree of `to`. It is empty when `to` only rebased `from`.
+    pub async fn interdiff(&self, from: &CommitId, to: &CommitId) -> ApiResult<TreeDiff> {
+        let repo = self.repo.repo.clone();
+        let (from, to) = (from.clone(), to.clone());
+        let limits = self.project.limits().clone();
+        job::run(&self.project, Some(limits.revset_timeout), move || {
+            let limits = DiffLimits::new(&limits);
+            futures::executor::block_on(async {
+                let store = repo.store();
+                let from = store.get_commit_async(&from).await.map_err(backend_err)?;
+                let to = store.get_commit_async(&to).await.map_err(backend_err)?;
+                let rebased = rebase_to_dest_parent(repo.as_ref(), &[from], &to)
+                    .await
+                    .map_err(backend_err)?;
+                diff_trees(store, &rebased, &to.tree(), limits).await
             })
         })
         .await

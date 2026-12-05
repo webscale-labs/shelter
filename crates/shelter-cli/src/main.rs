@@ -46,6 +46,8 @@ use jj_lib::git::GitImportOptions;
 use jj_lib::git::GitSettings;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
+use jj_lib::config::ConfigLayer;
+use jj_lib::config::ConfigSource;
 use jj_lib::workspace::Workspace;
 
 use crate::remotes::RemoteEntry;
@@ -292,11 +294,24 @@ fn load_remote(
     Ok((name, entry))
 }
 
+/// Defaults `shl` adds to jj's: tracked proposal refs (`pr-N@<remote>`) are
+/// untracked remote bookmarks, which jj's `builtin_immutable_heads()` makes
+/// immutable, so authors couldn't amend their own proposals. They are left
+/// out; every other default is jj's own. User, repo, and workspace config
+/// still override it (including `immutable_heads()` itself).
+const DEFAULT_CONFIG: &str = r#"
+[revset-aliases]
+'builtin_immutable_heads()' = 'trunk() | tags() | untracked_remote_bookmarks(~regex:"^pr-[1-9][0-9]*$")'
+"#;
+
 fn main() -> std::process::ExitCode {
+    let defaults = ConfigLayer::parse(ConfigSource::Default, DEFAULT_CONFIG)
+        .expect("the built-in default config is valid");
     CliRunner::init()
         .name("shl")
         .about("jj with commands for hosting projects on Shelter")
         .version(&format!("{} (jj {JJ_VERSION})", env!("CARGO_PKG_VERSION")))
+        .add_extra_config(defaults)
         .add_subcommand(run_shelter_command)
         .run()
         .into()

@@ -588,7 +588,7 @@ pub struct DiffView {
     pub deletions: i64,
 }
 
-fn diff_view(
+pub(crate) fn diff_view(
     op_seq: u64,
     from: Option<CommitSummary>,
     commit: CommitSummary,

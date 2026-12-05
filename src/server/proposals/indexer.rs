@@ -10,6 +10,11 @@
 //!   trigger ([`revision_trigger`]), and the actor (the caller of the protocol push that wrote the
 //!   operation, when the caller of [`index_project`] names it; else none). Operations older than
 //!   the proposal are skipped, and a head equal to the latest revision's records nothing.
+//! - An operation of a server merge ([`super::merge`]) records the merged proposal's revision as
+//!   `group_merged`; the merge finalizes before it indexes, so the operation is known by the
+//!   `merged_op_seq` of the groups it landed. It records one also when it left the source ref
+//!   alone but moved the base (a fast-forwarded partial merge). A final merge leaves the proposal
+//!   merged, which the indexer no longer follows, so a source bookmark it deleted closes nothing.
 //! - A revision after the first reconciles the proposal's cut points against the previous
 //!   revision's stack ([`stack::reconcile`]): each broken cut moves or is dropped, with a
 //!   `cut_reconciled` event. A stack that cannot be loaded (pruned commits, too large) is logged
@@ -26,8 +31,11 @@
 //!
 //! [`reconcile`] runs at startup: it deletes anonymous proposals whose create crashed between the
 //! database rows and the `pr-N` publish (no revision, `pr-N` absent), then indexes each project.
+//!
+//! Every run first finishes or drops the merge intents (`proposals.pending_merge`) that a crash
+//! left behind ([`merge::recover`]), so a merge's operation never indexes as a plain push.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -43,6 +51,7 @@ use serde_json::json;
 use shelter_proto::ids::to_hex;
 use shelter_proto::pb;
 
+use super::merge;
 use super::rows;
 use super::rows::Row;
 use super::rows::db_err;
@@ -91,6 +100,7 @@ pub(super) async fn index_locked(
     actor: Option<&(u64, UserId)>,
 ) -> ApiResult<()> {
     project.refresh().await?;
+    merge::recover(state, project, project_id).await?;
     let current = project.current_op();
     let Some(row) = project::Entity::find_by_id(project_id.clone())
         .one(&state.db)
@@ -108,6 +118,7 @@ pub(super) async fn index_locked(
         active,
         latest: HashMap::new(),
         snapshot: None,
+        merges: HashMap::new(),
     };
     for seq in cursor.saturating_add(1)..=current.seq {
         if run.active.is_empty() {
@@ -131,6 +142,22 @@ pub(super) async fn index_locked(
                 steps.push(step);
             }
         }
+        // A merge that left the source ref alone still records the revision of its new base.
+        for row in run.active.clone() {
+            if steps
+                .iter()
+                .any(|step| step.proposal_id() == &row.proposal.id)
+                || !run.merged_at(&row.proposal.id, seq).await?
+            {
+                continue;
+            }
+            let source = &row.proposal.source_ref;
+            if let Some(target) = rows::view_target(&view, rows::source_kind(&row.proposal), source)
+                && let Some(step) = run.plan_revision(&row.proposal, seq, &view, target).await?
+            {
+                steps.push(step);
+            }
+        }
         if !steps.is_empty() {
             run.write(project_id, seq, steps).await?;
         }
@@ -148,12 +175,14 @@ pub(super) async fn index_locked(
     Ok(())
 }
 
-/// The trigger of a new revision: `opened` for a proposal's first, else `pushed`. The one place
-/// P5 extends: an operation matching a `proposals.pending_merge` intent records `auto_rebased` or
-/// `group_merged` instead.
-fn revision_trigger(first: bool) -> ProposalRevisionTrigger {
+/// The trigger of a new revision: `opened` for a proposal's first, `group_merged` for one that
+/// an operation of a server merge of the proposal records (that operation lands groups and
+/// rebases the rest of the stack at once), else `pushed`.
+fn revision_trigger(first: bool, merged: bool) -> ProposalRevisionTrigger {
     if first {
         ProposalRevisionTrigger::Opened
+    } else if merged {
+        ProposalRevisionTrigger::GroupMerged
     } else {
         ProposalRevisionTrigger::Pushed
     }
@@ -200,6 +229,14 @@ enum Step {
     },
 }
 
+impl Step {
+    fn proposal_id(&self) -> &ProposalId {
+        match self {
+            Self::Record { proposal_id, .. } | Self::Close { proposal_id, .. } => proposal_id,
+        }
+    }
+}
+
 /// One run of the indexer over a project.
 struct Run<'a> {
     state: &'a AppState,
@@ -212,6 +249,8 @@ struct Run<'a> {
     /// The current snapshot, opened on first use: stacks of past revisions are read by commit ID,
     /// as hidden commits.
     snapshot: Option<Snapshot>,
+    /// The operations that merged groups of each proposal, loaded on first use.
+    merges: HashMap<ProposalId, HashSet<u64>>,
 }
 
 impl Run<'_> {
@@ -219,6 +258,20 @@ impl Run<'_> {
         self.actor
             .filter(|(at, _)| *at == seq)
             .map(|(_, user)| user.clone())
+    }
+
+    /// Whether operation `seq` merged groups of the proposal.
+    async fn merged_at(&mut self, proposal_id: &ProposalId, seq: u64) -> ApiResult<bool> {
+        if !self.merges.contains_key(proposal_id) {
+            let ops = rows::groups(&self.state.db, proposal_id)
+                .await
+                .map_err(db_err)?
+                .into_iter()
+                .filter_map(|group| u64::try_from(group.merged_op_seq?).ok())
+                .collect();
+            self.merges.insert(proposal_id.clone(), ops);
+        }
+        Ok(self.merges[proposal_id].contains(&seq))
     }
 
     /// The step of a change in operation `op`, if it is a proposal's source ref.
@@ -270,7 +323,7 @@ impl Run<'_> {
     }
 
     /// The revision of `proposal` whose source ref is at `target` in operation `seq`, if its head
-    /// is new.
+    /// is new, or the operation merged groups of it and moved its base.
     async fn plan_revision(
         &mut self,
         proposal: &proposal::Model,
@@ -289,7 +342,8 @@ impl Run<'_> {
         };
         let head = to_hex(head);
         let previous = self.latest(&proposal.id).await?;
-        if previous.as_ref().is_some_and(|latest| latest.head == head) {
+        let merged = self.merged_at(&proposal.id, seq).await?;
+        if !merged && previous.as_ref().is_some_and(|latest| latest.head == head) {
             return Ok(None);
         }
         let base = match rows::view_target(view, pb::RefKind::Bookmark, &proposal.to_bookmark)
@@ -309,6 +363,12 @@ impl Run<'_> {
                 }
             },
         };
+        if previous
+            .as_ref()
+            .is_some_and(|latest| latest.head == head && latest.base == base)
+        {
+            return Ok(None);
+        }
         let latest = Latest {
             version: previous.as_ref().map_or(1, |latest| latest.version + 1),
             head,
@@ -322,7 +382,7 @@ impl Run<'_> {
             op_seq: Set(i64::try_from(seq).unwrap_or(i64::MAX)),
             head_commit_id: Set(latest.head.clone()),
             base_commit_id: Set(latest.base.clone()),
-            trigger: Set(revision_trigger(previous.is_none())),
+            trigger: Set(revision_trigger(previous.is_none(), merged)),
             actor_id: Set(actor.clone()),
             created_at: Set(Utc::now()),
         };

@@ -155,6 +155,16 @@ impl Session {
         objects.insert(key, payload);
         Ok(())
     }
+
+    /// Every object kept so far, as `(kind, id, payload)`; blobs are [`ObjectKind::File`]. A job
+    /// whose writes outlive it (a server merge) packs these before its session ends.
+    pub fn objects(&self) -> Vec<(ObjectKind, Bytes, Bytes)> {
+        self.objects
+            .lock()
+            .iter()
+            .map(|((kind, id), payload)| (*kind, id.clone(), payload.clone()))
+            .collect()
+    }
 }
 
 impl Drop for Session {

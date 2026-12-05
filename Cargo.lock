@@ -5837,6 +5837,7 @@ dependencies = [
  "prost",
  "reqwest",
  "serde",
+ "serde_json",
  "shelter-proto",
  "thiserror 2.0.21",
  "tokio",

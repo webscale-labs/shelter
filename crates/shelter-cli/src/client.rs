@@ -19,6 +19,8 @@ use shelter_proto::http::ERROR_CODE_HEADER;
 use shelter_proto::http::MAX_HAS_IDS;
 use shelter_proto::http::is_valid_project_path;
 use shelter_proto::http::project_api_url;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use shelter_proto::pb;
 
 use crate::credentials;
@@ -27,6 +29,8 @@ use crate::credentials::Credential;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest time a request may go without receiving any data.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Prefix of the JSON REST API, relative to the server root.
+const REST_PREFIX: &str = "/api/v1";
 
 /// An error response from the server.
 #[derive(Debug, thiserror::Error)]
@@ -64,16 +68,27 @@ async fn check(response: reqwest::Response) -> anyhow::Result<reqwest::Response>
         .get(ERROR_CODE_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let is_protobuf = response
+    let content_type = response
         .headers()
         .get(header::CONTENT_TYPE)
-        .is_some_and(|v| v.as_bytes() == CONTENT_TYPE_PROTOBUF.as_bytes());
+        .map(|v| v.as_bytes().to_owned())
+        .unwrap_or_default();
+    let is_protobuf = content_type == CONTENT_TYPE_PROTOBUF.as_bytes();
+    let is_json = content_type.starts_with(b"application/json");
     let body = response.bytes().await.unwrap_or_default();
-    let decoded = is_protobuf
-        .then(|| pb::Error::decode(body.clone()).ok())
-        .flatten();
+    let decoded = if is_protobuf {
+        pb::Error::decode(body.clone())
+            .ok()
+            .map(|error| (error.code, error.message))
+    } else if is_json {
+        serde_json::from_slice::<RestError>(&body)
+            .ok()
+            .map(|error| (error.code, error.message))
+    } else {
+        None
+    };
     let (code, message) = match decoded {
-        Some(error) => (error.code, error.message),
+        Some(decoded) => decoded,
         None => {
             let text = String::from_utf8_lossy(&body);
             let text = text.trim();
@@ -98,6 +113,13 @@ async fn check(response: reqwest::Response) -> anyhow::Result<reqwest::Response>
         message,
     }
     .into())
+}
+
+/// The body of a REST error.
+#[derive(serde::Deserialize)]
+struct RestError {
+    code: String,
+    message: String,
 }
 
 /// Returns whether `err` is a [`ServerError`] with the given code.
@@ -530,6 +552,91 @@ impl Client {
         };
         Ok(FetchBody { response })
     }
+
+    /// The URL of a REST resource of the project:
+    /// `{server}/api/v1/projects/{path}/-/{resource}`.
+    fn rest_url(&self, resource: &str, query: &[(&str, String)]) -> anyhow::Result<String> {
+        let mut url = Url::parse(&format!(
+            "{}{REST_PREFIX}/projects/{}/-/{resource}",
+            self.server, self.project_path
+        ))?;
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        Ok(url.into())
+    }
+
+    async fn rest<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&impl Serialize>,
+    ) -> anyhow::Result<T> {
+        let mut request = self
+            .request(method, url)
+            .header(header::ACCEPT, "application/json");
+        if let Some(body) = body {
+            request = request
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(serde_json::to_vec(body)?);
+        }
+        let response = self.send(request, url).await?;
+        let bytes = response
+            .bytes()
+            .await
+            .with_context(|| format!("failed to read the response from {url}"))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("malformed response from {url}"))
+    }
+
+    /// One page of the project's proposals, most recently updated first.
+    pub async fn proposals(&self, query: &ProposalQuery) -> anyhow::Result<ProposalPage> {
+        let mut pairs = vec![("offset", query.offset.to_string())];
+        if let Some(state) = &query.state {
+            pairs.push(("state", state.clone()));
+        }
+        if let Some(author) = &query.author {
+            pairs.push(("author", author.clone()));
+        }
+        if let Some(source_ref) = &query.source_ref {
+            pairs.push(("source_ref", source_ref.clone()));
+        }
+        let url = self.rest_url("proposals", &pairs)?;
+        self.rest(Method::GET, &url, None::<&()>).await
+    }
+
+    pub async fn proposal(&self, number: u64) -> anyhow::Result<ProposalDetail> {
+        let url = self.rest_url(&format!("proposals/{number}"), &[])?;
+        self.rest(Method::GET, &url, None::<&()>).await
+    }
+
+    pub async fn create_proposal(
+        &self,
+        request: &CreateProposal,
+    ) -> anyhow::Result<ProposalDetail> {
+        let url = self.rest_url("proposals", &[])?;
+        self.rest(Method::POST, &url, Some(request)).await
+    }
+
+    /// Edits the title, body, or state of proposal `#number`.
+    pub async fn patch_proposal(
+        &self,
+        number: u64,
+        patch: &ProposalPatch,
+    ) -> anyhow::Result<ProposalDetail> {
+        let url = self.rest_url(&format!("proposals/{number}"), &[])?;
+        self.rest(Method::PATCH, &url, Some(patch)).await
+    }
+
+    /// Adds a cut point at `change_id` (reverse hex) to proposal `#number`.
+    pub async fn set_proposal_cut(
+        &self,
+        number: u64,
+        change_id: &str,
+    ) -> anyhow::Result<ProposalDetail> {
+        let url = self.rest_url(&format!("proposals/{number}/cuts/{change_id}"), &[])?;
+        self.rest(Method::PUT, &url, Some(&serde_json::json!({})))
+            .await
+    }
 }
 
 async fn decode<T: Message + Default>(response: reqwest::Response, url: &str) -> anyhow::Result<T> {
@@ -538,6 +645,111 @@ async fn decode<T: Message + Default>(response: reqwest::Response, url: &str) ->
         .await
         .with_context(|| format!("failed to read the response from {url}"))?;
     T::decode(bytes).with_context(|| format!("malformed response from {url}"))
+}
+
+/// The query of a proposal list (`GET …/-/proposals`).
+#[derive(Clone, Debug, Default)]
+pub struct ProposalQuery {
+    /// `open`, `draft`, `merged`, or `closed`.
+    pub state: Option<String>,
+    /// A username, or `@me` for the caller.
+    pub author: Option<String>,
+    pub source_ref: Option<String>,
+    pub offset: u64,
+}
+
+/// The body of `POST …/-/proposals`.
+#[derive(Clone, Debug, Serialize)]
+pub struct CreateProposal {
+    pub title: String,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_bookmark: Option<String>,
+    pub draft: bool,
+    /// Change IDs (reverse hex) of the cut points.
+    pub cuts: Vec<String>,
+    pub source: ProposalSource,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalSource {
+    Bookmark(String),
+    Anonymous {
+        head_commit_id: String,
+        packs: Vec<String>,
+    },
+}
+
+/// The body of `PATCH …/-/proposals/{n}`; absent fields stay unchanged.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ProposalPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
+impl ProposalPatch {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none() && self.body.is_none() && self.state.is_none()
+    }
+}
+
+/// The fields of a proposal list entry (and a detail's head) the CLI uses.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ProposalSummary {
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    /// `bookmark` or `anonymous`.
+    pub source_kind: String,
+    pub source_ref: String,
+    pub to_bookmark: String,
+    pub author: String,
+    pub head_commit_id: Option<String>,
+    pub revision: Option<i64>,
+    pub group_count: i64,
+    pub merged_groups: i64,
+    pub next_group_mergeable: bool,
+    pub gate_error: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ProposalPage {
+    pub proposals: Vec<ProposalSummary>,
+    pub more: bool,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ProposalDetail {
+    pub proposal: ProposalSummary,
+    pub body: String,
+    pub commits: Vec<ProposalCommit>,
+    pub groups: Vec<ProposalGroup>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ProposalCommit {
+    pub commit_id: String,
+    /// Reverse hex.
+    pub change_id: String,
+    /// The first line of the description.
+    pub description: String,
+    pub conflicted: bool,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ProposalGroup {
+    pub title: Option<String>,
+    /// `open`, `draft`, or `merged`.
+    pub state: String,
+    pub change_ids: Vec<String>,
+    pub tip_commit_id: Option<String>,
+    pub approved_by: Vec<String>,
+    pub merged_head_commit_id: Option<String>,
 }
 
 fn not_found_error(url: &str, unsupported: Option<(String, Vec<u32>)>) -> anyhow::Error {
