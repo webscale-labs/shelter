@@ -1,9 +1,9 @@
 //! SeaORM database connection wrapper, schema synchronization, and shared query helpers.
 
-use sea_orm::sea_query::{Index, Table};
+use sea_orm::sea_query::Index;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    SqlxSqliteConnector, Statement, TransactionTrait,
+    SqlxSqliteConnector,
 };
 use treat::assets::sqlx::SqlitePool;
 
@@ -14,7 +14,6 @@ use crate::server::entities::{
     proposal_review, proposal_review_commit, proposal_revision, server_invite, thread_comment,
     thread_comment_revision, user, work_item, work_item_label,
 };
-use crate::server::enums::WorkItemKind;
 use crate::server::typeid::ProjectId;
 
 /// Wraps Shelter's existing SQLite pool (shared with Treat Assets and VCS storage) as a
@@ -24,10 +23,8 @@ pub fn connect_sqlite(pool: SqlitePool) -> DatabaseConnection {
 }
 
 /// Synchronizes all 26 Shelter SeaORM entities against `db` in topological order without touching
-/// `shelter_*` or `treat_assets_*` tables, after dropping the legacy proposal tables (see
-/// [`drop_legacy_proposals`]).
+/// `shelter_*` or `treat_assets_*` tables.
 pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    drop_legacy_proposals(db).await?;
     db.get_schema_builder()
         .register(user::Entity)
         .register(server_invite::Entity)
@@ -69,32 +66,6 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     )
     .await?;
     Ok(())
-}
-
-/// Drops the proposal tables of the first proposal schema (`proposals.from_bookmark`), which
-/// `sync` cannot migrate, together with the work items of their proposals (whose comments and
-/// label links cascade). Runs only while the legacy `from_bookmark` column exists; remove it once
-/// deployed databases have run it.
-async fn drop_legacy_proposals(db: &DatabaseConnection) -> Result<(), DbErr> {
-    let probe = Statement::from_string(
-        db.get_database_backend(),
-        "SELECT from_bookmark FROM proposals LIMIT 0",
-    );
-    if db.query_all_raw(probe).await.is_err() {
-        return Ok(());
-    }
-    let txn = db.begin().await?;
-    txn.execute(Table::drop().table(proposal_issue::Entity).if_exists())
-        .await?;
-    txn.execute(Table::drop().table(proposal_review::Entity).if_exists())
-        .await?;
-    txn.execute(Table::drop().table(proposal::Entity).if_exists())
-        .await?;
-    work_item::Entity::delete_many()
-        .filter(work_item::Column::Kind.eq(WorkItemKind::Proposal))
-        .exec(&txn)
-        .await?;
-    txn.commit().await
 }
 
 /// Allocates the next project-local `scoped_id` (`#1`, `#2`, ...) for `project_id`.

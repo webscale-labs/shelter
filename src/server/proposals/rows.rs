@@ -69,6 +69,23 @@ pub async fn active<C: ConnectionTrait>(db: &C, project_id: &ProjectId) -> Resul
     Ok(rows(found))
 }
 
+/// The proposals of a project that merged in an operation after `after`, oldest first.
+pub async fn merged_after<C: ConnectionTrait>(
+    db: &C,
+    project_id: &ProjectId,
+    after: i64,
+) -> Result<Vec<Row>, DbErr> {
+    let found = proposal::Entity::find()
+        .find_also_related(work_item::Entity)
+        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
+        .filter(proposal::Column::State.eq(ProposalState::Merged))
+        .filter(proposal::Column::LastOpSeq.gt(after))
+        .order_by_asc(work_item::Column::ScopedId)
+        .all(db)
+        .await?;
+    Ok(rows(found))
+}
+
 /// The proposal `#number` of a project.
 pub async fn by_number<C: ConnectionTrait>(
     db: &C,

@@ -524,6 +524,21 @@ async fn squash_merges_land_one_commit_with_the_merged_tree() {
     .await;
     f.create(json!({ "bookmark": "feature" }), vec![]).await;
     f.approve(1, &[(10, &a), (11, &b)]).await;
+    // Threads on lines of `a` and `b` follow them into the squash commit.
+    for (seed, commit, file) in [(10, &a, "x.txt"), (11, &b, "y.txt")] {
+        let body = json!({
+            "change_id": change(seed),
+            "commit_id": hex_of(commit),
+            "file_path": file,
+            "side": "new",
+            "line": 1,
+            "body": "Why?",
+        });
+        let (status, thread) = f
+            .rest(&f.dave, "POST", "proposals/1/threads", &[], Some(body))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{thread}");
+    }
 
     // A message needs the squash strategy.
     let (status, body) = f.merge(1, false, json!({ "message": "Feature" })).await;
@@ -558,6 +573,16 @@ async fn squash_merges_land_one_commit_with_the_merged_tree() {
     assert_eq!(detail["groups"][0]["merge_strategy"], "squash");
     assert_eq!(detail["groups"][0]["merged_head_commit_id"], squashed);
     assert_eq!(detail["groups"][0]["change_ids"], json!([change(10), change(11)]));
+    let (status, threads) = f
+        .rest(&f.dave, "GET", "proposals/1/threads", &[], None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{threads}");
+    let threads = threads["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 2);
+    for thread in threads {
+        assert_eq!(thread["outdated"], Value::Null, "{thread}");
+        assert_eq!(thread["position"], json!({ "commit_id": squashed, "line": 1 }));
+    }
 }
 
 #[tokio::test]

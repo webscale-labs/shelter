@@ -9,13 +9,14 @@
 //!   parents), at the line as given. The row keeps the change, `X`
 //!   (`original_commit_id`), `R` (`original_revision_version`), and the line.
 //! - **Position at revision `V`** (`V ≥ R`; threads younger than `V` are left out): the
-//!   anchor's commit in `V`'s stack (or, once its group landed, in the merged group's range);
+//!   anchor's commit in `V`'s stack (or, once its group landed, in the merged group's range; a
+//!   group squashed into one commit holds all its changes, so that commit stands for each);
 //!   the line maps from `X`'s text of the file on the thread's side to that commit's
 //!   ([`map_line`]). A line that was changed or removed makes the thread outdated (`rewritten`),
-//!   as does a change that left the stack (`anchor_lost`: abandoned or squashed) and a side too
-//!   large to read (`too_large`). An outdated thread names the first revision after `R` where it
-//!   was no longer current (`addressed_in`, Evolution's `Addressed in rev N`). Rebases that
-//!   leave the line alone keep it current.
+//!   as does a change that left the stack (`anchor_lost`: abandoned, or squashed into another
+//!   change by a push) and a side too large to read (`too_large`). An outdated thread names the
+//!   first revision after `R` where it was no longer current (`addressed_in`, Evolution's
+//!   `Addressed in rev N`). Rebases that leave the line alone keep it current.
 //! - **Comments.** The first comment opens the thread. Anyone who can read the proposal may
 //!   comment; a comment is edited or deleted by its author only, and deleting the last one
 //!   deletes the thread. A pending comment (`is_pending`, no review) is part of its author's
@@ -58,7 +59,7 @@ use crate::server::entities::{
     project, proposal_diff_comment, proposal_diff_thread, proposal_merge_group, proposal_revision,
     user,
 };
-use crate::server::enums::{DiffSide, ProposalGroupState};
+use crate::server::enums::{DiffSide, ProposalGroupState, ProposalMergeStrategy};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects::can_maintain;
 use crate::server::reads;
@@ -490,16 +491,14 @@ impl<'a> Positioner<'a> {
         Ok(stack)
     }
 
-    /// The commit of `change` at revision `version`: in its stack, else in a group that had
-    /// landed by then.
+    /// The commit of `change` at revision `version`: in a group that had landed by then (for a
+    /// squashed group, the squash commit, which holds every change of it), else in its stack. A
+    /// landed group comes first: after a final squash, a kept source bookmark still reaches the
+    /// original commits.
     async fn commit_at(&mut self, version: i32, change: &ChangeId) -> ApiResult<Option<CommitId>> {
-        let stack = self.stack(version).await?;
-        if let Some(commit) = find_change(&stack, change) {
-            return Ok(Some(commit));
-        }
         let op_seq = self.revision(version)?.op_seq;
         let hex = change.reverse_hex();
-        let landed: Vec<(String, String, String)> = self
+        let landed: Vec<(String, bool, String, String)> = self
             .merged
             .iter()
             .filter(|group| group.merged_op_seq.is_some_and(|seq| seq <= op_seq))
@@ -513,12 +512,16 @@ impl<'a> Positioner<'a> {
             .filter_map(|group| {
                 Some((
                     group.id.to_string(),
+                    group.merge_strategy == Some(ProposalMergeStrategy::Squash),
                     group.merged_base_commit_id.clone()?,
                     group.merged_head_commit_id.clone()?,
                 ))
             })
             .collect();
-        for (id, base, head) in landed {
+        for (id, squashed, base, head) in landed {
+            if squashed {
+                return Ok(Some(stored_commit(&head)?));
+            }
             let stack = match self.merged_stacks.get(&id) {
                 Some(stack) => stack.clone(),
                 None => {
@@ -532,7 +535,8 @@ impl<'a> Positioner<'a> {
                 return Ok(Some(commit));
             }
         }
-        Ok(None)
+        let stack = self.stack(version).await?;
+        Ok(find_change(&stack, change))
     }
 
     /// Reads the texts of `reads` that are not read yet, in one job.

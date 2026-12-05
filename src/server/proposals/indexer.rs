@@ -14,7 +14,10 @@
 //!   `group_merged`; the merge finalizes before it indexes, so the operation is known by the
 //!   `merged_op_seq` of the groups it landed. It records one also when it left the source ref
 //!   alone but moved the base (a fast-forwarded partial merge). A final merge leaves the proposal
-//!   merged, which the indexer no longer follows, so a source bookmark it deleted closes nothing.
+//!   merged, which the indexer no longer follows otherwise: its operation records one last
+//!   `group_merged` revision whose head and base are the target after the merge (an empty stack:
+//!   every change landed), so the revisions end where the proposal did, whatever became of its
+//!   source ref. A source bookmark it deleted closes nothing.
 //! - A revision after the first reconciles the proposal's cut points against the previous
 //!   revision's stack ([`stack::reconcile`]): each broken cut moves or is dropped, with a
 //!   `cut_reconciled` event. A stack that cannot be loaded (pruned commits, too large) is logged
@@ -111,6 +114,9 @@ pub(super) async fn index_locked(
     };
     let cursor = u64::try_from(row.proposals_op_seq).unwrap_or(0);
     let active = rows::active(&state.db, project_id).await.map_err(db_err)?;
+    let mut finished = rows::merged_after(&state.db, project_id, row.proposals_op_seq)
+        .await
+        .map_err(db_err)?;
     let mut run = Run {
         state,
         project,
@@ -121,7 +127,7 @@ pub(super) async fn index_locked(
         merges: HashMap::new(),
     };
     for seq in cursor.saturating_add(1)..=current.seq {
-        if run.active.is_empty() {
+        if run.active.is_empty() && finished.is_empty() {
             break;
         }
         let op = if seq == current.seq {
@@ -155,6 +161,13 @@ pub(super) async fn index_locked(
             if let Some(target) = rows::view_target(&view, rows::source_kind(&row.proposal), source)
                 && let Some(step) = run.plan_revision(&row.proposal, seq, &view, target).await?
             {
+                steps.push(step);
+            }
+        }
+        // A final merge records the proposal's last revision at its operation.
+        let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
+        for row in finished.extract_if(.., |row| row.proposal.last_op_seq == Some(seq_i64)) {
+            if let Some(step) = run.plan_final(&row.proposal, seq, &view).await? {
                 steps.push(step);
             }
         }
@@ -369,34 +382,83 @@ impl Run<'_> {
         {
             return Ok(None);
         }
-        let latest = Latest {
+        let next = Latest {
             version: previous.as_ref().map_or(1, |latest| latest.version + 1),
             head,
             base,
         };
+        let cuts = match &previous {
+            Some(previous) => self.reconcile_cuts(proposal, previous, &next).await?,
+            None => Vec::new(),
+        };
+        let trigger = revision_trigger(previous.is_none(), merged);
+        Ok(Some(self.record(proposal, seq, next, trigger, cuts)))
+    }
+
+    /// The last revision of `proposal`, which operation `seq` merged for good: its head and base
+    /// are the target bookmark after the merge. Its cuts belong to frozen groups and stay.
+    async fn plan_final(
+        &mut self,
+        proposal: &proposal::Model,
+        seq: u64,
+        view: &pb::View,
+    ) -> ApiResult<Option<Step>> {
+        let Some(target) = rows::view_target(view, pb::RefKind::Bookmark, &proposal.to_bookmark)
+            .and_then(pb::RefTarget::as_normal)
+        else {
+            tracing::warn!(
+                project = %self.project.key,
+                seq,
+                target = proposal.to_bookmark,
+                "the target bookmark of a merged proposal is missing; no last revision recorded"
+            );
+            return Ok(None);
+        };
+        let target = to_hex(target);
+        let previous = self.latest(&proposal.id).await?;
+        if previous
+            .as_ref()
+            .is_some_and(|latest| latest.head == target && latest.base == target)
+        {
+            return Ok(None);
+        }
+        let next = Latest {
+            version: previous.as_ref().map_or(1, |latest| latest.version + 1),
+            head: target.clone(),
+            base: target,
+        };
+        let trigger = ProposalRevisionTrigger::GroupMerged;
+        Ok(Some(self.record(proposal, seq, next, trigger, Vec::new())))
+    }
+
+    /// The step that records revision `next` of `proposal` at operation `seq`.
+    fn record(
+        &self,
+        proposal: &proposal::Model,
+        seq: u64,
+        next: Latest,
+        trigger: ProposalRevisionTrigger,
+        cuts: Vec<CutFix>,
+    ) -> Step {
         let actor = self.actor_at(seq);
         let revision = proposal_revision::ActiveModel {
             id: Set(ProposalRevisionId::new()),
             proposal_id: Set(proposal.id.clone()),
-            version: Set(latest.version),
+            version: Set(next.version),
             op_seq: Set(i64::try_from(seq).unwrap_or(i64::MAX)),
-            head_commit_id: Set(latest.head.clone()),
-            base_commit_id: Set(latest.base.clone()),
-            trigger: Set(revision_trigger(previous.is_none(), merged)),
+            head_commit_id: Set(next.head.clone()),
+            base_commit_id: Set(next.base.clone()),
+            trigger: Set(trigger),
             actor_id: Set(actor.clone()),
             created_at: Set(Utc::now()),
         };
-        let cuts = match &previous {
-            Some(previous) => self.reconcile_cuts(proposal, previous, &latest).await?,
-            None => Vec::new(),
-        };
-        Ok(Some(Step::Record {
+        Step::Record {
             proposal_id: proposal.id.clone(),
-            latest,
+            latest: next,
             revision,
             actor,
             cuts,
-        }))
+        }
     }
 
     async fn latest(&mut self, proposal_id: &ProposalId) -> ApiResult<Option<Latest>> {
