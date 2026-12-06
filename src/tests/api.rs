@@ -786,7 +786,11 @@ async fn project_paths_and_pagination() {
     )
     .await;
     let page = pb::ProjectList::decode(body).unwrap();
-    let names: Vec<&str> = page.projects.iter().map(|project| project.path.as_str()).collect();
+    let names: Vec<&str> = page
+        .projects
+        .iter()
+        .map(|project| project.path.as_str())
+        .collect();
     assert_eq!(names, ["alice/b", "alice/b-x"]);
     assert!(page.next_after.is_empty());
 
@@ -999,8 +1003,13 @@ async fn errors_are_protobuf() {
     let (status, error) = call_err(&app, "GET", PROJECT, vec![]).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(error.code, "project_not_found");
-    let (status, error) =
-        call_err(&app, "GET", "/api/shelter/v1/projects/alice/bad.git", vec![]).await;
+    let (status, error) = call_err(
+        &app,
+        "GET",
+        "/api/shelter/v1/projects/alice/bad.git",
+        vec![],
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error.code, "bad_project_path");
     let (status, error) = call_err(&app, "GET", "/api/shelter/v0/info", vec![]).await;
@@ -1047,9 +1056,16 @@ async fn browsers_get_protobuf_bodies_as_json_text() {
             .unwrap()
     };
 
-    let response = app.clone().oneshot(browser("/api/shelter/v1/info")).await.unwrap();
+    let response = app
+        .clone()
+        .oneshot(browser("/api/shelter/v1/info"))
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; charset=utf-8"
+    );
     assert_eq!(response.headers()["vary"], "accept");
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let info: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -1062,8 +1078,14 @@ async fn browsers_get_protobuf_bodies_as_json_text() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
-    assert_eq!(response.headers()["shelter-error-code"], "project_not_found");
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(
+        response.headers()["shelter-error-code"],
+        "project_not_found"
+    );
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(error["code"], "project_not_found");
@@ -1525,7 +1547,12 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
     let c2 = objects.commit(2, &c1, tree.clone(), "two");
     let c3 = objects.commit(3, &c2, tree, "three");
     let pack = upload(&app, objects.finish()).await;
-    let pushed = push(&app, vec![pack.pack_id], vec![update("main", None, Some(&c1))]).await;
+    let pushed = push(
+        &app,
+        vec![pack.pack_id],
+        vec![update("main", None, Some(&c1))],
+    )
+    .await;
     assert!(pushed.accepted, "{pushed:?}");
     let project = registry
         .get(&ProjectPath::parse("alice/demo").unwrap())
@@ -1638,7 +1665,9 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
             writer_ref,
         )
     };
-    let response = as_writer(vec![update("pr-1", Some(&c2), None)]).await.unwrap();
+    let response = as_writer(vec![update("pr-1", Some(&c2), None)])
+        .await
+        .unwrap();
     assert_eq!(
         outcomes(&response),
         [(
@@ -1647,7 +1676,9 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
             "proposal refs cannot be deleted by a push; close the proposal instead"
         )]
     );
-    let response = as_writer(vec![update("pr-1", Some(&c1), Some(&c3))]).await.unwrap();
+    let response = as_writer(vec![update("pr-1", Some(&c1), Some(&c3))])
+        .await
+        .unwrap();
     assert_eq!(
         outcomes(&response),
         [(
@@ -1668,7 +1699,9 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
             "proposal refs cannot be force-pushed; push with the expected target"
         )]
     );
-    let response = as_writer(vec![update("pr-1", Some(&c2), Some(&c3))]).await.unwrap();
+    let response = as_writer(vec![update("pr-1", Some(&c2), Some(&c3))])
+        .await
+        .unwrap();
     assert!(response.accepted, "{response:?}");
     assert_eq!(
         outcomes(&response),
@@ -1738,7 +1771,9 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
     assert_eq!(commits, [&c1, &c2, &c3]);
 
     // A move to a commit that doesn't descend from the head pins the head.
-    let response = as_writer(vec![update("pr-1", Some(&c3), Some(&c1))]).await.unwrap();
+    let response = as_writer(vec![update("pr-1", Some(&c3), Some(&c1))])
+        .await
+        .unwrap();
     assert!(response.accepted, "{response:?}");
     assert_eq!(project.current_op().added_pins, [c3.clone()]);
     assert_eq!(*project.pinned_commits(), [c3.clone()].into());

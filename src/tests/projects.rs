@@ -119,7 +119,10 @@ async fn the_table_follows_edits_moves_and_deletes_and_reconciles_at_start() {
     )
     .await;
     // The edit is an operation, so the row moves forward with it.
-    assert_eq!(full_rows(&state).await, [row("alice/demo", "a demo", "trunk", 2)]);
+    assert_eq!(
+        full_rows(&state).await,
+        [row("alice/demo", "a demo", "trunk", 2)]
+    );
 
     patch(
         "alice/demo",
@@ -129,7 +132,10 @@ async fn the_table_follows_edits_moves_and_deletes_and_reconciles_at_start() {
         },
     )
     .await;
-    assert_eq!(full_rows(&state).await, [row("carol/moved", "a demo", "trunk", 3)]);
+    assert_eq!(
+        full_rows(&state).await,
+        [row("carol/moved", "a demo", "trunk", 3)]
+    );
     let demo_id = ProjectId::from_uuid(demo.uuid());
     assert!(
         project::Entity::find_by_id(demo_id)
@@ -139,7 +145,13 @@ async fn the_table_follows_edits_moves_and_deletes_and_reconciles_at_start() {
             .is_some()
     );
 
-    let (status, _) = call(&app, "DELETE", "/api/shelter/v1/projects/carol/moved", vec![]).await;
+    let (status, _) = call(
+        &app,
+        "DELETE",
+        "/api/shelter/v1/projects/carol/moved",
+        vec![],
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(full_rows(&state).await.is_empty());
 
@@ -150,7 +162,10 @@ async fn the_table_follows_edits_moves_and_deletes_and_reconciles_at_start() {
     let restarted = store.state(Limits::default()).await;
     assert_eq!(
         full_rows(&restarted).await,
-        [row("alice/demo", "", "main", 0), row("bob/tools", "", "", 0)]
+        [
+            row("alice/demo", "", "main", 0),
+            row("bob/tools", "", "", 0)
+        ]
     );
     assert!(store.storage.delete_project(gone).await.unwrap());
     let mut config = store
@@ -162,9 +177,14 @@ async fn the_table_follows_edits_moves_and_deletes_and_reconciles_at_start() {
     config.description = "tools".into();
     let target = ProjectPath::parse("bob/kit").unwrap();
     let description = "move project from bob/tools".to_owned();
-    let op = store.storage.update_project(kept, &target, &config, description);
+    let op = store
+        .storage
+        .update_project(kept, &target, &config, description);
     assert_eq!(op.await.unwrap().seq, 1);
     assert_eq!(full_rows(&restarted).await.len(), 2);
     let reconciled = store.state(Limits::default()).await;
-    assert_eq!(full_rows(&reconciled).await, [row("bob/kit", "tools", "", 1)]);
+    assert_eq!(
+        full_rows(&reconciled).await,
+        [row("bob/kit", "tools", "", 1)]
+    );
 }

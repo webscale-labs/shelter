@@ -23,13 +23,19 @@ use shelter_proto::refs::validate_ref_target;
 use shelter_proto::varint;
 
 pub fn load(file: &str) -> Vec<Value> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../conformance").join(file);
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../conformance")
+        .join(file);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path:?}: {err}"));
-    let cases: Vec<Value> = serde_json::from_str(&text).unwrap_or_else(|err| panic!("{path:?}: {err}"));
+    let cases: Vec<Value> =
+        serde_json::from_str(&text).unwrap_or_else(|err| panic!("{path:?}: {err}"));
     let mut names = HashSet::new();
     for case in &cases {
         let name = str_field(case, "name");
-        assert!(names.insert(name.to_owned()), "{file}: duplicate case name {name:?}");
+        assert!(
+            names.insert(name.to_owned()),
+            "{file}: duplicate case name {name:?}"
+        );
         assert!(
             !str_field(case, "description").is_empty(),
             "{file}: case {name:?} has no description"
@@ -100,7 +106,9 @@ fn varint() {
                 None => expect_eq("error", &json!(varint_error_class(&bytes)), error),
             },
             None => {
-                let value: u64 = str_field(case, "value").parse().map_err(|e| format!("{e}"))?;
+                let value: u64 = str_field(case, "value")
+                    .parse()
+                    .map_err(|e| format!("{e}"))?;
                 let consumed = case["consumed"].as_u64().unwrap() as usize;
                 let mut encoded = Vec::new();
                 varint::encode(value, &mut encoded);
@@ -194,7 +202,9 @@ pub fn git_format() -> pb::ObjectFormat {
         change_id_length: 16,
         root_commit_id: Bytes::from(vec![0; 20]),
         root_change_id: Bytes::from(vec![0; 16]),
-        empty_tree_id: Bytes::from(hex::decode("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap()),
+        empty_tree_id: Bytes::from(
+            hex::decode("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap(),
+        ),
     }
 }
 
@@ -246,7 +256,10 @@ pub fn tree_outcome(payload: &[u8]) -> Value {
 pub fn commit_error_class(message: &str) -> &'static str {
     const CLASSES: &[(&str, &str)] = &[
         ("truncated commit header", "truncated_commit_header"),
-        ("malformed commit header line", "malformed_commit_header_line"),
+        (
+            "malformed commit header line",
+            "malformed_commit_header_line",
+        ),
         ("expected ", "unexpected_header"),
         ("missing ", "missing_header"),
         ("malformed tree header", "malformed_tree_header"),
@@ -255,9 +268,15 @@ pub fn commit_error_class(message: &str) -> &'static str {
         ("malformed signature", "malformed_signature"),
         ("invalid jj:trees header", "invalid_jj_trees"),
         ("jj:trees header has", "jj_trees_term_count"),
-        ("jj:conflict-labels header is not valid UTF-8", "conflict_labels_not_utf8"),
+        (
+            "jj:conflict-labels header is not valid UTF-8",
+            "conflict_labels_not_utf8",
+        ),
         ("labels for", "conflict_labels_mismatch"),
-        ("jj:conflict-labels header has", "conflict_labels_even_count"),
+        (
+            "jj:conflict-labels header has",
+            "conflict_labels_even_count",
+        ),
     ];
     CLASSES
         .iter()
@@ -313,14 +332,25 @@ fn objects() {
                 let id = git::object_id(kind, &payload, 20)?;
                 expect_eq("id", &json!(hex::encode(id)), &case["id"])
             }
-            "tree" => expect_eq("tree", &tree_outcome(&payload), &expected_outcome(case, "entries")),
+            "tree" => expect_eq(
+                "tree",
+                &tree_outcome(&payload),
+                &expected_outcome(case, "entries"),
+            ),
             "commit" => {
                 let id = hex_field(case, "id");
                 let computed = git::object_id(ObjectKind::Commit, &payload, 20)?;
                 if computed != id {
-                    return Err(format!("id is not the hash of the payload ({})", hex::encode(computed)));
+                    return Err(format!(
+                        "id is not the hash of the payload ({})",
+                        hex::encode(computed)
+                    ));
                 }
-                expect_eq("commit", &commit_outcome(&id, &payload), &expected_outcome(case, "commit"))
+                expect_eq(
+                    "commit",
+                    &commit_outcome(&id, &payload),
+                    &expected_outcome(case, "commit"),
+                )
             }
             other => Err(format!("unknown type {other}")),
         }
@@ -346,7 +376,9 @@ pub fn pack_error(err: &PackError) -> Value {
         PackError::ChecksumMismatch => "checksum_mismatch",
         PackError::CountMismatch { .. } => "count_mismatch",
         PackError::TooLarge { .. } => "too_large",
-        PackError::Decode { message, .. } if message == "missing delta base" => "missing_delta_base",
+        PackError::Decode { message, .. } if message == "missing delta base" => {
+            "missing_delta_base"
+        }
         PackError::Decode { .. } => "decode_error",
         PackError::Aborted { code, message } => {
             return json!({ "class": "aborted", "code": code, "message": message });
@@ -408,7 +440,9 @@ impl FrameDecoder {
         if let Some(base) = &frame.base {
             out["base"] = json!(hex::encode(base));
         }
-        self.known.entry((frame.kind, frame.id.to_vec())).or_insert(payload);
+        self.known
+            .entry((frame.kind, frame.id.to_vec()))
+            .or_insert(payload);
         Ok(out)
     }
 }
@@ -423,7 +457,12 @@ pub struct StreamOutcome {
 
 /// Feeds `pack` to a [`PackDecoder`] in chunks of `chunk` bytes, decoding
 /// every frame as soon as it is complete.
-pub fn stream_pack(pack: &[u8], abort_records: bool, chunk: usize, mut frames: FrameDecoder) -> StreamOutcome {
+pub fn stream_pack(
+    pack: &[u8],
+    abort_records: bool,
+    chunk: usize,
+    mut frames: FrameDecoder,
+) -> StreamOutcome {
     let mut decoder = if abort_records {
         PackDecoder::with_abort_records()
     } else {
@@ -443,7 +482,10 @@ pub fn stream_pack(pack: &[u8], abort_records: bool, chunk: usize, mut frames: F
         std::mem::take(&mut decoder).finish()
     };
     let result = run().map_err(|err| pack_error(&err));
-    StreamOutcome { frames: out, result }
+    StreamOutcome {
+        frames: out,
+        result,
+    }
 }
 
 /// Reads `pack` with the whole-buffer [`PackReader`], decoding every frame.
@@ -486,7 +528,9 @@ fn packs() {
             "abort_records" => true,
             other => return Err(format!("unknown mode {other}")),
         };
-        let max_size = case["max_object_size"].as_u64().ok_or("max_object_size missing")?;
+        let max_size = case["max_object_size"]
+            .as_u64()
+            .ok_or("max_object_size missing")?;
         let bases = case_bases(case);
         let decoder = || FrameDecoder::new(&bases, max_size);
 
@@ -516,16 +560,31 @@ fn packs() {
             match (read_pack(&pack, decoder()), case.get("error")) {
                 (Ok((frames, checksum)), None) => {
                     expect_eq("frames (whole buffer)", &json!(frames), &case["frames"])?;
-                    expect_eq("checksum (whole buffer)", &json!(checksum), &case["checksum"])?;
+                    expect_eq(
+                        "checksum (whole buffer)",
+                        &json!(checksum),
+                        &case["checksum"],
+                    )?;
                 }
-                (Ok(_), Some(error)) => return Err(format!("whole-buffer reader accepted the pack, expected {error}")),
+                (Ok(_), Some(error)) => {
+                    return Err(format!(
+                        "whole-buffer reader accepted the pack, expected {error}"
+                    ));
+                }
                 (Err(err), None) => return Err(format!("whole-buffer reader failed with {err}")),
                 (Err(err), Some(error)) => {
                     let accepted: Vec<&Value> = std::iter::once(&error["class"])
-                        .chain(case["also_accepted_errors"].as_array().into_iter().flatten())
+                        .chain(
+                            case["also_accepted_errors"]
+                                .as_array()
+                                .into_iter()
+                                .flatten(),
+                        )
                         .collect();
                     if !accepted.contains(&&err["class"]) {
-                        return Err(format!("whole-buffer reader failed with {err}, expected one of {accepted:?}"));
+                        return Err(format!(
+                            "whole-buffer reader failed with {err}, expected one of {accepted:?}"
+                        ));
                     }
                 }
             }

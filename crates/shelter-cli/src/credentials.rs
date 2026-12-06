@@ -284,7 +284,12 @@ mod tests {
     fn longest_prefix_wins() {
         let file = file(FILE);
         assert_eq!(
-            select(&file, None, "https://host/prefix/api/shelter/v1/projects/a/b").unwrap(),
+            select(
+                &file,
+                None,
+                "https://host/prefix/api/shelter/v1/projects/a/b"
+            )
+            .unwrap(),
             Some(Credential::Basic {
                 username: "alice".into(),
                 password: "secret".into()
@@ -321,11 +326,21 @@ mod tests {
     fn env_token_overrides_file() {
         let file = file(FILE);
         assert_eq!(
-            select(&file, Some("env".into()), "https://host/prefix/api/shelter/v1/info").unwrap(),
+            select(
+                &file,
+                Some("env".into()),
+                "https://host/prefix/api/shelter/v1/info"
+            )
+            .unwrap(),
             Some(Credential::Bearer("env".into()))
         );
         assert_eq!(
-            select(&file, Some(String::new()), "https://host/api/shelter/v1/info").unwrap(),
+            select(
+                &file,
+                Some(String::new()),
+                "https://host/api/shelter/v1/info"
+            )
+            .unwrap(),
             Some(Credential::Bearer("root".into()))
         );
     }

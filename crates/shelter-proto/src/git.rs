@@ -600,7 +600,12 @@ fn write_tree_entries(mut entries: Vec<RawEntry<'_>>) -> Result<Vec<u8>, String>
         }
     }
     entries.sort_unstable_by(|a, b| {
-        git_name_cmp(a.name.as_bytes(), a.is_tree(), b.name.as_bytes(), b.is_tree())
+        git_name_cmp(
+            a.name.as_bytes(),
+            a.is_tree(),
+            b.name.as_bytes(),
+            b.is_tree(),
+        )
     });
     let mut out = Vec::new();
     for entry in &entries {
@@ -729,7 +734,10 @@ pub fn encode_commit(
         }
         let payload = write_tree_entries(entries)?;
         extra_objects.push((ObjectKind::File, CONFLICT_README.to_vec()));
-        (object_id(ObjectKind::Tree, &payload, id_len)?, Some(payload))
+        (
+            object_id(ObjectKind::Tree, &payload, id_len)?,
+            Some(payload),
+        )
     };
     if terms.contains(&format.empty_tree_id) {
         extra_objects.push((ObjectKind::Tree, Vec::new()));
@@ -1363,9 +1371,8 @@ mod tests {
         if commit.root_tree.len() > 1 {
             let (kind, tree) = encoded.extra_objects.last().unwrap();
             assert_eq!(*kind, ObjectKind::Tree);
-            expected.extra_trees = vec![Bytes::from(
-                object_id(ObjectKind::Tree, tree, 20).unwrap(),
-            )];
+            expected.extra_trees =
+                vec![Bytes::from(object_id(ObjectKind::Tree, tree, 20).unwrap())];
         }
         assert_eq!(decoded, expected);
         encoded
@@ -1405,7 +1412,10 @@ mod tests {
         assert!(encoded.extra_objects.is_empty());
         // The first tree is ignored for resolved commits.
         let tree = pb::Tree {
-            entries: vec![file_entry("x", id("ce013625030ba8dba906f756967f9e9ca394464a"))],
+            entries: vec![file_entry(
+                "x",
+                id("ce013625030ba8dba906f756967f9e9ca394464a"),
+            )],
         };
         assert_eq!(
             encode_commit(&commit, &format(), Some(&tree)).unwrap(),
@@ -1668,10 +1678,21 @@ mod tests {
 
     #[test]
     fn encode_commit_errors() {
-        let encode = |commit: pb::Commit| encode_commit(&commit, &format(), Some(&pb::Tree::default()));
-        let three = vec![id(&"01".repeat(20)), id(&"02".repeat(20)), id(&"03".repeat(20))];
+        let encode =
+            |commit: pb::Commit| encode_commit(&commit, &format(), Some(&pb::Tree::default()));
+        let three = vec![
+            id(&"01".repeat(20)),
+            id(&"02".repeat(20)),
+            id(&"03".repeat(20)),
+        ];
         assert!(encode(base_commit()).is_ok());
-        assert!(encode(pb::Commit { parents: vec![], ..base_commit() }).is_err());
+        assert!(
+            encode(pb::Commit {
+                parents: vec![],
+                ..base_commit()
+            })
+            .is_err()
+        );
         assert!(
             encode(pb::Commit {
                 parents: vec![format().root_commit_id, id(&"01".repeat(20))],
@@ -1679,13 +1700,28 @@ mod tests {
             })
             .is_err()
         );
-        assert!(encode(pb::Commit { parents: vec![id("01")], ..base_commit() }).is_err());
+        assert!(
+            encode(pb::Commit {
+                parents: vec![id("01")],
+                ..base_commit()
+            })
+            .is_err()
+        );
         for root_tree in [vec![], three[..2].to_vec(), vec![id("01")]] {
-            assert!(encode(pb::Commit { root_tree, ..base_commit() }).is_err());
+            assert!(
+                encode(pb::Commit {
+                    root_tree,
+                    ..base_commit()
+                })
+                .is_err()
+            );
         }
         assert!(
             encode_commit(
-                &pb::Commit { root_tree: three.clone(), ..base_commit() },
+                &pb::Commit {
+                    root_tree: three.clone(),
+                    ..base_commit()
+                },
                 &format(),
                 None
             )
@@ -1720,7 +1756,13 @@ mod tests {
                 .is_err()
             );
         }
-        assert!(encode(pb::Commit { author: None, ..base_commit() }).is_err());
+        assert!(
+            encode(pb::Commit {
+                author: None,
+                ..base_commit()
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -1754,13 +1796,19 @@ mod tests {
             ["a-b", "a.b", "a", "a0"]
         );
         assert_eq!(
-            order(vec![file_entry("a.b", x.clone()), file_entry("a", x.clone())]),
+            order(vec![
+                file_entry("a.b", x.clone()),
+                file_entry("a", x.clone())
+            ]),
             ["a", "a.b"]
         );
 
         // Invalid trees.
         let reject = |entries: Vec<pb::TreeEntry>| encode_tree(&pb::Tree { entries }).is_err();
-        assert!(reject(vec![file_entry("a", x.clone()), tree_entry("a", x.clone())]));
+        assert!(reject(vec![
+            file_entry("a", x.clone()),
+            tree_entry("a", x.clone())
+        ]));
         for name in ["", ".", "..", "a/b", "a\0b"] {
             assert!(reject(vec![file_entry(name, x.clone())]), "{name:?}");
         }
@@ -1812,7 +1860,9 @@ mod tests {
 
         // A signature added the way jj signs: appended to the headers of the
         // unsigned commit, which is the signed data.
-        let unsigned = encode_commit(&base_commit(), &format(), None).unwrap().payload;
+        let unsigned = encode_commit(&base_commit(), &format(), None)
+            .unwrap()
+            .payload;
         let signature = b"--- JJ-TEST-SIGNATURE ---\nKEY: \nabc\n".to_vec();
         let split = unsigned.windows(2).position(|w| w == b"\n\n").unwrap() + 1;
         let mut signed = unsigned[..split].to_vec();
@@ -1828,7 +1878,11 @@ mod tests {
             Some((unsigned, signature))
         );
         let commit_id = object_id(ObjectKind::Commit, &signed, 20).unwrap();
-        assert!(decode_commit(&commit_id, &signed, &format()).unwrap().signed);
+        assert!(
+            decode_commit(&commit_id, &signed, &format())
+                .unwrap()
+                .signed
+        );
 
         assert!(commit_signature(b"tree x").is_err());
     }

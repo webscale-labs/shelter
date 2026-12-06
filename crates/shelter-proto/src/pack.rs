@@ -718,7 +718,9 @@ pub fn abort_record(code: &str, message: &str) -> Vec<u8> {
     };
     let mut out = vec![ABORT_MARKER];
     varint::encode(error.encoded_len() as u64, &mut out);
-    error.encode(&mut out).expect("a Vec grows to fit the message");
+    error
+        .encode(&mut out)
+        .expect("a Vec grows to fit the message");
     out
 }
 
@@ -1018,7 +1020,12 @@ mod tests {
         let header = parse_frame_header(&encoded[..header_len]).unwrap();
         assert_eq!(
             (header.kind, header.encoding, header.id, header.size),
-            (ObjectKind::File, Encoding::Zstd, &id[..], payload.len() as u64)
+            (
+                ObjectKind::File,
+                Encoding::Zstd,
+                &id[..],
+                payload.len() as u64
+            )
         );
         assert_eq!(header.data_len, data.len() as u64);
         assert_eq!(&encoded[header.len..], &data[..]);

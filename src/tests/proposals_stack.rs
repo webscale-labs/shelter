@@ -110,7 +110,11 @@ async fn loads_a_stack_with_a_merge_from_trunk() {
     let id = |bytes: &Bytes| CommitId::from_bytes(bytes);
     let loaded = stack::load(&snapshot, &id(&t2), &id(&d)).await.unwrap();
 
-    let commits: Vec<CommitId> = loaded.commits().iter().map(|c| c.commit_id.clone()).collect();
+    let commits: Vec<CommitId> = loaded
+        .commits()
+        .iter()
+        .map(|c| c.commit_id.clone())
+        .collect();
     assert_eq!(commits, [id(&a), id(&b), id(&c), id(&d)]);
     assert_eq!(loaded.commits()[2].parents, [id(&b), id(&t2)]);
     assert_eq!(loaded.commits()[0].change_id, ChangeId::new(vec![10; 16]));

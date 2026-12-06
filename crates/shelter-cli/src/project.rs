@@ -180,12 +180,14 @@ async fn fetch_info(client: &Client) -> Result<pb::ProjectInfo, CommandError> {
 
 /// The project ID stored for a Shelter remote.
 fn remote_project_id(name: &str, entry: &RemoteEntry) -> Result<Bytes, CommandError> {
-    hex::decode(&entry.project_id).map(Bytes::from).map_err(|_| {
-        user_error(format!(
-            "Invalid project-id {:?} for Shelter remote {name} in remotes.toml",
-            entry.project_id
-        ))
-    })
+    hex::decode(&entry.project_id)
+        .map(Bytes::from)
+        .map_err(|_| {
+            user_error(format!(
+                "Invalid project-id {:?} for Shelter remote {name} in remotes.toml",
+                entry.project_id
+            ))
+        })
 }
 
 /// The error for a guarded change whose project ID no longer matches.
@@ -714,7 +716,10 @@ mod tests {
             "",
         ] {
             let err = parse_new_path(invalid).unwrap_err();
-            assert!(err.to_string().contains("not a valid project path"), "{invalid}: {err}");
+            assert!(
+                err.to_string().contains("not a valid project path"),
+                "{invalid}: {err}"
+            );
         }
     }
 
@@ -748,7 +753,10 @@ mod tests {
             [("mirror".to_owned(), false), ("origin".to_owned(), false)]
         );
         assert_eq!(remotes.remotes["origin"].default_bookmark, "trunk");
-        assert_eq!(remotes.remotes["origin"].url, "https://host/prefix/alice/project");
+        assert_eq!(
+            remotes.remotes["origin"].url,
+            "https://host/prefix/alice/project"
+        );
         assert_eq!(remotes.remotes["other"].default_bookmark, "main");
     }
 

@@ -32,10 +32,10 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathComponentBuf;
 use jj_lib::settings::UserSettings;
+use shelter_proto::ObjectKind;
 use shelter_proto::git;
 use shelter_proto::pb;
 use shelter_proto::pb::tree_entry::Value;
-use shelter_proto::ObjectKind;
 
 struct TempDir(PathBuf);
 
@@ -43,10 +43,8 @@ impl TempDir {
     fn new() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "shl-git-encoding-test-{}-{n}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("shl-git-encoding-test-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -153,7 +151,10 @@ impl Repo {
         );
 
         if commit.root_tree.is_resolved() {
-            let expected_extra = if commit.root_tree.iter().any(|t| t == self.backend.empty_tree_id())
+            let expected_extra = if commit
+                .root_tree
+                .iter()
+                .any(|t| t == self.backend.empty_tree_id())
             {
                 vec![(ObjectKind::Tree, Vec::new())]
             } else {
@@ -184,7 +185,10 @@ impl Repo {
         let mut expected = pb_commit(&commit);
         expected.extra_trees = decoded.extra_trees.clone();
         assert_eq!(decoded, expected);
-        assert_eq!(decoded.extra_trees.len(), usize::from(!commit.root_tree.is_resolved()));
+        assert_eq!(
+            decoded.extra_trees.len(),
+            usize::from(!commit.root_tree.is_resolved())
+        );
         id
     }
 
@@ -223,7 +227,11 @@ fn pb_signature(signature: &Signature) -> pb::Signature {
 
 fn pb_commit(commit: &Commit) -> pb::Commit {
     pb::Commit {
-        parents: commit.parents.iter().map(|id| bytes(id.as_bytes())).collect(),
+        parents: commit
+            .parents
+            .iter()
+            .map(|id| bytes(id.as_bytes()))
+            .collect(),
         root_tree: commit
             .root_tree
             .iter()
@@ -277,7 +285,12 @@ fn new_commit(parents: Vec<CommitId>, root_tree: Merge<TreeId>, change: u8) -> C
 }
 
 fn labels(labels: &[&str]) -> Merge<String> {
-    Merge::from_vec(labels.iter().map(|&label| label.to_owned()).collect::<Vec<_>>())
+    Merge::from_vec(
+        labels
+            .iter()
+            .map(|&label| label.to_owned())
+            .collect::<Vec<_>>(),
+    )
 }
 
 #[test]
@@ -323,9 +336,21 @@ fn trees_and_commits_match_git_backend() {
     let side2 = repo.tree(&[("f", file(&world, false))]);
 
     let root = repo.backend.root_commit_id().clone();
-    let c1 = repo.commit(new_commit(vec![root.clone()], Merge::resolved(base.clone()), 1));
-    let c2 = repo.commit(new_commit(vec![c1.clone()], Merge::resolved(side1.clone()), 2));
-    let c3 = repo.commit(new_commit(vec![c1.clone()], Merge::resolved(side2.clone()), 3));
+    let c1 = repo.commit(new_commit(
+        vec![root.clone()],
+        Merge::resolved(base.clone()),
+        1,
+    ));
+    let c2 = repo.commit(new_commit(
+        vec![c1.clone()],
+        Merge::resolved(side1.clone()),
+        2,
+    ));
+    let c3 = repo.commit(new_commit(
+        vec![c1.clone()],
+        Merge::resolved(side2.clone()),
+        3,
+    ));
 
     // Merge commit.
     let merge = repo.commit(new_commit(

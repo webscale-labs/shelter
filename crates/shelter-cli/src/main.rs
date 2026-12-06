@@ -41,13 +41,13 @@ use jj_cli::git_util::load_git_import_options;
 use jj_cli::git_util::print_git_export_stats;
 use jj_cli::git_util::print_git_import_stats_summary;
 use jj_cli::ui::Ui;
+use jj_lib::config::ConfigLayer;
+use jj_lib::config::ConfigSource;
 use jj_lib::git;
 use jj_lib::git::GitImportOptions;
 use jj_lib::git::GitSettings;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
-use jj_lib::config::ConfigLayer;
-use jj_lib::config::ConfigSource;
 use jj_lib::workspace::Workspace;
 
 use crate::remotes::RemoteEntry;

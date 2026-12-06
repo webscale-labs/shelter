@@ -470,17 +470,29 @@ async fn fast_forward_merges_keep_commits_and_delete_the_bookmark() {
     let mut objects = Objects::new();
     let t1 = objects.commit(1, &[], "trunk", BASE);
     let a = objects.commit(10, &[&t1], "a", &[("a.txt", "a\n"), ("x.txt", "x\n")]);
-    let b = objects.commit(11, &[&a], "b", &[("a.txt", "a\n"), ("x.txt", "x\n"), ("y.txt", "y\n")]);
-    f.push_bookmarks(objects, vec![
-        update("main", None, Some(&t1)),
-        update("feature", None, Some(&b)),
-    ])
+    let b = objects.commit(
+        11,
+        &[&a],
+        "b",
+        &[("a.txt", "a\n"), ("x.txt", "x\n"), ("y.txt", "y\n")],
+    );
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("feature", None, Some(&b)),
+        ],
+    )
     .await;
     f.create(json!({ "bookmark": "feature" }), vec![]).await;
 
     // Without approvals the group is not mergeable.
     let (status, body) = f.merge(1, false, json!({})).await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "not_mergeable"), "{body}");
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "not_mergeable"),
+        "{body}"
+    );
     assert_eq!(body["details"]["groups"][0]["approvals"]["count"], 0);
     assert_eq!(body["details"]["groups"][0]["approvals"]["required"], 1);
     f.approve(1, &[(10, &a), (11, &b)]).await;
@@ -495,7 +507,10 @@ async fn fast_forward_merges_keep_commits_and_delete_the_bookmark() {
     assert_eq!(plan["merged_groups"][0]["fast_forward"], true);
     assert_eq!(plan["proposal"]["proposal"]["state"], "open");
     assert_eq!(f.project().await.current_op().seq, seq);
-    assert_eq!(f.target(pb::RefKind::Bookmark, "main").await, Some(t1.clone()));
+    assert_eq!(
+        f.target(pb::RefKind::Bookmark, "main").await,
+        Some(t1.clone())
+    );
 
     let (status, result) = f.merge(1, false, json!({ "delete_bookmark": true })).await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -507,7 +522,10 @@ async fn fast_forward_merges_keep_commits_and_delete_the_bookmark() {
     assert_eq!(group["fast_forward"], true);
     assert_eq!(group["change_ids"], json!([change(10), change(11)]));
     assert_eq!(group["commits"][0]["new_commit_id"], hex_of(&a));
-    assert_eq!(f.target(pb::RefKind::Bookmark, "main").await, Some(b.clone()));
+    assert_eq!(
+        f.target(pb::RefKind::Bookmark, "main").await,
+        Some(b.clone())
+    );
     assert_eq!(f.target(pb::RefKind::Bookmark, "feature").await, None);
 
     let detail = &result["proposal"];
@@ -534,7 +552,10 @@ async fn fast_forward_merges_keep_commits_and_delete_the_bookmark() {
     // The final revision ends where the proposal did: at the new target, an empty stack.
     let last = f.revisions(1).await.pop().unwrap();
     assert_eq!(last.trigger, ProposalRevisionTrigger::GroupMerged);
-    assert_eq!((last.head_commit_id.as_str(), last.base_commit_id.as_str()), (hex_of(&b).as_str(), hex_of(&b).as_str()));
+    assert_eq!(
+        (last.head_commit_id.as_str(), last.base_commit_id.as_str()),
+        (hex_of(&b).as_str(), hex_of(&b).as_str())
+    );
     assert_eq!(Some(last.op_seq), result["op_seq"].as_i64());
     assert_eq!(detail["latest_revision"]["version"], last.version);
     let row = f.row(1).await;
@@ -544,7 +565,10 @@ async fn fast_forward_merges_keep_commits_and_delete_the_bookmark() {
 
     // A merged proposal merges no more.
     let (status, body) = f.merge(1, false, json!({})).await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "proposal_merged"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "proposal_merged")
+    );
 }
 
 #[tokio::test]
@@ -554,22 +578,32 @@ async fn rebase_merges_keep_change_ids_with_the_merger_as_committer() {
     let t1 = objects.commit(1, &[], "trunk", BASE);
     let t2 = objects.commit(2, &[&t1], "t2", &[("a.txt", "a\n"), ("z.txt", "z\n")]);
     let a = objects.commit(10, &[&t1], "a", &[("a.txt", "a\n"), ("x.txt", "x\n")]);
-    f.push_bookmarks(objects, vec![
-        update("main", None, Some(&t2)),
-        update("feature", None, Some(&a)),
-    ])
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t2)),
+            update("feature", None, Some(&a)),
+        ],
+    )
     .await;
     f.create(json!({ "bookmark": "feature" }), vec![]).await;
     f.approve(1, &[(10, &a)]).await;
 
     let (status, result) = f
-        .merge(1, false, json!({ "strategy": "rebase", "close_issues": false }))
+        .merge(
+            1,
+            false,
+            json!({ "strategy": "rebase", "close_issues": false }),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let new = result["new_target"].as_str().unwrap().to_owned();
     assert_ne!(new, hex_of(&a));
     assert_eq!(result["merged_groups"][0]["fast_forward"], false);
-    assert_eq!(result["merged_groups"][0]["commits"][0]["old_commit_id"], hex_of(&a));
+    assert_eq!(
+        result["merged_groups"][0]["commits"][0]["old_commit_id"],
+        hex_of(&a)
+    );
     let facts = f.commit(&new).await;
     assert_eq!(facts.change_id, ChangeId::new(vec![10; 16]));
     assert_eq!(facts.parents, [hex_of(&t2)]);
@@ -577,14 +611,25 @@ async fn rebase_merges_keep_change_ids_with_the_merger_as_committer() {
     assert_eq!(facts.author_email, "alice@example.com");
     assert_eq!(
         facts.tree,
-        Some(hex::encode(tree_objects(&[("a.txt", "a\n"), ("x.txt", "x\n"), ("z.txt", "z\n")]).1))
+        Some(hex::encode(
+            tree_objects(&[("a.txt", "a\n"), ("x.txt", "x\n"), ("z.txt", "z\n")]).1
+        ))
     );
     // The bookmark follows the rebased head; the original stays readable (pinned).
     let new_bytes = Bytes::from(hex::decode(&new).unwrap());
-    assert_eq!(f.target(pb::RefKind::Bookmark, "main").await, Some(new_bytes.clone()));
-    assert_eq!(f.target(pb::RefKind::Bookmark, "feature").await, Some(new_bytes));
+    assert_eq!(
+        f.target(pb::RefKind::Bookmark, "main").await,
+        Some(new_bytes.clone())
+    );
+    assert_eq!(
+        f.target(pb::RefKind::Bookmark, "feature").await,
+        Some(new_bytes)
+    );
     assert!(f.project().await.pinned_commits().contains(&a));
-    assert_eq!(f.commit(&hex_of(&a)).await.change_id, ChangeId::new(vec![10; 16]));
+    assert_eq!(
+        f.commit(&hex_of(&a)).await.change_id,
+        ChangeId::new(vec![10; 16])
+    );
     assert_eq!(f.row(1).await.proposal.state, ProposalState::Merged);
 }
 
@@ -595,11 +640,19 @@ async fn squash_merges_land_one_commit_with_the_merged_tree() {
     let t1 = objects.commit(1, &[], "trunk", BASE);
     let t2 = objects.commit(2, &[&t1], "t2", &[("a.txt", "a\n"), ("z.txt", "z\n")]);
     let a = objects.commit(10, &[&t1], "a", &[("a.txt", "a\n"), ("x.txt", "x\n")]);
-    let b = objects.commit(11, &[&a], "b", &[("a.txt", "a\n"), ("x.txt", "x\n"), ("y.txt", "y\n")]);
-    f.push_bookmarks(objects, vec![
-        update("main", None, Some(&t2)),
-        update("feature", None, Some(&b)),
-    ])
+    let b = objects.commit(
+        11,
+        &[&a],
+        "b",
+        &[("a.txt", "a\n"), ("x.txt", "x\n"), ("y.txt", "y\n")],
+    );
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t2)),
+            update("feature", None, Some(&b)),
+        ],
+    )
     .await;
     f.create(json!({ "bookmark": "feature" }), vec![]).await;
     f.approve(1, &[(10, &a), (11, &b)]).await;
@@ -621,7 +674,10 @@ async fn squash_merges_land_one_commit_with_the_merged_tree() {
 
     // A message needs the squash strategy.
     let (status, body) = f.merge(1, false, json!({ "message": "Feature" })).await;
-    assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "bad_message"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::BAD_REQUEST, "bad_message")
+    );
 
     let (status, result) = f.merge(1, false, json!({ "strategy": "squash" })).await;
     assert_eq!(status, StatusCode::OK, "{result}");
@@ -651,7 +707,10 @@ async fn squash_merges_land_one_commit_with_the_merged_tree() {
     let detail = &result["proposal"];
     assert_eq!(detail["groups"][0]["merge_strategy"], "squash");
     assert_eq!(detail["groups"][0]["merged_head_commit_id"], squashed);
-    assert_eq!(detail["groups"][0]["change_ids"], json!([change(10), change(11)]));
+    assert_eq!(
+        detail["groups"][0]["change_ids"],
+        json!([change(10), change(11)])
+    );
     let (status, threads) = f
         .rest(&f.dave, "GET", "proposals/1/threads", &[], None)
         .await;
@@ -660,7 +719,10 @@ async fn squash_merges_land_one_commit_with_the_merged_tree() {
     assert_eq!(threads.len(), 2);
     for thread in threads {
         assert_eq!(thread["outdated"], Value::Null, "{thread}");
-        assert_eq!(thread["position"], json!({ "commit_id": squashed, "line": 1 }));
+        assert_eq!(
+            thread["position"],
+            json!({ "commit_id": squashed, "line": 1 })
+        );
     }
 }
 
@@ -674,13 +736,23 @@ async fn partial_merges_rebase_the_rest_and_keep_clean_approvals() {
         .await;
     let mut objects = Objects::new();
     let a = objects.commit(10, &[&t1], "a", &[("a.txt", "a\n"), ("x.txt", "x\n")]);
-    let b = objects.commit(11, &[&a], "b", &[("a.txt", "a\n"), ("x.txt", "x\n"), ("y.txt", "y\n")]);
-    let c = objects.commit(12, &[&b], "c", &[
-        ("a.txt", "a\n"),
-        ("w.txt", "w\n"),
-        ("x.txt", "x\n"),
-        ("y.txt", "y\n"),
-    ]);
+    let b = objects.commit(
+        11,
+        &[&a],
+        "b",
+        &[("a.txt", "a\n"), ("x.txt", "x\n"), ("y.txt", "y\n")],
+    );
+    let c = objects.commit(
+        12,
+        &[&b],
+        "c",
+        &[
+            ("a.txt", "a\n"),
+            ("w.txt", "w\n"),
+            ("x.txt", "x\n"),
+            ("y.txt", "y\n"),
+        ],
+    );
     let pack = f.upload(objects).await;
     let anonymous = json!({ "anonymous": { "head_commit_id": hex_of(&c), "packs": [pack] } });
     f.create(anonymous, vec![change(11)]).await;
@@ -705,8 +777,14 @@ async fn partial_merges_rebase_the_rest_and_keep_clean_approvals() {
     assert_eq!(status, StatusCode::OK, "{result}");
     let new_trunk = result["new_target"].as_str().unwrap().to_owned();
     assert_eq!(result["merged_groups"].as_array().unwrap().len(), 1);
-    assert_eq!(result["merged_groups"][0]["group_id"], cut_group.to_string());
-    assert_eq!(result["merged_groups"][0]["change_ids"], json!([change(10), change(11)]));
+    assert_eq!(
+        result["merged_groups"][0]["group_id"],
+        cut_group.to_string()
+    );
+    assert_eq!(
+        result["merged_groups"][0]["change_ids"],
+        json!([change(10), change(11)])
+    );
     let remaining = &result["remaining"][0];
     assert_eq!(remaining["change_id"], change(12));
     assert_eq!(remaining["old_commit_id"], hex_of(&c));
@@ -740,7 +818,10 @@ async fn partial_merges_rebase_the_rest_and_keep_clean_approvals() {
     assert_eq!(Some(last.op_seq), result["op_seq"].as_i64());
     let pinned = f.project().await.pinned_commits();
     assert!(pinned.contains(&c) && pinned.contains(&b));
-    assert_eq!(f.commit(&hex_of(&a)).await.change_id, ChangeId::new(vec![10; 16]));
+    assert_eq!(
+        f.commit(&hex_of(&a)).await.change_id,
+        ChangeId::new(vec![10; 16])
+    );
 
     let detail = &result["proposal"];
     assert_eq!(detail["proposal"]["state"], "open");
@@ -791,23 +872,34 @@ async fn conflicts_block_landing_but_not_the_auto_rebase() {
     // #2 lands b cleanly; c conflicts once rebased.
     let b = objects.commit(20, &[&t1], "b", &[("a.txt", "a\n"), ("x.txt", "x\n")]);
     let c = objects.commit(21, &[&b], "c", &[("a.txt", "mine\n"), ("x.txt", "x\n")]);
-    f.push_bookmarks(objects, vec![
-        update("main", None, Some(&t2)),
-        update("one", None, Some(&a)),
-        update("two", None, Some(&c)),
-    ])
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t2)),
+            update("one", None, Some(&a)),
+            update("two", None, Some(&c)),
+        ],
+    )
     .await;
     f.create(json!({ "bookmark": "one" }), vec![]).await;
-    f.create(json!({ "bookmark": "two" }), vec![change(20)]).await;
+    f.create(json!({ "bookmark": "two" }), vec![change(20)])
+        .await;
     f.approve(1, &[(10, &a)]).await;
     let review = f.approve(2, &[(20, &b), (21, &c)]).await;
 
     let seq = f.project().await.current_op().seq;
     let (status, body) = f.merge(1, false, json!({})).await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "merge_conflict"), "{body}");
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "merge_conflict"),
+        "{body}"
+    );
     assert_eq!(body["details"]["paths"], json!(["a.txt"]));
     assert_eq!(f.project().await.current_op().seq, seq);
-    assert_eq!(f.target(pb::RefKind::Bookmark, "main").await, Some(t2.clone()));
+    assert_eq!(
+        f.target(pb::RefKind::Bookmark, "main").await,
+        Some(t2.clone())
+    );
     assert_eq!(f.row(1).await.proposal.pending_merge, None);
     assert_eq!(f.row(1).await.proposal.state, ProposalState::Open);
 
@@ -846,23 +938,27 @@ fn concurrent_pusher(
             let Some(target) = targets.get(index) else {
                 return;
             };
-            let current = rows::view_target(&project.current_view(), pb::RefKind::Bookmark, bookmark)
-                .and_then(pb::RefTarget::as_normal)
-                .cloned();
+            let current =
+                rows::view_target(&project.current_view(), pb::RefKind::Bookmark, bookmark)
+                    .and_then(pb::RefTarget::as_normal)
+                    .cloned();
             let context = push::PushContext::default();
-            let response = push::publish(&project, push::Publish {
-                packs: Vec::new(),
-                pack: Bytes::new(),
-                updates: vec![(
-                    pb::RefKind::Bookmark,
-                    update(bookmark, current.as_ref(), Some(target)),
-                )],
-                pins: Vec::new(),
-                description: String::new(),
-                client: "test".into(),
-                context: &context,
-                authority: push::Authority::Protocol,
-            })
+            let response = push::publish(
+                &project,
+                push::Publish {
+                    packs: Vec::new(),
+                    pack: Bytes::new(),
+                    updates: vec![(
+                        pb::RefKind::Bookmark,
+                        update(bookmark, current.as_ref(), Some(target)),
+                    )],
+                    pins: Vec::new(),
+                    description: String::new(),
+                    client: "test".into(),
+                    context: &context,
+                    authority: push::Authority::Protocol,
+                },
+            )
             .await
             .unwrap();
             assert!(response.accepted, "{response:?}");
@@ -880,18 +976,22 @@ async fn a_concurrent_push_retries_the_merge_or_makes_it_stale() {
         let t3 = objects.commit(3, &[&t1], "t3", &[("a.txt", "a\n"), ("z3.txt", "3\n")]);
         let t4 = objects.commit(4, &[&t3], "t4", &[("a.txt", "a\n"), ("z4.txt", "4\n")]);
         let t5 = objects.commit(5, &[&t4], "t5", &[("a.txt", "a\n"), ("z5.txt", "5\n")]);
-        f.push_bookmarks(objects, vec![
-            update("main", None, Some(&t1)),
-            update("feature", None, Some(&a)),
-            update("spare", None, Some(&t5)),
-        ])
+        f.push_bookmarks(
+            objects,
+            vec![
+                update("main", None, Some(&t1)),
+                update("feature", None, Some(&a)),
+                update("spare", None, Some(&t5)),
+            ],
+        )
         .await;
         f.create(json!({ "bookmark": "feature" }), vec![]).await;
         f.approve(1, &[(10, &a)]).await;
         let targets = [t3.clone(), t4.clone(), t5.clone()][..pushes].to_vec();
-        hooks::BEFORE_PUBLISH
-            .lock()
-            .insert(path.to_owned(), concurrent_pusher(f.project().await, "main", targets));
+        hooks::BEFORE_PUBLISH.lock().insert(
+            path.to_owned(),
+            concurrent_pusher(f.project().await, "main", targets),
+        );
 
         let (status, result) = f.merge(1, false, json!({})).await;
         hooks::BEFORE_PUBLISH.lock().remove(path);
@@ -903,9 +1003,19 @@ async fn a_concurrent_push_retries_the_merge_or_makes_it_stale() {
             assert_eq!(f.commit(&new).await.parents, [hex_of(&t3)]);
             assert_eq!(f.row(1).await.proposal.state, ProposalState::Merged);
         } else {
-            assert_eq!((status, code(&result)), (StatusCode::CONFLICT, "stale_state"), "{result}");
-            assert_eq!(f.target(pb::RefKind::Bookmark, "main").await, Some(t5.clone()));
-            assert_eq!(f.target(pb::RefKind::Bookmark, "feature").await, Some(a.clone()));
+            assert_eq!(
+                (status, code(&result)),
+                (StatusCode::CONFLICT, "stale_state"),
+                "{result}"
+            );
+            assert_eq!(
+                f.target(pb::RefKind::Bookmark, "main").await,
+                Some(t5.clone())
+            );
+            assert_eq!(
+                f.target(pb::RefKind::Bookmark, "feature").await,
+                Some(a.clone())
+            );
             let row = f.row(1).await;
             assert_eq!(row.proposal.pending_merge, None);
             assert_eq!(row.proposal.state, ProposalState::Open);
@@ -920,11 +1030,14 @@ async fn reconcile_finishes_a_published_intent_and_drops_an_unpublished_one() {
     let t1 = objects.commit(1, &[], "trunk", BASE);
     let a = objects.commit(10, &[&t1], "a", &[("a.txt", "a\n"), ("x.txt", "x\n")]);
     let b = objects.commit(20, &[&t1], "b", &[("a.txt", "a\n"), ("y.txt", "y\n")]);
-    f.push_bookmarks(objects, vec![
-        update("main", None, Some(&t1)),
-        update("one", None, Some(&a)),
-        update("two", None, Some(&b)),
-    ])
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("one", None, Some(&a)),
+            update("two", None, Some(&b)),
+        ],
+    )
     .await;
     f.create(json!({ "bookmark": "one" }), vec![]).await;
     f.create(json!({ "bookmark": "two" }), vec![]).await;
@@ -987,16 +1100,19 @@ async fn reconcile_finishes_a_published_intent_and_drops_an_unpublished_one() {
     }
     let context = push::PushContext::default();
     let publish = |old: &Bytes, new: &Bytes, client: &str| {
-        push::publish(&project, push::Publish {
-            packs: Vec::new(),
-            pack: Bytes::new(),
-            updates: vec![(pb::RefKind::Bookmark, update("main", Some(old), Some(new)))],
-            pins: Vec::new(),
-            description: "move main".into(),
-            client: client.into(),
-            context: &context,
-            authority: push::Authority::Server,
-        })
+        push::publish(
+            &project,
+            push::Publish {
+                packs: Vec::new(),
+                pack: Bytes::new(),
+                updates: vec![(pb::RefKind::Bookmark, update("main", Some(old), Some(new)))],
+                pins: Vec::new(),
+                description: "move main".into(),
+                client: client.into(),
+                context: &context,
+                authority: push::Authority::Server,
+            },
+        )
     };
     let published = publish(&t1, &a, "shelter-server").await.unwrap();
     assert!(published.accepted);
@@ -1025,10 +1141,13 @@ async fn only_maintainer_approvals_count_and_the_role_gate_checks_collaborators(
     let mut objects = Objects::new();
     let t1 = objects.commit(1, &[], "trunk", BASE);
     let a = objects.commit(10, &[&t1], "a", &[("a.txt", "a\n"), ("x.txt", "x\n")]);
-    f.push_bookmarks(objects, vec![
-        update("main", None, Some(&t1)),
-        update("feature", None, Some(&a)),
-    ])
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("feature", None, Some(&a)),
+        ],
+    )
     .await;
     f.create(json!({ "bookmark": "feature" }), vec![]).await;
 
@@ -1036,17 +1155,27 @@ async fn only_maintainer_approvals_count_and_the_role_gate_checks_collaborators(
     f.approve_as(&f.carol, 1, &[(10, &a)]).await;
     let detail = f.detail(1).await;
     let gate = &detail["groups"][0]["gates"]["approvals"];
-    assert_eq!((gate["count"].as_i64(), gate["total"].as_i64()), (Some(0), Some(1)));
+    assert_eq!(
+        (gate["count"].as_i64(), gate["total"].as_i64()),
+        (Some(0), Some(1))
+    );
     assert_eq!(gate["satisfied"], false);
     assert_eq!(detail["groups"][0]["approved_by"], json!(["carol"]));
     let (status, body) = f.merge(1, true, json!({})).await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "not_mergeable"), "{body}");
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "not_mergeable"),
+        "{body}"
+    );
     assert_eq!(body["details"]["groups"][0]["approvals"]["total"], 1);
 
     // Bob maintains the project: his does.
     f.approve(1, &[(10, &a)]).await;
     let gate = f.detail(1).await["groups"][0]["gates"]["approvals"].clone();
-    assert_eq!((gate["count"].as_i64(), gate["total"].as_i64()), (Some(1), Some(2)));
+    assert_eq!(
+        (gate["count"].as_i64(), gate["total"].as_i64()),
+        (Some(1), Some(2))
+    );
     assert_eq!(gate["satisfied"], true);
 
     // The merge role: a contributor and a maintainer whose invite is pending are refused, an
@@ -1059,7 +1188,8 @@ async fn only_maintainer_approvals_count_and_the_role_gate_checks_collaborators(
     f.collaborate(&frank, ProjectRole::Maintainer, true).await;
     let olga = insert_user(&f.state, "olga", false).await;
     let owner = olga.id.clone();
-    f.configure(move |row| row.owner_id = Set(Some(owner))).await;
+    f.configure(move |row| row.owner_id = Set(Some(owner)))
+        .await;
     for (caller, allowed) in [
         (&erin, false),
         (&frank, false),
@@ -1083,7 +1213,11 @@ async fn only_maintainer_approvals_count_and_the_role_gate_checks_collaborators(
     f.configure(|row| row.trunk_merge_role = Set(ProjectRole::Admin))
         .await;
     let (status, body) = f.merge_as(&f.bob, 1, true, json!({})).await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "not_mergeable"), "{body}");
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "not_mergeable"),
+        "{body}"
+    );
     let (status, body) = f.merge_as(&olga, 1, false, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["proposal"]["proposal"]["state"], "merged");
@@ -1096,11 +1230,14 @@ async fn a_merge_lands_only_the_head_the_caller_saw() {
     let t1 = objects.commit(1, &[], "trunk", BASE);
     let a = objects.commit(10, &[&t1], "a", &[("a.txt", "a\n"), ("x.txt", "x\n")]);
     let a2 = objects.commit(11, &[&a], "a2", &[("a.txt", "a\n"), ("x.txt", "x2\n")]);
-    f.push_bookmarks(objects, vec![
-        update("main", None, Some(&t1)),
-        update("feature", None, Some(&a)),
-        update("spare", None, Some(&a2)),
-    ])
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("feature", None, Some(&a)),
+            update("spare", None, Some(&a2)),
+        ],
+    )
     .await;
     f.create(json!({ "bookmark": "feature" }), vec![]).await;
     f.approve(1, &[(10, &a)]).await;
@@ -1113,8 +1250,15 @@ async fn a_merge_lands_only_the_head_the_caller_saw() {
     let (status, body) = f
         .merge(1, false, json!({ "head_commit_id": hex_of(&a2) }))
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "stale_state"), "{body}");
-    assert_eq!(f.target(pb::RefKind::Bookmark, "main").await, Some(t1.clone()));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "stale_state"),
+        "{body}"
+    );
+    assert_eq!(
+        f.target(pb::RefKind::Bookmark, "main").await,
+        Some(t1.clone())
+    );
 
     // A push to the source after the plan makes the merge stale, although a fast-forward
     // leaves the source where it was: the source is compare-and-swapped all the same.
@@ -1127,9 +1271,19 @@ async fn a_merge_lands_only_the_head_the_caller_saw() {
         .merge(1, false, json!({ "head_commit_id": hex_of(&a) }))
         .await;
     hooks::BEFORE_PUBLISH.lock().remove(path);
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "stale_state"), "{body}");
-    assert_eq!(f.target(pb::RefKind::Bookmark, "main").await, Some(t1.clone()));
-    assert_eq!(f.target(pb::RefKind::Bookmark, "feature").await, Some(a2.clone()));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "stale_state"),
+        "{body}"
+    );
+    assert_eq!(
+        f.target(pb::RefKind::Bookmark, "main").await,
+        Some(t1.clone())
+    );
+    assert_eq!(
+        f.target(pb::RefKind::Bookmark, "feature").await,
+        Some(a2.clone())
+    );
     let row = f.row(1).await;
     assert_eq!(row.proposal.state, ProposalState::Open);
     assert_eq!(row.proposal.pending_merge, None);
@@ -1141,13 +1295,21 @@ async fn delete_bookmark_spares_the_default_and_bookmarks_in_use() {
     let mut objects = Objects::new();
     let t1 = objects.commit(1, &[], "trunk", BASE);
     let a = objects.commit(10, &[&t1], "a", &[("a.txt", "a\n"), ("x.txt", "x\n")]);
-    let b = objects.commit(11, &[&a], "b", &[("a.txt", "a\n"), ("x.txt", "x\n"), ("y.txt", "y\n")]);
-    f.push_bookmarks(objects, vec![
-        update("main", None, Some(&t1)),
-        update("release", None, Some(&t1)),
-        update("feature", None, Some(&a)),
-        update("follow-up", None, Some(&b)),
-    ])
+    let b = objects.commit(
+        11,
+        &[&a],
+        "b",
+        &[("a.txt", "a\n"), ("x.txt", "x\n"), ("y.txt", "y\n")],
+    );
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("release", None, Some(&t1)),
+            update("feature", None, Some(&a)),
+            update("follow-up", None, Some(&b)),
+        ],
+    )
     .await;
     f.create(json!({ "bookmark": "feature" }), vec![]).await;
     // #2 targets #1's source bookmark.
@@ -1160,11 +1322,21 @@ async fn delete_bookmark_spares_the_default_and_bookmarks_in_use() {
     assert_eq!(status, StatusCode::CREATED, "{detail}");
     f.approve(1, &[(10, &a)]).await;
     let (status, body) = f.merge(1, false, json!({ "delete_bookmark": true })).await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "bookmark_in_use"), "{body}");
-    assert_eq!(f.target(pb::RefKind::Bookmark, "main").await, Some(t1.clone()));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "bookmark_in_use"),
+        "{body}"
+    );
+    assert_eq!(
+        f.target(pb::RefKind::Bookmark, "main").await,
+        Some(t1.clone())
+    );
     let (status, body) = f.merge(1, false, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(f.target(pb::RefKind::Bookmark, "feature").await, Some(a.clone()));
+    assert_eq!(
+        f.target(pb::RefKind::Bookmark, "feature").await,
+        Some(a.clone())
+    );
 
     // The default bookmark is never deleted.
     let body = json!({
@@ -1179,8 +1351,15 @@ async fn delete_bookmark_spares_the_default_and_bookmarks_in_use() {
     let (status, body) = f
         .merge(number, false, json!({ "delete_bookmark": true }))
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "bookmark_in_use"), "{body}");
-    assert_eq!(f.target(pb::RefKind::Bookmark, "main").await, Some(a.clone()));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "bookmark_in_use"),
+        "{body}"
+    );
+    assert_eq!(
+        f.target(pb::RefKind::Bookmark, "main").await,
+        Some(a.clone())
+    );
 }
 
 #[tokio::test]
@@ -1190,15 +1369,19 @@ async fn a_root_already_on_the_target_fast_forwards() {
     let t1 = objects.commit(1, &[], "trunk", BASE);
     let t2 = objects.commit(2, &[&t1], "t2", &[("a.txt", "a\n"), ("z.txt", "z\n")]);
     // A merge of the target with one of its ancestors.
-    let a = objects.commit(10, &[&t2, &t1], "a", &[
-        ("a.txt", "a\n"),
-        ("x.txt", "x\n"),
-        ("z.txt", "z\n"),
-    ]);
-    f.push_bookmarks(objects, vec![
-        update("main", None, Some(&t2)),
-        update("feature", None, Some(&a)),
-    ])
+    let a = objects.commit(
+        10,
+        &[&t2, &t1],
+        "a",
+        &[("a.txt", "a\n"), ("x.txt", "x\n"), ("z.txt", "z\n")],
+    );
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t2)),
+            update("feature", None, Some(&a)),
+        ],
+    )
     .await;
     f.create(json!({ "bookmark": "feature" }), vec![]).await;
     f.approve(1, &[(10, &a)]).await;
@@ -1206,5 +1389,8 @@ async fn a_root_already_on_the_target_fast_forwards() {
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["merged_groups"][0]["fast_forward"], true);
     assert_eq!(result["new_target"], hex_of(&a));
-    assert_eq!(f.target(pb::RefKind::Bookmark, "main").await, Some(a.clone()));
+    assert_eq!(
+        f.target(pb::RefKind::Bookmark, "main").await,
+        Some(a.clone())
+    );
 }

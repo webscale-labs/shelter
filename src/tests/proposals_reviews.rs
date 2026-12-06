@@ -68,7 +68,13 @@ impl Objects {
     }
 
     /// A commit with the change ID `[seed; 16]`.
-    fn commit(&mut self, seed: u8, parents: &[&Bytes], files: &[(&str, &str)], description: &str) -> Bytes {
+    fn commit(
+        &mut self,
+        seed: u8,
+        parents: &[&Bytes],
+        files: &[(&str, &str)],
+        description: &str,
+    ) -> Bytes {
         let tree = self.tree(files);
         let mut body = format!("tree {}\n", hex::encode(&tree));
         for parent in parents {
@@ -284,11 +290,19 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
     let mut objects = Objects::new();
     let t1 = objects.commit(1, &[], &[("a.txt", "a\n"), ("b.txt", "b\n")], "trunk");
     let c1 = objects.commit(10, &[&t1], &[("a.txt", "a1\n"), ("b.txt", "b\n")], "edit a");
-    let c2 = objects.commit(11, &[&c1], &[("a.txt", "a1\n"), ("b.txt", "b1\n")], "edit b");
-    f.push(objects, vec![
-        update("main", None, Some(&t1)),
-        update("feature", None, Some(&c2)),
-    ])
+    let c2 = objects.commit(
+        11,
+        &[&c1],
+        &[("a.txt", "a1\n"), ("b.txt", "b1\n")],
+        "edit b",
+    );
+    f.push(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("feature", None, Some(&c2)),
+        ],
+    )
     .await;
     let create = json!({
         "title": "Feature",
@@ -304,11 +318,20 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
 
     // The author may only comment, and a comment needs something to say.
     let (status, body) = f.review(&f.alice, json!({ "state": "approved" })).await;
-    assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "not_allowed"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "not_allowed")
+    );
     let (status, body) = f.review(&f.alice, json!({ "state": "commented" })).await;
-    assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "empty_review"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::BAD_REQUEST, "empty_review")
+    );
     let (status, own) = f
-        .review(&f.alice, json!({ "state": "commented", "body": "Ready for review" }))
+        .review(
+            &f.alice,
+            json!({ "state": "commented", "body": "Ready for review" }),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{own}");
     assert_eq!(own["author"], "alice");
@@ -317,16 +340,28 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
 
     // Bob approves group 1, carol the whole stack.
     let (status, body) = f
-        .review(&f.bob, json!({ "state": "approved", "scope": { "group_id": "nope" } }))
+        .review(
+            &f.bob,
+            json!({ "state": "approved", "scope": { "group_id": "nope" } }),
+        )
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "group_not_found"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "group_not_found")
+    );
     let (status, bob_review) = f
-        .review(&f.bob, json!({ "state": "approved", "scope": { "group_id": group1 } }))
+        .review(
+            &f.bob,
+            json!({ "state": "approved", "scope": { "group_id": group1 } }),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{bob_review}");
     assert_eq!(bob_review["group_id"], group1.as_str());
     assert_eq!(bob_review["counts"], true);
-    assert_eq!(bob_review["commits"], json!([{ "change_id": change(10), "commit_id": hex::encode(&c1) }]));
+    assert_eq!(
+        bob_review["commits"],
+        json!([{ "change_id": change(10), "commit_id": hex::encode(&c1) }])
+    );
     let detail = f.get(&f.alice, "proposals/1", &[]).await;
     assert_eq!(approvals(&detail), [1, 0]);
     assert_eq!(detail["groups"][0]["approved_by"], json!(["bob"]));
@@ -406,7 +441,10 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
         .unwrap()
         .unwrap();
     assert!(!comment.is_pending);
-    assert_eq!(comment.review_id.unwrap().to_string(), commented["id"].as_str().unwrap());
+    assert_eq!(
+        comment.review_id.unwrap().to_string(),
+        commented["id"].as_str().unwrap()
+    );
     // A comment review leaves bob's approval in place.
     let detail = f.get(&f.alice, "proposals/1", &[]).await;
     assert_eq!(approvals(&detail), [2, 1]);
@@ -423,29 +461,65 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
     let (status, body) = f
         .rest(&f.bob, "PUT", "proposals/1/files/viewed/z.txt", &[], None)
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "file_not_changed"));
-    f.mark(&f.bob, "PUT", "proposals/1/files/viewed/a.txt").await;
-    f.mark(&f.bob, "PUT", "proposals/1/files/viewed/b.txt").await;
-    f.mark(&f.bob, "PUT", &format!("proposals/1/changes/{}/reviewed", change(10)))
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "file_not_changed")
+    );
+    f.mark(&f.bob, "PUT", "proposals/1/files/viewed/a.txt")
         .await;
+    f.mark(&f.bob, "PUT", "proposals/1/files/viewed/b.txt")
+        .await;
+    f.mark(
+        &f.bob,
+        "PUT",
+        &format!("proposals/1/changes/{}/reviewed", change(10)),
+    )
+    .await;
     let progress = f
-        .mark(&f.bob, "PUT", &format!("proposals/1/changes/{}/reviewed", change(11)))
+        .mark(
+            &f.bob,
+            "PUT",
+            &format!("proposals/1/changes/{}/reviewed", change(11)),
+        )
         .await;
     assert_eq!(progress["viewed_files"], json!(["a.txt", "b.txt"]));
-    assert_eq!((progress["files_viewed"].as_i64(), progress["file_count"].as_i64()), (Some(2), Some(2)));
-    assert_eq!(progress["reviewed_changes"], json!([change(10), change(11)]));
+    assert_eq!(
+        (
+            progress["files_viewed"].as_i64(),
+            progress["file_count"].as_i64()
+        ),
+        (Some(2), Some(2))
+    );
+    assert_eq!(
+        progress["reviewed_changes"],
+        json!([change(10), change(11)])
+    );
     assert_eq!(progress["change_count"], 2);
     let (status, body) = f
-        .rest(&f.bob, "PUT", "proposals/1/changes/zzzz/reviewed", &[], None)
+        .rest(
+            &f.bob,
+            "PUT",
+            "proposals/1/changes/zzzz/reviewed",
+            &[],
+            None,
+        )
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "change_not_found"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "change_not_found")
+    );
     // Alice's progress is her own.
     let progress = f.get(&f.alice, "proposals/1/progress", &[]).await;
     assert_eq!(progress["files_viewed"], 0);
 
     // Revision 2 rewrites change 11 (b.txt) and adds change 12 (c.txt).
     let mut objects = Objects::new();
-    let c2b = objects.commit(11, &[&c1], &[("a.txt", "a1\n"), ("b.txt", "b2\n")], "edit b");
+    let c2b = objects.commit(
+        11,
+        &[&c1],
+        &[("a.txt", "a1\n"), ("b.txt", "b2\n")],
+        "edit b",
+    );
     let c3 = objects.commit(
         12,
         &[&c2b],
@@ -465,17 +539,29 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
     assert_eq!(approvals(&detail), [2, 0]);
     // Unmarking.
     let progress = f
-        .mark(&f.bob, "DELETE", &format!("proposals/1/changes/{}/reviewed", change(10)))
+        .mark(
+            &f.bob,
+            "DELETE",
+            &format!("proposals/1/changes/{}/reviewed", change(10)),
+        )
         .await;
     assert_eq!(progress["changes_reviewed"], 0);
-    let progress = f.mark(&f.bob, "DELETE", "proposals/1/files/viewed/a.txt").await;
+    let progress = f
+        .mark(&f.bob, "DELETE", "proposals/1/files/viewed/a.txt")
+        .await;
     assert_eq!(progress["files_viewed"], 0);
-    f.mark(&f.bob, "PUT", "proposals/1/files/viewed/b.txt").await;
+    f.mark(&f.bob, "PUT", "proposals/1/files/viewed/b.txt")
+        .await;
 
     // Revision 3 rewrites change 10 (a.txt); changes 11 and 12 only rebase.
     let mut objects = Objects::new();
     let c1c = objects.commit(10, &[&t1], &[("a.txt", "a2\n"), ("b.txt", "b\n")], "edit a");
-    let c2c = objects.commit(11, &[&c1c], &[("a.txt", "a2\n"), ("b.txt", "b2\n")], "edit b");
+    let c2c = objects.commit(
+        11,
+        &[&c1c],
+        &[("a.txt", "a2\n"), ("b.txt", "b2\n")],
+        "edit b",
+    );
     let c3c = objects.commit(
         12,
         &[&c2c],
@@ -498,16 +584,31 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
         .collect();
     assert_eq!(versions, [1, 2, 3]);
     assert!(evolution["revisions"][0]["available"].as_bool().unwrap());
-    assert_eq!(evolution["revisions"][0]["reviews"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        evolution["revisions"][0]["reviews"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
     let rows = evolution["changes"].as_array().unwrap();
     let ids: Vec<&str> = rows
         .iter()
         .map(|row| row["change_id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, [change(10), change(11), change(12)]);
-    assert_eq!(transitions(&rows[0]), [json!("new"), json!("unchanged"), json!("rewritten")]);
-    assert_eq!(transitions(&rows[1]), [json!("new"), json!("rewritten"), json!("rebased")]);
-    assert_eq!(transitions(&rows[2]), [Value::Null, json!("new"), json!("rebased")]);
+    assert_eq!(
+        transitions(&rows[0]),
+        [json!("new"), json!("unchanged"), json!("rewritten")]
+    );
+    assert_eq!(
+        transitions(&rows[1]),
+        [json!("new"), json!("rewritten"), json!("rebased")]
+    );
+    assert_eq!(
+        transitions(&rows[2]),
+        [Value::Null, json!("new"), json!("rebased")]
+    );
     assert_eq!(rows[1]["cells"][2]["commit_id"], hex::encode(&c2c));
     assert_eq!(rows[2]["cells"][0]["commit_id"], Value::Null);
     assert_eq!(rows[2]["description"], "add c");
@@ -528,33 +629,62 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
     };
     let latest = f.get(&f.bob, "proposals/1/interdiff", &[]).await;
     assert_eq!(latest["truncated"], false);
-    assert_eq!((latest["from"]["version"].as_i64(), latest["to"]["version"].as_i64()), (Some(2), Some(3)));
-    assert_eq!(statuses(&latest), [
-        (change(10), "changed".to_owned()),
-        (change(11), "rebase_only".to_owned()),
-        (change(12), "rebase_only".to_owned()),
-    ]);
+    assert_eq!(
+        (
+            latest["from"]["version"].as_i64(),
+            latest["to"]["version"].as_i64()
+        ),
+        (Some(2), Some(3))
+    );
+    assert_eq!(
+        statuses(&latest),
+        [
+            (change(10), "changed".to_owned()),
+            (change(11), "rebase_only".to_owned()),
+            (change(12), "rebase_only".to_owned()),
+        ]
+    );
     let files = latest["changes"][0]["diff"]["files"].as_array().unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0]["path"], "a.txt");
     let hidden = f
-        .get(&f.bob, "proposals/1/interdiff", &[("from", "2"), ("to", "3"), ("hide_rebase_only", "true")])
+        .get(
+            &f.bob,
+            "proposals/1/interdiff",
+            &[("from", "2"), ("to", "3"), ("hide_rebase_only", "true")],
+        )
         .await;
     assert_eq!(statuses(&hidden), [(change(10), "changed".to_owned())]);
     let first = f
-        .get(&f.bob, "proposals/1/interdiff", &[("from", "1"), ("to", "2")])
+        .get(
+            &f.bob,
+            "proposals/1/interdiff",
+            &[("from", "1"), ("to", "2")],
+        )
         .await;
-    assert_eq!(statuses(&first), [
-        (change(10), "unchanged".to_owned()),
-        (change(11), "changed".to_owned()),
-        (change(12), "added".to_owned()),
-    ]);
+    assert_eq!(
+        statuses(&first),
+        [
+            (change(10), "unchanged".to_owned()),
+            (change(11), "changed".to_owned()),
+            (change(12), "added".to_owned()),
+        ]
+    );
     assert_eq!(first["changes"][1]["diff"]["files"][0]["path"], "b.txt");
     assert_eq!(first["changes"][2]["diff"]["files"][0]["path"], "c.txt");
     let (status, body) = f
-        .rest(&f.bob, "GET", "proposals/1/interdiff", &[("from", "9")], None)
+        .rest(
+            &f.bob,
+            "GET",
+            "proposals/1/interdiff",
+            &[("from", "9")],
+            None,
+        )
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "revision_not_found"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "revision_not_found")
+    );
 
     // The timeline, oldest first.
     let timeline = f.get(&f.bob, "proposals/1/timeline", &[]).await;
@@ -564,39 +694,63 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
         .map(|item| item["created_at"].as_str().unwrap())
         .collect();
     let parse = |text: &str| chrono::DateTime::parse_from_rfc3339(text).unwrap();
-    assert!(times.windows(2).all(|pair| parse(pair[0]) <= parse(pair[1])), "{timeline}");
+    assert!(
+        times
+            .windows(2)
+            .all(|pair| parse(pair[0]) <= parse(pair[1])),
+        "{timeline}"
+    );
     let kinds: Vec<String> = items
         .iter()
         .filter(|item| item["kind"] != "event")
         .map(|item| match item["kind"].as_str().unwrap() {
             "revision" => format!("revision {}", item["revision"]["version"]),
-            "review" => format!("{} {}", item["actor"].as_str().unwrap(), item["review"]["state"].as_str().unwrap()),
+            "review" => format!(
+                "{} {}",
+                item["actor"].as_str().unwrap(),
+                item["review"]["state"].as_str().unwrap()
+            ),
             "comment" => format!("comment {}", item["comment"]["body"].as_str().unwrap()),
             other => other.to_owned(),
         })
         .collect();
-    assert_eq!(kinds, [
-        "revision 1",
-        "alice commented",
-        "bob approved",
-        "comment Looks good so far",
-        "carol approved",
-        "bob commented",
-        "revision 2",
-        "revision 3",
-    ]);
+    assert_eq!(
+        kinds,
+        [
+            "revision 1",
+            "alice commented",
+            "bob approved",
+            "comment Looks good so far",
+            "carol approved",
+            "bob commented",
+            "revision 2",
+            "revision 3",
+        ]
+    );
 
     // A closed proposal takes no review and no marks.
     let (status, body) = f
-        .rest(&f.alice, "PATCH", "proposals/1", &[], Some(json!({ "state": "closed" })))
+        .rest(
+            &f.alice,
+            "PATCH",
+            "proposals/1",
+            &[],
+            Some(json!({ "state": "closed" })),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = f.review(&f.bob, json!({ "state": "approved" })).await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "proposal_closed"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "proposal_closed")
+    );
     let (status, body) = f
         .rest(&f.bob, "PUT", "proposals/1/files/viewed/a.txt", &[], None)
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "proposal_closed"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "proposal_closed")
+    );
 }
 
 /// Creates proposal #1 from bookmark `feature` as alice.
@@ -628,10 +782,13 @@ async fn reviews_check_the_head_and_count_only_maintainer_approvals() {
     let mut objects = Objects::new();
     let t1 = objects.commit(1, &[], &[("a.txt", "a\n")], "trunk");
     let c1 = objects.commit(10, &[&t1], &[("a.txt", "a1\n")], "edit a");
-    f.push(objects, vec![
-        update("main", None, Some(&t1)),
-        update("feature", None, Some(&c1)),
-    ])
+    f.push(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("feature", None, Some(&c1)),
+        ],
+    )
     .await;
     create_proposal(&f).await;
 
@@ -640,7 +797,10 @@ async fn reviews_check_the_head_and_count_only_maintainer_approvals() {
     assert_eq!(status, StatusCode::CREATED, "{review}");
     assert_eq!(review["counts"], false);
     let (status, review) = f
-        .review(&f.bob, json!({ "state": "approved", "head_commit_id": hex::encode(&c1) }))
+        .review(
+            &f.bob,
+            json!({ "state": "approved", "head_commit_id": hex::encode(&c1) }),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{review}");
     assert_eq!(review["counts"], true);
@@ -649,7 +809,12 @@ async fn reviews_check_the_head_and_count_only_maintainer_approvals() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|review| (review["author"].as_str().unwrap(), review["counts"].as_bool().unwrap()))
+        .map(|review| {
+            (
+                review["author"].as_str().unwrap(),
+                review["counts"].as_bool().unwrap(),
+            )
+        })
         .collect();
     assert_eq!(counts, [("dave", false), ("bob", true)]);
 
@@ -659,16 +824,29 @@ async fn reviews_check_the_head_and_count_only_maintainer_approvals() {
     f.push(objects, vec![update("feature", Some(&c1), Some(&c2))])
         .await;
     let (status, body) = f
-        .review(&f.carol, json!({ "state": "approved", "head_commit_id": hex::encode(&c1) }))
+        .review(
+            &f.carol,
+            json!({ "state": "approved", "head_commit_id": hex::encode(&c1) }),
+        )
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "stale_state"), "{body}");
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "stale_state"),
+        "{body}"
+    );
     let reviews = f.get(&f.alice, "proposals/1/reviews", &[]).await;
     assert_eq!(reviews.as_array().unwrap().len(), 2);
     let (status, review) = f
-        .review(&f.carol, json!({ "state": "approved", "head_commit_id": hex::encode(&c2) }))
+        .review(
+            &f.carol,
+            json!({ "state": "approved", "head_commit_id": hex::encode(&c2) }),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{review}");
-    assert_eq!(review["commits"], json!([{ "change_id": change(10), "commit_id": hex::encode(&c2) }]));
+    assert_eq!(
+        review["commits"],
+        json!([{ "change_id": change(10), "commit_id": hex::encode(&c2) }])
+    );
 }
 
 /// A review racing a close either lands while the proposal is open or is refused: submitting
@@ -679,30 +857,52 @@ async fn a_review_racing_a_close_never_lands_on_the_closed_proposal() {
     let mut objects = Objects::new();
     let t1 = objects.commit(1, &[], &[("a.txt", "a\n")], "trunk");
     let c1 = objects.commit(10, &[&t1], &[("a.txt", "a1\n")], "edit a");
-    f.push(objects, vec![
-        update("main", None, Some(&t1)),
-        update("feature", None, Some(&c1)),
-    ])
+    f.push(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("feature", None, Some(&c1)),
+        ],
+    )
     .await;
     create_proposal(&f).await;
     for round in 0..6 {
         if round > 0 {
             let (status, body) = f
-                .rest(&f.alice, "PATCH", "proposals/1", &[], Some(json!({ "state": "open" })))
+                .rest(
+                    &f.alice,
+                    "PATCH",
+                    "proposals/1",
+                    &[],
+                    Some(json!({ "state": "open" })),
+                )
                 .await;
             assert_eq!(status, StatusCode::OK, "{body}");
         }
-        let close = f.rest(&f.alice, "PATCH", "proposals/1", &[], Some(json!({ "state": "closed" })));
-        let review = f.review(&f.bob, json!({ "state": "approved", "body": format!("round {round}") }));
+        let close = f.rest(
+            &f.alice,
+            "PATCH",
+            "proposals/1",
+            &[],
+            Some(json!({ "state": "closed" })),
+        );
+        let review = f.review(
+            &f.bob,
+            json!({ "state": "approved", "body": format!("round {round}") }),
+        );
         let ((closed, close_body), (reviewed, review_body)) = tokio::join!(close, review);
         assert_eq!(closed, StatusCode::OK, "{close_body}");
         match reviewed {
             StatusCode::CREATED => {
                 let closed_at = proposal_row(&f).await.proposal.closed_at.unwrap();
-                let created =
-                    chrono::DateTime::parse_from_rfc3339(review_body["created_at"].as_str().unwrap())
-                        .unwrap();
-                assert!(created <= closed_at, "review {created} after the close {closed_at}");
+                let created = chrono::DateTime::parse_from_rfc3339(
+                    review_body["created_at"].as_str().unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    created <= closed_at,
+                    "review {created} after the close {closed_at}"
+                );
             }
             StatusCode::CONFLICT => assert_eq!(code(&review_body), "proposal_closed"),
             other => panic!("{other}: {review_body}"),
@@ -720,10 +920,13 @@ async fn evolution_classifies_a_missing_change_by_the_merges_of_its_time() {
     let t1 = objects.commit(1, &[], &[("a.txt", "a\n"), ("b.txt", "b\n")], "trunk");
     let a = objects.commit(10, &[&t1], &[("a.txt", "a1\n"), ("b.txt", "b\n")], "edit a");
     let b = objects.commit(11, &[&a], &[("a.txt", "a1\n"), ("b.txt", "b1\n")], "edit b");
-    f.push(objects, vec![
-        update("main", None, Some(&t1)),
-        update("feature", None, Some(&b)),
-    ])
+    f.push(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("feature", None, Some(&b)),
+        ],
+    )
     .await;
     create_proposal(&f).await;
     let mut objects = Objects::new();
@@ -776,11 +979,17 @@ async fn evolution_classifies_a_missing_change_by_the_merges_of_its_time() {
         transitions(found)
     };
     let evolution = f.get(&f.bob, "proposals/1/evolution", &[]).await;
-    assert_eq!(row_of(&evolution), [json!("new"), json!("abandoned"), json!("new")]);
+    assert_eq!(
+        row_of(&evolution),
+        [json!("new"), json!("abandoned"), json!("new")]
+    );
     // Had it landed before revision 2, it would be merged there.
     let mut early: proposal_merge_group::ActiveModel = group.into();
     early.merged_op_seq = Set(Some(op_seq(2)));
     early.update(&f.state.db).await.unwrap();
     let evolution = f.get(&f.bob, "proposals/1/evolution", &[]).await;
-    assert_eq!(row_of(&evolution), [json!("new"), json!("merged"), json!("new")]);
+    assert_eq!(
+        row_of(&evolution),
+        [json!("new"), json!("merged"), json!("new")]
+    );
 }

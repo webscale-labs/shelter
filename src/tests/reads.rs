@@ -108,7 +108,13 @@ impl Fixture {
             added_packs: vec![],
             ..Default::default()
         };
-        assert!(self.store.storage.publish_op(project.id, &op).await.unwrap());
+        assert!(
+            self.store
+                .storage
+                .publish_op(project.id, &op)
+                .await
+                .unwrap()
+        );
     }
 
     async fn snapshot(&self, at_op: Option<u64>) -> Snapshot {
@@ -279,7 +285,10 @@ async fn resolves_refs_prefixes_and_trunk() {
     assert_eq!(info.parents, [commit_id(&a)]);
     assert_eq!(info.description, "second\n");
     assert_eq!(info.author.email, "alice@example.com");
-    assert_eq!(info.author.timestamp.timestamp, MillisSinceEpoch(1_700_000_000_000));
+    assert_eq!(
+        info.author.timestamp.timestamp,
+        MillisSinceEpoch(1_700_000_000_000)
+    );
     assert_eq!(info.author.timestamp.tz_offset, 60);
     assert!(!info.conflicted && !info.divergent && !info.signed);
     // The shortest prefixes resolve back to the commit.
@@ -293,10 +302,22 @@ async fn resolves_refs_prefixes_and_trunk() {
         snapshot.resolve("nope").await,
         Err(ResolveError::NotFound(name)) if name == "nope"
     ));
-    assert!(matches!(snapshot.resolve("none()").await, Err(ResolveError::NotFound(_))));
-    assert!(matches!(snapshot.resolve("::main").await, Err(ResolveError::TooMany(_))));
-    assert!(matches!(snapshot.resolve("main &").await, Err(ResolveError::Parse(_))));
-    assert!(matches!(snapshot.resolve("nofn()").await, Err(ResolveError::Parse(_))));
+    assert!(matches!(
+        snapshot.resolve("none()").await,
+        Err(ResolveError::NotFound(_))
+    ));
+    assert!(matches!(
+        snapshot.resolve("::main").await,
+        Err(ResolveError::TooMany(_))
+    ));
+    assert!(matches!(
+        snapshot.resolve("main &").await,
+        Err(ResolveError::Parse(_))
+    ));
+    assert!(matches!(
+        snapshot.resolve("nofn()").await,
+        Err(ResolveError::Parse(_))
+    ));
 }
 
 #[tokio::test]
@@ -344,7 +365,10 @@ async fn ambiguous_prefixes_and_divergent_changes() {
     ));
     let change = reverse_hex(&[0x40; 16]);
     match snapshot.resolve(&change).await {
-        Err(ResolveError::Divergent { symbol, mut commits }) => {
+        Err(ResolveError::Divergent {
+            symbol,
+            mut commits,
+        }) => {
             assert_eq!(symbol, change);
             commits.sort();
             let mut expected = vec![commit_id(&left), commit_id(&right)];
@@ -394,7 +418,14 @@ async fn conflicted_bookmarks_are_kept_as_merges() {
         added_packs: vec![],
         ..Default::default()
     };
-    assert!(fixture.store.storage.publish_op(project.id, &op).await.unwrap());
+    assert!(
+        fixture
+            .store
+            .storage
+            .publish_op(project.id, &op)
+            .await
+            .unwrap()
+    );
 
     let snapshot = fixture.snapshot(None).await;
     assert_eq!(snapshot.op_seq(), seq);
@@ -458,7 +489,10 @@ async fn evaluate_pages_through_ancestors() {
         Err(ResolveError::Parse(_))
     ));
     // jj evaluates the revset but rejects it: a user error, not an internal one.
-    let err = snapshot.evaluate("exactly(::main, 1)", 0, 10).await.unwrap_err();
+    let err = snapshot
+        .evaluate("exactly(::main, 1)", 0, 10)
+        .await
+        .unwrap_err();
     assert!(matches!(err, ResolveError::Evaluation(_)), "{err:?}");
     assert_eq!(ApiError::from(err).status, StatusCode::BAD_REQUEST);
 }
@@ -573,12 +607,20 @@ async fn older_operations_keep_their_view() {
     // `b` is not visible at the older operation, but jj knows it as a hidden commit.
     let page = older.evaluate("all()", 0, 10).await.unwrap();
     assert_eq!(page.items.len(), 2);
-    assert_eq!(older.resolve(&hex::encode(&b)).await.unwrap(), commit_id(&b));
-    assert!(older.evaluate("hidden()", 0, 10).await.unwrap().items.is_empty());
+    assert_eq!(
+        older.resolve(&hex::encode(&b)).await.unwrap(),
+        commit_id(&b)
+    );
+    assert!(
+        older
+            .evaluate("hidden()", 0, 10)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
     // Each Shelter operation is one jj operation that names it.
-    let attribute = older.repo().operation().metadata().attributes
-        ["shelter.op_seq"]
-        .clone();
+    let attribute = older.repo().operation().metadata().attributes["shelter.op_seq"].clone();
     assert_eq!(attribute, first.to_string());
 
     let missing = fixture
@@ -717,9 +759,10 @@ async fn pruned_commits_rebuild_the_cache() {
     assert!(indexed);
     drop(snapshot);
 
-    let report = crate::server::prune::prune(fixture.store.storage.clone(), &Fixture::path(), false)
-        .await
-        .unwrap();
+    let report =
+        crate::server::prune::prune(fixture.store.storage.clone(), &Fixture::path(), false)
+            .await
+            .unwrap();
     assert!(report.removed_objects > 0);
 
     // This process picks up the prune; so does a new one.
@@ -738,7 +781,8 @@ async fn pruned_commits_rebuild_the_cache() {
 }
 
 /// A signature header, as `git commit -S` writes it.
-const GPGSIG: &str = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEE\n -----END PGP SIGNATURE-----\n";
+const GPGSIG: &str =
+    "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdFiEE\n -----END PGP SIGNATURE-----\n";
 
 /// Signed and merge commits read through the backend, and every object read the same through
 /// `ShelterBackend` and jj's `GitBackend`.
@@ -864,7 +908,11 @@ async fn trunk_falls_back_to_root_and_takes_the_latest_term() {
     let older = objects.commit_with(1, &[], &tree, 1_700_000_100, "", "older");
     let newer = objects.commit_with(2, &[], &tree, 1_700_000_200, "", "newer");
     fixture
-        .push(objects, &[("other", &older), ("next", &newer)], &[("v1", &older)])
+        .push(
+            objects,
+            &[("other", &older), ("next", &newer)],
+            &[("v1", &older)],
+        )
         .await;
     let snapshot = fixture.snapshot(None).await;
     // No `main`: trunk() is the root commit, like jj's.
@@ -875,18 +923,39 @@ async fn trunk_falls_back_to_root_and_takes_the_latest_term() {
     let ids: Vec<CommitId> = mutable.items.iter().map(|info| info.id.clone()).collect();
     assert_eq!(ids, [commit_id(&newer)]);
     assert_eq!(
-        snapshot.resolve("immutable_heads() ~ root()").await.unwrap(),
+        snapshot
+            .resolve("immutable_heads() ~ root()")
+            .await
+            .unwrap(),
         commit_id(&older)
     );
-    assert_eq!(snapshot.evaluate("visible()", 0, 10).await.unwrap().items.len(), 3);
-    assert!(snapshot.evaluate("mine()", 0, 10).await.unwrap().items.is_empty());
+    assert_eq!(
+        snapshot
+            .evaluate("visible()", 0, 10)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        3
+    );
+    assert!(
+        snapshot
+            .evaluate("mine()", 0, 10)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
 
     // A conflicted `main`: trunk() is its latest added term.
     fixture
         .set_conflicted_bookmark("main", vec![older.clone(), Bytes::new(), newer.clone()])
         .await;
     let snapshot = fixture.snapshot(None).await;
-    assert_eq!(snapshot.resolve("trunk()").await.unwrap(), commit_id(&newer));
+    assert_eq!(
+        snapshot.resolve("trunk()").await.unwrap(),
+        commit_id(&newer)
+    );
 }
 
 /// Only added terms of a conflicted ref are visible; every stored commit is known, as hidden if
@@ -912,12 +981,22 @@ async fn removed_terms_and_unreferenced_commits_are_hidden() {
     let page = snapshot.evaluate("all()", 0, 10).await.unwrap();
     let mut ids: Vec<CommitId> = page.items.iter().map(|info| info.id.clone()).collect();
     ids.sort();
-    let mut expected = vec![commit_id(&left), commit_id(&right), CommitId::from_bytes(&ROOT)];
+    let mut expected = vec![
+        commit_id(&left),
+        commit_id(&right),
+        CommitId::from_bytes(&ROOT),
+    ];
     expected.sort();
     assert_eq!(ids, expected);
     // Hidden but known.
-    assert_eq!(snapshot.resolve(&hex::encode(&base)).await.unwrap(), commit_id(&base));
-    assert_eq!(snapshot.resolve(&hex::encode(&dropped)).await.unwrap(), commit_id(&dropped));
+    assert_eq!(
+        snapshot.resolve(&hex::encode(&base)).await.unwrap(),
+        commit_id(&base)
+    );
+    assert_eq!(
+        snapshot.resolve(&hex::encode(&dropped)).await.unwrap(),
+        commit_id(&dropped)
+    );
 }
 
 #[tokio::test]
@@ -932,8 +1011,14 @@ async fn unknown_commits_and_pruned_operations_are_not_found() {
     fixture.push(objects, &[("main", &b)], &[]).await;
 
     let snapshot = fixture.snapshot(None).await;
-    let err = snapshot.commit(&CommitId::new(vec![0xab; 20])).await.unwrap_err();
-    assert_eq!((err.status, err.code), (StatusCode::NOT_FOUND, "object_not_found"));
+    let err = snapshot
+        .commit(&CommitId::new(vec![0xab; 20]))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.status, err.code),
+        (StatusCode::NOT_FOUND, "object_not_found")
+    );
     let err = ApiError::from(snapshot.resolve("nope").await.unwrap_err());
     assert_eq!(err.status, StatusCode::NOT_FOUND);
     drop(snapshot);
@@ -948,7 +1033,10 @@ async fn unknown_commits_and_pruned_operations_are_not_found() {
         .await
         .err()
         .unwrap();
-    assert_eq!((err.status, err.code), (StatusCode::NOT_FOUND, "operation_not_found"));
+    assert_eq!(
+        (err.status, err.code),
+        (StatusCode::NOT_FOUND, "operation_not_found")
+    );
 }
 
 /// Sets a flag when dropped, at the end of a job.
@@ -1157,7 +1245,10 @@ async fn rest_get(
     let response = rest_read(&fixture.state, &rest_segments(resource), &query).await;
     let status = response.status();
     assert_eq!(response.headers()["content-type"], "application/json");
-    (status, serde_json::from_slice(&body_bytes(response).await).unwrap())
+    (
+        status,
+        serde_json::from_slice(&body_bytes(response).await).unwrap(),
+    )
 }
 
 async fn body_bytes(response: treat::axum::response::Response) -> Bytes {
@@ -1176,9 +1267,7 @@ async fn reads_serve_refs_revisions_logs_and_commits() {
     let tree = objects.tree("a.txt", b"a\n");
     let a = objects.commit(1, &ROOT, &tree, "a");
     let b = objects.commit(2, &a, &tree, "b");
-    let seq = fixture
-        .push(objects, &[("main", &b)], &[("v1", &a)])
-        .await;
+    let seq = fixture.push(objects, &[("main", &b)], &[("v1", &a)]).await;
     fixture
         .set_conflicted_bookmark("split", vec![a.clone(), ROOT.to_vec().into(), b.clone()])
         .await;
@@ -1208,31 +1297,57 @@ async fn reads_serve_refs_revisions_logs_and_commits() {
     assert_eq!(commit.author.tz_offset_minutes, 60);
     let prefix = &commit.change_id[..usize::try_from(commit.change_prefix_len).unwrap()];
     assert_eq!(
-        reads::resolve(&fixture.state, &path, prefix).await.unwrap().commit,
+        reads::resolve(&fixture.state, &path, prefix)
+            .await
+            .unwrap()
+            .commit,
         *commit
     );
-    let err = reads::resolve(&fixture.state, &path, "split").await.unwrap_err();
-    assert_eq!((err.status, err.code), (StatusCode::CONFLICT, "conflicted_ref"));
+    let err = reads::resolve(&fixture.state, &path, "split")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.status, err.code),
+        (StatusCode::CONFLICT, "conflicted_ref")
+    );
 
     // The default log is every visible commit, root included, children first.
-    let page = reads::log(&fixture.state, &path, None, 0, Some(2)).await.unwrap();
+    let page = reads::log(&fixture.state, &path, None, 0, Some(2))
+        .await
+        .unwrap();
     assert_eq!(page.revset, reads::DEFAULT_LOG_REVSET);
     let ids: Vec<&str> = page.commits.iter().map(|c| c.commit_id.as_str()).collect();
     assert_eq!(ids, [hex::encode(&b), hex::encode(&a)]);
     assert!(page.more);
-    let page = reads::log(&fixture.state, &path, Some("::v1"), 1, None).await.unwrap();
+    let page = reads::log(&fixture.state, &path, Some("::v1"), 1, None)
+        .await
+        .unwrap();
     assert_eq!(page.offset, 1);
     assert_eq!(page.commits[0].commit_id, hex::encode(ROOT));
     assert!(!page.more);
-    let err = reads::log(&fixture.state, &path, None, 0, Some(0)).await.unwrap_err();
+    let err = reads::log(&fixture.state, &path, None, 0, Some(0))
+        .await
+        .unwrap_err();
     assert_eq!(err.code, "bad_limit");
 
-    let view = reads::commit(&fixture.state, &path, &hex::encode(&a)).await.unwrap();
+    let view = reads::commit(&fixture.state, &path, &hex::encode(&a))
+        .await
+        .unwrap();
     assert_eq!(view.commit.description, "a\n");
-    let err = reads::commit(&fixture.state, &path, &hex::encode(&a)[..12]).await.unwrap_err();
-    assert_eq!((err.status, err.code), (StatusCode::BAD_REQUEST, "bad_commit_id"));
-    let err = reads::commit(&fixture.state, &path, &"ab".repeat(20)).await.unwrap_err();
-    assert_eq!((err.status, err.code), (StatusCode::NOT_FOUND, "object_not_found"));
+    let err = reads::commit(&fixture.state, &path, &hex::encode(&a)[..12])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.status, err.code),
+        (StatusCode::BAD_REQUEST, "bad_commit_id")
+    );
+    let err = reads::commit(&fixture.state, &path, &"ab".repeat(20))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.status, err.code),
+        (StatusCode::NOT_FOUND, "object_not_found")
+    );
 }
 
 #[tokio::test]
@@ -1254,8 +1369,12 @@ async fn rest_serves_json_and_json_errors() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(view["commit"]["commitId"], hex::encode(&a));
 
-    let (status, page) =
-        rest_get(&fixture, "log", &[("revset", "::feature/x"), ("limit", "1")]).await;
+    let (status, page) = rest_get(
+        &fixture,
+        "log",
+        &[("revset", "::feature/x"), ("limit", "1")],
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page["commits"][0]["commitId"], hex::encode(&b));
     assert_eq!(page["more"], true);
@@ -1265,14 +1384,38 @@ async fn rest_serves_json_and_json_errors() {
     assert_eq!(view["commit"]["parents"][0], hex::encode(&a));
 
     for (resource, query, status, code) in [
-        ("revisions/nope", vec![], StatusCode::NOT_FOUND, "revision_not_found"),
-        ("log", vec![("revset", "::(")], StatusCode::BAD_REQUEST, "bad_revset"),
-        ("log", vec![("offset", "-1")], StatusCode::BAD_REQUEST, "bad_parameter"),
-        ("commits/xyz", vec![], StatusCode::BAD_REQUEST, "bad_commit_id"),
+        (
+            "revisions/nope",
+            vec![],
+            StatusCode::NOT_FOUND,
+            "revision_not_found",
+        ),
+        (
+            "log",
+            vec![("revset", "::(")],
+            StatusCode::BAD_REQUEST,
+            "bad_revset",
+        ),
+        (
+            "log",
+            vec![("offset", "-1")],
+            StatusCode::BAD_REQUEST,
+            "bad_parameter",
+        ),
+        (
+            "commits/xyz",
+            vec![],
+            StatusCode::BAD_REQUEST,
+            "bad_commit_id",
+        ),
         ("bogus", vec![], StatusCode::NOT_FOUND, "not_found"),
     ] {
         let (actual, body) = rest_get(&fixture, resource, &query).await;
-        assert_eq!((actual, body["code"].as_str().unwrap()), (status, code), "{resource}");
+        assert_eq!(
+            (actual, body["code"].as_str().unwrap()),
+            (status, code),
+            "{resource}"
+        );
         assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
     }
     let segments = ["nobody", "nothing", "refs"].map(str::to_owned);
@@ -1370,9 +1513,15 @@ async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
     assert_eq!(file.kind, EntryKind::Symlink);
     assert_eq!(file.symlink_target.as_deref(), Some("README.md"));
     let err = browse(None, "nope").await.unwrap_err();
-    assert_eq!((err.status, err.code), (StatusCode::NOT_FOUND, "path_not_found"));
+    assert_eq!(
+        (err.status, err.code),
+        (StatusCode::NOT_FOUND, "path_not_found")
+    );
     let err = browse(None, "../x").await.unwrap_err();
-    assert_eq!((err.status, err.code), (StatusCode::BAD_REQUEST, "bad_path"));
+    assert_eq!(
+        (err.status, err.code),
+        (StatusCode::BAD_REQUEST, "bad_path")
+    );
 
     let readme = reads::readme(&fixture.state, &path).await.unwrap().unwrap();
     assert_eq!(readme.path, "README.md");
@@ -1385,14 +1534,19 @@ async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
     assert_eq!(response.status(), StatusCode::OK);
     let headers = response.headers().clone();
     assert_eq!(headers["content-type"], "application/octet-stream");
-    assert_eq!(headers["content-disposition"], "attachment; filename=\"tool\"");
+    assert_eq!(
+        headers["content-disposition"],
+        "attachment; filename=\"tool\""
+    );
     assert_eq!(headers["cache-control"], "private, no-cache");
     assert_eq!(headers["x-content-type-options"], "nosniff");
     assert_eq!(&body_bytes(response).await[..], b"\x7fELF\0\0\x01");
     let resource = format!("raw/{}/README.md", hex::encode(&a));
-    let response =
-        rest_read(&fixture.state, &rest_segments(&resource), &vec![]).await;
-    assert_eq!(response.headers()["content-type"], "text/plain; charset=utf-8");
+    let response = rest_read(&fixture.state, &rest_segments(&resource), &vec![]).await;
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; charset=utf-8"
+    );
     // A full commit ID that names the commit it resolves to is immutable, and so is
     // `commit_id(…)` of it; nothing is for shared caches.
     assert_eq!(
@@ -1400,15 +1554,17 @@ async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
         "private, max-age=31536000, immutable"
     );
     let resource = format!("raw/commit_id({})/README.md", hex::encode(&a));
-    let response =
-        rest_read(&fixture.state, &rest_segments(&resource), &vec![]).await;
+    let response = rest_read(&fixture.state, &rest_segments(&resource), &vec![]).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers()["cache-control"],
         "private, max-age=31536000, immutable"
     );
     let (status, body) = rest_get(&fixture, "raw/main/docs", &[]).await;
-    assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("is_directory")));
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("is_directory"))
+    );
     let (status, body) = rest_get(&fixture, "files/main/docs/guide.md", &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["file"]["text"], "# Guide\n");
@@ -1426,11 +1582,16 @@ async fn conflicted_paths_list_and_read_as_conflicts() {
     fixture.push(objects, &[("main", &id)], &[]).await;
     let path = Fixture::path();
 
-    let view = reads::browse(&fixture.state, &path, None, "").await.unwrap();
+    let view = reads::browse(&fixture.state, &path, None, "")
+        .await
+        .unwrap();
     assert!(view.commit.conflicted);
     let entries = view.entries.unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!((entries[0].name.as_str(), entries[0].kind), ("a.txt", EntryKind::Conflict));
+    assert_eq!(
+        (entries[0].name.as_str(), entries[0].kind),
+        ("a.txt", EntryKind::Conflict)
+    );
     let file = reads::browse(&fixture.state, &path, None, "a.txt")
         .await
         .unwrap()
@@ -1502,19 +1663,37 @@ async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
     let mut objects = Objects::new();
     let tree_a = files_tree(
         &mut objects,
-        &[("a.txt", b"one\ntwo\n"), ("bin", b"\0\x01"), ("gone.txt", b"bye\n")],
+        &[
+            ("a.txt", b"one\ntwo\n"),
+            ("bin", b"\0\x01"),
+            ("gone.txt", b"bye\n"),
+        ],
     );
     let tree_b = files_tree(
         &mut objects,
-        &[("a.txt", b"one\nTWO\n"), ("bin", b"\0\x02"), ("new.txt", b"new")],
+        &[
+            ("a.txt", b"one\nTWO\n"),
+            ("bin", b"\0\x02"),
+            ("new.txt", b"new"),
+        ],
     );
     let tree_c = files_tree(
         &mut objects,
-        &[("a.txt", b"one\ntwo\n"), ("bin", b"\0\x01"), ("c.txt", b"c\n"), ("gone.txt", b"bye\n")],
+        &[
+            ("a.txt", b"one\ntwo\n"),
+            ("bin", b"\0\x01"),
+            ("c.txt", b"c\n"),
+            ("gone.txt", b"bye\n"),
+        ],
     );
     let tree_m = files_tree(
         &mut objects,
-        &[("a.txt", b"one\nTWO\n"), ("bin", b"\0\x02"), ("c.txt", b"c\n"), ("new.txt", b"new")],
+        &[
+            ("a.txt", b"one\nTWO\n"),
+            ("bin", b"\0\x02"),
+            ("c.txt", b"c\n"),
+            ("new.txt", b"new"),
+        ],
     );
     let a = objects.commit(1, &ROOT, &tree_a, "a");
     let b = objects.commit(2, &a, &tree_b, "b");
@@ -1526,13 +1705,23 @@ async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
         .await;
     let path = Fixture::path();
 
-    let view = reads::diff(&fixture.state, &path, &hex::encode(&b)).await.unwrap();
+    let view = reads::diff(&fixture.state, &path, &hex::encode(&b))
+        .await
+        .unwrap();
     assert_eq!(view.commit.commit_id, hex::encode(&b));
     assert!(view.from.is_none());
     let summary: Vec<(&str, FileChange, bool, i64, i64)> = view
         .files
         .iter()
-        .map(|file| (file.path.as_str(), file.change, file.binary, file.additions, file.deletions))
+        .map(|file| {
+            (
+                file.path.as_str(),
+                file.change,
+                file.binary,
+                file.additions,
+                file.deletions,
+            )
+        })
         .collect();
     assert_eq!(
         summary,
@@ -1570,12 +1759,16 @@ async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
     let view = reads::diff(&fixture.state, &path, "main").await.unwrap();
     assert!(view.files.is_empty() && view.changed == 0);
 
-    let view = reads::compare(&fixture.state, &path, &hex::encode(&a), "main").await.unwrap();
+    let view = reads::compare(&fixture.state, &path, &hex::encode(&a), "main")
+        .await
+        .unwrap();
     assert_eq!(view.from.as_ref().unwrap().commit_id, hex::encode(&a));
     let paths: Vec<&str> = view.files.iter().map(|file| file.path.as_str()).collect();
     assert_eq!(paths, ["a.txt", "bin", "c.txt", "gone.txt", "new.txt"]);
 
-    let view = reads::diff(&fixture.state, &path, "conflicted").await.unwrap();
+    let view = reads::diff(&fixture.state, &path, "conflicted")
+        .await
+        .unwrap();
     let file = &view.files[0];
     assert!(file.conflicted && view.commit.conflicted);
     let patch = file.patch.as_deref().unwrap();
@@ -1584,7 +1777,8 @@ async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
     let (status, body) = rest_get(&fixture, &format!("diff/{}", hex::encode(&b)), &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["files"][0]["change"], "modified");
-    let (status, body) = rest_get(&fixture, &format!("compare/{}/main", hex::encode(&a)), &[]).await;
+    let (status, body) =
+        rest_get(&fixture, &format!("compare/{}/main", hex::encode(&a)), &[]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["changed"], 5);
 }
@@ -1710,9 +1904,13 @@ async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
         ],
     );
     let parent = objects.commit(1, &ROOT, &base.0, "base");
-    let merged = merge_commit(&mut objects, 5, &parent, &[&side1, &base, &side2], &[
-        "left", "base", "right",
-    ]);
+    let merged = merge_commit(
+        &mut objects,
+        5,
+        &parent,
+        &[&side1, &base, &side2],
+        &["left", "base", "right"],
+    );
     fixture.push(objects, &[("main", &merged)], &[]).await;
 
     let snapshot = fixture.snapshot(None).await;
@@ -1721,14 +1919,17 @@ async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
         path: path.to_owned(),
         kind,
     };
-    assert_eq!(snapshot.conflicted_paths(&id).await.unwrap().paths, [
-        summary("added.txt", ConflictKind::AddAdd),
-        summary("bin", ConflictKind::Binary),
-        summary("content.txt", ConflictKind::Content),
-        summary("deleted.txt", ConflictKind::ModifyDelete),
-        summary("link", ConflictKind::Type),
-        summary("tool.sh", ConflictKind::Executable),
-    ]);
+    assert_eq!(
+        snapshot.conflicted_paths(&id).await.unwrap().paths,
+        [
+            summary("added.txt", ConflictKind::AddAdd),
+            summary("bin", ConflictKind::Binary),
+            summary("content.txt", ConflictKind::Content),
+            summary("deleted.txt", ConflictKind::ModifyDelete),
+            summary("link", ConflictKind::Type),
+            summary("tool.sh", ConflictKind::Executable),
+        ]
+    );
     assert!(
         snapshot
             .conflicted_paths(&commit_id(&parent))
@@ -1775,7 +1976,10 @@ async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
         file(
             "deleted.txt",
             ConflictKind::ModifyDelete,
-            vec![plain_term("left", &["Regular file."]), plain_term("right", &[])],
+            vec![
+                plain_term("left", &["Regular file."]),
+                plain_term("right", &[])
+            ],
             vec![plain_term("base", &["Regular file."])],
         )
     );
@@ -1816,7 +2020,10 @@ async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
     };
     assert_eq!(conflict("bin"), None);
     assert_eq!(conflict("tool.sh"), Some(reads::ConflictKind::Executable));
-    assert_eq!(conflict("deleted.txt"), Some(reads::ConflictKind::ModifyDelete));
+    assert_eq!(
+        conflict("deleted.txt"),
+        Some(reads::ConflictKind::ModifyDelete)
+    );
     assert_eq!(conflict("content.txt"), Some(reads::ConflictKind::Content));
 
     let (status, body) = rest_get(&fixture, "conflicts/main", &[]).await;
@@ -1875,11 +2082,17 @@ async fn content_conflicts_read_as_regions_and_conflicted_commits_are_found() {
     let left = file(&mut objects, b"one\ntwo\nTHREE-left\nfour\nfive\n");
     let right = file(&mut objects, b"one\ntwo\nthree-right\r\nfour\nfive\n");
     let parent = objects.commit(1, &ROOT, &base.0, "base");
-    let three = merge_commit(&mut objects, 5, &parent, &[&left, &base, &right], &[
-        "qpvuntsm 90bbf324 \"Left change\"",
-        "",
-        "rlvkpnrz 12ab34cd \"Right change\" (rebased revision)",
-    ]);
+    let three = merge_commit(
+        &mut objects,
+        5,
+        &parent,
+        &[&left, &base, &right],
+        &[
+            "qpvuntsm 90bbf324 \"Left change\"",
+            "",
+            "rlvkpnrz 12ab34cd \"Right change\" (rebased revision)",
+        ],
+    );
     let s1 = file(&mut objects, b"a\nX1\nz\n");
     let b1 = file(&mut objects, b"a\nb\nz\n");
     let s2 = file(&mut objects, b"a\nX2\nz\n");
@@ -1899,30 +2112,33 @@ async fn content_conflicts_read_as_regions_and_conflicted_commits_are_found() {
         .unwrap()
         .unwrap();
     assert_eq!(data.kind, ConflictKind::Content);
-    assert_eq!(data.regions, [
-        ConflictRegion::Resolved(lines(&["one", "two"])),
-        ConflictRegion::Conflict {
-            sides: vec![
-                ConflictTerm {
-                    label: "qpvuntsm 90bbf324 \"Left change\"".into(),
-                    change_id: Some("qpvuntsm".into()),
-                    commit_id: Some("90bbf324".into()),
-                    description: Some("Left change".into()),
-                    lines: lines(&["THREE-left"]),
-                },
-                ConflictTerm {
-                    label: "rlvkpnrz 12ab34cd \"Right change\" (rebased revision)".into(),
-                    change_id: Some("rlvkpnrz".into()),
-                    commit_id: Some("12ab34cd".into()),
-                    description: Some("Right change".into()),
-                    lines: lines(&["three-right\r"]),
-                },
-            ],
-            // An empty label falls back to jj's own.
-            bases: vec![plain_term("base", &["three"])],
-        },
-        ConflictRegion::Resolved(lines(&["four", "five"])),
-    ]);
+    assert_eq!(
+        data.regions,
+        [
+            ConflictRegion::Resolved(lines(&["one", "two"])),
+            ConflictRegion::Conflict {
+                sides: vec![
+                    ConflictTerm {
+                        label: "qpvuntsm 90bbf324 \"Left change\"".into(),
+                        change_id: Some("qpvuntsm".into()),
+                        commit_id: Some("90bbf324".into()),
+                        description: Some("Left change".into()),
+                        lines: lines(&["THREE-left"]),
+                    },
+                    ConflictTerm {
+                        label: "rlvkpnrz 12ab34cd \"Right change\" (rebased revision)".into(),
+                        change_id: Some("rlvkpnrz".into()),
+                        commit_id: Some("12ab34cd".into()),
+                        description: Some("Right change".into()),
+                        lines: lines(&["three-right\r"]),
+                    },
+                ],
+                // An empty label falls back to jj's own.
+                bases: vec![plain_term("base", &["three"])],
+            },
+            ConflictRegion::Resolved(lines(&["four", "five"])),
+        ]
+    );
 
     let data = snapshot
         .conflict_file(&commit_id(&five), f)
@@ -1930,20 +2146,23 @@ async fn content_conflicts_read_as_regions_and_conflicted_commits_are_found() {
         .unwrap()
         .unwrap();
     assert_eq!(data.kind, ConflictKind::Content);
-    assert_eq!(data.regions, [
-        ConflictRegion::Resolved(lines(&["a"])),
-        ConflictRegion::Conflict {
-            sides: vec![
-                plain_term("side #1", &["X1", "z"]),
-                plain_term("side #2", &["X2", "z"]),
-                plain_term("side #3 (no terminating newline)", &["X3", "z"]),
-            ],
-            bases: vec![
-                plain_term("base #1", &["b", "z"]),
-                plain_term("base #2", &["c", "z"]),
-            ],
-        },
-    ]);
+    assert_eq!(
+        data.regions,
+        [
+            ConflictRegion::Resolved(lines(&["a"])),
+            ConflictRegion::Conflict {
+                sides: vec![
+                    plain_term("side #1", &["X1", "z"]),
+                    plain_term("side #2", &["X2", "z"]),
+                    plain_term("side #3 (no terminating newline)", &["X3", "z"]),
+                ],
+                bases: vec![
+                    plain_term("base #1", &["b", "z"]),
+                    plain_term("base #2", &["c", "z"]),
+                ],
+            },
+        ]
+    );
 
     // The diff of a conflicted commit carries the conflict's regions.
     let view = reads::diff(&fixture.state, &Fixture::path(), "three")
@@ -1964,7 +2183,10 @@ async fn content_conflicts_read_as_regions_and_conflicted_commits_are_found() {
     let mut expected = vec![commit_id(&three), commit_id(&five)];
     expected.sort();
     assert_eq!(all, expected);
-    assert_eq!(snapshot.conflicted_commits("all()", 1).await.unwrap().len(), 1);
+    assert_eq!(
+        snapshot.conflicted_commits("all()", 1).await.unwrap().len(),
+        1
+    );
     assert_eq!(
         snapshot.conflicted_commits("::three", 10).await.unwrap(),
         [commit_id(&three)]
@@ -2024,13 +2246,18 @@ async fn flakes_read_from_the_root_of_a_revision() {
     let fixture = Fixture::new().await;
     let path = Fixture::path();
     // An empty project: `trunk()` is the root commit, which has no flake.
-    assert!(reads::flake(&fixture.state, &path, None).await.unwrap().is_none());
+    assert!(
+        reads::flake(&fixture.state, &path, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let mut objects = Objects::new();
-    let tree = files_tree(&mut objects, &[
-        ("flake.lock", FLAKE_LOCK),
-        ("flake.nix", FLAKE_NIX),
-    ]);
+    let tree = files_tree(
+        &mut objects,
+        &[("flake.lock", FLAKE_LOCK), ("flake.nix", FLAKE_NIX)],
+    );
     let with_flake = objects.commit(1, &ROOT, &tree, "flake");
     let plain = objects.tree("README.md", b"# No flake\n");
     let without = objects.commit(2, &ROOT, &plain, "no flake");
@@ -2046,7 +2273,10 @@ async fn flakes_read_from_the_root_of_a_revision() {
     assert_eq!(view.commit.commit_id, hex::encode(&with_flake));
     assert!(view.problems.is_empty(), "{:?}", view.problems);
     let nix = view.nix.unwrap();
-    assert_eq!(nix.description.unwrap().string.as_deref(), Some("Reads demo"));
+    assert_eq!(
+        nix.description.unwrap().string.as_deref(),
+        Some("Reads demo")
+    );
     let inputs: Vec<(&str, Option<&str>)> = nix
         .inputs
         .iter()
@@ -2055,11 +2285,17 @@ async fn flakes_read_from_the_root_of_a_revision() {
             (input.name.as_str(), url)
         })
         .collect();
-    assert_eq!(inputs, [
-        ("nixpkgs", Some("github:NixOS/nixpkgs/nixos-unstable")),
-        ("utils", Some("github:numtide/flake-utils")),
-    ]);
-    assert_eq!(nix.inputs[1].inputs[0].follows.string.as_deref(), Some("nixpkgs"));
+    assert_eq!(
+        inputs,
+        [
+            ("nixpkgs", Some("github:NixOS/nixpkgs/nixos-unstable")),
+            ("utils", Some("github:numtide/flake-utils")),
+        ]
+    );
+    assert_eq!(
+        nix.inputs[1].inputs[0].follows.string.as_deref(),
+        Some("nixpkgs")
+    );
     assert_eq!(nix.outputs.unwrap().args, ["self", "nixpkgs", "utils"]);
     let lock = view.lock.unwrap();
     let keys: Vec<&str> = lock.nodes.iter().map(|node| node.key.as_str()).collect();
@@ -2078,17 +2314,26 @@ async fn flakes_read_from_the_root_of_a_revision() {
     assert_eq!(body["rev"], "main");
     assert_eq!(body["commit"]["commitId"], hex::encode(&with_flake));
     assert_eq!(body["nix"]["description"]["string"], "Reads demo");
-    assert_eq!(body["nix"]["inputs"][1]["inputs"][0]["follows"]["string"], "nixpkgs");
+    assert_eq!(
+        body["nix"]["inputs"][1]["inputs"][0]["follows"]["string"],
+        "nixpkgs"
+    );
     assert_eq!(body["lock"]["version"], 7);
     let nixpkgs = &body["lock"]["nodes"][1];
     assert_eq!(nixpkgs["locked"]["lastModified"], 1_720_000_000);
     assert_eq!(nixpkgs["locked"]["narHash"], "sha256-pkgs");
     assert_eq!(nixpkgs["original"]["refName"], "nixos-unstable");
     assert_eq!(nixpkgs["flake"], true);
-    assert_eq!(body["lock"]["nodes"][2]["inputs"][0]["follows"][0], "nixpkgs");
+    assert_eq!(
+        body["lock"]["nodes"][2]["inputs"][0]["follows"][0],
+        "nixpkgs"
+    );
     assert_eq!(body["problems"], serde_json::json!([]));
     let (status, body) = rest_get(&fixture, "flake/plain", &[]).await;
-    assert_eq!((status, body["code"].as_str()), (StatusCode::NOT_FOUND, Some("no_flake")));
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("no_flake"))
+    );
 }
 
 #[tokio::test]
@@ -2098,20 +2343,29 @@ async fn conflicted_and_unreadable_flake_files_are_problems() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
     let tree = |objects: &mut Objects, lock: &'static [u8]| {
-        entries_tree(objects, &[
-            ("flake.lock", Entry::File(lock)),
-            ("flake.nix", Entry::File(FLAKE_NIX)),
-        ])
+        entries_tree(
+            objects,
+            &[
+                ("flake.lock", Entry::File(lock)),
+                ("flake.nix", Entry::File(FLAKE_NIX)),
+            ],
+        )
     };
     let base = tree(&mut objects, FLAKE_LOCK);
     let left = tree(&mut objects, b"{\"version\": 7, \"root\": \"left\"}\n");
     let right = tree(&mut objects, b"{\"version\": 7, \"root\": \"right\"}\n");
     let parent = objects.commit(1, &ROOT, &base.0, "base");
     let conflicted = merge_commit(&mut objects, 5, &parent, &[&left, &base, &right], &[]);
-    let broken = files_tree(&mut objects, &[
-        ("flake.lock", b"{\"version\": 4, \"root\": \"root\", \"nodes\": {}}"),
-        ("flake.nix", b"\x7fELF\0\0"),
-    ]);
+    let broken = files_tree(
+        &mut objects,
+        &[
+            (
+                "flake.lock",
+                b"{\"version\": 4, \"root\": \"root\", \"nodes\": {}}",
+            ),
+            ("flake.nix", b"\x7fELF\0\0"),
+        ],
+    );
     let broken = objects.commit(2, &ROOT, &broken, "broken");
     let lock_only = objects.tree("flake.lock", FLAKE_LOCK);
     let lock_only = objects.commit(3, &ROOT, &lock_only, "lock only");
@@ -2133,7 +2387,10 @@ async fn conflicted_and_unreadable_flake_files_are_problems() {
         .unwrap()
         .unwrap();
     assert!(view.commit.conflicted);
-    assert_eq!(view.problems, ["flake.lock is conflicted, so it is not read"]);
+    assert_eq!(
+        view.problems,
+        ["flake.lock is conflicted, so it is not read"]
+    );
     assert!(view.lock.is_none());
     assert_eq!(
         view.nix.unwrap().description.unwrap().string.as_deref(),
@@ -2145,10 +2402,13 @@ async fn conflicted_and_unreadable_flake_files_are_problems() {
         .unwrap()
         .unwrap();
     assert!(view.nix.is_none() && view.lock.is_none());
-    assert_eq!(view.problems, [
-        "flake.nix is binary, not UTF-8 text",
-        "flake.lock has version 4, which is not supported (versions 5 to 7 are)",
-    ]);
+    assert_eq!(
+        view.problems,
+        [
+            "flake.nix is binary, not UTF-8 text",
+            "flake.lock has version 4, which is not supported (versions 5 to 7 are)",
+        ]
+    );
 
     let view = reads::flake(&fixture.state, &path, Some("lock-only"))
         .await
@@ -2204,25 +2464,38 @@ async fn deep_revsets_are_refused_before_jj_parses_them() {
     ];
     for revset in &deep {
         let start = &revset[..12];
-        let err = reads::resolve(&fixture.state, &path, revset).await.unwrap_err();
+        let err = reads::resolve(&fixture.state, &path, revset)
+            .await
+            .unwrap_err();
         assert_eq!(err.code, "bad_revset", "{start}");
-        let err = reads::log(&fixture.state, &path, Some(revset), 0, None).await.unwrap_err();
+        let err = reads::log(&fixture.state, &path, Some(revset), 0, None)
+            .await
+            .unwrap_err();
         assert_eq!(err.code, "bad_revset", "{start}");
         let found = snapshot.conflicted_commits(revset, 10).await;
         assert!(matches!(found, Err(ResolveError::Parse(_))), "{start}");
     }
     let (status, body) = rest_get(&fixture, "log", &[("revset", &deep[0])]).await;
-    assert_eq!((status, body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("bad_revset")));
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("bad_revset"))
+    );
 
     // Revsets within the limits still evaluate, on a job's thread.
     let nested = format!("{}main{}", "heads(".repeat(8), ")".repeat(8));
-    let view = reads::resolve(&fixture.state, &path, &nested).await.unwrap();
+    let view = reads::resolve(&fixture.state, &path, &nested)
+        .await
+        .unwrap();
     assert_eq!(view.commit.commit_id, hex::encode(&a));
     let parents = format!("main{}", "-".repeat(90));
-    let err = reads::resolve(&fixture.state, &path, &parents).await.unwrap_err();
+    let err = reads::resolve(&fixture.state, &path, &parents)
+        .await
+        .unwrap_err();
     assert_eq!(err.code, "revision_not_found");
     let negated = format!("{}main", "~".repeat(90));
-    reads::log(&fixture.state, &path, Some(&negated), 0, None).await.unwrap();
+    reads::log(&fixture.state, &path, Some(&negated), 0, None)
+        .await
+        .unwrap();
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
@@ -2247,9 +2520,16 @@ async fn large_files_are_decoded_only_up_to_the_cap() {
     let path = Fixture::path();
     reads::browse(&state, &path, None, "").await.unwrap();
     let project = state.registry.get(&path).await.unwrap();
-    for (name, size, binary) in [("big.txt", text.len(), false), ("noise.bin", noise.len(), true)] {
+    for (name, size, binary) in [
+        ("big.txt", text.len(), false),
+        ("noise.bin", noise.len(), true),
+    ] {
         let before = project.decoded_bytes();
-        let file = reads::browse(&state, &path, None, name).await.unwrap().file.unwrap();
+        let file = reads::browse(&state, &path, None, name)
+            .await
+            .unwrap()
+            .file
+            .unwrap();
         assert!(project.decoded_bytes() - before <= 1000, "{name}");
         assert_eq!(file.size, i64::try_from(size).unwrap(), "{name}");
         assert!(file.truncated && !file.too_large, "{name}");
@@ -2284,11 +2564,19 @@ async fn diffs_stop_at_their_limits_and_quote_paths_as_git_does() {
     let odd = "we\"ird\nname.txt";
     let tree_a = files_tree(
         &mut objects,
-        &[("big.txt", &big_old), ("p.txt", old.as_bytes()), (odd, b"x\n")],
+        &[
+            ("big.txt", &big_old),
+            ("p.txt", old.as_bytes()),
+            (odd, b"x\n"),
+        ],
     );
     let tree_b = files_tree(
         &mut objects,
-        &[("big.txt", &big_new), ("p.txt", new.as_bytes()), (odd, b"y\n")],
+        &[
+            ("big.txt", &big_new),
+            ("p.txt", new.as_bytes()),
+            (odd, b"y\n"),
+        ],
     );
     let a = objects.commit(1, &ROOT, &tree_a, "a");
     let b = objects.commit(2, &a, &tree_b, "b");
@@ -2373,15 +2661,23 @@ async fn conflicts_listings_and_kind_conflicts_stay_within_their_limits() {
         ],
     );
     let parent = objects.commit(1, &ROOT, &base.0, "base");
-    let merged = merge_commit(&mut objects, 5, &parent, &[&side1, &base, &side2], &[
-        "left", "base", "right",
-    ]);
+    let merged = merge_commit(
+        &mut objects,
+        5,
+        &parent,
+        &[&side1, &base, &side2],
+        &["left", "base", "right"],
+    );
     fixture.push(objects, &[("main", &merged)], &[]).await;
     let path = Fixture::path();
     let state = &fixture.state;
 
     let listed = reads::conflicts(state, &path, "main").await.unwrap();
-    let paths: Vec<&str> = listed.paths.iter().map(|found| found.path.as_str()).collect();
+    let paths: Vec<&str> = listed
+        .paths
+        .iter()
+        .map(|found| found.path.as_str())
+        .collect();
     assert_eq!(paths, ["big.txt", "c.txt"]);
     assert!(listed.truncated);
     let root = reads::browse(state, &path, None, "").await.unwrap();
@@ -2389,16 +2685,32 @@ async fn conflicts_listings_and_kind_conflicts_stay_within_their_limits() {
     assert!(root.entries_truncated);
 
     // The regions stop before they pass 5 lines.
-    let c = reads::conflict(state, &path, "main", "c.txt").await.unwrap().file;
+    let c = reads::conflict(state, &path, "main", "c.txt")
+        .await
+        .unwrap()
+        .file;
     assert!(c.truncated);
     assert_eq!(c.regions.len(), 1);
-    assert_eq!((c.regions[0].kind, c.regions[0].lines.len()), (RegionKind::Resolved, 3));
-    let d = reads::conflict(state, &path, "main", "d.txt").await.unwrap().file;
+    assert_eq!(
+        (c.regions[0].kind, c.regions[0].lines.len()),
+        (RegionKind::Resolved, 3)
+    );
+    let d = reads::conflict(state, &path, "main", "d.txt")
+        .await
+        .unwrap()
+        .file;
     assert!(!d.truncated && d.regions.len() == 1);
     // Files over the side limit are not read.
-    let big = reads::conflict(state, &path, "main", "big.txt").await.unwrap().file;
+    let big = reads::conflict(state, &path, "main", "big.txt")
+        .await
+        .unwrap()
+        .file;
     assert!(big.truncated && big.regions.is_empty());
-    let file = reads::browse(state, &path, None, "big.txt").await.unwrap().file.unwrap();
+    let file = reads::browse(state, &path, None, "big.txt")
+        .await
+        .unwrap()
+        .file
+        .unwrap();
     assert!(file.too_large && file.text.is_none() && !file.binary);
     assert_eq!(file.size, 9000);
     let (status, body) = rest_get(&fixture, "raw/main/big.txt", &[]).await;
@@ -2408,7 +2720,11 @@ async fn conflicts_listings_and_kind_conflicts_stay_within_their_limits() {
     );
 
     // A file and a symlink: the Files view shows jj's description, as the diff does.
-    let t = reads::browse(state, &path, None, "t").await.unwrap().file.unwrap();
+    let t = reads::browse(state, &path, None, "t")
+        .await
+        .unwrap()
+        .file
+        .unwrap();
     assert_eq!(t.kind, EntryKind::Conflict);
     assert!(t.kind_conflict && !t.binary && !t.too_large);
     let description = t.text.unwrap();
@@ -2419,7 +2735,10 @@ async fn conflicts_listings_and_kind_conflicts_stay_within_their_limits() {
     assert!(diff.files[0].too_large);
     let patch = diff.files[3].patch.as_deref().unwrap();
     for line in description.lines() {
-        assert!(patch.contains(&format!("\n+{line}\n")), "{line:?} in {patch}");
+        assert!(
+            patch.contains(&format!("\n+{line}\n")),
+            "{line:?} in {patch}"
+        );
     }
     // The diff's conflict regions share the 5 lines: d.txt's 3 fit, then t's 3 do not.
     assert!(diff.files[1].conflict.is_none());
@@ -2511,10 +2830,13 @@ async fn crafted_flakes_are_problems_not_crashes() {
         inputs.join(",")
     );
     let mut objects = Objects::new();
-    let tree = files_tree(&mut objects, &[
-        ("flake.lock", lock.as_bytes()),
-        ("flake.nix", nix.as_bytes()),
-    ]);
+    let tree = files_tree(
+        &mut objects,
+        &[
+            ("flake.lock", lock.as_bytes()),
+            ("flake.nix", nix.as_bytes()),
+        ],
+    );
     let commit = objects.commit(1, &ROOT, &tree, "crafted flake");
     fixture.push(objects, &[("main", &commit)], &[]).await;
 
@@ -2525,9 +2847,10 @@ async fn crafted_flakes_are_problems_not_crashes() {
         .unwrap();
     let elapsed = started.elapsed();
     assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
-    assert_eq!(view.problems, [
-        "flake.nix nests deeper than 128 levels at line 1, so it is read only up to there"
-    ]);
+    assert_eq!(
+        view.problems,
+        ["flake.nix nests deeper than 128 levels at line 1, so it is read only up to there"]
+    );
     let nix = view.nix.unwrap();
     assert_eq!(nix.description.unwrap().string.as_deref(), Some("deep"));
     let names: Vec<&str> = nix.inputs.iter().map(|input| input.name.as_str()).collect();

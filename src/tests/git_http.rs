@@ -343,9 +343,18 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
     let base_blob = pack1.put(ObjectKind::File, b"base\n");
     let side1_blob = pack1.put(ObjectKind::File, b"side1\n");
     let side2_blob = pack1.put(ObjectKind::File, b"side2\n");
-    let t_base = pack1.put(ObjectKind::Tree, &raw_tree(&[("100644", "c.txt", &base_blob)]));
-    let t_side1 = pack1.put(ObjectKind::Tree, &raw_tree(&[("100644", "c.txt", &side1_blob)]));
-    let t_side2 = pack1.put(ObjectKind::Tree, &raw_tree(&[("100644", "c.txt", &side2_blob)]));
+    let t_base = pack1.put(
+        ObjectKind::Tree,
+        &raw_tree(&[("100644", "c.txt", &base_blob)]),
+    );
+    let t_side1 = pack1.put(
+        ObjectKind::Tree,
+        &raw_tree(&[("100644", "c.txt", &side1_blob)]),
+    );
+    let t_side2 = pack1.put(
+        ObjectKind::Tree,
+        &raw_tree(&[("100644", "c.txt", &side2_blob)]),
+    );
     let synth_tree = pack1.put(
         ObjectKind::Tree,
         &raw_tree(&[
@@ -393,13 +402,30 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
         let url = format!("{base_url}/acme/demo{suffix}");
         let ls = run_git(
             tmp.path(),
-            &["-c", &format!("protocol.version={proto}"), "ls-remote", &url],
+            &[
+                "-c",
+                &format!("protocol.version={proto}"),
+                "ls-remote",
+                &url,
+            ],
         )
         .await;
-        assert!(ls.contains(&format!("{}\tHEAD\n", hex::encode(&c2))), "{ls}");
-        assert!(ls.contains(&format!("{}\trefs/heads/trunk\n", hex::encode(&c2))), "{ls}");
-        assert!(ls.contains(&format!("{}\trefs/heads/conflict\n", hex::encode(&c3))), "{ls}");
-        assert!(ls.contains(&format!("{}\trefs/tags/v0.1\n", hex::encode(&c1))), "{ls}");
+        assert!(
+            ls.contains(&format!("{}\tHEAD\n", hex::encode(&c2))),
+            "{ls}"
+        );
+        assert!(
+            ls.contains(&format!("{}\trefs/heads/trunk\n", hex::encode(&c2))),
+            "{ls}"
+        );
+        assert!(
+            ls.contains(&format!("{}\trefs/heads/conflict\n", hex::encode(&c3))),
+            "{ls}"
+        );
+        assert!(
+            ls.contains(&format!("{}\trefs/tags/v0.1\n", hex::encode(&c1))),
+            "{ls}"
+        );
 
         run_git(
             tmp.path(),
@@ -413,17 +439,28 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
         )
         .await;
         let repo = tmp.path().join(dir_name);
-        assert_eq!(run_git(&repo, &["branch", "--show-current"]).await.trim(), "trunk");
-        assert_eq!(run_git(&repo, &["rev-parse", "HEAD"]).await.trim(), hex::encode(&c2));
         assert_eq!(
-            run_git(&repo, &["rev-parse", "origin/conflict"]).await.trim(),
+            run_git(&repo, &["branch", "--show-current"]).await.trim(),
+            "trunk"
+        );
+        assert_eq!(
+            run_git(&repo, &["rev-parse", "HEAD"]).await.trim(),
+            hex::encode(&c2)
+        );
+        assert_eq!(
+            run_git(&repo, &["rev-parse", "origin/conflict"])
+                .await
+                .trim(),
             hex::encode(&c3)
         );
         assert_eq!(
             run_git(&repo, &["rev-parse", "v0.1"]).await.trim(),
             hex::encode(&c1)
         );
-        assert_eq!(std::fs::read(repo.join("file.txt")).unwrap(), shared_content);
+        assert_eq!(
+            std::fs::read(repo.join("file.txt")).unwrap(),
+            shared_content
+        );
         assert_eq!(
             std::fs::read_link(repo.join("link.txt")).unwrap(),
             Path::new("same-bytes\n")
@@ -431,7 +468,10 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(repo.join("bin/run.sh")).unwrap().permissions().mode();
+            let mode = std::fs::metadata(repo.join("bin/run.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_ne!(mode & 0o111, 0, "executable bit lost");
         }
         // Full git fsck verifies every commit, tree (including empty tree and jj conflict trees),
@@ -492,7 +532,10 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
     // Attempting `git push` must fail cleanly and leave the server op log untouched.
     let v2_repo = tmp.path().join("clone-v2-dotgit");
     let push_out = git_cmd(&v2_repo, &["push", "origin", "trunk"]).await;
-    assert!(!push_out.status.success(), "git push unexpectedly succeeded");
+    assert!(
+        !push_out.status.success(),
+        "git push unexpectedly succeeded"
+    );
     let (_, info_body) = {
         let req = Request::builder()
             .uri("/api/shelter/v1/projects/acme/demo")
@@ -550,7 +593,10 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
     let resp_bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let resp_str = String::from_utf8_lossy(&resp_bytes);
     assert!(
-        resp_str.contains(&format!("{} HEAD symref-target:refs/heads/trunk\n", hex::encode(&c4))),
+        resp_str.contains(&format!(
+            "{} HEAD symref-target:refs/heads/trunk\n",
+            hex::encode(&c4)
+        )),
         "{resp_str}"
     );
 

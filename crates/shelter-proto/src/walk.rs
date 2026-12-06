@@ -430,9 +430,7 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
                                 .emitted
                                 .contains(&(ObjectKind::Symlink, symlink_id.clone()))
                             || (added
-                                && self
-                                    .is_move_source(ObjectKind::Symlink, symlink_id)
-                                    .await?)
+                                && self.is_move_source(ObjectKind::Symlink, symlink_id).await?)
                         {
                             continue;
                         }
@@ -826,11 +824,7 @@ mod tests {
         let b = store.file("b");
         let c = store.file("c");
         let util = store.put_tree(vec![("c.rs", c)]);
-        let dir = store.put_tree(vec![
-            ("a.rs", a),
-            ("b.rs", b),
-            ("util", Entry::Tree(util)),
-        ]);
+        let dir = store.put_tree(vec![("a.rs", a), ("b.rs", b), ("util", Entry::Tree(util))]);
         let readme = store.file("readme");
         // `src` sorts after its new name `lib`.
         let root1 = store.put_tree(vec![

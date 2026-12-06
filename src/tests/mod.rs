@@ -11,13 +11,13 @@ mod conformance;
 mod crud;
 mod entities;
 mod git_http;
-mod prune;
 mod projects;
 mod proposals;
 mod proposals_merge;
 mod proposals_reviews;
 mod proposals_stack;
 mod proposals_threads;
+mod prune;
 mod reads;
 
 use std::path::PathBuf;
@@ -60,10 +60,10 @@ use crate::server::git_http::middleware as git_http_middleware;
 use crate::server::project::Limits;
 use crate::server::project::Registry;
 use crate::server::project::STORAGE_VERSION;
+use crate::server::rest;
 use crate::server::storage::Blobs;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
-use crate::server::rest;
 use crate::server::storage::Storage;
 
 /// A temporary store. Every app built on it shares it, like server processes sharing a database

@@ -48,14 +48,20 @@ async fn info(app: &Router, path: &str) -> pb::ProjectInfo {
 
 async fn not_found(app: &Router, path: &str) {
     let (status, error) = call_err(app, "GET", &uri(path), vec![]).await;
-    assert_eq!((status, error.code.as_str()), (StatusCode::NOT_FOUND, "project_not_found"));
+    assert_eq!(
+        (status, error.code.as_str()),
+        (StatusCode::NOT_FOUND, "project_not_found")
+    );
 }
 
 async fn list(app: &Router) -> Vec<String> {
     let (status, body) = call(app, "GET", API, vec![]).await;
     assert_eq!(status, StatusCode::OK);
     let list = pb::ProjectList::decode(body).unwrap();
-    list.projects.into_iter().map(|project| project.path).collect()
+    list.projects
+        .into_iter()
+        .map(|project| project.path)
+        .collect()
 }
 
 async fn get(app: &Router, path: &str, endpoint: &str) -> Bytes {
@@ -254,9 +260,13 @@ async fn pushes_in_flight_continue_after_an_edit_and_fail_after_a_move() {
     };
     assert_eq!(patch(&app, "alice/demo", request).await.op_seq, 2);
     let (pack, second) = Commit::new("second").file("b.txt", b"b\n", None).pack();
-    let response = push::push(&project, push_request("second", pack, &second), &Default::default())
-        .await
-        .unwrap();
+    let response = push::push(
+        &project,
+        push_request("second", pack, &second),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
     assert!(response.accepted, "{response:?}");
     assert_eq!(response.op_seq, 3);
     let pushed = view(&app, "alice/demo").await;
@@ -271,14 +281,24 @@ async fn pushes_in_flight_continue_after_an_edit_and_fail_after_a_move() {
     };
     assert_eq!(patch(&app, "alice/demo", request).await.op_seq, 4);
     let (pack, third) = Commit::new("third").file("c.txt", b"c\n", None).pack();
-    let err = push::push(&project, push_request("third", pack.clone(), &third), &Default::default())
-        .await
-        .unwrap_err();
-    assert_eq!((err.status, err.code), (StatusCode::NOT_FOUND, "project_not_found"));
+    let err = push::push(
+        &project,
+        push_request("third", pack.clone(), &third),
+        &Default::default(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (err.status, err.code),
+        (StatusCode::NOT_FOUND, "project_not_found")
+    );
     let uri = format!("{}/push", uri("alice/demo"));
     let request = push_request("third", pack.clone(), &third).encode_to_vec();
     let (status, error) = call_err(&app, "POST", &uri, request).await;
-    assert_eq!((status, error.code.as_str()), (StatusCode::NOT_FOUND, "project_not_found"));
+    assert_eq!(
+        (status, error.code.as_str()),
+        (StatusCode::NOT_FOUND, "project_not_found")
+    );
     push_to(&app, "alice/moved", "third", pack, &third).await;
     assert_eq!(view(&app, "alice/moved").await.op_seq, 5);
 }
@@ -317,7 +337,11 @@ async fn moves_keep_the_project() {
         } else {
             (StatusCode::BAD_REQUEST, "bad_project_path".to_owned())
         };
-        assert_eq!(patch_err(&app, "alice/demo", request).await, expected, "{path}");
+        assert_eq!(
+            patch_err(&app, "alice/demo", request).await,
+            expected,
+            "{path}"
+        );
     }
     assert_eq!(info(&app, "alice/demo").await, same);
 
@@ -398,11 +422,19 @@ async fn guards_protect_updates_and_deletes() {
         vec![],
     )
     .await;
-    assert_eq!((status, error.code.as_str()), (StatusCode::CONFLICT, "project_id_mismatch"));
+    assert_eq!(
+        (status, error.code.as_str()),
+        (StatusCode::CONFLICT, "project_id_mismatch")
+    );
     let upper = hex::encode_upper(&created.project_id);
     for bad in ["", "abc", "zz", upper.as_str(), &"0".repeat(34)] {
-        let (status, error) =
-            call_err(&app, "DELETE", &delete(format!("?project_id={bad}")), vec![]).await;
+        let (status, error) = call_err(
+            &app,
+            "DELETE",
+            &delete(format!("?project_id={bad}")),
+            vec![],
+        )
+        .await;
         assert_eq!(
             (status, error.code.as_str()),
             (StatusCode::BAD_REQUEST, "bad_project_id"),
@@ -413,10 +445,17 @@ async fn guards_protect_updates_and_deletes() {
 
     // Existence is checked first, then the guard's form, then whether it matches, and only
     // then the fields (§5.13.1, §5.14).
-    let (status, error) =
-        call_err(&app, "DELETE", &format!("{}?project_id=zz", uri("alice/missing")), vec![])
-            .await;
-    assert_eq!((status, error.code.as_str()), (StatusCode::NOT_FOUND, "project_not_found"));
+    let (status, error) = call_err(
+        &app,
+        "DELETE",
+        &format!("{}?project_id=zz", uri("alice/missing")),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        (status, error.code.as_str()),
+        (StatusCode::NOT_FOUND, "project_not_found")
+    );
     let malformed = |path: &str, project_id: Bytes| pb::UpdateProjectRequest {
         project_id,
         path: Some(path.into()),
@@ -494,7 +533,10 @@ async fn deletes_release_everything_and_free_the_path() {
     assert!(body.is_empty());
     not_found(&app, "alice/demo").await;
     let (status, error) = call_err(&app, "DELETE", &uri("alice/demo"), vec![]).await;
-    assert_eq!((status, error.code.as_str()), (StatusCode::NOT_FOUND, "project_not_found"));
+    assert_eq!(
+        (status, error.code.as_str()),
+        (StatusCode::NOT_FOUND, "project_not_found")
+    );
     assert_eq!(list(&app).await, ["bob/tools"]);
 
     // Its records are gone and its packs and snapshots released, published or not.
@@ -503,7 +545,13 @@ async fn deletes_release_everything_and_free_the_path() {
     assert_eq!(store.clone_count(project).await, 0);
     assert_eq!(storage.latest_op(project).await.unwrap(), None);
     for pack in &packs {
-        assert!(storage.read_pack(project, pack, None).await.unwrap().is_none());
+        assert!(
+            storage
+                .read_pack(project, pack, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
     for clone in &clones {
         assert!(storage.read_clone(project, clone).await.unwrap().is_none());
@@ -546,7 +594,12 @@ async fn requests_in_flight_on_a_deleted_project_fail_with_project_not_found() {
     let mut listed = push_request("second", Vec::new(), &second);
     listed.packs = vec![uploaded];
     let listed = push::push(&project, listed, &no_proposals).await;
-    let moved = push::push(&project, push_request("again", Vec::new(), &first), &no_proposals).await;
+    let moved = push::push(
+        &project,
+        push_request("again", Vec::new(), &first),
+        &no_proposals,
+    )
+    .await;
     for (what, err) in [
         ("upload", upload.err()),
         ("inline push", inline.err()),
@@ -570,15 +623,26 @@ async fn patch_and_delete_only_apply_to_projects() {
     for method in ["PATCH", "DELETE"] {
         for (endpoint, status, code) in [
             ("view", StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
-            ("objects/file/00", StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
+            (
+                "objects/file/00",
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+            ),
             ("bogus", StatusCode::NOT_FOUND, "not_found"),
         ] {
             let uri = format!("{}/{endpoint}", uri("alice/demo"));
             let (actual, error) = call_err(&app, method, &uri, vec![]).await;
-            assert_eq!((actual, error.code.as_str()), (status, code), "{method} {uri}");
+            assert_eq!(
+                (actual, error.code.as_str()),
+                (status, code),
+                "{method} {uri}"
+            );
         }
         let (status, error) = call_err(&app, method, &uri("solo"), vec![]).await;
-        assert_eq!((status, error.code.as_str()), (StatusCode::BAD_REQUEST, "bad_project_path"));
+        assert_eq!(
+            (status, error.code.as_str()),
+            (StatusCode::BAD_REQUEST, "bad_project_path")
+        );
     }
     info(&app, "alice/demo").await;
 }

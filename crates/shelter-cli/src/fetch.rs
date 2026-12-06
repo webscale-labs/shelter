@@ -163,8 +163,16 @@ pub async fn cmd_fetch(
     };
     let mut tx = workspace_command.start_transaction();
     let remote = RemoteName::new(&name);
-    let fetched =
-        fetch_into(ui, tx.repo_mut(), &repo_path, remote, &entry, &scope, &options).await?;
+    let fetched = fetch_into(
+        ui,
+        tx.repo_mut(),
+        &repo_path,
+        remote,
+        &entry,
+        &scope,
+        &options,
+    )
+    .await?;
     print_transfer(ui, &fetched.outcome)?;
     print_git_import_stats(ui, &tx, &fetched.stats)?;
     tx.finish(ui, format!("fetch from shelter remote {name}"))
@@ -318,7 +326,10 @@ fn server_proposals(
         requested.iter().map(|name| (name.clone(), None)).collect();
     for r in refs {
         let Some(slot) = proposals.get_mut(&r.name) else {
-            bail!("the server sent proposal {:?}, which wasn't requested", r.name);
+            bail!(
+                "the server sent proposal {:?}, which wasn't requested",
+                r.name
+            );
         };
         let target = convert::ref_target_from_pb(r.target.as_ref(), id_len)?;
         let Some(id) = target.as_normal() else {

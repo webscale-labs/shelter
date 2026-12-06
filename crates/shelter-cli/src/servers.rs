@@ -135,7 +135,10 @@ impl ServersFile {
 
     /// The URL of the default server, if there is one.
     pub fn default_url(&self) -> anyhow::Result<Option<&str>> {
-        self.default.as_deref().map(|name| self.url(name)).transpose()
+        self.default
+            .as_deref()
+            .map(|name| self.url(name))
+            .transpose()
     }
 
     fn require_default_url(&self, what: &str) -> anyhow::Result<&str> {
@@ -290,7 +293,10 @@ mod tests {
         file.add("third", "https://third.example", true).unwrap();
         assert_eq!(file.default.as_deref(), Some("third"));
         file.set_default("home").unwrap();
-        assert_eq!(file.default_url().unwrap(), Some("http://127.0.0.1:8080/prefix"));
+        assert_eq!(
+            file.default_url().unwrap(),
+            Some("http://127.0.0.1:8080/prefix")
+        );
         assert!(file.set_default("missing").is_err());
         file.remove("home").unwrap();
         assert_eq!(file.default, None);
@@ -305,7 +311,10 @@ mod tests {
         assert!(file.add("work", "https://other.example", false).is_err());
         assert!(file.add("a/b", "https://other.example", false).is_err());
         assert!(file.add("-x", "https://other.example", false).is_err());
-        assert!(file.add("x", "https://user:pw@other.example", false).is_err());
+        assert!(
+            file.add("x", "https://user:pw@other.example", false)
+                .is_err()
+        );
         assert!(file.add("x", "https://other.example/?q=1", false).is_err());
         assert!(file.add("x", "ssh://other.example", false).is_err());
         assert!(!file.servers.contains_key("x"));
@@ -315,13 +324,19 @@ mod tests {
     fn servers_file_round_trip() {
         let dir = std::env::temp_dir().join(format!("shelter-servers-test-{}", std::process::id()));
         let path = dir.join("servers.toml");
-        assert_eq!(ServersFile::load_from(&path).unwrap(), ServersFile::default());
+        assert_eq!(
+            ServersFile::load_from(&path).unwrap(),
+            ServersFile::default()
+        );
         let file = servers();
         file.save_to(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("default = \"work\""), "{text}");
         assert!(text.contains("[servers.work]"), "{text}");
-        assert!(text.contains("url = \"https://shelter.example.com\""), "{text}");
+        assert!(
+            text.contains("url = \"https://shelter.example.com\""),
+            "{text}"
+        );
         assert_eq!(ServersFile::load_from(&path).unwrap(), file);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -354,8 +369,14 @@ mod tests {
     #[test]
     fn server_urls() {
         let file = servers();
-        assert_eq!(file.server_url(None).unwrap(), "https://shelter.example.com");
-        assert_eq!(file.server_url(Some("home")).unwrap(), "http://127.0.0.1:8080/prefix");
+        assert_eq!(
+            file.server_url(None).unwrap(),
+            "https://shelter.example.com"
+        );
+        assert_eq!(
+            file.server_url(Some("home")).unwrap(),
+            "http://127.0.0.1:8080/prefix"
+        );
         assert_eq!(
             file.server_url(Some("https://x.example/")).unwrap(),
             "https://x.example"

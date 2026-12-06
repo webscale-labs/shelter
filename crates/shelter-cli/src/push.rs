@@ -429,11 +429,7 @@ pub async fn upload_head(
 /// Sets the remote-tracking refs of accepted `updates`: tracked for bookmarks
 /// and tags, untracked for proposals. The caller holds `lock_refs` and
 /// exports them as Git refs (`remotes::export_bookmarks`).
-pub fn record_remote_refs(
-    mut_repo: &mut MutableRepo,
-    remote: &RemoteName,
-    updates: &[RefUpdate],
-) {
+pub fn record_remote_refs(mut_repo: &mut MutableRepo, remote: &RemoteName, updates: &[RefUpdate]) {
     for update in updates {
         let target = RefTarget::resolved(update.after.clone());
         let symbol = update.name.to_remote_symbol(remote);
@@ -609,8 +605,7 @@ async fn select_updates(
     let tx_description;
     if args.all || args.tracked || args.deleted {
         let view = tx.repo().view();
-        let mut validator =
-            CommitsValidator::new(ui, tx.base_workspace_helper(), remote, options)?;
+        let mut validator = CommitsValidator::new(ui, tx.base_workspace_helper(), remote, options)?;
         for (name, targets) in view.local_remote_bookmarks(remote) {
             if skip_proposal_name(ui, name, &targets)? {
                 continue;
@@ -777,11 +772,7 @@ async fn select_updates(
 /// proposal refs `pr-N@remote` that `shl fetch` imports are skipped
 /// silently; a local bookmark of such a name (e.g. after
 /// `jj bookmark track pr-N@remote`) gets a warning.
-fn skip_proposal_name(
-    ui: &Ui,
-    name: &RefName,
-    targets: &LocalAndRemoteRef,
-) -> io::Result<bool> {
+fn skip_proposal_name(ui: &Ui, name: &RefName, targets: &LocalAndRemoteRef) -> io::Result<bool> {
     if !is_reserved_bookmark_name(name.as_str()) {
         return Ok(false);
     }

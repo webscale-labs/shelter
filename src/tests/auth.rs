@@ -40,9 +40,7 @@ use crate::server::enums::ProjectRole;
 use crate::server::project::Limits;
 use crate::server::projects::{can_maintain, read_project_header};
 use crate::server::rest::MAX_JSON_BODY;
-use crate::server::tokens::{
-    api_tokens, create_api_token, find_user, issue, revoke_api_token,
-};
+use crate::server::tokens::{api_tokens, create_api_token, find_user, issue, revoke_api_token};
 use crate::server::typeid::{ProjectCollaboratorId, ProjectId, ServerInviteId, UserId};
 
 #[derive(Clone)]
@@ -125,7 +123,10 @@ async fn spawn_mock_github(users: Vec<(&str, MockGitHubUser)>) -> String {
                                 "email": u.email,
                             })),
                         ),
-                        None => (StatusCode::UNAUTHORIZED, Json(json!({ "message": "bad token" }))),
+                        None => (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "message": "bad token" })),
+                        ),
                     }
                 },
             ),
@@ -141,7 +142,10 @@ async fn spawn_mock_github(users: Vec<(&str, MockGitHubUser)>) -> String {
                         .unwrap_or("");
                     match state.by_token.get(token) {
                         Some(u) => (StatusCode::OK, Json(json!(u.emails))),
-                        None => (StatusCode::UNAUTHORIZED, Json(json!({ "message": "bad token" }))),
+                        None => (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "message": "bad token" })),
+                        ),
                     }
                 },
             ),
@@ -158,7 +162,10 @@ async fn spawn_mock_github(users: Vec<(&str, MockGitHubUser)>) -> String {
                                 "login": u.login,
                             })),
                         ),
-                        None => (StatusCode::NOT_FOUND, Json(json!({ "message": "not found" }))),
+                        None => (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({ "message": "not found" })),
+                        ),
                     }
                 },
             ),
@@ -307,7 +314,11 @@ async fn github_oauth_admin_invites_email_fallback_and_guards() {
 
     // 1. Signed-out request is rejected by SignedIn guard.
     let anon_ctx = context_with_cookies(&state, &[]);
-    assert!(SignedIn::from_treat_request(&anon_ctx, &state).await.is_err());
+    assert!(
+        SignedIn::from_treat_request(&anon_ctx, &state)
+            .await
+            .is_err()
+    );
 
     // 2. Uninvited user is refused by Users::allow and leaves no user row behind.
     let err = run_github_oauth_flow(&state, "code_outsider")
@@ -372,7 +383,11 @@ async fn github_oauth_admin_invites_email_fallback_and_guards() {
     assert!(invite.accepted_at.is_some());
 
     let contrib_ctx = context_with_cookies(&state, &contrib_cookies);
-    assert!(SignedIn::from_treat_request(&contrib_ctx, &state).await.is_ok());
+    assert!(
+        SignedIn::from_treat_request(&contrib_ctx, &state)
+            .await
+            .is_ok()
+    );
     let admin_err = Admin::from_treat_request(&contrib_ctx, &state)
         .await
         .unwrap_err();
@@ -385,8 +400,16 @@ async fn github_oauth_admin_invites_email_fallback_and_guards() {
 
     // 6. Sign-out revokes the server session.
     let sign_out_res = NativeResponse::new();
-    state.auth.sign_out(&contrib_ctx, &sign_out_res).await.unwrap();
-    assert!(SignedIn::from_treat_request(&contrib_ctx, &state).await.is_err());
+    state
+        .auth
+        .sign_out(&contrib_ctx, &sign_out_res)
+        .await
+        .unwrap();
+    assert!(
+        SignedIn::from_treat_request(&contrib_ctx, &state)
+            .await
+            .is_err()
+    );
 
     // Sanity check helper for admin login parsing.
     assert_eq!(
@@ -464,7 +487,11 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
     let (leah, cookies) = run_github_oauth_flow(&state, "code_leah").await.unwrap();
     let context = context_with_cookies(&state, &cookies);
     let signed_in = || async {
-        Extract::for_test(SignedIn::from_treat_request(&context, &state).await.unwrap())
+        Extract::for_test(
+            SignedIn::from_treat_request(&context, &state)
+                .await
+                .unwrap(),
+        )
     };
 
     // A token from the RPC, and one from `shelter-server token create`.
@@ -489,7 +516,11 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
     let has_uri = "/api/shelter/v1/projects/alice/demo/has";
 
     // Protocol POSTs: anonymous without a header, the user with a token, 401 with a wrong one.
-    for token in [None, Some(created.token.as_str()), Some(issued.token.as_str())] {
+    for token in [
+        None,
+        Some(created.token.as_str()),
+        Some(issued.token.as_str()),
+    ] {
         let (status, _, body) = send(&app, "POST", has_uri, token, has.clone()).await;
         assert_eq!(status, StatusCode::OK, "{token:?}: {body:?}");
     }
@@ -503,7 +534,10 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
         .header(header::AUTHORIZATION, "Basic YWxpY2U6c2VjcmV0")
         .body(Body::from(has.clone()))
         .unwrap();
-    assert_eq!(app.clone().oneshot(basic).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        app.clone().oneshot(basic).await.unwrap().status(),
+        StatusCode::OK
+    );
     // A header that isn't visible ASCII can't be read as another scheme: it fails closed.
     let unreadable = Request::builder()
         .method("POST")
@@ -526,9 +560,15 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
     let rest_uri = "/api/v1/projects/alice/demo/proposals";
     let json = br#"{"title": "A proposal"}"#.to_vec();
     let (status, _, body) = send(&app, "POST", rest_uri, Some(&created.token), json.clone()).await;
-    assert_eq!((status, rest_code(&body)), (StatusCode::BAD_REQUEST, "bad_json".to_owned()));
+    assert_eq!(
+        (status, rest_code(&body)),
+        (StatusCode::BAD_REQUEST, "bad_json".to_owned())
+    );
     let (status, _, body) = send(&app, "PATCH", rest_uri, Some(&issued.token), b"{".to_vec()).await;
-    assert_eq!((status, rest_code(&body)), (StatusCode::BAD_REQUEST, "bad_json".to_owned()));
+    assert_eq!(
+        (status, rest_code(&body)),
+        (StatusCode::BAD_REQUEST, "bad_json".to_owned())
+    );
     let too_large = vec![b' '; usize::try_from(MAX_JSON_BODY).unwrap() + 1];
     let (status, _, _) = send(&app, "POST", rest_uri, Some(&issued.token), too_large).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -547,8 +587,16 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
 
     // A revoked token is a wrong token.
     let key = created.summary.key.clone();
-    assert!(revoke_api_token(&state, signed_in().await, key.clone()).await.unwrap());
-    assert!(!revoke_api_token(&state, signed_in().await, key).await.unwrap());
+    assert!(
+        revoke_api_token(&state, signed_in().await, key.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !revoke_api_token(&state, signed_in().await, key)
+            .await
+            .unwrap()
+    );
     let (status, _, _) = send(&app, "POST", has_uri, Some(&created.token), has).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
@@ -626,7 +674,9 @@ async fn can_maintain_is_admin_owner_or_accepted_maintainer() {
         ("contributor", false),
         ("plain", false),
     ] {
-        let maintains = can_maintain(&state.db, &project.id, &users[name]).await.unwrap();
+        let maintains = can_maintain(&state.db, &project.id, &users[name])
+            .await
+            .unwrap();
         assert_eq!(maintains, expected, "{name}");
         let header = read_project_header(&state.db, &users[name], "alice/demo")
             .await
@@ -635,7 +685,11 @@ async fn can_maintain_is_admin_owner_or_accepted_maintainer() {
         assert_eq!(header.can_maintain, expected, "{name}");
     }
     let elsewhere = ProjectId::new();
-    assert!(!can_maintain(&state.db, &elsewhere, &users["owner"]).await.unwrap());
+    assert!(
+        !can_maintain(&state.db, &elsewhere, &users["owner"])
+            .await
+            .unwrap()
+    );
 }
 
 /// `token create --user` matches logins case-insensitively, but usernames are unique only

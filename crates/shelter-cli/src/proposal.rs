@@ -263,7 +263,14 @@ async fn cmd_fetch_proposal(
     let mut workspace_command = command.workspace_helper(ui).await?;
     let (remote_name, entry) = load_remote(&workspace_command, args.remote.as_deref())?;
     require_proposals(&entry.client().map_err(user_err)?, &remote_name).await?;
-    track_proposal(ui, &mut workspace_command, &remote_name, &entry, args.number).await
+    track_proposal(
+        ui,
+        &mut workspace_command,
+        &remote_name,
+        &entry,
+        args.number,
+    )
+    .await
 }
 
 /// Tracks anonymous proposal `#number` and fetches `pr-N`.
@@ -288,9 +295,16 @@ async fn track_proposal(
     };
     let mut tx = workspace_command.start_transaction();
     let remote = RemoteName::new(remote_name);
-    let fetched =
-        fetch::fetch_into(ui, tx.repo_mut(), &repo_path, remote, entry, &scope, &options)
-            .await?;
+    let fetched = fetch::fetch_into(
+        ui,
+        tx.repo_mut(),
+        &repo_path,
+        remote,
+        entry,
+        &scope,
+        &options,
+    )
+    .await?;
     let target = fetched.proposals.get(&name).cloned().flatten();
     let missing = || {
         user_error(format!(
@@ -426,8 +440,16 @@ pub async fn update_proposal(
         after: Some(head),
     };
     let description = format!("push proposal #{number} to shelter remote {remote_name}");
-    let Some(accepted) =
-        push::push_refs(ui, tx, remote_name, entry, vec![update], description, options).await?
+    let Some(accepted) = push::push_refs(
+        ui,
+        tx,
+        remote_name,
+        entry,
+        vec![update],
+        description,
+        options,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -671,7 +693,8 @@ impl Proposer<'_> {
             };
             if !resent
                 && !packs.is_empty()
-                && (is_server_error(&err, "unknown_pack") || is_server_error(&err, "missing_object"))
+                && (is_server_error(&err, "unknown_pack")
+                    || is_server_error(&err, "missing_object"))
             {
                 // Like `shl push`: the server lost (or never had) packs an
                 // earlier upload left pending; send them again, once.
@@ -738,9 +761,7 @@ impl Proposer<'_> {
                 ..ProposalQuery::default()
             };
             loop {
-                let page = net(self.client.proposals(&query))
-                    .await
-                    .map_err(user_err)?;
+                let page = net(self.client.proposals(&query)).await.map_err(user_err)?;
                 let found = page.proposals.iter().find(|proposal| {
                     proposal.source_kind == "anonymous"
                         && proposal.head_commit_id.as_deref() == Some(head.as_str())
@@ -876,9 +897,7 @@ impl Proposer<'_> {
                 .map_err(user_err)?;
         }
         if pushed || edited {
-            let detail = net(self.client.proposal(number))
-                .await
-                .map_err(user_err)?;
+            let detail = net(self.client.proposal(number)).await.map_err(user_err)?;
             writeln!(
                 self.ui.status(),
                 "Updated proposal #{number}: {} ({}).",
@@ -918,8 +937,7 @@ impl Proposer<'_> {
                     name.as_symbol()
                 ))
             })?;
-        let update =
-            push::named_bookmark_update(workspace_command.repo().as_ref(), remote, &name)?;
+        let update = push::named_bookmark_update(workspace_command.repo().as_ref(), remote, &name)?;
         let query = ProposalQuery {
             source_ref: Some(bookmark.to_owned()),
             ..ProposalQuery::default()
@@ -1084,12 +1102,11 @@ fn stack_base(
         .cloned()
         .collect();
     if base.is_empty() {
-        return Err(user_error(format!(
-            "The target bookmark {symbol} doesn't exist here"
-        ))
-        .hinted(format!(
-            "Run `shl fetch --remote {remote_name}`, or pick the target bookmark with `--to`."
-        )));
+        return Err(
+            user_error(format!("The target bookmark {symbol} doesn't exist here")).hinted(format!(
+                "Run `shl fetch --remote {remote_name}`, or pick the target bookmark with `--to`."
+            )),
+        );
     }
     Ok(base)
 }
@@ -1297,10 +1314,7 @@ async fn cmd_view(
 /// The merge groups that aren't merged yet, in merge order: `--group N` and
 /// `view` number them from 1, the next to merge.
 fn unmerged_groups(detail: &ProposalDetail) -> impl Iterator<Item = &ProposalGroup> {
-    detail
-        .groups
-        .iter()
-        .filter(|group| group.state != "merged")
+    detail.groups.iter().filter(|group| group.state != "merged")
 }
 
 /// Renders `shl pr view`. Every string from the server has been stripped of

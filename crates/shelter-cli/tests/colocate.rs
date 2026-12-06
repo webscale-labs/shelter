@@ -8,10 +8,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -164,7 +164,10 @@ fn init_with_existing_git_repo() {
     // Create an existing Git repo with one commit.
     let existing = tmp.path().join("existing");
     std::fs::create_dir_all(&existing).unwrap();
-    assert_ok(&run_git(&existing, &["init", "-q", "-b", "main"]), "git init");
+    assert_ok(
+        &run_git(&existing, &["init", "-q", "-b", "main"]),
+        "git init",
+    );
     std::fs::write(existing.join("hello.txt"), "hello\n").unwrap();
     assert_ok(&run_git(&existing, &["add", "hello.txt"]), "git add");
     assert_ok(
@@ -205,7 +208,15 @@ fn init_with_existing_git_repo() {
     let log = run_shl(
         &existing,
         &default_cfg,
-        &["log", "--no-pager", "--no-graph", "-r", "main", "-T", "description"],
+        &[
+            "log",
+            "--no-pager",
+            "--no-graph",
+            "-r",
+            "main",
+            "-T",
+            "description",
+        ],
     );
     assert_ok(&log, "shl log main");
     assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "initial");
@@ -296,7 +307,9 @@ fn start_mock_shelter_server() -> MockServer {
             let path = parts.next().unwrap_or("");
 
             let (status, ct, body): (&str, &str, &[u8]) = match (method, path) {
-                ("GET", "/api/shelter/v1/info") => ("200 OK", "application/x-protobuf", &server_info),
+                ("GET", "/api/shelter/v1/info") => {
+                    ("200 OK", "application/x-protobuf", &server_info)
+                }
                 ("GET", "/api/shelter/v1/projects/alice/demo") => {
                     ("200 OK", "application/x-protobuf", &demo_info)
                 }

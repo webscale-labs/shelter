@@ -8,7 +8,9 @@ use chrono::Utc;
 use jj_lib::backend::ChangeId;
 use prost::Message as _;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
+};
 use serde_json::{Value, json};
 use shelter_proto::ObjectKind;
 use shelter_proto::git;
@@ -162,7 +164,11 @@ impl Fixture {
     }
 
     /// A protocol push by `caller`, as the route hands it to the API.
-    async fn push(&self, caller: Option<&user::Model>, request: pb::PushRequest) -> pb::PushResponse {
+    async fn push(
+        &self,
+        caller: Option<&user::Model>,
+        request: pb::PushRequest,
+    ) -> pb::PushResponse {
         let response = api::project_post(
             &self.state,
             &format!("{PATH}/push"),
@@ -177,7 +183,11 @@ impl Fixture {
     }
 
     /// Pushes `objects` and bookmark updates as alice; the push must be accepted.
-    async fn push_bookmarks(&self, objects: Objects, bookmarks: Vec<pb::RefUpdate>) -> pb::PushResponse {
+    async fn push_bookmarks(
+        &self,
+        objects: Objects,
+        bookmarks: Vec<pb::RefUpdate>,
+    ) -> pb::PushResponse {
         let response = self
             .push(
                 Some(&self.alice),
@@ -298,34 +308,65 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
     let a = objects.commit(10, &[&t1], "a\n\nbody");
     let b = objects.commit(11, &[&a], "b");
     let c = objects.commit(12, &[&b], "c");
-    f.push_bookmarks(objects, vec![
-        update("main", None, Some(&t1)),
-        update("feature", None, Some(&c)),
-        update("landed", None, Some(&t1)),
-    ])
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("feature", None, Some(&c)),
+            update("landed", None, Some(&t1)),
+        ],
+    )
     .await;
 
     // Nothing is written for an invalid create.
-    let create = |source: Value, cuts: Vec<String>| {
-        json!({ "title": " Feature ", "body": "Adds it", "source": source, "cuts": cuts })
-    };
+    let create = |source: Value, cuts: Vec<String>| json!({ "title": " Feature ", "body": "Adds it", "source": source, "cuts": cuts });
     let (status, body) = f
-        .rest(&f.alice, "POST", "proposals", Some(create(json!({ "bookmark": "feature" }), vec![change(12)])))
+        .rest(
+            &f.alice,
+            "POST",
+            "proposals",
+            Some(create(json!({ "bookmark": "feature" }), vec![change(12)])),
+        )
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "bad_cut"), "{body}");
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::BAD_REQUEST, "bad_cut"),
+        "{body}"
+    );
     let (status, body) = f
-        .rest(&f.alice, "POST", "proposals", Some(create(json!({ "bookmark": "landed" }), vec![])))
+        .rest(
+            &f.alice,
+            "POST",
+            "proposals",
+            Some(create(json!({ "bookmark": "landed" }), vec![])),
+        )
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "empty_proposal"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::BAD_REQUEST, "empty_proposal")
+    );
     let (status, body) = f
-        .rest(&f.alice, "POST", "proposals", Some(create(json!({ "bookmark": "missing" }), vec![])))
+        .rest(
+            &f.alice,
+            "POST",
+            "proposals",
+            Some(create(json!({ "bookmark": "missing" }), vec![])),
+        )
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "bookmark_not_found"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "bookmark_not_found")
+    );
     assert!(f.row(1).await.is_none());
 
     // A bookmark proposal: revision 1 from the current view.
     let (status, detail) = f
-        .rest(&f.alice, "POST", "proposals", Some(create(json!({ "bookmark": "feature" }), vec![change(11)])))
+        .rest(
+            &f.alice,
+            "POST",
+            "proposals",
+            Some(create(json!({ "bookmark": "feature" }), vec![change(11)])),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{detail}");
     let summary = &detail["proposal"];
@@ -346,7 +387,10 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
     assert_eq!(detail["commits"][0]["description"], "a");
     assert_eq!(detail["commits"][0]["change_id"], change(10));
     assert_eq!(detail["groups"][0]["boundary_change_id"], change(11));
-    assert_eq!(detail["groups"][0]["change_ids"], json!([change(10), change(11)]));
+    assert_eq!(
+        detail["groups"][0]["change_ids"],
+        json!([change(10), change(11)])
+    );
     assert_eq!(detail["groups"][1]["boundary_change_id"], Value::Null);
     let gates = &detail["groups"][0]["gates"];
     assert_eq!(gates["checks"]["status"], "not_configured");
@@ -355,9 +399,17 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
     assert_eq!(gates["mergeable"], false);
     assert_eq!(detail["can_edit"], true);
     let (status, body) = f
-        .rest(&f.bob, "POST", "proposals", Some(create(json!({ "bookmark": "feature" }), vec![])))
+        .rest(
+            &f.bob,
+            "POST",
+            "proposals",
+            Some(create(json!({ "bookmark": "feature" }), vec![])),
+        )
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "proposal_exists"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "proposal_exists")
+    );
 
     // A push moving the bookmark records revision 2; a fast-forward keeps the old head
     // reachable, so it pins nothing.
@@ -382,7 +434,12 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
     let pack = f.upload(objects).await;
     let anonymous = json!({ "anonymous": { "head_commit_id": hex::encode(&g), "packs": [pack] } });
     let (status, detail) = f
-        .rest(&f.alice, "POST", "proposals", Some(create(anonymous, vec![change(20)])))
+        .rest(
+            &f.alice,
+            "POST",
+            "proposals",
+            Some(create(anonymous, vec![change(20)])),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{detail}");
     assert_eq!(detail["proposal"]["number"], 2);
@@ -391,10 +448,13 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
     assert_eq!(detail["proposal"]["revision"], 1);
     assert_eq!(detail["latest_revision"]["trigger"], "opened");
     assert_eq!(detail["groups"][0]["change_ids"], json!([change(20)]));
-    assert_eq!(f.view().await.proposals, [pb::Ref {
-        name: "pr-2".into(),
-        target: Some(pb::RefTarget::normal(g.clone())),
-    }]);
+    assert_eq!(
+        f.view().await.proposals,
+        [pb::Ref {
+            name: "pr-2".into(),
+            target: Some(pb::RefTarget::normal(g.clone())),
+        }]
+    );
 
     // Only its author (or a maintainer) may push to pr-2.
     let mut objects = Objects::new();
@@ -409,7 +469,11 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
     for caller in [None, Some(&f.bob)] {
         let response = f.push(caller, to_h()).await;
         assert!(!response.accepted);
-        assert_eq!(response.results[0].outcome(), Outcome::Invalid, "{response:?}");
+        assert_eq!(
+            response.results[0].outcome(),
+            Outcome::Invalid,
+            "{response:?}"
+        );
     }
     let response = f.push(Some(&f.alice), to_h()).await;
     assert!(response.accepted, "{response:?}");
@@ -450,12 +514,24 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
     assert_eq!(numbers(&page), [2]);
     assert_eq!(page["more"], false);
     let (_, page) = f
-        .rest_query(&f.bob, "GET", "proposals", &[("author", "alice"), ("limit", "1")], None)
+        .rest_query(
+            &f.bob,
+            "GET",
+            "proposals",
+            &[("author", "alice"), ("limit", "1")],
+            None,
+        )
         .await;
     assert_eq!(page["proposals"].as_array().unwrap().len(), 1);
     assert_eq!(page["more"], true);
     let (_, page) = f
-        .rest_query(&f.bob, "GET", "proposals", &[("source_ref", "feature")], None)
+        .rest_query(
+            &f.bob,
+            "GET",
+            "proposals",
+            &[("source_ref", "feature")],
+            None,
+        )
         .await;
     assert_eq!(numbers(&page), [1]);
     let (_, page) = f
@@ -477,7 +553,10 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
         .await;
     assert_eq!(numbers(&page), Vec::<i64>::new());
     let (status, body) = f.rest(&f.bob, "GET", "proposals/9", None).await;
-    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "proposal_not_found"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "proposal_not_found")
+    );
 }
 
 #[tokio::test]
@@ -496,30 +575,59 @@ async fn cut_points_validate_and_reconcile_after_a_squash() {
     let q = objects.commit(31, &[&p], "q");
     let r = objects.commit(32, &[&q], "r");
     let s = objects.commit(33, &[&r], "s");
-    f.push_bookmarks(objects, vec![
-        update("main", None, Some(&t1)),
-        update("diamond", None, Some(&d)),
-        update("linear", None, Some(&s)),
-    ])
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("diamond", None, Some(&d)),
+            update("linear", None, Some(&s)),
+        ],
+    )
     .await;
     let (status, _) = f
-        .rest(&f.alice, "POST", "proposals", Some(json!({ "title": "Diamond", "source": { "bookmark": "diamond" } })))
+        .rest(
+            &f.alice,
+            "POST",
+            "proposals",
+            Some(json!({ "title": "Diamond", "source": { "bookmark": "diamond" } })),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED);
 
     for (cut, problem) in [(11, "a parallel branch"), (14, "head"), (40, "not in")] {
         let (status, body) = f
-            .rest(&f.alice, "PUT", &format!("proposals/1/cuts/{}", change(cut)), None)
+            .rest(
+                &f.alice,
+                "PUT",
+                &format!("proposals/1/cuts/{}", change(cut)),
+                None,
+            )
             .await;
         assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "bad_cut"));
-        assert!(body["message"].as_str().unwrap().contains(problem), "{body}");
+        assert!(
+            body["message"].as_str().unwrap().contains(problem),
+            "{body}"
+        );
     }
     let (status, body) = f
-        .rest(&f.bob, "PUT", &format!("proposals/1/cuts/{}", change(10)), None)
+        .rest(
+            &f.bob,
+            "PUT",
+            &format!("proposals/1/cuts/{}", change(10)),
+            None,
+        )
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "not_allowed"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "not_allowed")
+    );
     let (status, detail) = f
-        .rest(&f.alice, "PUT", &format!("proposals/1/cuts/{}", change(10)), None)
+        .rest(
+            &f.alice,
+            "PUT",
+            &format!("proposals/1/cuts/{}", change(10)),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["groups"][0]["change_ids"], json!([change(10)]));
@@ -533,16 +641,32 @@ async fn cut_points_validate_and_reconcile_after_a_squash() {
         )
         .await;
     assert_eq!(detail["groups"][0]["boundary_change_id"], change(13));
-    assert_eq!(detail["groups"][0]["change_ids"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        detail["groups"][0]["change_ids"].as_array().unwrap().len(),
+        4
+    );
     let (status, detail) = f
-        .rest(&f.alice, "DELETE", &format!("proposals/1/cuts/{}", change(13)), None)
+        .rest(
+            &f.alice,
+            "DELETE",
+            &format!("proposals/1/cuts/{}", change(13)),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(detail["groups"].as_array().unwrap().len(), 1);
     let (status, body) = f
-        .rest(&f.alice, "DELETE", &format!("proposals/1/cuts/{}", change(13)), None)
+        .rest(
+            &f.alice,
+            "DELETE",
+            &format!("proposals/1/cuts/{}", change(13)),
+            None,
+        )
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "cut_not_found"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "cut_not_found")
+    );
     let row = f.row(1).await.unwrap();
     let kinds: Vec<ProposalEventKind> = proposal_event::Entity::find()
         .filter(proposal_event::Column::ProposalId.eq(row.proposal.id))
@@ -553,7 +677,11 @@ async fn cut_points_validate_and_reconcile_after_a_squash() {
         .map(|event| event.kind)
         .collect();
     assert_eq!(kinds.len(), 3);
-    for kind in [ProposalEventKind::CutAdded, ProposalEventKind::CutMoved, ProposalEventKind::CutRemoved] {
+    for kind in [
+        ProposalEventKind::CutAdded,
+        ProposalEventKind::CutMoved,
+        ProposalEventKind::CutRemoved,
+    ] {
         assert!(kinds.contains(&kind), "{kinds:?}");
     }
 
@@ -602,18 +730,36 @@ async fn closing_deletes_the_anonymous_ref_and_reopening_recreates_it() {
     let pack = f.upload(objects).await;
     let source = json!({ "anonymous": { "head_commit_id": hex::encode(&e), "packs": [pack] } });
     let (status, detail) = f
-        .rest(&f.alice, "POST", "proposals", Some(json!({ "title": "Anon", "source": source, "draft": true })))
+        .rest(
+            &f.alice,
+            "POST",
+            "proposals",
+            Some(json!({ "title": "Anon", "source": source, "draft": true })),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{detail}");
     assert_eq!(detail["proposal"]["state"], "draft");
     assert_eq!(detail["groups"][0]["gates"]["draft"], true);
 
     let (status, body) = f
-        .rest(&f.bob, "PATCH", "proposals/1", Some(json!({ "state": "closed" })))
+        .rest(
+            &f.bob,
+            "PATCH",
+            "proposals/1",
+            Some(json!({ "state": "closed" })),
+        )
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "not_allowed"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::FORBIDDEN, "not_allowed")
+    );
     let (status, detail) = f
-        .rest(&f.alice, "PATCH", "proposals/1", Some(json!({ "state": "closed", "title": "Closed" })))
+        .rest(
+            &f.alice,
+            "PATCH",
+            "proposals/1",
+            Some(json!({ "state": "closed", "title": "Closed" })),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["proposal"]["state"], "closed");
@@ -621,25 +767,49 @@ async fn closing_deletes_the_anonymous_ref_and_reopening_recreates_it() {
     assert!(f.view().await.proposals.is_empty());
     assert!(f.project().await.pinned_commits().contains(&e));
     let (status, body) = f
-        .rest(&f.alice, "PUT", &format!("proposals/1/cuts/{}", change(20)), None)
+        .rest(
+            &f.alice,
+            "PUT",
+            &format!("proposals/1/cuts/{}", change(20)),
+            None,
+        )
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "proposal_closed"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "proposal_closed")
+    );
 
     let (status, detail) = f
-        .rest(&f.alice, "PATCH", "proposals/1", Some(json!({ "state": "open" })))
+        .rest(
+            &f.alice,
+            "PATCH",
+            "proposals/1",
+            Some(json!({ "state": "open" })),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["proposal"]["state"], "open");
     assert_eq!(detail["proposal"]["closed_at"], Value::Null);
     assert_eq!(detail["proposal"]["revision"], 1);
-    assert_eq!(f.view().await.proposals, [pb::Ref {
-        name: "pr-1".into(),
-        target: Some(pb::RefTarget::normal(e.clone())),
-    }]);
+    assert_eq!(
+        f.view().await.proposals,
+        [pb::Ref {
+            name: "pr-1".into(),
+            target: Some(pb::RefTarget::normal(e.clone())),
+        }]
+    );
     let (status, body) = f
-        .rest(&f.alice, "PATCH", "proposals/1", Some(json!({ "state": "merged" })))
+        .rest(
+            &f.alice,
+            "PATCH",
+            "proposals/1",
+            Some(json!({ "state": "merged" })),
+        )
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "bad_state"));
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::BAD_REQUEST, "bad_state")
+    );
     let row = f.row(1).await.unwrap();
     let changes = proposal_event::Entity::find()
         .filter(proposal_event::Column::ProposalId.eq(row.proposal.id))
@@ -715,13 +885,21 @@ async fn the_indexer_is_idempotent_and_recovers_crashed_creates() {
     let mut objects = Objects::new();
     let t1 = objects.commit(1, &[], "trunk");
     let a = objects.commit(10, &[&t1], "a");
-    f.push_bookmarks(objects, vec![
-        update("main", None, Some(&t1)),
-        update("feature", None, Some(&a)),
-    ])
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("feature", None, Some(&a)),
+        ],
+    )
     .await;
     let (status, _) = f
-        .rest(&f.alice, "POST", "proposals", Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })))
+        .rest(
+            &f.alice,
+            "POST",
+            "proposals",
+            Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED);
     let mut objects = Objects::new();
@@ -739,14 +917,20 @@ async fn the_indexer_is_idempotent_and_recovers_crashed_creates() {
 
     // Reruns record nothing again, even from the start of the log.
     let project = f.project().await;
-    indexer::index_project(&f.state, &project, None).await.unwrap();
-    indexer::index_project(&f.state, &project, None).await.unwrap();
+    indexer::index_project(&f.state, &project, None)
+        .await
+        .unwrap();
+    indexer::index_project(&f.state, &project, None)
+        .await
+        .unwrap();
     project::Entity::update_many()
         .col_expr(project::Column::ProposalsOpSeq, Expr::value(0))
         .exec(&f.state.db)
         .await
         .unwrap();
-    indexer::index_project(&f.state, &project, None).await.unwrap();
+    indexer::index_project(&f.state, &project, None)
+        .await
+        .unwrap();
     assert_eq!(ids(f.revisions(1).await), before);
     let cursor = project::Entity::find()
         .one(&f.state.db)
@@ -783,7 +967,10 @@ async fn the_indexer_is_idempotent_and_recovers_crashed_creates() {
     assert!(f.row(5).await.is_none());
     let revisions = f.revisions(6).await;
     assert_eq!(revisions.len(), 1);
-    assert_eq!(revisions[0].op_seq, i64::try_from(published.op_seq).unwrap());
+    assert_eq!(
+        revisions[0].op_seq,
+        i64::try_from(published.op_seq).unwrap()
+    );
     assert_eq!(revisions[0].head_commit_id, hex::encode(&b));
     assert_eq!(revisions[0].base_commit_id, hex::encode(&t1));
     assert_eq!(revisions[0].actor_id, None);
@@ -822,23 +1009,36 @@ async fn creates_and_closes_pin_and_crashed_closes_and_reopens_converge() {
     let t1 = objects.commit(1, &[], "trunk");
     let a = objects.commit(10, &[&t1], "a");
     let a2 = objects.commit(11, &[&t1], "a2");
-    f.push_bookmarks(objects, vec![
-        update("main", None, Some(&t1)),
-        update("feature", None, Some(&a)),
-        update("spare", None, Some(&a2)),
-    ])
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("feature", None, Some(&a)),
+            update("spare", None, Some(&a2)),
+        ],
+    )
     .await;
     let project = f.project().await;
 
     // A create pins the head and base it recorded; closing a bookmark proposal keeps them
     // pinned, so rewriting the bookmark afterwards loses nothing.
     let (status, detail) = f
-        .rest(&f.alice, "POST", "proposals", Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })))
+        .rest(
+            &f.alice,
+            "POST",
+            "proposals",
+            Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{detail}");
     assert!(pinned(&project, &a) && pinned(&project, &t1));
     let (status, detail) = f
-        .rest(&f.alice, "PATCH", "proposals/1", Some(json!({ "state": "closed" })))
+        .rest(
+            &f.alice,
+            "PATCH",
+            "proposals/1",
+            Some(json!({ "state": "closed" })),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     f.push_bookmarks(Objects::new(), vec![update("feature", Some(&a), Some(&a2))])
@@ -852,25 +1052,35 @@ async fn creates_and_closes_pin_and_crashed_closes_and_reopens_converge() {
     let pack = f.upload(objects).await;
     let source = json!({ "anonymous": { "head_commit_id": hex::encode(&e), "packs": [pack] } });
     let (status, detail) = f
-        .rest(&f.alice, "POST", "proposals", Some(json!({ "title": "Anon", "source": source })))
+        .rest(
+            &f.alice,
+            "POST",
+            "proposals",
+            Some(json!({ "title": "Anon", "source": source })),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{detail}");
     assert_eq!(detail["proposal"]["source_ref"], "pr-2");
-    let deleted = push::publish(&project, push::Publish {
-        packs: Vec::new(),
-        pack: Bytes::new(),
-        updates: vec![(pb::RefKind::Proposal, update("pr-2", Some(&e), None))],
-        pins: Vec::new(),
-        description: "close proposal #2".into(),
-        client: "shelter-server".into(),
-        context: &push::PushContext::default(),
-        authority: push::Authority::Server,
-    })
+    let deleted = push::publish(
+        &project,
+        push::Publish {
+            packs: Vec::new(),
+            pack: Bytes::new(),
+            updates: vec![(pb::RefKind::Proposal, update("pr-2", Some(&e), None))],
+            pins: Vec::new(),
+            description: "close proposal #2".into(),
+            client: "shelter-server".into(),
+            context: &push::PushContext::default(),
+            authority: push::Authority::Server,
+        },
+    )
     .await
     .unwrap();
     assert!(deleted.accepted, "{deleted:?}");
     assert_eq!(f.row(2).await.unwrap().proposal.state, ProposalState::Open);
-    indexer::index_project(&f.state, &project, None).await.unwrap();
+    indexer::index_project(&f.state, &project, None)
+        .await
+        .unwrap();
     let row = f.row(2).await.unwrap();
     assert_eq!(row.proposal.state, ProposalState::Closed);
     assert_eq!(close_reasons(&f, 2).await, [json!("ref_deleted")]);
@@ -885,16 +1095,28 @@ async fn creates_and_closes_pin_and_crashed_closes_and_reopens_converge() {
     .update(&f.state.db)
     .await
     .unwrap();
-    indexer::index_project(&f.state, &project, None).await.unwrap();
-    assert_eq!(f.row(2).await.unwrap().proposal.state, ProposalState::Closed);
+    indexer::index_project(&f.state, &project, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.row(2).await.unwrap().proposal.state,
+        ProposalState::Closed
+    );
 
     // A real reopen brings `pr-2` back at the recorded head, and stays open.
     let (status, detail) = f
-        .rest(&f.alice, "PATCH", "proposals/2", Some(json!({ "state": "open" })))
+        .rest(
+            &f.alice,
+            "PATCH",
+            "proposals/2",
+            Some(json!({ "state": "open" })),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert_eq!(detail["proposal"]["state"], "open");
-    indexer::index_project(&f.state, &project, None).await.unwrap();
+    indexer::index_project(&f.state, &project, None)
+        .await
+        .unwrap();
     assert_eq!(f.row(2).await.unwrap().proposal.state, ProposalState::Open);
     let view = f.view().await;
     assert_eq!(
@@ -915,16 +1137,19 @@ async fn creates_skip_orphaned_proposal_refs_and_startup_deletes_them() {
     let mut objects = Objects::new();
     let orphan = objects.commit(20, &[&t1], "orphan");
     let pack = f.upload(objects).await;
-    let published = push::publish(&project, push::Publish {
-        packs: vec![pack],
-        pack: Bytes::new(),
-        updates: vec![(pb::RefKind::Proposal, update("pr-1", None, Some(&orphan)))],
-        pins: Vec::new(),
-        description: "open proposal #1".into(),
-        client: "shelter-server".into(),
-        context: &push::PushContext::default(),
-        authority: push::Authority::Server,
-    })
+    let published = push::publish(
+        &project,
+        push::Publish {
+            packs: vec![pack],
+            pack: Bytes::new(),
+            updates: vec![(pb::RefKind::Proposal, update("pr-1", None, Some(&orphan)))],
+            pins: Vec::new(),
+            description: "open proposal #1".into(),
+            client: "shelter-server".into(),
+            context: &push::PushContext::default(),
+            authority: push::Authority::Server,
+        },
+    )
     .await
     .unwrap();
     assert!(published.accepted, "{published:?}");
@@ -932,7 +1157,12 @@ async fn creates_skip_orphaned_proposal_refs_and_startup_deletes_them() {
     // A new anonymous proposal with the same head does not inherit `pr-1`.
     let source = json!({ "anonymous": { "head_commit_id": hex::encode(&orphan), "packs": [] } });
     let (status, detail) = f
-        .rest(&f.alice, "POST", "proposals", Some(json!({ "title": "Anon", "source": source })))
+        .rest(
+            &f.alice,
+            "POST",
+            "proposals",
+            Some(json!({ "title": "Anon", "source": source })),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{detail}");
     assert_eq!(detail["proposal"]["number"], 2);
@@ -940,7 +1170,11 @@ async fn creates_skip_orphaned_proposal_refs_and_startup_deletes_them() {
 
     indexer::reconcile(&f.state).await.unwrap();
     let view = f.view().await;
-    let names: Vec<&str> = view.proposals.iter().map(|found| found.name.as_str()).collect();
+    let names: Vec<&str> = view
+        .proposals
+        .iter()
+        .map(|found| found.name.as_str())
+        .collect();
     assert_eq!(names, ["pr-2"]);
     assert!(pinned(&project, &orphan));
     assert_eq!(f.row(2).await.unwrap().proposal.state, ProposalState::Open);
@@ -952,10 +1186,13 @@ async fn concurrent_creates_from_one_bookmark_open_one_proposal() {
     let mut objects = Objects::new();
     let t1 = objects.commit(1, &[], "trunk");
     let a = objects.commit(10, &[&t1], "a");
-    f.push_bookmarks(objects, vec![
-        update("main", None, Some(&t1)),
-        update("feature", None, Some(&a)),
-    ])
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("feature", None, Some(&a)),
+        ],
+    )
     .await;
     let body = json!({ "title": "Feature", "source": { "bookmark": "feature" } });
     let (one, two) = tokio::join!(
@@ -964,13 +1201,32 @@ async fn concurrent_creates_from_one_bookmark_open_one_proposal() {
     );
     let mut statuses = [one.0, two.0];
     statuses.sort();
-    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT], "{} {}", one.1, two.1);
+    assert_eq!(
+        statuses,
+        [StatusCode::CREATED, StatusCode::CONFLICT],
+        "{} {}",
+        one.1,
+        two.1
+    );
 
     // Moving a cut that is not one is refused, also onto itself.
-    let author = if one.0 == StatusCode::CREATED { &f.alice } else { &f.bob };
+    let author = if one.0 == StatusCode::CREATED {
+        &f.alice
+    } else {
+        &f.bob
+    };
     let resource = format!("proposals/1/cuts/{}", change(10));
     let (status, body) = f
-        .rest(author, "PUT", &resource, Some(json!({ "replaces": change(10) })))
+        .rest(
+            author,
+            "PUT",
+            &resource,
+            Some(json!({ "replaces": change(10) })),
+        )
         .await;
-    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "cut_not_found"), "{body}");
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::NOT_FOUND, "cut_not_found"),
+        "{body}"
+    );
 }

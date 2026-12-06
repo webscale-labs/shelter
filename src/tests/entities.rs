@@ -19,13 +19,12 @@ use uuid::{Uuid, Version};
 
 use super::{TestStore, prune, router};
 use crate::AppState;
-use crate::server::{db, projects, viewer};
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
     label, project, project_collaborator, proposal, proposal_change_review, proposal_diff_comment,
-    proposal_diff_thread, proposal_event, proposal_file_view, proposal_issue,
-    proposal_merge_group, proposal_review, proposal_review_commit, proposal_revision,
-    thread_comment, thread_comment_revision, user, work_item, work_item_label,
+    proposal_diff_thread, proposal_event, proposal_file_view, proposal_issue, proposal_merge_group,
+    proposal_review, proposal_review_commit, proposal_revision, thread_comment,
+    thread_comment_revision, user, work_item, work_item_label,
 };
 use crate::server::enums::{
     DiffSide, FormFieldType, IssueState, ProjectRole, ProposalEventKind, ProposalGroupState,
@@ -39,6 +38,7 @@ use crate::server::typeid::{
     ProposalDiffThreadId, ProposalEventId, ProposalId, ProposalMergeGroupId, ProposalReviewId,
     ProposalRevisionId, ThreadCommentId, ThreadCommentRevisionId, TypeIdError, UserId, WorkItemId,
 };
+use crate::server::{db, projects, viewer};
 
 async fn patch_project(app: &Router, path: &str, req: pb::UpdateProjectRequest) -> pb::ProjectInfo {
     let request = Request::builder()
@@ -1162,7 +1162,11 @@ async fn work_items_composite_pks_constraints_and_relations() {
     );
 }
 
-async fn insert_work_item(state: &AppState, project_id: &ProjectId, kind: WorkItemKind) -> WorkItemId {
+async fn insert_work_item(
+    state: &AppState,
+    project_id: &ProjectId,
+    kind: WorkItemKind,
+) -> WorkItemId {
     let id = WorkItemId::new();
     let scoped_id = db::next_work_item_scoped_id(&state.db, project_id)
         .await
@@ -1200,7 +1204,10 @@ async fn shell_reads_count_open_work_and_who_maintains() {
         .insert(&state.db)
         .await
         .unwrap();
-    for (id, path, name) in [(&alpha, "alice/alpha", "alpha"), (&beta, "alice/beta", "beta")] {
+    for (id, path, name) in [
+        (&alpha, "alice/alpha", "alpha"),
+        (&beta, "alice/beta", "beta"),
+    ] {
         active_project(id.clone(), Some(alice.id.clone()), path, name)
             .insert(&state.db)
             .await
@@ -1302,7 +1309,10 @@ async fn shell_reads_count_open_work_and_who_maintains() {
     assert_eq!((for_bob.open_issues, for_bob.open_proposals), (2, 2));
     assert!(!for_bob.can_maintain);
     assert!(header(&alice).await.can_maintain, "the owner maintains");
-    assert!(header(&carol).await.can_maintain, "a maintainer collaborator maintains");
+    assert!(
+        header(&carol).await.can_maintain,
+        "a maintainer collaborator maintains"
+    );
     assert!(
         projects::read_project_header(&state.db, &bob, "alice/missing")
             .await
@@ -1312,10 +1322,16 @@ async fn shell_reads_count_open_work_and_who_maintains() {
 
     // Alice authored three draft or open proposals; her review of her own counts once.
     let alice_viewer = viewer::read_shell_viewer(&state.db, &alice).await.unwrap();
-    assert_eq!((alice_viewer.open_proposals, alice_viewer.assigned_issues), (3, 0));
+    assert_eq!(
+        (alice_viewer.open_proposals, alice_viewer.assigned_issues),
+        (3, 0)
+    );
     // Bob reviews two open proposals, one of them twice, and is assigned three open issues.
     let bob_viewer = viewer::read_shell_viewer(&state.db, &bob).await.unwrap();
-    assert_eq!((bob_viewer.open_proposals, bob_viewer.assigned_issues), (2, 3));
+    assert_eq!(
+        (bob_viewer.open_proposals, bob_viewer.assigned_issues),
+        (2, 3)
+    );
     assert_eq!(bob_viewer.username, "bob");
 }
 
@@ -1383,7 +1399,10 @@ async fn proposal_tables_constraints_cascades_and_set_null() {
     .await
     .unwrap();
     assert_eq!(prop.pending_merge, Some(json!({ "targets": ["main"] })));
-    assert_eq!((prop.last_op_seq, prop.merged_at, prop.closed_at), (None, None, None));
+    assert_eq!(
+        (prop.last_op_seq, prop.merged_at, prop.closed_at),
+        (None, None, None)
+    );
 
     // `source_ref` is not unique: a closed proposal keeps the bookmark a new one reuses.
     let other_id = ProposalId::new();
@@ -1411,23 +1430,24 @@ async fn proposal_tables_constraints_cascades_and_set_null() {
     .unwrap();
 
     // Merge groups: the unmerged tail, a cut point, and a frozen merged group.
-    let group = |state: ProposalGroupState, boundary: Option<&str>| proposal_merge_group::ActiveModel {
-        id: Set(ProposalMergeGroupId::new()),
-        proposal_id: Set(proposal_id.clone()),
-        title: Set(None),
-        state: Set(state),
-        boundary_change_id: Set(boundary.map(str::to_owned)),
-        merge_order: Set(None),
-        merge_strategy: Set(None),
-        merged_by_id: Set(None),
-        merged_op_seq: Set(None),
-        merged_base_commit_id: Set(None),
-        merged_head_commit_id: Set(None),
-        merged_change_ids: Set(None),
-        merged_at: Set(None),
-        created_at: Set(now),
-        updated_at: Set(now),
-    };
+    let group =
+        |state: ProposalGroupState, boundary: Option<&str>| proposal_merge_group::ActiveModel {
+            id: Set(ProposalMergeGroupId::new()),
+            proposal_id: Set(proposal_id.clone()),
+            title: Set(None),
+            state: Set(state),
+            boundary_change_id: Set(boundary.map(str::to_owned)),
+            merge_order: Set(None),
+            merge_strategy: Set(None),
+            merged_by_id: Set(None),
+            merged_op_seq: Set(None),
+            merged_base_commit_id: Set(None),
+            merged_head_commit_id: Set(None),
+            merged_change_ids: Set(None),
+            merged_at: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+        };
     let tail = group(ProposalGroupState::Open, None)
         .insert(&state.db)
         .await
