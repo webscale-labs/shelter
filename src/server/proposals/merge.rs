@@ -779,8 +779,8 @@ fn blockers(gates: &MergeGates) -> Vec<String> {
     reasons
 }
 
-/// The merging user as a committer.
-fn signature(user: &user::Model) -> Signature {
+/// The user as a committer: of a merge, and of a new project's first commit (also its author).
+pub(crate) fn signature(user: &user::Model) -> Signature {
     let name = if user.display_name.trim().is_empty() {
         user.username.clone()
     } else {
