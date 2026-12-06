@@ -3,7 +3,7 @@
 use sea_orm::entity::prelude::*;
 
 use crate::server::enums::IssueState;
-use crate::server::typeid::{IssueId, IssueTypeId, UserId, WorkItemId};
+use crate::server::typeid::{IssueId, IssueTypeId, ThreadCommentId, UserId, WorkItemId};
 
 #[sea_orm::model]
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
@@ -21,6 +21,8 @@ pub struct Model {
     #[sea_orm(default_value = "")]
     pub body: String,
     pub form_values: Option<Json>,
+    /// The reply a maintainer or the author marked as answering a question.
+    pub answer_comment_id: Option<ThreadCommentId>,
     pub state: IssueState,
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
@@ -30,6 +32,13 @@ pub struct Model {
     pub author: BelongsTo<super::user::Entity>,
     #[sea_orm(belongs_to, from = "issue_type_id", to = "id", on_delete = "SetNull")]
     pub issue_type: BelongsTo<Option<super::issue_type::Entity>>,
+    #[sea_orm(
+        belongs_to,
+        from = "answer_comment_id",
+        to = "id",
+        on_delete = "SetNull"
+    )]
+    pub answer_comment: BelongsTo<Option<super::thread_comment::Entity>>,
     #[sea_orm(has_many)]
     pub upvotes: HasMany<super::issue_upvote::Entity>,
     #[sea_orm(has_many)]

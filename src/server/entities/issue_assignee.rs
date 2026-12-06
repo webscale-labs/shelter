@@ -12,6 +12,8 @@ pub struct Model {
     pub issue_id: IssueId,
     #[sea_orm(primary_key, auto_increment = false)]
     pub user_id: UserId,
+    /// The user who made this assignment, when known. Older rows have no attribution.
+    pub assigned_by: Option<UserId>,
     pub created_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "issue_id", to = "id", on_delete = "Cascade")]
     pub issue: BelongsTo<super::issue::Entity>,

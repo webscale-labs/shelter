@@ -119,6 +119,7 @@ pub async fn read_project_header<C: ConnectionTrait>(
         open_issues: i64::try_from(open_issues).unwrap_or(i64::MAX),
         open_proposals: i64::try_from(open_proposals).unwrap_or(i64::MAX),
     }))
+
 }
 
 /// Whether `user` maintains the project `project_id`: a server admin, the project's owner, or an

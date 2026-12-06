@@ -712,6 +712,7 @@ async fn work_items_composite_pks_constraints_and_relations() {
         name: Set("Crash on empty pack".to_owned()),
         body: Set("Details".to_owned()),
         form_values: Set(Some(json!({ "severity": "high" }))),
+        answer_comment_id: Set(None),
         state: Set(IssueState::Open),
         created_at: Set(now),
         updated_at: Set(now),
@@ -728,6 +729,7 @@ async fn work_items_composite_pks_constraints_and_relations() {
         name: Set("Closed plain issue".to_owned()),
         body: Set(String::new()),
         form_values: Set(None),
+        answer_comment_id: Set(None),
         state: Set(IssueState::Closed),
         created_at: Set(now),
         updated_at: Set(now),
@@ -746,6 +748,7 @@ async fn work_items_composite_pks_constraints_and_relations() {
         name: Set("Project B issue".to_owned()),
         body: Set(String::new()),
         form_values: Set(None),
+        answer_comment_id: Set(None),
         state: Set(IssueState::Open),
         created_at: Set(now),
         updated_at: Set(now),
@@ -764,6 +767,7 @@ async fn work_items_composite_pks_constraints_and_relations() {
             name: Set("Dup WI".to_owned()),
             body: Set(String::new()),
             form_values: Set(None),
+            answer_comment_id: Set(None),
             state: Set(IssueState::Open),
             created_at: Set(now),
             updated_at: Set(now),
@@ -781,6 +785,7 @@ async fn work_items_composite_pks_constraints_and_relations() {
             name: Set("Bad FK".to_owned()),
             body: Set(String::new()),
             form_values: Set(None),
+            answer_comment_id: Set(None),
             state: Set(IssueState::Open),
             created_at: Set(now),
             updated_at: Set(now),
@@ -848,6 +853,7 @@ async fn work_items_composite_pks_constraints_and_relations() {
     issue_assignee::ActiveModel {
         issue_id: Set(issue_1_id.clone()),
         user_id: Set(bob_id.clone()),
+        assigned_by: Set(None),
         created_at: Set(now),
     }
     .insert(&state.db)
@@ -864,6 +870,7 @@ async fn work_items_composite_pks_constraints_and_relations() {
         issue_assignee::ActiveModel {
             issue_id: Set(issue_1_id.clone()),
             user_id: Set(bob_id.clone()),
+            assigned_by: Set(None),
             created_at: Set(now),
         }
         .insert(&state.db)
@@ -1228,6 +1235,7 @@ async fn shell_reads_count_open_work_and_who_maintains() {
             name: Set("An issue".to_owned()),
             body: Set(String::new()),
             form_values: Set(None),
+            answer_comment_id: Set(None),
             state: Set(issue_state),
             created_at: Set(now),
             updated_at: Set(now),
@@ -1238,6 +1246,7 @@ async fn shell_reads_count_open_work_and_who_maintains() {
         issue_assignee::ActiveModel {
             issue_id: Set(issue_id),
             user_id: Set(bob.id.clone()),
+            assigned_by: Set(None),
             created_at: Set(now),
         }
         .insert(&state.db)

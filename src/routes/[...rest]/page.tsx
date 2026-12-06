@@ -1,7 +1,9 @@
 import { ProjectCommits } from "@/components/project-commits";
 import { ProjectFiles } from "@/components/project-files";
 import { ProjectFlake } from "@/components/project-flake";
+import { ProjectIssues } from "@/components/project-issues";
 import { ProjectOverview } from "@/components/project-overview";
+import { ProjectSettings } from "@/components/project-settings";
 import { SearchArea } from "@/components/shell/command-palette";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { type ProjectSection, parseProjectRoute, sectionSegments } from "@/lib/project-route";
@@ -26,10 +28,25 @@ const SECTION_TITLES: Record<ProjectSection, string> = {
 export default async function ProjectPage({ request, response }: PageProps) {
   const route = parseProjectRoute(request.params.rest);
   if (route === null || route.section === null) return response.notFound();
+  if (route.section === "issues") {
+    return ProjectIssues({
+      path: route.path,
+      segments: sectionSegments(request.params.rest),
+      searchParams: request.searchParams,
+      notFound: () => response.notFound(),
+    });
+  }
+  if (route.section === "settings") {
+    return ProjectSettings({
+      path: route.path,
+      segments: sectionSegments(request.params.rest),
+      notFound: () => response.notFound(),
+    });
+  }
 
   return (
     <>
-      {route.section !== "settings" && <SearchArea />}
+      <SearchArea />
       {route.section === "overview" ? (
         <ProjectOverview path={route.path} />
       ) : route.section === "files" ? (

@@ -311,6 +311,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     };
     projects::reconcile(&state).await?;
     server::proposals::indexer::reconcile(&state).await?;
+    server::settings_deletion::spawn_due_janitor(state.clone());
 
     // Before Treat's release packaging, the local launcher supplies the verified artifact.
     let path = std::env::var("TREAT_TEST_BUN_ARTIFACT")

@@ -6,6 +6,7 @@
 //! shelter_pins         the pinned commits of a project (the deltas of its operations, applied)
 //! shelter_packs        the pack files of a project and when each may be released
 //! shelter_clones       cached full-clone responses and the view each one answers
+//! shelter_deletions    project_id → when the project is permanently deleted
 //! Assets               pack files and clone snapshots, one namespace per project
 //!
 //! A pack file is an Asset whose ID, the SHA-256 of its bytes, is the pack ID. Each project has
@@ -127,6 +128,12 @@ CREATE TABLE IF NOT EXISTS shelter_clones (
     PRIMARY KEY (project_id, clone_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS shelter_clones_by_view ON shelter_clones (project_id, view_key);
+CREATE TABLE IF NOT EXISTS shelter_deletions (
+    project_id BLOB NOT NULL PRIMARY KEY REFERENCES shelter_projects (project_id) ON DELETE CASCADE,
+    -- When the project is permanently deleted, in milliseconds since the epoch.
+    delete_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS shelter_deletions_by_due ON shelter_deletions (delete_at);
 "#;
 
 /// A validated project path (`owner[/group…]/name`).
@@ -347,6 +354,80 @@ impl Storage {
         Ok(found.is_some())
     }
 
+    /// When the pending permanent deletion of `project` is due, in milliseconds since the
+    /// epoch. `None` when no deletion is scheduled.
+    pub async fn deletion_at(&self, project: ProjectId) -> ApiResult<Option<i64>> {
+        let at: Option<i64> =
+            sqlx::query_scalar("SELECT delete_at FROM shelter_deletions WHERE project_id = ?")
+                .bind(project.as_bytes())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(at)
+    }
+
+    /// Schedules the permanent deletion of `project` for `delete_at` (milliseconds since the
+    /// epoch). A pending schedule keeps its date, so a repeated request doesn't extend the
+    /// delay. Fails with `project_not_found` if the project doesn't exist.
+    pub async fn schedule_deletion(&self, project: ProjectId, delete_at: i64) -> ApiResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM shelter_projects WHERE project_id = ?")
+                .bind(project.as_bytes())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if exists.is_none() {
+            return Err(gone(project));
+        }
+        sqlx::query(
+            "INSERT INTO shelter_deletions (project_id, delete_at) VALUES (?, ?) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(project.as_bytes())
+        .bind(delete_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Cancels the pending permanent deletion of `project`, if any, in one transaction that
+    /// checks the project still exists. A cancel and a due deletion both take the write lock
+    /// from their start, so one of them wins: the cancel keeps the project, or the deletion
+    /// removes it and the cancel fails with `project_not_found`.
+    pub async fn cancel_deletion(&self, project: ProjectId) -> ApiResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM shelter_projects WHERE project_id = ?")
+                .bind(project.as_bytes())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if exists.is_none() {
+            return Err(gone(project));
+        }
+        sqlx::query("DELETE FROM shelter_deletions WHERE project_id = ?")
+            .bind(project.as_bytes())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The IDs of the projects whose permanent deletion is due at `now`.
+    pub async fn due_deletions(&self, now: i64) -> ApiResult<Vec<ProjectId>> {
+        let ids: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT project_id FROM shelter_deletions WHERE delete_at <= ? ORDER BY delete_at",
+        )
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?;
+        ids.into_iter()
+            .map(|id| {
+                ProjectId::from_bytes(&id)
+                    .ok_or_else(|| ApiError::internal("stored project_id has the wrong length"))
+            })
+            .collect()
+    }
+
     /// Moves a project to `path` and replaces its configuration, and records the change as the
     /// operation `description` after the latest one, with its view and pack list, in one
     /// transaction. Returns that operation. Fails with `project_exists` if another project has
@@ -417,24 +498,71 @@ impl Storage {
     /// packs (published or not) are released, so the asset collection removes their bytes, and
     /// its operations and record are deleted. Returns `false` if it doesn't exist.
     pub async fn delete_project(&self, project: ProjectId) -> ApiResult<bool> {
-        let namespace = project.namespace();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let deleted = self.delete_records(&mut tx, project).await?;
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    /// Deletes `project` when its scheduled deletion is due at `now`. The schedule is claimed in
+    /// the same transaction that removes the project, so a cancel that wins the race keeps the
+    /// project, and a cancel that loses it changes nothing. Returns the project's path when it
+    /// deleted the project; `None` when nothing is scheduled, the schedule isn't due, or a cancel
+    /// claimed it first.
+    pub async fn delete_due(&self, project: ProjectId, now: i64) -> ApiResult<Option<ProjectPath>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let due: Option<i64> = sqlx::query_scalar(
+            "DELETE FROM shelter_deletions WHERE project_id = ? AND delete_at <= ? \
+             RETURNING delete_at",
+        )
+        .bind(project.as_bytes())
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if due.is_none() {
+            return Ok(None);
+        }
+        let path: Option<String> =
+            sqlx::query_scalar("SELECT path FROM shelter_projects WHERE project_id = ?")
+                .bind(project.as_bytes())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(path) = path else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let path = ProjectPath::parse(&path)
+            .ok_or_else(|| ApiError::internal(format!("stored path {path:?} is invalid")))?;
+        self.delete_records(&mut tx, project).await?;
+        tx.commit().await?;
+        Ok(Some(path))
+    }
+
+    /// The body of [`Storage::delete_project`] and [`Storage::delete_due`]: releases the assets
+    /// of `project` and removes its rows, in the open transaction `tx`. Returns `false` if the
+    /// project record was gone.
+    async fn delete_records(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        project: ProjectId,
+    ) -> ApiResult<bool> {
+        let namespace = project.namespace();
         let clones: Vec<String> = sqlx::query_scalar(
             "DELETE FROM shelter_clones WHERE project_id = ? RETURNING clone_id",
         )
         .bind(project.as_bytes())
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
         let packs: Vec<String> =
             sqlx::query_scalar("DELETE FROM shelter_packs WHERE project_id = ? RETURNING pack_id")
                 .bind(project.as_bytes())
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut **tx)
                 .await?;
         for (referrer, ids) in [(CLONES, &clones), (PACKS, &packs)] {
             for id in ids {
                 let id: AssetId = id.parse().map_err(ApiError::internal)?;
                 self.assets
-                    .unreference(&mut tx, &namespace, &id, referrer)
+                    .unreference(&mut *tx, &namespace, &id, referrer)
                     .await?;
             }
         }
@@ -444,15 +572,14 @@ impl Storage {
         ] {
             sqlx::query(delete)
                 .bind(project.as_bytes())
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         }
         let deleted = sqlx::query("DELETE FROM shelter_projects WHERE project_id = ?")
             .bind(project.as_bytes())
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?
             .rows_affected();
-        tx.commit().await?;
         Ok(deleted == 1)
     }
 

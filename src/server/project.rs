@@ -1459,6 +1459,28 @@ impl Registry {
         Ok(())
     }
 
+    /// Deletes every project whose scheduled permanent deletion is due at `now`, and returns
+    /// their IDs and paths, most overdue first. Each schedule is claimed in the same transaction
+    /// that deletes its project, so a concurrent cancel keeps the project when it wins and
+    /// changes nothing when it loses. The caller removes the live row of each deleted project.
+    pub async fn delete_due(&self, now: i64) -> ApiResult<Vec<(ProjectId, ProjectPath)>> {
+        let mut deleted = Vec::new();
+        for id in self.storage.due_deletions(now).await? {
+            // Hold the registry across the delete, as [`Registry::delete`] does, so a request
+            // that loads the project cannot slip a stale copy in after it is gone.
+            let mut projects = self.projects.lock().await;
+            let Some(path) = self.storage.delete_due(id, now).await? else {
+                continue;
+            };
+            projects.retain(|_, project| project.id != id);
+            drop(projects);
+            tracing::info!(project = %path, "deleted project on schedule");
+            jj_repo::delete_cache(self.storage.jj_dir(id)).await;
+            deleted.push((id, path));
+        }
+        Ok(deleted)
+    }
+
     /// The ID and stored configuration of the project at `key`, which must exist, then have a
     /// well-formed `guard` naming it, if set.
     async fn stored(

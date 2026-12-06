@@ -82,6 +82,7 @@ export function ProjectShell({
         items: [
           ...navItems.map(({ id, label, href }) => ({ id, label, href })),
           { id: "releases", label: "Releases", href: projectHref(path, "releases") },
+          ...(project.canMaintain ? [{ id: "settings", label: "Project settings", href: projectHref(path, "settings") }] : []),
         ],
       },
       {
@@ -101,93 +102,93 @@ export function ProjectShell({
         ],
       },
     ],
-    [navItems, path],
+    [navItems, path, project.canMaintain],
   );
 
   return (
     <AccountProvider>
-    <CommandPaletteProvider groups={paletteGroups} placeholder="Go to a section or run a command…">
-      <ShellFrame
-        header={
-          <>
-            <header className="flex flex-col gap-3 md:hidden">
-              <div className="flex items-center gap-2">
-                <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                  <BackLink size="sm" />
-                  <Identity href={projectHref(path)} name={name} tagline={project.description} size="sm" />
+      <CommandPaletteProvider groups={paletteGroups} placeholder="Go to a section or run a command…">
+        <ShellFrame
+          header={
+            <>
+              <header className="flex flex-col gap-3 md:hidden">
+                <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                    <BackLink size="sm" />
+                    <Identity href={projectHref(path)} name={name} tagline={project.description} size="sm" />
+                  </div>
+                  <SearchButton />
+                  <MenuSheet title={name}>
+                    <CloneSnippet path={path} />
+                    <MenuSheetSection label="This project">
+                      <MenuSheetRow title="Downloads" href={projectHref(path, "releases")} />
+                      <MenuSheetRow title="Create issue…" href={projectHref(path, "issues", "new")} />
+                      {project.canMaintain && (
+                        <MenuSheetRow
+                          title="Project settings"
+                          description="Maintainers only"
+                          href={projectHref(path, "settings")}
+                        />
+                      )}
+                    </MenuSheetSection>
+                    <AccountSheetSections viewer={viewer} />
+                  </MenuSheet>
                 </div>
-                <SearchButton />
-                <MenuSheet title={name}>
-                  <CloneSnippet path={path} />
-                  <MenuSheetSection label="This project">
-                    <MenuSheetRow title="Downloads" href={projectHref(path, "releases")} />
-                    <MenuSheetRow title="Create issue…" href={projectHref(path, "issues", "new")} />
-                    {project.canMaintain && (
-                      <MenuSheetRow
-                        title="Project settings"
-                        description="Maintainers only"
-                        href={projectHref(path, "settings")}
-                      />
-                    )}
-                  </MenuSheetSection>
-                  <AccountSheetSections viewer={viewer} />
-                </MenuSheet>
-              </div>
-              <SectionNav
-                label="Project"
-                items={navItems}
-                active={active}
-                size="lg"
-                scroll
-                plainCounts
-                linkClassName="px-2"
-              />
-            </header>
+                <SectionNav
+                  label="Project"
+                  items={navItems}
+                  active={active}
+                  size="lg"
+                  scroll
+                  plainCounts
+                  linkClassName="px-2"
+                />
+              </header>
 
-            <header
-              className={cn(
-                "hidden items-center gap-x-7 gap-y-3.5 md:grid",
-                "md:grid-cols-[minmax(0,1fr)_auto] md:[grid-template-areas:'identity_actions'_'nav_nav']",
-                "xl:grid-cols-[auto_auto_minmax(0,1fr)_auto] xl:[grid-template-areas:'identity_nav_._actions']",
-              )}
-            >
-              <div className="flex min-w-0 items-center gap-3.5 [grid-area:identity]">
-                <BackLink size="lg" />
-                <Identity href={projectHref(path)} name={name} tagline={project.description} size="lg" />
-              </div>
-              <SectionNav
-                label="Project"
-                items={navItems}
-                active={active}
-                size="xl"
-                className="[grid-area:nav]"
-                listClassName="w-full xl:w-fit"
-                // Equal segments on their own row; from `xl` the nav sits beside the name and hugs.
-                linkClassName="grow basis-0 xl:grow-0 xl:basis-auto"
-              />
-              <div className="flex items-center gap-2 [grid-area:actions]">
-                <Button variant="primary" size="xl" render={<a href={projectHref(path, "releases")} />}>
-                  Downloads
-                </Button>
-                <Popover>
-                  <PopoverTrigger render={<Button variant="secondary" size="xl" />}>
-                    Clone
-                    <HugeiconsIcon icon={ArrowDown01Icon} strokeWidth={2} />
-                  </PopoverTrigger>
-                  <PopoverContent align="end" aria-label="Clone this project" className="w-90 gap-0 p-1">
-                    <CloneOptions path={path} />
-                  </PopoverContent>
-                </Popover>
-                <ProjectMenu path={path} canMaintain={project.canMaintain} />
-                <AccountMenu viewer={viewer} />
-              </div>
-            </header>
-          </>
-        }
-      >
-        {children}
-      </ShellFrame>
-    </CommandPaletteProvider>
+              <header
+                className={cn(
+                  "hidden items-center gap-x-7 gap-y-3.5 md:grid",
+                  "md:grid-cols-[minmax(0,1fr)_auto] md:[grid-template-areas:'identity_actions'_'nav_nav']",
+                  "xl:grid-cols-[auto_auto_minmax(0,1fr)_auto] xl:[grid-template-areas:'identity_nav_._actions']",
+                )}
+              >
+                <div className="flex min-w-0 items-center gap-3.5 [grid-area:identity]">
+                  <BackLink size="lg" />
+                  <Identity href={projectHref(path)} name={name} tagline={project.description} size="lg" />
+                </div>
+                <SectionNav
+                  label="Project"
+                  items={navItems}
+                  active={active}
+                  size="xl"
+                  className="[grid-area:nav]"
+                  listClassName="w-full xl:w-fit"
+                  // Equal segments on their own row; from `xl` the nav sits beside the name and hugs.
+                  linkClassName="grow basis-0 xl:grow-0 xl:basis-auto"
+                />
+                <div className="flex items-center gap-2 [grid-area:actions]">
+                  <Button variant="primary" size="xl" render={<a href={projectHref(path, "releases")} />}>
+                    Downloads
+                  </Button>
+                  <Popover>
+                    <PopoverTrigger render={<Button variant="secondary" size="xl" />}>
+                      Clone
+                      <HugeiconsIcon icon={ArrowDown01Icon} strokeWidth={2} />
+                    </PopoverTrigger>
+                    <PopoverContent align="end" aria-label="Clone this project" className="w-90 gap-0 p-1">
+                      <CloneOptions path={path} />
+                    </PopoverContent>
+                  </Popover>
+                  <ProjectMenu path={path} canMaintain={project.canMaintain} />
+                  <AccountMenu viewer={viewer} />
+                </div>
+              </header>
+            </>
+          }
+        >
+          {children}
+        </ShellFrame>
+      </CommandPaletteProvider>
     </AccountProvider>
   );
 }

@@ -24,6 +24,13 @@ paths. Don't put the whole site behind the proxy's authentication: the web
 UI and its GitHub callback (`/sign-in/github/callback`) need to stay
 reachable for browsers.
 
+Project settings are available to server admins, the project owner, and
+active project admins and maintainers. The Trunk rules page saves policy
+preferences; saving them does not restrict CLI pushes or web merges.
+Deleting from the web schedules permanent deletion in seven days. A
+maintainer can cancel it in the Danger zone before the deadline. This
+does not change the CLI deletion command, which is immediate.
+
 The `shl` CLI sends credentials such a proxy can check. Users store them once
 per server (see [cli.md](cli.md#credentials)):
 
