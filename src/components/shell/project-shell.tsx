@@ -89,6 +89,7 @@ export function ProjectShell({
         heading: "Commands",
         items: [
           { id: "create-issue", label: "Create issue…", href: projectHref(path, "/issues/new") },
+          { id: "compare", label: "Compare revisions…", href: projectHref(path, "/compare") },
           {
             id: "copy-clone-command",
             label: "Copy clone command",

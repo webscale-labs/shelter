@@ -6,9 +6,10 @@ This directory documents Shelter's SeaORM database architecture, entity relation
 
 - [database-schemas.md](database-schemas.md) — Architecture and inventory of all 27 SeaORM 2.0 entities (including `server_invites`, `signing_keys`, and the proposal tables), composite primary keys, TypeID `DeriveValueType` newtypes, native `DeriveActiveEnum` enums, SQL foreign keys/unique constraints, `db::sync_schema` startup synchronization, and Treat-module discovery rules.
 - [authentication.md](authentication.md) — `treat-auth` GitHub OAuth2 integration, server-backed sessions, `SHELTER_ADMIN_GITHUB_LOGINS` bootstrap, `server_invites` allowlist, GitHub profile/email sync, and `SignedIn`/`Admin`/`Visitor`/`ApiCaller` guards.
-- [project-reads.md](project-reads.md) — Project read APIs (refs, revisions, commits, files, diffs, conflicts, `flake.nix`): `jj-lib` on the server through a custom backend and per-project jj repo cache, the internal `Snapshot` API with `at_op`, its limits, Treat RPCs, and the JSON REST API under `/api/v1`, outside the protocol.
+- [project-reads.md](project-reads.md) — Project read APIs (refs, revisions, commits, files, diffs, conflicts, `flake.nix`, the Compare page's grouped changes): `jj-lib` on the server through a custom backend and per-project jj repo cache, the internal `Snapshot` API with `at_op`, its limits, Treat RPCs, and the JSON REST API under `/api/v1`, outside the protocol.
 - [flake-page.md](flake-page.md) — Handoff for building the Flake page: the static `flakeInfo` RPC and REST `flake/{rev}` data (`FlakeView`, `NixValue`, lock graph), what needs evaluation (F2) and can't be shown yet, the `nealol/flake-states` test bookmarks and how to recreate them, and the parser's stack-safety rule.
 - [proposals.md](proposals.md) — Jujutsu-native Proposals: named and anonymous source refs, merge groups, CLI, schema, server merge pipeline, and the project Proposals pages. CI execution and reviewer assignment are not available.
+- [visual-checks.md](visual-checks.md) — The required way to look at signed-in pages: a debug build (`npm run build -- --profile dev`) on a copy of `shelter-data`, a local mock GitHub through `SHELTER_DEV_GITHUB_URL` (debug builds only), omp's managed Chromium on `localhost`, and cleanup.
 
 ## Database & Treat Sync Workflow
 

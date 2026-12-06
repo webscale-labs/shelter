@@ -15,6 +15,9 @@
 //! once it passes [`Limits::max_patch_bytes`], files past [`Limits::max_diff_files`] are only
 //! counted, and a diff that is still running after three quarters of
 //! [`Limits::revset_timeout`] ends there, `truncated`, rather than timing out.
+//!
+//! [`Snapshot::diff_stats`] only counts lines: the same diff without patches, file entries, or
+//! conflict regions, for many commits and a comparison in one job under one such deadline.
 
 use std::time::Instant;
 
@@ -65,6 +68,8 @@ struct DiffLimits {
     max_patch_bytes: usize,
     max_side_bytes: u64,
     max_conflict_lines: usize,
+    /// Build the files of the diff with their patches; without, only count paths and lines.
+    patches: bool,
     /// When the diff stops, truncated, before its job times out.
     stop_at: Instant,
 }
@@ -77,7 +82,17 @@ impl DiffLimits {
             max_patch_bytes: limits.max_patch_bytes,
             max_side_bytes: limits.max_diff_side_bytes,
             max_conflict_lines: limits.max_conflict_lines,
+            patches: true,
             stop_at: Instant::now() + limits.revset_timeout * 3 / 4,
+        }
+    }
+
+    /// The limits of line counts that start now: every path is counted, none is kept.
+    fn stats(limits: &Limits) -> Self {
+        Self {
+            max_files: usize::MAX,
+            patches: false,
+            ..Self::new(limits)
         }
     }
 
@@ -121,12 +136,34 @@ pub struct FileDiff {
 /// The changed paths between two trees, in path order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeDiff {
+    /// Empty for line counts ([`Snapshot::diff_stats`]).
     pub files: Vec<FileDiff>,
     /// Changed paths, also those past [`Limits::max_diff_files`].
     pub changed: usize,
+    /// Added and removed lines of the paths that were diffed (those in `files`, or every
+    /// changed path for line counts).
+    pub additions: usize,
+    pub deletions: usize,
     /// The diff ended before its last changed path, out of time: `changed` counts the paths
     /// up to there.
     pub truncated: bool,
+}
+
+/// Added and removed lines of a commit's diff.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LineCounts {
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+/// Line counts of commits and of a comparison ([`Snapshot::diff_stats`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffStats {
+    /// The comparison's changed paths and lines (`files` is empty); `truncated` when it ran
+    /// out of time.
+    pub compare: TreeDiff,
+    /// The lines of each commit's diff, in the order asked; `None` once out of time.
+    pub commits: Vec<Option<LineCounts>>,
 }
 
 impl Snapshot {
@@ -191,8 +228,59 @@ impl Snapshot {
         })
         .await
     }
+
+    /// Line counts, without patches: of the comparison from the tree of `from` to the tree of
+    /// `to` (`jj diff --from --to --stat`), then of each of `commits` against the merge of its
+    /// parents (`jj diff -r --stat`). One job does all of it under one deadline (three quarters
+    /// of [`Limits::revset_timeout`]); what it does not reach is truncated or `None`.
+    pub async fn diff_stats(
+        &self,
+        commits: &[CommitId],
+        from: &CommitId,
+        to: &CommitId,
+    ) -> ApiResult<DiffStats> {
+        let repo = self.repo.repo.clone();
+        let commits = commits.to_vec();
+        let (from, to) = (from.clone(), to.clone());
+        let limits = self.project.limits().clone();
+        job::run(&self.project, Some(limits.revset_timeout), move || {
+            let limits = DiffLimits::stats(&limits);
+            futures::executor::block_on(async {
+                let store = repo.store();
+                let from = store.get_commit_async(&from).await.map_err(backend_err)?;
+                let to = store.get_commit_async(&to).await.map_err(backend_err)?;
+                let compare = diff_trees(store, &from.tree(), &to.tree(), limits).await?;
+                let mut counts = Vec::with_capacity(commits.len());
+                for id in &commits {
+                    if limits.out_of_time() {
+                        break;
+                    }
+                    let commit = store.get_commit_async(id).await.map_err(backend_err)?;
+                    let parents = commit.parents().await.map_err(backend_err)?;
+                    let base = merge_commit_trees(repo.as_ref(), &parents)
+                        .await
+                        .map_err(backend_err)?;
+                    let diff = diff_trees(store, &base, &commit.tree(), limits).await?;
+                    if diff.truncated {
+                        break;
+                    }
+                    counts.push(Some(LineCounts {
+                        additions: diff.additions,
+                        deletions: diff.deletions,
+                    }));
+                }
+                counts.resize(commits.len(), None);
+                Ok(DiffStats {
+                    compare,
+                    commits: counts,
+                })
+            })
+        })
+        .await
+    }
 }
 
+/// The diff from `from` to `to`; with [`DiffLimits::patches`] off, only its counts.
 async fn diff_trees(
     store: &std::sync::Arc<Store>,
     from: &MergedTree,
@@ -200,20 +288,22 @@ async fn diff_trees(
     limits: DiffLimits,
 ) -> ApiResult<TreeDiff> {
     let mut stream = from.diff_stream(to, &EverythingMatcher);
-    let mut files = Vec::new();
-    let mut changed = 0;
+    let mut diff = TreeDiff {
+        files: Vec::new(),
+        changed: 0,
+        additions: 0,
+        deletions: 0,
+        truncated: false,
+    };
     let mut conflict_lines = limits.max_conflict_lines;
     while let Some(entry) = stream.next().await {
         stop_if_cancelled()?;
         if limits.out_of_time() {
-            return Ok(TreeDiff {
-                files,
-                changed,
-                truncated: true,
-            });
+            diff.truncated = true;
+            return Ok(diff);
         }
-        changed += 1;
-        if files.len() == limits.max_files {
+        diff.changed += 1;
+        if diff.files.len() == limits.max_files {
             continue;
         }
         let values = entry.values.map_err(backend_err)?;
@@ -225,22 +315,17 @@ async fn diff_trees(
             before_labels: from.labels(),
             after_labels: to.labels(),
         };
-        match sides.diff(&limits, &mut conflict_lines).await? {
-            Some(diff) => files.push(diff),
-            None => {
-                return Ok(TreeDiff {
-                    files,
-                    changed,
-                    truncated: true,
-                });
-            }
+        let Some(file) = sides.diff(&limits, &mut conflict_lines).await? else {
+            diff.truncated = true;
+            return Ok(diff);
+        };
+        diff.additions += file.additions;
+        diff.deletions += file.deletions;
+        if limits.patches {
+            diff.files.push(file);
         }
     }
-    Ok(TreeDiff {
-        files,
-        changed,
-        truncated: false,
-    })
+    Ok(diff)
 }
 
 /// Both sides of a changed path.
@@ -276,7 +361,12 @@ impl Sides<'_> {
             _ => Change::Modified,
         };
         let mut diff = FileDiff {
-            path: path.as_internal_file_string().to_owned(),
+            // Line counts never show the path.
+            path: if limits.patches {
+                path.as_internal_file_string().to_owned()
+            } else {
+                String::new()
+            },
             change,
             binary: false,
             conflicted,
@@ -401,15 +491,19 @@ async fn side(
 }
 
 /// Fills in the patch and line counts of `diff`. The patch stops growing, and is dropped, once
-/// it passes [`DiffLimits::max_patch_bytes`]; the lines are still counted. Returns `false` when
-/// the diff ran out of time.
+/// it passes [`DiffLimits::max_patch_bytes`]; the lines are still counted. Without
+/// [`DiffLimits::patches`], only the lines are counted. Returns `false` when the diff ran out
+/// of time.
 fn patch(diff: &mut FileDiff, before: &Side, after: &Side, limits: &DiffLimits) -> ApiResult<bool> {
+    let context = if limits.patches { CONTEXT_LINES } else { 0 };
     let hunks = unified_diff_hunks(
         Diff::new(BStr::new(&before.content), BStr::new(&after.content)),
-        CONTEXT_LINES,
+        context,
         LineCompareMode::Exact,
     );
-    let mut patch = Some(git_header(&diff.path, before.mode, after.mode));
+    let mut patch = limits
+        .patches
+        .then(|| git_header(&diff.path, before.mode, after.mode));
     for hunk in &hunks {
         stop_if_cancelled()?;
         if limits.out_of_time() {

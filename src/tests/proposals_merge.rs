@@ -1396,3 +1396,120 @@ async fn a_root_already_on_the_target_fast_forwards() {
         Some(a.clone())
     );
 }
+
+#[tokio::test]
+async fn compare_changes_group_merged_and_pushed_changes() {
+    let f = Fixture::new("alice/compare").await;
+    let mut objects = Objects::new();
+    let t0 = objects.commit(3, &[], "base", BASE);
+    let t1 = objects.commit(1, &[&t0], "pushed", &[("a.txt", "a\n"), ("t.txt", "t\n")]);
+    let a = objects.commit(
+        10,
+        &[&t1],
+        "a",
+        &[("a.txt", "a\n"), ("t.txt", "t\n"), ("x.txt", "x\n")],
+    );
+    let b = objects.commit(
+        11,
+        &[&a],
+        "b",
+        &[
+            ("a.txt", "A\n"),
+            ("t.txt", "t\n"),
+            ("x.txt", "x\n"),
+            ("y.txt", "y\ny2\n"),
+        ],
+    );
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("feature", None, Some(&b)),
+        ],
+    )
+    .await;
+    f.create(json!({ "bookmark": "feature" }), vec![]).await;
+    f.approve(1, &[(10, &a), (11, &b)]).await;
+    let (status, result) = f.merge(1, false, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["new_target"], hex_of(&b));
+    // A change pushed straight onto the target after the merge.
+    let mut objects = Objects::new();
+    let d = objects.commit(
+        20,
+        &[&b],
+        "direct",
+        &[
+            ("a.txt", "A\n"),
+            ("t.txt", "t\n"),
+            ("x.txt", "x\nmore\n"),
+            ("y.txt", "y\ny2\n"),
+        ],
+    );
+    f.push_bookmarks(objects, vec![update("main", Some(&b), Some(&d))])
+        .await;
+
+    let resource = format!("compare/commit_id({})/main/changes", hex_of(&t0));
+    let (status, body) = f.rest(&f.alice, "GET", &resource, &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["revset"],
+        format!("commit_id({})..commit_id({})", hex_of(&t0), hex_of(&d))
+    );
+    assert_eq!(body["from"]["commitId"], hex_of(&t0));
+    assert_eq!(body["to"]["commitId"], hex_of(&d));
+    // Sections in jj order: the pushed change on top, the merged group, then the change pushed
+    // before it, apart from the first since they are not adjacent.
+    let sections: Vec<(Value, Vec<(String, i64, i64)>)> = body["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|section| {
+            let changes = section["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|change| {
+                    (
+                        change["commit"]["commitId"].as_str().unwrap().to_owned(),
+                        change["additions"].as_i64().unwrap(),
+                        change["deletions"].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            (section["group"].clone(), changes)
+        })
+        .collect();
+    let merged_at = sections[1].0["mergedAt"].clone();
+    assert!(merged_at.is_string(), "{merged_at}");
+    assert_eq!(
+        sections,
+        [
+            (Value::Null, vec![(hex_of(&d), 1, 0)]),
+            (
+                json!({
+                    "proposalNumber": 1,
+                    "proposalTitle": "Feature",
+                    "sourceRef": "feature",
+                    "mergeOrder": 1,
+                    "mergedBy": "dave",
+                    "mergedAt": merged_at,
+                }),
+                vec![(hex_of(&b), 3, 1), (hex_of(&a), 1, 0)],
+            ),
+            (Value::Null, vec![(hex_of(&t1), 1, 0)]),
+        ]
+    );
+    assert_eq!(body["changeCount"], 4);
+    assert_eq!(body["more"], false);
+    // t0→d: a.txt (+1 −1), t.txt (+1), x.txt (+2), y.txt (+2).
+    assert_eq!(body["filesChanged"], 4);
+    assert_eq!(body["additions"], 6);
+    assert_eq!(body["deletions"], 1);
+    assert_eq!(body["statsTruncated"], false);
+    assert_eq!(body["proposalsMerged"], 1);
+    assert_eq!(body["issuesClosed"], 0);
+    assert_eq!(body["contributors"], json!(["Alice"]));
+    assert_eq!(body["fromSigner"], Value::Null);
+    assert_eq!(body["toSigner"], Value::Null);
+}

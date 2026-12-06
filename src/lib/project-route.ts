@@ -87,6 +87,74 @@ export function rawHref(path: string, commitId: string, file: string): string {
 }
 
 /**
+ * The URL of the Compare page from `from` to `to` (revisions as typed). With both commit IDs
+ * (`fromId`, `toId`) the link is pinned; otherwise the page pins the sides it lacks to the
+ * commits their revisions name when it opens.
+ */
+export function compareHref(
+  path: string,
+  query: {
+    from?: string;
+    to?: string;
+    fromId?: string | null;
+    toId?: string | null;
+    tab?: "changes" | "files";
+  },
+): string {
+  const search = new URLSearchParams();
+  if (query.from) search.set("from", query.from);
+  if (query.to) search.set("to", query.to);
+  if (query.fromId) search.set("fromId", query.fromId);
+  if (query.toId) search.set("toId", query.toId);
+  if (query.tab === "files") search.set("tab", "files");
+  const base = projectHref(path, "/compare");
+  const rest = search.toString();
+  return rest ? `${base}?${rest}` : base;
+}
+
+/**
+ * Whether `text` is one jj symbol, such as `v0.4.1`, `main@origin`, or `feat/x`, that a range or
+ * a suggestion may use as it is. A trailing `-` or `+` would be an operator, and `..` a range.
+ */
+export function isBareSymbol(text: string): boolean {
+  return /^[\w@](?:[\w./@+-]*[\w@])?$/.test(text) && !text.includes("..");
+}
+
+/**
+ * Whether `text` can stand on a side of a `..` range without parentheses: a bare symbol, or a
+ * call without arguments such as `trunk()`.
+ */
+export function isRangeOperand(text: string): boolean {
+  return isBareSymbol(text) || /^[A-Za-z_]\w*\(\)$/.test(text);
+}
+
+/**
+ * The sides of `revset` when it is one range `from..to` whose sides are each a range operand or
+ * one parenthesized revset, such as `v0.4.1..trunk()` or `(trunk()-)..main`; else `null`. A
+ * parenthesized side comes without its parentheses: `trunk()-`.
+ */
+export function rangeSides(revset: string): { from: string; to: string } | null {
+  const parts = revset.split("..");
+  if (parts.length !== 2) return null;
+  const [from, to] = parts.map(rangeSide) as [string | null, string | null];
+  return from && to ? { from, to } : null;
+}
+
+/** A side of a range: a range operand as it is, or the revset inside parentheses whose first `(` closes at the end. */
+function rangeSide(text: string): string | null {
+  const side = text.trim();
+  if (isRangeOperand(side)) return side;
+  if (side.length < 3 || !side.startsWith("(") || !side.endsWith(")")) return null;
+  let depth = 0;
+  for (let i = 0; i < side.length; i++) {
+    if (side[i] === "(") depth++;
+    else if (side[i] === ")") depth--;
+    if (depth === 0 && i < side.length - 1) return null;
+  }
+  return depth === 0 ? side.slice(1, -1).trim() || null : null;
+}
+
+/**
  * Resolves the relative URL `target` of a document at `file` against its directory, as a
  * `/`-separated repository path, or `null` when it climbs above the root or has a malformed
  * escape. A query or fragment is dropped.

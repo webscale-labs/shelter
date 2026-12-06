@@ -58,6 +58,24 @@ impl Default for GitHubEndpoints {
     }
 }
 
+impl GitHubEndpoints {
+    /// The endpoints the server signs in with: github.com, or, in a debug build only, the mock
+    /// GitHub at the base URL `SHELTER_DEV_GITHUB_URL` (for visual checks, see
+    /// `agent-docs/visual-checks.md`). Release builds ignore the variable.
+    pub fn from_env() -> Self {
+        #[cfg(debug_assertions)]
+        if let Ok(base) = std::env::var("SHELTER_DEV_GITHUB_URL") {
+            tracing::warn!(%base, "signing in through the mock GitHub of SHELTER_DEV_GITHUB_URL");
+            return Self {
+                authorization_url: format!("{base}/login/oauth/authorize"),
+                token_url: format!("{base}/login/oauth/access_token"),
+                api_base: base,
+            };
+        }
+        Self::default()
+    }
+}
+
 /// Configuration for building Shelter's [`Auth`] service.
 #[derive(Clone, Debug)]
 pub struct AuthConfig {

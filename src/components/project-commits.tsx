@@ -1,4 +1,11 @@
-import { type CommitSummary, type DiffFile, type DiffView as Diff, type LogPage, projectLog, revisionDiff } from "$/reads";
+import {
+  type CommitSummary,
+  type DiffView as Diff,
+  type LogPage,
+  projectLog,
+  resolveRevision,
+  revisionDiff,
+} from "$/reads";
 import { CommitLine } from "@/components/project-files";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -8,8 +15,8 @@ import { DiffView } from "@/components/ui/diff-view";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { SkeletonSuspense } from "@/components/ui/skeleton";
-import { toConflictFile } from "@/lib/conflicts";
-import { commitHref, commitRev, filesHref, projectHref } from "@/lib/project-route";
+import { toDiffFile } from "@/lib/diff-files";
+import { commitHref, commitRev, compareHref, filesHref, projectHref, rangeSides } from "@/lib/project-route";
 
 const PAGE_ROWS = 50;
 
@@ -130,6 +137,7 @@ function CommitLog({
 }
 
 function RevsetForm({ path, revset }: { path: string; revset: string }) {
+  const range = rangeSides(revset);
   return (
     <form method="get" action={projectHref(path, "/commits")} className="flex items-center gap-2">
       <Input
@@ -142,6 +150,11 @@ function RevsetForm({ path, revset }: { path: string; revset: string }) {
       <Button type="submit" variant="secondary" size="sm">
         Show
       </Button>
+      {range && (
+        <a href={compareHref(path, range)} className="text-caption text-accent">
+          Compare {range.from} → {range.to}
+        </a>
+      )}
     </form>
   );
 }
@@ -181,12 +194,15 @@ function CommitRow({ path, commit }: { path: string; commit: CommitSummary }) {
 /** One commit (the revision `rev`) and its changes against its parents. */
 export async function CommitDiff({ path, rev }: { path: string; rev: string }) {
   let diff: Diff;
+  // Trunk only decides whether "Compare with trunk" shows; a failed read leaves it out.
+  const trunk = resolveRevision(path, "trunk()").catch(() => null);
   try {
     diff = await revisionDiff(path, rev);
   } catch (error) {
     return <Problem error={error} />;
   }
   const { commit } = diff;
+  const trunkId = (await trunk)?.commit.commitId;
   const body = commit.description.split("\n").slice(1).join("\n").trim();
   return (
     <div className="flex min-w-0 flex-col gap-3">
@@ -210,7 +226,37 @@ export async function CommitDiff({ path, rev }: { path: string; rev: string }) {
         <a href={filesHref(path, commitRev(commit.commitId))} className="text-accent">
           Browse files
         </a>
+        {trunkId && trunkId !== commit.commitId && (
+          <a
+            href={compareHref(path, {
+              from: commit.commitId.slice(0, Math.max(12, commit.commitPrefixLen)),
+              fromId: commit.commitId,
+              to: "trunk()",
+              toId: trunkId,
+            })}
+            className="text-accent"
+          >
+            Compare with trunk
+          </a>
+        )}
       </div>
+      <DiffFiles
+        diff={diff}
+        changeId={commit.changeId}
+        empty="This commit has the same files as the merge of its parents."
+      />
+    </div>
+  );
+}
+
+/**
+ * The changed files of `diff` in a `DiffView`, with a note when the diff stopped early or lists
+ * only some of its files, and `empty` when no file changed. `changeId` is the change the whole
+ * diff belongs to, when there is one.
+ */
+export function DiffFiles({ diff, changeId, empty }: { diff: Diff; changeId?: string; empty: string }) {
+  return (
+    <>
       {diff.truncated ? (
         <p className="text-caption text-muted-foreground">
           This diff took too long to finish, so it stops after {diff.changed} changed paths.
@@ -226,33 +272,18 @@ export async function CommitDiff({ path, rev }: { path: string; rev: string }) {
         <Empty className="border border-dashed border-border bg-card">
           <EmptyHeader>
             <EmptyTitle>No changes</EmptyTitle>
-            <EmptyDescription>This commit has the same files as the merge of its parents.</EmptyDescription>
+            <EmptyDescription>{empty}</EmptyDescription>
           </EmptyHeader>
         </Empty>
       ) : (
-        <DiffView files={diff.files.map((file) => diffFile(file, commit.changeId))} />
+        <DiffView files={diff.files.map((file) => toDiffFile(file, changeId))} />
       )}
-    </div>
+    </>
   );
 }
 
-/**
- * A changed file for `DiffView`. A patch too large to send, or a side too large to read, shows as
- * a file without hunks; a conflicted file with its conflict's regions renders ConflictView
- * instead of its patch.
- */
-function diffFile(file: DiffFile, changeId: string) {
-  return {
-    path: file.path,
-    status: file.binary ? ("binary" as const) : file.change,
-    patch: file.patch ?? undefined,
-    meta: file.patchTooLarge || file.tooLarge ? "Too large to show" : file.conflicted ? "Conflicted" : undefined,
-    changeId,
-    conflict: file.conflict ? toConflictFile(file.conflict) : undefined,
-  };
-}
-
-function Problem({ error }: { error: unknown }) {
+/** A read that failed, in place of what it would have shown. */
+export function Problem({ error }: { error: unknown }) {
   return (
     <Empty className="border border-dashed border-border bg-card">
       <EmptyHeader>

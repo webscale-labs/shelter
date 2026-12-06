@@ -1,6 +1,3 @@
-import type { DiffFileData } from "@/components/ui/diff-view";
-import { toConflictFile } from "@/lib/conflicts";
-import type { DiffFile } from "$/reads";
 import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
 import type {
   DiffThread,
@@ -38,23 +35,6 @@ export function canAnchorInline(thread: DiffThread, anchor: DiffAnchor): boolean
 /** The anchor of a diff rendered at `toCommit`. */
 export function diffAnchor(toCommit: string | null, commitDiff: boolean): DiffAnchor {
   return { toCommit, oldSideSafe: commitDiff };
-}
-
-/** A changed file for `DiffView`, from the reads API's file. */
-export function toDiffFile(file: DiffFile, changeId?: string): DiffFileData {
-  return {
-    path: file.path,
-    status: file.binary ? "binary" : file.change,
-    patch: file.patch ?? undefined,
-    meta:
-      file.patchTooLarge || file.tooLarge
-        ? "Too large to show"
-        : file.conflicted
-          ? "Conflicted"
-          : undefined,
-    changeId,
-    conflict: file.conflict ? toConflictFile(file.conflict) : undefined,
-  };
 }
 
 /** A short form of a change or commit ID for dense rows: its first 8 characters. */

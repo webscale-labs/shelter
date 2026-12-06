@@ -18,6 +18,7 @@
 //! | `raw/{rev}/{path…}` | the file's bytes |
 //! | `diff/{rev…}` | [`DiffView`](crate::server::reads::DiffView) of the one commit `rev` names, against its parents |
 //! | `compare/{from}/{to}` | [`DiffView`](crate::server::reads::DiffView) from `from`'s tree to `to`'s |
+//! | `compare/{from}/{to}/changes` | [`CompareChanges`](crate::server::compare::CompareChanges): the changes of `from..to`, grouped by the merged proposal groups that landed them |
 //! | `conflicts/{rev}` | [`CommitConflicts`](crate::server::reads::CommitConflicts): the conflicted paths of the one commit `rev` names |
 //! | `conflicts/{rev}/{path…}` | [`ConflictDetail`](crate::server::reads::ConflictDetail): the conflict at the path, as regions |
 //! | `flake/{rev}` | [`FlakeView`](crate::server::reads::FlakeView) of the one commit `rev` names; `no_flake` (404) when it has neither `flake.nix` nor `flake.lock` |
@@ -98,6 +99,7 @@ use treat::axum::response::Response;
 use crate::AppState;
 use crate::server::api;
 use crate::server::api::QueryPairs;
+use crate::server::compare;
 use crate::server::entities::project;
 use crate::server::entities::user;
 use crate::server::enums::ProposalState;
@@ -110,8 +112,8 @@ use crate::server::proposals::reviews;
 use crate::server::proposals::reviews::SubmitReview;
 use crate::server::proposals::service;
 use crate::server::proposals::service::CreateProposal;
-use crate::server::proposals::service::{ProposalFilter, ProposalSort};
 use crate::server::proposals::service::ProposalPatch;
+use crate::server::proposals::service::{ProposalFilter, ProposalSort};
 use crate::server::proposals::threads;
 use crate::server::reads;
 use crate::server::repo::files;
@@ -247,6 +249,9 @@ async fn resource(
         }
         [name, from, to] if name == "compare" => {
             Ok(json(&reads::compare(state, &path, from, to).await?))
+        }
+        [name, from, to, tail] if name == "compare" && tail == "changes" => {
+            Ok(json(&compare::changes(state, &path, from, to).await?))
         }
         [name, rev] if name == "flake" => match reads::flake(state, &path, Some(rev)).await? {
             Some(view) => Ok(json(&view)),

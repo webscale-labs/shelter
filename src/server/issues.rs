@@ -363,8 +363,10 @@ async fn issue_rows(
                 .into(),
         );
         (
-            format!("{ISSUE_COLUMNS}, hit.key AS hit_position
-                     FROM json_each(?) hit CROSS JOIN issues i ON i.id = hit.value {ISSUE_SCOPE}"),
+            format!(
+                "{ISSUE_COLUMNS}, hit.key AS hit_position
+                     FROM json_each(?) hit CROSS JOIN issues i ON i.id = hit.value {ISSUE_SCOPE}"
+            ),
             hits,
         )
     };
@@ -396,7 +398,9 @@ async fn issue_rows(
         .await?
         .into_iter()
         .map(|row| {
-            let snippet = row.hit_position.map(|position| SearchSnippet::from_hit(&mut hits[position as usize]));
+            let snippet = row
+                .hit_position
+                .map(|position| SearchSnippet::from_hit(&mut hits[position as usize]));
             row.into_summary(snippet)
         })
         .collect()
@@ -407,7 +411,10 @@ fn issue_search_filter(sql: &mut String, values: &mut Vec<Value>, term: &str) ->
         filter_label(sql, values, name);
     } else if let Some(name) = term.strip_prefix("author:").filter(|s| !s.is_empty()) {
         filter_author(sql, values, name);
-    } else if let Some(votes) = term.strip_prefix("votes:>").and_then(|s| s.parse::<u32>().ok()) {
+    } else if let Some(votes) = term
+        .strip_prefix("votes:>")
+        .and_then(|s| s.parse::<u32>().ok())
+    {
         issue_filter(
             sql,
             values,
@@ -474,10 +481,7 @@ pub async fn project_issues(
     )
     .await?;
     let more = rows.len() > PAGE_SIZE;
-    let issues = rows
-        .into_iter()
-        .take(PAGE_SIZE)
-        .collect();
+    let issues = rows.into_iter().take(PAGE_SIZE).collect();
     let labels = LabelRow::find_by_statement(statement(
         "SELECT l.name, l.color, count(i.id) AS count FROM labels l
          LEFT JOIN work_item_labels wl ON wl.label_id = l.id
@@ -811,7 +815,9 @@ pub async fn issue_detail(
         return Ok(None);
     };
     let summary = IssueRow::find_by_statement(statement(
-        format!("{ISSUE_COLUMNS}, NULL AS hit_position FROM issues i {ISSUE_SCOPE} AND w.scoped_id = ?"),
+        format!(
+            "{ISSUE_COLUMNS}, NULL AS hit_position FROM issues i {ISSUE_SCOPE} AND w.scoped_id = ?"
+        ),
         [
             viewer.id.as_str().into(),
             project.id.as_str().into(),
@@ -1680,7 +1686,13 @@ mod tests {
             .pop()
             .unwrap();
         assert_eq!(row.title, "Clone hangs");
-        assert!(row.snippet.unwrap().title.iter().any(|part| part.matched && part.text == "Clone"));
+        assert!(
+            row.snippet
+                .unwrap()
+                .title
+                .iter()
+                .any(|part| part.matched && part.text == "Clone")
+        );
         assert_eq!(row.labels[0].name, "bug");
         assert!(row.voted);
         assert_eq!(row.votes, 1);
@@ -1690,7 +1702,9 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        set_vote(db, &viewer.id, issue.id.clone(), false).await.unwrap();
+        set_vote(db, &viewer.id, issue.id.clone(), false)
+            .await
+            .unwrap();
         assert!(
             issue_rows(db, &search, &viewer.id, &ids[0], &query, PAGE_SIZE)
                 .await
@@ -1698,25 +1712,50 @@ mod tests {
                 .is_empty()
         );
 
-        let mut query = IssueQuery { search: "clon".into(), ..query };
-        let results = issue_rows(db, &search, &viewer.id, &ids[0], &query, 2).await.unwrap();
-        assert_eq!(results.iter().map(|row| row.number).collect::<Vec<_>>(), [1, 2]);
-        assert!(results[1].snippet.as_ref().unwrap().body.iter().any(|part| part.matched && part.text == "cloning"));
+        let mut query = IssueQuery {
+            search: "clon".into(),
+            ..query
+        };
+        let results = issue_rows(db, &search, &viewer.id, &ids[0], &query, 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            results.iter().map(|row| row.number).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert!(
+            results[1]
+                .snippet
+                .as_ref()
+                .unwrap()
+                .body
+                .iter()
+                .any(|part| part.matched && part.text == "cloning")
+        );
         query.offset = 1;
-        let results = issue_rows(db, &search, &viewer.id, &ids[0], &query, 1).await.unwrap();
+        let results = issue_rows(db, &search, &viewer.id, &ids[0], &query, 1)
+            .await
+            .unwrap();
         assert_eq!(results[0].number, 2);
         query.offset = 0;
         query.search = "\"fresh cloning\" #2".into();
-        let results = issue_rows(db, &search, &viewer.id, &ids[0], &query, 1).await.unwrap();
+        let results = issue_rows(db, &search, &viewer.id, &ids[0], &query, 1)
+            .await
+            .unwrap();
         assert_eq!(results[0].number, 2);
         query.search = "clon #2".into();
-        let results = issue_rows(db, &search, &viewer.id, &ids[0], &query, 1).await.unwrap();
+        let results = issue_rows(db, &search, &viewer.id, &ids[0], &query, 1)
+            .await
+            .unwrap();
         assert_eq!(results[0].number, 2);
         assert!(search.issues(&ids[0], "lon").await.unwrap().is_empty());
 
         let matches = search.palette(&ids[0], "clon").await.unwrap();
         assert_eq!(
-            matches.iter().map(|hit| (hit.kind, hit.number, hit.title.as_str())).collect::<Vec<_>>(),
+            matches
+                .iter()
+                .map(|hit| (hit.kind, hit.number, hit.title.as_str()))
+                .collect::<Vec<_>>(),
             [
                 (crate::server::enums::WorkItemKind::Issue, 1, "Clone hangs"),
                 (crate::server::enums::WorkItemKind::Issue, 2, "Server hangs"),
@@ -1724,7 +1763,13 @@ mod tests {
         );
         assert!(search.palette(&ids[1], "#2").await.unwrap().is_empty());
         let exact = search.palette(&ids[0], "#2").await.unwrap();
-        assert_eq!(exact.iter().map(|hit| hit.title.as_str()).collect::<Vec<_>>(), ["Server hangs"]);
+        assert_eq!(
+            exact
+                .iter()
+                .map(|hit| hit.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Server hangs"]
+        );
 
         let work_item = issue.work_item_id.clone();
         let mut edit: issue::ActiveModel = issue.into();
@@ -1736,7 +1781,10 @@ mod tests {
         edit.update(db).await.unwrap();
         assert_eq!(search.issues(&ids[0], "fetch").await.unwrap().len(), 1);
         assert_eq!(search.issues(&ids[0], "clon").await.unwrap().len(), 1);
-        work_item::Entity::delete_by_id(work_item).exec(db).await.unwrap();
+        work_item::Entity::delete_by_id(work_item)
+            .exec(db)
+            .await
+            .unwrap();
         assert!(search.issues(&ids[0], "fetch").await.unwrap().is_empty());
     }
 

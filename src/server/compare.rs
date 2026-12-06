@@ -1,0 +1,393 @@
+//! The Compare page's changes between two revisions: the commits of `from..to`, grouped by the
+//! merged proposal group that landed them, with line counts, the tree diff's totals, and what
+//! the range merged (proposals, closed issues, contributors).
+//!
+//! Both ends resolve to one commit each, and the revset is evaluated on those pinned commit IDs
+//! (`commit_id(F)..commit_id(T)`), at most [`MAX_COMPARE_CHANGES`] of it, in jj's order. A listed
+//! commit belongs to a merged group of this project when it is in the group's
+//! `merged_base_commit_id..merged_head_commit_id`: walking from each listed group head down its
+//! listed parents, stopping at the group's base (older groups first; a commit keeps the first
+//! group that reaches it). The line counts come from one stats job ([`Snapshot::diff_stats`]).
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use chrono::{DateTime, Utc};
+use jj_lib::backend::{CommitId, SecureSig};
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::Repo as _;
+use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+
+use crate::AppState;
+use crate::server::auth::SignedIn;
+use crate::server::entities::{issue, proposal, proposal_issue, proposal_merge_group, work_item};
+use crate::server::enums::{IssueState, ProposalGroupState};
+use crate::server::error::{ApiError, ApiResult};
+use crate::server::proposals::rows::{db_err, project_id};
+use crate::server::proposals::service::usernames;
+use crate::server::reads::{CommitSummary, project_path, rpc_error};
+use crate::server::repo::jj_repo::backend_err;
+use crate::server::repo::snapshot::{CommitInfo, Snapshot};
+use crate::server::signing::KeyRing;
+use crate::server::storage::ProjectPath;
+use crate::server::typeid::{ProposalId, UserId};
+
+/// Most changes a comparison lists.
+pub const MAX_COMPARE_CHANGES: usize = 500;
+
+/// The changes from one revision to another.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompareChanges {
+    pub op_seq: i64,
+    pub from: CommitSummary,
+    pub to: CommitSummary,
+    /// Username of the verified signer of each end (registered signing keys), `None` when
+    /// unsigned or unverified.
+    pub from_signer: Option<String>,
+    pub to_signer: Option<String>,
+    /// The revset evaluated: `commit_id(F)..commit_id(T)`.
+    pub revset: String,
+    /// Changes of the revset, at most [`MAX_COMPARE_CHANGES`], grouped into sections in the order
+    /// of each section's first change.
+    pub sections: Vec<CompareSection>,
+    /// Number of changes listed across sections.
+    pub change_count: i64,
+    /// The revset has more changes than were listed.
+    pub more: bool,
+    /// Tree diff from→to stats (as `jj diff --from --to --stat`): changed paths, line counts.
+    pub files_changed: i64,
+    pub additions: i64,
+    pub deletions: i64,
+    /// The stats stopped early (time budget); counts cover what was diffed.
+    pub stats_truncated: bool,
+    /// Distinct proposals of the sections' merged groups.
+    pub proposals_merged: i64,
+    /// Issues linked to those proposals that are closed now.
+    pub issues_closed: i64,
+    /// Distinct author names (name, else email) of the listed changes, sorted
+    /// case-insensitively.
+    pub contributors: Vec<String>,
+}
+
+/// Changes that one merged group landed, or a run of adjacent changes that none did.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompareSection {
+    /// The merged proposal group that put these changes on its target; `None` for changes no
+    /// merged group landed (pushed directly).
+    pub group: Option<MergedGroupRef>,
+    /// In jj's order.
+    pub changes: Vec<CompareChange>,
+}
+
+/// A merged proposal group.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergedGroupRef {
+    /// The proposal's `#N`.
+    pub proposal_number: i64,
+    pub proposal_title: String,
+    /// The proposal's bookmark name, or `pr-N`.
+    pub source_ref: String,
+    pub merge_order: Option<i64>,
+    /// Username of the merger.
+    pub merged_by: Option<String>,
+    pub merged_at: Option<DateTime<Utc>>,
+}
+
+/// One listed change.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompareChange {
+    pub commit: CommitSummary,
+    /// Line counts of the commit's own diff (`jj diff -r`); `None` when the stats time budget
+    /// ran out first.
+    pub additions: Option<i64>,
+    pub deletions: Option<i64>,
+}
+
+fn int(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// A merged group whose head is listed.
+struct Landed {
+    head: CommitId,
+    base: Option<CommitId>,
+    proposal_id: ProposalId,
+    merged_by_id: Option<UserId>,
+    reference: MergedGroupRef,
+}
+
+/// The changes from `from` to `to` in the project at `path`.
+pub async fn changes(
+    state: &AppState,
+    path: &ProjectPath,
+    from: &str,
+    to: &str,
+) -> ApiResult<CompareChanges> {
+    let snapshot = state.registry.snapshot(path, None).await?;
+    let from_id = snapshot.resolve(from).await?;
+    let to_id = snapshot.resolve(to).await?;
+    let from_info = snapshot.commit(&from_id).await?;
+    let to_info = snapshot.commit(&to_id).await?;
+    let revset = format!("commit_id({})..commit_id({})", from_id.hex(), to_id.hex());
+    let page = snapshot.evaluate(&revset, 0, MAX_COMPARE_CHANGES).await?;
+    let commits = page.items;
+
+    let ids: Vec<CommitId> = commits.iter().map(|info| info.id.clone()).collect();
+    let stats = snapshot.diff_stats(&ids, &from_id, &to_id).await?;
+    let (from_signer, to_signer) = signers(state, &snapshot, &from_info, &to_info).await?;
+
+    let mut groups = landed(state, &snapshot, &commits).await?;
+    let owners = owners(&commits, &groups);
+    let merger_ids = groups.iter().filter_map(|group| group.merged_by_id.clone());
+    let names = usernames(state, merger_ids).await?;
+    for group in &mut groups {
+        group.reference.merged_by = group
+            .merged_by_id
+            .as_ref()
+            .and_then(|id| names.get(id).cloned());
+    }
+
+    let mut sections: Vec<CompareSection> = Vec::new();
+    let mut group_sections: HashMap<usize, usize> = HashMap::new();
+    let mut direct_section: Option<usize> = None;
+    for ((info, owner), &counts) in commits.iter().zip(&owners).zip(&stats.commits) {
+        let at = match *owner {
+            Some(group) => {
+                direct_section = None;
+                *group_sections.entry(group).or_insert_with(|| {
+                    sections.push(CompareSection {
+                        group: Some(groups[group].reference.clone()),
+                        changes: Vec::new(),
+                    });
+                    sections.len() - 1
+                })
+            }
+            None => *direct_section.get_or_insert_with(|| {
+                sections.push(CompareSection {
+                    group: None,
+                    changes: Vec::new(),
+                });
+                sections.len() - 1
+            }),
+        };
+        sections[at].changes.push(CompareChange {
+            commit: CommitSummary::from(info),
+            additions: counts.map(|counts| int(counts.additions)),
+            deletions: counts.map(|counts| int(counts.deletions)),
+        });
+    }
+
+    let proposal_ids: HashSet<ProposalId> = group_sections
+        .keys()
+        .map(|&group| groups[group].proposal_id.clone())
+        .collect();
+    let issues_closed = closed_issues(state, &proposal_ids).await?;
+
+    let mut contributors: Vec<String> = commits
+        .iter()
+        .map(|info| {
+            let author = &info.author;
+            if author.name.is_empty() {
+                author.email.clone()
+            } else {
+                author.name.clone()
+            }
+        })
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect();
+    contributors.sort_by_cached_key(|name| name.to_lowercase());
+
+    let compare = &stats.compare;
+    Ok(CompareChanges {
+        op_seq: i64::try_from(snapshot.op_seq()).unwrap_or(i64::MAX),
+        from: CommitSummary::from(&from_info),
+        to: CommitSummary::from(&to_info),
+        from_signer,
+        to_signer,
+        revset,
+        sections,
+        change_count: int(commits.len()),
+        more: page.more,
+        files_changed: int(compare.changed),
+        additions: int(compare.additions),
+        deletions: int(compare.deletions),
+        stats_truncated: compare.truncated,
+        proposals_merged: int(proposal_ids.len()),
+        issues_closed,
+        contributors,
+    })
+}
+
+/// The verified signers of both ends.
+async fn signers(
+    state: &AppState,
+    snapshot: &Snapshot,
+    from: &CommitInfo,
+    to: &CommitInfo,
+) -> ApiResult<(Option<String>, Option<String>)> {
+    if !from.signed && !to.signed {
+        return Ok((None, None));
+    }
+    let ends = [from.id.clone(), to.id.clone()];
+    let sigs: [Option<SecureSig>; 2] = snapshot
+        .with_repo(move |repo| {
+            futures::executor::block_on(async {
+                let mut sigs = [None, None];
+                for (sig, id) in sigs.iter_mut().zip(&ends) {
+                    let commit = repo
+                        .store()
+                        .get_commit_async(id)
+                        .await
+                        .map_err(backend_err)?;
+                    *sig = commit.store_commit().secure_sig.clone();
+                }
+                Ok::<_, ApiError>(sigs)
+            })
+        })
+        .await??;
+    let keys = KeyRing::load(&state.db).await.map_err(db_err)?;
+    let [from_sig, to_sig] = sigs;
+    let signer = |sig: Option<SecureSig>| {
+        keys.verify_secure_sig(sig.as_ref())
+            .signer()
+            .map(str::to_owned)
+    };
+    Ok((signer(from_sig), signer(to_sig)))
+}
+
+/// The merged groups of this project whose heads are among `commits`, oldest first.
+async fn landed(
+    state: &AppState,
+    snapshot: &Snapshot,
+    commits: &[CommitInfo],
+) -> ApiResult<Vec<Landed>> {
+    if commits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let heads: Vec<String> = commits.iter().map(|info| info.id.hex()).collect();
+    let mut found: Vec<(proposal_merge_group::Model, proposal::Model)> =
+        proposal_merge_group::Entity::find()
+            .find_also_related(proposal::Entity)
+            .filter(proposal_merge_group::Column::State.eq(ProposalGroupState::Merged))
+            .filter(proposal_merge_group::Column::MergedHeadCommitId.is_in(heads))
+            .all(&state.db)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .filter_map(|(group, proposal)| Some((group, proposal?)))
+            .collect();
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    let items: Vec<_> = found
+        .iter()
+        .map(|(_, proposal)| proposal.work_item_id.clone())
+        .collect();
+    let numbers: HashMap<_, i32> = work_item::Entity::find()
+        .filter(work_item::Column::Id.is_in(items))
+        .filter(work_item::Column::ProjectId.eq(project_id(snapshot.project())))
+        .all(&state.db)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|item| (item.id, item.scoped_id))
+        .collect();
+    found.sort_by_key(|(group, _)| (group.merged_at, group.merge_order));
+    Ok(found
+        .into_iter()
+        .filter_map(|(group, proposal)| {
+            let number = *numbers.get(&proposal.work_item_id)?;
+            let head = CommitId::try_from_hex(group.merged_head_commit_id.as_deref()?)?;
+            let base = group
+                .merged_base_commit_id
+                .as_deref()
+                .and_then(CommitId::try_from_hex);
+            Some(Landed {
+                head,
+                base,
+                proposal_id: proposal.id,
+                merged_by_id: group.merged_by_id,
+                reference: MergedGroupRef {
+                    proposal_number: i64::from(number),
+                    proposal_title: proposal.name,
+                    source_ref: proposal.source_ref,
+                    merge_order: group.merge_order.map(i64::from),
+                    merged_by: None,
+                    merged_at: group.merged_at,
+                },
+            })
+        })
+        .collect())
+}
+
+/// The group (index into `groups`) of each of `commits`: walking from each listed group head
+/// down its listed parents, stopping at the group's base and at commits an older group took.
+fn owners(commits: &[CommitInfo], groups: &[Landed]) -> Vec<Option<usize>> {
+    let index: HashMap<&CommitId, usize> = commits
+        .iter()
+        .enumerate()
+        .map(|(at, info)| (&info.id, at))
+        .collect();
+    let mut owners = vec![None; commits.len()];
+    let mut stack = Vec::new();
+    for (group_at, group) in groups.iter().enumerate() {
+        let Some(&head) = index.get(&group.head) else {
+            continue;
+        };
+        stack.push(head);
+        while let Some(at) = stack.pop() {
+            let info = &commits[at];
+            if owners[at].is_some() || group.base.as_ref() == Some(&info.id) {
+                continue;
+            }
+            owners[at] = Some(group_at);
+            stack.extend(info.parents.iter().filter_map(|parent| index.get(parent)));
+        }
+    }
+    owners
+}
+
+/// The distinct issues linked to `proposals` that are closed.
+async fn closed_issues(state: &AppState, proposals: &HashSet<ProposalId>) -> ApiResult<i64> {
+    if proposals.is_empty() {
+        return Ok(0);
+    }
+    let issues: HashSet<_> = proposal_issue::Entity::find()
+        .filter(proposal_issue::Column::ProposalId.is_in(proposals.iter().cloned()))
+        .all(&state.db)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .map(|link| link.issue_id)
+        .collect();
+    if issues.is_empty() {
+        return Ok(0);
+    }
+    let closed = issue::Entity::find()
+        .filter(issue::Column::Id.is_in(issues))
+        .filter(issue::Column::State.eq(IssueState::Closed))
+        .count(&state.db)
+        .await
+        .map_err(db_err)?;
+    Ok(i64::try_from(closed).unwrap_or(i64::MAX))
+}
+
+/// The changes from `from` to `to` in the project at `path`: the commits of
+/// `commit_id(F)..commit_id(T)` grouped by the merged proposal group that landed them, with
+/// line counts and what the range merged.
+#[treat::rpc]
+pub async fn compare_changes(
+    state: &AppState,
+    _signed_in: treat::extract::Extract<SignedIn>,
+    path: String,
+    from: String,
+    to: String,
+) -> treat::Result<CompareChanges> {
+    async { changes(state, &project_path(&path)?, &from, &to).await }
+        .await
+        .map_err(rpc_error)
+}

@@ -121,21 +121,31 @@ impl Projection {
         let old = enqueue("OLD.id");
         for statement in [
             format!("CREATE TABLE IF NOT EXISTS {queue} (id TEXT PRIMARY KEY) WITHOUT ROWID"),
-            format!("CREATE TRIGGER IF NOT EXISTS shelter_{stem}_search_insert
-                     AFTER INSERT ON {table} BEGIN {new} END"),
-            format!("CREATE TRIGGER IF NOT EXISTS shelter_{stem}_search_update
+            format!(
+                "CREATE TRIGGER IF NOT EXISTS shelter_{stem}_search_insert
+                     AFTER INSERT ON {table} BEGIN {new} END"
+            ),
+            format!(
+                "CREATE TRIGGER IF NOT EXISTS shelter_{stem}_search_update
                      AFTER UPDATE OF name, body, work_item_id ON {table}
                      WHEN OLD.name IS NOT NEW.name OR OLD.body IS NOT NEW.body
-                       OR OLD.work_item_id IS NOT NEW.work_item_id BEGIN {new} END"),
-            format!("CREATE TRIGGER IF NOT EXISTS shelter_{stem}_search_delete
-                     AFTER DELETE ON {table} BEGIN {old} END"),
+                       OR OLD.work_item_id IS NOT NEW.work_item_id BEGIN {new} END"
+            ),
+            format!(
+                "CREATE TRIGGER IF NOT EXISTS shelter_{stem}_search_delete
+                     AFTER DELETE ON {table} BEGIN {old} END"
+            ),
         ] {
-            sqlx::query(AssertSqlSafe(statement)).execute(&mut **tx).await?;
-        }
-        if !initialized {
-            sqlx::query(AssertSqlSafe(format!("INSERT INTO {queue} SELECT id FROM {table}")))
+            sqlx::query(AssertSqlSafe(statement))
                 .execute(&mut **tx)
                 .await?;
+        }
+        if !initialized {
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {queue} SELECT id FROM {table}"
+            )))
+            .execute(&mut **tx)
+            .await?;
         }
         Ok(Self {
             index,
@@ -162,23 +172,41 @@ impl WorkItemSearch {
             .index(&proposals.index)
             .build();
         service.migrate().await?;
-        let store = Store { pool: pool.clone(), writer, service, issues, proposals };
+        let store = Store {
+            pool: pool.clone(),
+            writer,
+            service,
+            issues,
+            proposals,
+        };
         store.flush(&store.issues).await?;
         store.flush(&store.proposals).await?;
         Ok(Self(Arc::new(store)))
     }
 
     pub(crate) async fn issues(&self, project: &ProjectId, text: &str) -> treat::Result<Vec<Hit>> {
-        self.0.hits(&self.0.issues, project, text).await
+        self.0
+            .hits(&self.0.issues, project, text)
+            .await
             .map_err(|err| treat::Error::internal(format!("Searching issues: {err:#}")))
     }
 
-    pub(crate) async fn proposals(&self, project: &ProjectId, text: &str) -> anyhow::Result<Vec<Hit>> {
+    pub(crate) async fn proposals(
+        &self,
+        project: &ProjectId,
+        text: &str,
+    ) -> anyhow::Result<Vec<Hit>> {
         self.0.hits(&self.0.proposals, project, text).await
     }
 
-    pub(crate) async fn palette(&self, project: &ProjectId, text: &str) -> treat::Result<Vec<PaletteMatch>> {
-        self.0.palette(project, text).await
+    pub(crate) async fn palette(
+        &self,
+        project: &ProjectId,
+        text: &str,
+    ) -> treat::Result<Vec<PaletteMatch>> {
+        self.0
+            .palette(project, text)
+            .await
             .map_err(|err| treat::Error::internal(format!("Searching project palette: {err:#}")))
     }
 }
@@ -224,27 +252,44 @@ impl Store {
             .fetch_all(&self.pool)
             .await?
         };
-        rows.into_iter().map(|(kind, number, title)| {
-            let kind = WorkItemKind::parse(&kind)
-                .ok_or_else(|| anyhow::anyhow!("Unexpected work item kind: {kind}"))?;
-            Ok(PaletteMatch { kind, number, title })
-        }).collect()
+        rows.into_iter()
+            .map(|(kind, number, title)| {
+                let kind = WorkItemKind::parse(&kind)
+                    .ok_or_else(|| anyhow::anyhow!("Unexpected work item kind: {kind}"))?;
+                Ok(PaletteMatch {
+                    kind,
+                    number,
+                    title,
+                })
+            })
+            .collect()
     }
 
     async fn palette_hits(
-        &self, projection: &Projection, project: &ProjectId, text: &str,
+        &self,
+        projection: &Projection,
+        project: &ProjectId,
+        text: &str,
     ) -> anyhow::Result<Vec<Hit>> {
         self.flush(projection).await?;
-        Ok(self.service.query(&projection.index, text)
+        Ok(self
+            .service
+            .query(&projection.index, text)
             .scope((project.as_str().to_owned(),))
             .limit(PALETTE_LIMIT)
             .hits()
             .await?)
     }
 
-    async fn hits(&self, projection: &Projection, project: &ProjectId, text: &str) -> anyhow::Result<Vec<Hit>> {
+    async fn hits(
+        &self,
+        projection: &Projection,
+        project: &ProjectId,
+        text: &str,
+    ) -> anyhow::Result<Vec<Hit>> {
         self.flush(projection).await?;
-        Ok(self.service
+        Ok(self
+            .service
             .query(&projection.index, text)
             .scope((project.as_str().to_owned(),))
             .snippet(TITLE, 160)
@@ -264,12 +309,13 @@ impl Store {
         }
         loop {
             let mut tx = self.writer.begin().await?;
-            let rows = sqlx::query_as::<_, (String, Option<String>, Option<String>, Option<String>)>(
-                AssertSqlSafe(projection.batch.as_str()),
-            )
-            .bind(BATCH_SIZE)
-            .fetch_all(&mut *tx)
-            .await?;
+            let rows =
+                sqlx::query_as::<_, (String, Option<String>, Option<String>, Option<String>)>(
+                    AssertSqlSafe(projection.batch.as_str()),
+                )
+                .bind(BATCH_SIZE)
+                .fetch_all(&mut *tx)
+                .await?;
             let last_batch = rows.len() < BATCH_SIZE as usize;
             for (id, project, title, body) in rows {
                 if let (Some(project), Some(title), Some(body)) = (project, title, body) {

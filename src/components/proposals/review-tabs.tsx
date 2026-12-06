@@ -14,6 +14,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { toDiffFile } from "@/lib/diff-files";
 import { commitRev, projectHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
@@ -43,7 +44,6 @@ import {
   progressLabel,
   shortId,
   timeAgo,
-  toDiffFile,
   unmergedChanges,
   unmergedGroups,
   unmergedRange,

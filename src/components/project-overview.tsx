@@ -17,7 +17,15 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Card } from "@/components/ui/card";
 import { ChangeId } from "@/components/ui/change-id";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
-import { commitHref, commitRev, filesHref, projectHref, rawHref, resolveRepoPath } from "@/lib/project-route";
+import {
+  commitHref,
+  commitRev,
+  compareHref,
+  filesHref,
+  projectHref,
+  rawHref,
+  resolveRepoPath,
+} from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 /** Root entries the Files card lists before "View all files". */
@@ -155,6 +163,19 @@ function RepositoryState({
               <a href={whatsNew(release.tag)} className={LINK}>
                 What’s new →
               </a>
+              {trunk && trunk.commitId !== release.commit.commitId && (
+                <a
+                  href={compareHref(path, {
+                    from: release.tag,
+                    to: "trunk()",
+                    fromId: release.commit.commitId,
+                    toId: trunk.commitId,
+                  })}
+                  className={LINK}
+                >
+                  Compare with trunk →
+                </a>
+              )}
             </>
           }
         />

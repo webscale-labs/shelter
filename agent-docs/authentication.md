@@ -17,6 +17,8 @@ Shelter authenticates web users with `treat-auth` using **GitHub OAuth2** (`Prov
 2. Set **Authorization callback URL** to `<SHELTER_ORIGIN>/sign-in/github/callback` (e.g. `http://localhost:3000/sign-in/github/callback` under `npm run dev`).
 3. Export `SHELTER_ORIGIN`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, and `SHELTER_ADMIN_GITHUB_LOGINS=<your-github-username>` before starting the server.
 
+Development only: in a debug build, `SHELTER_DEV_GITHUB_URL=<base URL>` makes the server sign in through a mock GitHub at that URL instead of github.com (`GitHubEndpoints::from_env`, which logs a warning when it applies), for visual checks of signed-in pages ([visual-checks.md](visual-checks.md)). Release builds ignore it.
+
 ## Invite-Only Access & Server Admins
 
 - **Identity gate (`ShelterUsers::allow`):** New sign-ups (`Action::SignUp`) look up the GitHub user's current `login` by numeric GitHub user ID (`GET /user/{id}`) and admit the account only if `login` is in `SHELTER_ADMIN_GITHUB_LOGINS` or has an unaccepted row in `server_invites`. All other sign-ups fail with `403 refused`.

@@ -296,7 +296,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         github_client_id: args.auth.github_client_id.clone(),
         github_client_secret: args.auth.github_client_secret.clone(),
         admin_github_logins: auth::parse_github_logins(&args.auth.admin_github_logins),
-        github_endpoints: GitHubEndpoints::default(),
+        github_endpoints: GitHubEndpoints::from_env(),
     };
     let (auth_service, auth_runtime) =
         auth::build_auth(db.clone(), storage.pool().clone(), auth_config)
