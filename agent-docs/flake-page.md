@@ -26,7 +26,7 @@ The Flake section (`/{owner}/{name}/flake[/{rev}]`) shows what can be read from 
 ## What the page can't show yet
 
 - **Outputs** (packages, checks, devShells, apps, systems), the evaluated value of anything `dynamic`, and the description when it's computed. These need evaluation (F2), which waits for the planned Nix sandbox; no API for it exists. Design that API before building UI that depends on it.
-- **A conflicted flake file's conflict.** The page only says "flake.lock is conflicted"; the conflict is in the Files section (`/{owner}/{name}/files/{rev}/flake.lock` renders `ConflictView`). Linking there would help.
+- **A conflicted flake file's conflict.** The page only says "flake.lock is conflicted"; the conflict is in the Code section (`/{owner}/{name}/code/{rev}/flake.lock` renders `ConflictView`). Linking there would help.
 - **Inputs the lock has but flake.nix doesn't** (transitive ones are inside `lock.nodes` as inputs of other nodes). The current table lists `flake.nix`'s inputs, then any extra root inputs of the lock.
 
 ## Test data

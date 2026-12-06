@@ -6,15 +6,18 @@
 //! shelter_pins         the pinned commits of a project (the deltas of its operations, applied)
 //! shelter_packs        the pack files of a project and when each may be released
 //! shelter_clones       cached full-clone responses and the view each one answers
+//! shelter_archives     the release archives of a project
 //! shelter_deletions    project_id → when the project is permanently deleted
-//! Assets               pack files and clone snapshots, one namespace per project
+//! Assets               pack files, clone snapshots, and release archives, one namespace per project
 //!
 //! A pack file is an Asset whose ID, the SHA-256 of its bytes, is the pack ID. Each project has
 //! its own asset namespace, the hex of its `project_id`. A pack is referenced by the referrer
 //! [`PACKS`] from its upload until [`Storage::release_expired`] releases it: an upload that no
 //! operation published after [`UPLOAD_GRACE`], or a pack that the latest operation stopped
 //! listing (compaction, prune) after [`SUPERSEDED_GRACE`]. Clone snapshots work the same way with
-//! the referrer [`CLONES`]. The collection of the asset service then removes the bytes.
+//! the referrer [`CLONES`]. A release archive is referenced by [`ARCHIVES`] for as long as the
+//! project lives. The collection of the asset service then removes the bytes that nothing
+//! references.
 //!
 //! Publishing an operation is an insert of `(project_id, seq)`: exactly one writer creates a
 //! given sequence number, and a writer that loses the race reloads and retries, as before on
@@ -56,6 +59,9 @@ pub const PACKS: &str = "packs";
 
 /// The referrer of the clone snapshots of a project.
 pub const CLONES: &str = "clones";
+
+/// The referrer of the release archives of a project.
+pub const ARCHIVES: &str = "archives";
 
 /// The protocol a clone snapshot answers. Each kind keeps its own snapshot of the latest view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +134,12 @@ CREATE TABLE IF NOT EXISTS shelter_clones (
     PRIMARY KEY (project_id, clone_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS shelter_clones_by_view ON shelter_clones (project_id, view_key);
+CREATE TABLE IF NOT EXISTS shelter_archives (
+    project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
+    -- The asset ID: the SHA-256 of the archive, hex.
+    archive_id TEXT NOT NULL,
+    PRIMARY KEY (project_id, archive_id)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS shelter_deletions (
     project_id BLOB NOT NULL PRIMARY KEY REFERENCES shelter_projects (project_id) ON DELETE CASCADE,
     -- When the project is permanently deleted, in milliseconds since the epoch.
@@ -553,12 +565,18 @@ impl Storage {
         .bind(project.as_bytes())
         .fetch_all(&mut **tx)
         .await?;
+        let archives: Vec<String> = sqlx::query_scalar(
+            "DELETE FROM shelter_archives WHERE project_id = ? RETURNING archive_id",
+        )
+        .bind(project.as_bytes())
+        .fetch_all(&mut **tx)
+        .await?;
         let packs: Vec<String> =
             sqlx::query_scalar("DELETE FROM shelter_packs WHERE project_id = ? RETURNING pack_id")
                 .bind(project.as_bytes())
                 .fetch_all(&mut **tx)
                 .await?;
-        for (referrer, ids) in [(CLONES, &clones), (PACKS, &packs)] {
+        for (referrer, ids) in [(CLONES, &clones), (PACKS, &packs), (ARCHIVES, &archives)] {
             for id in ids {
                 let id: AssetId = id.parse().map_err(ApiError::internal)?;
                 self.assets
@@ -867,6 +885,47 @@ impl Storage {
         Ok(self
             .assets
             .read(&project.namespace(), &id, CLONES, None)
+            .await?)
+    }
+
+    /// Stores a release archive and keeps it for as long as the project lives; gives its ID, the
+    /// SHA-256 of its bytes (hex). Storing the same bytes again changes nothing.
+    pub async fn put_archive(&self, project: ProjectId, body: &[u8]) -> ApiResult<String> {
+        let namespace = project.namespace();
+        let id = self.assets.put(&namespace, None, body).await?;
+        let archive_id = id.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let inserted = sqlx::query(
+            "INSERT INTO shelter_archives (project_id, archive_id) VALUES (?, ?) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(project.as_bytes())
+        .bind(&archive_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| written(err, project))?
+        .rows_affected();
+        if inserted == 1 {
+            self.assets
+                .reference(&mut tx, &namespace, &id, ARCHIVES)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(archive_id)
+    }
+
+    /// Opens a release archive. `None` if the project has none with this ID.
+    pub async fn read_archive(
+        &self,
+        project: ProjectId,
+        archive_id: &str,
+    ) -> ApiResult<Option<AssetBytes>> {
+        let Ok(id) = archive_id.parse::<AssetId>() else {
+            return Ok(None);
+        };
+        Ok(self
+            .assets
+            .read(&project.namespace(), &id, ARCHIVES, None)
             .await?)
     }
 

@@ -24,6 +24,7 @@ mod proposals_stack;
 mod proposals_threads;
 mod prune;
 mod reads;
+mod releases;
 mod signing;
 
 use std::path::PathBuf;

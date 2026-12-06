@@ -381,7 +381,7 @@ fn proposal_update(
 /// Publishes `updates` and `pins` with [`Authority::Server`] and moves the `projects` row
 /// forward; gives the new operation's sequence number (the current one when nothing had to be
 /// written). A rejection is `409 stale_state`.
-pub(super) async fn publish_server(
+pub(crate) async fn publish_server(
     state: &AppState,
     project: &Project,
     updates: Vec<(pb::RefKind, pb::RefUpdate)>,

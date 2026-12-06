@@ -1,15 +1,8 @@
-import { ProjectFiles } from "@/components/project-files";
-import { SearchArea } from "@/components/shell/command-palette";
-import { projectPath } from "@/lib/project-route";
+import { projectHref, projectPath, withSearch } from "@/lib/project-route";
 
 import type { PageProps } from "./$types";
 
-/** The root directory of the default bookmark. */
-export default function FilesPage({ request }: PageProps) {
-  return (
-    <>
-      <SearchArea />
-      <ProjectFiles path={projectPath(request.params)} rev={null} file="" />
-    </>
-  );
+/** The former Files section, now the Code section: a temporary redirect that keeps the query. */
+export default function FilesPage({ request, response }: PageProps) {
+  return response.redirectLocal(withSearch(projectHref(projectPath(request.params), "/code"), request.searchParams));
 }

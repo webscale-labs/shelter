@@ -6,6 +6,12 @@
 //! pages through a log can tell when the project changed between pages. Commit IDs are lower-case
 //! hex; change IDs are jj's reverse hex. Each comes with the length of its shortest unique prefix.
 //!
+//! A log narrowed to a path ([`path_log`]) builds jj's `files()` filter from the repository path
+//! itself, not from revset text: jj-lib 0.44 parses a fileset argument (`files(...)`,
+//! `diff_lines(...)`) only with a workspace's `RepoPathUiConverter`, whose one variant
+//! (`Fs { cwd, base }`) maps paths relative to a working directory that the server does not
+//! have. A revset that calls such a function stays a `bad_revset`.
+//!
 //! Access: every signed-in user (RPCs, [`SignedIn`]) and every API caller (REST, cookie session
 //! or bearer token) may read every project, as projects have no visibility setting yet.
 
@@ -36,6 +42,7 @@ use crate::server::repo::snapshot::CommitInfo;
 use crate::server::repo::snapshot::NamedRef;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
+use crate::server::symbols;
 
 /// The revset of a log that names none: every visible commit, in jj's order.
 pub const DEFAULT_LOG_REVSET: &str = "all()";
@@ -130,13 +137,15 @@ impl From<&NamedRef> for RefSummary {
     }
 }
 
-/// The bookmarks and tags of a project, sorted by name.
+/// The bookmarks and tags of a project, sorted by name, and its default bookmark.
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectRefs {
     pub op_seq: i64,
     pub bookmarks: Vec<RefSummary>,
     pub tags: Vec<RefSummary>,
+    /// The bookmark `trunk()` names, whether or not it exists yet.
+    pub default_bookmark: String,
 }
 
 /// One commit of a project.
@@ -158,6 +167,11 @@ pub struct LogPage {
     pub commits: Vec<CommitSummary>,
     /// The revset has more commits after this page.
     pub more: bool,
+    /// Commits of the revset (narrowed to the path of a file log), when it has at most
+    /// [`MAX_LOG_COUNT`](crate::server::repo::snapshot::MAX_LOG_COUNT) and counting them, in the
+    /// traversal that reads the page, took at most a quarter of the revset timeout; `None`
+    /// otherwise. Never an estimate.
+    pub count: Option<i64>,
 }
 
 fn op_seq(seq: u64) -> i64 {
@@ -179,6 +193,7 @@ pub async fn refs(state: &AppState, path: &ProjectPath) -> ApiResult<ProjectRefs
         op_seq: op_seq(snapshot.op_seq()),
         bookmarks: refs.bookmarks.iter().map(RefSummary::from).collect(),
         tags: refs.tags.iter().map(RefSummary::from).collect(),
+        default_bookmark: snapshot.project().config.default_bookmark.clone(),
     })
 }
 
@@ -202,6 +217,31 @@ pub async fn log(
     offset: usize,
     limit: Option<usize>,
 ) -> ApiResult<LogPage> {
+    read_log(state, path, revset, None, offset, limit).await
+}
+
+/// `limit` commits of `revset` (default [`DEFAULT_LOG_REVSET`]) that change the path
+/// `file_path` or a path below it, after the first `offset`: `jj log -r REVSET PATH`.
+pub async fn path_log(
+    state: &AppState,
+    path: &ProjectPath,
+    revset: Option<&str>,
+    file_path: &str,
+    offset: usize,
+    limit: Option<usize>,
+) -> ApiResult<LogPage> {
+    let file = repo_path(file_path)?;
+    read_log(state, path, revset, Some(&file), offset, limit).await
+}
+
+async fn read_log(
+    state: &AppState,
+    path: &ProjectPath,
+    revset: Option<&str>,
+    file: Option<&RepoPath>,
+    offset: usize,
+    limit: Option<usize>,
+) -> ApiResult<LogPage> {
     let revset = revset
         .filter(|revset| !revset.trim().is_empty())
         .unwrap_or(DEFAULT_LOG_REVSET);
@@ -213,13 +253,15 @@ pub async fn log(
         ));
     }
     let snapshot = state.registry.snapshot(path, None).await?;
-    let page = snapshot.evaluate(revset, offset, limit).await?;
+    let read = snapshot.log(revset, file, offset, limit).await?;
+    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
     Ok(LogPage {
         op_seq: op_seq(snapshot.op_seq()),
         revset: revset.to_owned(),
-        offset: i64::try_from(offset).unwrap_or(i64::MAX),
-        commits: page.items.iter().map(CommitSummary::from).collect(),
-        more: page.more,
+        offset: count(offset),
+        commits: read.page.items.iter().map(CommitSummary::from).collect(),
+        more: read.page.more,
+        count: read.count.map(count),
     })
 }
 
@@ -529,6 +571,163 @@ pub async fn raw(
             format!("{rev} has no path {file_path:?}"),
         )),
     }
+}
+
+/// Most bytes of a file that a symbol outline reads; a larger file has none (`too_large`).
+pub const MAX_SYMBOLS_FILE: usize = 512 << 10;
+
+/// Most symbols of an outline; the rest are dropped (`truncated`).
+pub const MAX_SYMBOLS: usize = 1_000;
+
+/// What a symbol declares.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SymbolKind {
+    Module,
+    Struct,
+    Class,
+    Enum,
+    Trait,
+    Interface,
+    Type,
+    Impl,
+    Fn,
+    Const,
+}
+
+impl From<symbols::Kind> for SymbolKind {
+    fn from(kind: symbols::Kind) -> Self {
+        match kind {
+            symbols::Kind::Module => Self::Module,
+            symbols::Kind::Struct => Self::Struct,
+            symbols::Kind::Class => Self::Class,
+            symbols::Kind::Enum => Self::Enum,
+            symbols::Kind::Trait => Self::Trait,
+            symbols::Kind::Interface => Self::Interface,
+            symbols::Kind::Type => Self::Type,
+            symbols::Kind::Impl => Self::Impl,
+            symbols::Kind::Fn => Self::Fn,
+            symbols::Kind::Const => Self::Const,
+        }
+    }
+}
+
+/// One declaration of a file.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Symbol {
+    pub name: String,
+    pub kind: SymbolKind,
+    /// 1-based, as the code view numbers lines.
+    pub line: i64,
+}
+
+/// Why a file has no outline.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoOutline {
+    /// No matcher for the file's language (see [`crate::server::symbols`]).
+    Language,
+    /// Its content is not text.
+    Binary,
+    /// It is larger than [`MAX_SYMBOLS_FILE`].
+    TooLarge,
+    /// It is conflicted.
+    Conflict,
+    /// It is a symlink or a submodule.
+    NotFile,
+}
+
+/// The declarations of a file, in file order. They come from a per-language line matcher, not a
+/// parser ([`crate::server::symbols`]).
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileSymbols {
+    pub op_seq: i64,
+    /// The revision as asked for.
+    pub rev: String,
+    pub commit_id: String,
+    pub path: String,
+    /// The language whose matcher read the file.
+    pub language: Option<String>,
+    /// At most [`MAX_SYMBOLS`].
+    pub symbols: Vec<Symbol>,
+    /// The file has more symbols than `symbols`.
+    pub truncated: bool,
+    /// Why there is no outline; `symbols` is empty then.
+    pub unavailable: Option<NoOutline>,
+}
+
+/// The declarations of the file `file_path` of the one commit `rev` names. A directory is
+/// `is_directory`, an absent path `path_not_found`.
+pub async fn file_symbols_at(
+    state: &AppState,
+    path: &ProjectPath,
+    rev: &str,
+    file_path: &str,
+) -> ApiResult<FileSymbols> {
+    let repo_path = repo_path(file_path)?;
+    let snapshot = state.registry.snapshot(path, None).await?;
+    let id = snapshot.resolve(rev).await?;
+    let data = match snapshot
+        .read_path(&id, &repo_path, Some(MAX_SYMBOLS_FILE))
+        .await?
+    {
+        PathRead::File(data) => data,
+        PathRead::Directory { .. } => {
+            return Err(ApiError::bad_request(
+                "is_directory",
+                format!("{file_path:?} is a directory"),
+            ));
+        }
+        PathRead::Missing => {
+            return Err(ApiError::not_found(
+                "path_not_found",
+                format!("{rev} has no path {file_path:?}"),
+            ));
+        }
+    };
+    let file_path = repo_path.as_internal_file_string().to_owned();
+    let language = symbols::Language::of(&file_path);
+    let text = match data.kind {
+        files::EntryKind::File => files::text(&data.bytes, data.truncated).map(str::to_owned),
+        _ => None,
+    };
+    let unavailable = match data.kind {
+        files::EntryKind::Conflict => Some(NoOutline::Conflict),
+        files::EntryKind::File => None,
+        _ => Some(NoOutline::NotFile),
+    }
+    .or_else(|| language.is_none().then_some(NoOutline::Language))
+    .or_else(|| data.truncated.then_some(NoOutline::TooLarge))
+    .or_else(|| text.is_none().then_some(NoOutline::Binary));
+    let (found, truncated) = match (unavailable, language, text) {
+        (None, Some(language), Some(text)) => {
+            let timeout = snapshot.project().limits().revset_timeout;
+            crate::server::repo::job::run(snapshot.project(), Some(timeout), move || {
+                Ok::<_, ApiError>(symbols::outline(language, &text, MAX_SYMBOLS))
+            })
+            .await?
+        }
+        _ => (Vec::new(), false),
+    };
+    Ok(FileSymbols {
+        op_seq: op_seq(snapshot.op_seq()),
+        rev: rev.to_owned(),
+        commit_id: id.hex(),
+        path: file_path,
+        language: language.map(|language| language.name().to_owned()),
+        symbols: found
+            .into_iter()
+            .map(|symbol| Symbol {
+                name: symbol.name,
+                kind: symbol.kind.into(),
+                line: i64::try_from(symbol.line).unwrap_or(i64::MAX),
+            })
+            .collect(),
+        truncated,
+        unavailable,
+    })
 }
 
 /// How a path changed.
@@ -1084,8 +1283,8 @@ const RPC_CODES: [(&str, treat::ErrorCode); 22] = [
     ),
 ];
 
-/// Development only: `SHELTER_DEV_READ_DELAY_MS` holds back the reads of the Overview, Files,
-/// Commits, and Flake sections by that many milliseconds, so their loading states can be seen on
+/// Development only: `SHELTER_DEV_READ_DELAY_MS` holds back the reads of the Overview, Code, and
+/// Flake sections by that many milliseconds, so their loading states can be seen on
 /// a fast machine. Release builds ignore it.
 async fn dev_read_delay() {
     #[cfg(debug_assertions)]
@@ -1148,6 +1347,55 @@ pub async fn project_log(
     }
     .await
     .map_err(rpc_error)
+}
+
+/// One page of the commits of `revset` (default: every visible commit) in the project at `path`
+/// that change the path `file` or a path below it (`""` for every path), after the first
+/// `offset`, as `jj log -r REVSET FILE` lists them. `count` is the size of that narrowed log
+/// when it is cheap to count.
+#[treat::rpc]
+pub async fn file_log(
+    state: &AppState,
+    _signed_in: treat::extract::Extract<SignedIn>,
+    path: String,
+    revset: Option<String>,
+    file: String,
+    offset: Option<i64>,
+    limit: Option<i64>,
+) -> treat::Result<LogPage> {
+    dev_read_delay().await;
+    async {
+        let offset = count(offset, "offset")?.unwrap_or(0);
+        let limit = count(limit, "limit")?;
+        path_log(
+            state,
+            &project_path(&path)?,
+            revset.as_deref(),
+            &file,
+            offset,
+            limit,
+        )
+        .await
+    }
+    .await
+    .map_err(rpc_error)
+}
+
+/// The declarations (functions, types, modules, constants…) of the file `file` of the one commit
+/// `rev` names in the project at `path`, in file order with 1-based line numbers. A line matcher
+/// for Rust, TypeScript, JavaScript, Python and Go reads them, not a parser; other files, and
+/// binary, conflicted or large ones, have none (`unavailable` says why).
+#[treat::rpc]
+pub async fn file_symbols(
+    state: &AppState,
+    _signed_in: treat::extract::Extract<SignedIn>,
+    path: String,
+    rev: String,
+    file: String,
+) -> treat::Result<FileSymbols> {
+    async { file_symbols_at(state, &project_path(&path)?, &rev, &file).await }
+        .await
+        .map_err(rpc_error)
 }
 
 /// The commit with the full ID `commit_id` in the project at `path`.

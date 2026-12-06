@@ -1,15 +1,9 @@
-import { ProjectFiles } from "@/components/project-files";
-import { SearchArea } from "@/components/shell/command-palette";
-import { projectPath } from "@/lib/project-route";
+import { codeHref, projectPath } from "@/lib/project-route";
 
 import type { PageProps } from "./$types";
 
-/** A directory or a file of the revision `rev`. */
-export default function FilePage({ request }: PageProps) {
-  return (
-    <>
-      <SearchArea />
-      <ProjectFiles path={projectPath(request.params)} rev={request.params.rev} file={request.params.file.join("/")} />
-    </>
-  );
+/** The former Files section, now the Code section: a temporary redirect that keeps the path and query. */
+export default function FilePage({ request, response }: PageProps) {
+  const { rev, file } = request.params;
+  return response.redirectLocal(codeHref(projectPath(request.params), rev, file.join("/"), request.searchParams));
 }

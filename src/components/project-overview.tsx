@@ -7,23 +7,25 @@ import {
   type RefSummary,
   browseFiles,
   flakeInfo,
-  projectLog,
   projectReadme,
   projectRefs,
 } from "$/reads";
+import { type ReleaseView, latestRelease } from "$/releases";
 import { refLabel } from "@/components/project-flake";
+import { type Failed, settle } from "@/components/problem";
 import { Markdown } from "@/components/markdown";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Card } from "@/components/ui/card";
 import { ChangeId } from "@/components/ui/change-id";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import {
-  commitHref,
+  changeHref,
+  codeHref,
   commitRev,
   compareHref,
-  filesHref,
   projectHref,
   rawHref,
+  releaseHref,
   resolveRepoPath,
 } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
@@ -37,20 +39,20 @@ const LINK = "font-bold text-accent hover:text-accent-hover";
 
 /**
  * The overview of the project at `path`: a notice of its conflicted bookmarks, if any, a bar with
- * its latest tag and its default bookmark (`trunk()`), the README of the default bookmark, and
- * summaries of its root directory and its flake. The README's relative links open in the Files
+ * its latest release and its default bookmark (`trunk()`), the README of the default bookmark, and
+ * summaries of its root directory and its flake. The README's relative links open in the Code
  * section and its relative images load from the raw endpoint, both at the README's commit.
  */
 export async function ProjectOverview({ path }: { path: string }) {
-  const [readme, refs, root, latestTagged, flake] = await Promise.all([
+  const [readme, refs, root, release, flake] = await Promise.all([
     projectReadme(path),
     projectRefs(path),
     browseFiles(path, null, ""),
-    projectLog(path, "latest(tags())", null, 1),
-    flakeInfo(path, null).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error)))),
+    latestRelease(path),
+    // The message of a failed read, not the error: a server component's props are serialized in development.
+    settle(flakeInfo(path, null)),
   ]);
   const conflicted = refs.bookmarks.filter((bookmark) => bookmark.conflicted);
-  const release = latestRelease(refs.tags, latestTagged.commits[0]);
   // The root commit stands in for a default bookmark that does not exist yet; it has no parents.
   const trunk = root.commit.parents.length > 0 ? root.commit : null;
   return (
@@ -78,19 +80,8 @@ export async function ProjectOverview({ path }: { path: string }) {
   );
 }
 
-type Release = { tag: string; commit: CommitSummary };
-
-/**
- * The tag of the latest tagged commit, as releases stand until Shelter has its own: the last by
- * name of the tags that point at it alone.
- */
-function latestRelease(tags: RefSummary[], commit: CommitSummary | undefined): Release | null {
-  if (!commit) return null;
-  const tag = tags.filter((tag) => !tag.conflicted && tag.adds.includes(commit.commitId)).at(-1);
-  return tag ? { tag: tag.name, commit } : null;
-}
-
 const relativeTime = new Intl.RelativeTimeFormat("en", { style: "narrow", numeric: "auto" });
+
 const AGE_UNITS = [
   [31536000, "year"],
   [2592000, "month"],
@@ -101,7 +92,7 @@ const AGE_UNITS = [
 ] as const;
 
 /** When `timestamp` was, compactly: "12m ago", "3d ago". */
-function Age({ timestamp, prefix }: { timestamp: string; prefix?: string }) {
+export function Age({ timestamp, prefix }: { timestamp: string; prefix?: string }) {
   const date = new Date(timestamp);
   const seconds = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));
   const unit = AGE_UNITS.find(([length]) => seconds >= length);
@@ -127,14 +118,10 @@ function RepositoryState({
   trunk,
 }: {
   path: string;
-  release: Release | null;
+  release: ReleaseView | null;
   trunk: CommitSummary | null;
 }) {
-  const whatsNew = (tag: string) => {
-    const exact = `tags(exact:${JSON.stringify(tag)})`;
-    const revset = `::${exact} ~ ::(tags() ~ ${exact})`;
-    return `${projectHref(path, "/commits")}?${new URLSearchParams({ revset })}`;
-  };
+  const releaseCommit = release?.commit;
   return (
     <section
       aria-label="Repository state"
@@ -150,25 +137,27 @@ function RepositoryState({
           main={
             <>
               <span className="shrink-0 font-bold text-foreground">{release.tag}</span>
-              <span title={release.commit.description} className="min-w-0 truncate text-foreground">
-                {firstLine(release.commit)}
+              <span title={release.title} className="min-w-0 truncate text-foreground">
+                {release.title}
               </span>
             </>
           }
           meta={
             <>
-              <span className="text-muted-foreground max-md:hidden">
-                <Age timestamp={release.commit.committer.timestamp} />
-              </span>
-              <a href={whatsNew(release.tag)} className={LINK}>
+              {release.publishedAt && (
+                <span className="text-muted-foreground max-md:hidden">
+                  <Age timestamp={release.publishedAt} />
+                </span>
+              )}
+              <a href={releaseHref(path, release.tag)} className={LINK}>
                 What’s new →
               </a>
-              {trunk && trunk.commitId !== release.commit.commitId && (
+              {trunk && releaseCommit && trunk.commitId !== releaseCommit.commitId && (
                 <a
                   href={compareHref(path, {
                     from: release.tag,
                     to: "trunk()",
-                    fromId: release.commit.commitId,
+                    fromId: releaseCommit.commitId,
                     toId: trunk.commitId,
                   })}
                   className={LINK}
@@ -188,7 +177,7 @@ function RepositoryState({
             <>
               <ChangeId id={trunk.changeId} prefixLength={trunk.changePrefixLen} className="shrink-0 text-caption" />
               <a
-                href={commitHref(path, trunk.commitId)}
+                href={changeHref(path, trunk.commitId)}
                 title={trunk.description}
                 className="min-w-0 truncate text-foreground hover:underline"
               >
@@ -231,7 +220,7 @@ function Readme({ path, readme }: { path: string; readme: ReadmeView }) {
   const commitId = readme.commit.commitId;
   const resolveLink = (target: string) => {
     const file = resolveRepoPath(readme.path, target);
-    return file === null ? null : filesHref(path, commitRev(commitId), file);
+    return file === null ? null : codeHref(path, commitRev(commitId), file);
   };
   const resolveImage = (target: string) => {
     const file = resolveRepoPath(readme.path, target);
@@ -240,7 +229,7 @@ function Readme({ path, readme }: { path: string; readme: ReadmeView }) {
   return (
     <Card className="gap-3.5 p-4 md:p-6">
       <a
-        href={filesHref(path, commitRev(commitId), readme.path)}
+        href={codeHref(path, commitRev(commitId), readme.path)}
         className="w-fit text-caption font-bold text-muted-foreground hover:text-foreground"
       >
         {readme.path}
@@ -268,15 +257,15 @@ function Readme({ path, readme }: { path: string; readme: ReadmeView }) {
  * The root directory and the flake of the default bookmark: a column beside the README on a
  * desktop, two cards below it on a tablet, and one row each on a phone.
  */
-function ProjectSummary({ path, root, flake }: { path: string; root: PathView; flake: FlakeView | Error | null }) {
+function ProjectSummary({ path, root, flake }: { path: string; root: PathView; flake: FlakeView | Failed | null }) {
   const entries = root.entries ?? [];
-  const inputs = flake instanceof Error || flake === null ? [] : flakeInputs(flake.nix?.inputs ?? [], flake.lock);
+  const inputs = flake === null || "failed" in flake ? [] : flakeInputs(flake.nix?.inputs ?? [], flake.lock);
   const more = entries.length - 3 + (root.entriesTruncated ? 1 : 0);
   return (
     <>
       <Card className="gap-0 p-0 md:hidden">
         <SummaryRow
-          href={projectHref(path, "/files")}
+          href={projectHref(path, "/code")}
           title="Files"
           detail={
             entries.length === 0
@@ -289,7 +278,7 @@ function ProjectSummary({ path, root, flake }: { path: string; root: PathView; f
             href={projectHref(path, "/flake")}
             title="Flake"
             detail={
-              flake instanceof Error ? "couldn’t be read" : `${inputs.length} ${inputs.length === 1 ? "input" : "inputs"}`
+              "failed" in flake ? "couldn’t be read" : `${inputs.length} ${inputs.length === 1 ? "input" : "inputs"}`
             }
           />
         )}
@@ -307,7 +296,7 @@ function ProjectSummary({ path, root, flake }: { path: string; root: PathView; f
               {entries.slice(0, FILES_SHOWN).map((entry) => (
                 <li key={entry.name} className="min-w-0 truncate">
                   <a
-                    href={filesHref(path, root.rev, entry.name)}
+                    href={codeHref(path, root.rev, entry.name)}
                     className={cn(
                       "hover:underline",
                       entry.kind === "directory" ? "font-bold" : "",
@@ -320,15 +309,15 @@ function ProjectSummary({ path, root, flake }: { path: string; root: PathView; f
               ))}
             </ul>
           )}
-          <a href={projectHref(path, "/files")} className={cn("w-fit text-caption", LINK)}>
+          <a href={projectHref(path, "/code")} className={cn("w-fit text-caption", LINK)}>
             View all files →
           </a>
         </Card>
         {flake !== null && (
           <Card className="gap-1.75">
             <h2 className="text-label font-bold text-foreground">Flake</h2>
-            {flake instanceof Error ? (
-              <p className="text-caption text-muted-foreground">{flake.message}</p>
+            {"failed" in flake ? (
+              <p className="text-caption text-muted-foreground">{flake.failed}</p>
             ) : (
               <FlakeSummary flake={flake} inputs={inputs} />
             )}
@@ -417,10 +406,10 @@ function FlakeSummary({ flake, inputs }: { flake: FlakeView; inputs: FlakeInputS
   );
 }
 
-/** Bookmarks whose targets conflict, each linking to the log of its targets. */
+/** Bookmarks whose targets conflict, each linking to the Changes rail with the log of its targets. */
 function ConflictedBookmarks({ path, bookmarks }: { path: string; bookmarks: RefSummary[] }) {
   const logHref = (name: string) =>
-    `${projectHref(path, "/commits")}?${new URLSearchParams({ revset: `bookmarks(exact:${JSON.stringify(name)})` })}`;
+    `${projectHref(path, "/code")}?${new URLSearchParams({ revset: `bookmarks(exact:${JSON.stringify(name)})` })}`;
   return (
     <Alert tone="warning">
       <AlertTitle>{bookmarks.length === 1 ? "A bookmark is conflicted" : "Some bookmarks are conflicted"}</AlertTitle>

@@ -1,15 +1,11 @@
-import { ProjectCommits } from "@/components/project-commits";
-import { SearchArea } from "@/components/shell/command-palette";
-import { projectPath } from "@/lib/project-route";
+import { projectHref, projectPath, withSearch } from "@/lib/project-route";
 
 import type { PageProps } from "./$types";
 
-/** The commits of a revset, a page at a time. */
-export default function CommitsPage({ request }: PageProps) {
-  return (
-    <>
-      <SearchArea />
-      <ProjectCommits path={projectPath(request.params)} searchParams={request.searchParams} />
-    </>
-  );
+/**
+ * The former Commits log. The log of a revset is the Code section's Changes rail now, which reads
+ * the same `revset` and `offset`, so this is a temporary redirect there that keeps the query.
+ */
+export default function CommitsPage({ request, response }: PageProps) {
+  return response.redirectLocal(withSearch(projectHref(projectPath(request.params), "/code"), request.searchParams));
 }

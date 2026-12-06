@@ -11,8 +11,8 @@ use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
     label, project, project_collaborator, proposal, proposal_change_review, proposal_diff_comment,
     proposal_diff_thread, proposal_event, proposal_file_view, proposal_issue, proposal_merge_group,
-    proposal_review, proposal_review_commit, proposal_revision, server_invite, signing_key,
-    thread_comment, thread_comment_revision, user, work_item, work_item_label,
+    proposal_review, proposal_review_commit, proposal_revision, release, server_invite,
+    signing_key, thread_comment, thread_comment_revision, user, work_item, work_item_label,
 };
 use crate::server::typeid::ProjectId;
 
@@ -22,7 +22,7 @@ pub fn connect_sqlite(pool: SqlitePool) -> DatabaseConnection {
     SqlxSqliteConnector::from_sqlx_sqlite_pool(pool)
 }
 
-/// Synchronizes all 27 Shelter SeaORM entities against `db` in topological order without touching
+/// Synchronizes all 28 Shelter SeaORM entities against `db` in topological order without touching
 /// `shelter_*` or `treat_assets_*` tables.
 pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     db.get_schema_builder()
@@ -52,6 +52,7 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         .register(proposal_file_view::Entity)
         .register(proposal_change_review::Entity)
         .register(proposal_revision::Entity)
+        .register(release::Entity)
         .register(proposal_event::Entity)
         .sync(db)
         .await?;

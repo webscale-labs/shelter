@@ -8,7 +8,7 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
-import { commitHref, commitRev, filesHref, projectHref, rawHref, resolveRepoPath, scopedNumber } from "@/lib/project-route";
+import { changeHref, codeHref, commitRev, projectHref, rawHref, resolveRepoPath, scopedNumber } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 import { CutPoint, GroupReadiness, MergeProposalControls, ProposalCheckout, ProposalComposer, ProposalMenu } from "./conversation-controls";
@@ -245,7 +245,7 @@ function ProposalMarkdown({ path, head, text }: { path: string; head: string | n
   return <Markdown text={text}
     resolveLink={(url) => {
       const file = resolveRepoPath("proposal.md", url);
-      return head && file ? filesHref(path, commitRev(head), file) : null;
+      return head && file ? codeHref(path, commitRev(head), file) : null;
     }}
     resolveImage={(url) => {
       const file = resolveRepoPath("proposal.md", url);
@@ -291,7 +291,7 @@ function MergeStatus({ detail, path, next }: { detail: ProposalDetail; path: str
     <Card className={sidebar}>
       <h2 className="font-semibold text-success">✓ Merged into {item.to_bookmark}</h2>
       <p className={caption}>{item.change_count ?? 0} changes landed{item.merged_at && <> · <DateText value={item.merged_at} /></>}.</p>
-      {item.head_commit_id && <a className="font-mono text-caption hover:underline" href={commitHref(path, item.head_commit_id)}>{item.head_commit_id.slice(0, 8)} ↗</a>}
+      {item.head_commit_id && <a className="font-mono text-caption hover:underline" href={changeHref(path, item.head_commit_id)}>{item.head_commit_id.slice(0, 8)} ↗</a>}
     </Card>
   );
   return (

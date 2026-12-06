@@ -137,7 +137,11 @@ pub async fn changes(
 
     let ids: Vec<CommitId> = commits.iter().map(|info| info.id.clone()).collect();
     let stats = snapshot.diff_stats(&ids, &from_id, &to_id).await?;
-    let (from_signer, to_signer) = signers(state, &snapshot, &from_info, &to_info).await?;
+    let [from_signer, to_signer]: [Option<String>; 2] =
+        signers(state, &snapshot, &[&from_info, &to_info])
+            .await?
+            .try_into()
+            .map_err(|_| ApiError::internal("one signer per end"))?;
 
     let mut groups = landed(state, &snapshot, &commits).await?;
     let owners = owners(&commits, &groups);
@@ -222,41 +226,45 @@ pub async fn changes(
     })
 }
 
-/// The verified signers of both ends.
-async fn signers(
+/// The username of the verified signer (registered signing keys) of each of `commits`, in order;
+/// `None` for one that is unsigned or whose signature does not verify.
+pub(crate) async fn signers(
     state: &AppState,
     snapshot: &Snapshot,
-    from: &CommitInfo,
-    to: &CommitInfo,
-) -> ApiResult<(Option<String>, Option<String>)> {
-    if !from.signed && !to.signed {
-        return Ok((None, None));
+    commits: &[&CommitInfo],
+) -> ApiResult<Vec<Option<String>>> {
+    let signed: Vec<CommitId> = commits
+        .iter()
+        .filter(|info| info.signed)
+        .map(|info| info.id.clone())
+        .collect();
+    if signed.is_empty() {
+        return Ok(vec![None; commits.len()]);
     }
-    let ends = [from.id.clone(), to.id.clone()];
-    let sigs: [Option<SecureSig>; 2] = snapshot
+    let sigs: HashMap<CommitId, Option<SecureSig>> = snapshot
         .with_repo(move |repo| {
             futures::executor::block_on(async {
-                let mut sigs = [None, None];
-                for (sig, id) in sigs.iter_mut().zip(&ends) {
+                let mut sigs = HashMap::new();
+                for id in signed {
                     let commit = repo
                         .store()
-                        .get_commit_async(id)
+                        .get_commit_async(&id)
                         .await
                         .map_err(backend_err)?;
-                    *sig = commit.store_commit().secure_sig.clone();
+                    sigs.insert(id, commit.store_commit().secure_sig.clone());
                 }
                 Ok::<_, ApiError>(sigs)
             })
         })
         .await??;
     let keys = KeyRing::load(&state.db).await.map_err(db_err)?;
-    let [from_sig, to_sig] = sigs;
-    let signer = |sig: Option<SecureSig>| {
-        keys.verify_secure_sig(sig.as_ref())
-            .signer()
-            .map(str::to_owned)
-    };
-    Ok((signer(from_sig), signer(to_sig)))
+    Ok(commits
+        .iter()
+        .map(|info| {
+            let sig = sigs.get(&info.id)?.as_ref();
+            keys.verify_secure_sig(sig).signer().map(str::to_owned)
+        })
+        .collect())
 }
 
 /// The merged groups of this project whose heads are among `commits`, oldest first.

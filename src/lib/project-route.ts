@@ -1,4 +1,6 @@
+import type { ProjectRefs } from "$/reads";
 import { href, type HrefValues, type Routes } from "$routes";
+import type { RevsetRefs } from "@/components/revset-field";
 
 /** The route of a project's overview. Each page of the project is a route below it. */
 const PROJECT_ROUTE = "/[owner]/[project]";
@@ -15,7 +17,7 @@ type ProjectRoutes = {
 export type ProjectRoute = keyof ProjectRoutes;
 
 /** The sections of a project, each the first route segment of its pages. */
-const SECTIONS = ["issues", "files", "commits", "proposals", "flake", "releases", "settings"] as const;
+const SECTIONS = ["issues", "code", "changes", "proposals", "flake", "releases", "settings"] as const;
 
 export type ProjectSection = "overview" | (typeof SECTIONS)[number];
 
@@ -52,17 +54,31 @@ export function projectHref(path: string, route = "", params: object = {}): stri
   return build(`${PROJECT_ROUTE}${route}`, { owner, project, ...params });
 }
 
-/** The URL of `file` (a `/`-separated path, `""` for the root) of the revision `rev` in the Files section. */
-export function filesHref(path: string, rev: string, file = ""): string {
+/**
+ * The URL of `file` (a `/`-separated path, `""` for the root) of the revision `rev` in the Code
+ * section, with the query `search` (the Changes rail's `revset` and `offset`) when it has any.
+ */
+export function codeHref(path: string, rev: string, file = "", search?: Query): string {
   const parts = file.split("/").filter(Boolean);
-  return parts.length > 0
-    ? projectHref(path, "/files/[rev]/[...file]", { rev, file: parts })
-    : projectHref(path, "/files/[rev]", { rev });
+  const url =
+    parts.length > 0
+      ? projectHref(path, "/code/[rev]/[...file]", { rev, file: parts })
+      : projectHref(path, "/code/[rev]", { rev });
+  return withSearch(url, search);
 }
 
-/** The URL of the commit `commitId` in the Commits section. */
-export function commitHref(path: string, commitId: string): string {
-  return projectHref(path, "/commits/[...rev]", { rev: [commitRev(commitId)] });
+/** The URL of the change of the commit `commitId`: the commit and its diff. */
+export function changeHref(path: string, commitId: string): string {
+  return projectHref(path, "/changes/[...rev]", { rev: [commitRev(commitId)] });
+}
+
+/** A URL query: `URLSearchParams`, or the search params of a page's request. */
+type Query = { toString(): string };
+
+/** `url` with the query `search`, when it has any. */
+export function withSearch(url: string, search?: Query): string {
+  const query = search?.toString();
+  return query ? `${url}?${query}` : url;
 }
 
 /** The issue or proposal number in the route param `value`, or `null` when it is not one. */
@@ -84,6 +100,16 @@ export function rawHref(path: string, commitId: string, file: string): string {
   return href("/api/v1/projects/[...rest]", {
     rest: [...path.split("/"), "raw", commitRev(commitId), ...file.split("/")],
   });
+}
+
+/** The URL of the page of the release `tag`. */
+export function releaseHref(path: string, tag: string): string {
+  return projectHref(path, "/releases/[...tag]", { tag: tag.split("/") });
+}
+
+/** The URL of the file `name` of the release `tag`. */
+export function releaseDownloadHref(path: string, tag: string, name: string): string {
+  return href("/api/v1/projects/[...rest]", { rest: [...path.split("/"), "releases", tag, name] });
 }
 
 /**
@@ -126,6 +152,16 @@ export function isBareSymbol(text: string): boolean {
  */
 export function isRangeOperand(text: string): boolean {
   return isBareSymbol(text) || /^[A-Za-z_]\w*\(\)$/.test(text);
+}
+
+/** What a revset field suggests of `refs`: the names of its bookmarks and tags, and the default bookmark. */
+export function revsetRefs(refs: ProjectRefs | null): RevsetRefs | null {
+  if (!refs) return null;
+  return {
+    bookmarks: refs.bookmarks.map((ref) => ref.name),
+    tags: refs.tags.map((ref) => ref.name),
+    trunk: refs.defaultBookmark,
+  };
 }
 
 /**

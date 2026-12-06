@@ -1283,6 +1283,7 @@ async fn reads_serve_refs_revisions_logs_and_commits() {
 
     let refs = reads::refs(&fixture.state, &path).await.unwrap();
     assert_eq!(refs.op_seq, i64::try_from(seq).unwrap() + 1);
+    assert_eq!(refs.default_bookmark, "main");
     let main = &refs.bookmarks[0];
     assert_eq!(main.name, "main");
     assert!(!main.conflicted);
@@ -1356,6 +1357,101 @@ async fn reads_serve_refs_revisions_logs_and_commits() {
         (err.status, err.code),
         (StatusCode::NOT_FOUND, "object_not_found")
     );
+}
+
+#[tokio::test]
+async fn file_logs_follow_one_path_and_logs_count_their_revsets() {
+    use crate::server::reads;
+    use crate::server::reads::NoOutline;
+    use crate::server::reads::SymbolKind;
+
+    let fixture = Fixture::new().await;
+    let mut objects = Objects::new();
+    let lib_a: &[u8] = b"pub fn old() {}\n";
+    let lib_c: &[u8] = b"//! Lib.\n\npub struct Store;\n\nimpl Store {\n    pub fn put(&self) {}\n}\n";
+    let tree_a = files_tree(&mut objects, &[("a.txt", b"1\n"), ("lib.rs", lib_a)]);
+    let tree_b = files_tree(&mut objects, &[("a.txt", b"2\n"), ("lib.rs", lib_a)]);
+    let tree_c = files_tree(&mut objects, &[("a.txt", b"2\n"), ("lib.rs", lib_c)]);
+    let tree_d = files_tree(
+        &mut objects,
+        &[("a.txt", b"3\n"), ("bin.rs", b"\0\x01fn x() {}"), ("lib.rs", lib_c)],
+    );
+    let a = objects.commit(1, &ROOT, &tree_a, "add a.txt and lib.rs");
+    let b = objects.commit(2, &a, &tree_b, "change a.txt");
+    let c = objects.commit(3, &b, &tree_c, "change lib.rs");
+    let d = objects.commit(4, &c, &tree_d, "change a.txt, add bin.rs");
+    fixture.push(objects, &[("main", &d)], &[]).await;
+    let path = Fixture::path();
+    let state = &fixture.state;
+    let ids = |page: &reads::LogPage| -> Vec<String> {
+        page.commits.iter().map(|c| c.commit_id.clone()).collect()
+    };
+    let hex = |id: &Bytes| hex::encode(id);
+
+    // A file in three revisions, children first; the count covers pages before and after.
+    let page = reads::path_log(state, &path, None, "a.txt", 0, None).await.unwrap();
+    assert_eq!(page.revset, reads::DEFAULT_LOG_REVSET);
+    assert_eq!(ids(&page), [hex(&d), hex(&b), hex(&a)]);
+    assert_eq!((page.more, page.count), (false, Some(3)));
+    let page = reads::path_log(state, &path, None, "a.txt", 1, Some(1)).await.unwrap();
+    assert_eq!(ids(&page), [hex(&b)]);
+    assert_eq!((page.more, page.count), (true, Some(3)));
+    let ancestors = format!("::{}", hex(&c));
+    let page = reads::path_log(state, &path, Some(&ancestors), "/lib.rs", 0, None).await.unwrap();
+    assert_eq!(ids(&page), [hex(&c), hex(&a)]);
+    // The root path narrows nothing but the root commit, which changes no path.
+    let page = reads::path_log(state, &path, None, "", 0, None).await.unwrap();
+    assert_eq!(page.count, Some(4));
+    let page = reads::path_log(state, &path, None, "missing.txt", 0, None).await.unwrap();
+    assert!(page.commits.is_empty());
+    assert_eq!(page.count, Some(0));
+    let err = reads::path_log(state, &path, None, "../a.txt", 0, None).await.unwrap_err();
+    assert_eq!((err.status, err.code), (StatusCode::BAD_REQUEST, "bad_path"));
+    let err = reads::path_log(state, &path, Some("::("), "a.txt", 0, None).await.unwrap_err();
+    assert_eq!(err.code, "bad_revset");
+    // `files()` in revset text still needs a workspace the server does not have.
+    let err = reads::log(state, &path, Some("files(a.txt)"), 0, None).await.unwrap_err();
+    assert_eq!(err.code, "bad_revset");
+
+    // A plain log counts every commit of its revset, the root included.
+    let page = reads::log(state, &path, None, 0, Some(2)).await.unwrap();
+    assert_eq!((page.commits.len(), page.more, page.count), (2, true, Some(5)));
+
+    // Symbols carry the line numbers of the file's text.
+    let outline = reads::file_symbols_at(state, &path, "main", "lib.rs").await.unwrap();
+    assert_eq!(outline.language.as_deref(), Some("Rust"));
+    assert_eq!(outline.unavailable, None);
+    let found: Vec<(SymbolKind, &str, i64)> = outline
+        .symbols
+        .iter()
+        .map(|symbol| (symbol.kind, symbol.name.as_str(), symbol.line))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (SymbolKind::Struct, "Store", 3),
+            (SymbolKind::Impl, "Store", 5),
+            (SymbolKind::Fn, "put", 6),
+        ]
+    );
+    let view = reads::browse(state, &path, Some("main"), "lib.rs").await.unwrap();
+    let text = view.file.unwrap().text.unwrap();
+    let lines: Vec<&str> = text.split('\n').collect();
+    for symbol in &outline.symbols {
+        let line = lines[usize::try_from(symbol.line - 1).unwrap()];
+        assert!(line.contains(&symbol.name), "{line:?} has no {}", symbol.name);
+    }
+    let old = reads::file_symbols_at(state, &path, &hex(&a), "lib.rs").await.unwrap();
+    assert_eq!(old.symbols.len(), 1);
+    let text = reads::file_symbols_at(state, &path, "main", "a.txt").await.unwrap();
+    assert_eq!((text.language, text.unavailable), (None, Some(NoOutline::Language)));
+    let binary = reads::file_symbols_at(state, &path, "main", "bin.rs").await.unwrap();
+    assert_eq!(binary.unavailable, Some(NoOutline::Binary));
+    assert!(binary.symbols.is_empty());
+    let err = reads::file_symbols_at(state, &path, "main", "").await.unwrap_err();
+    assert_eq!(err.code, "is_directory");
+    let err = reads::file_symbols_at(state, &path, "main", "nope.rs").await.unwrap_err();
+    assert_eq!((err.status, err.code), (StatusCode::NOT_FOUND, "path_not_found"));
 }
 
 #[tokio::test]

@@ -1,23 +1,21 @@
-import { type ReactNode, Suspense } from "react";
+import { type ComponentProps, type ReactNode, Suspense } from "react";
 
 import { type CompareChange, type CompareChanges, type CompareSection, compareChanges } from "$/compare";
 import { type DiffView as Diff, type ProjectRefs, compareRevisions, projectRefs, resolveRevision } from "$/reads";
-import { DiffFiles, Problem } from "@/components/project-commits";
+import { Problem, errorMessage } from "@/components/problem";
+import { DiffFiles } from "@/components/project-commits";
+import { RevsetField, type RevsetRefs } from "@/components/revset-field";
 import { Button } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { ChangeId } from "@/components/ui/change-id";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
-import { Input } from "@/components/ui/input";
 import { SkeletonBox, SkeletonSuspense } from "@/components/ui/skeleton";
-import { commitHref, commitRev, compareHref, isBareSymbol, isRangeOperand, projectHref } from "@/lib/project-route";
+import { changeHref, commitRev, compareHref, isRangeOperand, projectHref, revsetRefs } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 /** The rows of a section shown before its `⋯ N more changes` row. */
 const VISIBLE_ROWS = 2;
-
-/** The id of the datalist of tags and bookmarks that both pickers suggest. */
-const REFS_LIST = "compare-refs";
 
 type CompareTab = "changes" | "files";
 
@@ -52,20 +50,20 @@ export function compareQuery(searchParams: { get(name: string): string | null })
 
 /**
  * Pins a comparison that names both sides without both commit IDs: the URL of the same
- * comparison with the IDs that the unpinned sides resolve to now, or the error of a side that
- * does not resolve to one commit. `null` when there is nothing to pin.
+ * comparison with the IDs that the unpinned sides resolve to now, or the message of the error of
+ * a side that does not resolve to one commit. `null` when there is nothing to pin.
  */
 export async function pinCompare(
   path: string,
   query: CompareQuery,
-): Promise<{ kind: "redirect"; href: string } | { kind: "error"; error: unknown } | null> {
+): Promise<{ kind: "redirect"; href: string } | { kind: "error"; message: string } | null> {
   if (!query.from || !query.to || (query.fromId && query.toId)) return null;
   const pin = async (id: string | null, rev: string) => id ?? (await resolveRevision(path, rev)).commit.commitId;
   try {
     const [fromId, toId] = await Promise.all([pin(query.fromId, query.from), pin(query.toId, query.to)]);
     return { kind: "redirect", href: compareHref(path, { ...query, fromId, toId }) };
   } catch (error) {
-    return { kind: "error", error };
+    return { kind: "error", message: errorMessage(error) };
   }
 }
 
@@ -73,7 +71,7 @@ export async function pinCompare(
  * The Compare page: `/{owner}/{project}/compare?from=&to=&fromId=&toId=&tab=` lists the changes of
  * the revset `from..to`, grouped by the proposal that merged them (`tab=changes`), or the tree diff
  * from `from` to `to` (`tab=files`). Every read names the pinned commits, so the link keeps its
- * meaning when the refs move. `problem` is the error of pinning the sides.
+ * meaning when the refs move. `problem` is the error message of pinning the sides.
  */
 export function ProjectCompare({
   path,
@@ -82,7 +80,7 @@ export function ProjectCompare({
 }: {
   path: string;
   query: CompareQuery;
-  problem: { error: unknown } | null;
+  problem: { message: string } | null;
 }) {
   // Both the pickers' suggestions and the sidebar's title read the refs; a failed read only
   // leaves them out.
@@ -96,7 +94,7 @@ export function ProjectCompare({
         <ComparePickers path={path} query={query} labels={labels} pinned={pinned} refs={refs} />
       </header>
       {problem ? (
-        <CompareLayout main={<Problem error={problem.error} />} />
+        <CompareLayout main={<Problem message={problem.message} />} />
       ) : pinned ? (
         <SkeletonSuspense
           key={`${path}\n${pinned.fromId}\n${pinned.toId}\n${query.tab}`}
@@ -161,18 +159,15 @@ function ComparePickers({
         action={projectHref(path, "/compare")}
         className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-end gap-x-2 gap-y-2.5 md:flex md:items-center md:gap-2.5"
       >
-        <RevisionPicker name="from" label="From" value={labels.from} placeholder="trunk()" />
+        <RevisionPicker name="from" label="From" value={labels.from} placeholder="trunk()" refs={refs} />
         <span aria-hidden className="pb-1.5 text-label text-muted-foreground md:pb-0">
           →
         </span>
-        <RevisionPicker name="to" label="To" value={labels.to} placeholder="bookmark" />
+        <RevisionPicker name="to" label="To" value={labels.to} placeholder="bookmark" refs={refs} />
         {query.tab === "files" && <input type="hidden" name="tab" value="files" />}
         <Button type="submit" variant="secondary" size="sm" className="col-span-3 w-fit">
           Compare
         </Button>
-        <Suspense fallback={null}>
-          <RefOptions refs={refs} />
-        </Suspense>
       </form>
       {(pinned || (labels.from && labels.to)) && (
         <div className="flex min-w-0 flex-wrap items-center gap-2.5">
@@ -206,58 +201,42 @@ function ComparePickers({
   );
 }
 
-/** A free revision field styled as a select, suggesting the project's tags and bookmarks. */
+/**
+ * A side's revision field: it takes any revision, and suggests the project's bookmarks and tags
+ * once they are read.
+ */
 function RevisionPicker({
   name,
   label,
   value,
   placeholder,
+  refs,
 }: {
   name: string;
   label: string;
   value: string;
   placeholder: string;
+  refs: Promise<ProjectRefs | null>;
 }) {
+  const field = { name, label, defaultValue: value, placeholder, className: "md:w-44" };
   return (
-    <label className="flex min-w-0 flex-col gap-1.5">
-      <span className="text-caption text-muted-foreground md:sr-only">{label}</span>
-      <span className="relative block md:w-44">
-        <Input
-          key={value}
-          name={name}
-          defaultValue={value}
-          placeholder={placeholder}
-          list={REFS_LIST}
-          autoComplete="off"
-          autoCapitalize="none"
-          spellCheck={false}
-          className="pe-7 font-mono"
-        />
-        <span
-          aria-hidden
-          className="pointer-events-none absolute inset-y-0 end-2 flex items-center text-caption text-muted-foreground"
-        >
-          ▾
-        </span>
+    <div className="flex min-w-0 flex-col gap-1.5">
+      <span aria-hidden className="text-caption text-muted-foreground md:sr-only">
+        {label}
       </span>
-    </label>
+      <Suspense fallback={<RevsetField key={value} {...field} refs={null} />}>
+        <LoadedRevisionField key={value} {...field} refs={refs} />
+      </Suspense>
+    </div>
   );
 }
 
-async function RefOptions({ refs }: { refs: Promise<ProjectRefs | null> }) {
-  const loaded = await refs;
-  if (!loaded) return null;
-  const options = [
-    ...loaded.tags.map((ref) => ({ name: ref.name, kind: "tag" })),
-    ...loaded.bookmarks.map((ref) => ({ name: ref.name, kind: "bookmark" })),
-  ];
-  return (
-    <datalist id={REFS_LIST}>
-      {options.map(({ name, kind }) => (
-        <option key={`${kind}:${name}`} value={isBareSymbol(name) ? name : JSON.stringify(name)} label={kind} />
-      ))}
-    </datalist>
-  );
+/** A `RevsetField` with the suggestions of `refs` once they are read; none when the read failed. */
+async function LoadedRevisionField({
+  refs,
+  ...field
+}: Omit<ComponentProps<typeof RevsetField>, "refs"> & { refs: Promise<ProjectRefs | null> }) {
+  return <RevsetField {...field} refs={revsetRefs(await refs)} />;
 }
 
 async function LoadedCompare({
@@ -281,7 +260,7 @@ async function LoadedCompare({
       refs,
     ]);
   } catch (error) {
-    return <CompareLayout main={<Problem error={error} />} />;
+    return <CompareLayout main={<Problem message={errorMessage(error)} />} />;
   }
   const tags = new Set(loadedRefs?.tags.map((tag) => tag.name));
   return (
@@ -305,7 +284,7 @@ async function LoadedFiles({ path, pinned }: { path: string; pinned: Pinned }) {
   try {
     diff = await compareRevisions(path, commitRev(pinned.fromId), commitRev(pinned.toId));
   } catch (error) {
-    return <Problem error={error} />;
+    return <Problem message={errorMessage(error)} />;
   }
   return <DiffFiles diff={diff} empty="Both revisions have the same files." />;
 }
@@ -569,7 +548,7 @@ function ChangeRow({ path, change }: { path: string; change: CompareChange }) {
   const title = commit.description.split("\n")[0] || "(no description set)";
   return (
     <li>
-      <a href={commitHref(path, commit.commitId)} className="flex items-center gap-3 px-3.5 py-2.5 hover:bg-secondary/50">
+      <a href={changeHref(path, commit.commitId)} className="flex items-center gap-3 px-3.5 py-2.5 hover:bg-secondary/50">
         <span aria-hidden className="shrink-0 font-mono text-caption text-foreground">
           ◆
         </span>

@@ -34,6 +34,7 @@ pub const PREFIX_THREAD_COMMENT_REVISION: &str = "thread_comment_revision";
 pub const PREFIX_ISSUE_TYPE: &str = "issue_type";
 pub const PREFIX_SERVER_INVITE: &str = "server_invite";
 pub const PREFIX_SIGNING_KEY: &str = "signing_key";
+pub const PREFIX_RELEASE: &str = "release";
 
 /// Errors returned when parsing a TypeID string.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -288,4 +289,9 @@ define_typeid!(
     SigningKeyId,
     PREFIX_SIGNING_KEY,
     "Typed TypeID (`signing_key_...`) for `signing_keys`."
+);
+define_typeid!(
+    ReleaseId,
+    PREFIX_RELEASE,
+    "Typed TypeID (`release_...`) for `releases`."
 );

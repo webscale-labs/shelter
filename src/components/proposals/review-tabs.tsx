@@ -10,6 +10,7 @@ import { proposalRangeThreads, proposalThreads } from "$/proposals/threads";
 import type { DiffThread, DiffThreads } from "$/proposals/threads";
 import type { ProposalReviewProgress } from "$/proposals/reviews";
 import { proposalEvolution, proposalInterdiff } from "$/proposals/rpc";
+import { Problem, errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -56,17 +57,6 @@ type ProposalTabProps = {
   searchParams: { get(name: string): string | null };
   progress: ProposalReviewProgress;
 };
-
-function Problem({ error }: { error: unknown }) {
-  return (
-    <Empty className="border border-dashed border-border bg-card">
-      <EmptyHeader>
-        <EmptyTitle>Nothing to show here</EmptyTitle>
-        <EmptyDescription>{error instanceof Error ? error.message : String(error)}</EmptyDescription>
-      </EmptyHeader>
-    </Empty>
-  );
-}
 
 /** The threads of the proposal, or why they could not be read: the tab shows the failure. */
 function loadThreads(path: string, number: number, revision: number | null = null): Promise<DiffThreads | Error> {
@@ -268,7 +258,7 @@ export async function ProposalFiles({ path, detail, searchParams, progress }: Pr
     : mergedOnly
       ? mergedRange(detail)
       : unmergedRange(detail);
-  if (!range) return <Problem error="The proposal's stack could not be read." />;
+  if (!range) return <Problem message="The proposal's stack could not be read." />;
   const threadsPromise = loadRangeThreads(path, number, range);
 
   let diff: Diff;
@@ -276,7 +266,7 @@ export async function ProposalFiles({ path, detail, searchParams, progress }: Pr
     // The same exact commit IDs are used for the diff and the thread coordinates.
     diff = await compareRevisions(path, commitRev(range.from), commitRev(range.to));
   } catch (error) {
-    return <Problem error={error} />;
+    return <Problem message={errorMessage(error)} />;
   }
 
   const threadResult = await threadsPromise;
@@ -721,7 +711,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
               </div>
 
               {diffError ? (
-                <Problem error={diffError} />
+                <Problem message={errorMessage(diffError)} />
               ) : diff ? (
                 <ReviewDiff
                   key={`${scope}:${toCommit}`}
@@ -870,7 +860,7 @@ export async function ProposalEvolution({ path, detail, searchParams, progress }
   try {
     evolution = await proposalEvolution(path, number);
   } catch (error) {
-    return <Problem error={error} />;
+    return <Problem message={errorMessage(error)} />;
   }
 
   const versions = evolution.revisions.map((revision) => revision.revision.version);
@@ -996,7 +986,7 @@ export async function ProposalEvolution({ path, detail, searchParams, progress }
       />
 
       {interdiffResult instanceof Error ? (
-        <Problem error={interdiffResult} />
+        <Problem message={interdiffResult.message} />
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-3">

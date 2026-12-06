@@ -1,31 +1,17 @@
 import GitMergeIcon from "@hugeicons/core-free-icons/GitMergeIcon";
 import { HugeiconsIcon } from "@hugeicons/react";
-import {
-  browseFiles,
-  type CommitSummary,
-  conflictFile,
-  type EntryKind,
-  type FileView as File,
-  type PathView,
-} from "$/reads";
+import { type CommitSummary, type EntryKind, type FileView as File, type PathView } from "$/reads";
 import { FileIcon, fileIconName } from "@/components/file-icon";
 import type { FileIconName } from "@/components/file-icons.generated";
 import { FileView } from "@/components/file-view";
+import { Age } from "@/components/project-overview";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
-import {
-  Breadcrumb,
-  BreadcrumbItem,
-  BreadcrumbLink,
-  BreadcrumbList,
-  BreadcrumbPage,
-  BreadcrumbSeparator,
-} from "@/components/ui/breadcrumb";
 import { Card } from "@/components/ui/card";
 import { ChangeId } from "@/components/ui/change-id";
-import { type ConflictFile, ConflictView } from "@/components/ui/conflict-view";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
-import { toConflictFile } from "@/lib/conflicts";
-import { commitRev, filesHref, rawHref } from "@/lib/project-route";
+import { codeHref, rawHref } from "@/lib/project-route";
+import { cn } from "@/lib/utils";
 
 /** The icon of each entry kind that isn't a file by its name. A conflict gets the warning glyph. */
 const ENTRY_ICONS: Record<Exclude<EntryKind, "file" | "conflict">, FileIconName> = {
@@ -37,113 +23,64 @@ const ENTRY_ICONS: Record<Exclude<EntryKind, "file" | "conflict">, FileIconName>
 const IMAGE = /\.(png|jpe?g|gif|webp|avif|ico|svg)$/i;
 
 /**
- * The Files section: `/{owner}/{project}/files[/{rev}[/{file…}]]`, a directory's entries or a
- * file of the revision `rev` (the default bookmark when `null`).
+ * The change a page shows: its author, change ID, commit ID, the first line of its description,
+ * and when it was authored. With `href`, the whole row links there (its description is the link,
+ * stretched over the row; the change ID still copies) and ends with "View change →".
  */
-export async function ProjectFiles({ path, rev, file }: { path: string; rev: string | null; file: string }) {
-  let view: PathView;
-  // A conflict of lines (`content`, `add-add`) shows as ConflictView while its regions are
-  // complete; other conflicts keep the materialized text.
-  let conflict: ConflictFile | null = null;
-  try {
-    view = await browseFiles(path, rev, file);
-    if (view.file?.kind === "conflict" && !view.file.tooLarge && !view.file.kindConflict) {
-      const detail = await conflictFile(path, commitRev(view.commit.commitId), view.path);
-      const lines = detail.file.kind === "content" || detail.file.kind === "add-add";
-      if (lines && !detail.file.truncated) {
-        conflict = toConflictFile(detail.file);
-      }
-    }
-  } catch (error) {
-    return (
-      <Empty className="border border-dashed border-border bg-card">
-        <EmptyHeader>
-          <EmptyTitle>Nothing to show here</EmptyTitle>
-          <EmptyDescription>{error instanceof Error ? error.message : String(error)}</EmptyDescription>
-        </EmptyHeader>
-      </Empty>
-    );
-  }
-  return (
-    <div className="flex min-w-0 flex-col gap-3">
-      <FilesBreadcrumb path={path} view={view} />
-      <CommitLine commit={view.commit} />
-      {view.entries ? (
-        <Entries path={path} view={view} />
-      ) : (
-        view.file &&
-        (conflict ? (
-          <ConflictView file={conflict} changeId={view.commit.changeId} />
-        ) : (
-          <FileContent path={path} view={view} file={view.file} />
-        ))
-      )}
-    </div>
-  );
-}
-
-function FilesBreadcrumb({ path, view }: { path: string; view: PathView }) {
-  const parts = view.path === "" ? [] : view.path.split("/");
-  return (
-    <div className="flex min-w-0 flex-wrap items-center gap-2">
-      <Badge tone="neutral" size="sm">
-        <span className="font-mono">{view.rev}</span>
-      </Badge>
-      <Breadcrumb>
-        <BreadcrumbList>
-          <BreadcrumbItem>
-            {parts.length === 0 ? (
-              <BreadcrumbPage className="font-mono">{path}</BreadcrumbPage>
-            ) : (
-              <BreadcrumbLink href={filesHref(path, view.rev)} className="font-mono">
-                {path}
-              </BreadcrumbLink>
-            )}
-          </BreadcrumbItem>
-          {parts.map((part, index) => (
-            <BreadcrumbItem key={index}>
-              <BreadcrumbSeparator />
-              {index === parts.length - 1 ? (
-                <BreadcrumbPage className="font-mono">{part}</BreadcrumbPage>
-              ) : (
-                <BreadcrumbLink href={filesHref(path, view.rev, parts.slice(0, index + 1).join("/"))} className="font-mono">
-                  {part}
-                </BreadcrumbLink>
-              )}
-            </BreadcrumbItem>
-          ))}
-        </BreadcrumbList>
-      </Breadcrumb>
-    </div>
-  );
-}
-
-/** The commit a page shows: its change ID, the first line of its description, author and time. */
-export function CommitLine({ commit }: { commit: CommitSummary }) {
+export function CommitLine({ commit, href }: { commit: CommitSummary; href?: string }) {
   const title = commit.description.split("\n")[0] || "(no description set)";
+  const author = commit.author.name || commit.author.email;
   return (
-    <Card size="sm" className="flex-row items-center gap-3 px-3 py-2 text-caption">
-      <ChangeId id={commit.changeId} prefixLength={commit.changePrefixLen} className="shrink-0" />
-      <span className="shrink-0 font-mono text-muted-foreground">
+    <Card
+      size="sm"
+      className={cn(
+        "relative flex-row items-center gap-3 px-3 py-2 text-caption",
+        href && "group/commit focus-ring outline-transparent hover:bg-secondary/50 has-[a:focus-visible]:outline-ring",
+      )}
+    >
+      <Avatar size="sm" className="max-sm:hidden">
+        <AvatarFallback>{author.slice(0, 1)}</AvatarFallback>
+      </Avatar>
+      <span className="shrink-0 font-bold text-foreground max-sm:hidden">{author}</span>
+      <ChangeId id={commit.changeId} prefixLength={commit.changePrefixLen} className="relative z-10 shrink-0" />
+      <span className="shrink-0 font-mono text-muted-foreground max-md:hidden">
         {commit.commitId.slice(0, Math.max(8, commit.commitPrefixLen))}
       </span>
-      <span title={commit.description} className="min-w-0 flex-1 truncate text-foreground">
-        {title}
-      </span>
+      {href ? (
+        <a
+          href={href}
+          title={commit.description}
+          className="min-w-0 flex-1 truncate text-foreground outline-none after:absolute after:inset-0 after:rounded-[inherit]"
+        >
+          {title}
+        </a>
+      ) : (
+        <span title={commit.description} className="min-w-0 flex-1 truncate text-foreground">
+          {title}
+        </span>
+      )}
       {commit.conflicted && (
         <Badge tone="warning" size="sm">
           Conflicted
         </Badge>
       )}
-      <span className="shrink-0 text-muted-foreground">{commit.author.name || commit.author.email}</span>
-      <time dateTime={commit.author.timestamp} className="shrink-0 text-muted-foreground" suppressHydrationWarning>
-        {new Date(commit.author.timestamp).toLocaleString()}
-      </time>
+      <span className="shrink-0 text-muted-foreground">
+        <Age timestamp={commit.author.timestamp} />
+      </span>
+      {href && (
+        <span aria-hidden className="shrink-0 text-accent group-hover/commit:text-accent-hover">
+          View change →
+        </span>
+      )}
     </Card>
   );
 }
 
-function Entries({ path, view }: { path: string; view: PathView }) {
+/**
+ * The entries of the directory `view`, each a link to its path at the same revision with the
+ * query `search` (the Changes rail's), when there is one.
+ */
+export function Entries({ path, view, search }: { path: string; view: PathView; search?: { toString(): string } }) {
   const entries = view.entries ?? [];
   if (entries.length === 0) {
     return (
@@ -162,7 +99,7 @@ function Entries({ path, view }: { path: string; view: PathView }) {
         {entries.map((entry) => (
           <li key={entry.name}>
             <a
-              href={filesHref(path, view.rev, base + entry.name)}
+              href={codeHref(path, view.rev, base + entry.name, search)}
               className="flex items-center gap-2 px-3 py-2 text-label text-foreground hover:bg-secondary/50"
             >
               {entry.kind === "conflict" ? (
@@ -192,7 +129,7 @@ function Entries({ path, view }: { path: string; view: PathView }) {
   );
 }
 
-function FileContent({ path, view, file }: { path: string; view: PathView; file: File }) {
+export function FileContent({ path, view, file }: { path: string; view: PathView; file: File }) {
   const raw = rawHref(path, view.commit.commitId, view.path);
   const name = view.path.split("/").at(-1) ?? view.path;
   return (

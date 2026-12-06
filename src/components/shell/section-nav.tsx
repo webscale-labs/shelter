@@ -21,9 +21,13 @@ type Box = { left: number; top: number; width: number; height: number };
  * order and `aria-current` marks the page that has loaded.
  *
  * The pill slides like the segmented Tabs indicator. A click moves it at once and starts client
- * navigation. When the navigation commits, `active` takes over; when a later one cancels it, the
- * pill slides back. The pending pick is plain state, not `useOptimistic`: an action transition
- * held open until the commit would entangle with the transition that commits the new page, and
+ * navigation. When the navigation commits, `active` takes over; when something else cancels it,
+ * such as the back button or the palette, the pill slides back. Only the latest click's
+ * navigation clears the pick: a second click cancels the first navigation, and that cancel must
+ * not pull the pill back to the old page while the second one loads. A repeated click on the
+ * pending link starts nothing, so the request in flight is not restarted. The pending pick is
+ * plain state, not `useOptimistic`: an action transition held open until the commit would
+ * entangle with the transition that commits the new page, and
  * neither would finish. The nav must stay mounted across the pages it links, so it lives in a
  * layout. Until the first measurement the active link draws its own pill, so the server output
  * already shows it.
@@ -121,8 +125,10 @@ export function SectionNav({
       return;
     }
     event.preventDefault();
-    setPending({ from: active, id: item.id });
-    void navigate(item.href).then(() => setPending(null));
+    if (item.id === shown) return;
+    const pick = { from: active, id: item.id };
+    setPending(pick);
+    void navigate(item.href).then(() => setPending((current) => (current === pick ? null : current)));
   }
 
   return (

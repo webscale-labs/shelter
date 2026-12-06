@@ -405,6 +405,33 @@ impl FromTreatRequest<AppState> for ProtocolCaller {
     }
 }
 
+/// The caller of a REST read (`GET /api/v1/...`): an [`ApiCaller`] (a browser session or a bearer
+/// token), or an API token as the HTTP Basic password, which `curl --netrc` and Nix's
+/// `netrc-file` send, so tools without bearer tokens can download release archives. A wrong,
+/// ended, or revoked Basic token fails with status 401, as for [`ProtocolCaller`].
+#[derive(Clone)]
+pub struct ReadCaller(pub user::Model);
+
+impl Guard for ReadCaller {}
+
+impl FromTreatRequest<AppState> for ReadCaller {
+    type Rejection = treat::Error;
+
+    const RUN: Run<Self> = Run::per_request();
+
+    async fn from_treat_request(context: &RequestContext, state: &AppState) -> treat::Result<Self> {
+        if let Some(ProtocolCredential::Basic(token)) = protocol_credential(context.headers()) {
+            return token_user(state, &token)
+                .await?
+                .map(Self)
+                .ok_or_else(unauthorized);
+        }
+        ApiCaller::from_treat_request(context, state)
+            .await
+            .map(|caller| Self(caller.0.into_user()))
+    }
+}
+
 /// The failure of a protocol or Git Smart HTTP request without valid credentials.
 pub fn unauthorized() -> treat::Error {
     treat::Error::public(

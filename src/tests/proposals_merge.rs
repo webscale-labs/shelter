@@ -60,12 +60,12 @@ fn tree_objects(files: &[(&str, &str)]) -> (Vec<(ObjectKind, Bytes, Vec<u8>)>, B
 }
 
 /// Raw Git objects of one pack.
-struct Objects {
+pub(super) struct Objects {
     writer: PackWriter,
 }
 
 impl Objects {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             writer: PackWriter::new(),
         }
@@ -77,7 +77,7 @@ impl Objects {
 
     /// A commit by alice with the change ID `[seed; 16]`, the tree of `files`, and
     /// `description`.
-    fn commit(
+    pub(super) fn commit(
         &mut self,
         seed: u8,
         parents: &[&Bytes],
@@ -114,7 +114,7 @@ fn change(seed: u8) -> String {
     ChangeId::new(vec![seed; 16]).reverse_hex()
 }
 
-fn update(name: &str, expected: Option<&Bytes>, new: Option<&Bytes>) -> pb::RefUpdate {
+pub(super) fn update(name: &str, expected: Option<&Bytes>, new: Option<&Bytes>) -> pb::RefUpdate {
     pb::RefUpdate {
         name: name.into(),
         expected: expected.map(|id| pb::RefTarget::normal(id.clone())),
@@ -127,11 +127,11 @@ fn code(body: &Value) -> &str {
     body["code"].as_str().unwrap()
 }
 
-fn hex_of(id: &Bytes) -> String {
+pub(super) fn hex_of(id: &Bytes) -> String {
     hex::encode(id)
 }
 
-async fn body_bytes(response: Response) -> Bytes {
+pub(super) async fn body_bytes(response: Response) -> Bytes {
     http_body_util::BodyExt::collect(response.into_body())
         .await
         .unwrap()
@@ -166,22 +166,22 @@ struct CommitFacts {
     conflicted: bool,
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     _store: TestStore,
-    state: AppState,
+    pub(super) state: AppState,
     app: Router,
     path: &'static str,
-    alice: user::Model,
+    pub(super) alice: user::Model,
     /// An accepted maintainer: his approvals count.
     bob: user::Model,
     /// Signed in, without a role: her approvals are shown but do not count.
-    carol: user::Model,
+    pub(super) carol: user::Model,
     /// A server admin.
     dave: user::Model,
 }
 
 impl Fixture {
-    async fn new(path: &'static str) -> Self {
+    pub(super) async fn new(path: &'static str) -> Self {
         let store = TestStore::new().await;
         let state = store.state(Limits::default()).await;
         let app = super::router(state.clone());
@@ -242,7 +242,7 @@ impl Fixture {
     }
 
     /// Pushes `objects` and bookmark updates as alice; the push must be accepted.
-    async fn push_bookmarks(&self, objects: Objects, bookmarks: Vec<pb::RefUpdate>) {
+    pub(super) async fn push_bookmarks(&self, objects: Objects, bookmarks: Vec<pb::RefUpdate>) {
         let request = pb::PushRequest {
             pack: objects.finish(),
             bookmarks,
@@ -280,7 +280,7 @@ impl Fixture {
         project.current_view()
     }
 
-    async fn target(&self, kind: pb::RefKind, name: &str) -> Option<Bytes> {
+    pub(super) async fn target(&self, kind: pb::RefKind, name: &str) -> Option<Bytes> {
         let project = self.project().await;
         project.refresh().await.unwrap();
         rows::view_target(&Self::view(&project), kind, name)

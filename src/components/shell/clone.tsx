@@ -9,16 +9,23 @@ import { projectHref } from "@/lib/project-route";
 const subscribeNever = () => () => {};
 
 /**
- * The URL of the project at `path` on this server, which `shl clone` and `git clone` take. The
- * server renders no host, so it is `null` until the page runs in the browser; the menus that show
- * it open only there.
+ * This server's origin, such as `https://shelter.example`. The server renders no host, so it is
+ * `null` until the page runs in the browser.
  */
-export function useProjectAddress(path: string): string | null {
-  const origin = React.useSyncExternalStore(
+export function useOrigin(): string | null {
+  return React.useSyncExternalStore(
     subscribeNever,
     () => location.origin,
     () => null,
   );
+}
+
+/**
+ * The URL of the project at `path` on this server, which `shl clone` and `git clone` take; `null`
+ * until the page runs in the browser, so the menus that show it open only there.
+ */
+export function useProjectAddress(path: string): string | null {
+  const origin = useOrigin();
   return origin === null ? null : `${origin}${projectHref(path)}`;
 }
 

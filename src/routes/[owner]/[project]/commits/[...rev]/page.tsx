@@ -1,15 +1,9 @@
-import { CommitDiff } from "@/components/project-commits";
-import { SearchArea } from "@/components/shell/command-palette";
-import { projectPath } from "@/lib/project-route";
+import { projectHref, projectPath, withSearch } from "@/lib/project-route";
 
 import type { PageProps } from "./$types";
 
-/** One commit and its changes against its parents. A revision may span segments, like `feature/x`. */
-export default function CommitPage({ request }: PageProps) {
-  return (
-    <>
-      <SearchArea />
-      <CommitDiff path={projectPath(request.params)} rev={request.params.rev.join("/")} />
-    </>
-  );
+/** The former page of one commit, now `/changes/{rev}`: a temporary redirect that keeps the query. */
+export default function CommitPage({ request, response }: PageProps) {
+  const href = projectHref(projectPath(request.params), "/changes/[...rev]", { rev: request.params.rev });
+  return response.redirectLocal(withSearch(href, request.searchParams));
 }

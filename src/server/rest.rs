@@ -30,9 +30,14 @@
 //! | `proposals/{n}/timeline` | [`ProposalTimelineItem`](crate::server::proposals::reviews::ProposalTimelineItem)s: comments, reviews, events, and revisions, oldest first |
 //! | `proposals/{n}/evolution` | [`ProposalEvolution`](crate::server::proposals::evolution::ProposalEvolution): each change across the revisions |
 //! | `proposals/{n}/interdiff?from=V&to=V&hide_rebase_only=true` | [`ProposalInterdiff`](crate::server::proposals::evolution::ProposalInterdiff) (`to` defaults to the latest revision, `from` to the one before; `revision_not_found`, 404) |
+//! | `releases` | [`ReleaseList`](crate::server::releases::ReleaseList): published releases newest first, and drafts for a maintainer |
+//! | `releases/{tag}` | [`ReleaseView`](crate::server::releases::ReleaseView) (`release_not_found`, 404) |
+//! | `releases/{tag}/{file}` | the bytes of a published release's file (its source archive) |
 //!
 //! Every request needs a caller ([`ApiCaller`](crate::server::auth::ApiCaller): a browser
-//! session or a bearer token), who is also the viewer of a proposal's merge gates.
+//! session or a bearer token; reads also take an API token as the HTTP Basic password,
+//! [`ReadCaller`](crate::server::auth::ReadCaller), for `netrc`), who is also the viewer of a
+//! proposal's merge gates.
 //!
 //! Writes (`POST`, `PATCH`, `PUT`, `DELETE`) route like the reads. A `POST`, `PATCH`, or `PUT`
 //! body is JSON of at most [`MAX_JSON_BODY`] bytes (`413 too_large`, else `400 bad_json`); an
@@ -75,6 +80,15 @@
 //! `bookmark_in_use`, or `stale_state` (also when the head is no longer `head_commit_id`)
 //! ([`merge`](crate::server::proposals::merge)).
 //!
+//! Release writes ([`releases`](crate::server::releases)) need a maintainer (`403 forbidden`)
+//! and answer with a [`ReleaseView`](crate::server::releases::ReleaseView):
+//!
+//! | Write | Body | Effect |
+//! | --- | --- | --- |
+//! | `POST releases` | [`ReleaseBody`](crate::server::releases::ReleaseBody) | saves a draft, or publishes with `publish` (`201`) |
+//! | `PATCH releases/{tag}` | [`ReleasePatch`](crate::server::releases::ReleasePatch) | edits a draft, and publishes it with `publish` |
+//! | `DELETE releases/{tag}` | — | deletes a draft (`204`) |
+//!
 //! Other writes answer `404 not_found`.
 //!
 //! Every error is a JSON body `{"code": "...", "message": "..."}` with its status, plus
@@ -116,6 +130,8 @@ use crate::server::proposals::service::ProposalPatch;
 use crate::server::proposals::service::{ProposalFilter, ProposalSort};
 use crate::server::proposals::threads;
 use crate::server::reads;
+use crate::server::releases;
+use crate::server::releases::{ReleaseBody, ReleasePatch};
 use crate::server::repo::files;
 
 /// Largest JSON body of a REST write.
@@ -225,6 +241,13 @@ async fn resource(
             let (from, to) = (version("from")?, version("to")?);
             let interdiff = evolution::interdiff(state, &path, number, from, to, hide).await?;
             Ok(json(&interdiff))
+        }
+        [name] if name == "releases" => Ok(json(&releases::list(state, caller, &path).await?)),
+        [name, tag] if name == "releases" => {
+            Ok(json(&releases::detail(state, caller, &path, tag).await?))
+        }
+        [name, tag, file] if name == "releases" => {
+            releases::download(state, &path, tag, file).await
         }
         [name] if name == "refs" => Ok(json(&reads::refs(state, &path).await?)),
         [name] if name == "log" => {
@@ -375,6 +398,21 @@ async fn write(
         "REST write"
     );
     match (&method, resource) {
+        (&Method::POST, [name]) if name == "releases" => {
+            let body: ReleaseBody = from_json(value)?;
+            let view = releases::create(state, caller, &path, body).await?;
+            Ok((StatusCode::CREATED, Json(view)).into_response())
+        }
+        (&Method::PATCH, [name, tag]) if name == "releases" => {
+            let patch: ReleasePatch = from_json(value)?;
+            Ok(json(
+                &releases::update(state, caller, &path, tag, patch).await?,
+            ))
+        }
+        (&Method::DELETE, [name, tag]) if name == "releases" => {
+            releases::delete(state, caller, &path, tag).await?;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
         (&Method::POST, [name]) if name == "proposals" => {
             let input: CreateProposal = from_json(value)?;
             let detail = service::create(state, caller, &path, input).await?;

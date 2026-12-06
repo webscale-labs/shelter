@@ -32,9 +32,6 @@ const robotoMono = fontsource("@fontsource-variable/roboto-mono", {
   variable: "--shelter-font-roboto-mono",
 });
 
-// Treat returns the selected Latin faces in Fontsource's weight order (400, then 700).
-const bodyFontPreload = { ...inika, preload: inika.preload.slice(0, 1) };
-
 const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem("dogwoman-theme");document.documentElement.dataset.theme=t==="light"||t==="dark"?t:matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}catch(e){}})();`;
 
 /** The site section of each route of the site shell that has one. */
@@ -64,10 +61,13 @@ export default async function Layout({ request, children }: LayoutProps) {
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <title>Shelter</title>
-        {/* The display font sets the light project and site name, whose fallback face runs about
-            3.5% narrower; from `xl` the name's grid column sizes to it, so a late swap would push
-            the section nav. */}
-        <FontPreload fonts={[bodyFontPreload, robotoSlab]} />
+        {/* Both Latin faces of the body font: the fallback face matches weight 400 alone, so bold
+            text above the fold, such as the Repository State labels of the overview, would widen
+            when weight 700 arrives. The display font sets the light project and site name, whose
+            fallback face runs about 3.5% narrower; from `xl` the name's grid column sizes to it, so
+            a late swap would push the section nav. Roboto Mono's fallback, Courier New, has its
+            advance width. */}
+        <FontPreload fonts={[inika, robotoSlab]} />
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body className="min-h-dvh">

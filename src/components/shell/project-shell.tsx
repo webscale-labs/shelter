@@ -60,8 +60,7 @@ export function ProjectShell({
         count: project.openIssues,
         countLabel: "open issues",
       },
-      { id: "files", label: "Files", href: projectHref(path, "/files") },
-      { id: "commits", label: "Commits", href: projectHref(path, "/commits") },
+      { id: "code", label: "Code", href: projectHref(path, "/code") },
       {
         id: "proposals",
         label: "Proposals",
@@ -73,7 +72,9 @@ export function ProjectShell({
     ],
     [path, project.openIssues, project.openProposals],
   );
-  const active = navItems.some((item) => item.id === section) ? section : null;
+  // A change's page belongs to the Code section, whose rail and change rows link to it.
+  const current = section === "changes" ? "code" : section;
+  const active = navItems.some((item) => item.id === current) ? current : null;
 
   const paletteGroups = React.useMemo<PaletteGroup[]>(
     () => [

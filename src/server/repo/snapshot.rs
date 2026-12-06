@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -26,17 +27,20 @@ use jj_lib::backend::ChangeId;
 use jj_lib::backend::CommitId;
 use jj_lib::backend::Signature;
 use jj_lib::fileset::FilesetAliasesMap;
+use jj_lib::fileset::FilesetExpression;
 use jj_lib::id_prefix::IdPrefixContext;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RefTarget;
 use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
+use jj_lib::repo_path::RepoPath;
 use jj_lib::revset;
 use jj_lib::revset::ResolvedRevsetExpression;
 use jj_lib::revset::RevsetAliasesMap;
 use jj_lib::revset::RevsetDiagnostics;
 use jj_lib::revset::RevsetEvaluationError;
 use jj_lib::revset::RevsetExtensions;
+use jj_lib::revset::RevsetFilterPredicate;
 use jj_lib::revset::RevsetParseContext;
 use jj_lib::revset::RevsetResolutionError;
 use jj_lib::revset::SymbolResolver;
@@ -233,6 +237,19 @@ pub struct Page<T> {
     pub more: bool,
 }
 
+/// Most commits of a log's revset that [`Snapshot::log`] counts.
+pub const MAX_LOG_COUNT: usize = 10_000;
+
+/// A page of a log ([`Snapshot::log`]) and the size of its revset.
+#[derive(Clone, Debug)]
+pub struct LogRead {
+    pub page: Page<CommitInfo>,
+    /// The commits of the revset, skipped and paged ones included; `None` when counting them
+    /// would go past [`MAX_LOG_COUNT`] or a quarter of the revset timeout, in the same traversal
+    /// that reads the page. Never an estimate.
+    pub count: Option<usize>,
+}
+
 /// A commit with the shortest unique prefixes of its IDs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitInfo {
@@ -359,30 +376,78 @@ impl Snapshot {
         offset: usize,
         limit: usize,
     ) -> Result<Page<CommitInfo>, ResolveError> {
+        Ok(self
+            .read_log(revset, None, offset, limit, false)
+            .await?
+            .page)
+    }
+
+    /// A page of `revset` as [`Snapshot::evaluate`] reads it, with the size of the revset when
+    /// it is cheap to count ([`LogRead::count`]). With a `file`, the revset is narrowed to the
+    /// commits that change that path or a path below it, as `jj log -r REVSET PATH` does; the
+    /// filter is built from the repository path itself, so it needs no workspace (see the
+    /// module documentation of [`crate::server::reads`]). The root path narrows nothing.
+    pub async fn log(
+        &self,
+        revset: &str,
+        file: Option<&RepoPath>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<LogRead, ResolveError> {
+        self.read_log(revset, file, offset, limit, true).await
+    }
+
+    /// One traversal of the revset for both: the page, then, when `count`, the rest of the
+    /// revset's commit IDs (no commit is read) up to [`MAX_LOG_COUNT`] or a quarter of the
+    /// revset timeout, whichever comes first.
+    async fn read_log(
+        &self,
+        revset: &str,
+        file: Option<&RepoPath>,
+        offset: usize,
+        limit: usize,
+        count: bool,
+    ) -> Result<LogRead, ResolveError> {
         let limit = limit.min(self.project.limits().revset_page_rows);
         let project = self.project.clone();
         let repo = self.repo.clone();
         let revset = revset.to_owned();
+        let file = file.map(RepoPath::to_owned);
+        let count_budget = self.timeout() / 4;
         job::run(&self.project, Some(self.timeout()), move || {
-            let evaluated = parse(&repo, &revset)?.evaluate(repo.repo.as_ref())?;
+            let started = Instant::now();
+            let mut expression = parse(&repo, &revset)?;
+            if let Some(file) = file {
+                expression = expression.filtered(RevsetFilterPredicate::File(
+                    FilesetExpression::prefix_path(file),
+                ));
+            }
+            let evaluated = expression.evaluate(repo.repo.as_ref())?;
             futures::executor::block_on(async {
                 let mut stream = evaluated.stream();
-                let mut skipped = 0;
+                let mut seen = 0;
                 let mut ids = Vec::new();
                 let mut more = false;
-                while let Some(id) = stream.next().await {
+                let exhausted = loop {
+                    let Some(id) = stream.next().await else {
+                        break true;
+                    };
                     job::check().map_err(|_| ResolveError::Timeout)?;
                     let id = id?;
-                    if skipped < offset {
-                        skipped += 1;
+                    seen += 1;
+                    if seen <= offset {
                         continue;
                     }
-                    if ids.len() == limit {
-                        more = true;
-                        break;
+                    if ids.len() < limit {
+                        ids.push(id);
+                        continue;
                     }
-                    ids.push(id);
-                }
+                    more = true;
+                    if !count || seen > MAX_LOG_COUNT || started.elapsed() >= count_budget {
+                        break false;
+                    }
+                };
+                drop(stream);
                 let raw: Vec<Bytes> = ids
                     .iter()
                     .map(|id| Bytes::copy_from_slice(id.as_bytes()))
@@ -392,7 +457,34 @@ impl Snapshot {
                 for id in &ids {
                     items.push(commit_info(&repo, id).await?);
                 }
-                Ok(Page { items, more })
+                Ok(LogRead {
+                    page: Page { items, more },
+                    count: (count && exhausted).then_some(seen),
+                })
+            })
+        })
+        .await
+    }
+
+    /// The number of commits of `revset`, counting no further than `max`: `(max, true)` when it
+    /// has more. No commit is read.
+    pub async fn count(&self, revset: &str, max: usize) -> Result<(usize, bool), ResolveError> {
+        let repo = self.repo.clone();
+        let revset = revset.to_owned();
+        job::run(&self.project, Some(self.timeout()), move || {
+            let evaluated = parse(&repo, &revset)?.evaluate(repo.repo.as_ref())?;
+            futures::executor::block_on(async {
+                let mut stream = evaluated.stream();
+                let mut count = 0;
+                while let Some(id) = stream.next().await {
+                    job::check().map_err(|_| ResolveError::Timeout)?;
+                    id?;
+                    if count == max {
+                        return Ok((max, true));
+                    }
+                    count += 1;
+                }
+                Ok((count, false))
             })
         })
         .await

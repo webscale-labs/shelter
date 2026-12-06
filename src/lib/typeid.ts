@@ -28,6 +28,7 @@ export const TYPEID_PREFIX = {
   issueType: "issue_type",
   serverInvite: "server_invite",
   signingKey: "signing_key",
+  release: "release",
 } as const;
 
 const DECODE_TABLE = new Map<string, number>(

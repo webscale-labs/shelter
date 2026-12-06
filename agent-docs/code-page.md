@@ -1,0 +1,67 @@
+# Code page
+
+The Code section replaced the Files and Commits sections. Design: Figma page `306:7310`, section `306:10960`, frames `445:3604` (directory + rail), `445:3803` (file, Symbols), `454:3378` (file, History). The frames still say "Files" and show a `Browse files at <rev>` button where the page has its change row; the page is what this document describes, not the frames' labels.
+
+## URLs
+
+| URL | Page |
+| --- | --- |
+| `/{owner}/{project}/code[?revset=&offset=]` | the root directory of `trunk()` |
+| `/{owner}/{project}/code/{rev}[/{path…}][?revset=&offset=&tab=history]` | a directory or a file of `rev` |
+| `/{owner}/{project}/changes/{rev…}` | one change and its diff (the former `commits/{rev}`); `rev` may span segments (`feature/x`) |
+
+Nav: one item, **Code** (section id `code`); it is also active on `/changes/…`, whose section is `changes`. The palette's "Go to" follows the nav.
+
+Route helpers (`src/lib/project-route.ts`): `codeHref(path, rev, file?, search?)`, `changeHref(path, commitId)` (pinned with `commit_id(…)`), `withSearch(url, search)`.
+
+### Redirects
+
+The old URLs answer with `response.redirectLocal` (temporary), the query kept:
+
+| From | To |
+| --- | --- |
+| `/files` | `/code` |
+| `/files/{rev}[/{path…}]` | `/code/{rev}[/{path…}]` |
+| `/commits` | `/code` (the log is the rail now; `revset` and `offset` mean the same there) |
+| `/commits/{rev…}` | `/changes/{rev…}` |
+
+## Layout and contract (`src/components/project-code.tsx`)
+
+The breadcrumb (project name, then the path) is the whole location bar; it never shows or picks a revision. Below it, a main column and a 300px column beside it (stacked below `lg`).
+
+- **Main column**: the change row (`CommitLine`: author, change ID, commit ID, description, age) of the revision the page reads, ending with `View change →` to `/changes/{rev}`, the one way from the tree to the diff. Then the directory's entries (`Entries`) or the file (`FileContent`, or `ConflictView` for a conflict of lines).
+- **Beside a directory: the Changes rail.** Header `Changes` and `LogPage.count` (no number when the count is `null`). The line field, the selected change when it is off the line, a page of `project_log(line, offset, 20)`, a pager (`← Newer`, `Older →`), and `Browse files at {change}`.
+- **Beside a file: the sidebar**, one card with segmented tabs `Symbols | History`. Symbols is first and the default (`?tab=history` opens History; a newly opened file starts on the tab its URL names). Symbols: `file_symbols` of the page's commit, grouped Modules, Types, Implementations, Functions, Constants, each in file order; a symbol links to `#L{line}`, which `FileView` selects and scrolls to. History: the same field, off-line row, rows, and pager as the rail over `file_log(line, path, offset, 20)`: the changes of the line that touch the file. The card's one footer action is `Browse files at {change}`.
+
+**Entry icons**: Catppuccin's file icons, through `FileIcon`; see [file-icons.md](file-icons.md).
+
+The rail lists one **line**: the history of a revision, newest first. By default it is `::trunk()`, so its top row is the default bookmark's change, the one `/code` reads. The rail is the only revision control:
+
+- A row's description selects its revision: `/code/commit_id(<id>)/{same path}` with the rail's query kept, so the line and its page stay. The selected row is tinted (`bg-accent-subtle`, its change ID in `text-accent`); each row also has `View change →`.
+- The line field (`RevsetField`, `src/components/revset-field.tsx`) is a combobox over `?revset=`: it shows the line, never the selected change. It suggests the project's bookmarks (the default one first) and tags; picking one lists its history (`::fix-x`; the default bookmark is `::trunk()`) and submits. Any revset typed into it is listed as it is when Enter submits it. `?revset=::trunk()` is the default and stays out of the links. A range (`a..b`) also offers `Compare a → b`.
+- When the selected change is not on the line (a link from a proposal, a side bookmark), the rail pins it above the list, tinted, with "Not on {line} · Show its history", which switches the line to `::{change}`. The check is one `project_log` of `commit_id(…) & (line)`.
+- `Browse files at {change}` opens the root directory at the selected change, pinned by commit ID, keeping the rail's query.
+- Links into other paths (entries, breadcrumb) keep `revset` and `offset` and drop `tab`.
+
+The Compare page's From and To fields are the same `RevsetField`, without `line`: a picked ref is written as it is, and nothing submits until Compare.
+
+## States
+
+Each renders in place, the rest of the page still there:
+
+| Case | Shows |
+| --- | --- |
+| Revision or path not found, bad `rev` | `Problem` with the read's message in the main column; the rail beside it (no selected row, no `Browse files at`), so another revision can be picked for the same path |
+| Revset parse error, timeout | `Problem` inside the rail or History; the field keeps the text |
+| Empty revset or page | "The revset X has no changes" / "No change of X touches {path}" |
+| No outline | a note by `FileSymbols.unavailable` (unsupported language, binary, too large, conflicted, link or submodule); a failed `file_symbols` read says so |
+| Empty directory | `Entries`' empty state |
+| A render that fails anyway | `src/routes/root-error.tsx`: the status, the message, and the error digest of the server's log record |
+
+Server components pass a failed read on as its message (`Problem`, `errorMessage`, `settle`, and `Failed` in `src/components/problem.tsx`), never as the error: in a development build React serializes a server component's props, and a Treat call's error among them broke the Flight stream (`chunk.reason.enqueueModel is not a function`) on a page whose read failed. The Code, change, Compare, Releases, Overview (flake summary), and proposal review pages follow it.
+
+## Not here
+
+No Download card, no per-revision archive or `Source` control; the header's `Downloads` button goes to Releases. Entries show no last change per path (the frames do): nothing reads it yet.
+
+Backend: [project-reads.md](project-reads.md), section "File logs, log counts, and symbols".

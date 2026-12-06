@@ -19,7 +19,8 @@ shelter_operations   (project_id, seq) → StoredOperation, inserted once
 shelter_pins         (project_id, commit_id): the commits pinned for proposal history
 shelter_packs        the pack files of a project, and when each may be released
 shelter_clones       cached full-clone responses and the view each one answers
-Assets               pack files and clone snapshots, one namespace per project
+shelter_archives     (project_id, archive_id): the source archives of releases
+Assets               pack files, clone snapshots, and release archives, one namespace per project
 ```
 
 * Storage is keyed by the project's 16-byte random `project_id`, not by its
