@@ -14,7 +14,7 @@ use crate::server::auth::SignedIn;
 use crate::server::entities::{label, project, user};
 use crate::server::enums::ProjectRole;
 use crate::server::error::ApiError;
-use crate::server::projects::{self, can_maintain_project};
+use crate::server::projects::{self, can_maintain};
 use crate::server::settings_deletion::{change_deletion, deletion_due};
 use crate::server::settings_issue_types::{self, SettingsIssueType};
 use crate::server::storage::{ProjectId, ProjectPath};
@@ -71,7 +71,7 @@ async fn authorized_project(
     else {
         return Ok(None);
     };
-    if !can_maintain_project(&state.db, viewer, &project).await? {
+    if !can_maintain(&state.db, &project.id, viewer).await? {
         return Ok(None);
     }
     Ok(Some(project))
