@@ -171,6 +171,10 @@ flowchart LR
 
 Routes: `/{path}/-/proposals`, `/{path}/-/proposals/new?bookmark=<name>`, and `/{path}/-/proposals/{scoped_id}`.
 
+The project UI uses the existing proposal, merge, and review APIs. The Checks tab shows the actual
+configuration and group boundary; the runner, logs, re-runs, and reviewer assignments shown in the
+prototype are not available. The Reviewers card shows submitted reviews.
+
 Figma reference (`Toddframes`, page `306:7310`):
 - **Proposals page** (`306:9074`): `Proposals page` (`306:9077`), `Propose a bookmark` (`306:9196`).
 - **Proposal page** (`306:9284`): single-group default screens 1–10 (`306:9287` Conversation, `306:9448` Files, `306:9786` Changes, `306:10002` Evolution, `306:10272` Checks, `306:10934` Review popover, `306:10472` Merged, `306:10628` Merge dialog, `306:10663` Conflict, `306:10773` Contributor view) and multi-group / anonymous `pr-41` prototype screens 11–16 (`412:3161` Merge groups Conversation, `413:3198` Changes, `413:3492` Files, `413:3896` Checks, `412:3389` Review popover, `412:3420` Partial merge dialog).

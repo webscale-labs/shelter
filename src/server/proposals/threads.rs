@@ -247,6 +247,19 @@ pub struct DiffThreads {
     pub files: Vec<FileThreads>,
 }
 
+/// The line of a positioned thread in a tree-to-tree diff, in that side's coordinates.
+#[treat::schema(rename_all = "snake_case")]
+pub struct RangeThreadLine {
+    pub thread_id: String,
+    pub line: i64,
+}
+
+#[treat::schema(rename_all = "snake_case")]
+pub struct RangeThreads {
+    pub data: DiffThreads,
+    pub lines: Vec<RangeThreadLine>,
+}
+
 /// The result of deleting a comment.
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -957,6 +970,19 @@ pub async fn list(
     number: i32,
     revision: Option<i64>,
 ) -> ApiResult<DiffThreads> {
+    Ok(list_positioned(state, caller, path, number, revision, None)
+        .await?
+        .data)
+}
+
+async fn list_positioned(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+    revision: Option<i64>,
+    range: Option<(&CommitId, &CommitId)>,
+) -> ApiResult<RangeThreads> {
     let ctx = context(state, path, number).await?;
     let revisions = revisions(state, &ctx.row).await?;
     let at = match revision {
@@ -975,15 +1001,22 @@ pub async fn list(
         None => revisions.last().map(|revision| revision.version),
     };
     let Some(at) = at else {
-        return Ok(DiffThreads {
-            revision: None,
-            threads: Vec::new(),
-            files: Vec::new(),
+        return Ok(RangeThreads {
+            data: DiffThreads {
+                revision: None,
+                threads: Vec::new(),
+                files: Vec::new(),
+            },
+            lines: Vec::new(),
         });
     };
     let loaded = load(state, &ctx.row, None, caller).await?;
     let mut positioner = Positioner::new(state, &ctx.snapshot, &ctx.row, revisions).await?;
     let threads = render(state, &mut positioner, loaded, at).await?;
+    let lines = match range {
+        Some((base, head)) => project_range_lines(&mut positioner, &threads, base, head).await?,
+        None => Vec::new(),
+    };
     let mut files: BTreeMap<&str, FileThreads> = BTreeMap::new();
     for thread in &threads {
         let file = files
@@ -997,11 +1030,80 @@ pub async fn list(
         file.unresolved += i64::from(!thread.resolved);
     }
     let files = files.into_values().collect();
-    Ok(DiffThreads {
-        revision: Some(i64::from(at)),
-        threads,
-        files,
+    Ok(RangeThreads {
+        data: DiffThreads {
+            revision: Some(i64::from(at)),
+            threads,
+            files,
+        },
+        lines,
     })
+}
+
+/// Converts each anchor commit's coordinates to the displayed range. A changed/removed line
+/// stays available as a file-level thread, rather than appearing on an unrelated line.
+async fn project_range_lines(
+    positioner: &mut Positioner<'_>,
+    threads: &[DiffThread],
+    base: &CommitId,
+    head: &CommitId,
+) -> ApiResult<Vec<RangeThreadLine>> {
+    let queries: Vec<_> = threads
+        .iter()
+        .filter_map(|thread| {
+            let current = thread.position.as_ref()?;
+            let path = RepoPathBuf::from_internal_string(&thread.file_path).ok()?;
+            let target = if thread.side == DiffSide::Old {
+                base
+            } else {
+                head
+            };
+            Some((
+                thread,
+                LineQuery {
+                    from: TextRead {
+                        commit: CommitId::try_from_hex(&current.commit_id)?,
+                        side: thread.side,
+                        path: path.clone(),
+                    },
+                    to: TextRead {
+                        commit: target.clone(),
+                        side: DiffSide::New,
+                        path,
+                    },
+                    line: usize::try_from(current.line.checked_sub(1)?).ok()?,
+                },
+            ))
+        })
+        .collect();
+    if let Err(error) = positioner
+        .map(
+            queries
+                .iter()
+                .filter(|(_, q)| q.from != q.to)
+                .map(|(_, q)| q.clone()),
+        )
+        .await
+        && !timed_out(&error)
+    {
+        return Err(error);
+    }
+    Ok(queries
+        .into_iter()
+        .filter_map(|(thread, query)| {
+            let line = if query.from == query.to {
+                query.line
+            } else if let Some(Mapped::Line(line)) = positioner.maps.get(&query) {
+                *line
+            } else {
+                return None;
+            };
+            Some(RangeThreadLine {
+                thread_id: thread.id.clone(),
+                line: i64::try_from(line).ok()?.checked_add(1)?,
+            })
+        })
+        .collect())
 }
 
 /// Thread `id` as `caller` sees it, positioned at the latest revision of `positioner`.
@@ -1430,6 +1532,37 @@ pub async fn proposal_threads(
             &path,
             self::number(number)?,
             revision,
+        )
+        .await
+    }
+    .await
+    .map_err(rpc_error)
+}
+
+/// Positions visible threads on the old and new sides of a displayed combined diff.
+#[treat::rpc]
+pub async fn proposal_range_threads(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i64,
+    from: String,
+    to: String,
+) -> treat::Result<RangeThreads> {
+    async {
+        let path = reads::project_path(&path)?;
+        let commit = |hex: &str| {
+            CommitId::try_from_hex(hex)
+                .ok_or_else(|| ApiError::bad_request("bad_commit_id", "invalid diff bound"))
+        };
+        let (from, to) = (commit(&from)?, commit(&to)?);
+        list_positioned(
+            state,
+            signed_in.0.0.user(),
+            &path,
+            self::number(number)?,
+            None,
+            Some((&from, &to)),
         )
         .await
     }

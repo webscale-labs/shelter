@@ -22,7 +22,8 @@ use crate::server::error::ApiError;
 use crate::server::reads;
 
 /// The Treat error codes of the API error codes that only proposal calls return.
-const RPC_CODES: [(&str, ErrorCode); 29] = [
+const RPC_CODES: [(&str, ErrorCode); 30] = [
+    ("bad_body", ErrorCode::new("bad-body")),
     ("bad_cut", ErrorCode::new("bad-cut")),
     ("bad_groups", ErrorCode::new("bad-groups")),
     ("bad_message", ErrorCode::new("bad-message")),
@@ -54,7 +55,7 @@ const RPC_CODES: [(&str, ErrorCode); 29] = [
     ("target_missing", ErrorCode::new("target-missing")),
 ];
 
-fn rpc_error(err: ApiError) -> treat::Error {
+pub(super) fn rpc_error(err: ApiError) -> treat::Error {
     let code = RPC_CODES
         .iter()
         .find(|(code, _)| *code == err.code)
@@ -73,8 +74,7 @@ fn number(number: i64) -> Result<i32, ApiError> {
         .ok_or_else(|| ApiError::not_found("proposal_not_found", format!("no proposal #{number}")))
 }
 
-/// The proposals of the project at `path`, most recently updated first, filtered by state,
-/// author username, and source ref.
+/// The proposals of the project at `path`, filtered by state, author, source ref, or title.
 #[treat::rpc]
 pub async fn project_proposals(
     state: &AppState,
@@ -83,6 +83,8 @@ pub async fn project_proposals(
     proposal_state: Option<ProposalState>,
     author: Option<String>,
     source_ref: Option<String>,
+    search: Option<String>,
+    oldest_first: bool,
     offset: Option<i64>,
     limit: Option<i64>,
 ) -> treat::Result<ProposalPage> {
@@ -91,6 +93,8 @@ pub async fn project_proposals(
             state: proposal_state,
             author,
             source_ref,
+            search,
+            oldest_first,
             offset: offset
                 .and_then(|offset| u64::try_from(offset).ok())
                 .unwrap_or(0),
@@ -238,6 +242,32 @@ pub async fn remove_proposal_cut(
     .map_err(rpc_error)
 }
 
+/// Marks an individual merge group as draft or ready for review.
+#[treat::rpc(browser)]
+pub async fn set_proposal_group_draft(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i64,
+    group_id: String,
+    draft: bool,
+) -> treat::Result<()> {
+    async {
+        let path = reads::project_path(&path)?;
+        service::set_group_draft(
+            state,
+            signed_in.0.0.user(),
+            &path,
+            self::number(number)?,
+            &group_id,
+            draft,
+        )
+        .await
+    }
+    .await
+    .map_err(rpc_error)
+}
+
 /// Submits a review of proposal `#number`: `approved`, `changes_requested`, or `commented`, of
 /// the unmerged group `group_id` or of the whole unmerged stack. It submits the caller's pending
 /// diff comments. With `head_commit_id` (the head the reviewer saw), it fails `stale_state`
@@ -337,6 +367,30 @@ pub async fn set_proposal_change_reviewed(
         let number = self::number(number)?;
         let caller = signed_in.0.0.user();
         reviews::set_change_reviewed(state, caller, &path, number, &change_id, reviewed).await
+    }
+    .await
+    .map_err(rpc_error)
+}
+
+/// Adds a comment to the proposal conversation without submitting a review.
+#[treat::rpc(browser)]
+pub async fn comment_on_proposal(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i64,
+    body: String,
+) -> treat::Result<()> {
+    async {
+        let path = reads::project_path(&path)?;
+        reviews::add_comment(
+            state,
+            signed_in.0.0.user(),
+            &path,
+            self::number(number)?,
+            &body,
+        )
+        .await
     }
     .await
     .map_err(rpc_error)

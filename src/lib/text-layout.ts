@@ -63,16 +63,30 @@ export function useTextStyle(ref: React.RefObject<Element | null>, deps: React.D
   const [style, setStyle] = React.useState<TextStyle | null>(null)
 
   React.useLayoutEffect(() => {
-    if (!ref.current) return
-    const next = textStyleOf(ref.current)
-    setStyle((current) =>
-      current &&
-      current.font === next.font &&
-      current.letterSpacing === next.letterSpacing &&
-      current.lineHeight === next.lineHeight
-        ? current
-        : next
-    )
+    const element = ref.current
+    if (!element) return
+    const measure = () => {
+      const next = textStyleOf(element)
+      // A diff header can mount before Pierre inserts its slot. Chrome reports an
+      // empty computed font until the header participates in layout.
+      if (!next.font.trim()) return false
+      setStyle((current) =>
+        current &&
+          current.font === next.font &&
+          current.letterSpacing === next.letterSpacing &&
+          current.lineHeight === next.lineHeight
+          ? current
+          : next
+      )
+      return true
+    }
+    if (measure()) return
+    setStyle(null)
+    const observer = new ResizeObserver(() => {
+      if (measure()) observer.disconnect()
+    })
+    observer.observe(element)
+    return () => observer.disconnect()
   }, [ref, version, ...deps])
 
   return style
@@ -90,10 +104,10 @@ export function useContentWidth(ref: React.RefObject<Element | null>) {
     if (!element) return
     const style = getComputedStyle(element)
     const inset =
-      parseFloat(style.paddingLeft) +
-      parseFloat(style.paddingRight) +
-      parseFloat(style.borderLeftWidth) +
-      parseFloat(style.borderRightWidth)
+      (parseFloat(style.paddingLeft) || 0) +
+      (parseFloat(style.paddingRight) || 0) +
+      (parseFloat(style.borderLeftWidth) || 0) +
+      (parseFloat(style.borderRightWidth) || 0)
 
     // Computed width is exact for boxes; inline elements report `auto` and fall back to their rect.
     const computed = parseFloat(style.width)

@@ -8,7 +8,7 @@ This directory documents Shelter's SeaORM database architecture, entity relation
 - [authentication.md](authentication.md) — `treat-auth` GitHub OAuth2 integration, server-backed sessions, `SHELTER_ADMIN_GITHUB_LOGINS` bootstrap, `server_invites` allowlist, GitHub profile/email sync, and `SignedIn`/`Admin`/`Visitor`/`ApiCaller` guards.
 - [project-reads.md](project-reads.md) — Project read APIs (refs, revisions, commits, files, diffs, conflicts, `flake.nix`): `jj-lib` on the server through a custom backend and per-project jj repo cache, the internal `Snapshot` API with `at_op`, its limits, Treat RPCs, and the JSON REST API under `/api/v1`, outside the protocol.
 - [flake-page.md](flake-page.md) — Handoff for building the Flake page: the static `flakeInfo` RPC and REST `flake/{rev}` data (`FlakeView`, `NixValue`, lock graph), what needs evaluation (F2) and can't be shown yet, the `nealol/flake-states` test bookmarks and how to recreate them, and the parser's stack-safety rule.
-- [proposals.md](proposals.md) — Jujutsu-native Proposals: named & anonymous (`pr-<N>`) source refs, Tier 2 choke-point Merge Groups, `shl pr` CLI flow, SeaORM schema, server-side merge + auto-rebase pipeline, and the draft Web UI walkthrough. The backend (P0–P7: identity and API tokens, proposal refs and pins, schema, stack engine, lifecycle and indexer, merge, reviews and diff threads, `shl pr`) is implemented, with "Implemented" notes per milestone; the React UI is not.
+- [proposals.md](proposals.md) — Jujutsu-native Proposals: named and anonymous source refs, merge groups, CLI, schema, server merge pipeline, and the project Proposals pages. CI execution and reviewer assignment are not available.
 
 ## Database & Treat Sync Workflow
 

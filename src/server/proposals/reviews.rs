@@ -68,7 +68,7 @@ use crate::server::repo::job;
 use crate::server::repo::job::JobError;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
-use crate::server::typeid::{ProposalId, ProposalReviewId, UserId};
+use crate::server::typeid::{ProposalId, ProposalReviewId, ThreadCommentId, UserId};
 
 /// The body of `POST …/-/proposals/{n}/reviews` (C8).
 #[derive(Clone, Debug, Deserialize)]
@@ -181,6 +181,37 @@ pub struct ProposalTimelineItem {
     pub review: Option<ProposalReviewView>,
     pub event: Option<TimelineEvent>,
     pub revision: Option<ProposalRevisionView>,
+}
+
+/// Adds ordinary conversation feedback without submitting pending inline review comments.
+pub(super) async fn add_comment(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+    body: &str,
+) -> ApiResult<()> {
+    let body = body.trim();
+    if body.is_empty() || body.len() > 32 * 1024 {
+        return Err(ApiError::bad_request(
+            "bad_body",
+            "Use a non-empty comment of at most 32 KB",
+        ));
+    }
+    let row = service::find_row(state, path, number).await?;
+    let now = Utc::now();
+    thread_comment::ActiveModel {
+        id: Set(ThreadCommentId::new()),
+        work_item_id: Set(row.proposal.work_item_id),
+        author_id: Set(caller.id.clone()),
+        content: Set(body.to_owned()),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .map_err(db_err)?;
+    Ok(())
 }
 
 /// Usernames by user ID.

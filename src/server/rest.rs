@@ -174,6 +174,8 @@ async fn resource(
                     author => author.to_owned(),
                 }),
                 source_ref: param(query, "source_ref").map(str::to_owned),
+                search: None,
+                oldest_first: false,
                 offset: number(query, "offset")?.map_or(0, |offset| offset as u64),
                 limit: number(query, "limit")?.map(|limit| limit as u64),
             };

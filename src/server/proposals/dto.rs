@@ -158,6 +158,8 @@ pub struct ProposalDetail {
     /// Merged groups in merge order, then the unmerged groups in merge order.
     pub groups: Vec<ProposalGroup>,
     pub cut_issues: Vec<ProposalCutIssue>,
+    /// Change IDs after which an editor can add a cut in the current stack.
+    pub valid_cuts: Vec<String>,
     /// The caller may edit the proposal: its author or a maintainer.
     pub can_edit: bool,
 }

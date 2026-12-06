@@ -143,9 +143,12 @@ pub struct ProposalPatch {
 #[derive(Clone, Debug, Default)]
 pub struct ProposalFilter {
     pub state: Option<ProposalState>,
-    /// The author's username.
-    pub author: Option<String>,
+    /// The proposal's source ref (the bookmark it proposes).
     pub source_ref: Option<String>,
+    pub author: Option<String>,
+    pub search: Option<String>,
+    /// Order by creation instead of the default most-recently-updated first.
+    pub oldest_first: bool,
     pub offset: u64,
     /// At most [`MAX_LIST_LIMIT`]; defaults to 50.
     pub limit: Option<u64>,
@@ -286,7 +289,7 @@ fn bad_cut(change: &ChangeId, problem: CutProblem) -> ApiError {
 }
 
 /// The single commit of a bookmark in `view`.
-fn bookmark_head<'a>(view: &'a pb::View, name: &str) -> ApiResult<&'a Bytes> {
+pub(super) fn bookmark_head<'a>(view: &'a pb::View, name: &str) -> ApiResult<&'a Bytes> {
     let target = rows::view_target(view, pb::RefKind::Bookmark, name).ok_or_else(|| {
         ApiError::not_found("bookmark_not_found", format!("bookmark {name} not found"))
     })?;
@@ -296,6 +299,36 @@ fn bookmark_head<'a>(view: &'a pb::View, name: &str) -> ApiResult<&'a Bytes> {
             format!("bookmark {name} is conflicted"),
         )
     })
+}
+
+/// Rejects a self-proposal or a source that is already proposed.
+pub(super) async fn check_bookmark_source(
+    state: &AppState,
+    target: &Target,
+    bookmark: &str,
+    to_bookmark: &str,
+) -> ApiResult<()> {
+    if bookmark == to_bookmark {
+        return Err(ApiError::bad_request(
+            "bad_source",
+            format!("bookmark {bookmark} cannot propose changes to itself"),
+        ));
+    }
+    if let Some(existing) = rows::active(&state.db, &target.row.id)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .find(|row| {
+            row.proposal.source_kind == ProposalSourceKind::Bookmark
+                && row.proposal.source_ref == bookmark
+        })
+    {
+        return Err(ApiError::conflict(
+            "proposal_exists",
+            format!("proposal #{} already proposes {bookmark}", existing.number),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn commit_id(hex: &str) -> ApiResult<CommitId> {
@@ -616,25 +649,8 @@ pub async fn create(
     let issues = issue_ids(state, &target, &input.closes).await?;
     let (source_kind, bookmark, stack, packs) = match &input.source {
         ProposalSource::Bookmark(bookmark) => {
-            if *bookmark == to_bookmark {
-                return Err(ApiError::bad_request(
-                    "bad_source",
-                    format!("bookmark {bookmark} cannot propose changes to itself"),
-                ));
-            }
+            check_bookmark_source(state, &target, bookmark, &to_bookmark).await?;
             let head = bookmark_head(&view, bookmark)?;
-            let active = rows::active(&state.db, &target.row.id)
-                .await
-                .map_err(db_err)?;
-            if let Some(existing) = active.iter().find(|row| {
-                row.proposal.source_kind == ProposalSourceKind::Bookmark
-                    && row.proposal.source_ref == *bookmark
-            }) {
-                return Err(ApiError::conflict(
-                    "proposal_exists",
-                    format!("proposal #{} already proposes {bookmark}", existing.number),
-                ));
-            }
             let snapshot = state.registry.snapshot(path, None).await?;
             let stack = stack::load(
                 &snapshot,
@@ -1271,6 +1287,65 @@ pub async fn remove_cut(
     detail(state, caller, path, number).await
 }
 
+/// Changes the readiness of one unmerged group independently of the proposal.
+pub(super) async fn set_group_draft(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+    group_id: &str,
+    draft: bool,
+) -> ApiResult<()> {
+    let missing = || ApiError::not_found("group_not_found", "unmerged group not found");
+    let id = group_id
+        .parse::<ProposalMergeGroupId>()
+        .map_err(|_| missing())?;
+    let target = target(state, path).await?;
+    let _guard = indexer::lock(&target.row.id).await;
+    merge::recover(state, &target.project, &target.row.id).await?;
+    let row = find(state, &target, number).await?;
+    authorize(state, &target, &row, caller).await?;
+    ensure_mutable(&row, true)?;
+    let proposal_id = &row.proposal.id;
+    let group = proposal_merge_group::Entity::find_by_id(id)
+        .filter(proposal_merge_group::Column::ProposalId.eq(proposal_id.clone()))
+        .filter(proposal_merge_group::Column::State.ne(ProposalGroupState::Merged))
+        .one(&state.db)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(missing)?;
+    let readiness = if draft {
+        ProposalGroupState::Draft
+    } else {
+        ProposalGroupState::Open
+    };
+    if group.state == readiness {
+        return Ok(());
+    }
+    let txn = state.db.begin().await.map_err(db_err)?;
+    let now = Utc::now();
+    proposal_merge_group::ActiveModel {
+        id: Unchanged(group.id),
+        state: Set(readiness),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .update(&txn)
+    .await
+    .map_err(db_err)?;
+    touch(&txn, proposal_id, now).await?;
+    rows::event(
+        &txn,
+        proposal_id,
+        Some(caller.id.clone()),
+        ProposalEventKind::GroupUpdated,
+        json!({ "group_id": group_id, "state": readiness }),
+    )
+    .await
+    .map_err(db_err)?;
+    txn.commit().await.map_err(db_err)
+}
+
 async fn touch<C: sea_orm::ConnectionTrait>(
     db: &C,
     proposal_id: &ProposalId,
@@ -1703,9 +1778,31 @@ pub async fn list(
         };
         query = query.filter(proposal::Column::AuthorId.eq(author.id));
     }
+    if let Some(search) = filter
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|search| !search.is_empty())
+    {
+        query = if let Some(number) = search
+            .strip_prefix('#')
+            .and_then(|id| id.parse::<i32>().ok())
+        {
+            query.filter(work_item::Column::ScopedId.eq(number))
+        } else {
+            query.filter(proposal::Column::Name.contains(search))
+        };
+    }
+    let query = if filter.oldest_first {
+        query
+            .order_by_asc(proposal::Column::CreatedAt)
+            .order_by_asc(work_item::Column::ScopedId)
+    } else {
+        query
+            .order_by_desc(proposal::Column::UpdatedAt)
+            .order_by_desc(work_item::Column::ScopedId)
+    };
     let mut found: Vec<Row> = query
-        .order_by_desc(proposal::Column::UpdatedAt)
-        .order_by_desc(work_item::Column::ScopedId)
         .offset(filter.offset)
         .limit(limit + 1)
         .all(&state.db)
@@ -1952,6 +2049,19 @@ pub async fn detail(
         }
         _ => {}
     }
+    let valid_cuts = evaluation
+        .stack
+        .as_ref()
+        .filter(|_| can_edit && row.is_active() && evaluation.gate_error.is_none())
+        .map(|stack| {
+            stack
+                .choke_points()
+                .map(|index| &stack.commits()[index].change_id)
+                .filter(|id| stack.cut_index(id).is_ok())
+                .map(ChangeId::reverse_hex)
+                .collect()
+        })
+        .unwrap_or_default();
 
     let latest_revision = latest.as_ref().map(|revision| ProposalRevisionView {
         version: i64::from(revision.version),
@@ -1977,6 +2087,7 @@ pub async fn detail(
         commits,
         groups: group_views,
         cut_issues,
+        valid_cuts,
         can_edit,
     })
 }

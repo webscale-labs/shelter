@@ -3,6 +3,7 @@ import { ProjectFiles } from "@/components/project-files";
 import { ProjectFlake } from "@/components/project-flake";
 import { ProjectIssues } from "@/components/project-issues";
 import { ProjectOverview } from "@/components/project-overview";
+import { ProjectProposals } from "@/components/proposals/project-proposals";
 import { ProjectSettings } from "@/components/project-settings";
 import { SearchArea } from "@/components/shell/command-palette";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
@@ -30,6 +31,14 @@ export default async function ProjectPage({ request, response }: PageProps) {
   if (route === null || route.section === null) return response.notFound();
   if (route.section === "issues") {
     return ProjectIssues({
+      path: route.path,
+      segments: sectionSegments(request.params.rest),
+      searchParams: request.searchParams,
+      notFound: () => response.notFound(),
+    });
+  }
+  if (route.section === "proposals") {
+    return ProjectProposals({
       path: route.path,
       segments: sectionSegments(request.params.rest),
       searchParams: request.searchParams,
