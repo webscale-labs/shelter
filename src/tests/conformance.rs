@@ -159,9 +159,9 @@ async fn run_step(app: &Router, step: &Value, saved: &mut HashMap<String, String
             let bases = pack_ids(step.get("bases"), saved)?;
             let query: Vec<String> = bases.iter().map(|base| format!("base={base}")).collect();
             let uri = if query.is_empty() {
-                format!("{project}/-/packs")
+                format!("{project}/packs")
             } else {
-                format!("{project}/-/packs?{}", query.join("&"))
+                format!("{project}/packs?{}", query.join("&"))
             };
             let (status, body, code) = call(app, "POST", &uri, pack.to_vec()).await;
             let actual = response_json(status, body, code, |body| {
@@ -194,7 +194,13 @@ async fn run_step(app: &Router, step: &Value, saved: &mut HashMap<String, String
                 pack,
                 ..Default::default()
             };
-            let (status, body, code) = call(app, "POST", &format!("{project}/-/push"), push.encode_to_vec()).await;
+            let (status, body, code) = call(
+                app,
+                "POST",
+                &format!("{project}/push"),
+                push.encode_to_vec(),
+            )
+            .await;
             let actual = response_json(status, body, code, |body| {
                 let response = pb::PushResponse::decode(body).map_err(|e| e.to_string())?;
                 let results: Vec<Value> = response
@@ -220,7 +226,7 @@ async fn run_step(app: &Router, step: &Value, saved: &mut HashMap<String, String
             check_fields("push", &actual, expect)
         }
         "view" => {
-            let (status, body, _) = call(app, "GET", &format!("{project}/-/view"), vec![]).await;
+            let (status, body, _) = call(app, "GET", &format!("{project}/view"), vec![]).await;
             if status != 200 {
                 return Err(format!("view: status {status}"));
             }
@@ -244,7 +250,13 @@ async fn run_step(app: &Router, step: &Value, saved: &mut HashMap<String, String
                 .map(hex_bytes)
                 .collect::<Result<_, _>>()?;
             let request = pb::HasRequest { commit_ids };
-            let (status, body, _) = call(app, "POST", &format!("{project}/-/has"), request.encode_to_vec()).await;
+            let (status, body, _) = call(
+                app,
+                "POST",
+                &format!("{project}/has"),
+                request.encode_to_vec(),
+            )
+            .await;
             if status != 200 {
                 return Err(format!("has: status {status}"));
             }

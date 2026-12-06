@@ -143,7 +143,7 @@ impl Fixture {
         let (status, body) = call(
             &self.app,
             "POST",
-            &format!("{PROJECT}/-/push"),
+            &format!("{PROJECT}/push"),
             request.encode_to_vec(),
         )
         .await;
@@ -1102,7 +1102,6 @@ async fn scratch_writes_stay_within_one_budget_and_end_with_the_job() {
 /// The decoded path segments of a REST request for `resource` of the fixture's project.
 fn rest_segments(resource: &str) -> Vec<String> {
     PATH.split('/')
-        .chain(["-"])
         .chain(resource.split('/'))
         .map(str::to_owned)
         .collect()
@@ -1276,7 +1275,7 @@ async fn rest_serves_json_and_json_errors() {
         assert_eq!((actual, body["code"].as_str().unwrap()), (status, code), "{resource}");
         assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
     }
-    let segments = ["nobody", "nothing", "-", "refs"].map(str::to_owned);
+    let segments = ["nobody", "nothing", "refs"].map(str::to_owned);
     let response = rest_read(&fixture.state, &segments, &vec![]).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
@@ -1381,7 +1380,7 @@ async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
     assert_eq!(readme.text, "# Demo\n\nHello.\n");
 
     // A revision with a slash is one segment when its slash is encoded.
-    let segments = ["alice", "reads", "-", "raw", "feature/x", "tool"].map(str::to_owned);
+    let segments = ["alice", "reads", "raw", "feature/x", "tool"].map(str::to_owned);
     let response = rest_read(&fixture.state, &segments, &vec![]).await;
     assert_eq!(response.status(), StatusCode::OK);
     let headers = response.headers().clone();
@@ -2260,7 +2259,7 @@ async fn large_files_are_decoded_only_up_to_the_cap() {
         }
     }
     // The raw endpoint sends all of it.
-    let segments = ["alice", "reads", "-", "raw", "main", "big.txt"].map(str::to_owned);
+    let segments = ["alice", "reads", "raw", "main", "big.txt"].map(str::to_owned);
     let response = rest_read(&state, &segments, &vec![]).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body_bytes(response).await, text);
@@ -2443,7 +2442,7 @@ async fn rest_takes_decoded_segments_guards_callers_and_sandboxes_raw_files() {
     // Treat decodes each segment of `/api/v1/projects/[...rest]` on its own, so `feature%2Fx`
     // arrives as the one segment `feature/x`.
     let get = |resource: &[&str]| {
-        let segments: Vec<String> = ["alice", "reads", "-"]
+        let segments: Vec<String> = ["alice", "reads"]
             .iter()
             .chain(resource)
             .map(|segment| (*segment).to_owned())
@@ -2477,7 +2476,7 @@ async fn rest_takes_decoded_segments_guards_callers_and_sandboxes_raw_files() {
     // credentials gets the sign-in redirect here: the test context is not a native route's,
     // where it is 401 too.)
     let mut request = treat::axum::http::Request::builder()
-        .uri("http://localhost:7070/api/v1/projects/alice/reads/-/refs")
+        .uri("http://localhost:7070/api/v1/projects/alice/reads/refs")
         .header("authorization", "Bearer not-a-token")
         .body(())
         .unwrap();

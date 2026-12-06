@@ -1,4 +1,4 @@
-//! `POST .../-/packs`: receiving, validating and storing an uploaded pack.
+//! `POST .../packs`: receiving, validating and storing an uploaded pack.
 //!
 //! This is the only place where the server compresses anything. Every
 //! frame is fully decoded on the way in, and every payload must be the Git

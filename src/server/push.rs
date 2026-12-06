@@ -1,10 +1,10 @@
-//! `POST .../-/push`: publishing uploaded packs and updating refs atomically.
+//! `POST .../push`: publishing uploaded packs and updating refs atomically.
 //!
 //! A push is a compare-and-swap over the whole view. Protocol pushes
 //! ([`push`]) and the server's own ref changes (opening, closing, reopening
 //! and merging proposals) share [`publish`]:
 //!
-//! 1. An inline `pack`, if any, is ingested exactly like `POST .../-/packs`
+//! 1. An inline `pack`, if any, is ingested exactly like `POST .../packs`
 //!    and joins the named `packs`.
 //! 2. Every ref update is evaluated against the current view of its kind
 //!    (bookmarks, tags, proposals), in this order: valid name, not updated
@@ -95,7 +95,7 @@ pub enum Authority {
 /// A request to [`publish`]: packs to publish and ref updates to apply in
 /// one operation.
 pub struct Publish<'a> {
-    /// Uploaded packs (`POST .../-/packs`) to publish.
+    /// Uploaded packs (`POST .../packs`) to publish.
     pub packs: Vec<String>,
     /// An inline pack, ingested with `packs` as its bases; empty for none.
     pub pack: Bytes,
@@ -112,7 +112,7 @@ pub struct Publish<'a> {
     pub authority: Authority,
 }
 
-/// `POST .../-/push`: a [`publish`] of the request's updates (bookmarks,
+/// `POST .../push`: a [`publish`] of the request's updates (bookmarks,
 /// then tags, then proposals) with [`Authority::Protocol`].
 pub async fn push(
     project: &Project,

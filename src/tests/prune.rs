@@ -203,7 +203,7 @@ pub(super) async fn push(app: &Router, pack: Vec<u8>, expected: Option<&Bytes>, 
     let (status, body) = call(
         app,
         "POST",
-        &format!("{PROJECT}/-/push"),
+        &format!("{PROJECT}/push"),
         CONTENT_TYPE_PROTOBUF,
         request.encode_to_vec(),
     )
@@ -214,7 +214,7 @@ pub(super) async fn push(app: &Router, pack: Vec<u8>, expected: Option<&Bytes>, 
 }
 
 async fn get_object(app: &Router, id: &Bytes) -> StatusCode {
-    let uri = format!("{PROJECT}/-/objects/file/{}", hex::encode(id));
+    let uri = format!("{PROJECT}/objects/file/{}", hex::encode(id));
     call(app, "GET", &uri, CONTENT_TYPE_PROTOBUF, vec![])
         .await
         .0
@@ -224,7 +224,7 @@ async fn view(app: &Router) -> pb::View {
     let (status, body) = call(
         app,
         "GET",
-        &format!("{PROJECT}/-/view"),
+        &format!("{PROJECT}/view"),
         CONTENT_TYPE_PROTOBUF,
         vec![],
     )
@@ -325,7 +325,7 @@ async fn prune_and_release_remove_unreachable_objects() {
     let (status, body) = call(
         &a,
         "POST",
-        &format!("{PROJECT}/-/packs"),
+        &format!("{PROJECT}/packs"),
         CONTENT_TYPE_PACK,
         orphan,
     )
@@ -471,7 +471,7 @@ async fn prune_and_release_remove_unreachable_objects() {
         let (status, body) = call(
             app,
             "POST",
-            &format!("{PROJECT}/-/fetch"),
+            &format!("{PROJECT}/fetch"),
             CONTENT_TYPE_PROTOBUF,
             fetch.encode_to_vec(),
         )
@@ -650,7 +650,7 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
         (&p2, StatusCode::OK),
         (&d, StatusCode::NOT_FOUND),
     ] {
-        let uri = format!("{PROJECT}/-/objects/commit/{}", hex::encode(id));
+        let uri = format!("{PROJECT}/objects/commit/{}", hex::encode(id));
         let (actual, _) = call(&fresh, "GET", &uri, CONTENT_TYPE_PROTOBUF, vec![]).await;
         assert_eq!(actual, status, "commit {}", hex::encode(id));
     }
@@ -682,7 +682,7 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
     assert_eq!(report.removed_commits, 1);
     let fresh = server(&store).await;
     for (id, status) in [(&p1, StatusCode::NOT_FOUND), (&s2, StatusCode::OK)] {
-        let uri = format!("{PROJECT}/-/objects/commit/{}", hex::encode(id));
+        let uri = format!("{PROJECT}/objects/commit/{}", hex::encode(id));
         let (actual, _) = call(&fresh, "GET", &uri, CONTENT_TYPE_PROTOBUF, vec![]).await;
         assert_eq!(actual, status, "commit {}", hex::encode(id));
     }

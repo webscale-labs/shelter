@@ -136,7 +136,7 @@ CREATE TABLE IF NOT EXISTS shelter_deletions (
 CREATE INDEX IF NOT EXISTS shelter_deletions_by_due ON shelter_deletions (delete_at);
 "#;
 
-/// A validated project path (`owner[/group…]/name`).
+/// A validated project path (`owner/name`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProjectPath(String);
 
@@ -160,7 +160,7 @@ impl std::fmt::Display for ProjectPath {
 
 /// Gives the sort key of a path, or of a listing cursor: each `/` becomes U+0001, which sorts
 /// before every character of a segment, so paths sort segment by segment
-/// (`a/b` < `a/b/c` < `a/b-c`).
+/// (`a/b` < `a/b-c` < `a-b/c`, which bytewise would sort first).
 fn sort_key(path: &str) -> String {
     path.replace('/', "\u{1}")
 }

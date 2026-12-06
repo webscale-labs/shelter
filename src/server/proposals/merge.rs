@@ -1,5 +1,5 @@
 //! Server merges of proposals with auto-rebase (P5, `agent-docs/proposals.md`, Section 4, write
-//! path): `POST …/-/proposals/{n}/merge` and the `merge_proposal` RPC (C7).
+//! path): `POST …/proposals/{n}/merge` and the `merge_proposal` RPC (C7).
 //!
 //! A merge lands the next `groups` merge groups `G_1..G_m` of a proposal on its target bookmark
 //! and rebases the rest of the stack onto the new target, in one operation:
@@ -124,7 +124,7 @@ use crate::server::typeid::{ProjectId, ProposalId, ProposalMergeGroupId, UserId}
 /// Plans a merge publishes before it gives up on concurrent changes (`409 stale_state`).
 pub const ATTEMPTS: usize = 3;
 
-/// The body of `POST …/-/proposals/{n}/merge` (C7).
+/// The body of `POST …/proposals/{n}/merge` (C7).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeRequest {

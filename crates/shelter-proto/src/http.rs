@@ -12,7 +12,7 @@ pub const API_PREFIX: &str = "/api/shelter/v1";
 /// Protobuf-encoded request/response bodies, including `Error` bodies.
 pub const CONTENT_TYPE_PROTOBUF: &str = "application/x-protobuf";
 
-/// A bare pack (`POST .../-/packs` request body).
+/// A bare pack (`POST .../packs` request body).
 pub const CONTENT_TYPE_PACK: &str = "application/x-shelter-pack";
 
 /// A length-delimited `FetchResponseHeader` followed by a pack.
@@ -36,25 +36,13 @@ pub const CAPABILITY_PROPOSALS: &str = "proposals";
 /// Most commit IDs in one `has` request.
 pub const MAX_HAS_IDS: usize = 50_000;
 
-/// Fewest segments in a project path (`owner/name`).
-pub const MIN_PROJECT_PATH_SEGMENTS: usize = 2;
-
-/// Most segments in a project path (`owner/group/…/name`).
-pub const MAX_PROJECT_PATH_SEGMENTS: usize = 8;
-
-/// Separates a project path from the endpoint below it in API URLs
-/// (`/api/shelter/v1/projects/{path}/-/{endpoint}`).
-pub const ENDPOINT_SEPARATOR: &str = "/-/";
-
 /// Validates one segment of a project path.
 ///
-/// Segments are 1-100 characters from `[A-Za-z0-9._-]`, are not `-` (which
-/// separates endpoints in URLs), do not start with a `.` and do not end with
-/// `.git` (to avoid confusion with Git hosts).
+/// Segments are 1-100 characters from `[A-Za-z0-9._-]`, do not start with a
+/// `.` and do not end with `.git` (to avoid confusion with Git hosts).
 pub fn is_valid_project_segment(segment: &str) -> bool {
     !segment.is_empty()
         && segment.len() <= 100
-        && segment != "-"
         && !segment.starts_with('.')
         && !segment.ends_with(".git")
         && segment
@@ -62,27 +50,23 @@ pub fn is_valid_project_segment(segment: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Validates a project path: `owner[/group…]/name`, 2-8 valid segments
-/// separated by single slashes.
+/// Validates a project path: `owner/name`, two valid segments separated by a
+/// single slash.
 pub fn is_valid_project_path(path: &str) -> bool {
-    let mut segments = 0;
-    for segment in path.split('/') {
-        if !is_valid_project_segment(segment) {
-            return false;
-        }
-        segments += 1;
-    }
-    (MIN_PROJECT_PATH_SEGMENTS..=MAX_PROJECT_PATH_SEGMENTS).contains(&segments)
+    path.split_once('/').is_some_and(|(owner, name)| {
+        is_valid_project_segment(owner) && is_valid_project_segment(name)
+    })
 }
 
 /// Builds the URL of a project endpoint:
-/// `{server}/api/shelter/v1/projects/{path}`, followed by `/-/{endpoint}` when
-/// `endpoint` is non-empty. A trailing slash on `server` is ignored.
+/// `{server}/api/shelter/v1/projects/{owner}/{name}`, followed by
+/// `/{endpoint}` when `endpoint` is non-empty. A trailing slash on `server` is
+/// ignored.
 pub fn project_api_url(server: &str, project_path: &str, endpoint: &str) -> String {
     let server = server.trim_end_matches('/');
     let mut url = format!("{server}{API_PREFIX}/projects/{project_path}");
     if !endpoint.is_empty() {
-        url.push_str(ENDPOINT_SEPARATOR);
+        url.push('/');
         url.push_str(endpoint);
     }
     url
@@ -129,9 +113,8 @@ mod tests {
     fn project_segments() {
         assert!(is_valid_project_segment("shelter"));
         assert!(is_valid_project_segment("my_repo-2.0"));
-        assert!(is_valid_project_segment("-x"));
+        assert!(is_valid_project_segment("-"));
         assert!(!is_valid_project_segment(""));
-        assert!(!is_valid_project_segment("-"));
         assert!(!is_valid_project_segment(".hidden"));
         assert!(!is_valid_project_segment(".repo"));
         assert!(!is_valid_project_segment("repo.git"));
@@ -142,15 +125,13 @@ mod tests {
     #[test]
     fn project_paths() {
         assert!(is_valid_project_path("alice/project"));
-        assert!(is_valid_project_path("org/team/sub/project"));
-        assert!(is_valid_project_path("a/b/c/d/e/f/g/h"));
-        assert!(!is_valid_project_path("a/b/c/d/e/f/g/h/i"));
+        assert!(is_valid_project_path("alice/-"));
+        assert!(!is_valid_project_path("org/team/project"));
         assert!(!is_valid_project_path("alice"));
         assert!(!is_valid_project_path(""));
         assert!(!is_valid_project_path("alice//project"));
         assert!(!is_valid_project_path("/alice/project"));
         assert!(!is_valid_project_path("alice/project/"));
-        assert!(!is_valid_project_path("alice/-/project"));
         assert!(!is_valid_project_path("alice/.repo"));
     }
 
@@ -161,12 +142,12 @@ mod tests {
             "https://host/prefix/api/shelter/v1/projects/alice/project"
         );
         assert_eq!(
-            project_api_url("https://host/", "org/team/project", "view"),
-            "https://host/api/shelter/v1/projects/org/team/project/-/view"
+            project_api_url("https://host/", "alice/project", "view"),
+            "https://host/api/shelter/v1/projects/alice/project/view"
         );
         assert_eq!(
             project_api_url("http://h:8080", "a/b", "objects/tree/00"),
-            "http://h:8080/api/shelter/v1/projects/a/b/-/objects/tree/00"
+            "http://h:8080/api/shelter/v1/projects/a/b/objects/tree/00"
         );
     }
 

@@ -130,11 +130,11 @@ shl push
  ├─ select bookmarks (jj git push rules); classify; -c/--named in a transaction
  ├─ sign-on-push; check descriptions, private commits, conflicts, reproducibility
  ├─ revsets: ancestors(new) ~ ancestors(known)          → candidates
- ├─ POST /-/has (known ∪ candidates)                     → missing commits
+ ├─ POST …/has (known ∪ candidates)                      → missing commits
  ├─ Planner(GitObjects) with predecessor hints           → object list
- ├─ small: build one pack                                → POST /-/push {pack, ref CAS updates}
- │  large: GET /-/view lease check; packs ≤ max-pack-size
- │         POST /-/packs?base=… for each                 → POST /-/push {packs, ref CAS updates}
+ ├─ small: build one pack                                → POST …/push {pack, ref CAS updates}
+ │  large: GET …/view lease check; packs ≤ max-pack-size
+ │         POST …/packs?base=… for each                  → POST …/push {packs, ref CAS updates}
  │     server: decode, hash every object, dedupe;
  │             store a full frame per object (+ the uploaded delta);
  │             evaluate updates, verify closure (Planner(ProjectSource)),
@@ -149,7 +149,7 @@ shl push
 ```text
 shl fetch
  ├─ jj-cli: snapshot; haves = targets of all refs in the view
- ├─ POST /-/fetch
+ ├─ POST …/fetch
  │     server: wants = view targets; paint walk with generation numbers
  │             send header{view}; plan and stream commit by commit
  │             by copying stored frames (full clones cached)

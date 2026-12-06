@@ -217,9 +217,9 @@ async fn upload_to(
 ) -> pb::PackUploadResponse {
     let query: Vec<String> = bases.iter().map(|base| format!("base={base}")).collect();
     let uri = if query.is_empty() {
-        format!("{project}/-/packs")
+        format!("{project}/packs")
     } else {
-        format!("{project}/-/packs?{}", query.join("&"))
+        format!("{project}/packs?{}", query.join("&"))
     };
     let (status, body) = call(app, "POST", &uri, pack).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
@@ -243,7 +243,7 @@ async fn push_request(app: &Router, request: pb::PushRequest) -> pb::PushRespons
     let (status, body) = call(
         app,
         "POST",
-        &format!("{PROJECT}/-/push"),
+        &format!("{PROJECT}/push"),
         request.encode_to_vec(),
     )
     .await;
@@ -294,7 +294,7 @@ async fn fetch(
     let (status, body) = call(
         app,
         "POST",
-        &format!("{PROJECT}/-/fetch"),
+        &format!("{PROJECT}/fetch"),
         request.encode_to_vec(),
     )
     .await;
@@ -306,7 +306,7 @@ async fn get_object(app: &Router, kind: &str, id: &[u8]) -> (StatusCode, Bytes) 
     call(
         app,
         "GET",
-        &format!("{PROJECT}/-/objects/{kind}/{}", hex::encode(id)),
+        &format!("{PROJECT}/objects/{kind}/{}", hex::encode(id)),
         vec![],
     )
     .await
@@ -422,7 +422,7 @@ async fn push_fetch_roundtrip() {
     let has = pb::HasRequest {
         commit_ids: vec![c1.clone(), Bytes::from(vec![9; 20]), c2.clone()],
     };
-    let (_, body) = call(&app, "POST", &format!("{PROJECT}/-/has"), has.encode_to_vec()).await;
+    let (_, body) = call(&app, "POST", &format!("{PROJECT}/has"), has.encode_to_vec()).await;
     assert_eq!(
         pb::HasResponse::decode(body).unwrap().bitmap.as_ref(),
         &[0b101]
@@ -446,7 +446,7 @@ async fn push_fetch_roundtrip() {
     let (status, error) = call_err(
         &app,
         "POST",
-        &format!("{PROJECT}/-/push"),
+        &format!("{PROJECT}/push"),
         request.encode_to_vec(),
     )
     .await;
@@ -462,7 +462,7 @@ async fn push_fetch_roundtrip() {
     let (status, error) = call_err(
         &app,
         "POST",
-        &format!("{PROJECT}/-/packs"),
+        &format!("{PROJECT}/packs"),
         writer.finish_to_vec().0,
     )
     .await;
@@ -470,7 +470,7 @@ async fn push_fetch_roundtrip() {
     assert_eq!(error.code, "object_id_mismatch");
 
     // Server op log.
-    let (_, body) = call(&app, "GET", &format!("{PROJECT}/-/ops"), vec![]).await;
+    let (_, body) = call(&app, "GET", &format!("{PROJECT}/ops"), vec![]).await;
     let log = pb::OperationLog::decode(body).unwrap();
     let seqs: Vec<u64> = log.operations.iter().map(|op| op.seq).collect();
     assert_eq!(seqs, vec![2, 1, 0]);
@@ -478,7 +478,7 @@ async fn push_fetch_roundtrip() {
     let (_, body) = call(
         &app,
         "GET",
-        &format!("{PROJECT}/-/ops?limit=1&before=2"),
+        &format!("{PROJECT}/ops?limit=1&before=2"),
         vec![],
     )
     .await;
@@ -640,7 +640,7 @@ async fn push_validates_ref_targets_and_commit_ids() {
         let (status, error) = call_err(
             &app,
             "POST",
-            &format!("{PROJECT}/-/push"),
+            &format!("{PROJECT}/push"),
             request.encode_to_vec(),
         )
         .await;
@@ -675,7 +675,7 @@ async fn push_validates_ref_targets_and_commit_ids() {
     let (status, error) = call_err(
         &app,
         "POST",
-        &format!("{PROJECT}/-/packs"),
+        &format!("{PROJECT}/packs"),
         writer.finish_to_vec().0,
     )
     .await;
@@ -686,7 +686,7 @@ async fn push_validates_ref_targets_and_commit_ids() {
     let mut objects = Objects::new();
     objects.raw(ObjectKind::Commit, b"not a commit\n", None);
     let (status, error) =
-        call_err(&app, "POST", &format!("{PROJECT}/-/packs"), objects.finish()).await;
+        call_err(&app, "POST", &format!("{PROJECT}/packs"), objects.finish()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error.code, "bad_object");
 }
@@ -747,45 +747,14 @@ async fn git_origin_commits_round_trip() {
 }
 
 #[tokio::test]
-async fn nested_project_paths_and_pagination() {
+async fn project_paths_and_pagination() {
     let store = TestStore::new().await;
     let app = app(&store).await;
-    let paths = [
-        "alice/a",
-        "alice/group/c",
-        "alice/group/c/d",
-        "alice/group-x/e",
-        "bob/x",
-    ];
+    let paths = ["alice/a", "alice/b", "alice/b-x", "alice-x/e", "bob/x"];
     for path in paths.iter().rev() {
         let info = create_project(&app, &format!("/api/shelter/v1/projects/{path}")).await;
         assert_eq!(info.path, *path);
     }
-
-    // Nested projects are independent.
-    let mut objects = Objects::new();
-    let file = objects.file(b"nested\n", None);
-    let tree = objects.tree(vec![("f", file)]);
-    let commit = objects.commit(1, &ROOT, tree, "nested");
-    let nested = "/api/shelter/v1/projects/alice/group/c/d";
-    let pack = upload_to(&app, nested, objects.finish(), &[]).await;
-    let request = pb::PushRequest {
-        packs: vec![pack.pack_id],
-        bookmarks: vec![update("main", None, Some(&commit))],
-        ..Default::default()
-    };
-    let (status, _) = call(
-        &app,
-        "POST",
-        &format!("{nested}/-/push"),
-        request.encode_to_vec(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let (_, body) = call(&app, "GET", "/api/shelter/v1/projects/alice/group/c/-/view", vec![]).await;
-    assert!(pb::View::decode(body).unwrap().bookmarks.is_empty());
-    let (_, body) = call(&app, "GET", &format!("{nested}/-/view"), vec![]).await;
-    assert_eq!(pb::View::decode(body).unwrap().bookmarks.len(), 1);
 
     // Paging through everything, two at a time.
     let mut listed = Vec::new();
@@ -809,18 +778,40 @@ async fn nested_project_paths_and_pagination() {
     }
     assert_eq!(listed, paths);
 
-    let (_, body) = call(&app, "GET", "/api/shelter/v1/projects?prefix=alice/group/", vec![]).await;
+    let (_, body) = call(
+        &app,
+        "GET",
+        "/api/shelter/v1/projects?prefix=alice/b",
+        vec![],
+    )
+    .await;
     let page = pb::ProjectList::decode(body).unwrap();
     let names: Vec<&str> = page.projects.iter().map(|project| project.path.as_str()).collect();
-    assert_eq!(names, ["alice/group/c", "alice/group/c/d"]);
+    assert_eq!(names, ["alice/b", "alice/b-x"]);
     assert!(page.next_after.is_empty());
 
-    for bad in ["alice", "alice/.hidden", "alice/-", "a/b/c/d/e/f/g/h/i"] {
-        let (status, error) =
-            call_err(&app, "GET", &format!("/api/shelter/v1/projects/{bad}"), vec![]).await;
+    for bad in [
+        "alice",
+        "alice/",
+        "alice/.hidden",
+        "alice/b.git",
+        "alice/b/",
+        "alice//b",
+    ] {
+        let (status, error) = call_err(
+            &app,
+            "GET",
+            &format!("/api/shelter/v1/projects/{bad}"),
+            vec![],
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
-        assert_eq!(error.code, "bad_project_path");
+        assert_eq!(error.code, "bad_project_path", "{bad}");
     }
+    // A third segment is an endpoint of the two-segment project path.
+    let (status, error) = call_err(&app, "GET", "/api/shelter/v1/projects/alice/b/c", vec![]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error.code, "not_found");
 }
 
 #[tokio::test]
@@ -847,7 +838,7 @@ async fn inline_pack_push() {
     )
     .await;
     assert!(response.accepted, "{response:?}");
-    let (_, body) = call(&app, "GET", &format!("{PROJECT}/-/ops?limit=1"), vec![]).await;
+    let (_, body) = call(&app, "GET", &format!("{PROJECT}/ops?limit=1"), vec![]).await;
     let log = pb::OperationLog::decode(body).unwrap();
     assert_eq!(log.operations[0].added_packs.len(), 1);
     let (_, objects) = fetch(&app, vec![]).await;
@@ -868,7 +859,7 @@ async fn inline_pack_push() {
     let (status, error) = call_err(
         &app,
         "POST",
-        &format!("{PROJECT}/-/push"),
+        &format!("{PROJECT}/push"),
         request.encode_to_vec(),
     )
     .await;
@@ -911,7 +902,7 @@ async fn inline_pack_delta_bases_in_named_packs() {
     let (status, error) = call_err(
         &app,
         "POST",
-        &format!("{PROJECT}/-/push"),
+        &format!("{PROJECT}/push"),
         request.encode_to_vec(),
     )
     .await;
@@ -963,14 +954,13 @@ async fn delta_bases_across_packs() {
         (objects.finish(), f2, c2)
     };
     let (bytes, f2, c2) = pack_b();
-    let (status, error) =
-        call_err(&app, "POST", &format!("{PROJECT}/-/packs"), bytes.clone()).await;
+    let (status, error) = call_err(&app, "POST", &format!("{PROJECT}/packs"), bytes.clone()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error.code, "missing_delta_base");
     let (status, error) = call_err(
         &app,
         "POST",
-        &format!("{PROJECT}/-/packs?base={}", "a".repeat(64)),
+        &format!("{PROJECT}/packs?base={}", "a".repeat(64)),
         bytes.clone(),
     )
     .await;
@@ -1021,18 +1011,17 @@ async fn errors_are_protobuf() {
     assert_eq!(error.code, "method_not_allowed");
 
     create_project(&app, PROJECT).await;
-    let (status, error) = call_err(&app, "GET", &format!("{PROJECT}/-/bogus"), vec![]).await;
+    let (status, error) = call_err(&app, "GET", &format!("{PROJECT}/bogus"), vec![]).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(error.code, "not_found");
-    let (status, error) = call_err(&app, "POST", &format!("{PROJECT}/-/push"), vec![0xff]).await;
+    let (status, error) = call_err(&app, "POST", &format!("{PROJECT}/push"), vec![0xff]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error.code, "bad_message");
-    let (status, error) =
-        call_err(&app, "POST", &format!("{PROJECT}/-/packs"), vec![0; 4096]).await;
+    let (status, error) = call_err(&app, "POST", &format!("{PROJECT}/packs"), vec![0; 4096]).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(error.code, "too_large");
     let (status, error) =
-        call_err(&app, "GET", &format!("{PROJECT}/-/objects/blob/00"), vec![]).await;
+        call_err(&app, "GET", &format!("{PROJECT}/objects/blob/00"), vec![]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error.code, "bad_kind");
 
@@ -1111,7 +1100,7 @@ async fn uploads_validate_known_objects_has_is_capped_and_etags_match_loosely() 
     let (status, error) = call_err(
         &app,
         "POST",
-        &format!("{PROJECT}/-/packs"),
+        &format!("{PROJECT}/packs"),
         writer.finish_to_vec().0,
     )
     .await;
@@ -1124,7 +1113,7 @@ async fn uploads_validate_known_objects_has_is_capped_and_etags_match_loosely() 
     let (status, error) = call_err(
         &app,
         "POST",
-        &format!("{PROJECT}/-/has"),
+        &format!("{PROJECT}/has"),
         too_many.encode_to_vec(),
     )
     .await;
@@ -1133,7 +1122,7 @@ async fn uploads_validate_known_objects_has_is_capped_and_etags_match_loosely() 
 
     for if_none_match in [r#"W/"op-1""#, r#""op-0", "op-1""#, "*"] {
         let request = Request::builder()
-            .uri(format!("{PROJECT}/-/view"))
+            .uri(format!("{PROJECT}/view"))
             .header("if-none-match", if_none_match)
             .body(Body::empty())
             .unwrap();
@@ -1141,7 +1130,7 @@ async fn uploads_validate_known_objects_has_is_capped_and_etags_match_loosely() 
         assert_eq!(status, StatusCode::NOT_MODIFIED, "{if_none_match}");
     }
     let request = Request::builder()
-        .uri(format!("{PROJECT}/-/view"))
+        .uri(format!("{PROJECT}/view"))
         .header("if-none-match", r#""op-0""#)
         .body(Body::empty())
         .unwrap();
@@ -1186,7 +1175,7 @@ async fn fetch_failures_end_in_an_abort_record_when_the_client_handles_them() {
     let (status, body) = call(
         &app,
         "POST",
-        &format!("{PROJECT}/-/fetch"),
+        &format!("{PROJECT}/fetch"),
         request.encode_to_vec(),
     )
     .await;
@@ -1257,7 +1246,7 @@ async fn packs_are_compacted_and_other_processes_rebuild() {
     // Wait for a compaction operation to show up.
     let mut compacted = false;
     for _ in 0..100 {
-        let (_, body) = call(&app, "GET", &format!("{PROJECT}/-/ops"), vec![]).await;
+        let (_, body) = call(&app, "GET", &format!("{PROJECT}/ops"), vec![]).await;
         let log = pb::OperationLog::decode(body).unwrap();
         if log
             .operations
@@ -1340,7 +1329,7 @@ async fn reads_are_copies_deltas_forwarded_and_clones_cached() {
             call(
                 &app,
                 "POST",
-                &format!("{PROJECT}/-/fetch"),
+                &format!("{PROJECT}/fetch"),
                 req.encode_to_vec(),
             )
             .await
@@ -1379,7 +1368,7 @@ async fn reads_are_copies_deltas_forwarded_and_clones_cached() {
 
     // Objects: zstd passthrough and immutable caching.
     let request = Request::builder()
-        .uri(format!("{PROJECT}/-/objects/file/{}", hex::encode(&f2)))
+        .uri(format!("{PROJECT}/objects/file/{}", hex::encode(&f2)))
         .header("accept-encoding", "gzip, zstd")
         .body(Body::empty())
         .unwrap();
@@ -1395,7 +1384,7 @@ async fn reads_are_copies_deltas_forwarded_and_clones_cached() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(zstd::bulk::decompress(&body, 1 << 20).unwrap(), v2);
     let request = Request::builder()
-        .uri(format!("{PROJECT}/-/objects/file/{}", hex::encode(&f2)))
+        .uri(format!("{PROJECT}/objects/file/{}", hex::encode(&f2)))
         .header("if-none-match", etag)
         .body(Body::empty())
         .unwrap();
@@ -1432,7 +1421,7 @@ async fn clones_redirect_to_immutable_snapshots_and_listing_is_cheap() {
     let clone_request = || {
         Request::builder()
             .method("POST")
-            .uri(format!("{PROJECT}/-/fetch"))
+            .uri(format!("{PROJECT}/fetch"))
             .body(Body::from(pb::FetchRequest::default().encode_to_vec()))
             .unwrap()
     };
@@ -1447,7 +1436,7 @@ async fn clones_redirect_to_immutable_snapshots_and_listing_is_cheap() {
     assert_eq!(again.headers()["location"].to_str().unwrap(), location);
 
     let snapshot = Request::builder()
-        .uri(format!("{PROJECT}/-/{location}"))
+        .uri(format!("{PROJECT}/{location}"))
         .body(Body::empty())
         .unwrap();
     let response = app.clone().oneshot(snapshot).await.unwrap();
@@ -1466,7 +1455,7 @@ async fn clones_redirect_to_immutable_snapshots_and_listing_is_cheap() {
     let (status, error) = call_err(
         &app,
         "GET",
-        &format!("{PROJECT}/-/clones/{}", "0".repeat(64)),
+        &format!("{PROJECT}/clones/{}", "0".repeat(64)),
         vec![],
     )
     .await;
@@ -1546,7 +1535,7 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
     let clone_location = move || async move {
         let request = Request::builder()
             .method("POST")
-            .uri(format!("{PROJECT}/-/fetch"))
+            .uri(format!("{PROJECT}/fetch"))
             .body(Body::from(pb::FetchRequest::default().encode_to_vec()))
             .unwrap();
         let response = app_ref.clone().oneshot(request).await.unwrap();
@@ -1599,7 +1588,7 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
     )
     .await;
     assert!(created.accepted, "{created:?}");
-    let (status, body) = call(&app, "GET", &format!("{PROJECT}/-/view"), vec![]).await;
+    let (status, body) = call(&app, "GET", &format!("{PROJECT}/view"), vec![]).await;
     assert_eq!(status, StatusCode::OK);
     let view = pb::View::decode(body).unwrap();
     assert_eq!(
@@ -1610,7 +1599,7 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
         }]
     );
     assert_eq!(view.bookmarks.len(), 1);
-    let (_, body) = call(&app, "GET", &format!("{PROJECT}/-/ops?limit=1"), vec![]).await;
+    let (_, body) = call(&app, "GET", &format!("{PROJECT}/ops?limit=1"), vec![]).await;
     let log = pb::OperationLog::decode(body).unwrap();
     assert_eq!(log.operations[0].description, "push: create proposal pr-1");
     assert_eq!(log.operations[0].changes[0].kind(), pb::RefKind::Proposal);
@@ -1726,7 +1715,7 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
     let (status, body) = call(
         &app,
         "POST",
-        &format!("{PROJECT}/-/fetch"),
+        &format!("{PROJECT}/fetch"),
         request.encode_to_vec(),
     )
     .await;

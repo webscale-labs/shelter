@@ -63,8 +63,8 @@ pub enum ProjectCommand {
     /// Without SCOPE, lists the default server, or else the server of the
     /// workspace's default remote.
     List {
-        /// Server alias, owner, `SERVER:owner[/group…]`, `owner/group…` (on
-        /// the default server), or a URL of a server or a path on it
+        /// Server alias, owner (on the default server), `SERVER:owner`, or a
+        /// URL of a server or of an owner on it
         scope: Option<String>,
     },
     /// Show the server's operation log for a project
@@ -90,8 +90,8 @@ pub enum ProjectCommand {
         /// New bookmark that clones check out
         #[arg(long)]
         default_bookmark: Option<String>,
-        /// Move the project to this path on the same server
-        /// (`owner[/group…]/name`); its ID, bookmarks and history are kept
+        /// Move the project to this path on the same server (`owner/name`);
+        /// its ID, bookmarks and history are kept
         #[arg(long, value_name = "NEW_PATH")]
         path: Option<String>,
     },
@@ -231,8 +231,7 @@ fn change_error(err: anyhow::Error, target: &Target, new_path: Option<&str>) -> 
 /// Validates `project edit --path`: a plain project path on the project's
 /// own server.
 fn parse_new_path(path: &str) -> anyhow::Result<String> {
-    const EXPECTED: &str = "--path takes a project path on the same server \
-                            (`owner[/group…]/name`)";
+    const EXPECTED: &str = "--path takes a project path on the same server (`owner/name`)";
     if path.contains("://") {
         bail!("{EXPECTED}, not a URL: {path}");
     }
@@ -282,25 +281,31 @@ fn remotes_of(remotes: &RemotesFile, project_id: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// A server client and path scope (empty: everything) for `project list`.
+/// A server client and owner (empty: everyone) for `project list`.
 async fn resolve_list_scope(
     ui: &Ui,
     command: &CommandHelper,
     scope: Option<&str>,
 ) -> Result<(Client, String), CommandError> {
     let servers = ServersFile::load().map_err(user_err)?;
-    let (server, scope) = match scope {
+    let (server, owner) = match scope {
         Some(scope) => match servers.list_scope(scope).map_err(user_err)? {
-            ListScope::Server { server, scope } => (server, scope),
+            ListScope::Server { server, owner } => (server, owner),
             ListScope::Url(url) => {
                 let (client, _) = net(Client::discover_server(&url)).await.map_err(user_err)?;
                 let url = normalize_server_url(&url).map_err(user_err)?;
-                let scope = url
+                let owner = url
                     .strip_prefix(client.server())
                     .unwrap_or_default()
                     .trim_start_matches('/')
                     .to_owned();
-                return Ok((client, scope));
+                if owner.contains('/') {
+                    return Err(user_error(format!(
+                        "{url} is not a server or an owner on {}",
+                        client.server()
+                    )));
+                }
+                return Ok((client, owner));
             }
         },
         None => match servers.default_url().map_err(user_err)? {
@@ -319,7 +324,7 @@ async fn resolve_list_scope(
             }
         },
     };
-    Ok((Client::for_server(&server).map_err(user_err)?, scope))
+    Ok((Client::for_server(&server).map_err(user_err)?, owner))
 }
 
 fn format_time(millis: i64) -> String {
@@ -468,11 +473,11 @@ pub async fn cmd_project(
             }
         }
         ProjectCommand::List { scope } => {
-            let (client, scope) = resolve_list_scope(ui, command, scope.as_deref()).await?;
-            let prefix = if scope.is_empty() {
+            let (client, owner) = resolve_list_scope(ui, command, scope.as_deref()).await?;
+            let prefix = if owner.is_empty() {
                 String::new()
             } else {
-                format!("{scope}/")
+                format!("{owner}/")
             };
             let mut after = String::new();
             loop {
@@ -695,10 +700,6 @@ mod tests {
     #[test]
     fn new_path_must_be_a_plain_project_path() {
         assert_eq!(parse_new_path("alice/renamed").unwrap(), "alice/renamed");
-        assert_eq!(
-            parse_new_path("acme/tools/demo").unwrap(),
-            "acme/tools/demo"
-        );
         let err = parse_new_path("https://host/alice/renamed").unwrap_err();
         assert!(err.to_string().contains("not a URL"), "{err}");
         let err = parse_new_path("other:alice/renamed").unwrap_err();
@@ -708,7 +709,7 @@ mod tests {
             "alice/",
             "/alice/renamed",
             "alice//renamed",
-            "alice/-",
+            "acme/tools/demo",
             "alice/x.git",
             "",
         ] {

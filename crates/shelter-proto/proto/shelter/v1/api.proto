@@ -18,9 +18,9 @@ message ServerInfo {
   repeated uint32 api_versions = 2;
   // Optional features. None are defined yet.
   repeated string capabilities = 3;
-  // Largest pack (in bytes, as uploaded) accepted by `POST .../-/packs`.
+  // Largest pack (in bytes, as uploaded) accepted by `POST .../packs`.
   uint64 max_pack_size = 4;
-  // Largest inline pack (`PushRequest.pack`) accepted by `POST .../-/push`.
+  // Largest inline pack (`PushRequest.pack`) accepted by `POST .../push`.
   uint64 max_inline_pack_size = 5;
   // Object formats this server can host, e.g. ["git"].
   repeated string object_formats = 6;
@@ -66,7 +66,7 @@ message CreateProjectRequest {
 
 // Response of project endpoints.
 message ProjectInfo {
-  // Project path, `owner[/group…]/name`.
+  // Project path, `owner/name`.
   string path = 1;
   // 16 random bytes generated at creation; identifies the project
   // independently of its URL.
@@ -139,7 +139,7 @@ message View {
   // Sorted by name.
   repeated Ref tags = 3;
   // Anonymous proposal refs (`pr-N`), sorted by name. Only fetches that
-  // name them (`FetchRequest.proposals`) and `GET .../-/view` include them.
+  // name them (`FetchRequest.proposals`) and `GET .../view` include them.
   repeated Ref proposals = 4;
 }
 
@@ -147,7 +147,7 @@ message View {
 // Fetch
 // ---------------------------------------------------------------------------
 
-// Body of `POST /api/shelter/v1/projects/{path}/-/fetch`.
+// Body of `POST /api/shelter/v1/projects/{path}/fetch`.
 message FetchRequest {
   // Commits the client already has. The client MUST also have every ancestor
   // of these commits and every object reachable from them. Unknown IDs are
@@ -182,7 +182,7 @@ message FetchResponseHeader {
   bool partial = 2;
 }
 
-// Body of `POST /api/shelter/v1/projects/{path}/-/has`.
+// Body of `POST /api/shelter/v1/projects/{path}/has`.
 message HasRequest {
   repeated bytes commit_ids = 1;
 }
@@ -197,7 +197,7 @@ message HasResponse {
 // Push
 // ---------------------------------------------------------------------------
 
-// Response of `POST /api/shelter/v1/projects/{path}/-/packs`.
+// Response of `POST /api/shelter/v1/projects/{path}/packs`.
 message PackUploadResponse {
   // SHA-256 (lower-case hex) of the whole file the server stored: the pack
   // and its index. Empty if every object in the upload was already present
@@ -222,9 +222,9 @@ message RefUpdate {
   bool force = 4;
 }
 
-// Body of `POST /api/shelter/v1/projects/{path}/-/push`.
+// Body of `POST /api/shelter/v1/projects/{path}/push`.
 message PushRequest {
-  // Packs previously uploaded with `POST .../-/packs` that this push
+  // Packs previously uploaded with `POST .../packs` that this push
   // publishes.
   repeated string packs = 1;
   repeated RefUpdate bookmarks = 2;
@@ -234,7 +234,7 @@ message PushRequest {
   // Client software identification. Recorded in the server operation log.
   string client = 5;
   // Optional inline pack (at most `ServerInfo.max_inline_pack_size` bytes),
-  // ingested exactly like an upload to `POST .../-/packs`.
+  // ingested exactly like an upload to `POST .../packs`.
   bytes pack = 6;
   // Optional features the client can handle in the response. The server
   // MUST NOT use an optional feature that is not listed; unknown entries are
@@ -298,7 +298,7 @@ message OperationSummary {
   repeated string added_packs = 6;
 }
 
-// Response of `GET /api/shelter/v1/projects/{path}/-/ops`, newest first.
+// Response of `GET /api/shelter/v1/projects/{path}/ops`, newest first.
 message OperationLog {
   repeated OperationSummary operations = 1;
 }

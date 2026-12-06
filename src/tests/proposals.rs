@@ -165,7 +165,7 @@ impl Fixture {
     async fn push(&self, caller: Option<&user::Model>, request: pb::PushRequest) -> pb::PushResponse {
         let response = api::project_post(
             &self.state,
-            &format!("{PATH}/-/push"),
+            &format!("{PATH}/push"),
             Vec::new(),
             Body::from(request.encode_to_vec()),
             caller.cloned(),
@@ -198,7 +198,7 @@ impl Fixture {
         let (status, body) = call(
             &self.app,
             "POST",
-            &format!("{PROJECT}/-/packs"),
+            &format!("{PROJECT}/packs"),
             objects.finish().to_vec(),
         )
         .await;
@@ -207,7 +207,7 @@ impl Fixture {
     }
 
     async fn view(&self) -> pb::View {
-        let (status, body) = call(&self.app, "GET", &format!("{PROJECT}/-/view"), vec![]).await;
+        let (status, body) = call(&self.app, "GET", &format!("{PROJECT}/view"), vec![]).await;
         assert_eq!(status, StatusCode::OK);
         pb::View::decode(body).unwrap()
     }
@@ -233,7 +233,6 @@ impl Fixture {
     ) -> (StatusCode, Value) {
         let segments: Vec<String> = PATH
             .split('/')
-            .chain(["-"])
             .chain(resource.split('/'))
             .map(str::to_owned)
             .collect();

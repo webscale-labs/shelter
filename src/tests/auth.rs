@@ -486,7 +486,7 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
     // An anonymous protocol POST (no `Authorization` header) creates the project.
     create_project(&app, "/api/shelter/v1/projects/alice/demo").await;
     let has = pb::HasRequest::default().encode_to_vec();
-    let has_uri = "/api/shelter/v1/projects/alice/demo/-/has";
+    let has_uri = "/api/shelter/v1/projects/alice/demo/has";
 
     // Protocol POSTs: anonymous without a header, the user with a token, 401 with a wrong one.
     for token in [None, Some(created.token.as_str()), Some(issued.token.as_str())] {
@@ -523,7 +523,7 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
 
     // REST writes: a token passes authentication and reaches the resource (a create without a
     // source is a bad body).
-    let rest_uri = "/api/v1/projects/alice/demo/-/proposals";
+    let rest_uri = "/api/v1/projects/alice/demo/proposals";
     let json = br#"{"title": "A proposal"}"#.to_vec();
     let (status, _, body) = send(&app, "POST", rest_uri, Some(&created.token), json.clone()).await;
     assert_eq!((status, rest_code(&body)), (StatusCode::BAD_REQUEST, "bad_json".to_owned()));
@@ -532,7 +532,7 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
     let too_large = vec![b' '; usize::try_from(MAX_JSON_BODY).unwrap() + 1];
     let (status, _, _) = send(&app, "POST", rest_uri, Some(&issued.token), too_large).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    let missing = "/api/v1/projects/alice/missing/-/proposals/1";
+    let missing = "/api/v1/projects/alice/missing/proposals/1";
     let (status, _, body) = send(&app, "DELETE", missing, Some(&issued.token), vec![]).await;
     assert_eq!(
         (status, rest_code(&body)),

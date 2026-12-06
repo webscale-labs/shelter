@@ -338,7 +338,7 @@ impl ServerState {
         })
     }
 
-    /// `POST …/-/proposals`. Like the server, an anonymous create accepts an
+    /// `POST …/proposals`. Like the server, an anonymous create accepts an
     /// empty pack list when the head is already there, and rejects pack IDs
     /// it didn't issue.
     fn create_proposal(&mut self, request: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -395,7 +395,7 @@ impl ServerState {
         Ok(self.detail(&self.rest[number as usize - 1]))
     }
 
-    /// The REST API under `/api/v1/projects/{PROJECT}/-/`.
+    /// The REST API under `/api/v1/projects/{PROJECT}/`.
     fn rest(
         &mut self,
         method: &str,
@@ -743,9 +743,9 @@ fn handle(
     };
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let project_prefix = format!("/api/shelter/v1/projects/{PROJECT}");
-    let rest_prefix = format!("/api/v1/projects/{PROJECT}/-/");
+    let rest_prefix = format!("/api/v1/projects/{PROJECT}/");
     let mut state = state.lock().unwrap();
-    if method != "GET" && !path.ends_with("/-/has") && !path.ends_with("/-/fetch") {
+    if method != "GET" && !path.ends_with("/has") && !path.ends_with("/fetch") {
         state.writes.push(format!("{method} {path}"));
     }
     if let Some(resource) = path.strip_prefix(&rest_prefix) {
@@ -774,8 +774,8 @@ fn handle(
             ..Default::default()
         }
         .encode_to_vec()),
-        (method, path) if path.starts_with(&format!("{project_prefix}/-/")) => {
-            let endpoint = &path[project_prefix.len() + 3..];
+        (method, path) if path.starts_with(&format!("{project_prefix}/")) => {
+            let endpoint = &path[project_prefix.len() + 1..];
             match (method, endpoint) {
                 ("GET", "view") => ok(state.view().encode_to_vec()),
                 ("POST", "has") => {
@@ -1072,7 +1072,7 @@ fn smart_create_and_update() {
         ),
         "{stderr}"
     );
-    assert_eq!(stdout, format!("{}/-/proposals/1\n", server.project_url()));
+    assert_eq!(stdout, format!("{}/proposals/1\n", server.project_url()));
     let proposal = server.rest_proposal(1);
     assert!(proposal.anonymous);
     assert_eq!(proposal.title, "feature one");
@@ -1125,7 +1125,7 @@ fn smart_create_and_update() {
     assert!(stdout.contains(" feature two\n"), "{stdout}");
     assert!(stdout.contains("  1. open   2 changes"), "{stdout}");
     let (stdout, _) = shl.ok(&alice, &["pr", "view", "1", "--web"]);
-    assert_eq!(stdout, format!("{}/-/proposals/1\n", server.project_url()));
+    assert_eq!(stdout, format!("{}/proposals/1\n", server.project_url()));
     let (stdout, _) = shl.ok(&alice, &["pr", "list", "--mine"]);
     assert_eq!(stdout, "#1     open    feature one  (pr-1 → main, by alice)\n");
     let (stdout, stderr) = shl.ok(&alice, &["pr", "list", "--state", "merged"]);

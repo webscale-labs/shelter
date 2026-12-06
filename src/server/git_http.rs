@@ -3,8 +3,9 @@
 //! Serves hosted Shelter projects to plain Git clients (`git clone`, `git fetch`, `git ls-remote`,
 //! CI checkouts, Cargo, Nix, etc.) without touching the operation log or push invariants:
 //!
-//! - `GET /{path}.git/info/refs?service=git-upload-pack` (and `/{path}/info/refs?service=…`)
-//! - `POST /{path}.git/git-upload-pack` (and `/{path}/git-upload-pack` with
+//! - `GET /{owner}/{name}.git/info/refs?service=git-upload-pack` (and
+//!   `/{owner}/{name}/info/refs?service=…`)
+//! - `POST /{owner}/{name}.git/git-upload-pack` (and `/{owner}/{name}/git-upload-pack` with
 //!   `Content-Type: application/x-git-upload-pack-request`)
 //! - `git-receive-pack` is rejected with `403 Forbidden` (read-only; use `shl push`).
 //!
@@ -1396,13 +1397,6 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_route(&Method::GET, "/acme/tools/demo.git/info/refs", None, &empty),
-            Some(GitRoute::InfoRefs {
-                key: ProjectPath::parse("acme/tools/demo").unwrap(),
-                service: None,
-            })
-        );
-        assert_eq!(
             parse_route(
                 &Method::POST,
                 "/alice/demo.git/git-upload-pack",
@@ -1471,7 +1465,7 @@ mod tests {
             "/api/v1/projects/alice/demo.git/info/refs",
             "/_treat/live/info/refs",
             "/assets/app/info/refs",
-            "/single.git/info/refs",
+            "/acme/tools/demo.git/info/refs",
             "/alice/demo.git.git/info/refs",
         ] {
             assert_eq!(

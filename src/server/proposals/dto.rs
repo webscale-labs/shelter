@@ -1,6 +1,7 @@
-//! Wire DTOs of proposals, shared by the REST API (`/api/v1/projects/{path}/-/proposals…`) and
-//! the Treat RPCs ([`super::rpc`]). Names are snake_case on the wire; change IDs are jj's reverse
-//! hex unless a field says otherwise, commit IDs hex.
+//! Wire DTOs of proposals, shared by the REST API
+//! (`/api/v1/projects/{owner}/{name}/proposals…`) and the Treat RPCs ([`super::rpc`]). Names are
+//! snake_case on the wire; change IDs are jj's reverse hex unless a field says otherwise, commit
+//! IDs hex.
 
 use chrono::{DateTime, Utc};
 

@@ -13,7 +13,7 @@
 //!
 //! - a URL (contains `://`), e.g. `https://shelter.example.com/alice/project`;
 //! - `ALIAS:PATH`, the project `PATH` on the server `ALIAS`;
-//! - `owner[/group…]/name`, a project on the default server.
+//! - `owner/name`, a project on the default server.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -55,16 +55,12 @@ pub struct ServerEntry {
     pub url: String,
 }
 
-/// What `shl project list` lists: the projects on `server` under `scope`
+/// What `shl project list` lists: the projects on `server` of `owner`
 /// (empty: all), or those under a URL that still needs discovery.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ListScope {
-    Server { server: String, scope: String },
+    Server { server: String, owner: String },
     Url(String),
-}
-
-fn is_valid_scope(scope: &str) -> bool {
-    scope.split('/').all(is_valid_project_segment)
 }
 
 impl ServersFile {
@@ -178,7 +174,7 @@ impl ServersFile {
             ),
         };
         if !is_valid_project_path(path) {
-            bail!("invalid project path {path:?} (expected `owner[/group…]/name`)");
+            bail!("invalid project path {path:?} (expected `owner/name`)");
         }
         Ok(format!("{server}/{path}"))
     }
@@ -188,20 +184,18 @@ impl ServersFile {
         if scope.contains("://") {
             return Ok(ListScope::Url(scope.to_owned()));
         }
-        let (server, scope) = match scope.split_once(':') {
-            Some((alias, scope)) => (self.url(alias)?, scope),
-            None if !scope.contains('/') && self.servers.contains_key(scope) => {
-                (self.url(scope)?, "")
-            }
+        let (server, owner) = match scope.split_once(':') {
+            Some((alias, owner)) => (self.url(alias)?, owner),
+            None if self.servers.contains_key(scope) => (self.url(scope)?, ""),
             None => (self.require_default_url(&format!("scope {scope}"))?, scope),
         };
-        let scope = scope.trim_end_matches('/');
-        if !scope.is_empty() && !is_valid_scope(scope) {
-            bail!("invalid project path prefix {scope:?}");
+        let owner = owner.trim_end_matches('/');
+        if !owner.is_empty() && !is_valid_project_segment(owner) {
+            bail!("invalid owner {owner:?}");
         }
         Ok(ListScope::Server {
             server: server.to_owned(),
-            scope: scope.to_owned(),
+            owner: owner.to_owned(),
         })
     }
 }
@@ -343,10 +337,7 @@ mod tests {
             file.project_url("home:alice/demo").unwrap(),
             "http://127.0.0.1:8080/prefix/alice/demo"
         );
-        assert_eq!(
-            file.project_url("acme/tools/demo").unwrap(),
-            "https://shelter.example.com/acme/tools/demo"
-        );
+        assert!(file.project_url("acme/tools/demo").is_err());
         let err = file.project_url("nope:alice/demo").unwrap_err().to_string();
         assert!(err.contains("shl server add nope"), "{err}");
         assert!(file.project_url("work:alice").is_err());
@@ -376,9 +367,9 @@ mod tests {
     #[test]
     fn list_scopes() {
         let file = servers();
-        let server = |server: &str, scope: &str| ListScope::Server {
+        let server = |server: &str, owner: &str| ListScope::Server {
             server: server.to_owned(),
-            scope: scope.to_owned(),
+            owner: owner.to_owned(),
         };
         assert_eq!(
             file.list_scope("home").unwrap(),
@@ -389,23 +380,24 @@ mod tests {
             server("https://shelter.example.com", "alice")
         );
         assert_eq!(
-            file.list_scope("home:acme/tools").unwrap(),
-            server("http://127.0.0.1:8080/prefix", "acme/tools")
+            file.list_scope("home:acme").unwrap(),
+            server("http://127.0.0.1:8080/prefix", "acme")
         );
         assert_eq!(
             file.list_scope("home:").unwrap(),
             server("http://127.0.0.1:8080/prefix", "")
         );
         assert_eq!(
-            file.list_scope("acme/tools").unwrap(),
-            server("https://shelter.example.com", "acme/tools")
+            file.list_scope("acme/").unwrap(),
+            server("https://shelter.example.com", "acme")
         );
         assert_eq!(
             file.list_scope("https://x.example/acme").unwrap(),
             ListScope::Url("https://x.example/acme".into())
         );
         assert!(file.list_scope("nope:acme").is_err());
-        assert!(file.list_scope("acme//tools").is_err());
+        assert!(file.list_scope("acme/tools").is_err());
+        assert!(file.list_scope("home:acme/tools").is_err());
         assert!(ServersFile::default().list_scope("alice").is_err());
     }
 }

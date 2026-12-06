@@ -59,7 +59,7 @@ async fn list(app: &Router) -> Vec<String> {
 }
 
 async fn get(app: &Router, path: &str, endpoint: &str) -> Bytes {
-    let (status, body) = call(app, "GET", &format!("{}/-/{endpoint}", uri(path)), vec![]).await;
+    let (status, body) = call(app, "GET", &format!("{}/{endpoint}", uri(path)), vec![]).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     body
 }
@@ -85,7 +85,7 @@ fn push_request(bookmark: &str, pack: Vec<u8>, new: &Bytes) -> pb::PushRequest {
 /// Pushes `pack` inline and creates `bookmark` at `new`.
 async fn push_to(app: &Router, path: &str, bookmark: &str, pack: Vec<u8>, new: &Bytes) {
     let request = push_request(bookmark, pack, new);
-    let uri = format!("{}/-/push", uri(path));
+    let uri = format!("{}/push", uri(path));
     let (status, body) = call(app, "POST", &uri, request.encode_to_vec()).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     let response = pb::PushResponse::decode(body).unwrap();
@@ -99,7 +99,7 @@ async fn fetch_commits(app: &Router, path: &str, haves: Vec<Bytes>) -> usize {
         haves,
         ..Default::default()
     };
-    let uri = format!("{}/-/fetch", uri(path));
+    let uri = format!("{}/fetch", uri(path));
     let (status, body) = call(app, "POST", &uri, request.encode_to_vec()).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     commit_count(&parse_fetch(&body).1)
@@ -275,7 +275,7 @@ async fn pushes_in_flight_continue_after_an_edit_and_fail_after_a_move() {
         .await
         .unwrap_err();
     assert_eq!((err.status, err.code), (StatusCode::NOT_FOUND, "project_not_found"));
-    let uri = format!("{}/-/push", uri("alice/demo"));
+    let uri = format!("{}/push", uri("alice/demo"));
     let request = push_request("third", pack.clone(), &third).encode_to_vec();
     let (status, error) = call_err(&app, "POST", &uri, request).await;
     assert_eq!((status, error.code.as_str()), (StatusCode::NOT_FOUND, "project_not_found"));
@@ -307,7 +307,7 @@ async fn moves_keep_the_project() {
     )
     .await;
     assert_eq!(same.path, "alice/demo");
-    for path in ["bob/tools", "solo", "a//b", "alice/-/x"] {
+    for path in ["bob/tools", "solo", "a//b", "alice/x/y"] {
         let request = pb::UpdateProjectRequest {
             path: Some(path.into()),
             ..Default::default()
@@ -321,43 +321,43 @@ async fn moves_keep_the_project() {
     }
     assert_eq!(info(&app, "alice/demo").await, same);
 
-    // A move to a nested path, with an edit in the same request.
+    // A move to another owner, with an edit in the same request.
     let moved = patch(
         &app,
         "alice/demo",
         pb::UpdateProjectRequest {
             project_id: created.project_id.clone(),
-            path: Some("alice/group/renamed".into()),
+            path: Some("carol/renamed".into()),
             description: Some("moved".into()),
             ..Default::default()
         },
     )
     .await;
-    assert_eq!(moved.path, "alice/group/renamed");
+    assert_eq!(moved.path, "carol/renamed");
     assert_eq!(moved.project_id, created.project_id);
     assert_eq!(moved.description, "moved");
     assert_eq!(moved.op_seq, 2);
     not_found(&app, "alice/demo").await;
-    assert_eq!(info(&app, "alice/group/renamed").await, moved);
-    let view_after = view(&app, "alice/group/renamed").await;
+    assert_eq!(info(&app, "carol/renamed").await, moved);
+    let view_after = view(&app, "carol/renamed").await;
     assert_eq!(view_after.op_seq, 2);
     assert_eq!(view_after.bookmarks, view_before.bookmarks);
     // The log keeps every operation, followed by just the move (no separate edit).
     let mut expected = vec![(2, "move project from alice/demo".to_owned())];
     expected.extend(ops_before);
-    assert_eq!(ops(&app, "alice/group/renamed").await, expected);
-    assert_eq!(list(&app).await, ["alice/group/renamed", "bob/tools"]);
+    assert_eq!(ops(&app, "carol/renamed").await, expected);
+    assert_eq!(list(&app).await, ["bob/tools", "carol/renamed"]);
 
     // Push, fetch and clone work at the new path.
-    assert_eq!(fetch_commits(&app, "alice/group/renamed", vec![]).await, 1);
+    assert_eq!(fetch_commits(&app, "carol/renamed", vec![]).await, 1);
     let (pack, second) = Commit::new("second").file("b.txt", b"b\n", None).pack();
-    push_to(&app, "alice/group/renamed", "next", pack, &second).await;
-    assert_eq!(view(&app, "alice/group/renamed").await.op_seq, 3);
+    push_to(&app, "carol/renamed", "next", pack, &second).await;
+    assert_eq!(view(&app, "carol/renamed").await.op_seq, 3);
     assert_eq!(
-        fetch_commits(&app, "alice/group/renamed", vec![first.clone()]).await,
+        fetch_commits(&app, "carol/renamed", vec![first.clone()]).await,
         1
     );
-    assert_eq!(fetch_commits(&app, "alice/group/renamed", vec![]).await, 2);
+    assert_eq!(fetch_commits(&app, "carol/renamed", vec![]).await, 2);
 
     // The old path is free again.
     let recreated = create_project(&app, &uri("alice/demo")).await;
@@ -475,7 +475,7 @@ async fn deletes_release_everything_and_free_the_path() {
     assert_eq!(fetch_commits(&app, "alice/demo", vec![]).await, 1);
     // An upload that no push published yet.
     let (pending, _) = Commit::new("pending").file("p.txt", b"p\n", None).pack();
-    let packs_uri = format!("{}/-/packs", uri("alice/demo"));
+    let packs_uri = format!("{}/packs", uri("alice/demo"));
     let (status, body) = call(&app, "POST", &packs_uri, pending).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     let packs = store.pack_ids(project).await;
@@ -526,7 +526,7 @@ async fn requests_in_flight_on_a_deleted_project_fail_with_project_not_found() {
     let (pack, first) = Commit::new("first").file("a.txt", b"a\n", None).pack();
     push_to(&app, "alice/demo", "main", pack, &first).await;
     let (uploaded, second) = Commit::new("second").file("b.txt", b"b\n", None).pack();
-    let packs_uri = format!("{}/-/packs", uri("alice/demo"));
+    let packs_uri = format!("{}/packs", uri("alice/demo"));
     let (status, body) = call(&app, "POST", &packs_uri, uploaded).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     let uploaded = pb::PackUploadResponse::decode(body).unwrap().pack_id;
@@ -573,7 +573,7 @@ async fn patch_and_delete_only_apply_to_projects() {
             ("objects/file/00", StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
             ("bogus", StatusCode::NOT_FOUND, "not_found"),
         ] {
-            let uri = format!("{}/-/{endpoint}", uri("alice/demo"));
+            let uri = format!("{}/{endpoint}", uri("alice/demo"));
             let (actual, error) = call_err(&app, method, &uri, vec![]).await;
             assert_eq!((actual, error.code.as_str()), (status, code), "{method} {uri}");
         }

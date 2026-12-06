@@ -10,7 +10,7 @@ use crate::server::api::QueryPairs;
 use crate::server::auth::ApiCaller;
 use crate::server::rest;
 
-/// `GET /api/v1/projects/{path}/-/{resource}`: the REST API's project reads, for a browser
+/// `GET /api/v1/projects/{owner}/{name}/{resource}`: the REST API's project reads, for a browser
 /// session or a bearer token.
 pub async fn handler(
     State(state): State<Arc<AppState>>,

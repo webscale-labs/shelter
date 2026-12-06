@@ -91,7 +91,7 @@ const CREATE_ATTEMPTS: usize = 5;
 /// The `client` of the operations the server publishes for proposals.
 pub(super) const CLIENT: &str = "shelter-server";
 
-/// The body of `POST …/-/proposals` (C5).
+/// The body of `POST …/proposals` (C5).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateProposal {
@@ -129,7 +129,7 @@ pub struct AnonymousSource {
     pub packs: Vec<String>,
 }
 
-/// The body of `PATCH …/-/proposals/{n}` (C5). `state` takes `draft`, `open` (also reopening a
+/// The body of `PATCH …/proposals/{n}` (C5). `state` takes `draft`, `open` (also reopening a
 /// closed proposal), or `closed`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]

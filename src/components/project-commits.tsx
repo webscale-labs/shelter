@@ -34,9 +34,9 @@ const SAMPLE_PAGE: Pick<LogPage, "revset" | "commits" | "more"> = {
 };
 
 /**
- * The Commits section: `/{path}/-/commits` lists the commits of a revset (`?revset=`, every
- * visible commit by default) a page at a time (`?offset=`), and `/{path}/-/commits/{rev}` shows
- * one commit with its changes against its parents.
+ * The Commits section: `/{owner}/{project}/commits` lists the commits of a revset (`?revset=`,
+ * every visible commit by default) a page at a time (`?offset=`), and
+ * `/{owner}/{project}/commits/{rev}` shows one commit with its changes against its parents.
  */
 export function ProjectCommits({
   path,

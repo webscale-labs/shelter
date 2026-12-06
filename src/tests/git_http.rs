@@ -137,7 +137,7 @@ async fn push_inline(
     };
     let (status, body) = api_post(
         app,
-        &format!("/api/shelter/v1/projects/{path}/-/push"),
+        &format!("/api/shelter/v1/projects/{path}/push"),
         req.encode_to_vec(),
     )
     .await;
@@ -302,7 +302,7 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
     let app = store.app(Limits::default()).await;
 
     // Create a project with a custom default bookmark `trunk`.
-    create_project(&app, "acme/tools/demo", "trunk").await;
+    create_project(&app, "acme/demo", "trunk").await;
 
     // Commit 1: empty tree (exercises empty-tree inclusion in Git packfiles).
     let empty_tree = Bytes::from(hex::decode(EMPTY_TREE_HEX).unwrap());
@@ -368,7 +368,7 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
 
     push_inline(
         &app,
-        "acme/tools/demo",
+        "acme/demo",
         pack1.finish(),
         vec![
             ref_update("trunk", None, Some(&c2)),
@@ -390,7 +390,7 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
         ("2", ".git", "clone-v2-dotgit"),
         ("2", "", "clone-v2-bare"),
     ] {
-        let url = format!("{base_url}/acme/tools/demo{suffix}");
+        let url = format!("{base_url}/acme/demo{suffix}");
         let ls = run_git(
             tmp.path(),
             &["-c", &format!("protocol.version={proto}"), "ls-remote", &url],
@@ -457,7 +457,7 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
     );
     let push2 = push_inline(
         &app,
-        "acme/tools/demo",
+        "acme/demo",
         pack2.finish(),
         vec![ref_update("trunk", Some(&c2), Some(&c4))],
         vec![ref_update("v0.2", None, Some(&c4))],
@@ -495,7 +495,7 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
     assert!(!push_out.status.success(), "git push unexpectedly succeeded");
     let (_, info_body) = {
         let req = Request::builder()
-            .uri("/api/shelter/v1/projects/acme/tools/demo")
+            .uri("/api/shelter/v1/projects/acme/demo")
             .body(Body::empty())
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
@@ -537,7 +537,7 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/acme/tools/demo.git/git-upload-pack")
+                .uri("/acme/demo.git/git-upload-pack")
                 .header("content-type", "application/x-git-upload-pack-request")
                 .header("content-encoding", "gzip")
                 .header("git-protocol", "version=2")

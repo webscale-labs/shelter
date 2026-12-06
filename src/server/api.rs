@@ -3,10 +3,10 @@
 //! gives every protocol error response its protobuf body and shows protobuf responses to
 //! browsers as JSON text.
 //!
-//! Project paths have a variable number of segments, so every project endpoint is served by the
-//! catch-all route `/api/shelter/v1/projects/[...rest]`, which splits its path at the first
-//! `/-/`: `/api/shelter/v1/projects/{path}` is the project itself and
-//! `/api/shelter/v1/projects/{path}/-/{endpoint}` its endpoints.
+//! Every project endpoint is served by the catch-all route `/api/shelter/v1/projects/[...rest]`,
+//! whose first two segments are the project path (`owner/name`) and the rest the endpoint:
+//! `/api/shelter/v1/projects/{owner}/{name}` is the project itself and
+//! `/api/shelter/v1/projects/{owner}/{name}/{endpoint}` its endpoints.
 
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -25,7 +25,6 @@ use shelter_proto::http::CAPABILITY_ABORT_RECORD;
 use shelter_proto::http::CAPABILITY_PROPOSALS;
 use shelter_proto::http::CONTENT_TYPE_OBJECT;
 use shelter_proto::http::CONTENT_TYPE_PROTOBUF;
-use shelter_proto::http::ENDPOINT_SEPARATOR;
 use shelter_proto::http::ERROR_CODE_HEADER;
 use shelter_proto::http::MAX_HAS_IDS;
 use shelter_proto::pack::Encoding;
@@ -189,18 +188,23 @@ fn to_json(full_name: &str, body: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(json)
 }
 
-/// The error of the API path `path` that has an empty segment.
+/// The error of the API path `path` that has an empty segment: `400 bad_project_path` when the
+/// segment is in the project path or ends it (`owner/name/`), `404 not_found` otherwise.
 fn empty_segment_error(path: &str) -> ApiError {
     let project_path = path
         .strip_prefix(API_PREFIX)
         .and_then(|path| path.strip_prefix("/projects/"))
         .map(|rest| {
-            rest.split_once(ENDPOINT_SEPARATOR)
-                .map_or(rest, |(path, _)| path)
+            let mut parts = rest.splitn(3, '/');
+            let owner = parts.next().unwrap_or_default();
+            let name = parts.next();
+            let endpoint = parts.next();
+            let bad = owner.is_empty() || name.is_none_or(str::is_empty) || endpoint == Some("");
+            (rest, bad)
         });
     match project_path {
-        Some(path) if path.split('/').any(str::is_empty) => {
-            ApiError::bad_request("bad_project_path", format!("invalid project path {path:?}"))
+        Some((rest, true)) => {
+            ApiError::bad_request("bad_project_path", format!("invalid project path {rest:?}"))
         }
         _ => ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such endpoint"),
     }
@@ -284,12 +288,20 @@ pub async fn list_projects(
     }))
 }
 
-/// Splits `{path}[/-/{endpoint}]` and validates the project path.
+/// Splits `{owner}/{name}[/{endpoint}]` and validates the project path. A slash right after the
+/// project path without an endpoint makes the path invalid.
 fn split_project_path(rest: &str) -> ApiResult<(ProjectPath, &str)> {
-    let (path, endpoint) = rest.split_once(ENDPOINT_SEPARATOR).unwrap_or((rest, ""));
-    let key = ProjectPath::parse(path).ok_or_else(|| {
+    let invalid = |path: &str| {
         ApiError::bad_request("bad_project_path", format!("invalid project path {path:?}"))
-    })?;
+    };
+    let (path, endpoint) = match rest.match_indices('/').nth(1) {
+        Some((at, _)) => (&rest[..at], &rest[at + 1..]),
+        None => (rest, ""),
+    };
+    if endpoint.is_empty() && path.len() < rest.len() {
+        return Err(invalid(rest));
+    }
+    let key = ProjectPath::parse(path).ok_or_else(|| invalid(path))?;
     Ok((key, endpoint))
 }
 
@@ -532,7 +544,7 @@ pub async fn read_body(body: Body, limit: u64) -> ApiResult<Bytes> {
         })
 }
 
-/// `GET .../-/view`. Supports `If-None-Match` with the `ETag` of a previous
+/// `GET .../view`. Supports `If-None-Match` with the `ETag` of a previous
 /// response, so polling for changes is cheap.
 async fn view(project: Arc<Project>, headers: &HeaderMap) -> ApiResult<Response> {
     project.refresh().await?;
@@ -596,7 +608,7 @@ async fn push(
     Ok(response)
 }
 
-/// `GET .../-/ops?limit=N&before=S`: newest first.
+/// `GET .../ops?limit=N&before=S`: newest first.
 async fn ops(project: Arc<Project>, params: &QueryPairs) -> ApiResult<Response> {
     project.refresh().await?;
     let limit = number_param(params, "limit")?.unwrap_or(20).clamp(1, 1000);
@@ -629,7 +641,7 @@ async fn ops(project: Arc<Project>, params: &QueryPairs) -> ApiResult<Response> 
     Ok(Proto(pb::OperationLog { operations }).into_response())
 }
 
-/// `GET .../-/objects/{kind}/{id}`: the raw Git object body.
+/// `GET .../objects/{kind}/{id}`: the raw Git object body.
 ///
 /// Objects are content-addressed and immutable, so responses are cacheable
 /// forever by browsers, proxies and CDNs; put one in front of the server and

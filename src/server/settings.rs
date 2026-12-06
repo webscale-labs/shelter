@@ -287,7 +287,7 @@ pub async fn save_project_issue_type(
         &form.labels_json,
     )
     .await?;
-    Err(treat::redirect_local(format!("/{}/-/settings/issue-types", project.path)).into())
+    Err(treat::redirect_local(format!("/{}/settings/issue-types", project.path)).into())
 }
 
 #[treat::rpc]
@@ -325,7 +325,7 @@ pub async fn change_project_deletion(
         return Err(bad("Type the full project path to confirm deletion").into());
     }
     change_deletion(state, &project, form.cancel).await?;
-    Err(treat::redirect_local(format!("/{}/-/settings/danger-zone", project.path)).into())
+    Err(treat::redirect_local(format!("/{}/settings/danger-zone", project.path)).into())
 }
 
 #[cfg(test)]

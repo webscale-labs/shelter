@@ -95,7 +95,7 @@ async fn loads_a_stack_with_a_merge_from_trunk() {
     let (status, body) = call(
         &app,
         "POST",
-        &format!("{PROJECT}/-/push"),
+        &format!("{PROJECT}/push"),
         request.encode_to_vec(),
     )
     .await;

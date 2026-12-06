@@ -181,7 +181,7 @@ impl Fixture {
         };
         let response = api::project_post(
             &self.state,
-            &format!("{PATH}/-/push"),
+            &format!("{PATH}/push"),
             Vec::new(),
             Body::from(request.encode_to_vec()),
             Some(self.alice.clone()),
@@ -207,7 +207,6 @@ impl Fixture {
     ) -> (StatusCode, Value) {
         let segments: Vec<String> = PATH
             .split('/')
-            .chain(["-"])
             .chain(resource.split('/'))
             .map(str::to_owned)
             .collect();

@@ -33,7 +33,7 @@ import type { NavItem } from "./types";
 
 /**
  * The shell of a project page: the project header and the command palette around the page.
- * `[...rest]/layout.tsx` renders it, so it stays mounted while the sections change.
+ * `[owner]/[project]/layout.tsx` renders it, so it stays mounted while the sections change.
  */
 export function ProjectShell({
   project,

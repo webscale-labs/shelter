@@ -40,7 +40,7 @@ const ENTRY_ICONS: Record<EntryKind, typeof File01Icon> = {
 const IMAGE = /\.(png|jpe?g|gif|webp|avif|ico|svg)$/i;
 
 /**
- * The Files section: `/{path}/-/files[/{rev}[/{file…}]]`, a directory's entries or a file of the
+ * The Files section: `/{owner}/{project}/files[/{rev}[/{file…}]]`, a directory's entries or a file of the
  * revision `rev` (the default bookmark when absent).
  */
 export async function ProjectFiles({ path, segments }: { path: string; segments: string[] }) {

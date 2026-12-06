@@ -248,7 +248,7 @@ impl Fixture {
         };
         let response = api::project_post(
             &self.state,
-            &format!("{}/-/push", self.path),
+            &format!("{}/push", self.path),
             Vec::new(),
             Body::from(request.encode_to_vec()),
             Some(self.alice.clone()),
@@ -265,7 +265,7 @@ impl Fixture {
         let (status, body) = call(
             &self.app,
             "POST",
-            &format!("/api/shelter/v1/projects/{}/-/packs", self.path),
+            &format!("/api/shelter/v1/projects/{}/packs", self.path),
             objects.finish().to_vec(),
         )
         .await;
@@ -296,7 +296,6 @@ impl Fixture {
         let segments: Vec<String> = self
             .path
             .split('/')
-            .chain(["-"])
             .chain(resource.split('/'))
             .map(str::to_owned)
             .collect();

@@ -187,25 +187,18 @@ pub fn normalize_server_url(url: &str) -> anyhow::Result<String> {
     Ok(server_root(&origin, &segments))
 }
 
-/// Splits a project URL into `(server root, project path)` candidates,
-/// shortest server root first. Only candidates with a valid project path
-/// are returned.
-pub fn discovery_candidates(url: &str) -> anyhow::Result<Vec<(String, String)>> {
+/// Splits a project URL into its server root and project path: the project
+/// path is the last two path segments, the server root everything before.
+pub fn split_project_url(url: &str) -> anyhow::Result<(String, String)> {
     let (origin, segments) = parse_url(url)?;
-    let candidates: Vec<_> = (0..=segments.len().saturating_sub(2))
-        .filter(|&k| segments.len() - k >= 2)
-        .map(|k| {
-            (
-                server_root(&origin, &segments[..k]),
-                segments[k..].join("/"),
-            )
-        })
-        .filter(|(_, path)| is_valid_project_path(path))
-        .collect();
-    if candidates.is_empty() {
+    let Some(k) = segments.len().checked_sub(2) else {
         bail!("{url} is not a project URL (expected `<server>/<owner>/<name>`)");
+    };
+    let path = segments[k..].join("/");
+    if !is_valid_project_path(&path) {
+        bail!("{url} is not a project URL: {path:?} is not a valid project path");
     }
-    Ok(candidates)
+    Ok((server_root(&origin, &segments[..k]), path))
 }
 
 /// Server root candidates for a URL that names a server or any project on
@@ -217,7 +210,7 @@ pub fn server_candidates(url: &str) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-/// Probes a candidate server root.
+/// Probes a server root.
 enum Probe {
     Found(pb::ServerInfo),
     /// A Shelter server that doesn't speak this protocol version.
@@ -278,20 +271,16 @@ impl Client {
         format!("{}/{}", self.server, self.project_path)
     }
 
-    /// Finds the server root and project path of a project URL by probing
-    /// `{root}/api/shelter/v1/info` for every possible split.
+    /// Finds the server root and project path of a project URL and checks
+    /// that `{root}/api/shelter/v1/info` is a Shelter server.
     pub async fn discover(url: &str) -> anyhow::Result<(Self, pb::ServerInfo)> {
-        let candidates = discovery_candidates(url)?;
-        let mut unsupported = None;
-        for (server, path) in &candidates {
-            let client = Self::new(server, path)?;
-            match client.probe().await? {
-                Probe::Found(info) => return Ok((client, info)),
-                Probe::Unsupported(versions) => unsupported = Some((server.clone(), versions)),
-                Probe::Absent => {}
-            }
+        let (server, path) = split_project_url(url)?;
+        let client = Self::new(&server, &path)?;
+        match client.probe().await? {
+            Probe::Found(info) => Ok((client, info)),
+            Probe::Unsupported(versions) => Err(not_found_error(url, Some((server, versions)))),
+            Probe::Absent => Err(not_found_error(url, None)),
         }
-        Err(not_found_error(url, unsupported))
     }
 
     /// Like [`Client::discover`] for a URL naming a server root or any
@@ -574,10 +563,10 @@ impl Client {
     }
 
     /// The URL of a REST resource of the project:
-    /// `{server}/api/v1/projects/{path}/-/{resource}`.
+    /// `{server}/api/v1/projects/{owner}/{name}/{resource}`.
     fn rest_url(&self, resource: &str, query: &[(&str, String)]) -> anyhow::Result<String> {
         let mut url = Url::parse(&format!(
-            "{}{REST_PREFIX}/projects/{}/-/{resource}",
+            "{}{REST_PREFIX}/projects/{}/{resource}",
             self.server, self.project_path
         ))?;
         if !query.is_empty() {
@@ -667,7 +656,7 @@ async fn decode<T: Message + Default>(response: reqwest::Response, url: &str) ->
     T::decode(bytes).with_context(|| format!("malformed response from {url}"))
 }
 
-/// The query of a proposal list (`GET …/-/proposals`).
+/// The query of a proposal list (`GET …/proposals`).
 #[derive(Clone, Debug, Default)]
 pub struct ProposalQuery {
     /// `open`, `draft`, `merged`, or `closed`.
@@ -678,7 +667,7 @@ pub struct ProposalQuery {
     pub offset: u64,
 }
 
-/// The body of `POST …/-/proposals`.
+/// The body of `POST …/proposals`.
 #[derive(Clone, Debug, Serialize)]
 pub struct CreateProposal {
     pub title: String,
@@ -701,7 +690,7 @@ pub enum ProposalSource {
     },
 }
 
-/// The body of `PATCH …/-/proposals/{n}`; absent fields stay unchanged.
+/// The body of `PATCH …/proposals/{n}`; absent fields stay unchanged.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ProposalPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -821,50 +810,33 @@ fn not_found_error(url: &str, unsupported: Option<(String, Vec<u32>)>) -> anyhow
 mod tests {
     use super::*;
 
-    fn pairs(candidates: &[(String, String)]) -> Vec<(&str, &str)> {
-        candidates
-            .iter()
-            .map(|(server, path)| (server.as_str(), path.as_str()))
-            .collect()
-    }
-
     #[test]
     fn splits_project_urls() {
-        let candidates = discovery_candidates("https://host/alice/project").unwrap();
-        assert_eq!(pairs(&candidates), [("https://host", "alice/project")]);
-
-        let candidates =
-            discovery_candidates("https://host:8443/prefix/alice/group/project/").unwrap();
         assert_eq!(
-            pairs(&candidates),
-            [
-                ("https://host:8443", "prefix/alice/group/project"),
-                ("https://host:8443/prefix", "alice/group/project"),
-                ("https://host:8443/prefix/alice", "group/project"),
-            ]
+            split_project_url("https://host/alice/project").unwrap(),
+            ("https://host".to_owned(), "alice/project".to_owned())
         );
-    }
-
-    #[test]
-    fn skips_invalid_project_paths() {
-        let candidates = discovery_candidates("http://host/.well-known/alice/project").unwrap();
         assert_eq!(
-            pairs(&candidates),
-            [("http://host/.well-known", "alice/project")]
+            split_project_url("https://host:8443/prefix/alice/project/").unwrap(),
+            (
+                "https://host:8443/prefix".to_owned(),
+                "alice/project".to_owned()
+            )
         );
     }
 
     #[test]
     fn rejects_unusable_urls() {
-        assert!(discovery_candidates("https://host/alice").is_err());
-        assert!(discovery_candidates("https://host").is_err());
-        assert!(discovery_candidates("https://user:pw@host/alice/project").is_err());
-        assert!(discovery_candidates("https://user@host/alice/project").is_err());
-        assert!(discovery_candidates("https://host/alice/project?x=1").is_err());
-        assert!(discovery_candidates("https://host/alice/project#top").is_err());
-        assert!(discovery_candidates("https://host/alice//project").is_err());
-        assert!(discovery_candidates("ssh://host/alice/project").is_err());
-        assert!(discovery_candidates("alice/project").is_err());
+        assert!(split_project_url("https://host/alice").is_err());
+        assert!(split_project_url("https://host").is_err());
+        assert!(split_project_url("https://host/.well-known/project").is_err());
+        assert!(split_project_url("https://user:pw@host/alice/project").is_err());
+        assert!(split_project_url("https://user@host/alice/project").is_err());
+        assert!(split_project_url("https://host/alice/project?x=1").is_err());
+        assert!(split_project_url("https://host/alice/project#top").is_err());
+        assert!(split_project_url("https://host/alice//project").is_err());
+        assert!(split_project_url("ssh://host/alice/project").is_err());
+        assert!(split_project_url("alice/project").is_err());
     }
 
     #[test]

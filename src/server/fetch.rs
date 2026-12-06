@@ -1,4 +1,4 @@
-//! `POST .../-/fetch`: negotiation and pack streaming.
+//! `POST .../fetch`: negotiation and pack streaming.
 //!
 //! The server answers a fetch in a single round trip:
 //!
@@ -355,7 +355,7 @@ fn stream_response(project: Arc<Project>, selection: Selection, abort_record: bo
 }
 
 /// Answers a full clone with `303 See Other` to its content-addressed,
-/// immutable cache entry (`clones/{hash}`, relative to `.../-/fetch`),
+/// immutable cache entry (`clones/{hash}`, relative to `.../fetch`),
 /// building the entry if needed. The redirect target is a plain `GET` that
 /// CDNs and proxies can cache forever, so repeated clones cost the server
 /// one tiny lookup. Only one task builds an entry at a time; concurrent
@@ -408,7 +408,7 @@ async fn cached_clone(project: Arc<Project>, request: pb::FetchRequest) -> ApiRe
 }
 
 fn redirect_to_clone(hash: &str) -> Response {
-    // Relative to `.../-/fetch`, so it works behind path-prefixing proxies.
+    // Relative to `.../fetch`, so it works behind path-prefixing proxies.
     (
         treat::axum::http::StatusCode::SEE_OTHER,
         [(header::LOCATION, format!("clones/{hash}"))],
@@ -416,7 +416,7 @@ fn redirect_to_clone(hash: &str) -> Response {
         .into_response()
 }
 
-/// `GET .../-/clones/{hash}`: a cached full-clone response.
+/// `GET .../clones/{hash}`: a cached full-clone response.
 /// Content-addressed, so it is cacheable forever.
 pub async fn clone_body(
     project: Arc<Project>,

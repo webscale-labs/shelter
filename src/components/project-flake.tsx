@@ -8,7 +8,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
 /**
- * The Flake section: `/{path}/-/flake[/{rev}]`, what `flake.nix` and `flake.lock` in the root
+ * The Flake section: `/{owner}/{project}/flake[/{rev}]`, what `flake.nix` and `flake.lock` in the root
  * directory of the revision `rev` (the default bookmark when absent) say, read without evaluating
  * anything: the description, the inputs with their locked revisions, `nixConfig`, and the names
  * of the `outputs` function's arguments.

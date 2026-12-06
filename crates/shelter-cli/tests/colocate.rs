@@ -303,10 +303,10 @@ fn start_mock_shelter_server() -> MockServer {
                 ("GET", "/api/shelter/v1/projects/alice/broken") => {
                     ("200 OK", "application/x-protobuf", &broken_info)
                 }
-                ("POST", "/api/shelter/v1/projects/alice/demo/-/fetch") => {
+                ("POST", "/api/shelter/v1/projects/alice/demo/fetch") => {
                     ("200 OK", "application/x-shelter-fetch", &empty_fetch)
                 }
-                ("POST", "/api/shelter/v1/projects/alice/broken/-/fetch") => {
+                ("POST", "/api/shelter/v1/projects/alice/broken/fetch") => {
                     ("500 Internal Server Error", "text/plain", b"boom")
                 }
                 _ => ("404 Not Found", "text/plain", b"not found"),

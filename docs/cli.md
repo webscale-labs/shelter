@@ -68,12 +68,12 @@ others listed by `shl help`.
 A **project reference** (`PROJECT`) names a project on a server:
 
 * a URL, e.g. `https://shelter.example.com/alice/project`, of the form
-  `http(s)://host[:port][/prefix]/{path}`;
+  `http(s)://host[:port][/prefix]/{owner}/{name}`;
 * `ALIAS:PATH`, the project `PATH` on the server alias `ALIAS`, e.g.
   `work:alice/project`;
-* `PATH` alone, `owner[/group…]/name`, on the default server.
+* `PATH` alone, `owner/name`, on the default server.
 
-A project path has 2 to 8 segments.
+A project path has exactly two segments, `owner/name`.
 
 A `TARGET` is the name of a Shelter remote of the workspace, or a project
 reference. Without one, `project` commands use the workspace's default
@@ -81,10 +81,10 @@ remote: the only Shelter remote, or `origin` when there are several. `fetch`
 and `push` pick their remote the same way unless `--remote` is given. jj's
 `git.fetch` and `git.push` settings don't apply.
 
-`project list` takes a `SCOPE`: a server alias, an owner, `ALIAS:owner[/group…]`,
-`owner/group…` on the default server, or a URL of a server or of a path on
-it. Without one, it lists the default server, or else the server of the
-workspace's default remote.
+`project list` takes a `SCOPE`: a server alias, an owner on the default
+server, `ALIAS:owner`, or a URL of a server or of an owner on it. Without
+one, it lists the default server, or else the server of the workspace's
+default remote.
 
 ### Server aliases
 
@@ -134,11 +134,11 @@ server root and the project path from the project reference's URL:
 
 1. URLs with a user name or password, a query or a fragment are refused.
    Store credentials with `shl auth login` instead.
-2. For a URL path `s1/…/sn`, the CLI tries
-   `GET {origin}/s1/…/sk/api/shelter/v1/info` for k = 0, 1, …, n−2. The first
-   server that lists API version 1 wins.
-3. The remaining segments `s(k+1)/…/sn` are the project path.
-4. `GET` on the project records its `project-id`, object format, default
+2. For a URL path `s1/…/sn` (n ≥ 2), the last two segments `s(n−1)/sn` are
+   the project path and `{origin}/s1/…/s(n−2)` the server root. The CLI
+   checks `GET {root}/api/shelter/v1/info`; the server must list API
+   version 1.
+3. `GET` on the project records its `project-id`, object format, default
    bookmark and the server's pack limits. `remote add` and `set-url` need an
    existing project.
 
@@ -374,7 +374,7 @@ Which proposal `shl pr` updates:
 3. No tracked proposal found → open a new anonymous proposal: the push
    safety checks run (empty descriptions, private commits, signing per
    `git.sign-on-push`, conflict warnings), the commits are uploaded as
-   packs, `POST /api/v1/projects/{path}/-/proposals` opens `#N`, and
+   packs, `POST /api/v1/projects/{owner}/{name}/proposals` opens `#N`, and
    `pr-N@<remote>` is tracked at once.
 4. A rule that finds several tracked proposals → refused, listing them;
    pass `shl pr NUMBER` or `--new`.
@@ -414,7 +414,7 @@ Updates, options and subcommands:
 * `--dry-run` pushes nothing and changes nothing on the server: it prints
   what would be sent and the proposal that would be opened or edited.
 * `--web` prints the proposal's web page,
-  `<server>/<project>/-/proposals/<N>`.
+  `<server>/<owner>/<name>/proposals/<N>`.
 * `list` shows the project's proposals, most recently updated first;
   `--mine` keeps yours (the server resolves `author=@me` to the caller).
   `view` shows a proposal's state, body, changes and merge groups; the

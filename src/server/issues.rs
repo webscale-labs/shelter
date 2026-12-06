@@ -1045,7 +1045,7 @@ pub async fn create_issue(
 ) -> ActionResult<()> {
     let form = form.into_inner();
     let number = insert_issue(&state.db, &viewer.0.0.user().id, &form).await?;
-    Err(treat::redirect_local(format!("/{}/-/issues/{number}", form.path)).into())
+    Err(treat::redirect_local(format!("/{}/issues/{number}", form.path)).into())
 }
 
 async fn insert_issue(

@@ -70,7 +70,7 @@ use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{ProposalId, ProposalReviewId, ThreadCommentId, UserId};
 
-/// The body of `POST …/-/proposals/{n}/reviews` (C8).
+/// The body of `POST …/proposals/{n}/reviews` (C8).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitReview {

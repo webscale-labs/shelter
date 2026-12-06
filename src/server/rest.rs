@@ -3,9 +3,10 @@
 //! `src/routes/api/v1` hand their requests to these functions.
 //!
 //! Project resources follow the protocol's routing: the catch-all route
-//! `/api/v1/projects/[...rest]` splits its path segments at the first `-` segment into the
-//! project path and the resource. Segments are percent-decoded one by one, so a revision with a
-//! `/` (a bookmark like `feature/x`) is one segment when its `/` is encoded as `%2F`:
+//! `/api/v1/projects/[...rest]` takes its first two path segments as the project path
+//! (`owner/name`) and the rest as the resource. Segments are percent-decoded one by one, so a
+//! revision with a `/` (a bookmark like `feature/x`) is one segment when its `/` is encoded as
+//! `%2F`:
 //!
 //! | Resource | Response |
 //! | --- | --- |
@@ -532,12 +533,9 @@ async fn read_json(body: Body) -> ApiResult<serde_json::Value> {
         .map_err(|err| ApiError::bad_request("bad_json", format!("invalid JSON body: {err}")))
 }
 
-/// Splits the path segments at the first `-` segment into the project path and the resource.
+/// Splits the path segments into the project path (the first two) and the resource.
 fn split_resource(segments: &[String]) -> (&[String], &[String]) {
-    match segments.iter().position(|segment| segment == "-") {
-        Some(at) => (&segments[..at], &segments[at + 1..]),
-        None => (segments, &[]),
-    }
+    segments.split_at(segments.len().min(2))
 }
 
 /// The `404 not_found` of a resource that `method` does not serve.

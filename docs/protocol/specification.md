@@ -48,18 +48,18 @@ sequenceDiagram
     C->>S: GET /api/shelter/v1/projects/{path}
     S-->>C: ProjectInfo
     Note over C,S: Fetch (one round trip)
-    C->>S: POST …/-/fetch FetchRequest{haves}
+    C->>S: POST …/fetch FetchRequest{haves}
     S-->>C: varint(len) FetchResponseHeader ‖ pack (streamed)
     Note over C,S: Small push (two round trips)
-    C->>S: POST …/-/has HasRequest
+    C->>S: POST …/has HasRequest
     S-->>C: HasResponse bitmap
-    C->>S: POST …/-/push PushRequest{pack, updates}
+    C->>S: POST …/push PushRequest{pack, updates}
     S-->>C: PushResponse
     Note over C,S: Large push
-    C->>S: GET …/-/view (lease pre-check)
-    C->>S: POST …/-/packs?base=… (one or more)
+    C->>S: GET …/view (lease pre-check)
+    C->>S: POST …/packs?base=… (one or more)
     S-->>C: PackUploadResponse{pack_id}
-    C->>S: POST …/-/push PushRequest{packs, updates}
+    C->>S: POST …/push PushRequest{packs, updates}
     S-->>C: PushResponse
     Note over C,S: Project management
     C->>S: PATCH /api/shelter/v1/projects/{path} UpdateProjectRequest
@@ -132,7 +132,7 @@ Examples:
 
 Code `0` is reserved as the pack end marker. Codes appear in pack frames and
 in the reference server's index. URL names appear in
-`GET …/-/objects/{kind}/{id}`.
+`GET …/objects/{kind}/{id}`.
 
 A file and a symlink with the same bytes have the same ID, because both are
 Git blobs. They are still different objects. Every set or lookup of objects
@@ -437,15 +437,11 @@ rely on it in three ways:
 
 ### 2.9 Project paths
 
-A project path is `owner[/group…]/name`.
+A project path is `owner/name`.
 
-* 2 to 8 segments, separated by single `/`. No leading or trailing `/`.
+* Exactly 2 segments, separated by a single `/`. No leading or trailing `/`.
 * A segment is 1 to 100 bytes from `[A-Za-z0-9._-]`.
-* A segment is not exactly `-`, does not start with `.`, and does not end
-  with `.git`.
-
-`alice/tools` and `alice/tools/cli` are separate projects and can
-coexist.
+* A segment does not start with `.` and does not end with `.git`.
 
 ### 2.10 Ref names
 
@@ -521,7 +517,7 @@ message RefTarget { repeated bytes terms = 1; }
 ## 3. Pack format
 
 A pack is a streamable container of objects. It is used for upload bodies
-(`POST …/-/packs`), inline pushes (`PushRequest.pack`), fetch responses
+(`POST …/packs`), inline pushes (`PushRequest.pack`), fetch responses
 (after the header) and the reference server's storage.
 
 ### 3.1 Grammar
@@ -727,8 +723,8 @@ abort = 0xFF ‖ varint(len) ‖ Error            Error is the protobuf message 
   the path.
 * The rest of `/api/` is outside the protocol. A server MAY serve other APIs
   there, e.g. a JSON REST API at `/api/v1`.
-* Project endpoints are `/api/shelter/v1/projects/{path}` and
-  `/api/shelter/v1/projects/{path}/-/{endpoint}`. A server MAY live under a
+* Project endpoints are `/api/shelter/v1/projects/{owner}/{name}` and
+  `/api/shelter/v1/projects/{owner}/{name}/{endpoint}`. A server MAY live under a
   path prefix, `https://host/prefix/api/shelter/v1/…`.
 * Breaking change: earlier versions of this document placed the protocol at
   `/api/v1`. Clients and servers from before the move do not interoperate
@@ -981,7 +977,7 @@ the header. A rejected push is **not** an error. It answers `200` with
 
 | Request | Limit |
 | --- | --- |
-| `POST …/-/packs` | `max_pack_size` |
+| `POST …/packs` | `max_pack_size` |
 | Every other POST body, and PATCH bodies | `max(64 MiB, max_inline_pack_size + 1 MiB)` |
 | `PushRequest.pack` | `max_inline_pack_size` (checked after decoding the request) |
 
@@ -996,7 +992,7 @@ at any time. Clients learn them from `ServerInfo`.
 | GET | `/healthz` | `200`, body `ok` |
 | GET | `/api/shelter/v1/info` | §5.1 |
 | GET | `/api/shelter/v1/projects` | §5.2 |
-| GET, POST, PATCH, DELETE | `/api/shelter/v1/projects/{rest…}` | Split `rest` at the **first** `/-/`. The left part is the project path, validated by §2.9. The right part is the endpoint, `""` when absent. |
+| GET, POST, PATCH, DELETE | `/api/shelter/v1/projects/{rest…}` | Split `rest` after its **second** segment. The first two segments are the project path, validated by §2.9; fewer than two answer `400 bad_project_path`. The remainder after the following `/` is the endpoint, `""` when absent. A `/` right after the project path with nothing after it (`owner/name/`) answers `400 bad_project_path`. |
 
 Project endpoints:
 
@@ -1089,7 +1085,7 @@ Response: `ProjectList`.
 * `limit` defaults to 100 and is clamped to 1–1000. A non-numeric value
   answers `400 bad_message`.
 * Paths sort segment by segment, comparing segments byte-wise, so
-  `a/b` < `a/b/c` < `a/b-c`. `prefix` is a plain string prefix of the path.
+  `a/z` < `a-b/a`. `prefix` is a plain string prefix of the path.
 * `next_after` is the last returned path if more results exist, otherwise
   `""`.
 * For projects not loaded in memory, `op_seq`, `default_bookmark` and
@@ -1124,7 +1120,7 @@ description `create project`, an empty client and an empty view. Clients
 use `project_id` to tell whether a changed URL points at the same project.
 A move (§5.13) keeps it; a project created at a freed path gets a new one.
 
-### 5.5 `GET …/-/view`
+### 5.5 `GET …/view`
 
 Response: `View` of the latest operation, with refs sorted by name. Unlike a
 fetch, it includes every proposal ref, so a client can check its leases on
@@ -1133,7 +1129,7 @@ them before a push.
 * Response headers are `ETag: "op-{op_seq}"` and `Cache-Control: no-cache`.
 * A matching `If-None-Match` (§4.8) gets `304 Not Modified`.
 
-### 5.6 `POST …/-/fetch`
+### 5.6 `POST …/fetch`
 
 Request: `FetchRequest`. Response: `200`,
 `Content-Type: application/x-shelter-fetch`, or `303 See Other` (§5.6.4).
@@ -1207,7 +1203,7 @@ Location: clones/{hash}
 
 `hash` is the lower-case hex BLAKE3 of the complete response body (header
 and pack) that the server stored. The location is relative, so against
-`…/-/fetch` it resolves to `…/-/clones/{hash}`, which also works behind
+`…/fetch` it resolves to `…/clones/{hash}`, which also works behind
 path-rewriting proxies.
 
 * Clients MUST follow the redirect with a GET, as HTTP clients do by
@@ -1224,7 +1220,7 @@ streams the response directly with `200` instead. Snapshots are shared by all
 cloners, so they never contain an abort record. A failure while building or
 streaming one aborts the connection.
 
-### 5.7 `GET …/-/clones/{hash}`
+### 5.7 `GET …/clones/{hash}`
 
 * `hash` MUST be 64 lower-case hex characters, else `400 bad_clone_id`.
 * `200` with the stored body, `Content-Type: application/x-shelter-fetch`,
@@ -1240,7 +1236,7 @@ tags, the refs a full clone sends. The Git HTTP clone cache uses the same key.
 The body is written before the pointer. When a new snapshot is built, older
 pointers are deleted at once and older bodies after a grace of 600 seconds.
 
-### 5.8 `POST …/-/has`
+### 5.8 `POST …/has`
 
 Request: `HasRequest`. Response: `HasResponse`.
 
@@ -1253,7 +1249,7 @@ Request: `HasRequest`. Response: `HasResponse`.
   clients split larger sets into several requests.
 * Clients SHOULD check that the bitmap length is `ceil(n / 8)`.
 
-### 5.9 `GET …/-/objects/{kind}/{id}`
+### 5.9 `GET …/objects/{kind}/{id}`
 
 Returns one published object's payload, `Content-Type:
 application/octet-stream`. It is meant for debugging, web frontends and
@@ -1276,7 +1272,7 @@ future lazy fetching.
 A malformed path such as `objects/tree` without an ID answers
 `405 method_not_allowed` in the reference server.
 
-### 5.10 `POST …/-/packs`
+### 5.10 `POST …/packs`
 
 Uploads a pack without publishing it.
 
@@ -1347,7 +1343,7 @@ pack_id = hex(SHA-256(file))
 
 See [../storage.md](../storage.md) for the rest of the layout.
 
-### 5.11 `POST …/-/push`
+### 5.11 `POST …/push`
 
 Request: `PushRequest`. Response: `200 PushResponse` whenever the updates
 were evaluated, or an error.
@@ -1356,7 +1352,7 @@ were evaluated, or an error.
 
 | Field | Meaning |
 | --- | --- |
-| `packs` | Pack IDs from `…/-/packs` to publish. IDs already published are ignored. |
+| `packs` | Pack IDs from `…/packs` to publish. IDs already published are ignored. |
 | `pack` | Optional inline pack, ingested like §5.10 with `packs` as its `?base=` list. |
 | `bookmarks`, `tags` | Compare-and-swap updates. |
 | `proposals` | Compare-and-swap moves of existing proposal refs (§2.10). A push never creates or deletes one. |
@@ -1512,7 +1508,7 @@ Pushes are atomic and linearizable per project, across any number of
 server processes. A push applies all of its updates or none. A successful
 push's `op_seq` is exactly one more than the operation its evaluation read.
 
-### 5.12 `GET …/-/ops?limit=N&before=S`
+### 5.12 `GET …/ops?limit=N&before=S`
 
 Response: `OperationLog`, newest first.
 
@@ -1852,20 +1848,22 @@ can match its user-visible semantics.
 
 1. Accept only `http` and `https`. Refuse URLs with user info, a query or a
    fragment. Drop one trailing `/`. Refuse empty path segments.
-2. For path segments `s1 … sn`, form candidates
-   `(origin/s1/…/sk, s(k+1)/…/sn)` for `k = 0 … n−2`. Keep only candidates
-   whose project part is valid (§2.9). Probe them shortest root first.
+2. For path segments `s1 … sn` with `n ≥ 2`, the project part is
+   `s(n−1)/sn` and the server root is `origin/s1/…/s(n−2)`. The project part
+   MUST be valid (§2.9). There is exactly one candidate.
 3. A probe is `GET {root}/api/shelter/v1/info`. It succeeds when the status is 2xx,
    the content type is exactly `application/x-protobuf`, the body decodes as
    `ServerInfo`, and `api_versions` contains 1.
 4. A non-empty `api_versions` without 1 means "Shelter, unsupported version".
    `401` is an authentication error and stops discovery. Anything else means
    "not here".
-5. The first success wins. `GET {root}/api/shelter/v1/projects/{path}` then records
+5. On success, `GET {root}/api/shelter/v1/projects/{path}` records
    `project_id`, the object format, the default bookmark and both pack limits.
    A recorded `project_id` identifies the project across moves (§5.13.4).
 
-Server-only commands (project listing) probe `k = 0 … n` instead.
+Server-only commands (project listing) have no project part. They probe the
+roots `origin/s1/…/sk` for `k = 0 … n`, shortest first, and the first success
+wins.
 
 ### 7.2 Credentials
 
@@ -2275,8 +2273,7 @@ uploaded-at = 1767225600      # Unix seconds
 | API root | `/api/shelter` |
 | API prefix | `/api/shelter/v1` |
 | Protocol version | 1 |
-| Endpoint separator | `/-/` |
-| Project path segments | 2–8 |
+| Project path segments | 2 |
 | Project segment length | 1–100 |
 | Ref name length | 1–255 bytes |
 | Pack magic, version | `SHPK`, 1 |
@@ -2356,7 +2353,7 @@ Roughly in order of importance:
    today only an authenticating proxy restricts those.
 2. **Tag push** in the CLI. The protocol and server already accept tag
    updates.
-3. **Partial and lazy clones** using `GET …/-/objects/{kind}/{id}`, since
+3. **Partial and lazy clones** using `GET …/objects/{kind}/{id}`, since
    jj's backend API is async and designed for lazily fetched objects.
 4. **Web UI and read APIs**, in progress in this repository: project pages,
    and reads of files, commits, diffs and conflicts through jj-lib on the

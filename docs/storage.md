@@ -142,7 +142,7 @@ server only copies bytes:
 | --- | --- |
 | fetch / clone | plan, then concatenate stored frames: the pusher's delta if the client has its base, the full frame otherwise |
 | repeated full clone | stream one cached snapshot (see [Clone cache](#clone-cache)) |
-| `GET …/-/objects/…` | one ranged read, sent as stored with `Content-Encoding: zstd` (or decompressed once for clients without zstd) |
+| `GET …/objects/…` | one ranged read, sent as stored with `Content-Encoding: zstd` (or decompressed once for clients without zstd) |
 
 Read cost therefore depends on bytes served, not on history depth or how
 much delta work a request could trigger. The server never computes a delta,
@@ -160,8 +160,8 @@ the same answer, so it is built once and stored as a **content-addressed
 snapshot** Asset, recorded in `shelter_clones` with the view it answers.
 Shelter fetches and Git clones (`git-upload-pack`) keep separate snapshots.
 
-A full-clone `POST …/-/fetch` answers `303 See Other` to
-`…/-/clones/{snapshot hash}`. That is a plain `GET` of an immutable,
+A full-clone `POST …/fetch` answers `303 See Other` to
+`…/clones/{snapshot hash}`. That is a plain `GET` of an immutable,
 content-addressed URL, so a CDN or caching proxy in front of the server can
 serve it forever. The server's work per clone drops to one lookup, or to
 nothing when the CDN answers.
@@ -230,7 +230,7 @@ longer show its contents.
 
 **Caches.** Clone snapshots and object URLs are served as immutable. A CDN
 or caching proxy may keep serving pruned content from its cache. Purge the
-project's `…/-/clones/` and `…/-/objects/` URLs from the CDN after a
+project's `…/clones/` and `…/objects/` URLs from the CDN after a
 prune.
 
 **Clients.** Clients that fetched the pruned commits keep them. A client

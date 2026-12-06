@@ -177,12 +177,12 @@ must hold, setup steps included.
 
 Steps (`op`):
 
-* `upload`: `POST /api/shelter/v1/projects/alice/demo/-/packs` with body `pack`
+* `upload`: `POST /api/shelter/v1/projects/alice/demo/packs` with body `pack`
   (hex) and one `?base=` per entry of `bases`. `save_as` names the returned
   `pack_id` for later steps. On success `expect` holds `status: 200`,
   `pack_id_empty` (whether `pack_id` is `""`), `objects_received`,
   `objects_stored`, `commits_stored`.
-* `push`: `POST …/-/push` with a `PushRequest` built from `request`:
+* `push`: `POST …/push` with a `PushRequest` built from `request`:
   `packs`, `pack` (hex inline pack; absent = empty), `bookmarks`, `tags`,
   `proposals` (arrays of `{name, expected, new_target, force}`; `expected` and
   `new_target` are `null` for an **unset** field or an array of hex terms
@@ -193,10 +193,10 @@ Steps (`op`):
   `RefUpdateResult.Outcome` name and `actual` encoded like targets) and, for
   accepted pushes only, `op_seq`. The project has no proposal refs and the
   caller may update none, so a proposal update is always `INVALID`.
-* `view`: `GET …/-/view`. `expect` holds `op_seq` and
+* `view`: `GET …/view`. `expect` holds `op_seq` and
   `bookmarks`/`tags`/`proposals` as objects mapping each name to its target
   terms.
-* `has`: `POST …/-/has` with `commit_ids`. `expect.bitmap` is the hex
+* `has`: `POST …/has` with `commit_ids`. `expect.bitmap` is the hex
   `HasResponse.bitmap`.
 
 In `packs` and `bases`, a string `@label` stands for the `pack_id` saved by

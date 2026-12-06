@@ -15,7 +15,7 @@
 //! ([`cmd_propose`]). Updating one is a compare-and-swap push of `pr-N` from
 //! its last seen commit ([`update_proposal`]); creating one uploads its packs
 //! ([`crate::push::upload_head`]) and opens it over the REST API
-//! (`POST /api/v1/projects/{path}/-/proposals`), which publishes `pr-N`; the
+//! (`POST /api/v1/projects/{owner}/{name}/proposals`), which publishes `pr-N`; the
 //! new proposal is tracked right away. A bookmark proposal (`-b`) pushes its
 //! bookmark like `shl push -b` and opens the proposal for it.
 //!
@@ -1032,7 +1032,7 @@ impl Proposer<'_> {
 
 /// The web page of proposal `#number`.
 fn web_url(entry: &RemoteEntry, number: u64) -> String {
-    format!("{}/{}/-/proposals/{number}", entry.server, entry.path)
+    format!("{}/{}/proposals/{number}", entry.server, entry.path)
 }
 
 /// `revision N`, or `no revision yet`.

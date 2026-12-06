@@ -336,20 +336,6 @@
     "valid": true
   },
   {
-    "description": "owner/group/name",
-    "input": "alice/tools/cli",
-    "kind": "project_path",
-    "name": "path_three_segments",
-    "valid": true
-  },
-  {
-    "description": "8 segments is the maximum",
-    "input": "a/b/c/d/e/f/g/h",
-    "kind": "project_path",
-    "name": "path_eight_segments",
-    "valid": true
-  },
-  {
     "description": "letters, digits, . _ -",
     "input": "Alice_9/my-repo.v2",
     "kind": "project_path",
@@ -364,10 +350,17 @@
     "valid": true
   },
   {
-    "description": "a segment may start with - (only exactly - is reserved)",
+    "description": "a segment may start with -",
     "input": "alice/-x",
     "kind": "project_path",
     "name": "path_segment_dash_prefix",
+    "valid": true
+  },
+  {
+    "description": "a segment may be exactly -",
+    "input": "alice/-",
+    "kind": "project_path",
+    "name": "path_segment_dash",
     "valid": true
   },
   {
@@ -399,10 +392,10 @@
     "valid": false
   },
   {
-    "description": "more than 8 segments",
-    "input": "a/b/c/d/e/f/g/h/i",
+    "description": "more than 2 segments",
+    "input": "alice/tools/cli",
     "kind": "project_path",
-    "name": "path_nine_segments",
+    "name": "path_three_segments",
     "valid": false
   },
   {
@@ -438,13 +431,6 @@
     "input": "alice/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
     "kind": "project_path",
     "name": "path_segment_101",
-    "valid": false
-  },
-  {
-    "description": "a segment that is exactly -",
-    "input": "alice/-/tools",
-    "kind": "project_path",
-    "name": "path_segment_dash",
     "valid": false
   },
   {

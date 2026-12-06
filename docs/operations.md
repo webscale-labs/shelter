@@ -15,7 +15,7 @@ don't check credentials yet:
 | --- | --- |
 | Web pages and RPCs | Signed-in users only |
 | Protocol, `/api/shelter/v1/…` | Anyone who reaches the server can read, push, edit, move and delete every project |
-| Read-only Git Smart HTTP, `/{path}.git/…` and `/{path}/info/refs` | Anyone who reaches the server can clone every project |
+| Read-only Git Smart HTTP, `/{owner}/{name}.git/…` and `/{owner}/{name}/info/refs` | Anyone who reaches the server can clone every project |
 
 Until the server checks the CLI's credentials (specification §11, item 1),
 run it on a trusted network such as a VPN or a tailnet, or put a reverse
@@ -86,14 +86,14 @@ proportional to the bytes served (see [storage.md](storage.md)). On top of
 that:
 
 * **Clones are redirects to immutable snapshots.** A full clone gets
-  `303 See Other` to `…/-/clones/{hash}`, a content-addressed response marked
+  `303 See Other` to `…/clones/{hash}`, a content-addressed response marked
   `immutable`. Behind a CDN, thousands of CI jobs or scrapers cloning the
   same project cost the server one lookup each, or nothing when the CDN
   answers. Git clones over Smart HTTP have their own cached snapshots.
 * **Listing projects is cheap.** `GET /api/shelter/v1/projects` reads one row
   per listed project, pages through at most 1000 at a time, and loads
   nothing into memory.
-* **Objects are immutable URLs.** `GET …/-/objects/{kind}/{id}` responses
+* **Objects are immutable URLs.** `GET …/objects/{kind}/{id}` responses
   carry `Cache-Control: public, max-age=31536000, immutable` and an `ETag`,
   and are sent zstd-compressed as stored to clients that accept it. Put a
   CDN or caching proxy in front and repeated object reads never reach the
