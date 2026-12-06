@@ -4,10 +4,17 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
 import type { PageProps } from "./$types";
 
-export default async function SignInPage({ response }: PageProps) {
+/** `raw` when it is a local path (one leading `/`, not `//` or `/\`), else `/`. */
+function localNext(raw: string | null): string {
+  const next = raw?.replace(/[\t\r\n]/g, "") ?? "";
+  return next.startsWith("/") && next[1] !== "/" && next[1] !== "\\" ? next : "/";
+}
+
+export default async function SignInPage({ request, response }: PageProps) {
+  const next = localNext(request.searchParams.get("next"));
   const [user, enabled] = await Promise.all([visitorUser(), githubAuthEnabled()]);
   if (user) {
-    return response.redirectLocal("/");
+    return response.redirectLocal(next);
   }
 
   return (
@@ -33,12 +40,12 @@ export default async function SignInPage({ response }: PageProps) {
               </p>
             )}
 
-            <GitHubSignInForm next="/" disabled={!enabled} />
+            <GitHubSignInForm next={next} disabled={!enabled} />
 
             <div className="flex flex-col gap-1.5 rounded-md border border-border bg-card-muted px-3 py-2.5">
               <p className="text-caption font-semibold text-foreground">Signing in the CLI?</p>
               <Snippet prompt className="w-full">
-                shl login
+                shl auth login
               </Snippet>
             </div>
           </CardContent>

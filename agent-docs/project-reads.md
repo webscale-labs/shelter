@@ -159,7 +159,8 @@ The protocol is a special-purpose sync interface; the general JSON API belongs a
 | M3 | Diffs: `Snapshot::commit_diff` (against `merge_commit_trees` of the parents) and `compare`, unified patches from jj's line diff, stats, the Commits section with the log and a commit's diff (done) | M2 |
 | M4 | Conflicts: conflicted paths and their kinds, structured regions (also in diffs), `conflicted_commits` for the merge checks, conflicted bookmarks on the overview, conflicted files in `ConflictView` (done) | M3 |
 | M5 | Flake F1 (`src/server/flake.rs`, `reads::flake`, RPC `flake_info`, REST `flake/{rev}`) and the Flake page (done) | M2 |
-| Later | Rename detection (`get_copy_records`), file history, a blame read API (`jj_lib::annotate` backs only proposal diff threads so far, `src/server/repo/annotate.rs`), signature verification for `trunk_merge_changes_signed`, flake evaluation (F2) in the sandbox | — |
+| M6 | Signature verification for `trunk_merge_changes_signed` (`src/server/signing.rs`): SSH signatures (sshsig namespace `git`) verified with `ssh-key` against the `signing_keys` of users without a ban (`KeyRing`, `CommitSignature::{Unsigned, Unverified, Verified}`); users register keys through the `signing_keys` RPCs and REST `/api/v1/user/signing-keys`; proposal gates and commits report verified signers (done) | M2 |
+| Later | Rename detection (`get_copy_records`), file history, a blame read API (`jj_lib::annotate` backs only proposal diff threads so far, `src/server/repo/annotate.rs`), flake evaluation (F2) in the sandbox | — |
 
 ## Testing
 

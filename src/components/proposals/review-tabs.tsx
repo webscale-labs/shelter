@@ -446,7 +446,9 @@ function ChangeRow({
         <span className="text-caption text-foreground">{commit.description}</span>
         <span className="flex items-center gap-2 text-caption text-muted-foreground">
           <span className="font-mono">{shortId(commit.commit_id)}</span>
-          {commit.signed && <span className="text-success">✓ signed</span>}
+          {commit.verified_signer
+            ? <span className="text-success">✓ signed by {commit.verified_signer}</span>
+            : commit.signed && <span className="text-warning">unverified signature</span>}
           {commit.conflicted && <span className="text-destructive">conflicted</span>}
         </span>
       </a>
@@ -638,7 +640,9 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
                     commit {shortId(selectedCommit.commit_id)}
                     {selectedGroup ? ` · ${groupLabel(detail, selectedGroup)}` : ""}
                   </span>
-                  {selectedCommit.signed && <span className="text-caption text-success">✓ signed</span>}
+                  {selectedCommit.verified_signer
+                    ? <span className="text-caption text-success">✓ signed by {selectedCommit.verified_signer}</span>
+                    : selectedCommit.signed && <span className="text-caption text-warning">unverified signature</span>}
                   {selectedCommit.conflicted && (
                     <Badge tone="danger" size="sm">
                       Conflicted

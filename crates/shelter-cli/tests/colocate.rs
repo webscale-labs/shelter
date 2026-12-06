@@ -49,7 +49,11 @@ fn shl_bin() -> &'static str {
     env!("CARGO_BIN_EXE_shl")
 }
 
+/// The API token the mock server accepts; every request must carry it.
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 fn run_shl(cwd: &Path, jj_config: &Path, args: &[&str]) -> Output {
+    let dir = jj_config.parent().unwrap();
     Command::new(shl_bin())
         .current_dir(cwd)
         .env("JJ_CONFIG", jj_config)
@@ -57,6 +61,9 @@ fn run_shl(cwd: &Path, jj_config: &Path, args: &[&str]) -> Output {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("JJ_USER", "Alice")
         .env("JJ_EMAIL", "alice@example.com")
+        .env("SHELTER_CREDENTIALS", dir.join("credentials.toml"))
+        .env("SHELTER_SERVERS", dir.join("servers.toml"))
+        .env("SHELTER_TOKEN", TOKEN)
         .args(args)
         .output()
         .expect("failed to execute shl")
@@ -305,8 +312,17 @@ fn start_mock_shelter_server() -> MockServer {
             let mut parts = first_line.split_whitespace();
             let method = parts.next().unwrap_or("");
             let path = parts.next().unwrap_or("");
+            let authorized = head
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case(&format!("authorization: Bearer {TOKEN}")));
+            let unauthorized = pb::Error {
+                code: "unauthorized".into(),
+                message: "authentication required".into(),
+            }
+            .encode_to_vec();
 
             let (status, ct, body): (&str, &str, &[u8]) = match (method, path) {
+                _ if !authorized => ("401 Unauthorized", "application/x-protobuf", &unauthorized),
                 ("GET", "/api/shelter/v1/info") => {
                     ("200 OK", "application/x-protobuf", &server_info)
                 }

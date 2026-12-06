@@ -71,6 +71,13 @@ impl Fixture {
         let state = store.state(limits).await;
         let app = super::router(state.clone());
         create_project(&app, PROJECT).await;
+        // The reads under test include conflicted commits on `main`.
+        let rules = super::TrunkRules {
+            admin_push: true,
+            signed: false,
+            no_conflicts: false,
+        };
+        super::set_trunk_rules(&state, PATH, rules).await;
         Self { store, state, app }
     }
 

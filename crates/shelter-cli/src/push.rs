@@ -87,6 +87,7 @@ use shelter_proto::refs::is_reserved_bookmark_name;
 use shelter_proto::walk::Planner;
 
 use crate::client::Client;
+use crate::client::ServerError;
 use crate::client::is_server_error;
 use crate::client_id;
 use crate::convert;
@@ -566,8 +567,41 @@ async fn deliver(
                     "The server no longer has packs uploaded by an earlier push; sending them again."
                 )?;
             }
-            Err(err) => return Err(user_err(err)),
+            Err(err) => return Err(push_error(err)),
         }
+    }
+}
+
+/// The hint after a push the server refused because its commits are not
+/// signed with a verified key.
+const SIGNING_HINT: &str = "Sign your commits with an SSH key and register it with Shelter:\n  \
+    jj config set --user signing.behavior own\n  \
+    jj config set --user signing.backend ssh\n  \
+    jj config set --user signing.key ~/.ssh/id_ed25519.pub\n  \
+    jj config set --user git.sign-on-push true\n  \
+    shl key add\n\
+    Then re-sign the commits (e.g. `jj sign -r <revset>`) and push again.";
+
+/// Converts a failed push into a user error, with hints for the server's
+/// trunk rules: `trunk_rule` (unverified signatures or conflicts) and
+/// `forbidden` (direct pushes to the default bookmark).
+fn push_error(err: anyhow::Error) -> CommandError {
+    let message = err
+        .downcast_ref::<ServerError>()
+        .map(|server| server.message.clone());
+    let signing = is_server_error(&err, "trunk_rule")
+        && message.as_deref().is_some_and(|m| m.contains("verified"));
+    let trunk_forbidden = is_server_error(&err, "forbidden")
+        && message
+            .as_deref()
+            .is_some_and(|m| m.contains("default bookmark"));
+    let error = user_err(err);
+    if signing {
+        error.hinted(SIGNING_HINT)
+    } else if trunk_forbidden {
+        error.hinted("Propose the change with `shl proposal` instead.")
+    } else {
+        error
     }
 }
 

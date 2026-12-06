@@ -32,6 +32,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Prefix of the JSON REST API, relative to the server root.
 const REST_PREFIX: &str = "/api/v1";
+/// Most redirects one request follows.
+const MAX_REDIRECTS: usize = 10;
 
 /// An error response from the server.
 #[derive(Debug, thiserror::Error)]
@@ -50,12 +52,74 @@ pub struct Client {
     credential: Option<Credential>,
 }
 
-fn http_client() -> anyhow::Result<reqwest::Client> {
+/// The HTTP client of the CLI. It follows no redirect itself: [`Client`]
+/// follows them, so it decides where the credentials go.
+pub fn http_client() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .user_agent(concat!("shelter-cli/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .build()?)
+}
+
+/// Whether a request to `url` may carry the credentials of the server
+/// rooted at `server`: `url` is the root or below it (same scheme, host,
+/// port, and path prefix on a `/` boundary).
+fn covers(server: &str, url: &Url) -> bool {
+    url.as_str()
+        .strip_prefix(server.trim_end_matches('/'))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
+}
+
+/// The target of a redirect response, resolved against the request URL, or
+/// `None` for any other response.
+fn redirect_target(response: &reqwest::Response) -> anyhow::Result<Option<Url>> {
+    if !matches!(
+        response.status(),
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    ) {
+        return Ok(None);
+    }
+    let Some(location) = response.headers().get(header::LOCATION) else {
+        return Ok(None);
+    };
+    let location = location
+        .to_str()
+        .with_context(|| format!("invalid redirect location from {}", response.url()))?;
+    let target = response
+        .url()
+        .join(location)
+        .with_context(|| format!("invalid redirect location {location:?}"))?;
+    if !matches!(target.scheme(), "http" | "https") {
+        bail!("{} redirected to an unsupported URL {target}", response.url());
+    }
+    Ok(Some(target))
+}
+
+/// Turns `request` into the request that follows a `status` redirect to
+/// `target`: a `303` (and a `301`/`302` of a POST) becomes a GET without a
+/// body, as HTTP clients do. The credentials of the server rooted at
+/// `server` go only to URLs under that root, never to another origin.
+fn redirect_request(request: &mut reqwest::Request, status: StatusCode, target: Url, server: &str) {
+    let to_get = status == StatusCode::SEE_OTHER
+        || (matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND)
+            && *request.method() == Method::POST);
+    if to_get {
+        *request.method_mut() = Method::GET;
+        *request.body_mut() = None;
+        request.headers_mut().remove(header::CONTENT_TYPE);
+        request.headers_mut().remove(header::CONTENT_LENGTH);
+    }
+    if !covers(server, &target) {
+        request.headers_mut().remove(header::AUTHORIZATION);
+        request.headers_mut().remove(header::COOKIE);
+    }
+    *request.url_mut() = target;
 }
 
 /// Turns a non-success response into a [`ServerError`].
@@ -300,11 +364,7 @@ impl Client {
 
     async fn probe(&self) -> anyhow::Result<Probe> {
         let url = format!("{}{API_PREFIX}/info", self.server);
-        let response = self
-            .request(Method::GET, &url)
-            .send()
-            .await
-            .with_context(|| format!("failed to reach {url}"))?;
+        let response = self.execute(self.request(Method::GET, &url), &url).await?;
         let is_protobuf = response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -342,9 +402,9 @@ impl Client {
         match err.downcast_ref::<ServerError>() {
             Some(server) if server.status == StatusCode::UNAUTHORIZED => {
                 let hint = if self.credential.is_some() {
-                    "the stored credentials were rejected; update them with"
+                    "the stored credentials (or $SHELTER_TOKEN) were rejected; sign in again with"
                 } else {
-                    "authenticate with"
+                    "sign in with"
                 };
                 err.context(format!(
                     "{} requires authentication; {hint} `shl auth login {}`",
@@ -355,11 +415,35 @@ impl Client {
         }
     }
 
+    /// Sends `request`, following redirects (see [`redirect_request`]).
+    async fn execute(
+        &self,
+        request: RequestBuilder,
+        url: &str,
+    ) -> anyhow::Result<reqwest::Response> {
+        let mut request = request
+            .build()
+            .with_context(|| format!("invalid request to {url}"))?;
+        for _ in 0..=MAX_REDIRECTS {
+            let again = request.try_clone();
+            let response = self
+                .http
+                .execute(request)
+                .await
+                .with_context(|| format!("failed to reach {url}"))?;
+            let Some(target) = redirect_target(&response)? else {
+                return Ok(response);
+            };
+            let mut next = again
+                .with_context(|| format!("cannot repeat the request to {url} at {target}"))?;
+            redirect_request(&mut next, response.status(), target, &self.server);
+            request = next;
+        }
+        bail!("too many redirects from {url}")
+    }
+
     async fn send(&self, request: RequestBuilder, url: &str) -> anyhow::Result<reqwest::Response> {
-        let response = request
-            .send()
-            .await
-            .with_context(|| format!("failed to reach {url}"))?;
+        let response = self.execute(request, url).await?;
         check(response).await.map_err(|err| self.auth_hint(err))
     }
 
@@ -545,8 +629,9 @@ impl Client {
     /// Starts a fetch and returns its body.
     ///
     /// Full clones may be answered with a `303` redirect to a cached,
-    /// immutable snapshot, which is followed. If the snapshot was superseded
-    /// in between (`clone_expired`), the fetch is retried once.
+    /// immutable snapshot, which is followed with a GET (credentials only
+    /// under the server root). If the snapshot was superseded in between
+    /// (`clone_expired`), the fetch is retried once.
     pub async fn fetch(&self, request: &pb::FetchRequest) -> anyhow::Result<FetchBody> {
         let url = self.project_url("fetch");
         let body = request.encode_to_vec();
@@ -646,6 +731,75 @@ impl Client {
         self.rest(Method::PUT, &url, Some(&serde_json::json!({})))
             .await
     }
+
+    /// Checks the credential for the server: `GET …/info`, which needs an
+    /// authenticated caller. `Ok(false)` when the server answers `401`.
+    pub async fn check_auth(&self) -> anyhow::Result<bool> {
+        let url = self.api_url("/info", &[])?;
+        let response = self.execute(self.request(Method::GET, &url), &url).await?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            return Ok(false);
+        }
+        check(response).await?;
+        Ok(true)
+    }
+
+    /// Whether this client sends a credential.
+    pub fn has_credential(&self) -> bool {
+        self.credential.is_some()
+    }
+
+    /// The URL of a REST resource of the caller:
+    /// `{server}/api/v1/user/{segments…}`.
+    fn user_url(&self, segments: &[&str]) -> anyhow::Result<String> {
+        let mut url = Url::parse(&format!("{}{REST_PREFIX}/user", self.server))?;
+        url.path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("invalid server URL {}", self.server))?
+            .extend(segments);
+        Ok(url.into())
+    }
+
+    /// The caller's SSH signing keys.
+    pub async fn signing_keys(&self) -> anyhow::Result<Vec<SigningKey>> {
+        let url = self.user_url(&["signing-keys"])?;
+        self.rest(Method::GET, &url, None::<&()>).await
+    }
+
+    /// Registers an OpenSSH public key (`ssh-ed25519 AAAA… comment`) as a
+    /// signing key of the caller.
+    pub async fn add_signing_key(&self, title: &str, public_key: &str) -> anyhow::Result<SigningKey> {
+        let url = self.user_url(&["signing-keys"])?;
+        let body = serde_json::json!({ "title": title, "public_key": public_key });
+        self.rest(Method::POST, &url, Some(&body)).await
+    }
+
+    /// Removes the caller's signing key `id`.
+    pub async fn remove_signing_key(&self, id: &str) -> anyhow::Result<()> {
+        let url = self.user_url(&["signing-keys", id])?;
+        let request = self
+            .request(Method::DELETE, &url)
+            .header(header::ACCEPT, "application/json");
+        self.send(request, &url).await?;
+        Ok(())
+    }
+}
+
+/// A signing key of the caller (`GET /api/v1/user/signing-keys`).
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct SigningKey {
+    #[serde(deserialize_with = "clean")]
+    pub id: String,
+    #[serde(deserialize_with = "clean")]
+    pub title: String,
+    /// E.g. `ssh-ed25519`.
+    #[serde(deserialize_with = "clean")]
+    pub key_type: String,
+    /// `SHA256:…`.
+    #[serde(deserialize_with = "clean")]
+    pub fingerprint: String,
+    /// RFC 3339.
+    #[serde(deserialize_with = "clean")]
+    pub created_at: String,
 }
 
 async fn decode<T: Message + Default>(response: reqwest::Response, url: &str) -> anyhow::Result<T> {
@@ -890,5 +1044,69 @@ mod tests {
         assert!(normalize_server_url("https://host/#top").is_err());
         assert!(normalize_server_url("ssh://host").is_err());
         assert!(normalize_server_url("host").is_err());
+    }
+
+    #[test]
+    fn credentials_stay_under_the_server_root() {
+        let url = |url: &str| Url::parse(url).unwrap();
+        assert!(covers("https://host", &url("https://host/api/shelter/v1/info")));
+        assert!(covers("https://host/shelter", &url("https://host/shelter/x?y=1")));
+        assert!(covers("https://host/shelter", &url("https://host/shelter")));
+        assert!(!covers("https://host/shelter", &url("https://host/shelterx/y")));
+        assert!(!covers("https://host/shelter", &url("https://host/other")));
+        assert!(!covers("https://host", &url("https://host.evil/x")));
+        assert!(!covers("https://host", &url("https://host:8443/x")));
+        assert!(!covers("https://host", &url("http://host/x")));
+        assert!(!covers("https://host", &url("https://host@evil/x")));
+    }
+
+    fn authorized_post(url: &str) -> reqwest::Request {
+        let mut request = reqwest::Request::new(Method::POST, Url::parse(url).unwrap());
+        let headers = request.headers_mut();
+        headers.insert(header::AUTHORIZATION, "Bearer secret".parse().unwrap());
+        headers.insert(header::CONTENT_TYPE, CONTENT_TYPE_PROTOBUF.parse().unwrap());
+        *request.body_mut() = Some(b"request".to_vec().into());
+        request
+    }
+
+    #[test]
+    fn clone_redirect_keeps_credentials_on_the_server() {
+        let fetch = "https://host/api/shelter/v1/projects/a/b/fetch";
+        let mut request = authorized_post(fetch);
+        let target = Url::parse(fetch).unwrap().join("clones/abc").unwrap();
+        redirect_request(&mut request, StatusCode::SEE_OTHER, target, "https://host");
+        assert_eq!(*request.method(), Method::GET);
+        assert!(request.body().is_none());
+        assert!(request.headers().get(header::CONTENT_TYPE).is_none());
+        assert_eq!(
+            request.url().as_str(),
+            "https://host/api/shelter/v1/projects/a/b/clones/abc"
+        );
+        assert_eq!(
+            request.headers().get(header::AUTHORIZATION).unwrap(),
+            "Bearer secret"
+        );
+    }
+
+    #[test]
+    fn redirect_to_another_origin_drops_credentials() {
+        let mut request = authorized_post("https://host/api/shelter/v1/projects/a/b/fetch");
+        let target = Url::parse("https://cdn.example/clones/abc").unwrap();
+        redirect_request(&mut request, StatusCode::SEE_OTHER, target, "https://host");
+        assert!(request.headers().get(header::AUTHORIZATION).is_none());
+        assert_eq!(request.url().as_str(), "https://cdn.example/clones/abc");
+
+        // A 307 repeats the method and body, still without credentials.
+        let mut request = authorized_post("https://host/api/shelter/v1/info");
+        let target = Url::parse("http://host/api/shelter/v1/info").unwrap();
+        redirect_request(
+            &mut request,
+            StatusCode::TEMPORARY_REDIRECT,
+            target,
+            "https://host",
+        );
+        assert_eq!(*request.method(), Method::POST);
+        assert!(request.body().is_some());
+        assert!(request.headers().get(header::AUTHORIZATION).is_none());
     }
 }

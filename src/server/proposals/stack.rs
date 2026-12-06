@@ -21,8 +21,9 @@
 //!   ([`Review`]). Which of them count toward the gate (maintainers, the author excluded) is
 //!   the caller's [`GroupStatus`].
 //! - [`gates`] → [`MergeGates`] per group: role, approvals, checks (`not_configured`, never
-//!   blocking, decision D2), conflicts, signatures, next in line, and drafts above. The gate
-//!   types are wire DTOs with snake_case names.
+//!   blocking, decision D2), conflicts, verified signatures (after
+//!   [`Stack::verify_signatures`]), next in line, and drafts above. The gate types are wire DTOs
+//!   with snake_case names.
 //!
 //! # Choke points
 //!
@@ -53,6 +54,7 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 use jj_lib::backend::ChangeId;
 use jj_lib::backend::CommitId;
+use jj_lib::backend::SecureSig;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::revset::ResolvedRevsetExpression;
@@ -69,6 +71,7 @@ use crate::server::repo::job;
 use crate::server::repo::job::JobError;
 use crate::server::repo::snapshot::ResolveError;
 use crate::server::repo::snapshot::Snapshot;
+use crate::server::signing::KeyRing;
 
 /// Most commits a stack may hold; [`load`] refuses a larger one with `stack_too_large`.
 pub const MAX_STACK_COMMITS: usize = 1000;
@@ -82,8 +85,14 @@ pub struct StackCommit {
     pub parents: Vec<CommitId>,
     /// The commit's tree is a jj conflict.
     pub conflicted: bool,
-    /// The commit carries a signature (not verified).
+    /// The commit carries a signature, verified or not.
     pub signed: bool,
+    /// The signature and the data it signs, as [`load`] read them; `None` when the commit is
+    /// unsigned or was not read through jj.
+    pub secure_sig: Option<SecureSig>,
+    /// The user whose registered key made a valid signature of the commit, once
+    /// [`Stack::verify_signatures`] ran. The signature gate needs one.
+    pub verified_signer: Option<String>,
 }
 
 /// The commits of `base..head`, parents first, with their choke points.
@@ -174,6 +183,17 @@ impl Stack {
             by_commit,
             by_change,
             choke_points,
+        }
+    }
+
+    /// Verifies the signature of every commit with `keys`, setting each
+    /// [`StackCommit::verified_signer`].
+    pub fn verify_signatures(&mut self, keys: &KeyRing) {
+        for commit in &mut self.commits {
+            commit.verified_signer = keys
+                .verify_secure_sig(commit.secure_sig.as_ref())
+                .signer()
+                .map(str::to_owned);
         }
     }
 
@@ -340,6 +360,8 @@ pub async fn load(snapshot: &Snapshot, base: &CommitId, head: &CommitId) -> ApiR
                     parents: commit.parent_ids().to_vec(),
                     conflicted: commit.has_conflict(),
                     signed: commit.is_signed(),
+                    secure_sig: commit.store_commit().secure_sig.clone(),
+                    verified_signer: None,
                     commit_id: id,
                 });
             }
@@ -572,9 +594,9 @@ pub struct ConflictGate {
 pub struct SignatureGate {
     /// The project requires signed changes.
     pub required: bool,
-    /// Reverse-hex change IDs of the group's commits without a signature (signatures are not
-    /// verified).
-    pub unsigned_change_ids: Vec<String>,
+    /// Reverse-hex change IDs of the group's commits without a verified signature: unsigned,
+    /// or signed by a key no active user registered, or not validly.
+    pub unverified_change_ids: Vec<String>,
     pub satisfied: bool,
 }
 
@@ -655,11 +677,11 @@ pub fn gates(
             satisfied: !settings.no_conflicts || conflicted_change_ids.is_empty(),
             conflicted_change_ids,
         };
-        let unsigned_change_ids = changes(|commit| !commit.signed);
+        let unverified_change_ids = changes(|commit| commit.verified_signer.is_none());
         let signatures = SignatureGate {
             required: settings.changes_signed,
-            satisfied: !settings.changes_signed || unsigned_change_ids.is_empty(),
-            unsigned_change_ids,
+            satisfied: !settings.changes_signed || unverified_change_ids.is_empty(),
+            unverified_change_ids,
         };
         let ready = approvals.satisfied && conflicts.satisfied && signatures.satisfied;
         reports.push(MergeGates {
@@ -709,6 +731,8 @@ mod tests {
                 parents: parents.iter().map(|&parent| commit(parent)).collect(),
                 conflicted: false,
                 signed: true,
+                secure_sig: None,
+                verified_signer: Some("alice".to_owned()),
             })
             .collect();
         let head = commits
@@ -1009,7 +1033,7 @@ mod tests {
     fn gates_block_on_drafts_above_and_report_unconfigured_checks() {
         let mut stack = linear();
         stack.commits[3].conflicted = true;
-        stack.commits[1].signed = false;
+        stack.commits[1].verified_signer = None;
         let groups = stack.partition(&[change(1), change(2)]).groups;
         let statuses = [
             GroupStatus {
@@ -1054,7 +1078,7 @@ mod tests {
         assert!(!second.draft_above && !second.blocked_above);
         assert!(second.signatures.satisfied);
         assert_eq!(
-            second.signatures.unsigned_change_ids,
+            second.signatures.unverified_change_ids,
             [change(2).reverse_hex()]
         );
 
@@ -1073,7 +1097,7 @@ mod tests {
     #[test]
     fn gates_check_role_approvals_and_signatures() {
         let mut stack = linear();
-        stack.commits[0].signed = false;
+        stack.commits[0].verified_signer = None;
         let groups = stack.partition(&[change(1)]).groups;
         let statuses = [
             GroupStatus {

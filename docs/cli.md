@@ -54,9 +54,13 @@ shl project edit   [TARGET] [--description TEXT] [--default-bookmark NAME]
                    [--path NEW_PATH]           edit, or move on the same server
 shl project delete [TARGET] [--yes]
 shl server add NAME URL [--default] | remove NAME | list | default NAME
-shl auth login [SERVER] [--username U]
+shl auth login [SERVER] [--no-browser | --with-token | --username U]
+shl auth status [SERVER]
 shl auth logout [SERVER]
 shl auth list
+shl key add [PATH] [--title T] [--remote R | --server S]
+shl key list [--remote R | --server S]
+shl key remove ID|FINGERPRINT [--remote R | --server S]
 ```
 
 The global jj options apply to every command: `-R/--repository`,
@@ -191,30 +195,97 @@ shl project delete old --yes                # `old` is a remote name
 
 ## Credentials
 
+Every request to a Shelter server needs a signed-in user: the protocol's
+reads and writes, clone and fetch, and the REST API. `shl` sends the
+credential of the server on each of them.
+
 ```sh
-shl auth login work                                         # a server alias; asks for a bearer token
-shl auth login https://shelter.example.com --username alice # asks for a password
+shl auth login work                                         # a server alias; signs in through the browser
+shl auth login work --no-browser                            # prints the page and code only
+shl auth login https://shelter.example.com --with-token     # reads an API token from stdin
+shl auth login https://shelter.example.com --username alice # Basic, asks for a password (for a proxy)
+shl auth status work                                        # checks that the server accepts the credential
 shl auth list
 shl auth logout work
 ```
 
-Without `SERVER`, `login` and `logout` use the default server.
+Without `SERVER`, `login`, `status` and `logout` use the default server.
 
-* On a terminal, the secret is read without echo. Otherwise it is the first
-  line of stdin, so scripts can pipe it in.
+* `login` without flags uses the device authorization grant (RFC 8628) of
+  the server, client `shl`: it prints the verification page
+  (`<server>/device`) and a code like `WXYZ-1234`, opens the page with the
+  code filled in in your browser (skip with `--no-browser`), and waits until
+  you approve the CLI there while signed in. The server then issues an API
+  token (90 days), which is stored as a bearer token.
+* `--with-token` reads an API token instead, e.g. one an operator issued
+  with `shelter-server token create --user <login>`.
+* With `--with-token` or `--username`, the secret is read without echo on a
+  terminal. Otherwise it is the first line of stdin, so scripts can pipe it
+  in.
+* `status` sends an authenticated request (`GET …/api/shelter/v1/info`) and
+  reports whether the server accepts the credential; it fails when there is
+  none or the server answers `401`.
 * Credentials are stored in `$SHELTER_CREDENTIALS`, or in
   `credentials.toml` in the `shelter` directory of the platform config
   directory, with mode 0600.
 * Entries are keyed by server root URL. A request uses the entry with the
   longest key that is a prefix of the request URL, on a `/` boundary.
-* `SHELTER_TOKEN` overrides the file with a bearer token.
+* `SHELTER_TOKEN` overrides the file with a bearer token, for every server.
 * A bearer token is sent as `Authorization: Bearer …`, a user name and
-  password as `Authorization: Basic …`.
-* The server identifies the user of a bearer token on its POSTs (an operator
-  issues one with `shelter-server token create --user <login>`), and answers
-  `401` for a wrong one; it ignores Basic credentials, which an
-  authenticating proxy in front of it can check (see the
-  [specification](protocol/specification.md#72-credentials)).
+  password as `Authorization: Basic …`. The server accepts an API token as
+  the Basic password too (that is how `git` sends it), but only on the
+  protocol: `shl pr` and `shl key` use the JSON API, which takes a bearer
+  token only, so they need `login` without `--username`. A Basic password
+  that is not a token is for an authenticating proxy in front of the server.
+* `shl` follows redirects itself and sends the credential only to URLs under
+  the server root, so a redirect to another origin (or another path on the
+  same host) gets no `Authorization` header. The clone redirect
+  (`…/fetch` → `…/clones/{hash}`) stays under the root and keeps it.
+* A `401` fails the command with a hint to run `shl auth login <server>`.
+
+## Signing
+
+A project can require that commits landing on its default bookmark
+("trunk") through a direct push are signed with a verified key. A signed
+commit is **verified** when its SSH signature is valid and was made by a
+public key registered to an active Shelter user; it is then attributed to
+that user. The committer's email doesn't matter. Only SSH signatures (jj's
+`ssh` signing backend) can be verified; OpenPGP and X.509 signatures count
+as unverified.
+
+To sign with jj and register the key:
+
+```sh
+jj config set --user signing.behavior own
+jj config set --user signing.backend ssh
+jj config set --user signing.key ~/.ssh/id_ed25519.pub
+jj config set --user git.sign-on-push true   # sign unsigned commits of yours on push
+shl key add                                  # registers jj's signing.key
+```
+
+When a push to trunk is refused because its commits aren't signed with a
+verified key (`trunk_rule`), `shl push` prints the server's message (it
+names the commits) and these steps as a hint. Re-sign the commits
+(`jj sign -r <revset>`) and push again.
+
+### `shl key`
+
+`shl key` manages the signing keys of your account on a server
+(`/api/v1/user/signing-keys`).
+
+* `key add [PATH]` uploads an OpenSSH public key (`ssh-ed25519 AAAA…`). PATH
+  is a public key file, or a private key file whose `.pub` file is read.
+  Without PATH it uses jj's settings: `signing.backend` must be `ssh` and
+  `signing.key` set, either the key itself or an absolute path (`~/`
+  expanded) to a public or private key, as for jj. `--title` defaults to the
+  key's comment. A key registered by anyone already fails with `key_exists`.
+* `key list` prints the fingerprint (`SHA256:…`), type, title and date
+  added of each key.
+* `key remove` takes a key's ID or fingerprint.
+* The server is that of `--remote R` (a Shelter remote of the workspace), or
+  `--server S` (an alias or URL). Without either, it is the server of the
+  workspace's default remote (the only one, or `origin`), else the default
+  server.
 
 ## Behaviour
 
@@ -327,6 +398,8 @@ anything.
 | `git.sign-on-push` is set | Your unsigned commits are signed before planning (not on `--dry-run`) | Same |
 | `-c`/`--named` and the push fails or is a dry run | No bookmark is created | Bookmarks may be kept |
 | A bookmark name is reserved for proposal refs (`pr-N` or `pr-N/...`) | Refused with `-b`, `-c` and `--named`; skipped with a warning otherwise (`pr-N@<remote>` refs are skipped silently) | n/a |
+| The push creates, moves or deletes the default bookmark, and the project disallows direct pushes to it or you are not a project admin | Server refuses (`403 forbidden`); the message is shown with a hint to use `shl proposal` | n/a |
+| A commit landing on the default bookmark is not signed with a verified key, or is conflicted, under the project's trunk rules | Server refuses (`409 trunk_rule`, naming the commits); for signatures, a hint shows the jj signing setup and `shl key add` ([Signing](#signing)) | n/a |
 
 Rewriting a pushed commit and pushing again is allowed, because the lease
 still matches. This is the normal jj workflow.
@@ -516,4 +589,3 @@ because both would use the same `name@remote` bookmarks and
 * Tags are fetched but not pushed.
 * Only repositories with jj's Git backend (SHA-1) are supported, which is
   what `jj git init` and `shl init` create.
-* The server does not yet check credentials on the protocol endpoints.

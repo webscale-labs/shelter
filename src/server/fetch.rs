@@ -357,8 +357,9 @@ fn stream_response(project: Arc<Project>, selection: Selection, abort_record: bo
 /// Answers a full clone with `303 See Other` to its content-addressed,
 /// immutable cache entry (`clones/{hash}`, relative to `.../fetch`),
 /// building the entry if needed. The redirect target is a plain `GET` that
-/// CDNs and proxies can cache forever, so repeated clones cost the server
-/// one tiny lookup. Only one task builds an entry at a time; concurrent
+/// the client may cache forever (`private`: every request is authenticated,
+/// so no shared cache may keep it), and repeated clones of one view cost the
+/// server one tiny lookup. Only one task builds an entry at a time; concurrent
 /// cloners wait for it. Responses larger than the cache limit are streamed
 /// instead. Storing an entry retires the entries of earlier views; they stay
 /// downloadable for the superseded grace period.
@@ -430,7 +431,7 @@ pub async fn clone_body(
     let cache_headers = [
         (
             header::CACHE_CONTROL,
-            "public, max-age=31536000, immutable".to_owned(),
+            "private, max-age=31536000, immutable".to_owned(),
         ),
         (header::ETAG, etag.clone()),
     ];

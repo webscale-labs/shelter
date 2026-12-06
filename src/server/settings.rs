@@ -31,6 +31,9 @@ pub struct GeneralSettings {
     pub signed: bool,
     pub no_conflicts: bool,
     pub admin_push: bool,
+    /// Whether the viewer is a project admin, who alone can change the trunk bookmark and the
+    /// trunk rules.
+    pub can_edit_trunk: bool,
 }
 
 #[treat::schema]
@@ -105,9 +108,11 @@ pub async fn general_settings(
     path: String,
     include_bookmarks: bool,
 ) -> treat::Result<Option<GeneralSettings>> {
-    let Some(project) = authorized_project(state, viewer.0.0.user(), &path).await? else {
+    let viewer = viewer.0.0.user();
+    let Some(project) = authorized_project(state, viewer, &path).await? else {
         return Ok(None);
     };
+    let can_edit_trunk = projects::project_admin(&state.db, &project.id, viewer).await?;
     let mut bookmarks = Vec::new();
     if include_bookmarks {
         let path = ProjectPath::parse(&project.path).ok_or_else(|| bad("Invalid project path"))?;
@@ -135,6 +140,7 @@ pub async fn general_settings(
         signed: project.trunk_merge_changes_signed,
         no_conflicts: project.trunk_merge_no_conflicts,
         admin_push: project.trunk_moved_by_admin_push,
+        can_edit_trunk,
     }))
 }
 
@@ -161,19 +167,41 @@ pub async fn save_project_settings(
     form: ValidatedForm<SaveProjectSettings>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
-    let project = writable_project(state, viewer.0.0.user(), &form.path, &form.project_id).await?;
-    apply_settings(state, project, form).await?;
+    let viewer = viewer.0.0.user();
+    let project = writable_project(state, viewer, &form.path, &form.project_id).await?;
+    apply_settings(state, viewer, project, form).await?;
     Ok(())
 }
 
+/// Saves `form` over `project`. A maintainer may save the description; changing the trunk
+/// bookmark or a trunk rule (compared with the stored row) needs a project admin.
 async fn apply_settings(
     state: &AppState,
+    viewer: &user::Model,
     project: project::Model,
     form: SaveProjectSettings,
 ) -> treat::Result<()> {
     let role = ProjectRole::parse(&form.role).ok_or_else(|| bad("Choose a project role"))?;
     if !(1..=10).contains(&form.approvals) {
         return Err(bad("Choose between 1 and 10 approvals"));
+    }
+    let approvals = if form.require_approvals {
+        form.approvals
+    } else {
+        0
+    };
+    let trunk_changed = (!form.trunk_only && form.default_bookmark != project.default_bookmark)
+        || role != project.trunk_merge_role
+        || approvals != project.trunk_merge_approvals_required
+        || form.checks != project.trunk_merge_checks_pass
+        || form.signed != project.trunk_merge_changes_signed
+        || form.no_conflicts != project.trunk_merge_no_conflicts
+        || form.admin_push != project.trunk_moved_by_admin_push;
+    if trunk_changed && !projects::project_admin(&state.db, &project.id, viewer).await? {
+        return Err(treat::Error::public(
+            "Only project admins can change trunk rules and the trunk bookmark",
+        )
+        .with_status(FailureStatus::FORBIDDEN));
     }
     if !form.trunk_only {
         if form.description.len() > 2048 || form.default_bookmark.is_empty() {
@@ -194,12 +222,15 @@ async fn apply_settings(
                 return Err(bad("Choose an existing, unconflicted bookmark"));
             }
         }
+        // An unchanged bookmark stays out of the update, so it cannot undo a concurrent change.
+        let default_bookmark =
+            (form.default_bookmark != project.default_bookmark).then_some(form.default_bookmark);
         state.registry.update(
             &path,
             Ok(Some(ProjectId::new(*project.id.uuid().as_bytes()))),
             pb::UpdateProjectRequest {
                 description: Some(form.description.trim().to_owned()),
-                default_bookmark: Some(form.default_bookmark),
+                default_bookmark,
                 ..Default::default()
             },
             async |info: &pb::ProjectInfo, at| {
@@ -211,15 +242,14 @@ async fn apply_settings(
             },
         ).await.map_err(rpc_error)?;
     }
+    if !trunk_changed {
+        return Ok(());
+    }
     // The registry owns the description and bookmark; update only the policy columns here.
     project::ActiveModel {
         id: Set(project.id),
         trunk_merge_role: Set(role),
-        trunk_merge_approvals_required: Set(if form.require_approvals {
-            form.approvals
-        } else {
-            0
-        }),
+        trunk_merge_approvals_required: Set(approvals),
         trunk_merge_checks_pass: Set(form.checks),
         trunk_merge_changes_signed: Set(form.signed),
         trunk_merge_no_conflicts: Set(form.no_conflicts),
@@ -335,16 +365,12 @@ mod tests {
     use crate::server::typeid::UserId;
     use crate::tests::TestStore;
 
-    #[tokio::test]
-    async fn settings_require_maintenance_and_keep_the_mirror_in_sync() {
-        let store = TestStore::new().await;
-        let path = "alice/example";
-        let state = store.state(Limits::default()).await;
-        let key = ProjectPath::parse(path).unwrap();
+    /// Creates the project `path` with the trunk bookmark `main` and mirrors it into its row.
+    async fn create_project(state: &AppState, path: &str) {
         state
             .registry
             .create(
-                &key,
+                &ProjectPath::parse(path).unwrap(),
                 pb::CreateProjectRequest {
                     object_format: Some(pb::ObjectFormat {
                         name: "git".into(),
@@ -362,7 +388,15 @@ mod tests {
             )
             .await
             .unwrap();
-        projects::reconcile(&state).await.unwrap();
+        projects::reconcile(state).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn settings_require_maintenance_and_keep_the_mirror_in_sync() {
+        let store = TestStore::new().await;
+        let path = "alice/example";
+        let state = store.state(Limits::default()).await;
+        create_project(&state, path).await;
         let mut contributor = user::Model {
             id: UserId::new(),
             username: "alice".into(),
@@ -392,6 +426,7 @@ mod tests {
         let project_id = project.id.to_string();
         apply_settings(
             &state,
+            &contributor,
             project,
             SaveProjectSettings {
                 path: path.into(),
@@ -422,6 +457,7 @@ mod tests {
         let project_id = updated.id.to_string();
         apply_settings(
             &restarted,
+            &contributor,
             updated,
             SaveProjectSettings {
                 path: path.into(),
@@ -447,5 +483,102 @@ mod tests {
         assert_eq!(updated.description, "Updated description");
         assert_eq!(updated.default_bookmark, "main");
         assert_eq!(updated.trunk_merge_approvals_required, 0);
+    }
+
+    /// A maintainer may save the description with the stored trunk values, but changing a trunk
+    /// rule needs a project admin; an admin collaborator may change it.
+    #[tokio::test]
+    async fn trunk_settings_need_a_project_admin() {
+        use crate::server::entities::project_collaborator;
+        use crate::server::typeid::ProjectCollaboratorId;
+
+        let store = TestStore::new().await;
+        let path = "alice/example";
+        let state = store.state(Limits::default()).await;
+        create_project(&state, path).await;
+        let row = project::Entity::find()
+            .filter(project::Column::Path.eq(path))
+            .one(&state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut users = Vec::new();
+        for (name, role) in [
+            ("bob", ProjectRole::Maintainer),
+            ("carol", ProjectRole::Admin),
+        ] {
+            let user = user::ActiveModel {
+                id: Set(UserId::new()),
+                username: Set(name.into()),
+                display_name: Set(name.into()),
+                email: Set(format!("{name}@example.test")),
+                bio: Set(String::new()),
+                avatar_url: Set(None),
+                is_admin: Set(false),
+                created_at: Set(Utc::now()),
+            }
+            .insert(&state.db)
+            .await
+            .unwrap();
+            project_collaborator::ActiveModel {
+                id: Set(ProjectCollaboratorId::new()),
+                project_id: Set(row.id.clone()),
+                user_id: Set(user.id.clone()),
+                role: Set(role),
+                pending_invite: Set(false),
+                created_at: Set(Utc::now()),
+            }
+            .insert(&state.db)
+            .await
+            .unwrap();
+            users.push(user);
+        }
+        let [maintainer, admin] = &users[..] else {
+            unreachable!()
+        };
+        let stored = |row: &project::Model, description: &str| SaveProjectSettings {
+            path: path.into(),
+            project_id: row.id.to_string(),
+            trunk_only: false,
+            description: description.into(),
+            default_bookmark: row.default_bookmark.clone(),
+            role: row.trunk_merge_role.as_str().into(),
+            approvals: row.trunk_merge_approvals_required.clamp(1, 10),
+            require_approvals: row.trunk_merge_approvals_required > 0,
+            checks: row.trunk_merge_checks_pass,
+            signed: row.trunk_merge_changes_signed,
+            no_conflicts: row.trunk_merge_no_conflicts,
+            admin_push: row.trunk_moved_by_admin_push,
+        };
+        let reload = async || {
+            authorized_project(&state, admin, path)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+
+        let mut changed = stored(&row, "Signed");
+        changed.signed = !row.trunk_merge_changes_signed;
+        let error = apply_settings(&state, maintainer, row.clone(), changed)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), treat::axum::http::StatusCode::FORBIDDEN);
+        let description = row.description.clone();
+        let row = reload().await;
+        assert_eq!(row.description, description);
+
+        apply_settings(&state, maintainer, row.clone(), stored(&row, "Maintained"))
+            .await
+            .unwrap();
+        let row = reload().await;
+        assert_eq!(row.description, "Maintained");
+
+        let mut changed = stored(&row, "Maintained");
+        changed.signed = !row.trunk_merge_changes_signed;
+        let signed = changed.signed;
+        apply_settings(&state, admin, row.clone(), changed)
+            .await
+            .unwrap();
+        assert_eq!(reload().await.trunk_merge_changes_signed, signed);
     }
 }

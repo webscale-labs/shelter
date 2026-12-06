@@ -35,7 +35,13 @@
 //!    fast-forward keeps the old target reachable), plus the publisher's
 //!    extra pins; only commits not pinned yet. Prune keeps pinned commits
 //!    ([`Project::pinned_commits`]), so proposal history stays readable.
-//! 5. A new operation `seq + 1` is written with create-if-absent. If another
+//! 5. A protocol push that changes the project's default bookmark (trunk)
+//!    follows [`PushContext::trunk`] ([`check_trunk`]): without the right to
+//!    push it, the whole request fails with `403 forbidden`; a move whose
+//!    landing commits (reachable from the new target, not from the old)
+//!    break `trunk_merge_changes_signed` or `trunk_merge_no_conflicts`
+//!    fails with `409 trunk_rule`. Server publishes are exempt.
+//! 6. A new operation `seq + 1` is written with create-if-absent. If another
 //!    server process won the race, the push is re-evaluated against the new
 //!    state and retried.
 
@@ -60,12 +66,15 @@ use shelter_proto::refs::validate_ref_target;
 use shelter_proto::walk::Planner;
 use shelter_proto::walk::WalkError;
 
+use treat::axum::http::StatusCode;
+
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::ingest::ingest_pack;
 use crate::server::project::Overlay;
 use crate::server::project::Project;
 use crate::server::project::ProjectSource;
+use crate::server::signing::KeyRing;
 use crate::server::storage::now_millis;
 
 const MAX_ATTEMPTS: usize = 5;
@@ -79,6 +88,24 @@ pub struct PushContext {
     pub source_bookmarks: HashSet<String>,
     /// Bookmarks that are an open proposal's `to_bookmark`: their old target is pinned on a non-fast-forward move.
     pub target_bookmarks: HashSet<String>,
+    /// The rules of protocol pushes to the default bookmark, which
+    /// [`proposals::access::push_context`](crate::server::proposals::access::push_context)
+    /// always sets for a protocol push. `None` applies none: server publishes, which
+    /// [`Authority::Server`] exempts anyway, and tests of the push logic alone.
+    pub trunk: Option<TrunkRules>,
+}
+
+/// The rules of a protocol push to the project's default bookmark (trunk).
+pub struct TrunkRules {
+    /// Whether the caller may create, move, or delete the default bookmark:
+    /// `trunk_moved_by_admin_push` is set and the caller is a project admin.
+    pub may_push: bool,
+    /// `trunk_merge_changes_signed`: every landing commit needs a verified signature.
+    pub require_signed: bool,
+    /// `trunk_merge_no_conflicts`: no landing commit may be conflicted.
+    pub no_conflicts: bool,
+    /// The registered signing keys; loaded when `require_signed` and `may_push`.
+    pub keys: Option<KeyRing>,
 }
 
 /// Who asks for a [`publish`].
@@ -322,6 +349,11 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
         }
 
         verify_closure(project, &overlay).await?;
+        if request.authority == Authority::Protocol
+            && let Some(rules) = &request.context.trunk
+        {
+            check_trunk(project, &overlay, rules, &changes).await?;
+        }
 
         let [bookmarks, tags, proposals] = refs;
         let seq = current.seq + 1;
@@ -373,6 +405,134 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
         "concurrent_push",
         "the project is being updated concurrently; try again",
     ))
+}
+
+/// Applies the trunk `rules` to the change of the project's default bookmark
+/// among `changes`, if any (decision 2 of the CLI auth work):
+///
+/// - without [`TrunkRules::may_push`], creating, moving, or deleting it fails
+///   with `403 forbidden`;
+/// - a create or move whose landing commits ([`landing_commits`]) include one
+///   without a verified signature (with `require_signed`) or a conflicted one
+///   (with `no_conflicts`) fails with `409 trunk_rule`, naming the bookmark and
+///   the commits.
+async fn check_trunk(
+    project: &Project,
+    overlay: &Overlay,
+    rules: &TrunkRules,
+    changes: &[pb::RefChange],
+) -> ApiResult<()> {
+    let trunk = &project.config.default_bookmark;
+    let Some(change) = changes
+        .iter()
+        .find(|change| change.kind() == RefKind::Bookmark && change.name == *trunk)
+    else {
+        return Ok(());
+    };
+    if !rules.may_push {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!(
+                "pushing the default bookmark {trunk} needs a project admin, with direct admin \
+                 pushes allowed in the project settings; open a proposal instead"
+            ),
+        ));
+    }
+    if !rules.require_signed && !rules.no_conflicts {
+        return Ok(());
+    }
+    let Some(new) = change
+        .new_target
+        .as_ref()
+        .and_then(pb::RefTarget::as_normal)
+    else {
+        // A delete lands nothing.
+        return Ok(());
+    };
+    let landing = landing_commits(project, overlay, change.old_target.as_ref(), new);
+    let mut unverified = Vec::new();
+    let mut conflicted = Vec::new();
+    for (id, commit) in &landing {
+        if rules.no_conflicts && commit.root_tree.len() > 1 {
+            conflicted.push(to_hex(id));
+        }
+        if rules.require_signed {
+            let payload = project
+                .read_payload(Some(overlay), ObjectKind::Commit, id)
+                .await?;
+            let verified = rules
+                .keys
+                .as_ref()
+                .is_some_and(|keys| keys.verify_payload(&payload).is_verified());
+            if !verified {
+                unverified.push(to_hex(id));
+            }
+        }
+    }
+    let mut reasons = Vec::new();
+    if !unverified.is_empty() {
+        reasons.push(format!(
+            "not signed with a verified key: {}",
+            unverified.join(", ")
+        ));
+    }
+    if !conflicted.is_empty() {
+        reasons.push(format!("conflicted: {}", conflicted.join(", ")));
+    }
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "trunk_rule",
+        format!(
+            "the default bookmark {trunk} only takes commits that follow its rules; {}",
+            reasons.join("; ")
+        ),
+    ))
+}
+
+/// The commits that moving a bookmark from `old` (`None`: a create) to the
+/// single commit `new` lands: those reachable from `new`, in the server's
+/// graph or the push's `overlay`, and not from any commit of `old`. Not the
+/// root commit.
+fn landing_commits(
+    project: &Project,
+    overlay: &Overlay,
+    old: Option<&pb::RefTarget>,
+    new: &Bytes,
+) -> Vec<(Bytes, Arc<pb::Commit>)> {
+    project.with_graph(|graph| {
+        let mut landing = Vec::new();
+        // The pushed commits lead down to the graph, whose commits never have
+        // a pushed commit as an ancestor, so none of them is reachable from `old`.
+        let mut frontier = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![new.clone()];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(node) = graph.lookup(&id) {
+                frontier.push(node);
+            } else if let Some(commit) = overlay.commits.get(&id) {
+                stack.extend(commit.parents.iter().cloned());
+                landing.push((id, commit.clone()));
+            }
+        }
+        let haves: Vec<_> = old
+            .into_iter()
+            .flat_map(pb::RefTarget::added_ids)
+            .filter_map(|id| graph.lookup(id))
+            .collect();
+        for node in graph.missing(&frontier, &haves) {
+            let id = graph.id(node);
+            if let Some(commit) = graph.commit(id) {
+                landing.push((id.clone(), commit.clone()));
+            }
+        }
+        landing
+    })
 }
 
 /// Whether `change` pins the commits of its old target (see the module

@@ -33,6 +33,7 @@ pub const PREFIX_THREAD_COMMENT: &str = "thread_comment";
 pub const PREFIX_THREAD_COMMENT_REVISION: &str = "thread_comment_revision";
 pub const PREFIX_ISSUE_TYPE: &str = "issue_type";
 pub const PREFIX_SERVER_INVITE: &str = "server_invite";
+pub const PREFIX_SIGNING_KEY: &str = "signing_key";
 
 /// Errors returned when parsing a TypeID string.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -282,4 +283,9 @@ define_typeid!(
     ServerInviteId,
     PREFIX_SERVER_INVITE,
     "Typed TypeID (`server_invite_...`) for `server_invites`."
+);
+define_typeid!(
+    SigningKeyId,
+    PREFIX_SIGNING_KEY,
+    "Typed TypeID (`signing_key_...`) for `signing_keys`."
 );

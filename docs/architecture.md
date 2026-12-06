@@ -100,6 +100,20 @@ Everything else is immutable, content-addressed pack data kept as Treat
 Assets, which the server releases once no operation needs it. See
 [storage.md](storage.md).
 
+### Every protocol request is authenticated
+
+The protocol and the read-only Git Smart HTTP routes need an API token on
+every request: `Authorization: Bearer` from `shl`, or the HTTP Basic password
+from `git`. Tokens are `treat-auth` API tokens, issued by the web UI, the
+CLI's device sign-in, or `shelter-server token`. Authorization is by role:
+any user reads and pushes ordinary bookmarks and tags, creates need the
+caller's own owner segment, edits and deletes a maintainer, and direct pushes
+to the default bookmark follow the project's Trunk rules (admin push, verified
+SSH signatures, no conflicts), checked inside the push's write lock against
+the commits that land. See §7.2 and §5.11.6b of the
+[specification](protocol/specification.md) and
+[authentication.md](../agent-docs/authentication.md).
+
 ### Built on jj-cli
 
 `shl` registers its commands with jj-cli's `CliRunner`. Config loading
@@ -135,9 +149,11 @@ shl push
  ├─ small: build one pack                                → POST …/push {pack, ref CAS updates}
  │  large: GET …/view lease check; packs ≤ max-pack-size
  │         POST …/packs?base=… for each                  → POST …/push {packs, ref CAS updates}
- │     server: decode, hash every object, dedupe;
+ │     server: authenticate the token (401 otherwise);
+ │             decode, hash every object, dedupe;
  │             store a full frame per object (+ the uploaded delta);
  │             evaluate updates, verify closure (Planner(ProjectSource)),
+ │             apply the default bookmark rules (403 forbidden / 409 trunk_rule),
  │             insert operation (project, seq+1), update the in-memory index
  │             → maybe compact in the background
  └─ refs.lock; jj transaction: set name@origin, export refs/remotes/origin/*;

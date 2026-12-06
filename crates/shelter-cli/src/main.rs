@@ -2,7 +2,7 @@
 //!
 //! The binary is a complete jj CLI (jj-cli's `CliRunner`) with extra
 //! top-level commands: `init`, `clone`, `fetch`, `push`, `proposal` (`pr`),
-//! `remote`, `project`, `server` and `auth`. Repositories use jj's Git
+//! `remote`, `project`, `server`, `auth` and `key`. Repositories use jj's Git
 //! backend, colocated or not. Shelter remotes' remote-tracking bookmarks and
 //! tracked proposal refs (`pr-N@<remote>`) are mirrored as Git refs
 //! `refs/remotes/<remote>/*`; nothing is ever sent over the Git protocol.
@@ -13,6 +13,7 @@ mod clone;
 mod convert;
 mod credentials;
 mod fetch;
+mod keys;
 mod objects;
 mod pending;
 mod project;
@@ -94,6 +95,9 @@ enum ShelterCommand {
     /// Manage credentials for Shelter servers
     #[command(subcommand)]
     Auth(auth::AuthCommand),
+    /// Manage the SSH signing keys of your Shelter account
+    #[command(subcommand)]
+    Key(keys::KeyCommand),
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -205,7 +209,8 @@ async fn run_shelter_command(
         ShelterCommand::Remote(subcommand) => remotes::cmd_remote(ui, command, subcommand).await,
         ShelterCommand::Project(subcommand) => project::cmd_project(ui, command, subcommand).await,
         ShelterCommand::Server(subcommand) => servers::cmd_server(ui, subcommand),
-        ShelterCommand::Auth(subcommand) => auth::cmd_auth(ui, subcommand),
+        ShelterCommand::Auth(subcommand) => auth::cmd_auth(ui, subcommand).await,
+        ShelterCommand::Key(subcommand) => keys::cmd_key(ui, command, subcommand).await,
     }
 }
 

@@ -236,6 +236,11 @@ pub fn lookup(url: &str) -> anyhow::Result<Option<Credential>> {
     select(&file, env_token, url)
 }
 
+/// Whether `$SHELTER_TOKEN` is set, which overrides the credentials file.
+pub fn env_token_set() -> bool {
+    std::env::var_os(TOKEN_ENV).is_some_and(|token| !token.is_empty())
+}
+
 /// Stores `credential` for the server root URL `server`, replacing any
 /// previous entry.
 pub fn store(server: &str, credential: Credential) -> anyhow::Result<()> {

@@ -575,6 +575,7 @@ async fn pins_keep_proposal_history_through_pushes_compaction_and_prune() {
         writable_proposals: ["pr-1".to_owned()].into(),
         source_bookmarks: ["feature".to_owned()].into(),
         target_bookmarks: ["main".to_owned()].into(),
+        trunk: None,
     };
     let (bookmark, proposal) = (pb::RefKind::Bookmark, pb::RefKind::Proposal);
     let pinned = || -> Vec<Bytes> { project.pinned_commits().iter().cloned().collect() };

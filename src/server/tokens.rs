@@ -1,6 +1,6 @@
 //! API tokens: the bearer tokens that `shl` sends (`Authorization: Bearer <token>`), which
 //! [`ApiCaller`](crate::server::auth::ApiCaller) and
-//! [`MaybeApiCaller`](crate::server::auth::MaybeApiCaller) accept.
+//! [`ProtocolCaller`](crate::server::auth::ProtocolCaller) accept.
 //!
 //! `treat-auth` keeps them in its auth store, only as SHA-256 hashes, each with its user's
 //! token version: a ban or a password reset (which change it) ends them, as do their expiry

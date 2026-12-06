@@ -1811,3 +1811,348 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
     assert_eq!(*project.pinned_commits(), [c1.clone(), c3.clone()].into());
     assert_eq!(clone_location().await, clone_before);
 }
+
+/// Sends a protocol or Git Smart HTTP request with the `Authorization` header `authorization`, or
+/// without credentials (`None`), and gives the status, the response headers, and the body.
+async fn call_as(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    authorization: Option<&str>,
+    body: Vec<u8>,
+) -> (StatusCode, treat::axum::http::HeaderMap, Bytes) {
+    let mut request = Request::builder().method(method).uri(uri);
+    request = match authorization {
+        Some(value) => request.header("authorization", value),
+        None => request.header(super::ANONYMOUS, "1"),
+    };
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, body)
+}
+
+/// The protocol error code of a response's headers.
+fn error_code(headers: &treat::axum::http::HeaderMap) -> &str {
+    headers
+        .get("shelter-error-code")
+        .map_or("", |code| code.to_str().unwrap())
+}
+
+/// Every protocol method and the Git Smart HTTP routes need credentials (decision 1): an
+/// anonymous request gets 401 `unauthorized` (Git: with `WWW-Authenticate`), and Git accepts an
+/// API token as the HTTP Basic password.
+#[tokio::test]
+async fn protocol_and_git_requests_need_an_api_token() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let app = super::router(state.clone());
+    create_project(&app, PROJECT).await;
+    let bob = super::user_with_token(&state, "bob", false).await;
+
+    let has = pb::HasRequest::default().encode_to_vec();
+    let patch = pb::UpdateProjectRequest {
+        description: Some("x".into()),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    for (method, uri, body) in [
+        ("GET", "/api/shelter/v1/info".to_owned(), vec![]),
+        ("GET", "/api/shelter/v1/projects".to_owned(), vec![]),
+        ("GET", PROJECT.to_owned(), vec![]),
+        ("GET", format!("{PROJECT}/view"), vec![]),
+        ("POST", format!("{PROJECT}/has"), has.clone()),
+        ("POST", format!("{PROJECT}/push"), vec![]),
+        ("POST", "/api/shelter/v1/projects/bob/new".to_owned(), vec![]),
+        ("PATCH", PROJECT.to_owned(), patch.clone()),
+        ("DELETE", PROJECT.to_owned(), vec![]),
+    ] {
+        for authorization in [None, Some("Bearer wrong"), Some("Basic Z2l0Ondyb25n")] {
+            let (status, headers, _) = call_as(&app, method, &uri, authorization, body.clone()).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri} {authorization:?}");
+            assert_eq!(error_code(&headers), "unauthorized", "{method} {uri}");
+        }
+    }
+    // A token passes, as Bearer or as the Basic password.
+    for authorization in [bob.bearer(), bob.basic()] {
+        let (status, _, body) = call_as(
+            &app,
+            "POST",
+            &format!("{PROJECT}/has"),
+            Some(&authorization),
+            has.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{authorization}: {body:?}");
+    }
+
+    let refs = "/alice/demo.git/info/refs?service=git-upload-pack";
+    for authorization in [None, Some("Basic Z2l0Ondyb25n")] {
+        let (status, headers, _) = call_as(&app, "GET", refs, authorization, vec![]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{authorization:?}");
+        assert_eq!(headers["www-authenticate"], "Basic realm=\"Shelter\"");
+    }
+    for authorization in [bob.basic(), bob.bearer()] {
+        let (status, headers, _) = call_as(&app, "GET", refs, Some(&authorization), vec![]).await;
+        assert_eq!(status, StatusCode::OK, "{authorization}");
+        assert_eq!(
+            headers["content-type"],
+            "application/x-git-upload-pack-advertisement"
+        );
+    }
+}
+
+/// Decision 5: a create needs the caller's own owner segment (or a server admin) and makes the
+/// caller the owner; edits, moves, and deletes need a maintainer, and a move to another owner
+/// segment follows the create rule.
+#[tokio::test]
+async fn creates_need_the_callers_owner_segment_and_writes_a_maintainer() {
+    use sea_orm::EntityTrait as _;
+
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let app = super::router(state.clone());
+    let bob = super::user_with_token(&state, "bob", false).await;
+    let carol = super::user_with_token(&state, "carol", false).await;
+    let create = pb::CreateProjectRequest {
+        object_format: Some(git_format()),
+        ..Default::default()
+    }
+    .encode_to_vec();
+
+    let (status, headers, _) = call_as(
+        &app,
+        "POST",
+        "/api/shelter/v1/projects/alice/x",
+        Some(&bob.bearer()),
+        create.clone(),
+    )
+    .await;
+    assert_eq!(
+        (status, error_code(&headers)),
+        (StatusCode::FORBIDDEN, "forbidden")
+    );
+    let (status, _, body) = call_as(
+        &app,
+        "POST",
+        "/api/shelter/v1/projects/bob/x",
+        Some(&bob.bearer()),
+        create.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+    let info = pb::ProjectInfo::decode(body).unwrap();
+    let id = ProjectId::from_bytes(&info.project_id).unwrap();
+    let row = crate::server::entities::project::Entity::find_by_id(
+        crate::server::typeid::ProjectId::from_uuid(id.uuid()),
+    )
+    .one(&state.db)
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(row.owner_id, Some(bob.user.id.clone()));
+
+    // Carol maintains nothing: no edit, no delete.
+    let edit = pb::UpdateProjectRequest {
+        description: Some("hers".into()),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let uri = "/api/shelter/v1/projects/bob/x";
+    for (method, body) in [("PATCH", edit.clone()), ("DELETE", vec![])] {
+        let (status, headers, _) = call_as(&app, method, uri, Some(&carol.bearer()), body).await;
+        assert_eq!(
+            (status, error_code(&headers)),
+            (StatusCode::FORBIDDEN, "forbidden"),
+            "{method}"
+        );
+    }
+    // Bob may edit his project, but not move it under another owner.
+    let (status, _, _) = call_as(&app, "PATCH", uri, Some(&bob.bearer()), edit).await;
+    assert_eq!(status, StatusCode::OK);
+    let away = pb::UpdateProjectRequest {
+        path: Some("alice/x".into()),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let (status, headers, _) = call_as(&app, "PATCH", uri, Some(&bob.bearer()), away).await;
+    assert_eq!(
+        (status, error_code(&headers)),
+        (StatusCode::FORBIDDEN, "forbidden")
+    );
+    let rename = pb::UpdateProjectRequest {
+        path: Some("bob/y".into()),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let (status, _, _) = call_as(&app, "PATCH", uri, Some(&bob.bearer()), rename).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call_as(
+        &app,
+        "DELETE",
+        "/api/shelter/v1/projects/bob/y",
+        Some(&bob.bearer()),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// Changing the default bookmark (trunk) by PATCH needs a project admin: a maintainer
+/// collaborator gets 403 `forbidden`, yet may still send the current one with other edits; the
+/// owner may change it.
+#[tokio::test]
+async fn default_bookmark_changes_need_a_project_admin() {
+    use sea_orm::{ActiveModelTrait as _, ActiveValue::Set};
+
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let app = super::router(state.clone());
+    let info = create_project(&app, PROJECT).await;
+    let alice = super::user_with_token(&state, "alice", false).await;
+    let bob = super::user_with_token(&state, "bob", false).await;
+    super::set_owner(&state, "alice/demo", &alice.user).await;
+    let project = state
+        .registry
+        .get(&ProjectPath::parse("alice/demo").unwrap())
+        .await
+        .unwrap();
+    crate::server::entities::project_collaborator::ActiveModel {
+        id: Set(crate::server::typeid::ProjectCollaboratorId::new()),
+        project_id: Set(crate::server::proposals::rows::project_id(&project)),
+        user_id: Set(bob.user.id.clone()),
+        role: Set(crate::server::enums::ProjectRole::Maintainer),
+        pending_invite: Set(false),
+        created_at: Set(chrono::Utc::now()),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+
+    let patch = |bookmark: &str| {
+        pb::UpdateProjectRequest {
+            description: Some("edited".into()),
+            default_bookmark: Some(bookmark.into()),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    };
+    let (status, headers, _) =
+        call_as(&app, "PATCH", PROJECT, Some(&bob.bearer()), patch("release")).await;
+    assert_eq!(
+        (status, error_code(&headers)),
+        (StatusCode::FORBIDDEN, "forbidden")
+    );
+    let (status, _, body) = call_as(
+        &app,
+        "PATCH",
+        PROJECT,
+        Some(&bob.bearer()),
+        patch(&info.default_bookmark),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let edited = pb::ProjectInfo::decode(body).unwrap();
+    assert_eq!(edited.description, "edited");
+    assert_eq!(edited.default_bookmark, info.default_bookmark);
+
+    let (status, _, body) =
+        call_as(&app, "PATCH", PROJECT, Some(&alice.bearer()), patch("release")).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(pb::ProjectInfo::decode(body).unwrap().default_bookmark, "release");
+}
+
+/// Decision 2: a direct push that creates, moves, or deletes the default bookmark needs
+/// `trunk_moved_by_admin_push` and a project admin (403 `forbidden` otherwise), and with
+/// `trunk_merge_changes_signed` every commit it lands needs a verified signature (409
+/// `trunk_rule`). Other bookmarks take any caller.
+#[tokio::test]
+async fn trunk_pushes_need_a_project_admin_and_follow_the_trunk_rules() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let app = super::router(state.clone());
+    create_project(&app, PROJECT).await;
+    let alice = super::user_with_token(&state, "alice", false).await;
+    let bob = super::user_with_token(&state, "bob", false).await;
+    super::set_owner(&state, "alice/demo", &alice.user).await;
+
+    let mut objects = Objects::new();
+    let file = objects.file(b"one\n", None);
+    let tree = objects.tree(vec![("a.txt", file)]);
+    let c1 = objects.commit(1, &ROOT, tree.clone(), "one");
+    let c2 = objects.commit(2, &c1, tree.clone(), "two");
+    let c3 = objects.commit(3, &c2, tree, "three (unsigned)");
+    let pack = upload(&app, objects.finish()).await.pack_id;
+
+    let push_as = async |user: &super::TestUser, name: &str, old: Option<&Bytes>, new: Option<&Bytes>| {
+        let request = pb::PushRequest {
+            packs: vec![pack.clone()],
+            bookmarks: vec![update(name, old, new)],
+            client: "test".into(),
+            ..Default::default()
+        };
+        call_as(
+            &app,
+            "POST",
+            &format!("{PROJECT}/push"),
+            Some(&user.bearer()),
+            request.encode_to_vec(),
+        )
+        .await
+    };
+    let accepted = |(status, _, body): (StatusCode, treat::axum::http::HeaderMap, Bytes)| {
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let response = pb::PushResponse::decode(body).unwrap();
+        assert!(response.accepted, "{response:?}");
+    };
+    let refused = |(status, headers, body): (StatusCode, treat::axum::http::HeaderMap, Bytes),
+                   expected: (StatusCode, &str)| {
+        assert_eq!((status, error_code(&headers)), expected, "{body:?}");
+        pb::Error::decode(body).unwrap().message
+    };
+
+    // Bob is no project admin: no trunk create, but any other bookmark.
+    let message = refused(
+        push_as(&bob, "main", None, Some(&c1)).await,
+        (StatusCode::FORBIDDEN, "forbidden"),
+    );
+    assert!(message.contains("default bookmark main"), "{message}");
+    accepted(push_as(&bob, "feature", None, Some(&c2)).await);
+
+    // Alice owns the project: she creates and moves trunk.
+    accepted(push_as(&alice, "main", None, Some(&c1)).await);
+    accepted(push_as(&alice, "main", Some(&c1), Some(&c2)).await);
+
+    // Without direct admin pushes, nobody moves or deletes it, not even its owner.
+    let rules = |admin_push, signed| super::TrunkRules {
+        admin_push,
+        signed,
+        no_conflicts: true,
+    };
+    super::set_trunk_rules(&state, "alice/demo", rules(false, false)).await;
+    for (old, new) in [(Some(&c2), Some(&c3)), (Some(&c2), None)] {
+        refused(
+            push_as(&alice, "main", old, new).await,
+            (StatusCode::FORBIDDEN, "forbidden"),
+        );
+    }
+
+    // With signed changes required, the unsigned commit landing on trunk is refused, by name.
+    super::set_trunk_rules(&state, "alice/demo", rules(true, true)).await;
+    let message = refused(
+        push_as(&alice, "main", Some(&c2), Some(&c3)).await,
+        (StatusCode::CONFLICT, "trunk_rule"),
+    );
+    assert!(message.contains("main"), "{message}");
+    assert!(message.contains("verified"), "{message}");
+    assert!(message.contains(&hex::encode(&c3)), "{message}");
+    // Only the landing commit: c1 and c2 are already on trunk.
+    assert!(!message.contains(&hex::encode(&c2)), "{message}");
+    // A delete lands nothing.
+    accepted(push_as(&alice, "main", Some(&c2), None).await);
+}

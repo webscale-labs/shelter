@@ -304,7 +304,9 @@ async fn users_and_projects_reconcile_and_foreign_keys() {
         .unwrap();
     assert_eq!(created.path, "alice/demo");
     assert_eq!(created.name, "demo");
-    assert_eq!(created.owner_id, None);
+    // The protocol create makes its caller, the test router's default caller, the owner.
+    let tester = super::user_with_token(&state, super::DEFAULT_CALLER, true).await.user;
+    assert_eq!(created.owner_id, Some(tester.id));
     assert_eq!(created.trunk_merge_role, ProjectRole::Admin);
     assert_eq!(created.trunk_merge_approvals_required, 1);
     assert!(created.trunk_merge_checks_pass);

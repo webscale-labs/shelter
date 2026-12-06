@@ -147,6 +147,8 @@ impl Fixture {
         let bob = insert_user(&state, "bob").await;
         let carol = insert_user(&state, "carol").await;
         let dave = insert_user(&state, "dave").await;
+        // Alice owns the project, so her pushes may move its default bookmark.
+        super::set_owner(&state, PATH, &alice).await;
         let project_id = rows::project_id(
             &state
                 .registry
@@ -190,7 +192,7 @@ impl Fixture {
             &format!("{PATH}/push"),
             Vec::new(),
             Body::from(request.encode_to_vec()),
-            Some(self.alice.clone()),
+            &self.alice,
         )
         .await
         .unwrap();

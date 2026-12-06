@@ -419,7 +419,8 @@ async fn github_oauth_admin_invites_email_fallback_and_guards() {
 }
 
 /// Sends `body` to `uri` through the test API, with `Authorization: Bearer <token>` when
-/// `token` is given, and gives the status, the `shelter-error-code` header, and the body.
+/// `token` is given and without credentials otherwise, and gives the status, the
+/// `shelter-error-code` header, and the body.
 async fn send(
     app: &Router,
     method: &str,
@@ -428,9 +429,10 @@ async fn send(
     body: Vec<u8>,
 ) -> (StatusCode, Option<String>, Bytes) {
     let mut request = Request::builder().method(method).uri(uri);
-    if let Some(token) = token {
-        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
-    }
+    request = match token {
+        Some(token) => request.header(header::AUTHORIZATION, format!("Bearer {token}")),
+        None => request.header(super::ANONYMOUS, "1"),
+    };
     let response = app
         .clone()
         .oneshot(request.body(Body::from(body)).unwrap())
@@ -510,35 +512,38 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
     assert_eq!(names, ["ci", "laptop"]);
 
     let app = router(state.clone());
-    // An anonymous protocol POST (no `Authorization` header) creates the project.
     create_project(&app, "/api/shelter/v1/projects/alice/demo").await;
     let has = pb::HasRequest::default().encode_to_vec();
     let has_uri = "/api/shelter/v1/projects/alice/demo/has";
 
-    // Protocol POSTs: anonymous without a header, the user with a token, 401 with a wrong one.
-    for token in [
-        None,
-        Some(created.token.as_str()),
-        Some(issued.token.as_str()),
-    ] {
+    // Protocol POSTs: the user with a token passes; anonymous and a wrong token get 401.
+    for token in [Some(created.token.as_str()), Some(issued.token.as_str())] {
         let (status, _, body) = send(&app, "POST", has_uri, token, has.clone()).await;
         assert_eq!(status, StatusCode::OK, "{token:?}: {body:?}");
     }
-    let (status, code, _) = send(&app, "POST", has_uri, Some("wrong"), has.clone()).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(code.as_deref(), Some("unauthorized"));
-    // Basic credentials are an authenticating proxy's: the request stays anonymous.
-    let basic = Request::builder()
-        .method("POST")
-        .uri(has_uri)
-        .header(header::AUTHORIZATION, "Basic YWxpY2U6c2VjcmV0")
-        .body(Body::from(has.clone()))
-        .unwrap();
-    assert_eq!(
-        app.clone().oneshot(basic).await.unwrap().status(),
-        StatusCode::OK
-    );
-    // A header that isn't visible ASCII can't be read as another scheme: it fails closed.
+    for token in [None, Some("wrong")] {
+        let (status, code, _) = send(&app, "POST", has_uri, token, has.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{token:?}");
+        assert_eq!(code.as_deref(), Some("unauthorized"));
+    }
+    // HTTP Basic whose password is an API token authenticates (the user name is ignored);
+    // another password is a wrong token.
+    for (credentials, status) in [
+        (format!("anyone:{}", issued.token), StatusCode::OK),
+        ("alice:secret".to_owned(), StatusCode::UNAUTHORIZED),
+    ] {
+        let basic = Request::builder()
+            .method("POST")
+            .uri(has_uri)
+            .header(
+                header::AUTHORIZATION,
+                format!("Basic {}", super::base64(&credentials)),
+            )
+            .body(Body::from(has.clone()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(basic).await.unwrap().status(), status);
+    }
+    // A header that isn't visible ASCII can't be read: it fails closed.
     let unreadable = Request::builder()
         .method("POST")
         .uri(has_uri)

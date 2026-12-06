@@ -162,9 +162,9 @@ Shelter fetches and Git clones (`git-upload-pack`) keep separate snapshots.
 
 A full-clone `POST …/fetch` answers `303 See Other` to
 `…/clones/{snapshot hash}`. That is a plain `GET` of an immutable,
-content-addressed URL, so a CDN or caching proxy in front of the server can
-serve it forever. The server's work per clone drops to one lookup, or to
-nothing when the CDN answers.
+content-addressed URL that the client may cache forever. It is `private`:
+every request carries an API token, so no shared cache may keep it. The
+server's work per repeat clone drops to one lookup and a copy of stored bytes.
 
 * The snapshot is keyed by the view's refs, so compaction doesn't
   invalidate it.
@@ -228,10 +228,9 @@ does not remove it: unpin every pin and move every ref that reaches it.
 Proposal revisions, reviews and threads that refer to a pruned commit can no
 longer show its contents.
 
-**Caches.** Clone snapshots and object URLs are served as immutable. A CDN
-or caching proxy may keep serving pruned content from its cache. Purge the
-project's `…/clones/` and `…/objects/` URLs from the CDN after a
-prune.
+**Caches.** Clone snapshots and object URLs are served as `private` and
+immutable, so only clients that fetched them may keep them; no shared cache
+needs purging after a prune.
 
 **Clients.** Clients that fetched the pruned commits keep them. A client
 whose remote-tracking refs pointed at pruned commits recovers on its own:

@@ -118,6 +118,7 @@ use crate::server::push::{Authority, PushContext};
 use crate::server::repo::jj_repo::{backend_err, jj_err};
 use crate::server::repo::job;
 use crate::server::repo::snapshot::Snapshot;
+use crate::server::signing::KeyRing;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{ProjectId, ProposalId, ProposalMergeGroupId, UserId};
 
@@ -471,6 +472,7 @@ async fn plan(
     let role = service::role(state, &target.row, caller).await?;
     let (snapshot, view) = service::snapshot_view(state, project).await?;
     let base_seq = view.op_seq;
+    let keys = KeyRing::load(&state.db).await.map_err(db_err)?;
     let evaluation = service::evaluate(
         state,
         &snapshot,
@@ -480,6 +482,7 @@ async fn plan(
         latest.as_ref(),
         &groups,
         role,
+        &keys,
     )
     .await?;
     match evaluation.gate_error {
@@ -762,7 +765,7 @@ fn blockers(gates: &MergeGates) -> Vec<String> {
         reasons.push("has conflicted changes".to_owned());
     }
     if !gates.signatures.satisfied {
-        reasons.push("has unsigned changes".to_owned());
+        reasons.push("has changes without a verified signature".to_owned());
     }
     if gates.draft {
         reasons.push("is a draft".to_owned());

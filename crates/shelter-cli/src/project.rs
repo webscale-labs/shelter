@@ -112,7 +112,7 @@ pub enum ProjectCommand {
 
 /// Whether the command runs in a jj workspace. A workspace that exists but
 /// fails to load is reported when it is loaded.
-fn has_workspace(command: &CommandHelper) -> bool {
+pub(crate) fn has_workspace(command: &CommandHelper) -> bool {
     command.global_args().repository.is_some()
         || find_workspace_dir(command.cwd()).join(".jj").is_dir()
 }

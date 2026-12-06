@@ -170,6 +170,12 @@ Each case runs against a **fresh server** with one project,
 `setup` (if present) and then `steps` in order; every step's expectation
 must hold, setup steps included.
 
+Every request carries an API token (spec §7.2) of a caller who may do
+everything the cases do: a server administrator, or the owner of `alice/demo`
+with direct admin pushes allowed on its default bookmark `main` and no
+signature rule (§5.11.6b); the reference runner uses a server administrator.
+The fixtures don't cover authorization; the reference server's Rust tests do.
+
 | Field | Meaning |
 | --- | --- |
 | `objects` | The objects the case's packs contain, as `{label, kind, id, payload}`, for reading and debugging. Requests carry complete pack bytes, so you need not build packs yourself. |

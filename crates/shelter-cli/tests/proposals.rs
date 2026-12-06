@@ -33,6 +33,9 @@ use shelter_proto::pb;
 use shelter_proto::pb::ref_update_result::Outcome;
 
 const PROJECT: &str = "alice/demo";
+/// The API token the mock accepts; every request must carry it, like on a
+/// real server.
+const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 struct TempDir(PathBuf);
 
@@ -87,7 +90,7 @@ impl Shl {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("SHELTER_CREDENTIALS", &self.credentials)
             .env("SHELTER_SERVERS", &self.servers)
-            .env_remove("SHELTER_TOKEN")
+            .env("SHELTER_TOKEN", TOKEN)
             .args(args)
             .output()
             .expect("failed to execute shl")
@@ -634,10 +637,14 @@ impl MockServer {
                     }
                     let Ok(mut stream) = stream else { break };
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                    let Some((method, path, body)) = read_request(&mut stream) else {
+                    let Some((method, path, body, authorized)) = read_request(&mut stream) else {
                         continue;
                     };
-                    let (status, content_type, body) = handle(&state, &method, &path, &body);
+                    let (status, content_type, body) = if authorized {
+                        handle(&state, &method, &path, &body)
+                    } else {
+                        unauthorized()
+                    };
                     if std::mem::take(&mut state.lock().unwrap().drop_response) {
                         continue;
                     }
@@ -696,7 +703,22 @@ impl MockServer {
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+/// The answer to a request without the API token.
+fn unauthorized() -> (&'static str, &'static str, Vec<u8>) {
+    (
+        "401 Unauthorized",
+        "application/x-protobuf",
+        pb::Error {
+            code: "unauthorized".into(),
+            message: "authentication required".into(),
+        }
+        .encode_to_vec(),
+    )
+}
+
+/// Reads a request: its method, target, body, and whether it carries
+/// `Authorization: Bearer <TOKEN>`.
+fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>, bool)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
     let header_end = loop {
@@ -714,11 +736,20 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
     let mut request_line = lines.next()?.split_whitespace();
     let method = request_line.next()?.to_owned();
     let path = request_line.next()?.to_owned();
-    let length = lines
+    let headers: Vec<(&str, &str)> = lines
         .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .map(|(name, value)| (name, value.trim()))
+        .collect();
+    let header = |wanted: &str| {
+        headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            .map(|(_, value)| *value)
+    };
+    let length = header("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
+    let authorized = header("authorization") == Some(format!("Bearer {TOKEN}").as_str());
     let mut body = buf[header_end..].to_vec();
     while body.len() < length {
         let n = stream.read(&mut chunk).ok()?;
@@ -727,7 +758,7 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
         }
         body.extend_from_slice(&chunk[..n]);
     }
-    Some((method, path, body))
+    Some((method, path, body, authorized))
 }
 
 fn handle(

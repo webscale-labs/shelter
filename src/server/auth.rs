@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
@@ -17,14 +18,16 @@ use sea_orm::{
     IntoActiveModel, QueryFilter, QueryOrder,
 };
 use serde::Deserialize;
+use sha2::Digest as _;
+use treat::axum::http::{HeaderMap, header};
 use treat::axum::response::Response;
 use treat::extract::{Extract, FromRequestContext, FromTreatRequest, Guard, Run};
 use treat::form::{ActionResult, ValidatedForm};
 use treat::{FailureStatus, RequestContext, ResponseHeaders};
 use treat_auth::{
-    Action, Auth, BuildError, Callback, Caller, ClientAddress, Decision, Event, Identity, Mail,
-    Mailer, MaybeSignedIn, NativeResponse, NewUser, Provider, ServerSessions, Session, SignedOut,
-    SqlStore, Users, codes,
+    Action, ApiTokenKey, Auth, AuthStore as _, Bearer, BuildError, Callback, Caller, ClientAddress,
+    Decision, Event, Identity, Mail, Mailer, MaybeSignedIn, NativeResponse, NewUser, Provider,
+    ServerSessions, Session, SignedOut, SqlStore, Users, codes,
 };
 
 use crate::AppState;
@@ -243,6 +246,9 @@ pub struct AuthRuntime {
     pub github_api_base: String,
     pub admin_github_logins: Arc<BTreeSet<String>>,
     pub github_enabled: bool,
+    /// The auth store of `treat-auth`, read by [`token_user`] for the API tokens that reach the
+    /// server outside a Treat request context (HTTP Basic passwords, Git Smart HTTP).
+    pub tokens: SqlStore,
 }
 
 /// Builds Shelter's [`Auth`] service and [`AuthRuntime`] from [`AuthConfig`].
@@ -264,14 +270,16 @@ pub fn build_auth(
         github_api_base.clone(),
         admin_logins.clone(),
     );
-    let mut builder = Auth::builder(users, SqlStore::new(pool))
+    let mut builder = Auth::builder(users, SqlStore::new(pool.clone()))
         .origin(&config.origin)
         .key(&config.auth_key)
         .mailer(LoggingMailer)
         .sessions(ServerSessions::new())
         .on_signed_out(SignedOut::Redirect("/sign-in".to_owned()))
         .client_address(ClientAddress::peer())
-        .http_client(http.clone());
+        .http_client(http.clone())
+        .device_client(crate::server::device::client())
+        .device_verification(crate::server::device::VERIFICATION_PATH);
 
     let github_enabled = if let Some(client_id) = config
         .github_client_id
@@ -311,6 +319,7 @@ pub fn build_auth(
         github_api_base,
         admin_github_logins: admin_logins,
         github_enabled,
+        tokens: SqlStore::new(pool),
     };
     Ok((auth, runtime))
 }
@@ -337,51 +346,143 @@ impl Guard for ApiCaller {}
 
 treat_auth::guard!(ApiCaller, Caller<ShelterUsers>, AppState);
 
-/// The optional caller of a Shelter protocol request (D1 of `agent-docs/proposals.md`). A
-/// request with an `Authorization: Bearer …` header must authenticate as [`ApiCaller`] does,
-/// else it fails with status 401 (protocol code `unauthorized`); so does an `Authorization`
-/// header that isn't visible ASCII, whose scheme can't be read. Every other request is
-/// anonymous (`None`): one without the header, and one with another scheme, such as the
-/// `Basic` credentials that an authenticating proxy in front of the server checks
-/// (`docs/operations.md`). No `impl Guard`: an anonymous request passes.
+/// The authenticated caller of a Shelter protocol request (decision 1 of the CLI auth work; D1
+/// of `agent-docs/proposals.md`): every route under `/api/shelter/v1` takes it, and the Git
+/// Smart HTTP middleware checks the same credentials with [`header_user`]. It accepts
+///
+/// - `Authorization: Bearer <token>`, authenticated by `treat-auth` as [`ApiCaller`]'s bearer
+///   path does (API tokens, with its sign-in throttle);
+/// - `Authorization: Basic …` whose password is an API token, as `git` sends it; the user name
+///   is ignored ([`token_user`]).
+///
+/// A request without credentials, with another scheme, or with a wrong, ended, or revoked token
+/// fails with status 401 (protocol code `unauthorized`); `treat-auth`'s refusals keep their
+/// status (403 `forbidden`, 429 `rate_limited`). Session cookies are not read: the protocol has
+/// no browser callers, so it needs no cross-site check.
 #[derive(Clone)]
-pub struct MaybeApiCaller(pub Option<Caller<ShelterUsers>>);
+pub struct ProtocolCaller(pub user::Model);
 
-impl MaybeApiCaller {
-    /// The authenticated user, or `None` for an anonymous request.
-    pub fn into_user(self) -> Option<user::Model> {
-        self.0.map(Caller::into_user)
-    }
-}
+impl Guard for ProtocolCaller {}
 
-impl FromTreatRequest<AppState> for MaybeApiCaller {
+impl FromTreatRequest<AppState> for ProtocolCaller {
     type Rejection = treat::Error;
 
     const RUN: Run<Self> = Run::per_request();
 
-    async fn from_treat_request(
-        context: &RequestContext,
-        _state: &AppState,
-    ) -> treat::Result<Self> {
-        let bearer = context
-            .headers()
-            .get(treat::axum::http::header::AUTHORIZATION)
-            .is_some_and(|value| {
-                // An unreadable header takes the bearer path, which rejects it.
-                value.to_str().map_or(true, |value| {
-                    value
-                        .split_whitespace()
-                        .next()
-                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
-                })
-            });
-        if !bearer {
-            return Ok(Self(None));
+    async fn from_treat_request(context: &RequestContext, state: &AppState) -> treat::Result<Self> {
+        match protocol_credential(context.headers()) {
+            Some(ProtocolCredential::Bearer(_)) => {
+                Bearer::<ShelterUsers>::from_request_context(context)
+                    .await
+                    .map(|bearer| Self(bearer.into_user()))
+            }
+            Some(ProtocolCredential::Basic(token)) => token_user(state, &token)
+                .await?
+                .map(Self)
+                .ok_or_else(unauthorized),
+            None => Err(unauthorized()),
         }
-        Caller::<ShelterUsers>::from_request_context(context)
-            .await
-            .map(|caller| Self(Some(caller)))
     }
+}
+
+/// The failure of a protocol or Git Smart HTTP request without valid credentials.
+pub fn unauthorized() -> treat::Error {
+    treat::Error::public(
+        "authentication required: send an API token as `Authorization: Bearer <token>` or as \
+         the HTTP Basic password",
+    )
+    .with_code(codes::SIGNED_OUT)
+    .with_status(FailureStatus::UNAUTHORIZED)
+}
+
+/// The credentials of the `Authorization` header of a protocol or Git Smart HTTP request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProtocolCredential<'a> {
+    /// `Bearer <token>`.
+    Bearer(&'a str),
+    /// The password of `Basic base64(user:password)`: an API token.
+    Basic(String),
+}
+
+/// The credentials of `headers`, or `None` without an `Authorization` header, with one that
+/// isn't visible ASCII, with another scheme, or with an empty token or malformed `Basic` value.
+pub fn protocol_credential(headers: &HeaderMap) -> Option<ProtocolCredential<'_>> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, rest) = value.split_once(' ')?;
+    let rest = rest.trim();
+    if scheme.eq_ignore_ascii_case("bearer") {
+        return (!rest.is_empty()).then_some(ProtocolCredential::Bearer(rest));
+    }
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = String::from_utf8(decode_base64(rest)?).ok()?;
+    let (_user, password) = decoded.split_once(':')?;
+    (!password.is_empty()).then(|| ProtocolCredential::Basic(password.to_owned()))
+}
+
+/// The user of the credentials of `headers` (Bearer or Basic, both read as API tokens), or
+/// `None` without valid ones. For callers outside a Treat request context, such as the Git
+/// Smart HTTP middleware; Treat routes take [`ProtocolCaller`].
+pub async fn header_user(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> treat::Result<Option<user::Model>> {
+    match protocol_credential(headers) {
+        Some(ProtocolCredential::Bearer(token)) => token_user(state, token).await,
+        Some(ProtocolCredential::Basic(token)) => token_user(state, &token).await,
+        None => Ok(None),
+    }
+}
+
+/// The user of the API token `token`, or `None` when the auth store has no live token with its
+/// SHA-256 hash: `treat-auth`'s lookup ([`AuthStore::api_token`](treat_auth::AuthStore)), which
+/// also ends the tokens of banned users and of old token versions.
+pub async fn token_user(state: &AppState, token: &str) -> treat::Result<Option<user::Model>> {
+    if token.is_empty() {
+        return Ok(None);
+    }
+    let key = ApiTokenKey(sha2::Sha256::digest(token.as_bytes()).into());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let Some(found) = state.auth_runtime.tokens.api_token(&key, now).await? else {
+        return Ok(None);
+    };
+    let Ok(id) = found.user.parse::<UserId>() else {
+        return Ok(None);
+    };
+    user::Entity::find_by_id(id)
+        .one(&state.db)
+        .await
+        .map_err(|err| treat::Error::internal(format!("failed to load user: {err}")))
+}
+
+/// Decodes standard base64 (RFC 4648 §4), with or without padding.
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end_matches('=');
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut bits = 0_u32;
+    let mut count = 0_u32;
+    for byte in text.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6) | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+            bits &= (1 << count) - 1;
+        }
+    }
+    // A single leftover character carries fewer than 8 bits: not base64.
+    (count < 6).then_some(out)
 }
 
 /// Guard proof of a signed-in server administrator (`user.is_admin == true`).

@@ -359,15 +359,17 @@ pub async fn project_get(
 }
 
 /// `POST /api/shelter/v1/projects/{rest}`, where `rest` is the decoded path after
-/// `/api/shelter/v1/projects/`, by `caller`: the authenticated user, or `None` for an anonymous
-/// request ([`MaybeApiCaller`](crate::server::auth::MaybeApiCaller), D1).
-/// The endpoint name is checked before the body is read (§4.7).
+/// `/api/shelter/v1/projects/`, by the authenticated `caller`
+/// ([`ProtocolCaller`](crate::server::auth::ProtocolCaller)). A create needs the owner segment
+/// of the path to be the caller's username, or a server admin ([`check_owner`]), and makes the
+/// caller the project's owner; fetch, `has`, and uploads need any caller; a push is checked ref
+/// by ref ([`push::publish`]). The endpoint name is checked before the body is read (§4.7).
 pub async fn project_post(
     state: &AppState,
     rest: &str,
     params: QueryPairs,
     body: Body,
-    caller: Option<user::Model>,
+    caller: &user::Model,
 ) -> ApiResult<Response> {
     let (key, endpoint) = split_project_path(rest)?;
     let registry = &state.registry;
@@ -383,14 +385,18 @@ pub async fn project_post(
     let body = read_body(body, body_limit).await?;
     match endpoint {
         "" => {
+            check_owner(caller, &key)?;
             let request: pb::CreateProjectRequest = decode(body)?;
             let project = registry.create(&key, request).await?;
-            tracing::info!(project = %key, "created project");
+            tracing::info!(project = %key, user = %caller.id, "created project");
             mirror(
                 state,
                 &project.info(),
                 project.config.created_at_millis,
-                projects::insert,
+                async |state: &AppState, mut row: crate::server::entities::project::Model| {
+                    row.owner_id = Some(caller.id.clone());
+                    projects::insert(state, row).await
+                },
             )
             .await;
             Ok((StatusCode::CREATED, Proto(project.info())).into_response())
@@ -417,7 +423,7 @@ pub async fn project_post(
         _ => {
             let request: pb::PushRequest = decode(body)?;
             let project = registry.get(&key).await?;
-            let response = push(state, project.clone(), request, caller.as_ref()).await?;
+            let response = push(state, project.clone(), request, caller).await?;
             if response.accepted {
                 let updated_at = project.current_op().timestamp_millis;
                 mirror(state, &project.info(), updated_at, projects::advance).await;
@@ -426,10 +432,7 @@ pub async fn project_post(
                     .results
                     .iter()
                     .any(|result| result.outcome() == pb::ref_update_result::Outcome::Updated);
-                let actor = caller
-                    .as_ref()
-                    .filter(|_| wrote)
-                    .map(|user| (response.op_seq, user.id.clone()));
+                let actor = wrote.then(|| (response.op_seq, caller.id.clone()));
                 if let Err(err) = proposals::indexer::index_project(state, &project, actor).await {
                     tracing::warn!(project = %key, "proposal indexing failed: {err}");
                 }
@@ -439,13 +442,94 @@ pub async fn project_post(
     }
 }
 
-/// `PATCH /api/shelter/v1/projects/{rest}`: edits the project, or moves it to another path.
-pub async fn project_patch(state: &AppState, rest: &str, body: Body) -> ApiResult<Response> {
+/// The `403 forbidden` error of a protocol request the caller may not make.
+fn forbidden(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, "forbidden", message)
+}
+
+/// The create rule (also of a move's destination): the owner segment of `key` must be the
+/// caller's username, unless the caller is a server admin.
+fn check_owner(caller: &user::Model, key: &ProjectPath) -> ApiResult<()> {
+    let owner = key.as_str().split('/').next().unwrap_or_default();
+    if caller.is_admin || owner == caller.username {
+        return Ok(());
+    }
+    Err(forbidden(format!(
+        "{} may only create projects under {}/",
+        caller.username, caller.username
+    )))
+}
+
+/// Requires `caller` to maintain the existing project `key`
+/// ([`projects::can_maintain`]) and returns it; a missing project is `project_not_found`.
+async fn check_maintainer(
+    state: &AppState,
+    key: &ProjectPath,
+    caller: &user::Model,
+) -> ApiResult<Arc<Project>> {
+    let project = state.registry.get(key).await?;
+    let project_id = proposals::rows::project_id(&project);
+    let maintains = projects::can_maintain(&state.db, &project_id, caller)
+        .await
+        .map_err(proposals::rows::db_err)?;
+    if maintains {
+        Ok(project)
+    } else {
+        Err(forbidden(format!(
+            "{} does not maintain project {key}",
+            caller.username
+        )))
+    }
+}
+
+/// `PATCH /api/shelter/v1/projects/{rest}`: edits the project, or moves it to another path. The
+/// caller must maintain the project; a change of the default bookmark (trunk) needs a project
+/// admin ([`projects::project_admin`]), and a move to another owner segment also follows the
+/// create rule for the destination.
+pub async fn project_patch(
+    state: &AppState,
+    rest: &str,
+    body: Body,
+    caller: &user::Model,
+) -> ApiResult<Response> {
     let (key, endpoint) = split_project_path(rest)?;
     if !endpoint.is_empty() {
         return Err(no_endpoint(&Method::PATCH, endpoint));
     }
     let mut request: pb::UpdateProjectRequest = decode(read_body(body, MIN_BODY_LIMIT).await?)?;
+    let project = check_maintainer(state, &key, caller).await?;
+    if let Some(bookmark) = &request.default_bookmark {
+        // `""` means `main` (§5.13.2).
+        let bookmark = if bookmark.is_empty() {
+            "main"
+        } else {
+            bookmark
+        };
+        if bookmark == project.config.default_bookmark {
+            // Unchanged: drop it, so the update cannot apply it over a concurrent change.
+            request.default_bookmark = None;
+        } else {
+            let admin =
+                projects::project_admin(&state.db, &proposals::rows::project_id(&project), caller)
+                    .await
+                    .map_err(proposals::rows::db_err)?;
+            if !admin {
+                return Err(forbidden(format!(
+                    "only project admins can change the default bookmark of {key}"
+                )));
+            }
+        }
+    }
+    if let Some(path) = &request.path {
+        let from_owner = key.as_str().split('/').next().unwrap_or_default();
+        let to_owner = path.split('/').next().unwrap_or_default();
+        if to_owner != from_owner && !caller.is_admin && to_owner != caller.username {
+            return Err(forbidden(format!(
+                "{} may only move projects under {}/",
+                caller.username, caller.username
+            )));
+        }
+    }
     // Checked once the project is known to exist (§5.13.1).
     let guard = project_id_guard(&std::mem::take(&mut request.project_id));
     let info = state
@@ -457,16 +541,19 @@ pub async fn project_patch(state: &AppState, rest: &str, body: Body) -> ApiResul
     Ok(Proto(info).into_response())
 }
 
-/// `DELETE /api/shelter/v1/projects/{rest}[?project_id=HEX]`: deletes the project.
+/// `DELETE /api/shelter/v1/projects/{rest}[?project_id=HEX]`: deletes the project. The caller
+/// must maintain it.
 pub async fn project_delete(
     state: &AppState,
     rest: &str,
     params: &QueryPairs,
+    caller: &user::Model,
 ) -> ApiResult<Response> {
     let (key, endpoint) = split_project_path(rest)?;
     if !endpoint.is_empty() {
         return Err(no_endpoint(&Method::DELETE, endpoint));
     }
+    check_maintainer(state, &key, caller).await?;
     // Checked once the project is known to exist (§5.14).
     let guard = match param(params, "project_id") {
         Some(hex)
@@ -577,18 +664,18 @@ async fn has(project: &Project, request: pb::HasRequest) -> ApiResult<pb::HasRes
     })
 }
 
-/// Publishes a push by `caller` (`None` when anonymous), with the proposal facts of the database
+/// Publishes a push by `caller`, with the proposal and trunk facts of the database
 /// ([`proposals::access::push_context`]), then compacts in the background.
 async fn push(
     state: &AppState,
     project: Arc<Project>,
     request: pb::PushRequest,
-    caller: Option<&user::Model>,
+    caller: &user::Model,
 ) -> ApiResult<pb::PushResponse> {
     let span = tracing::info_span!(
         "push",
         project = %project.key,
-        user = caller.map(|user| tracing::field::display(&user.id)),
+        user = %caller.id,
     );
     let project_id = proposals::rows::project_id(&project);
     let context = proposals::access::push_context(&state.db, &project_id, caller)
@@ -643,9 +730,9 @@ async fn ops(project: Arc<Project>, params: &QueryPairs) -> ApiResult<Response> 
 
 /// `GET .../objects/{kind}/{id}`: the raw Git object body.
 ///
-/// Objects are content-addressed and immutable, so responses are cacheable
-/// forever by browsers, proxies and CDNs; put one in front of the server and
-/// repeated reads (web UIs, crawlers) never reach it. Objects stored
+/// Objects are content-addressed and immutable, so clients may cache
+/// responses forever (`private`: every request is authenticated, so no
+/// shared cache may keep them). Objects stored
 /// zstd-compressed are sent exactly as stored, with `Content-Encoding: zstd`,
 /// to clients that accept it, so serving them costs no CPU.
 async fn object(
@@ -674,7 +761,7 @@ async fn object(
     let cache_headers = [
         (
             header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=31536000, immutable"),
+            HeaderValue::from_static("private, max-age=31536000, immutable"),
         ),
         (header::ETAG, etag.clone()),
         (header::VARY, HeaderValue::from_static("Accept-Encoding")),

@@ -213,7 +213,9 @@ function MergeStack({ path, detail, base }: { path: string; detail: ProposalDeta
                   <span aria-hidden className="text-muted-foreground">{commit.conflicted ? "×" : "◇"}</span>
                   <code className="shrink-0 text-caption">{id.slice(0, 8)}</code>
                   <span className="min-w-0 flex-1 wrap-break-word">{commit.description || "(no description)"}</span>
-                  {commit.signed && <span className="shrink-0 text-caption text-success">✓ signed</span>}
+                  {commit.verified_signer
+                    ? <span className="shrink-0 text-caption text-success">✓ signed by {commit.verified_signer}</span>
+                    : commit.signed && <span className="shrink-0 text-caption text-warning">unverified signature</span>}
                   {commit.conflicted && <Badge tone="danger" size="sm">Conflict</Badge>}
                 </a>
                 {edits && addableSet.has(id) && <CutPoint path={path} number={item.number} change={id} alternatives={[]} />}
@@ -294,7 +296,7 @@ function MergeStatus({ detail, path, next }: { detail: ProposalDetail; path: str
           <li><span className="text-muted-foreground">–</span> {gates.checks.status === "not_required" ? "Checks not required" : "Checks not configured"}</li>
           <Gate pass={gates.approvals.satisfied}>{gates.approvals.count}/{gates.approvals.required} required approvals{next.approved_by.length > 0 && ` · ${next.approved_by.join(", ")}`}</Gate>
           <Gate pass={gates.conflicts.conflicted_change_ids.length === 0}>{gates.conflicts.conflicted_change_ids.length ? `${gates.conflicts.conflicted_change_ids.length} conflicted ${gates.conflicts.conflicted_change_ids.length === 1 ? "change" : "changes"}${gates.conflicts.enforced ? " (merge blocked)" : " (allowed by policy)"}` : "No conflicts in the stack"}</Gate>
-          <Gate pass={gates.signatures.unsigned_change_ids.length === 0}>{gates.signatures.unsigned_change_ids.length ? `${gates.signatures.unsigned_change_ids.length} unsigned ${gates.signatures.unsigned_change_ids.length === 1 ? "change" : "changes"}${gates.signatures.required ? " (signatures required)" : " (signatures optional)"}` : "All changes signed"}</Gate>
+          <Gate pass={gates.signatures.unverified_change_ids.length === 0}>{gates.signatures.unverified_change_ids.length ? `${gates.signatures.unverified_change_ids.length} ${gates.signatures.unverified_change_ids.length === 1 ? "change" : "changes"} without a verified signature${gates.signatures.required ? " (signatures required)" : " (signatures optional)"}` : "All changes have verified signatures"}</Gate>
         </ul>
         {item.state === "open" && <MergeProposalControls path={path} detail={detail} />}
         {!gates.role.satisfied && <p className={caption}>Only {gates.role.required}s or users with a higher project role can merge.</p>}

@@ -78,6 +78,7 @@ use crate::server::projects::can_maintain;
 use crate::server::push;
 use crate::server::push::{Authority, PushContext};
 use crate::server::repo::snapshot::Snapshot;
+use crate::server::signing::KeyRing;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{
     IssueId, ProjectId, ProposalId, ProposalMergeGroupId, ProposalReviewId, UserId, WorkItemId,
@@ -578,6 +579,9 @@ async fn overlay_stack(
                 .collect(),
             conflicted: commit.root_tree.len() > 1,
             signed: commit.signed,
+            // Commits of uploaded packs are not in jj's store yet; nothing gates on these.
+            secure_sig: None,
+            verified_signer: None,
         };
         let mut commits = Vec::with_capacity(server.len() + new.len());
         for node in server {
@@ -1451,6 +1455,7 @@ pub(super) async fn evaluate(
     latest: Option<&proposal_revision::Model>,
     groups: &[proposal_merge_group::Model],
     role: Option<ProjectRole>,
+    keys: &KeyRing,
 ) -> ApiResult<Evaluation> {
     let proposal = &row.proposal;
     let active = row.is_active();
@@ -1475,7 +1480,10 @@ pub(super) async fn evaluate(
     let stack = match (&head, &base) {
         (Some(head), Some(base)) => {
             match stack::load(snapshot, &commit_id(base)?, &commit_id(head)?).await {
-                Ok(stack) => Some(stack),
+                Ok(mut stack) => {
+                    stack.verify_signatures(keys);
+                    Some(stack)
+                }
                 Err(err)
                     if matches!(err.code, "object_not_found" | "stack_too_large" | "timeout") =>
                 {
@@ -1659,6 +1667,7 @@ async fn landed_commits(
     snapshot: &Snapshot,
     groups: &[proposal_merge_group::Model],
     number: i32,
+    keys: &KeyRing,
 ) -> ApiResult<Vec<StackCommit>> {
     let mut commits = Vec::new();
     for group in frozen(groups) {
@@ -1667,7 +1676,10 @@ async fn landed_commits(
             continue;
         };
         match stack::load(snapshot, &commit_id(base)?, &commit_id(head)?).await {
-            Ok(stack) => commits.extend_from_slice(stack.commits()),
+            Ok(mut stack) => {
+                stack.verify_signatures(keys);
+                commits.extend_from_slice(stack.commits());
+            }
             Err(err) if matches!(err.code, "object_not_found" | "stack_too_large" | "timeout") => {
                 tracing::info!(
                     number,
@@ -1830,6 +1842,7 @@ pub async fn list(
     )
     .await?;
     let (snapshot, view) = snapshot_view(state, &target.project).await?;
+    let keys = KeyRing::load(&state.db).await.map_err(db_err)?;
     let mut proposals = Vec::with_capacity(found.len());
     for row in &found {
         let latest = rows::latest_revision(&state.db, &row.proposal.id)
@@ -1847,6 +1860,7 @@ pub async fn list(
             latest.as_ref(),
             &groups,
             role,
+            &keys,
         )
         .await?;
         let closes = issues.remove(&row.proposal.id).unwrap_or_default();
@@ -1889,6 +1903,7 @@ pub async fn detail(
         .await
         .map_err(db_err)?;
     let (snapshot, view) = snapshot_view(state, &target.project).await?;
+    let keys = KeyRing::load(&state.db).await.map_err(db_err)?;
     let evaluation = evaluate(
         state,
         &snapshot,
@@ -1898,6 +1913,7 @@ pub async fn detail(
         latest.as_ref(),
         &groups,
         role,
+        &keys,
     )
     .await?;
     let mut user_ids: Vec<UserId> = vec![proposal.author_id.clone()];
@@ -1916,7 +1932,7 @@ pub async fn detail(
 
     // A merged proposal shows the commits its groups put on the target.
     let shown: Vec<StackCommit> = if proposal.state == ProposalState::Merged {
-        landed_commits(&snapshot, &groups, row.number).await?
+        landed_commits(&snapshot, &groups, row.number, &keys).await?
     } else {
         evaluation
             .stack
@@ -1953,6 +1969,7 @@ pub async fn detail(
             description,
             conflicted: commit.conflicted,
             signed: commit.signed,
+            verified_signer: commit.verified_signer.clone(),
         })
         .collect();
 
@@ -2120,6 +2137,7 @@ pub(super) async fn current(
         .await
         .map_err(db_err)?;
     let (snapshot, view) = snapshot_view(state, &target.project).await?;
+    let keys = KeyRing::load(&state.db).await.map_err(db_err)?;
     let evaluation = evaluate(
         state,
         &snapshot,
@@ -2129,6 +2147,7 @@ pub(super) async fn current(
         latest.as_ref(),
         &groups,
         role,
+        &keys,
     )
     .await?;
     Ok(Current {

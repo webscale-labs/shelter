@@ -146,6 +146,8 @@ impl Fixture {
         create_project(&app, PROJECT).await;
         let alice = insert_user(&state, "alice").await;
         let bob = insert_user(&state, "bob").await;
+        // Alice owns `alice/props`, so her pushes may move its default bookmark.
+        super::set_owner(&state, PATH, &alice).await;
         Self {
             _store: store,
             state,
@@ -164,17 +166,13 @@ impl Fixture {
     }
 
     /// A protocol push by `caller`, as the route hands it to the API.
-    async fn push(
-        &self,
-        caller: Option<&user::Model>,
-        request: pb::PushRequest,
-    ) -> pb::PushResponse {
+    async fn push(&self, caller: &user::Model, request: pb::PushRequest) -> pb::PushResponse {
         let response = api::project_post(
             &self.state,
             &format!("{PATH}/push"),
             Vec::new(),
             Body::from(request.encode_to_vec()),
-            caller.cloned(),
+            caller,
         )
         .await
         .unwrap();
@@ -190,7 +188,7 @@ impl Fixture {
     ) -> pb::PushResponse {
         let response = self
             .push(
-                Some(&self.alice),
+                &self.alice,
                 pb::PushRequest {
                     pack: objects.finish(),
                     bookmarks,
@@ -466,8 +464,8 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
         client: "test".into(),
         ..Default::default()
     };
-    for caller in [None, Some(&f.bob)] {
-        let response = f.push(caller, to_h()).await;
+    {
+        let response = f.push(&f.bob, to_h()).await;
         assert!(!response.accepted);
         assert_eq!(
             response.results[0].outcome(),
@@ -475,7 +473,7 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
             "{response:?}"
         );
     }
-    let response = f.push(Some(&f.alice), to_h()).await;
+    let response = f.push(&f.alice, to_h()).await;
     assert!(response.accepted, "{response:?}");
     let detail = f.detail(2).await;
     assert_eq!(detail["proposal"]["revision"], 2);

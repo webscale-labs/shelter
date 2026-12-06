@@ -319,7 +319,8 @@ async fn run_step(
 /// Runs one case on a fresh server; returns the first failing step.
 pub async fn run_case(case: &Value) -> Result<(), String> {
     let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let state = store.state(Limits::default()).await;
+    let app = super::router(state.clone());
     let create = pb::CreateProjectRequest {
         object_format: Some(pb::ObjectFormat {
             name: "git".into(),
@@ -343,6 +344,14 @@ pub async fn run_case(case: &Value) -> Result<(), String> {
     if status != 201 {
         return Err(format!("creating the project failed: {status} {body:?}"));
     }
+    // The fixtures test the protocol, not the reference server's Trunk rules: some push
+    // conflicted commits to the default bookmark.
+    let rules = super::TrunkRules {
+        admin_push: true,
+        signed: false,
+        no_conflicts: false,
+    };
+    super::set_trunk_rules(&state, PROJECT_PATH, rules).await;
     let mut saved = HashMap::new();
     let steps = case["setup"]
         .as_array()

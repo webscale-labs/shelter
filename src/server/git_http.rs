@@ -8,6 +8,8 @@
 //! - `POST /{owner}/{name}.git/git-upload-pack` (and `/{owner}/{name}/git-upload-pack` with
 //!   `Content-Type: application/x-git-upload-pack-request`)
 //! - `git-receive-pack` is rejected with `403 Forbidden` (read-only; use `shl push`).
+//! - Every route needs an API token (HTTP Basic password or `Bearer`), else `401` with
+//!   `WWW-Authenticate: Basic realm="Shelter"` ([`middleware`]).
 //!
 //! Because Shelter stores raw Git object bodies in its pack store and `shelter-proto` already
 //! provides the commit/tree walker (`Planner`), this module is a thin protocol adapter: it maps
@@ -48,6 +50,8 @@ use treat::axum::middleware::Next;
 use treat::axum::response::IntoResponse;
 use treat::axum::response::Response;
 
+use crate::AppState;
+use crate::server::auth;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::fetch::view_key;
@@ -96,11 +100,12 @@ enum GitRoute {
 
 /// Axum middleware that intercepts read-only Git Smart HTTP requests and passes all other
 /// requests unchanged to the Shelter API / Treat router.
-pub async fn middleware(
-    State(registry): State<Arc<Registry>>,
-    request: Request,
-    next: Next,
-) -> Response {
+///
+/// Every Git request needs an API token, as HTTP Basic password (what `git` sends from a
+/// credential helper or `https://user:token@host/…` URL; the user name is ignored) or as
+/// `Authorization: Bearer`. Without valid credentials it gets `401` with
+/// `WWW-Authenticate: Basic realm="Shelter"`, so `git` asks its credential helper.
+pub async fn middleware(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let Some(route) = parse_route(
         request.method(),
         request.uri().path(),
@@ -110,16 +115,39 @@ pub async fn middleware(
         return next.run(request).await;
     };
 
+    match auth::header_user(&state, request.headers()).await {
+        Ok(Some(_user)) => {}
+        Ok(None) => return unauthorized(),
+        Err(err) => {
+            tracing::error!("git-http authentication failed: {err}");
+            return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "authentication failed\n");
+        }
+    }
+
+    let registry = &state.registry;
     match route {
         GitRoute::ReceivePack => receive_pack_forbidden(),
         GitRoute::InfoRefs { key, service } => {
-            handle_info_refs(&registry, &key, service.as_deref(), request.headers()).await
+            handle_info_refs(registry, &key, service.as_deref(), request.headers()).await
         }
         GitRoute::UploadPack { key } => {
             let (parts, body) = request.into_parts();
-            handle_upload_pack(&registry, &key, &parts.headers, body).await
+            handle_upload_pack(registry, &key, &parts.headers, body).await
         }
     }
+}
+
+/// The `401` of a Git request without valid credentials.
+fn unauthorized() -> Response {
+    let mut response = plain_error(
+        StatusCode::UNAUTHORIZED,
+        "authentication required: use an API token as the password\n",
+    );
+    response.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Basic realm=\"Shelter\""),
+    );
+    response
 }
 
 /// Returns `true` for reserved server path prefixes that must never be treated as project paths.

@@ -923,10 +923,10 @@ operation log (§5.12), since it never sends proposal updates.
 | --- | --- | --- |
 | `shelter-error-code` | response | The error code on every error response |
 | `ETag`, `If-None-Match` | both | View polling, objects, clone snapshots (§4.8) |
-| `Cache-Control` | response | `no-cache` on views, `public, max-age=31536000, immutable` on objects and clone snapshots |
+| `Cache-Control` | response | `no-cache` on views, `private, max-age=31536000, immutable` on objects and clone snapshots (every request is authenticated, so no shared cache may keep them) |
 | `Location` | response | Relative clone redirect target |
 | `Accept-Encoding`, `Content-Encoding`, `Vary` | both | zstd object bodies (§5.9) |
-| `Authorization` | request | `Bearer {token}` on a POST identifies the caller; other schemes are for authenticating proxies (§7.2) |
+| `Authorization` | request | Required on every request: `Bearer {token}`, or HTTP `Basic` whose password is the token (§7.2) |
 | `User-Agent` | request | Reference client sends `shelter-cli/<version>` |
 
 ### 4.5 Errors
@@ -954,8 +954,8 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 400 | `missing_object` | The push is not closed (§5.11.6). |
 | 400 | `bad_kind` | Unknown kind in the object URL. |
 | 400 | `bad_clone_id` | The clone hash is not 64 lower-case hex characters. |
-| 401 | `unauthorized` | A POST carries `Authorization: Bearer {token}` and the token is wrong, expired or revoked, or carries an `Authorization` header that isn't visible ASCII (§7.2). |
-| 403 | `forbidden` | A POST's bearer token is valid but its user is refused (banned). |
+| 401 | `unauthorized` | The request carries no credentials, credentials of another scheme, a wrong, expired or revoked token, or an `Authorization` header that isn't visible ASCII (§7.2). |
+| 403 | `forbidden` | The token is valid but its user is refused (banned), or the caller may not make the request: a create under another owner, a `PATCH` or `DELETE` by a non-maintainer, a `PATCH` that changes the default bookmark by a caller who isn't a project admin, a move under another owner, or a push that creates, moves or deletes the default bookmark without the right to (§7.2, §5.13.1, §5.11.6b). |
 | 404 | `not_found` | Unknown route or endpoint. |
 | 404 | `project_not_found` | The project doesn't exist, was moved away or deleted (§5.13, §5.14), or is still being moved to this path. |
 | 404 | `unknown_commit` | `FetchRequest.wants` names a commit the server lacks. |
@@ -965,6 +965,7 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 409 | `project_exists` | Creation of an existing project, or a move onto one. |
 | 409 | `project_id_mismatch` | The project at the path doesn't have the `project_id` a `PATCH` or `DELETE` names. |
 | 409 | `concurrent_push` | The push, or a `PATCH` or `DELETE`, lost the race for the next operation 5 times. |
+| 409 | `trunk_rule` | A push moves the default bookmark to commits that break the project's rules: a landing commit without a verified signature, or a conflicted one (§5.11.6b). The message names the bookmark and the commits. |
 | 413 | `too_large` | A body exceeds its limit (§4.6), or a `has` request lists more than 50,000 IDs. |
 | 429 | `rate_limited` | Too many authentication attempts; retry after the `Retry-After` header. |
 | 500 | `internal` | Storage failure or another server-side fault. |
@@ -1059,7 +1060,9 @@ Push, `has` and uploads define no response capabilities in version 1.
 
 ## 5. Endpoints
 
-`…` stands for `/api/shelter/v1/projects/{path}`.
+`…` stands for `/api/shelter/v1/projects/{path}`. Every endpoint needs an
+authenticated caller (§7.2); a request without valid credentials fails with
+`401 unauthorized` before anything else is checked.
 
 ### 5.1 `GET /api/shelter/v1/info`
 
@@ -1100,6 +1103,10 @@ Response: `ProjectInfo` for the latest operation, or `404 project_not_found`.
 ### 5.4 `POST …` (create)
 
 Request: `CreateProjectRequest`. Response: `201 Created` with `ProjectInfo`.
+
+The caller must be the owner named by the path (its first segment equals the
+caller's username) or a server administrator, else `403 forbidden`. The
+reference server records the caller as the project's owner.
 
 #### 5.4.1 Validation, in order
 
@@ -1224,7 +1231,7 @@ streaming one aborts the connection.
 
 * `hash` MUST be 64 lower-case hex characters, else `400 bad_clone_id`.
 * `200` with the stored body, `Content-Type: application/x-shelter-fetch`,
-  `Cache-Control: public, max-age=31536000, immutable` and
+  `Cache-Control: private, max-age=31536000, immutable` and
   `ETag: "{hash}"`.
 * A matching `If-None-Match` (§4.8) gets `304 Not Modified` while the
   snapshot exists.
@@ -1260,7 +1267,7 @@ future lazy fetching.
    else `400 bad_object_id`.
 3. Unknown object: `404 object_not_found`.
 4. Every success and `304` carries
-   `Cache-Control: public, max-age=31536000, immutable`,
+   `Cache-Control: private, max-age=31536000, immutable`,
    `ETag: "{lower-case hex id}"` and `Vary: Accept-Encoding`.
 5. A matching `If-None-Match` (§4.8) answers `304`.
 6. If the request accepts `zstd` and the server stores the object as a zstd
@@ -1381,6 +1388,7 @@ In a `RefUpdate`, unset `expected` means "the ref must not exist", unset
    e. If any result is STALE or INVALID: reject (§5.11.5).
    f. If no result is UPDATED: accept without writing (§5.11.5).
    g. Verify closure (§5.11.6)                       → 400 missing_object
+   g'. Apply the default bookmark rules (§5.11.6b)  → 403 forbidden / 409 trunk_rule
    h. Write operation seq+1 only if absent: exactly one writer creates a
       given sequence number. If it already exists, continue at (a).
    i. Publish the overlay packs and return accepted.
@@ -1492,7 +1500,7 @@ push pins (records in its `added_pins`) the commits of:
 
 that the push deletes or moves to a commit that doesn't descend from it. A
 fast-forward pins nothing, since the old target stays reachable from the new
-one. Pushes pin whoever the caller is, anonymous included. Only commits not
+one. Pushes pin whoever the caller is. Only commits not
 pinned yet are recorded.
 
 Server-side operations (opening, closing and merging proposals) may pin
@@ -1501,6 +1509,40 @@ beside the operation log and survives compaction, prune, edits and moves. Pins
 last forever unless an operator removes them with `shelter-server unpin`
 (recorded as the operation's `removed_pins`), after which a prune can remove
 the commits (see `docs/storage.md`).
+
+#### 5.11.6b The default bookmark *(reference behavior)*
+
+Direct pushes to the project's default bookmark ("trunk") follow the
+project's settings. An update of the default bookmark that the evaluation
+found `UPDATED` (a create, move or delete) is allowed only when the project
+allows direct admin pushes (`trunk_moved_by_admin_push`) **and** the caller is
+a project admin: a server administrator, the project's owner, or a
+collaborator with the accepted role `admin`. Otherwise the whole push fails
+with `403 forbidden`, message
+`pushing the default bookmark {name} needs a project admin, with direct admin pushes allowed in the project settings; open a proposal instead`.
+
+When an allowed push creates or moves the default bookmark, its **landing
+commits** are those reachable from the new target and not from the old one
+(for a create, every commit reachable from the new target except the root
+commit). With `trunk_merge_changes_signed`, every landing commit must carry a
+verified signature: an SSH signature (jj's `ssh` signing backend; the Git
+`gpgsig` header with an `-----BEGIN SSH SIGNATURE-----` block, namespace
+`git`) that is cryptographically valid and made by a public key registered to
+an active Shelter user. OpenPGP and X.509 signatures count as unverified.
+With `trunk_merge_no_conflicts`, no landing commit may be conflicted. A
+violation fails the whole push with `409 trunk_rule`, message
+`the default bookmark {name} only takes commits that follow its rules; not signed with a verified key: {hex}, …; conflicted: {hex}, …`
+(each part only when it applies). A delete lands nothing. Nothing is written
+on either error, so a client can fix the commits and push again.
+
+Proposal merges are not pushes: the server moves the default bookmark itself,
+after the proposal's own merge gates.
+
+Which bookmark is the default, and these rules, are themselves changed only by
+a project admin: a `PATCH` that changes `default_bookmark` needs one
+(§5.13.1), and the reference server's web settings refuse a change of the
+trunk bookmark or of any trunk rule by anyone else, so a maintainer cannot
+bypass the rules by pointing trunk at another bookmark or turning them off.
 
 #### 5.11.7 Linearizability *(interop)*
 
@@ -1537,6 +1579,9 @@ Request: `UpdateProjectRequest`. Response: `200` with the updated
 | `{path}` is valid (§2.9) | `400 bad_project_path` |
 | The body decodes | `400 bad_message` |
 | The project exists | `404 project_not_found` |
+| The caller maintains the project (a server administrator, its owner, or an accepted `admin` or `maintainer` collaborator) | `403 forbidden` |
+| `default_bookmark`, if set (`""` → `main`) and not the current default bookmark, is changed by a project admin (a server administrator, its owner, or an accepted `admin` collaborator; §5.11.6b), message `only project admins can change the default bookmark of {path}` | `403 forbidden` |
+| `path`, if set, has the first segment of `{path}` or the caller's username, or the caller is a server administrator | `403 forbidden` |
 | `project_id` is empty or 16 bytes | `400 bad_project_id` |
 | `project_id` is empty or the project's ID | `409 project_id_mismatch` |
 | `path`, if set, is valid (§2.9) | `400 bad_project_path` |
@@ -1615,6 +1660,7 @@ discovery finds the same `project_id` there (§7.1).
 | --- | --- |
 | `{path}` is valid (§2.9) | `400 bad_project_path` |
 | The project exists | `404 project_not_found` |
+| The caller maintains the project (§5.13.1) | `403 forbidden` |
 | `project_id`, if present, is 32 lower-case hex characters | `400 bad_project_id` |
 | `project_id`, if present, is the project's ID | `409 project_id_mismatch` |
 
@@ -1632,9 +1678,8 @@ Other query parameters are ignored. `project_id` is the guard of §5.13.2.
   the project's records and releases its packs and clone snapshots; asset
   collection removes their bytes later. A stopped server leaves the project
   either intact or deleted.
-* Object and clone snapshot responses are cacheable forever (§5.7, §5.9). A
-  CDN or caching proxy may keep serving them after the delete; purge the
-  project's URLs from it.
+* Object and clone snapshot responses are cacheable forever by the client
+  that fetched them (§5.7, §5.9); clients keep what they already cached.
 
 ---
 
@@ -1867,16 +1912,24 @@ wins.
 
 ### 7.2 Credentials
 
-* A POST with `Authorization: Bearer {token}` acts as the user of the
-  server's API token (`shelter-server token create` issues one);
-  a wrong, expired or revoked token answers `401 unauthorized`, and so does an
-  `Authorization` header that isn't visible ASCII. A POST without a bearer
-  token, and every other request, is anonymous: requests with another scheme,
-  such as `Basic`, are left to an authenticating proxy. The reference server
-  restricts only proposal ref updates by the caller (§5.11.3, step 2e);
-  bookmark and tag pushes are open to anonymous and authenticated callers
-  alike. A deployment that needs more access control puts an authenticating
-  proxy in front.
+* Every request needs credentials: an API token as
+  `Authorization: Bearer {token}`, or as the password of HTTP `Basic` (the
+  user name is ignored), which is how `git` sends it to the Git Smart HTTP
+  routes of the reference server. A request without credentials, with
+  another scheme, or with a wrong, expired or revoked token answers
+  `401 unauthorized` (the Git routes answer plain-text `401` with
+  `WWW-Authenticate: Basic realm="Shelter"`), and so does an `Authorization`
+  header that isn't visible ASCII. API tokens come from the web UI, from the
+  device authorization grant (RFC 8628, `POST {root}/api/device/code` and
+  `…/api/device/token`) that the CLI runs to sign in, or from
+  `shelter-server token create`.
+* Authorization: reads (`GET`, fetch, `has`, uploads, Git) need any
+  authenticated user. A create needs the owner segment of the path to be the
+  caller's username, or a server administrator (§5.4). `PATCH` and `DELETE`
+  need a project maintainer (§5.13.1, §5.14). Bookmark and tag pushes are
+  open to every authenticated user, except the default bookmark (§5.11.6b);
+  proposal ref updates need the proposal's author or a maintainer (§5.11.3,
+  step 2e).
 * The client looks up credentials by `{root}/api/shelter/v1`. The longest stored
   server URL that is a prefix on a `/` boundary wins.
 * A bearer token is sent as `Authorization: Bearer {token}`. A user name and
@@ -2318,7 +2371,7 @@ change.
 | Deltas only against suggested bases | Nobody can make the server compute deltas by crafting `haves`. | A delta whose base the client lacks is sent as a full frame. |
 | Opaque pack IDs | The server is free to re-frame, deduplicate and index uploads. | Clients can't predict IDs and must remember them (§7.6.6). |
 | Insert-once operation log | Pushes are linearizable with one insert of `(project, seq)` per push, which a database unique key or an object store's create-if-absent provides, with no lock service. | Every push writes a full view. |
-| Content-addressed clone snapshots | A CDN can serve repeat clones forever, so clone cost follows how often a project changes, not how often it is cloned. | Storage for one snapshot per ref state. |
+| Content-addressed clone snapshots | Repeat clones of one ref state cost one lookup and a copy of stored bytes, so clone cost follows how often a project changes, not how often it is cloned. | Storage for one snapshot per ref state. |
 
 ### 10.1 Worked example
 
@@ -2346,11 +2399,10 @@ Alice still has main@origin = C1 and has moved local main to C3 on C1:
 
 Roughly in order of importance:
 
-1. **Authentication and authorization** on the protocol endpoints:
-   per-project permissions, and an authenticated identity in the operation
-   log. The server identifies a POST's caller by its bearer API token (§7.2)
-   and restricts proposal ref updates by it, but not bookmark and tag pushes;
-   today only an authenticating proxy restricts those.
+1. **Finer authorization** on the protocol endpoints: token scopes,
+   per-project read permissions, and protected bookmarks beyond the default
+   bookmark. Every request already needs an API token (§7.2), and creates,
+   edits, deletes and default bookmark pushes check the caller's role.
 2. **Tag push** in the CLI. The protocol and server already accept tag
    updates.
 3. **Partial and lazy clones** using `GET …/objects/{kind}/{id}`, since

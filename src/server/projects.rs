@@ -9,8 +9,9 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
-    IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr,
+    EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, SqliteTransactionMode,
+    TransactionOptions, TransactionTrait,
 };
 use shelter_proto::pb;
 
@@ -129,6 +130,34 @@ pub async fn can_maintain<C: ConnectionTrait>(
     project_id: &ProjectId,
     user: &user::Model,
 ) -> Result<bool, DbErr> {
+    holds_role(
+        db,
+        project_id,
+        user,
+        &[ProjectRole::Admin, ProjectRole::Maintainer],
+    )
+    .await
+}
+
+/// Whether `user` is an admin of the project `project_id`: a server admin, the project's owner,
+/// or an `admin` collaborator whose invite is accepted. Direct protocol pushes to the default
+/// bookmark need it (with `trunk_moved_by_admin_push`).
+pub async fn project_admin<C: ConnectionTrait>(
+    db: &C,
+    project_id: &ProjectId,
+    user: &user::Model,
+) -> Result<bool, DbErr> {
+    holds_role(db, project_id, user, &[ProjectRole::Admin]).await
+}
+
+/// Whether `user` is a server admin, the owner of the project `project_id`, or a collaborator
+/// with an accepted invite and one of `roles`.
+async fn holds_role<C: ConnectionTrait>(
+    db: &C,
+    project_id: &ProjectId,
+    user: &user::Model,
+    roles: &[ProjectRole],
+) -> Result<bool, DbErr> {
     if user.is_admin {
         return Ok(true);
     }
@@ -144,9 +173,7 @@ pub async fn can_maintain<C: ConnectionTrait>(
         .filter(project_collaborator::Column::ProjectId.eq(project_id.clone()))
         .filter(project_collaborator::Column::UserId.eq(user.id.clone()))
         .filter(project_collaborator::Column::PendingInvite.eq(false))
-        .filter(
-            project_collaborator::Column::Role.is_in([ProjectRole::Admin, ProjectRole::Maintainer]),
-        )
+        .filter(project_collaborator::Column::Role.is_in(roles.iter().copied()))
         .count(db)
         .await?;
     Ok(collaborates > 0)
@@ -208,10 +235,23 @@ pub async fn insert(state: &AppState, row: project::Model) -> Result<(), DbErr> 
     Ok(())
 }
 
+/// A transaction that takes SQLite's write lock up front: these read a row, then write it, and a
+/// deferred transaction fails with `database is locked` instead of waiting when another writer
+/// commits between the read and the write.
+async fn write_txn(state: &AppState) -> Result<DatabaseTransaction, DbErr> {
+    state
+        .db
+        .begin_with_options(TransactionOptions {
+            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
+        .await
+}
+
 /// Moves the row of a project forward to `row.op_seq` after a push. Never moves `op_seq` backwards
 /// and ignores missing rows (deleted projects or ones caught up at next startup).
 pub async fn advance(state: &AppState, row: project::Model) -> Result<(), DbErr> {
-    let txn = state.db.begin().await?;
+    let txn = write_txn(state).await?;
     let Some(stored) = project::Entity::find_by_id(row.id).one(&txn).await? else {
         txn.commit().await?;
         return Ok(());
@@ -229,7 +269,7 @@ pub async fn advance(state: &AppState, row: project::Model) -> Result<(), DbErr>
 /// `op_seq` monotonically. Updates `name` only when `path` changed or existing `name` is empty,
 /// preserving `owner_id`, custom `name`, and `trunk_merge_*`.
 pub async fn edit(state: &AppState, row: project::Model) -> Result<(), DbErr> {
-    let txn = state.db.begin().await?;
+    let txn = write_txn(state).await?;
     let Some(stored) = project::Entity::find_by_id(row.id).one(&txn).await? else {
         txn.commit().await?;
         return Ok(());
@@ -282,7 +322,7 @@ pub async fn reconcile(state: &AppState) -> anyhow::Result<()> {
         after = next;
     }
 
-    let txn = state.db.begin().await?;
+    let txn = write_txn(state).await?;
     let mut stored: HashMap<ProjectId, project::Model> = project::Entity::find()
         .all(&txn)
         .await?

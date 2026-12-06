@@ -110,7 +110,11 @@ pub struct ProposalCommit {
     /// The first line of the description.
     pub description: String,
     pub conflicted: bool,
+    /// The commit carries a signature, verified or not.
     pub signed: bool,
+    /// The username whose registered SSH key made a valid signature of the commit; `None` when
+    /// the commit is unsigned or its signature does not verify.
+    pub verified_signer: Option<String>,
 }
 
 /// A merge group: a frozen merged one, or an unmerged one of the current stack.

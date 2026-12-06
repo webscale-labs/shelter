@@ -8,46 +8,44 @@ secrets.
 
 ## Access control
 
-The web UI requires a GitHub sign-in by an invited user. The other endpoints
-don't check credentials yet:
+Every endpoint checks the caller:
 
-| Endpoints | Access today |
+| Endpoints | Access |
 | --- | --- |
-| Web pages and RPCs | Signed-in users only |
-| Protocol, `/api/shelter/v1/…` | Anyone who reaches the server can read, push, edit, move and delete every project |
-| Read-only Git Smart HTTP, `/{owner}/{name}.git/…` and `/{owner}/{name}/info/refs` | Anyone who reaches the server can clone every project |
+| Web pages and RPCs | Signed-in users only (GitHub sign-in by an invited user) |
+| Protocol, `/api/shelter/v1/…` | An API token of an active user, on every request (reads included) |
+| Read-only Git Smart HTTP, `/{owner}/{name}.git/…` and `/{owner}/{name}/info/refs` | An API token as the HTTP Basic password (or `Bearer`) |
 
-Until the server checks the CLI's credentials (specification §11, item 1),
-run it on a trusted network such as a VPN or a tailnet, or put a reverse
-proxy in front that terminates TLS and authenticates the protocol and Git
-paths. Don't put the whole site behind the proxy's authentication: the web
-UI and its GitHub callback (`/sign-in/github/callback`) need to stay
-reachable for browsers.
+Within the protocol, any authenticated user may read, upload packs, and push
+bookmarks and tags other than a project's default bookmark. Creating a
+project needs the path's owner segment to be the caller's username (or a
+server admin); editing, moving and deleting need a project maintainer (server
+admin, owner, or accepted `admin`/`maintainer` collaborator). Direct pushes
+that create, move or delete the default bookmark follow the project's Trunk
+rules page: they need "moved by admin push" and a project admin (server admin,
+owner, or accepted `admin` collaborator), else `403 forbidden`; when they move
+it, the landing commits must also be signed with a registered key (when
+"changes signed" is on) and free of conflicts (when "no conflicts" is on),
+else `409 trunk_rule` (specification §5.11.6b). Merges through proposals
+follow the proposal merge gates. Only a project admin can change which
+bookmark is the default (trunk bookmark) or the Trunk rules, from the web
+settings or a protocol `PATCH`; maintainers see them read-only.
 
 Project settings are available to server admins, the project owner, and
-active project admins and maintainers. The Trunk rules page saves policy
-preferences; saving them does not restrict CLI pushes or web merges.
-Deleting from the web schedules permanent deletion in seven days. A
-maintainer can cancel it in the Danger zone before the deadline. This
-does not change the CLI deletion command, which is immediate.
+active project admins and maintainers. Deleting from the web schedules
+permanent deletion in seven days. A maintainer can cancel it in the Danger
+zone before the deadline. This does not change the CLI deletion command,
+which is immediate.
 
-The `shl` CLI sends credentials such a proxy can check. Users store them once
-per server (see [cli.md](cli.md#credentials)):
+### API tokens
 
-```sh
-shl auth login https://shelter.example.com                  # bearer token
-shl auth login https://shelter.example.com --username alice # basic auth
-```
-
-Every request to that server then carries `Authorization: Bearer …` or
-`Authorization: Basic …`. `SHELTER_TOKEN` overrides the stored credential
-with a bearer token, which suits CI.
-
-Shelter itself checks bearer tokens: a POST with a token that is not one of
-its API tokens fails with `401`, so a proxy that checks bearer tokens of its
-own conflicts with it. Basic credentials pass through to Shelter unchecked.
-Issue a user's token on the server host (the user must have signed in on the
-web once):
+An API token is a random 256-bit secret; the server keeps only its SHA-256
+hash, with the user's token version, so a ban (or a password reset) ends all
+of the user's tokens, as do their 90-day expiry and revocation. Users get one
+by signing in from the CLI (the device authorization grant: the CLI shows a
+code to confirm at `/device` in a signed-in browser), from the web UI, or
+from an operator on the server host (the user must have signed in on the web
+once):
 
 ```sh
 shelter-server token create --user <github-login> [--name laptop]  # prints it once
@@ -55,29 +53,27 @@ shelter-server token list --user <github-login>
 shelter-server token revoke --user <github-login> <key>
 ```
 
-Example Caddy config with TLS, and basic auth on the protocol and Git paths
-only:
+The CLI stores the token per server (see [cli.md](cli.md#credentials)) and
+sends `Authorization: Bearer …` on every request. `SHELTER_TOKEN` overrides
+the stored credential, which suits CI.
 
-```text
-shelter.example.com {
-    @vcs path /api/shelter/* */info/refs */git-upload-pack
-    basic_auth @vcs {
-        alice $2a$14$…          # caddy hash-password
-    }
-    reverse_proxy 127.0.0.1:7070
-}
+Plain `git` sends the token as the HTTP Basic password; the user name is
+ignored. Without credentials the Git routes answer `401` with
+`WWW-Authenticate: Basic realm="Shelter"`, so `git` asks its credential
+helper:
+
+```sh
+git clone https://shelter.example.com/alice/project.git   # user: anything, password: the token
 ```
 
-The proxy decides who may reach those paths at all. Every authenticated user
-can then read, push, edit, move and delete every project, and
-`shl project log` shows the client-reported `client` field, not the proxy's
-user name. To keep project moves and deletes away from most users, let the
-proxy refuse `PATCH` and `DELETE` requests to `/api/shelter/v1/projects/…`
-for them.
+Shelter checks the `Authorization` header itself, so a reverse proxy in front
+must pass it through unchanged and must not demand credentials of its own on
+these paths. Terminate TLS at the proxy: tokens travel in every request.
 
 Project URLs may include a path prefix
 (`https://example.com/vcs/alice/project`) if the proxy mounts the server
-under one. The CLI finds the prefix by probing `/api/shelter/v1/info`.
+under one. The CLI finds the prefix by probing `/api/shelter/v1/info`, which
+needs a token too.
 
 ## Crawlers, CI and heavy read traffic
 
@@ -86,18 +82,18 @@ proportional to the bytes served (see [storage.md](storage.md)). On top of
 that:
 
 * **Clones are redirects to immutable snapshots.** A full clone gets
-  `303 See Other` to `…/clones/{hash}`, a content-addressed response marked
-  `immutable`. Behind a CDN, thousands of CI jobs or scrapers cloning the
-  same project cost the server one lookup each, or nothing when the CDN
-  answers. Git clones over Smart HTTP have their own cached snapshots.
+  `303 See Other` to `…/clones/{hash}`, a content-addressed response built
+  once per ref state, so thousands of CI jobs cloning the same project cost
+  the server one lookup and a copy of stored bytes each. Git clones over
+  Smart HTTP have their own cached snapshots.
 * **Listing projects is cheap.** `GET /api/shelter/v1/projects` reads one row
   per listed project, pages through at most 1000 at a time, and loads
   nothing into memory.
 * **Objects are immutable URLs.** `GET …/objects/{kind}/{id}` responses
-  carry `Cache-Control: public, max-age=31536000, immutable` and an `ETag`,
-  and are sent zstd-compressed as stored to clients that accept it. Put a
-  CDN or caching proxy in front and repeated object reads never reach the
-  server.
+  carry `Cache-Control: private, max-age=31536000, immutable` and an `ETag`,
+  and are sent zstd-compressed as stored to clients that accept it. Every
+  request needs an API token, so they are `private`: a CDN or caching proxy
+  must not store them.
 * **The web UI is behind sign-in.** Generic crawlers can't reach its pages.
   Costly views (blame, per-path history, archives) should stay cached or
   precomputed even so, and a public deployment belongs behind rate limiting
@@ -121,4 +117,4 @@ Force-push the refs that reach it away, then run
 history (a proposal's old head, or an old position of an open proposal's
 source or target bookmark), prune keeps it: release it first with
 `shelter-server unpin --project <project> <commit-id>...`. See
-[storage.md](storage.md#prune), including purging CDN caches.
+[storage.md](storage.md#prune).

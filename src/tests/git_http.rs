@@ -765,3 +765,49 @@ async fn real_git_shallow_deltas_and_cached_clones_v1_and_v2() {
 
     server_handle.abort();
 }
+
+/// A real `git` without credentials gets `401` with a Basic challenge, and with an API token as
+/// the password in the URL (sent after the challenge, as with a credential helper) lists the refs.
+#[tokio::test]
+async fn git_authenticates_with_an_api_token_as_basic_password() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let app = super::router(state.clone());
+    create_project(&app, "alice/demo", "main").await;
+    let mut pack = PackBuilder::new();
+    let file = pack.put(ObjectKind::File, b"hello\n");
+    let tree = pack.put(ObjectKind::Tree, &raw_tree(&[("100644", "a.txt", &file)]));
+    let commit = pack.put(ObjectKind::Commit, &commit_body(&tree, &ROOT, "", "one\n"));
+    push_inline(
+        &app,
+        "alice/demo",
+        pack.finish(),
+        vec![ref_update("main", None, Some(&commit))],
+        vec![],
+    )
+    .await;
+    let bob = super::user_with_token(&state, "bob", false).await;
+
+    let (base, server) = spawn_server(app).await;
+    let dir = tempfile::tempdir().unwrap();
+    // The test router authenticates header-less requests as its default caller; this header
+    // makes them anonymous, as a real server sees them.
+    let anonymous = format!("http.extraHeader={}: 1", super::ANONYMOUS);
+    let host = base.strip_prefix("http://").unwrap();
+    let output = git_cmd(
+        dir.path(),
+        &["-c", &anonymous, "ls-remote", &format!("{base}/alice/demo.git")],
+    )
+    .await;
+    assert!(!output.status.success());
+    let authenticated = format!("http://git:{}@{host}/alice/demo.git", bob.token);
+    let refs = run_git(dir.path(), &["-c", &anonymous, "ls-remote", &authenticated]).await;
+    assert!(
+        refs.contains(&format!("{}\trefs/heads/main", hex::encode(&commit))),
+        "{refs}"
+    );
+    let wrong = format!("http://git:wrong@{host}/alice/demo.git");
+    let output = git_cmd(dir.path(), &["-c", &anonymous, "ls-remote", &wrong]).await;
+    assert!(!output.status.success());
+    server.abort();
+}

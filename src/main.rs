@@ -321,7 +321,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         .parse()?;
     // SAFETY: setup copies the trusted checkout's published artifact and its fingerprint.
     let artifact = unsafe { treat::Artifact::load(Path::new(&path), fingerprint) }?;
-    let registry = state.registry.clone();
+    let git_state = state.clone();
     let auth_layer_service = state.auth.clone();
     let (router, app) = App::builder(state)
         .artifact(artifact)
@@ -332,10 +332,11 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     let router = router
         .layer(auth_layer_service.layer(&app))
         .layer(treat::axum::middleware::from_fn_with_state(
-            registry,
+            git_state,
             git_http::middleware,
         ))
         .layer(treat::axum::middleware::from_fn(api::protobuf_errors))
+        .layer(treat::axum::middleware::from_fn(deny_framing))
         .layer(TraceLayer::new_for_http());
     let listener = treat::bind(args.listen)
         .await
@@ -347,4 +348,19 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     );
     treat::serve(listener, router, app).await?;
     Ok(())
+}
+
+/// Keeps other sites from framing Shelter's pages (`X-Frame-Options: SAMEORIGIN`), so no page can
+/// trick a signed-in user into a click such as approving a CLI sign-in on `/device`. A response
+/// that sets its own value keeps it.
+async fn deny_framing(
+    request: treat::axum::extract::Request,
+    next: treat::axum::middleware::Next,
+) -> treat::axum::response::Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .entry(treat::axum::http::header::X_FRAME_OPTIONS)
+        .or_insert(treat::axum::http::HeaderValue::from_static("SAMEORIGIN"));
+    response
 }

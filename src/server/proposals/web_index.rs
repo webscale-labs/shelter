@@ -24,10 +24,11 @@ use crate::server::enums::{ProposalSourceKind, ProposalState};
 use crate::server::error::ApiError;
 use crate::server::reads;
 use crate::server::repo::snapshot::Snapshot;
+use crate::server::signing::KeyRing;
 use crate::server::typeid::UserId;
 
 use super::dto::ProposalSummary;
-use super::rows;
+use super::rows::{self, db_err};
 use super::rpc::rpc_error;
 use super::service::{self, ProposalFilter};
 use super::stack::Stack;
@@ -102,7 +103,7 @@ pub struct ProposalPreview {
     pub body: String,
     /// Some commit of the stack has a conflicted tree.
     pub conflicted: bool,
-    /// Every commit of the stack carries a signature (not verified).
+    /// Every commit of the stack carries a verified signature.
     pub signed: bool,
 }
 
@@ -255,7 +256,7 @@ async fn preview(
     let base = service::bookmark_head(&view, &to_bookmark)?;
     let head = service::bookmark_head(&view, bookmark)?;
     let base_info = snapshot.commit(&CommitId::new(base.to_vec())).await?;
-    let stack = super::stack::load(
+    let mut stack = super::stack::load(
         &snapshot,
         &CommitId::new(base.to_vec()),
         &CommitId::new(head.to_vec()),
@@ -267,6 +268,7 @@ async fn preview(
             format!("the changes are already in {to_bookmark}"),
         ));
     }
+    stack.verify_signatures(&KeyRing::load(&state.db).await.map_err(db_err)?);
     let (commits, title, body) = preview_commits(&snapshot, &stack).await?;
     Ok(ProposalPreview {
         bookmark: bookmark.to_owned(),
@@ -276,7 +278,10 @@ async fn preview(
         title,
         body,
         conflicted: stack.commits().iter().any(|commit| commit.conflicted),
-        signed: stack.commits().iter().all(|commit| commit.signed),
+        signed: stack
+            .commits()
+            .iter()
+            .all(|commit| commit.verified_signer.is_some()),
     })
 }
 
