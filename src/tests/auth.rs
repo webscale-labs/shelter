@@ -637,6 +637,7 @@ async fn can_maintain_is_admin_owner_or_accepted_maintainer() {
             avatar_url: Set(None),
             is_admin: Set(is_admin),
             created_at: Set(Utc::now()),
+            ..Default::default()
         }
         .insert(&state.db)
         .await
@@ -713,6 +714,7 @@ async fn find_user_refuses_ambiguous_logins() {
             avatar_url: Set(None),
             is_admin: Set(false),
             created_at: Set(Utc::now()),
+            ..Default::default()
         }
         .insert(&state.db)
         .await

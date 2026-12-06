@@ -15,7 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
-    IntoActiveModel, QueryFilter, QueryOrder,
+    FromQueryResult, IntoActiveModel, JoinType, QueryFilter, QueryOrder, QuerySelect,
+    RelationTrait, TransactionTrait,
 };
 use serde::Deserialize;
 use sha2::Digest as _;
@@ -192,6 +193,7 @@ impl Users for ShelterUsers {
             avatar_url: Set(None),
             is_admin: Set(false),
             created_at: Set(Utc::now()),
+            ..Default::default()
         };
         model
             .insert(&self.db)
@@ -550,9 +552,8 @@ struct GitHubUserEmail {
     verified: bool,
 }
 
-/// Fetches the signed-in user's GitHub profile & email using their stored OAuth access token,
-/// updates their SeaORM `users` row, grants `is_admin` if listed in `SHELTER_ADMIN_GITHUB_LOGINS`,
-/// and marks any matching `server_invites` row as accepted.
+/// Syncs GitHub identity fields and, until customized in Shelter, the display name and bio.
+/// Also grants bootstrap admins their role and marks any matching invite as accepted.
 pub async fn sync_github_profile(
     state: &AppState,
     existing: &user::Model,
@@ -584,30 +585,33 @@ pub async fn sync_github_profile(
 
     let login_lower = normalize_github_login(&profile.login);
     let email = resolve_github_email(state, token.access_token(), &profile, &login_lower).await;
-    let display_name = profile
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(&profile.login)
-        .to_owned();
     let is_admin = existing.is_admin
         || state
             .auth_runtime
             .admin_github_logins
             .contains(&login_lower);
 
+    // Take the write lock before checking the customization flag so sign-in cannot undo an edit.
+    let txn = state.db.begin().await?;
     let mut active = existing.clone().into_active_model();
     active.username = Set(profile.login.clone());
-    active.display_name = Set(display_name);
     active.email = Set(email);
     active.avatar_url = Set(profile.avatar_url.filter(|url| !url.trim().is_empty()));
-    active.bio = Set(profile.bio.unwrap_or_default());
     active.is_admin = Set(is_admin);
-    let updated = active
-        .update(&state.db)
-        .await
-        .map_err(|err| treat::Error::internal(format!("failed to update user profile: {err}")))?;
+    let mut updated = active.update(&txn).await?;
+    if !updated.profile_customized {
+        let mut active = updated.into_active_model();
+        active.display_name = Set(profile
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&profile.login)
+            .to_owned());
+        active.bio = Set(profile.bio.unwrap_or_default());
+        updated = active.update(&txn).await?;
+    }
+    txn.commit().await?;
 
     if let Some(invite) = server_invite::Entity::find()
         .filter(server_invite::Column::GithubLogin.eq(&login_lower))
@@ -695,13 +699,14 @@ pub async fn github_callback(
     response.into_response(answer)
 }
 
-/// Public profile summary of the currently signed-in user.
+/// Private account summary for the current viewer.
 #[treat::schema]
 #[derive(Clone, Debug)]
 pub struct CurrentUser {
     pub id: String,
     pub username: String,
     pub display_name: String,
+    pub bio: String,
     pub email: String,
     pub avatar_url: Option<String>,
     pub is_admin: bool,
@@ -713,6 +718,7 @@ impl From<&user::Model> for CurrentUser {
             id: model.id.as_str().to_owned(),
             username: model.username.clone(),
             display_name: model.display_name.clone(),
+            bio: model.bio.clone(),
             email: model.email.clone(),
             avatar_url: model.avatar_url.clone(),
             is_admin: model.is_admin,
@@ -790,25 +796,30 @@ pub fn github_auth_enabled(state: &AppState) -> bool {
     state.auth_runtime.github_enabled
 }
 
-/// Summary of an admin-created server invite.
+/// A pending GitHub-username invitation.
 #[treat::schema]
-#[derive(Clone, Debug)]
+#[derive(FromQueryResult)]
 pub struct ServerInviteSummary {
     pub id: String,
     pub github_login: String,
     pub created_at: DateTime<Utc>,
-    pub accepted_at: Option<DateTime<Utc>>,
+    pub invited_by: Option<String>,
 }
 
-impl From<server_invite::Model> for ServerInviteSummary {
-    fn from(model: server_invite::Model) -> Self {
-        Self {
-            id: model.id.into_string(),
-            github_login: model.github_login,
-            created_at: model.created_at,
-            accepted_at: model.accepted_at,
-        }
-    }
+#[treat::schema]
+#[derive(FromQueryResult)]
+pub struct ContributorSummary {
+    pub username: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub is_admin: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[treat::schema]
+pub struct ContributorAdmin {
+    pub pending_invites: Vec<ServerInviteSummary>,
+    pub people: Vec<ContributorSummary>,
 }
 
 /// Form payload for inviting a contributor by GitHub username.
@@ -827,17 +838,45 @@ pub struct RevokeInviteForm {
     pub invite_id: String,
 }
 
-/// Lists all server invites (admin only).
-#[treat::rpc(browser)]
-pub async fn list_invites(
+/// Pending invitations and current members of this server (admin only).
+#[treat::rpc]
+pub async fn contributor_admin(
     state: &AppState,
     _admin: Extract<Admin>,
-) -> treat::Result<Vec<ServerInviteSummary>> {
-    let rows = server_invite::Entity::find()
+) -> treat::Result<ContributorAdmin> {
+    let invites = server_invite::Entity::find()
+        .filter(server_invite::Column::AcceptedAt.is_null())
+        .join(JoinType::LeftJoin, server_invite::Relation::InvitedBy.def())
+        .select_only()
+        .columns([
+            server_invite::Column::Id,
+            server_invite::Column::GithubLogin,
+            server_invite::Column::CreatedAt,
+        ])
+        .column_as(user::Column::Username, "invited_by")
         .order_by_desc(server_invite::Column::CreatedAt)
-        .all(&state.db)
-        .await?;
-    Ok(rows.into_iter().map(ServerInviteSummary::from).collect())
+        .order_by_asc(server_invite::Column::GithubLogin)
+        .into_model::<ServerInviteSummary>()
+        .all(&state.db);
+    let people = user::Entity::find()
+        .select_only()
+        .columns([
+            user::Column::Username,
+            user::Column::DisplayName,
+            user::Column::AvatarUrl,
+            user::Column::IsAdmin,
+            user::Column::CreatedAt,
+        ])
+        .order_by_desc(user::Column::IsAdmin)
+        .order_by_asc(user::Column::CreatedAt)
+        .order_by_asc(user::Column::Username)
+        .into_model::<ContributorSummary>()
+        .all(&state.db);
+    let (pending_invites, people) = tokio::try_join!(invites, people)?;
+    Ok(ContributorAdmin {
+        pending_invites,
+        people,
+    })
 }
 
 /// Creates a new server invite for a GitHub username (admin only) and redirects back to `/admin/invites`.

@@ -6,8 +6,8 @@
 //! token version: a ban or a password reset (which change it) ends them, as do their expiry
 //! and a revocation; signing out of sessions does not. Two ways issue one:
 //!
-//! - the `SignedIn` RPCs [`api_tokens`], [`create_api_token`] (which needs a fresh session, else
-//!   `reauth-required`), and [`revoke_api_token`], for the signed-in user's own tokens;
+//! - the `SignedIn` RPCs [`api_tokens`], [`cli_sessions`], [`create_api_token`] (which needs a
+//!   fresh session, else `reauth-required`), and [`revoke_api_token`], for the user's own tokens;
 //! - the server subcommand `shelter-server token create --user <login> [--name N]`, with
 //!   `token list --user <login>` and `token revoke --user <login> <key>`, for an operator.
 
@@ -27,6 +27,7 @@ use treat_auth::{ApiToken, ApiTokenKey, AuthStore as _, IssuedApiToken, NewApiTo
 use crate::AppState;
 use crate::server::auth::{ShelterUsers, SignedIn, normalize_github_login};
 use crate::server::db;
+use crate::server::device::{CLIENT_NAME, SCOPE};
 use crate::server::entities::user;
 use crate::server::storage::Storage;
 
@@ -78,14 +79,38 @@ impl From<IssuedApiToken> for CreatedApiToken {
     }
 }
 
-/// The live API tokens of the signed-in user, the oldest first.
+/// Live manually issued API tokens of the signed-in user, the oldest first.
 #[treat::rpc(browser)]
 pub async fn api_tokens(
     state: &AppState,
     signed_in: Extract<SignedIn>,
 ) -> treat::Result<Vec<ApiTokenSummary>> {
     let tokens = state.auth.api_tokens().list(signed_in.0.0.user()).await?;
-    Ok(tokens.iter().map(ApiTokenSummary::from).collect())
+    Ok(tokens
+        .iter()
+        .filter(|token| !is_cli_session(token))
+        .map(ApiTokenSummary::from)
+        .collect())
+}
+
+/// Live device sign-ins created by `shl auth login`, the newest first.
+#[treat::rpc]
+pub async fn cli_sessions(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+) -> treat::Result<Vec<ApiTokenSummary>> {
+    let tokens = state.auth.api_tokens().list(signed_in.0.0.user()).await?;
+    Ok(tokens
+        .iter()
+        .rev()
+        .filter(|token| is_cli_session(token))
+        .map(ApiTokenSummary::from)
+        .collect())
+}
+
+fn is_cli_session(token: &ApiToken) -> bool {
+    // Device login grants `api`; manually issued tokens have no scopes even if named Shelter CLI.
+    token.name == CLIENT_NAME && token.scopes == [SCOPE]
 }
 
 /// Creates an API token named `name` for the signed-in user. Its token is in this answer only.

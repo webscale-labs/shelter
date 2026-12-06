@@ -22,8 +22,8 @@ Development only: in a debug build, `SHELTER_DEV_GITHUB_URL=<base URL>` makes th
 ## Invite-Only Access & Server Admins
 
 - **Identity gate (`ShelterUsers::allow`):** New sign-ups (`Action::SignUp`) look up the GitHub user's current `login` by numeric GitHub user ID (`GET /user/{id}`) and admit the account only if `login` is in `SHELTER_ADMIN_GITHUB_LOGINS` or has an unaccepted row in `server_invites`. All other sign-ups fail with `403 refused`.
-- **Profile & email sync (`sync_github_profile`):** Immediately after `provider.callback(...)`, Shelter uses the stored encrypted OAuth token (`read:user`, `user:email`) to fetch `GET /user` and (when `email` is null) `GET /user/emails`, preferring the primary verified email and falling back to `{github_id}+{login}@users.noreply.github.com`. It updates `users` (`username`, `display_name`, `avatar_url`, `bio`, `email`, `is_admin`) and marks any matching `server_invites` row as accepted.
-- **Admin invite UI:** Server admins can manage contributor invites at `/admin/invites` (guarded by `Admin` route middleware and `Admin`-guarded RPCs `list_invites`, `create_invite`, `revoke_invite`).
+- **Profile & email sync (`sync_github_profile`):** After GitHub sign-in, Shelter refreshes the username, avatar and private email. It imports display name and bio until the user customizes them in Shelter. The email lookup prefers the primary verified address and falls back to `{github_id}+{login}@users.noreply.github.com`.
+- **Admin invite UI:** `/admin/invites` lists pending invitations and server members. Server admins can invite by GitHub username or revoke pending invitations. The route and its `contributor_admin`, `create_invite`, and `revoke_invite` RPCs require `Admin`.
 
 ## Guard Conventions (`src/server/auth.rs`)
 
@@ -49,7 +49,7 @@ All protected web RPCs (`overview`, `all_projects`, `current_user`, etc.) take `
 
 `treat-auth` keeps API tokens in its auth store as SHA-256 hashes, tied to the user's token version: a ban or a password reset (which change it), the token's expiry, or a revocation ends them; signing out of sessions does not. A token is a 64-hex-digit secret sent as `Authorization: Bearer <token>`; `shl auth login` stores it. A token needs a `treat_auth_accounts` row, so its user must have signed in once.
 
-- **RPCs** (`#[treat::rpc(browser)]`, `SignedIn`): `api_tokens()` lists the user's live tokens (`ApiTokenSummary`: `key`, `name`, `created_at`, `expires_at`); `create_api_token(name)` returns `CreatedApiToken { token, summary }` (`token` is `#[form(sensitive)]`), the token shown only then, valid 90 days, and needs a fresh session (else `reauth-required`); `revoke_api_token(key)` returns whether the user had it.
+- **RPCs** (`SignedIn`): `api_tokens()` lists live manually issued tokens; `cli_sessions()` lists live device sign-ins created by `shl auth login`. `create_api_token(name)` shows the token once, valid 90 days, and needs a fresh session (else `reauth-required`); `revoke_api_token(key)` revokes either kind and returns whether the user had it.
 - **Server subcommand** (operators, beside `prune` and `unpin`): `shelter-server token create --user <github-login> [--name N]` prints the token once on stdout (90 days); `token list --user <login>` prints key, name, creation, and end; `token revoke --user <login> <key>`. Logins compare case-insensitively, with an optional `@`; a login that matches several users (`Alice` and `alice`) fails instead of picking one.
 
 ## App Shell
@@ -70,9 +70,11 @@ Signed-in pages render inside the app shell (`src/components/shell`), which take
 - **RPCs** (`SignedIn`): `device_session_fresh()` (render only) tells whether the session is fresh; when not, the page shows **Confirm it's you** with the GitHub sign-in form whose `next` returns to the code. `pending_device(user_code)` (render only, counts nothing) gives `Option<PendingDeviceView { client_name, scopes, user_code, expires_at }>` (`None` for a wrong, used, decided, or expired code; `reauth-required` for a stale session). `approve_device` / `deny_device` (`#[treat::rpc(browser)]`, form `{ user_code }`) decide and redirect to `/device?decision=approved|denied`, which tells the user to return to the terminal; a bad code fails with `user-code-failed`.
 - **`/sign-in`** honors `?next=<local path>` (one leading `/`, not `//` or `/\`): it passes it to `start_github_sign_in`, and redirects an already signed-in visitor there.
 
-## Account Settings (`/settings`, `/settings/keys`)
+## Account Settings (`/settings`, `/settings/keys`, `/settings/sessions`)
 
-Both render in the site shell (`src/components/account-settings.tsx`) with a section nav, linked from the avatar menu and phone sheet as **Settings** and **Keys & access tokens**.
+All three pages render in the site shell (`src/components/account-settings.tsx`) and are linked from the avatar menu and phone sheet.
 
-- `/settings`: the GitHub-synced profile (`current_user`) and the `shl auth login` command.
+- `/settings`: edit your Shelter display name and bio, see the GitHub-synced username and private email, and copy the `shl auth login` command.
+  Signed-in members can visit `/@<username>` to see a contributor’s maintained projects, authored proposals, and recent activity. Email and signing key details are not shown there.
 - `/settings/keys` (`src/components/account-keys.tsx`): **API tokens** lists `api_tokens`, creates with `create_api_token` and shows the token once in a copy `Snippet`, revokes with `revoke_api_token`; a `reauth-required` failure swaps the create form for a GitHub sign-in that returns to the page. **Signing keys** lists `signing_keys`, adds with `add_signing_key` (title + OpenSSH public key), removes with `remove_signing_key` (`$/signing_keys`), shows type and `SHA256:` fingerprint, and gives the jj setup (`signing.backend ssh`, `signing.key`, `signing.behavior own` or `git.sign-on-push true`) or `shl key add`.
+- `/settings/sessions`: **Browser sessions** lists active web sign-ins and marks the current browser. **Sign out** ends the selected browser session; signing out this browser returns to `/sign-in`. **CLI sessions** lists live `shl auth login` sign-ins by token label and short identifier. Its **Sign out** revokes only the selected device token. Neither section signs you out of the other.

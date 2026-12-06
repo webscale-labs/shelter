@@ -312,6 +312,7 @@ pub(crate) async fn user_with_token(state: &AppState, username: &str, is_admin: 
             avatar_url: Set(None),
             is_admin: Set(is_admin),
             created_at: Set(chrono::Utc::now()),
+            ..Default::default()
         }
         .insert(&state.db)
         .await

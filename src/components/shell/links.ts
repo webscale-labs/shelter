@@ -6,6 +6,7 @@ export const siteLinks = {
   assignedIssues: "/issues",
   settings: "/settings",
   keys: "/settings/keys",
+  sessions: "/settings/sessions",
   inviteContributors: "/admin/invites",
   newRepository: "/new",
   profile: (username: string) => `/@${username}`,

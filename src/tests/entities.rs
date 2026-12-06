@@ -70,6 +70,7 @@ fn active_user(
         avatar_url: Set(avatar_url.map(str::to_owned)),
         is_admin: Set(false),
         created_at: Set(Utc::now()),
+        ..Default::default()
     }
 }
 

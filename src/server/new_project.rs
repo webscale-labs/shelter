@@ -373,6 +373,7 @@ mod tests {
             avatar_url: None,
             is_admin: false,
             created_at: chrono::Utc::now(),
+            profile_customized: false,
         }
     }
 

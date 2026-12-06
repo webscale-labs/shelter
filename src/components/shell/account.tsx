@@ -46,6 +46,7 @@ function accountSections(viewer: ShellViewer): AccountSection[] {
       items: [
         { label: "Settings", href: siteLinks.settings },
         { label: "Keys & access tokens", href: siteLinks.keys },
+        { label: "Sessions", href: siteLinks.sessions },
         ...(viewer.isAdmin ? [{ label: "Invite contributors", href: siteLinks.inviteContributors }] : []),
       ],
     },

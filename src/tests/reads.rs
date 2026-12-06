@@ -1231,6 +1231,7 @@ async fn rest_read(
             avatar_url: Set(None),
             is_admin: Set(false),
             created_at: Set(chrono::Utc::now()),
+            ..Default::default()
         }
         .insert(&state.db)
         .await

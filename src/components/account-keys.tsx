@@ -6,6 +6,7 @@ import { FieldErrors, FormErrors, useField, useForm } from "@treatjs/react";
 import { addSigningKey, removeSigningKey, type SigningKeySummary } from "$/signing_keys";
 import { type ApiTokenSummary, type CreatedApiToken, createApiToken, revokeApiToken } from "$/tokens";
 import { GitHubSignInForm } from "@/components/github-sign-in-form";
+import { siteLinks } from "@/components/shell/links";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -13,6 +14,7 @@ import { Field, FieldError } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Snippet } from "@/components/ui/snippet";
 import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
 
 const dateFormat = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" });
 
@@ -65,8 +67,8 @@ export function ApiTokensCard({ tokens }: { readonly tokens: ApiTokenSummary[] }
         <p className="text-caption text-muted-foreground">
           Tokens let <code className="font-mono">shl</code>, <code className="font-mono">git</code>, and scripts act as
           you. Send one as <code className="font-mono">Authorization: Bearer &lt;token&gt;</code>, or as the password of
-          Git’s HTTP sign-in. <code className="font-mono">shl auth login</code> creates one for you. Each lasts 90
-          days.
+          Git’s HTTP sign-in. Each lasts 90 days. Manage device sign-ins in{" "}
+          <a href={siteLinks.sessions} className="text-accent link-underline">Sessions</a>.
         </p>
       </div>
 
@@ -121,9 +123,33 @@ export function ApiTokensCard({ tokens }: { readonly tokens: ApiTokenSummary[] }
   );
 }
 
-function TokenRow({ token }: { readonly token: ApiTokenSummary }) {
+export function CliSessionsCard({ sessions }: { readonly sessions: ApiTokenSummary[] }) {
+  return (
+    <Card className="gap-3.5 p-3.5 md:p-[18px]">
+      <div className="grid gap-[3px]">
+        <h2 className="text-body font-bold">CLI sessions</h2>
+        <p className="text-caption text-muted-foreground">
+          Devices signed in with <code className="font-mono">shl auth login</code>.
+        </p>
+      </div>
+      {sessions.length === 0 ? (
+        <p className="rounded-md border border-dashed px-3 py-6 text-center text-caption text-muted-foreground">
+          No active CLI sessions.
+        </p>
+      ) : (
+        <ul aria-label="CLI sessions" className="divide-y overflow-hidden rounded-md border">
+          {sessions.map((session) => <TokenRow key={session.key} token={session} cli />)}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
+function TokenRow({ token, cli = false }: { readonly token: ApiTokenSummary; cli?: boolean }) {
   const [pending, setPending] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  const keyPrefix = token.key.slice(0, 12);
+  const label = cli ? "Sign out" : "Revoke";
 
   function revoke() {
     setPending(true);
@@ -135,21 +161,27 @@ function TokenRow({ token }: { readonly token: ApiTokenSummary }) {
   }
 
   return (
-    <li className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3.5 py-3">
-      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="truncate text-label font-semibold">{token.name}</span>
-        <span className="text-caption text-muted-foreground">
-          Created {formatDate(token.createdAt)} · expires {formatDate(token.expiresAt)} ·{" "}
-          <span className="font-mono">{token.key.slice(0, 12)}</span>
-        </span>
+    <li className={cn("flex items-center gap-3 py-3", cli ? "px-3 md:px-3.5" : "flex-wrap px-3.5")}>
+      <div className="min-w-0 flex-1">
+        <div className={cn("flex flex-col gap-0.5", cli && "gap-1 lg:flex-row lg:items-center lg:justify-between lg:gap-3")}>
+          <span className={cn("min-w-0", cli ? "wrap-anywhere font-mono text-caption md:text-label" : "truncate text-label font-semibold")}>
+            {token.name}{cli && ` · ${keyPrefix}`}
+          </span>
+          <span className="text-caption text-muted-foreground">
+            {cli ? "Signed in " : "Created "}<time dateTime={token.createdAt}>{formatDate(token.createdAt)}</time>
+            {" · expires "}<time dateTime={token.expiresAt}>{formatDate(token.expiresAt)}</time>
+            {!cli && <> · <span className="font-mono">{keyPrefix}</span></>}
+          </span>
+        </div>
         {error && (
           <span role="alert" className="text-caption text-destructive">
             {error}
           </span>
         )}
       </div>
-      <Button variant="secondary" size="sm" disabled={pending} onClick={revoke} aria-label={`Revoke ${token.name}`}>
-        Revoke
+      <Button variant="secondary" size="sm" className={cn(cli && "md:h-8 md:text-label")} disabled={pending} onClick={revoke}
+        aria-label={cli ? `Sign out CLI session ${keyPrefix}` : `Revoke ${token.name}`}>
+        {label}
       </Button>
     </li>
   );

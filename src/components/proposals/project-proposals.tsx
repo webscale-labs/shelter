@@ -3,6 +3,7 @@ import type { ProposalReviewProgress, ProposalTimelineItem } from "$/proposals/r
 import { proposalDetail, proposalReviewProgress, proposalTimeline } from "$/proposals/rpc";
 import { proposalThreads } from "$/proposals/threads";
 import { Markdown } from "@/components/markdown";
+import { siteLinks } from "@/components/shell/links";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
@@ -65,7 +66,7 @@ export async function ProjectProposal({ path, number: id, tab: active, searchPar
                 {stateLabels[item.state]}{item.state !== "merged" && item.merged_groups > 0 && ` · ${item.merged_groups}/${item.group_count} groups merged`}
               </Badge>
               <Badge size="sm" className="max-w-full truncate font-mono">{item.source_ref} → {item.to_bookmark}</Badge>
-              <span>proposed {item.source_kind === "anonymous" ? "via shl pr " : ""}by {item.author} · <DateText value={item.created_at} /></span>
+              <span>proposed {item.source_kind === "anonymous" ? "via shl pr " : ""}by <a className="hover:underline" href={siteLinks.profile(item.author)}>{item.author}</a> · <DateText value={item.created_at} /></span>
               {item.change_count !== null && <span>· {item.change_count} {item.change_count === 1 ? "change" : "changes"}</span>}
               {item.revision !== null && <span>· revision {item.revision}</span>}
               {item.closes.map((issue) => <a key={issue} className="hover:underline" href={projectHref(path, "/issues/[number]", { number: issue })}>· closes #{issue}</a>)}
@@ -107,8 +108,13 @@ function DateText({ value }: { value: string }) {
   return <time dateTime={value} title={value}>{text}</time>;
 }
 
-function Actor({ name }: { name: string }) {
-  return <span className="inline-flex items-center gap-2 font-semibold"><Avatar size="sm"><AvatarFallback aria-hidden>{name[0]?.toUpperCase()}</AvatarFallback></Avatar>{name}</span>;
+function Actor({ name }: { name: string | null }) {
+  const label = name ?? "Shelter";
+  const contents = <><Avatar size="sm"><AvatarFallback aria-hidden>{label[0]?.toUpperCase()}</AvatarFallback></Avatar>{label}</>;
+  const className = "inline-flex items-center gap-2 font-semibold";
+  return name === null ? <span className={className}>{contents}</span> : (
+    <a href={siteLinks.profile(name)} className={`${className} hover:underline`}>{contents}</a>
+  );
 }
 
 function ConflictNotice({ detail, changeHref }: { detail: ProposalDetail; changeHref: string }) {
@@ -256,7 +262,7 @@ function Activity({ path, entry, detail, base }: { path: string; entry: Proposal
     return (
       <Card className="gap-2.5 p-4">
         <div className="flex flex-wrap items-center gap-2">
-          <Actor name={actor} />
+          <Actor name={entry.actor} />
           {review && <Badge size="sm" tone={review.state === "approved" ? "success" : review.state === "changes_requested" ? "warning" : "neutral"}>{verdictLabels[review.state]}{group >= 0 && ` Group ${group + 1}`}</Badge>}
           <span className={caption}><DateText value={entry.created_at} />{review?.revision && ` · revision ${review.revision}`}</span>
         </div>

@@ -406,6 +406,7 @@ mod tests {
             avatar_url: None,
             is_admin: false,
             created_at: Utc::now(),
+            profile_customized: false,
         };
         assert!(
             authorized_project(&state, &contributor, path)
@@ -516,6 +517,7 @@ mod tests {
                 avatar_url: Set(None),
                 is_admin: Set(false),
                 created_at: Set(Utc::now()),
+                ..Default::default()
             }
             .insert(&state.db)
             .await

@@ -1,23 +1,26 @@
 import { currentUser } from "$/auth";
+import { browserSessions } from "$/browser_sessions";
 import { deviceSessionFresh } from "$/device";
 import { signingKeys } from "$/signing_keys";
-import { apiTokens } from "$/tokens";
-import { ApiTokensCard, SigningKeysCard } from "@/components/account-keys";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { apiTokens, cliSessions } from "$/tokens";
+import { ApiTokensCard, CliSessionsCard, SigningKeysCard } from "@/components/account-keys";
+import { BrowserSessionsCard } from "@/components/browser-sessions-card";
+import { ProfileSettingsForm } from "@/components/profile-settings-form";
+import { siteLinks } from "@/components/shell/links";
 import { Card } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
 import { cn } from "@/lib/utils";
 
 const sections = [
-  ["", "Account"],
-  ["keys", "Keys & access tokens"],
+  ["", "Account", siteLinks.settings],
+  ["keys", "Keys & access tokens", siteLinks.keys],
+  ["sessions", "Sessions", siteLinks.sessions],
 ] as const;
 
 export type AccountSettingsSection = (typeof sections)[number][0];
 
 /**
- * The signed-in user's settings: the page `section` (`""` for Account, the GitHub profile and how
- * to sign in the CLI; `keys` for API tokens and SSH signing keys).
+ * The signed-in user's profile, keys and manually issued tokens, or browser and CLI sessions.
  */
 export async function AccountSettings({ section }: { section: AccountSettingsSection }) {
   let content: React.ReactNode;
@@ -29,34 +32,19 @@ export async function AccountSettings({ section }: { section: AccountSettingsSec
         <SigningKeysCard signingKeys={keys} fresh={fresh} />
       </div>
     );
+  } else if (section === "sessions") {
+    const [browsers, cli] = await Promise.all([browserSessions(), cliSessions()]);
+    content = (
+      <div className="flex min-w-0 flex-col gap-4">
+        <BrowserSessionsCard sessions={browsers} />
+        <CliSessionsCard sessions={cli} />
+      </div>
+    );
   } else {
     const user = await currentUser();
     content = (
       <div className="flex min-w-0 flex-col gap-4">
-        <Card className="gap-3.5 p-4 lg:p-[18px]">
-          <div>
-            <h2 className="font-semibold">Profile</h2>
-            <p className="text-caption text-muted-foreground">
-              Shelter copies your name, avatar, bio, and email from GitHub each time you sign in.
-            </p>
-          </div>
-          <div className="flex items-center gap-3">
-            <Avatar size="lg">
-              {user.avatarUrl != null && <AvatarImage src={user.avatarUrl} alt="" />}
-              <AvatarFallback>{user.displayName.slice(0, 1) || user.username.slice(0, 1)}</AvatarFallback>
-            </Avatar>
-            <div className="flex min-w-0 flex-col">
-              <span className="truncate font-semibold">{user.displayName || user.username}</span>
-              <span className="truncate text-caption text-muted-foreground">@{user.username}</span>
-            </div>
-          </div>
-          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-label">
-            <dt className="text-muted-foreground">Email</dt>
-            <dd className="truncate">{user.email}</dd>
-            <dt className="text-muted-foreground">Role</dt>
-            <dd>{user.isAdmin ? "Server admin" : "Member"}</dd>
-          </dl>
-        </Card>
+        <ProfileSettingsForm user={user} />
         <Card className="gap-3.5 p-4 lg:p-[18px]">
           <div>
             <h2 className="font-semibold">Command line</h2>
@@ -69,10 +57,9 @@ export async function AccountSettings({ section }: { section: AccountSettingsSec
             shl auth login
           </Snippet>
           <p className="text-caption text-muted-foreground">
-            Manage its tokens and your commit signing keys in{" "}
-            <a href="/settings/keys" className="text-accent link-underline">
-              Keys &amp; access tokens
-            </a>
+            Manage CLI sign-ins in <a href={siteLinks.sessions} className="text-accent link-underline">Sessions</a>.
+            Manage API tokens and commit signing keys in{" "}
+            <a href={siteLinks.keys} className="text-accent link-underline">Keys &amp; access tokens</a>
             .
           </p>
         </Card>
@@ -91,10 +78,10 @@ export async function AccountSettings({ section }: { section: AccountSettingsSec
           aria-label="Settings sections"
           className="flex min-w-0 gap-0.5 overflow-x-auto rounded-md border bg-secondary p-0.5 md:flex-col md:bg-card md:p-2"
         >
-          {sections.map(([id, label]) => (
+          {sections.map(([id, label, href]) => (
             <a
               key={id}
-              href={id ? `/settings/${id}` : "/settings"}
+              href={href}
               aria-current={section === id ? "page" : undefined}
               className={cn(
                 "whitespace-nowrap rounded-sm px-2 py-1 text-caption focus-ring md:px-2.5 md:py-2 md:text-label",

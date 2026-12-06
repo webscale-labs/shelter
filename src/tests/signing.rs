@@ -85,6 +85,7 @@ async fn insert_user(state: &AppState, name: &str) -> user::Model {
         avatar_url: Set(None),
         is_admin: Set(false),
         created_at: Set(Utc::now()),
+        ..Default::default()
     }
     .insert(&state.db)
     .await

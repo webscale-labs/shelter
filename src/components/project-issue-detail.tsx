@@ -4,6 +4,7 @@ import { Markdown } from "@/components/markdown";
 import { IssueCommentForm, IssueVote } from "@/components/project-issue-controls";
 import { IssueCommentActions, IssueDetailActions, IssueDetailPicker, IssueDetailSearch } from "@/components/project-issue-detail-controls";
 import { BottomBar } from "@/components/shell/frame";
+import { siteLinks } from "@/components/shell/links";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -83,9 +84,9 @@ export function ProjectIssueDetail({ path, detail }: { path: string; detail: Iss
                 </Badge>
                 {typeName && <Badge size="sm" className="font-normal">{typeName}</Badge>}
                 {labels.map(({ name }) => <Badge key={name} size="sm" className={cn("font-normal", kind === "feature" && "max-md:hidden")}>{name}</Badge>)}
-                <span className="md:hidden">#{issue.number} · {issue.author} · <IssueTime value={issue.createdAt} now={now} /></span>
+                <span className="md:hidden">#{issue.number} · <a className="hover:underline" href={siteLinks.profile(issue.author)}>{issue.author}</a> · <IssueTime value={issue.createdAt} now={now} /></span>
                 <span className="max-md:hidden">
-                  {style.opened} <IssueTime value={issue.createdAt} now={now} /> by {issue.author} · {issue.replies} {issue.replies === 1 ? "reply" : "replies"} · {issue.votes} {issue.votes === 1 ? "upvote" : "upvotes"}
+                  {style.opened} <IssueTime value={issue.createdAt} now={now} /> by <a className="hover:underline" href={siteLinks.profile(issue.author)}>{issue.author}</a> · {issue.replies} {issue.replies === 1 ? "reply" : "replies"} · {issue.votes} {issue.votes === 1 ? "upvote" : "upvotes"}
                 </span>
               </div>
             </div>
@@ -97,7 +98,7 @@ export function ProjectIssueDetail({ path, detail }: { path: string; detail: Iss
           <Card className="col-start-1 row-start-1 min-w-0 gap-0 overflow-hidden p-0">
             <div className="flex items-center gap-2.5 border-b bg-muted px-4 py-3 max-md:hidden">
               <PersonAvatar person={author} />
-              <span className="font-bold">{issue.author}</span>
+              <a href={siteLinks.profile(issue.author)} className="font-bold hover:underline">{issue.author}</a>
               <span className="text-caption text-muted-foreground">{style.posted} · <IssueTime value={issue.createdAt} now={now} /></span>
             </div>
             <IssueReport detail={detail} bodyLabel={style.body} />
@@ -201,7 +202,7 @@ function IssueSidebar({ path, detail }: { path: string; detail: IssueDetail }) {
         <SidebarBlock title="Assignees" mobileTitle="Assignee" control={<IssueDetailPicker {...shared} kind="assignee" items={assigneeChoices} viewer={viewer} />}>
           {assignees.length ? assignees.map((person) => (
             <div className="flex min-w-0 items-center gap-2" key={person.username}>
-              <div className="max-md:hidden"><PersonAvatar person={person} className="size-[22px]" /></div><span>{person.username}</span>
+              <div className="max-md:hidden"><PersonAvatar person={person} className="size-[22px]" /></div><a href={siteLinks.profile(person.username)} className="hover:underline">{person.username}</a>
               {person.assignedBy && <span className="ml-auto text-muted-foreground max-md:hidden">assigned by {person.assignedBy}</span>}
             </div>
           )) : <span className="text-muted-foreground">Unassigned</span>}
@@ -274,7 +275,7 @@ function IssueDiscussion({ path, detail, now }: { path: string; detail: IssueDet
       <Card id={`reply-${comment.id}`} size="sm" className={cn("group/reply scroll-m-20 gap-2 px-3.5 py-3 md:px-4 md:py-3.5", comment.id === answerId && "border-primary ring-1 ring-inset ring-primary/60")}>
         <div className="flex flex-wrap items-center gap-2">
           <div className="max-md:hidden"><PersonAvatar person={{ username: comment.author, avatarUrl: comment.avatarUrl }} /></div>
-          <span className="font-bold">{comment.author}</span>
+          <a href={siteLinks.profile(comment.author)} className="font-bold hover:underline">{comment.author}</a>
           {comment.isMaintainer && <Badge tone="accent" size="sm" className="font-normal">Maintainer</Badge>}
           {comment.id === answerId && <Badge tone="success" size="sm" className="font-normal">✓ Answer</Badge>}
           <span className="text-caption text-muted-foreground"><IssueTime value={comment.createdAt} now={now} /></span>

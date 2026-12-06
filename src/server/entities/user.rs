@@ -17,6 +17,9 @@ pub struct Model {
     pub email: String,
     #[sea_orm(default_value = "")]
     pub bio: String,
+    /// A Shelter profile edit takes precedence over GitHub's display name and bio.
+    #[sea_orm(default_value = false)]
+    pub profile_customized: bool,
     pub avatar_url: Option<String>,
     #[sea_orm(default_value = false)]
     pub is_admin: bool,
