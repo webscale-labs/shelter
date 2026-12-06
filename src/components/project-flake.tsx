@@ -13,8 +13,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
  * anything: the description, the inputs with their locked revisions, `nixConfig`, and the names
  * of the `outputs` function's arguments.
  */
-export async function ProjectFlake({ path, segments }: { path: string; segments: string[] }) {
-  const rev = segments.length > 0 ? segments.join("/") : null;
+export async function ProjectFlake({ path, rev }: { path: string; rev: string | null }) {
   let view: FlakeView | null;
   try {
     view = await flakeInfo(path, rev);

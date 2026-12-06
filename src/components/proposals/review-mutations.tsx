@@ -70,7 +70,7 @@ function ThreadCard({
   const [body, setBody] = React.useState("");
   const [busy, setBusy] = React.useState<"reply" | "resolve" | null>(null);
   const outdated = outdatedLabel(thread.outdated, thread.addressed_in);
-  const anchorHref = `${projectHref(path, "proposals", String(number), "changes")}?change=${encodeURIComponent(thread.change_id)}`;
+  const anchorHref = `${projectHref(path, "/proposals/[number]/changes", { number })}?change=${encodeURIComponent(thread.change_id)}`;
   const comments = thread.comments;
 
   const send = () => {
@@ -687,7 +687,7 @@ export function InterdiffControls({
     search.set("from", String(nextFrom));
     search.set("to", String(nextTo));
     if (!hide) search.set("hide", "0");
-    void navigate(`${projectHref(path, "proposals", String(number), "evolution")}?${search.toString()}`);
+    void navigate(`${projectHref(path, "/proposals/[number]/evolution", { number })}?${search.toString()}`);
   };
   const versions = revisions.map((revision) => revision.version);
   const older = versions.filter((version) => version < to);

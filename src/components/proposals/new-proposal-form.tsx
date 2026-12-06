@@ -81,7 +81,7 @@ export function NewProposalForm({ path, preview }: { path: string; preview: Prop
         cutIds,
         closes,
       );
-      window.location.assign(projectHref(path, "proposals", String(created.proposal.number)));
+      window.location.assign(projectHref(path, "/proposals/[number]", { number: created.proposal.number }));
     } catch (error) {
       setError(error instanceof Error ? error.message : String(error));
       lock.current = false;
@@ -187,7 +187,7 @@ export function NewProposalForm({ path, preview }: { path: string; preview: Prop
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <label className="mr-auto flex items-center gap-2 text-caption"><input type="checkbox" checked={draft} onChange={(event) => setDraft(event.target.checked)} />Create as draft</label>
           {error && <p role="alert" className="min-w-0 flex-1 text-caption text-destructive">{error}</p>}
-          <Button type="button" variant="secondary" render={<a href={projectHref(path, "proposals")} />}>Cancel</Button>
+          <Button type="button" variant="secondary" render={<a href={projectHref(path, "/proposals")} />}>Cancel</Button>
           <Button type="submit" status={pending ? "loading" : error ? "error" : undefined} disabled={pending}>
             Create proposal
           </Button>

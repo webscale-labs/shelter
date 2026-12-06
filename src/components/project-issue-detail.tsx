@@ -58,8 +58,8 @@ export function ProjectIssueDetail({ path, detail }: { path: string; detail: Iss
   const closed = detail.state === "closed";
   const labels = kind === "other" ? issue.labels : issue.labels.filter((label) => label.name !== kind);
   const shared = { path, number: issue.number, closed, canChangeState };
-  const detailHref = projectHref(path, "issues", String(issue.number));
-  const listHref = projectHref(path, "issues");
+  const detailHref = projectHref(path, "/issues/[number]", { number: issue.number });
+  const listHref = projectHref(path, "/issues");
 
   return (
     <>
@@ -219,7 +219,7 @@ function IssueSidebar({ path, detail }: { path: string; detail: IssueDetail }) {
         <SidebarBlock title="Linked proposals" mobileTitle="Linked proposal" multiline={detail.articleKind !== "feature"} control={<IssueDetailPicker {...shared} kind="proposal" items={proposalChoices} />} mobileHidden={Boolean(answer && !proposals.length)}>
           {linked.length ? linked.map((proposal) => (
             <div key={proposal.number} className="flex min-w-0 flex-col gap-1">
-              <a href={projectHref(path, "proposals", String(proposal.number))} className="wrap-break-word font-bold hover:underline max-md:text-accent">
+              <a href={projectHref(path, "/proposals/[number]", { number: proposal.number })} className="wrap-break-word font-bold hover:underline max-md:text-accent">
                 {proposal.title}<span aria-hidden className="md:hidden"> ›</span>
               </a>
               <span className={cn("wrap-break-word text-muted-foreground", detail.articleKind === "feature" && "max-md:hidden")}>{proposal.bookmark} · {proposal.state === "merged" ? "Merged" : proposal.state === "draft" ? "Draft" : proposal.state === "closed" ? "Closed" : "Open"}</span>
@@ -290,7 +290,7 @@ function IssueDiscussion({ path, detail, now }: { path: string; detail: IssueDet
   for (const proposal of detail.proposals) {
     if (proposal.linkedAt) activity.push({
       key: `proposal-${proposal.number}`, time: proposal.linkedAt,
-      node: <ActivityLine symbol="↗">Linked proposal <a className="hover:underline" href={projectHref(path, "proposals", String(proposal.number))}>“{proposal.title}”</a> · <IssueTime value={proposal.linkedAt} now={now} /></ActivityLine>,
+      node: <ActivityLine symbol="↗">Linked proposal <a className="hover:underline" href={projectHref(path, "/proposals/[number]", { number: proposal.number })}>“{proposal.title}”</a> · <IssueTime value={proposal.linkedAt} now={now} /></ActivityLine>,
     });
   }
   for (const label of detail.projectLabels) {

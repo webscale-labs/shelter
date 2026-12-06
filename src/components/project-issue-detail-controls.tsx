@@ -377,7 +377,7 @@ export function IssueCommentActions({
 
 /** The issue's own URL; the origin is read at click time, since the server renders none. */
 function issueUrl(path: string, number: number) {
-  const href = projectHref(path, "issues", String(number));
+  const href = projectHref(path, "/issues/[number]", { number });
   return `${location.origin}${href}`;
 }
 

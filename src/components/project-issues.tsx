@@ -9,24 +9,31 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
-import { projectHref } from "@/lib/project-route";
+import { projectHref, scopedNumber } from "@/lib/project-route";
 
 const PAGE_SIZE = 25;
 
-export async function ProjectIssues({ path, segments, searchParams, notFound }: {
+/** One issue of the project at `path`, by its number `number` as the route gives it. */
+export async function ProjectIssue({ path, number, notFound }: {
   path: string;
-  segments: string[];
-  searchParams: { get(name: string): string | null };
+  number: string;
   notFound: () => React.ReactNode;
 }) {
-  if (segments[0] !== undefined && segments[0] !== "new") {
-    const number = Number(segments[0]);
-    if (segments.length !== 1 || !/^[1-9][0-9]*$/.test(segments[0]) || number > 2147483647) return notFound();
-    const detail = await issueDetail(path, number);
-    return detail ? <ProjectIssueDetail path={path} detail={detail} /> : notFound();
-  }
-  if (segments.length > 2) return notFound();
+  const scoped = scopedNumber(number);
+  if (scoped === null) return notFound();
+  const detail = await issueDetail(path, scoped);
+  return detail ? <ProjectIssueDetail path={path} detail={detail} /> : notFound();
+}
 
+/**
+ * The issues of the project at `path`. With `create`, the dialog that creates one is open, on
+ * the issue type `create.template` when given.
+ */
+export async function ProjectIssues({ path, searchParams, create }: {
+  path: string;
+  searchParams: { get(name: string): string | null };
+  create?: { template?: string };
+}) {
   const sort = searchParams.get("sort");
   const query: IssueQuery = {
     state: searchParams.get("state") === "closed" ? "closed" : "open",
@@ -36,7 +43,7 @@ export async function ProjectIssues({ path, segments, searchParams, notFound }: 
     sort: sort === "newest" || sort === "oldest" || sort === "replies" ? sort : "votes",
     offset: Math.min(2147483647, Math.max(0, Number.parseInt(searchParams.get("offset") ?? "0", 10) || 0)),
   };
-  const base = projectHref(path, "issues");
+  const base = projectHref(path, "/issues");
   const params = (change: Partial<IssueQuery> = {}) => {
     const { state, search, label, author, sort, offset } = { ...query, ...change };
     const queryParams = new URLSearchParams();
@@ -49,7 +56,7 @@ export async function ProjectIssues({ path, segments, searchParams, notFound }: 
     return queryParams.size ? `?${queryParams}` : "";
   };
   const page = await projectIssues(path, query);
-  const newHref = (...rest: string[]) => `${projectHref(path, "issues", "new", ...rest)}${params()}`;
+  const newHref = (template: string) => `${projectHref(path, "/issues/new/[template]", { template })}${params()}`;
   return (
     <section aria-label="Project issues" className="flex min-w-0 flex-col gap-5">
       <form action={base} method="get" role="search" className="flex items-center gap-3 rounded-lg border bg-background px-4 py-2.5">
@@ -135,7 +142,7 @@ export async function ProjectIssues({ path, segments, searchParams, notFound }: 
           </Card>
         </aside>
       </div>
-      {segments[0] === "new" && <CreateIssueDialog key={segments[1] ?? "new"} path={path} templates={page.templates} initial={segments[1]} back={`${base}${params()}`} />}
+      {create && <CreateIssueDialog key={create.template ?? "new"} path={path} templates={page.templates} initial={create.template} back={`${base}${params()}`} />}
     </section>
   );
 }
@@ -168,7 +175,7 @@ function IssueDate({ value }: { value: string }) {
 }
 
 function IssueRow({ path, item }: { path: string; item: IssueSummary }) {
-  const href = projectHref(path, "issues", String(item.number));
+  const href = projectHref(path, "/issues/[number]", { number: item.number });
   return (
     <li className="flex min-w-0 items-center gap-4 px-4 py-3.5 hover:bg-secondary/40">
       <IssueVote path={path} item={item} />

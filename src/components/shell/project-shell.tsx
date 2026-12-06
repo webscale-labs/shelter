@@ -56,20 +56,20 @@ export function ProjectShell({
       {
         id: "issues",
         label: "Issues",
-        href: projectHref(path, "issues"),
+        href: projectHref(path, "/issues"),
         count: project.openIssues,
         countLabel: "open issues",
       },
-      { id: "files", label: "Files", href: projectHref(path, "files") },
-      { id: "commits", label: "Commits", href: projectHref(path, "commits") },
+      { id: "files", label: "Files", href: projectHref(path, "/files") },
+      { id: "commits", label: "Commits", href: projectHref(path, "/commits") },
       {
         id: "proposals",
         label: "Proposals",
-        href: projectHref(path, "proposals"),
+        href: projectHref(path, "/proposals"),
         count: project.openProposals,
         countLabel: "open proposals",
       },
-      { id: "flake", label: "Flake", href: projectHref(path, "flake") },
+      { id: "flake", label: "Flake", href: projectHref(path, "/flake") },
     ],
     [path, project.openIssues, project.openProposals],
   );
@@ -81,14 +81,14 @@ export function ProjectShell({
         heading: "Go to",
         items: [
           ...navItems.map(({ id, label, href }) => ({ id, label, href })),
-          { id: "releases", label: "Releases", href: projectHref(path, "releases") },
-          ...(project.canMaintain ? [{ id: "settings", label: "Project settings", href: projectHref(path, "settings") }] : []),
+          { id: "releases", label: "Releases", href: projectHref(path, "/releases") },
+          ...(project.canMaintain ? [{ id: "settings", label: "Project settings", href: projectHref(path, "/settings") }] : []),
         ],
       },
       {
         heading: "Commands",
         items: [
-          { id: "create-issue", label: "Create issue…", href: projectHref(path, "issues", "new") },
+          { id: "create-issue", label: "Create issue…", href: projectHref(path, "/issues/new") },
           {
             id: "copy-clone-command",
             label: "Copy clone command",
@@ -121,13 +121,13 @@ export function ProjectShell({
                   <MenuSheet title={name}>
                     <CloneSnippet path={path} />
                     <MenuSheetSection label="This project">
-                      <MenuSheetRow title="Downloads" href={projectHref(path, "releases")} />
-                      <MenuSheetRow title="Create issue…" href={projectHref(path, "issues", "new")} />
+                      <MenuSheetRow title="Downloads" href={projectHref(path, "/releases")} />
+                      <MenuSheetRow title="Create issue…" href={projectHref(path, "/issues/new")} />
                       {project.canMaintain && (
                         <MenuSheetRow
                           title="Project settings"
                           description="Maintainers only"
-                          href={projectHref(path, "settings")}
+                          href={projectHref(path, "/settings")}
                         />
                       )}
                     </MenuSheetSection>
@@ -167,7 +167,7 @@ export function ProjectShell({
                   linkClassName="grow basis-0 xl:grow-0 xl:basis-auto"
                 />
                 <div className="flex items-center gap-2 [grid-area:actions]">
-                  <Button variant="primary" size="xl" render={<a href={projectHref(path, "releases")} />}>
+                  <Button variant="primary" size="xl" render={<a href={projectHref(path, "/releases")} />}>
                     Downloads
                   </Button>
                   <Popover>
@@ -203,7 +203,7 @@ function ProjectMenu({ path, canMaintain }: { path: string; canMaintain: boolean
         <HugeiconsIcon icon={MoreHorizontalIcon} strokeWidth={2} />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-90">
-        <DropdownMenuLinkItem href={projectHref(path, "issues", "new")}>
+        <DropdownMenuLinkItem href={projectHref(path, "/issues/new")}>
           <span className="flex flex-col">
             Create issue…
             <DropdownMenuItemDescription>
@@ -218,7 +218,7 @@ function ProjectMenu({ path, canMaintain }: { path: string; canMaintain: boolean
             <DropdownMenuSeparator />
             <DropdownMenuGroup>
               <DropdownMenuLabel>Maintainer</DropdownMenuLabel>
-              <DropdownMenuLinkItem href={projectHref(path, "settings")}>Project settings</DropdownMenuLinkItem>
+              <DropdownMenuLinkItem href={projectHref(path, "/settings")}>Project settings</DropdownMenuLinkItem>
             </DropdownMenuGroup>
           </>
         )}

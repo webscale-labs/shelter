@@ -176,7 +176,7 @@ function ScopePills({
   const groups = detail.groups;
   if (groups.length <= 1 && mergedGroups(detail).length === 0) return null;
   const href = (value: string) =>
-    `${projectHref(path, "proposals", String(number), tab)}${value === "all" ? "" : `?group=${encodeURIComponent(value)}`}`;
+    `${projectHref(path, `/proposals/[number]/${tab}`, { number })}${value === "all" ? "" : `?group=${encodeURIComponent(value)}`}`;
   const unmergedCount = unmergedChanges(detail).length;
   const mergedOnly = mergedGroups(detail).length > 0 && unmergedCount === 0;
   return (
@@ -301,7 +301,7 @@ export async function ProposalFiles({ path, detail, searchParams, progress }: Pr
     if (focus) search.set("file", focus);
     if (nextLayout === "split") search.set("layout", "split");
     const query = search.toString();
-    return `${projectHref(path, "proposals", String(number), "files")}${query ? `?${query}` : ""}`;
+    return `${projectHref(path, "/proposals/[number]/files", { number })}${query ? `?${query}` : ""}`;
   };
 
   const next = unmerged[0];
@@ -419,7 +419,7 @@ function ChangeRow({
 }) {
   const commit = commitOfChange(detail, changeId);
   if (!commit) return null;
-  const href = `${projectHref(path, "proposals", String(number), "changes")}?change=${changeId}`;
+  const href = `${projectHref(path, "/proposals/[number]/changes", { number })}?change=${changeId}`;
   return (
     <li>
       <a
@@ -520,7 +520,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
 
   const neighbours = selectedId ? changeNeighbours(detail, selectedId) : { older: null, newer: null };
   const href = (changeId: string, nextScope = scope) =>
-    `${projectHref(path, "proposals", String(number), "changes")}?change=${changeId}&scope=${nextScope}`;
+    `${projectHref(path, "/proposals/[number]/changes", { number })}?change=${changeId}&scope=${nextScope}`;
   const scopeHref = (nextScope: "this" | "upto" | "group") => href(selectedId ?? "", nextScope);
   const merged = mergedGroups(detail);
 
@@ -560,7 +560,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
             {merged.map((group) => (
               <li key={group.id} className="border-t border-border bg-card-muted px-3.5 py-2.5">
                 <a
-                  href={`${projectHref(path, "proposals", String(number), "files")}?group=${encodeURIComponent(group.id)}`}
+                  href={`${projectHref(path, "/proposals/[number]/files", { number })}?group=${encodeURIComponent(group.id)}`}
                   className="flex flex-col gap-0.5"
                 >
                   <span className="flex items-center gap-2 text-caption">
@@ -669,7 +669,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
                 {description && <p className="whitespace-pre-wrap text-label">{description}</p>}
                 <div className="flex flex-wrap items-center gap-3 text-caption text-muted-foreground">
                   <a
-                    href={projectHref(path, "proposals", String(number), "evolution")}
+                    href={projectHref(path, "/proposals/[number]/evolution", { number })}
                     className="text-accent"
                   >
                     View in Evolution

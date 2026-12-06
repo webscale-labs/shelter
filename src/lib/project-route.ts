@@ -1,25 +1,23 @@
-import { href } from "$routes";
+import { href, type HrefValues, type Routes } from "$routes";
 
-/**
- * The sections of a project page. A project lives at `/{owner}/{project}`, which is its overview,
- * and each other section at `/{owner}/{project}/{section}[/…]`.
- */
-export const PROJECT_SECTIONS = [
-  "overview",
-  "issues",
-  "files",
-  "commits",
-  "proposals",
-  "flake",
-  "releases",
-  "settings",
-] as const;
+/** The route of a project's overview. Each page of the project is a route below it. */
+const PROJECT_ROUTE = "/[owner]/[project]";
 
-export type ProjectSection = (typeof PROJECT_SECTIONS)[number];
+/** The params of each project page route below `PROJECT_ROUTE`, by the rest of its route string. */
+type ProjectRoutes = {
+  [Id in keyof Routes as Id extends `${typeof PROJECT_ROUTE}${infer Rest}` ? Rest : never]: Omit<
+    Routes[Id],
+    "owner" | "project"
+  >;
+};
 
-function isSection(value: string | undefined): value is ProjectSection {
-  return (PROJECT_SECTIONS as readonly (string | undefined)[]).includes(value);
-}
+/** A project page route, as the rest of its route string after `/[owner]/[project]`. */
+export type ProjectRoute = keyof ProjectRoutes;
+
+/** The sections of a project, each the first route segment of its pages. */
+const SECTIONS = ["issues", "files", "commits", "proposals", "flake", "releases", "settings"] as const;
+
+export type ProjectSection = "overview" | (typeof SECTIONS)[number];
 
 /** The project path `owner/project` of the params of a project route. */
 export function projectPath(params: { readonly owner: string; readonly project: string }): string {
@@ -28,29 +26,49 @@ export function projectPath(params: { readonly owner: string; readonly project: 
 
 /** Whether the page route `routeId` is a project page, whose layout gives it the project shell. */
 export function isProjectRoute(routeId: string | null): boolean {
-  return routeId === "/[owner]/[project]" || routeId === "/[owner]/[project]/[...rest]";
+  return routeId === PROJECT_ROUTE || (routeId?.startsWith(`${PROJECT_ROUTE}/`) ?? false);
+}
+
+/** The section of the project page route `routeId`, or `null` for a page of no section (a 404). */
+export function projectSection(routeId: string | null): ProjectSection | null {
+  if (routeId === PROJECT_ROUTE) return "overview";
+  const section = routeId?.slice(PROJECT_ROUTE.length + 1).split("/")[0];
+  return SECTIONS.find((item) => item === section) ?? null;
 }
 
 /**
- * The section of the project page at `pathname`, or `null` when it names none: an unknown
- * section, or `overview`, whose page is the bare project path.
+ * The URL of the page `route` of the project at `path` (`owner/project`) with the params of the
+ * route, or of the overview without a route: `projectHref(path, "/issues/[number]", { number })`.
  */
-export function projectSection(pathname: string): ProjectSection | null {
-  const section = pathname.split("/")[3];
-  if (section === undefined) return "overview";
-  return isSection(section) && section !== "overview" ? section : null;
+export function projectHref(path: string): string;
+export function projectHref<Route extends ProjectRoute>(
+  path: string,
+  route: Route,
+  ...params: {} extends ProjectRoutes[Route] ? [] : [HrefValues<ProjectRoutes[Route]>]
+): string;
+export function projectHref(path: string, route = "", params: object = {}): string {
+  const [owner = "", project = ""] = path.split("/");
+  const build = href as (route: string, params: object) => string;
+  return build(`${PROJECT_ROUTE}${route}`, { owner, project, ...params });
 }
 
-/** The URL of `section` of the project at `path` (`owner/project`), with `rest` as further segments. */
-export function projectHref(
-  path: string,
-  section: ProjectSection = "overview",
-  ...rest: string[]
-): string {
-  const [owner = "", project = ""] = path.split("/");
-  return section === "overview"
-    ? href("/[owner]/[project]", { owner, project })
-    : href("/[owner]/[project]/[...rest]", { owner, project, rest: [section, ...rest] });
+/** The URL of `file` (a `/`-separated path, `""` for the root) of the revision `rev` in the Files section. */
+export function filesHref(path: string, rev: string, file = ""): string {
+  const parts = file.split("/").filter(Boolean);
+  return parts.length > 0
+    ? projectHref(path, "/files/[rev]/[...file]", { rev, file: parts })
+    : projectHref(path, "/files/[rev]", { rev });
+}
+
+/** The URL of the commit `commitId` in the Commits section. */
+export function commitHref(path: string, commitId: string): string {
+  return projectHref(path, "/commits/[...rev]", { rev: [commitRev(commitId)] });
+}
+
+/** The issue or proposal number in the route param `value`, or `null` when it is not one. */
+export function scopedNumber(value: string): number | null {
+  const number = Number(value);
+  return /^[1-9][0-9]*$/.test(value) && number <= 2147483647 ? number : null;
 }
 
 /**

@@ -274,7 +274,7 @@ export function CreateIssueDialog({ path, templates, initial, back }: { path: st
                 <div className="flex flex-col gap-1 rounded-md border bg-secondary/40 p-3 text-caption">
                   <p className="text-label font-semibold">Check for an answer first</p>
                   <a className="underline" href={projectHref(path)} target="_blank" rel="noreferrer">Read the project README</a>
-                  {suggestions?.map((item) => <a key={item.number} className="underline" href={projectHref(path, "issues", String(item.number))} target="_blank" rel="noreferrer">#{item.number} · {item.title}</a>)}
+                  {suggestions?.map((item) => <a key={item.number} className="underline" href={projectHref(path, "/issues/[number]", { number: item.number })} target="_blank" rel="noreferrer">#{item.number} · {item.title}</a>)}
                   {suggestions?.length === 0 && <p className="text-muted-foreground">No related closed issues found.</p>}
                 </div>
               )}

@@ -9,7 +9,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
 import { Input } from "@/components/ui/input";
 import { SkeletonSuspense } from "@/components/ui/skeleton";
 import { toConflictFile } from "@/lib/conflicts";
-import { commitRev, projectHref } from "@/lib/project-route";
+import { commitHref, commitRev, filesHref, projectHref } from "@/lib/project-route";
 
 const PAGE_ROWS = 50;
 
@@ -40,14 +40,11 @@ const SAMPLE_PAGE: Pick<LogPage, "revset" | "commits" | "more"> = {
  */
 export function ProjectCommits({
   path,
-  segments,
   searchParams,
 }: {
   path: string;
-  segments: string[];
   searchParams: { get(name: string): string | null };
 }) {
-  if (segments.length > 0) return <CommitDiff path={path} rev={segments.join("/")} />;
   const revset = searchParams.get("revset") ?? "";
   const offset = Math.max(0, Number.parseInt(searchParams.get("offset") ?? "0", 10) || 0);
   return (
@@ -94,7 +91,7 @@ function CommitLog({
     if (revset) search.set("revset", revset);
     if (next > 0) search.set("offset", String(next));
     const query = search.toString();
-    return query ? `${projectHref(path, "commits")}?${query}` : projectHref(path, "commits");
+    return query ? `${projectHref(path, "/commits")}?${query}` : projectHref(path, "/commits");
   };
   return (
     <div className="flex min-w-0 flex-col gap-3">
@@ -134,7 +131,7 @@ function CommitLog({
 
 function RevsetForm({ path, revset }: { path: string; revset: string }) {
   return (
-    <form method="get" action={projectHref(path, "commits")} className="flex items-center gap-2">
+    <form method="get" action={projectHref(path, "/commits")} className="flex items-center gap-2">
       <Input
         name="revset"
         defaultValue={revset}
@@ -154,7 +151,7 @@ function CommitRow({ path, commit }: { path: string; commit: CommitSummary }) {
   return (
     <li>
       <a
-        href={projectHref(path, "commits", commitRev(commit.commitId))}
+        href={commitHref(path, commit.commitId)}
         className="flex items-center gap-3 px-3 py-2 text-caption hover:bg-secondary/50"
       >
         <ChangeId id={commit.changeId} prefixLength={commit.changePrefixLen} className="shrink-0" />
@@ -181,7 +178,8 @@ function CommitRow({ path, commit }: { path: string; commit: CommitSummary }) {
   );
 }
 
-async function CommitDiff({ path, rev }: { path: string; rev: string }) {
+/** One commit (the revision `rev`) and its changes against its parents. */
+export async function CommitDiff({ path, rev }: { path: string; rev: string }) {
   let diff: Diff;
   try {
     diff = await revisionDiff(path, rev);
@@ -205,11 +203,11 @@ async function CommitDiff({ path, rev }: { path: string; rev: string }) {
         <span className="text-success">+{diff.additions}</span>
         <span className="text-destructive">−{diff.deletions}</span>
         {commit.parents.map((parent) => (
-          <a key={parent} href={projectHref(path, "commits", commitRev(parent))} className="font-mono text-accent">
+          <a key={parent} href={commitHref(path, parent)} className="font-mono text-accent">
             parent {parent.slice(0, 8)}
           </a>
         ))}
-        <a href={projectHref(path, "files", commitRev(commit.commitId))} className="text-accent">
+        <a href={filesHref(path, commitRev(commit.commitId))} className="text-accent">
           Browse files
         </a>
       </div>

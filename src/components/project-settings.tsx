@@ -14,21 +14,24 @@ const sections = [
   ["danger-zone", "Danger zone"],
 ] as const;
 
-export async function ProjectSettings({ path, segments, notFound }: {
+export type SettingsSection = (typeof sections)[number][0];
+
+/**
+ * The settings of the project at `path`: the page `section` (`""` for General), and in Issue
+ * types the editor of `issueType` (an issue type's key, or `new`) when given.
+ */
+export async function ProjectSettings({ path, section, issueType, notFound }: {
   path: string;
-  segments: string[];
+  section: SettingsSection;
+  issueType?: string;
   notFound: () => React.ReactNode;
 }) {
-  const section = segments[0] ?? "";
-  if (!sections.some(([id]) => id === section) || segments.length > (section === "issue-types" ? 2 : 1)) {
-    return notFound();
-  }
-  const base = projectHref(path, "settings");
+  const base = projectHref(path, "/settings");
   let content: React.ReactNode;
   if (section === "issue-types") {
     const settings = await issueTypeSettings(path);
     if (!settings) return notFound();
-    const key = segments[1];
+    const key = issueType;
     if (key) {
       const template = settings.types.find((item) => item.key === key);
       if (!template && key !== "new") return notFound();
@@ -42,7 +45,7 @@ export async function ProjectSettings({ path, segments, notFound }: {
               <h2 className="font-semibold">Issue types</h2>
               <p className="text-caption text-muted-foreground">People pick a type when they open an issue. Each type has its own form fields and default labels.</p>
             </div>
-            <Button size="lg" render={<a href={`${base}/issue-types/new`} />}>New issue type</Button>
+            <Button size="lg" render={<a href={projectHref(path, "/settings/issue-types/[key]", { key: "new" })} />}>New issue type</Button>
           </div>
           <div className="overflow-hidden rounded-md border">
             <div aria-hidden className="hidden grid-cols-[minmax(0,1fr)_7rem_8rem_3.25rem] gap-3 bg-secondary px-3.5 py-2 text-caption sm:grid">
@@ -62,7 +65,7 @@ export async function ProjectSettings({ path, segments, notFound }: {
                     {item.labels.map((label) => <Badge key={label} size="sm" className="max-w-full">{label}</Badge>)}
                   </div>
                   <Button className="col-start-2 row-start-1 justify-self-end sm:col-start-4" variant="secondary"
-                    aria-label={`Edit ${item.name}`} render={<a href={projectHref(path, "settings", "issue-types", item.key)} />}>Edit</Button>
+                    aria-label={`Edit ${item.name}`} render={<a href={projectHref(path, "/settings/issue-types/[key]", { key: item.key })} />}>Edit</Button>
                 </li>
               ))}
             </ul>

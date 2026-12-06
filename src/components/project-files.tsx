@@ -27,7 +27,7 @@ import { ChangeId } from "@/components/ui/change-id";
 import { type ConflictFile, ConflictView } from "@/components/ui/conflict-view";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { toConflictFile } from "@/lib/conflicts";
-import { commitRev, projectHref, rawHref } from "@/lib/project-route";
+import { commitRev, filesHref, rawHref } from "@/lib/project-route";
 
 const ENTRY_ICONS: Record<EntryKind, typeof File01Icon> = {
   directory: Folder01Icon,
@@ -40,17 +40,16 @@ const ENTRY_ICONS: Record<EntryKind, typeof File01Icon> = {
 const IMAGE = /\.(png|jpe?g|gif|webp|avif|ico|svg)$/i;
 
 /**
- * The Files section: `/{owner}/{project}/files[/{rev}[/{file…}]]`, a directory's entries or a file of the
- * revision `rev` (the default bookmark when absent).
+ * The Files section: `/{owner}/{project}/files[/{rev}[/{file…}]]`, a directory's entries or a
+ * file of the revision `rev` (the default bookmark when `null`).
  */
-export async function ProjectFiles({ path, segments }: { path: string; segments: string[] }) {
-  const [rev, ...file] = segments;
+export async function ProjectFiles({ path, rev, file }: { path: string; rev: string | null; file: string }) {
   let view: PathView;
   // A conflict of lines (`content`, `add-add`) shows as ConflictView while its regions are
   // complete; other conflicts keep the materialized text.
   let conflict: ConflictFile | null = null;
   try {
-    view = await browseFiles(path, rev ?? null, file.join("/"));
+    view = await browseFiles(path, rev, file);
     if (view.file?.kind === "conflict" && !view.file.tooLarge && !view.file.kindConflict) {
       const detail = await conflictFile(path, commitRev(view.commit.commitId), view.path);
       const lines = detail.file.kind === "content" || detail.file.kind === "add-add";
@@ -86,11 +85,6 @@ export async function ProjectFiles({ path, segments }: { path: string; segments:
   );
 }
 
-/** The link to `file` of the revision of `view`. */
-function filesHref(path: string, view: PathView, file: string) {
-  return projectHref(path, "files", view.rev, ...file.split("/").filter(Boolean));
-}
-
 function FilesBreadcrumb({ path, view }: { path: string; view: PathView }) {
   const parts = view.path === "" ? [] : view.path.split("/");
   return (
@@ -104,7 +98,7 @@ function FilesBreadcrumb({ path, view }: { path: string; view: PathView }) {
             {parts.length === 0 ? (
               <BreadcrumbPage className="font-mono">{path}</BreadcrumbPage>
             ) : (
-              <BreadcrumbLink href={filesHref(path, view, "")} className="font-mono">
+              <BreadcrumbLink href={filesHref(path, view.rev)} className="font-mono">
                 {path}
               </BreadcrumbLink>
             )}
@@ -115,7 +109,7 @@ function FilesBreadcrumb({ path, view }: { path: string; view: PathView }) {
               {index === parts.length - 1 ? (
                 <BreadcrumbPage className="font-mono">{part}</BreadcrumbPage>
               ) : (
-                <BreadcrumbLink href={filesHref(path, view, parts.slice(0, index + 1).join("/"))} className="font-mono">
+                <BreadcrumbLink href={filesHref(path, view.rev, parts.slice(0, index + 1).join("/"))} className="font-mono">
                   {part}
                 </BreadcrumbLink>
               )}
@@ -171,7 +165,7 @@ function Entries({ path, view }: { path: string; view: PathView }) {
         {entries.map((entry) => (
           <li key={entry.name}>
             <a
-              href={filesHref(path, view, base + entry.name)}
+              href={filesHref(path, view.rev, base + entry.name)}
               className="flex items-center gap-2 px-3 py-2 text-label text-foreground hover:bg-secondary/50"
             >
               <HugeiconsIcon

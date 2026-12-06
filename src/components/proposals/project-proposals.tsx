@@ -7,11 +7,11 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
-import { commitRev, projectHref, rawHref, resolveRepoPath } from "@/lib/project-route";
+import { commitHref, commitRev, filesHref, projectHref, rawHref, resolveRepoPath, scopedNumber } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 import { CutPoint, GroupReadiness, MergeProposalControls, ProposalCheckout, ProposalComposer, ProposalMenu } from "./conversation-controls";
-import { NewProposal, ProposalIndex, ProposalSearch } from "./index-page";
+import { ProposalSearch } from "./index-page";
 import { ProposalChanges, ProposalEvolution, ProposalFiles } from "./review-tabs";
 
 type Query = { get(name: string): string | null };
@@ -30,15 +30,14 @@ const sideLayout = "grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_3
 const caption = "text-caption text-muted-foreground";
 const sidebar = "gap-2 p-3.5";
 
-export async function ProjectProposals({ path, segments, searchParams, notFound }: {
-  path: string; segments: string[]; searchParams: Query; notFound: () => React.ReactNode;
+export type ProposalTab = (typeof tabs)[number][0];
+
+/** The page `tab` of the proposal `number` (as the route gives it) of the project at `path`. */
+export async function ProjectProposal({ path, number: id, tab: active, searchParams, notFound }: {
+  path: string; number: string; tab: ProposalTab; searchParams: Query; notFound: () => React.ReactNode;
 }) {
-  const [id, section] = segments;
-  if (!id) return <ProposalIndex path={path} searchParams={searchParams} />;
-  if (id === "new" && segments.length === 1) return <NewProposal path={path} searchParams={searchParams} />;
-  const active = tabs.find(([key]) => key === (section ?? "conversation"))?.[0];
-  const number = Number(id);
-  if (!active || segments.length > 2 || !/^[1-9][0-9]*$/.test(id) || number > 2147483647) return notFound();
+  const number = scopedNumber(id);
+  if (number === null) return notFound();
   let detail: ProposalDetail;
   try {
     detail = await proposalDetail(path, number);
@@ -49,7 +48,7 @@ export async function ProjectProposals({ path, segments, searchParams, notFound 
   const item = detail.proposal;
   const progress = await proposalReviewProgress(path, number);
   const props = { path, detail, progress, searchParams };
-  const base = projectHref(path, "proposals", id);
+  const base = projectHref(path, "/proposals/[number]", { number });
   const next = detail.groups.find((group) => group.gates?.is_next);
   const conflict = detail.commits.find((change) => change.conflicted);
   const counts = { conversation: null, files: item.state === "merged" ? null : progress.file_count, changes: item.change_count, evolution: item.revision, checks: null };
@@ -57,7 +56,7 @@ export async function ProjectProposals({ path, segments, searchParams, notFound 
     <section aria-label="Proposal detail" className="flex min-w-0 flex-col gap-5">
       <ProposalSearch path={path} searchParams={searchParams} />
       <header className="grid min-w-0 gap-3">
-        <a className={`${caption} w-fit hover:underline`} href={projectHref(path, "proposals")}>← All proposals</a>
+        <a className={`${caption} w-fit hover:underline`} href={projectHref(path, "/proposals")}>← All proposals</a>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="grid min-w-0 gap-2">
             <h1 className="text-xl wrap-break-word">{item.title} <span className="text-muted-foreground">#{item.number}</span></h1>
@@ -69,7 +68,7 @@ export async function ProjectProposals({ path, segments, searchParams, notFound 
               <span>proposed {item.source_kind === "anonymous" ? "via shl pr " : ""}by {item.author} · <DateText value={item.created_at} /></span>
               {item.change_count !== null && <span>· {item.change_count} {item.change_count === 1 ? "change" : "changes"}</span>}
               {item.revision !== null && <span>· revision {item.revision}</span>}
-              {item.closes.map((issue) => <a key={issue} className="hover:underline" href={projectHref(path, "issues", String(issue))}>· closes #{issue}</a>)}
+              {item.closes.map((issue) => <a key={issue} className="hover:underline" href={projectHref(path, "/issues/[number]", { number: issue })}>· closes #{issue}</a>)}
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -80,7 +79,7 @@ export async function ProjectProposals({ path, segments, searchParams, notFound 
       </header>
       <nav aria-label="Proposal sections" className="flex gap-3 overflow-x-auto border-b sm:gap-4">
         {tabs.map(([tab, label]) => (
-          <a key={tab} href={tab === "conversation" ? base : `${base}/${tab}`} aria-current={tab === active ? "page" : undefined}
+          <a key={tab} href={tab === "conversation" ? base : projectHref(path, `/proposals/[number]/${tab}`, { number })} aria-current={tab === active ? "page" : undefined}
             className={cn("focus-ring flex shrink-0 items-center gap-1.5 border-b-2 border-transparent px-1.5 py-2 text-label text-muted-foreground hover:text-foreground", tab === active && "border-primary text-foreground")}>
             {label}{counts[tab] !== null && <span className={caption}>{counts[tab]}</span>}
           </a>
@@ -161,7 +160,7 @@ async function Conversation({ path, detail, progress, base, next }: {
         </Card>
         {detail.issues.length > 0 && <Card className={sidebar}>
           <h2 className="font-semibold">Closes</h2>
-          <ul className="grid gap-1.5">{detail.issues.map((issue) => <li key={issue.number}><a className="hover:underline" href={projectHref(path, "issues", String(issue.number))}>#{issue.number} {issue.title}</a><span className={caption}> · {issue.state}</span></li>)}</ul>
+          <ul className="grid gap-1.5">{detail.issues.map((issue) => <li key={issue.number}><a className="hover:underline" href={projectHref(path, "/issues/[number]", { number: issue.number })}>#{issue.number} {issue.title}</a><span className={caption}> · {issue.state}</span></li>)}</ul>
         </Card>}
         <Card className={sidebar}>
           <h2 className="font-semibold">{item.source_kind === "anonymous" ? "Source ref" : "Bookmark"}</h2>
@@ -238,7 +237,7 @@ function ProposalMarkdown({ path, head, text }: { path: string; head: string | n
   return <Markdown text={text}
     resolveLink={(url) => {
       const file = resolveRepoPath("proposal.md", url);
-      return head && file ? projectHref(path, "files", commitRev(head), ...file.split("/")) : null;
+      return head && file ? filesHref(path, commitRev(head), file) : null;
     }}
     resolveImage={(url) => {
       const file = resolveRepoPath("proposal.md", url);
@@ -284,7 +283,7 @@ function MergeStatus({ detail, path, next }: { detail: ProposalDetail; path: str
     <Card className={sidebar}>
       <h2 className="font-semibold text-success">✓ Merged into {item.to_bookmark}</h2>
       <p className={caption}>{item.change_count ?? 0} changes landed{item.merged_at && <> · <DateText value={item.merged_at} /></>}.</p>
-      {item.head_commit_id && <a className="font-mono text-caption hover:underline" href={projectHref(path, "commits", commitRev(item.head_commit_id))}>{item.head_commit_id.slice(0, 8)} ↗</a>}
+      {item.head_commit_id && <a className="font-mono text-caption hover:underline" href={commitHref(path, item.head_commit_id)}>{item.head_commit_id.slice(0, 8)} ↗</a>}
     </Card>
   );
   return (

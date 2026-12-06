@@ -41,7 +41,7 @@ export function IssueTypeEditor({ path, projectId, template, availableLabels }: 
   template?: SettingsIssueType;
   availableLabels: string[];
 }) {
-  const back = projectHref(path, "settings", "issue-types");
+  const back = projectHref(path, "/settings/issue-types");
   const [drafts, setDrafts] = useState<DraftField[]>(() => (template?.fields ?? []).map((field, index) => ({
     id: index, label: field.label, description: field.description ?? "", required: field.required,
     kind: field.kind, optionsText: field.options.join("\n"),

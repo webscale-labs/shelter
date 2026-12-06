@@ -57,7 +57,7 @@ function parseSearch(raw: string): { text: string; author: string; bookmark: str
 
 /** The page-level proposal search: a real GET form that also understands `author:` and `status:ready`. */
 export function ProposalSearch({ path, searchParams }: { path: string; searchParams: SearchParams }) {
-  const base = projectHref(path, "proposals");
+  const base = projectHref(path, "/proposals");
   const state = searchParams.get("state");
   const author = searchParams.get("author");
   const sort = searchParams.get("sort");
@@ -113,7 +113,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
   const ready = searchParams.get("ready") === "1" || parsed.ready;
   const offset = Math.min(2147483647, Math.max(0, Number.parseInt(searchParams.get("offset") ?? "0", 10) || 0));
 
-  const base = projectHref(path, "proposals");
+  const base = projectHref(path, "/proposals");
   const hrefFor = (change: { state?: string; author?: string; sort?: string; q?: string; ready?: boolean; offset?: number }) => {
     const next = { state, author, sort, q, ready, offset, ...change };
     const params = new URLSearchParams();
@@ -189,7 +189,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
                 <ul className="divide-y divide-border">
                   {index.recently_merged.map((proposal) => (
                     <li key={proposal.number}>
-                      <a href={projectHref(path, "proposals", String(proposal.number))} className="flex min-w-0 items-center gap-3 px-4 py-2.5 focus-ring hover:bg-secondary/50">
+                      <a href={projectHref(path, "/proposals/[number]", { number: proposal.number })} className="flex min-w-0 items-center gap-3 px-4 py-2.5 focus-ring hover:bg-secondary/50">
                         <span aria-hidden className="font-bold text-success">✓</span>
                         <span className="min-w-0 truncate text-label">
                           <span className="text-muted-foreground">#{proposal.number}</span> {proposal.title}
@@ -230,7 +230,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
                     <Button
                       size="sm"
                       variant="secondary"
-                      render={<a href={`${projectHref(path, "proposals", "new")}?bookmark=${encodeURIComponent(bookmark.name)}`} />}
+                      render={<a href={`${projectHref(path, "/proposals/new")}?bookmark=${encodeURIComponent(bookmark.name)}`} />}
                     >
                       Propose
                     </Button>
@@ -269,7 +269,7 @@ function ProposalRow({ path, proposal, checksRequired }: { path: string; proposa
   return (
     <li>
       <a
-        href={projectHref(path, "proposals", String(proposal.number))}
+        href={projectHref(path, "/proposals/[number]", { number: proposal.number })}
         className="flex min-w-0 items-center gap-4 py-3.5 ps-4 pe-5 focus-ring hover:bg-secondary/40"
       >
         <span aria-hidden className="grid size-9 shrink-0 place-items-center rounded-sm border bg-background text-body font-bold">⇢</span>
@@ -303,7 +303,7 @@ function ProposalRow({ path, proposal, checksRequired }: { path: string; proposa
 export async function NewProposal({ path, searchParams }: { path: string; searchParams: SearchParams }) {
   const bookmark = searchParams.get("bookmark")?.trim() ?? "";
   const candidates = bookmark ? [] : (await proposalIndex(path)).bookmarks;
-  const back = projectHref(path, "proposals");
+  const back = projectHref(path, "/proposals");
 
   return (
     <section aria-label="New proposal" className="flex min-w-0 flex-col gap-5">
@@ -332,14 +332,14 @@ export async function NewProposal({ path, searchParams }: { path: string; search
                         <span className="font-bold">{candidate.name}</span>
                         <span className="text-muted-foreground">{candidate.head_change_prefix} · head committed {age(candidate.head_committed_at)}</span>
                       </span>
-                      <Button size="sm" variant="secondary" render={<a href={`${projectHref(path, "proposals", "new")}?bookmark=${encodeURIComponent(candidate.name)}`} />}>Propose</Button>
+                      <Button size="sm" variant="secondary" render={<a href={`${projectHref(path, "/proposals/new")}?bookmark=${encodeURIComponent(candidate.name)}`} />}>Propose</Button>
                     </li>
                   ))}
                 </ul>
               ) : (
                 <p className="text-caption text-muted-foreground">No pushed bookmarks are waiting for a proposal. Push one with <code className="font-mono">shl push &lt;name&gt;</code>.</p>
               )}
-              <form action={projectHref(path, "proposals", "new")} method="get" className="flex gap-2">
+              <form action={projectHref(path, "/proposals/new")} method="get" className="flex gap-2">
                 <Input name="bookmark" aria-label="Bookmark name" placeholder="Bookmark name" required />
                 <Button type="submit" variant="secondary">Preview</Button>
               </form>
@@ -378,7 +378,7 @@ async function Preview({ path, bookmark }: { path: string; bookmark: string }) {
       <Card size="sm" className="gap-2 border-destructive/40 p-4">
         <h2 className="font-bold">This bookmark can't be proposed</h2>
         <p className="text-caption text-destructive">{error instanceof Error ? error.message : String(error)}</p>
-        <Button size="sm" variant="secondary" render={<a href={projectHref(path, "proposals", "new")} />}>Choose another bookmark</Button>
+        <Button size="sm" variant="secondary" render={<a href={projectHref(path, "/proposals/new")} />}>Choose another bookmark</Button>
       </Card>
     );
   }
