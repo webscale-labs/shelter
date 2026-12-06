@@ -15,5 +15,5 @@ This directory documents Shelter's SeaORM database architecture, entity relation
 Shelter defines its database models directly with SeaORM 2.0 (`#[sea_orm::model]`) under `src/server/entities/*.rs` and synchronizes tables non-destructively at server startup via `crate::server::db::sync_schema`.
 
 1. Edit SeaORM entities under `src/server/entities/`, TypeIDs in `src/server/typeid.rs`, enums in `src/server/enums.rs`, or Treat RPCs/DTOs in `src/server/`.
-2. Run `node scripts/treat.mjs fmt` and `npm run check` (`treat sync` + `tsc --noEmit`) to regenerate TypeScript RPC bindings in `.treat/` and check types.
+2. Run `node scripts/treat.mjs fmt` and `npm run check` (`treat gen` + `tsc --noEmit`) to regenerate TypeScript RPC bindings in `.treat/` and check types.
 3. Run `cargo test --workspace` to verify schema creation (`db::sync_schema`), SQLite foreign keys and unique constraints, composite primary keys, relation queries, and VCS project reconciliation.

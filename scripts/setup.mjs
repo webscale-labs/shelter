@@ -95,7 +95,7 @@ function setup(source) {
 
   const packages = join(local, "packages");
   mkdirSync(packages, { recursive: true });
-  for (const name of ["schema", "vite", "live"]) {
+  for (const name of ["schema", "client", "react", "vite", "fonts"]) {
     const directory = join(source, "packages", name);
     const packageFile = json(join(directory, "package.json"));
     if (packageFile.version !== version) throw new Error(`${packageFile.name} is not ${version}`);
@@ -106,7 +106,7 @@ function setup(source) {
     renameSync(temporary, join(packages, filename));
     const specifier = `file:.treat-local/packages/${filename}`;
     pkg.dependencies[packageFile.name] = specifier;
-    // @treatjs/vite's dependency on schema must never go to the registry either.
+    // Transitive Treat packages must come from this checkout too.
     pkg.overrides[packageFile.name] = specifier;
   }
   writeFileSync(join(project, "package.json"), `${JSON.stringify(pkg, null, 2)}\n`);
@@ -114,6 +114,6 @@ function setup(source) {
   writeFileSync(join(local, "config.json"), `${JSON.stringify({
     source, fingerprint, artifact: join(local, "lib", artifactName),
   }, null, 2)}\n`);
-  run("bun", [join(project, "scripts/treat.mjs"), "--inside", "sync"]);
+  run("bun", [join(project, "scripts/treat.mjs"), "--inside", "gen"]);
   console.log("\nShelter is ready. Run npm run dev (http://127.0.0.1:3000).");
 }

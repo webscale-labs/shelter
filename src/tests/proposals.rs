@@ -37,6 +37,7 @@ use crate::server::project::Limits;
 use crate::server::project::Project;
 use crate::server::proposals::indexer;
 use crate::server::proposals::rows;
+use crate::server::proposals::service::{self, ProposalFilter};
 use crate::server::push;
 use crate::server::rest;
 use crate::server::storage::ProjectPath;
@@ -555,6 +556,59 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
         (status, code(&body)),
         (StatusCode::NOT_FOUND, "proposal_not_found")
     );
+
+    let (status, updated) = f.rest(
+        &f.alice,
+        "PATCH",
+        "proposals/2",
+        Some(json!({"title": "Anonymous proposal", "body": "The feature rollout"})),
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+
+    let path = ProjectPath::parse(PATH).unwrap();
+    let project = f.project().await;
+    let project_id = rows::project_id(&project);
+    let matches = f.state.work_item_search.palette(&project_id, "feat").await.unwrap();
+    assert_eq!(
+        matches.iter().map(|hit| (hit.kind, hit.number)).collect::<Vec<_>>(),
+        [(WorkItemKind::Proposal, 1), (WorkItemKind::Proposal, 2)],
+    );
+    let search = ProposalFilter { search: Some("feat".into()), limit: Some(1), ..Default::default() };
+    let page = service::list(&f.state, &f.bob, &path, search.clone()).await.unwrap();
+    assert_eq!(page.proposals[0].number, 1);
+    assert!(page.more);
+    assert!(page.proposals[0].snippet.as_ref().unwrap().title.iter().any(|part| part.matched && part.text == "Feature"));
+    let page = service::list(&f.state, &f.bob, &path, ProposalFilter { offset: 1, ..search.clone() }).await.unwrap();
+    assert_eq!(page.proposals[0].number, 2);
+    assert!(!page.more);
+    assert!(page.proposals[0].snippet.as_ref().unwrap().body.iter().any(|part| part.matched && part.text == "feature"));
+
+    let page = service::list(&f.state, &f.bob, &path, ProposalFilter {
+        search: Some("\"feature rollout\"".into()),
+        state: Some(ProposalState::Open),
+        source_ref: Some("pr-2".into()),
+        author: Some("alice".into()),
+        ..search.clone()
+    }).await.unwrap();
+    assert_eq!(page.proposals[0].number, 2);
+    assert!(!page.more);
+    let page = service::list(&f.state, &f.bob, &path, ProposalFilter {
+        state: Some(ProposalState::Open),
+        ..search.clone()
+    }).await.unwrap();
+    assert_eq!(page.proposals[0].number, 2);
+    let page = service::list(&f.state, &f.bob, &path, ProposalFilter {
+        search: Some("#2".into()),
+        ..search.clone()
+    }).await.unwrap();
+    assert_eq!(page.proposals[0].number, 2);
+    assert!(page.proposals[0].snippet.is_none());
+    let page = service::list(&f.state, &f.bob, &path, ProposalFilter {
+        ready_only: true,
+        ..search
+    }).await.unwrap();
+    assert!(page.proposals.is_empty());
+    assert!(!page.more);
 }
 
 #[tokio::test]

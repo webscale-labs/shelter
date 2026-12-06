@@ -22,6 +22,7 @@ use crate::server::entities::{
 use crate::server::enums::{FormFieldType, IssueState, ProjectRole};
 use crate::server::projects::read_project_header;
 use crate::server::typeid::{IssueId, IssueTypeId, ProjectId, ThreadCommentId, UserId, WorkItemId};
+use crate::server::work_item_search::{SearchSnippet, WorkItemSearch, ranked_ids};
 
 const PAGE_SIZE: usize = 25;
 const BODY_LIMIT: usize = 32_000;
@@ -64,6 +65,7 @@ pub struct IssueSummary {
     pub replies: i64,
     pub linked_proposals: i64,
     pub labels: Vec<IssueLabel>,
+    pub snippet: Option<SearchSnippet>,
 }
 
 #[treat::schema]
@@ -179,6 +181,7 @@ struct IssueRow {
     replies: i64,
     linked_proposals: i64,
     labels: String,
+    hit_position: Option<i64>,
 }
 
 #[derive(FromQueryResult)]
@@ -198,7 +201,7 @@ impl From<LabelRow> for IssueLabel {
     }
 }
 
-const ISSUE_ROWS: &str = "SELECT w.scoped_id AS number, i.name AS title, u.username AS author,
+const ISSUE_COLUMNS: &str = "SELECT w.scoped_id AS number, i.name AS title, u.username AS author,
     i.created_at, (SELECT count(*) FROM issue_upvotes v WHERE v.issue_id = i.id) AS votes,
     EXISTS(SELECT 1 FROM issue_upvotes v WHERE v.issue_id = i.id AND v.user_id = ?) AS voted,
     (SELECT count(*) FROM thread_comments c WHERE c.work_item_id = w.id) AS replies,
@@ -206,9 +209,10 @@ const ISSUE_ROWS: &str = "SELECT w.scoped_id AS number, i.name AS title, u.usern
     coalesce((SELECT json_group_array(json_array(name, color)) FROM (
         SELECT l.name, l.color FROM work_item_labels wl JOIN labels l ON l.id = wl.label_id
         WHERE wl.work_item_id = w.id ORDER BY l.name
-    )), '[]') AS labels
-    FROM issues i JOIN work_items w ON w.id = i.work_item_id JOIN users u ON u.id = i.author_id
-    WHERE w.project_id = ?";
+    )), '[]') AS labels";
+const ISSUE_SCOPE: &str =
+    "JOIN work_items w ON w.id = i.work_item_id JOIN users u ON u.id = i.author_id
+     WHERE w.project_id = ?";
 
 fn statement(sql: impl Into<String>, values: impl IntoIterator<Item = Value>) -> Statement {
     Statement::from_sql_and_values(DbBackend::Sqlite, sql, values)
@@ -283,7 +287,7 @@ async fn issue_proposals(
 }
 
 impl IssueRow {
-    fn into_summary(self) -> treat::Result<IssueSummary> {
+    fn into_summary(self, snippet: Option<SearchSnippet>) -> treat::Result<IssueSummary> {
         let labels = serde_json::from_str::<Vec<(String, String)>>(&self.labels)
             .map_err(|err| treat::Error::internal(format!("Reading issue labels: {err}")))?
             .into_iter()
@@ -303,6 +307,7 @@ impl IssueRow {
             replies: self.replies,
             linked_proposals: self.linked_proposals,
             labels,
+            snippet,
         })
     }
 }
@@ -314,53 +319,71 @@ fn issue_filter(sql: &mut String, values: &mut Vec<Value>, clause: &str, value: 
 
 async fn issue_rows(
     db: &impl ConnectionTrait,
+    search: &WorkItemSearch,
     viewer: &UserId,
     project: &ProjectId,
     query: &IssueQuery,
     limit: usize,
-) -> treat::Result<Vec<IssueRow>> {
-    let mut sql = ISSUE_ROWS.to_owned();
-    let mut values = vec![viewer.as_str().into(), project.as_str().into()];
-    issue_filter(
-        &mut sql,
-        &mut values,
-        " AND i.state = ?",
-        query.state.as_str(),
-    );
+) -> treat::Result<Vec<IssueSummary>> {
+    let mut filters = String::new();
+    let mut filter_values = Vec::new();
+    let mut text = String::new();
+    let mut in_phrase = false;
+    for term in query.search.split_whitespace() {
+        if !in_phrase
+            && !term.contains('"')
+            && issue_search_filter(&mut filters, &mut filter_values, term)
+        {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(term);
+        if term.bytes().filter(|&byte| byte == b'"').count() % 2 != 0 {
+            in_phrase = !in_phrase;
+        }
+    }
+
+    let mut values = vec![viewer.as_str().into()];
+    let (mut sql, mut hits) = if text.is_empty() {
+        (
+            format!("{ISSUE_COLUMNS}, NULL AS hit_position FROM issues i {ISSUE_SCOPE}"),
+            Vec::new(),
+        )
+    } else {
+        let hits = search.issues(project, &text).await?;
+        if hits.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Join authoritative rows and filter before LIMIT/OFFSET.
+        values.push(
+            ranked_ids(&hits)
+                .map_err(|err| treat::Error::internal(err.to_string()))?
+                .into(),
+        );
+        (
+            format!("{ISSUE_COLUMNS}, hit.key AS hit_position
+                     FROM json_each(?) hit CROSS JOIN issues i ON i.id = hit.value {ISSUE_SCOPE}"),
+            hits,
+        )
+    };
+    values.extend([project.as_str().into(), query.state.as_str().into()]);
+    sql.push_str(" AND i.state = ?");
+    sql.push_str(&filters);
+    values.extend(filter_values);
     if !query.label.is_empty() {
         filter_label(&mut sql, &mut values, &query.label);
     }
     if !query.author.is_empty() {
         filter_author(&mut sql, &mut values, &query.author);
     }
-    for term in query.search.split_whitespace().take(16) {
-        if let Some(name) = term.strip_prefix("label:").filter(|s| !s.is_empty()) {
-            filter_label(&mut sql, &mut values, name);
-        } else if let Some(name) = term.strip_prefix("author:").filter(|s| !s.is_empty()) {
-            filter_author(&mut sql, &mut values, name);
-        } else if let Some(votes) = term
-            .strip_prefix("votes:>")
-            .and_then(|s| s.parse::<u32>().ok())
-        {
-            issue_filter(
-                &mut sql,
-                &mut values,
-                " AND (SELECT count(*) FROM issue_upvotes v WHERE v.issue_id = i.id) > ?",
-                i64::from(votes),
-            );
-        } else if let Some(number) = term.strip_prefix('#').and_then(|s| s.parse::<i32>().ok()) {
-            issue_filter(&mut sql, &mut values, " AND w.scoped_id = ?", number);
-        } else {
-            sql.push_str(
-                " AND (instr(lower(i.name), lower(?)) > 0 OR instr(lower(i.body), lower(?)) > 0)",
-            );
-            values.extend([term.into(), term.into()]);
-        }
-    }
     sql.push_str(match query.sort.as_str() {
         "newest" => " ORDER BY i.created_at DESC, w.scoped_id DESC",
         "oldest" => " ORDER BY i.created_at, w.scoped_id",
         "replies" => " ORDER BY replies DESC, w.scoped_id DESC",
+        "votes" => " ORDER BY votes DESC, w.scoped_id DESC",
+        _ if !hits.is_empty() => " ORDER BY hit_position",
         _ => " ORDER BY votes DESC, w.scoped_id DESC",
     });
     sql.push_str(" LIMIT ? OFFSET ?");
@@ -368,9 +391,35 @@ async fn issue_rows(
         (limit as i64).into(),
         query.offset.clamp(0, i64::from(i32::MAX)).into(),
     ]);
-    Ok(IssueRow::find_by_statement(statement(sql, values))
+    IssueRow::find_by_statement(statement(sql, values))
         .all(db)
-        .await?)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let snippet = row.hit_position.map(|position| SearchSnippet::from_hit(&mut hits[position as usize]));
+            row.into_summary(snippet)
+        })
+        .collect()
+}
+
+fn issue_search_filter(sql: &mut String, values: &mut Vec<Value>, term: &str) -> bool {
+    if let Some(name) = term.strip_prefix("label:").filter(|s| !s.is_empty()) {
+        filter_label(sql, values, name);
+    } else if let Some(name) = term.strip_prefix("author:").filter(|s| !s.is_empty()) {
+        filter_author(sql, values, name);
+    } else if let Some(votes) = term.strip_prefix("votes:>").and_then(|s| s.parse::<u32>().ok()) {
+        issue_filter(
+            sql,
+            values,
+            " AND (SELECT count(*) FROM issue_upvotes v WHERE v.issue_id = i.id) > ?",
+            i64::from(votes),
+        );
+    } else if let Some(number) = term.strip_prefix('#').and_then(|s| s.parse::<i32>().ok()) {
+        issue_filter(sql, values, " AND w.scoped_id = ?", number);
+    } else {
+        return false;
+    }
+    true
 }
 
 fn filter_label(sql: &mut String, values: &mut Vec<Value>, name: &str) {
@@ -417,6 +466,7 @@ pub async fn project_issues(
     let project = find_project(db, &path).await?;
     let rows = issue_rows(
         db,
+        &state.work_item_search,
         &viewer.0.0.user().id,
         &project.id,
         &query,
@@ -427,8 +477,7 @@ pub async fn project_issues(
     let issues = rows
         .into_iter()
         .take(PAGE_SIZE)
-        .map(IssueRow::into_summary)
-        .collect::<treat::Result<Vec<_>>>()?;
+        .collect();
     let labels = LabelRow::find_by_statement(statement(
         "SELECT l.name, l.color, count(i.id) AS count FROM labels l
          LEFT JOIN work_item_labels wl ON wl.label_id = l.id
@@ -762,7 +811,7 @@ pub async fn issue_detail(
         return Ok(None);
     };
     let summary = IssueRow::find_by_statement(statement(
-        format!("{ISSUE_ROWS} AND w.scoped_id = ?"),
+        format!("{ISSUE_COLUMNS}, NULL AS hit_position FROM issues i {ISSUE_SCOPE} AND w.scoped_id = ?"),
         [
             viewer.id.as_str().into(),
             project.id.as_str().into(),
@@ -772,7 +821,7 @@ pub async fn issue_detail(
     .one(db)
     .await?
     .ok_or_else(|| missing("Issue not found"))?
-    .into_summary()?;
+    .into_summary(None)?;
 
     // Project maintainers are the owner and accepted admin or maintainer collaborators.
     let mut maintainers = std::collections::HashSet::new();
@@ -1538,8 +1587,8 @@ mod tests {
     #[tokio::test]
     async fn guided_creation_search_and_votes_stay_in_the_project() {
         let store = TestStore::new().await;
-        let state = store.state(Limits::default()).await;
-        let db = &state.db;
+        let db = &crate::server::db::connect_sqlite(store.storage.pool().clone());
+        crate::server::db::sync_schema(db).await.unwrap();
         let now = Utc::now();
         let viewer = user::ActiveModel {
             id: Set(UserId::new()),
@@ -1579,6 +1628,24 @@ mod tests {
         assert!(insert_issue(db, &viewer.id, &bug).await.is_err());
         bug.answers = r#"{"0":"Run clone","1":"Clone succeeds","2":"Clone hangs"}"#.into();
         assert_eq!(insert_issue(db, &viewer.id, &bug).await.unwrap(), 1);
+        // This issue predates the index; the next inserts use the installed change queue.
+        let search = WorkItemSearch::open(store.storage.pool()).await.unwrap();
+        assert_eq!(
+            insert_issue(
+                db,
+                &viewer.id,
+                &CreateIssueForm {
+                    title: "Server hangs".into(),
+                    body: "Fresh cloning".into(),
+                    path: bug.path.clone(),
+                    template: bug.template.clone(),
+                    answers: bug.answers.clone(),
+                },
+            )
+            .await
+            .unwrap(),
+            2,
+        );
         assert_eq!(
             insert_issue(
                 db,
@@ -1601,36 +1668,76 @@ mod tests {
         }
         let query = IssueQuery {
             state: IssueState::Open,
-            search: "clone label:bug author:@mira votes:>0".into(),
+            search: "clon label:bug author:@mira votes:>0".into(),
             label: String::new(),
             author: String::new(),
-            sort: "votes".into(),
+            sort: "relevance".into(),
             offset: 0,
         };
-        let row = issue_rows(db, &viewer.id, &ids[0], &query, PAGE_SIZE)
+        let row = issue_rows(db, &search, &viewer.id, &ids[0], &query, PAGE_SIZE)
             .await
             .unwrap()
             .pop()
-            .unwrap()
-            .into_summary()
             .unwrap();
         assert_eq!(row.title, "Clone hangs");
+        assert!(row.snippet.unwrap().title.iter().any(|part| part.matched && part.text == "Clone"));
         assert_eq!(row.labels[0].name, "bug");
         assert!(row.voted);
         assert_eq!(row.votes, 1);
         assert!(
-            issue_rows(db, &viewer.id, &ids[1], &query, PAGE_SIZE)
+            issue_rows(db, &search, &viewer.id, &ids[1], &query, PAGE_SIZE)
                 .await
                 .unwrap()
                 .is_empty()
         );
-        set_vote(db, &viewer.id, issue.id, false).await.unwrap();
+        set_vote(db, &viewer.id, issue.id.clone(), false).await.unwrap();
         assert!(
-            issue_rows(db, &viewer.id, &ids[0], &query, PAGE_SIZE)
+            issue_rows(db, &search, &viewer.id, &ids[0], &query, PAGE_SIZE)
                 .await
                 .unwrap()
                 .is_empty()
         );
+
+        let mut query = IssueQuery { search: "clon".into(), ..query };
+        let results = issue_rows(db, &search, &viewer.id, &ids[0], &query, 2).await.unwrap();
+        assert_eq!(results.iter().map(|row| row.number).collect::<Vec<_>>(), [1, 2]);
+        assert!(results[1].snippet.as_ref().unwrap().body.iter().any(|part| part.matched && part.text == "cloning"));
+        query.offset = 1;
+        let results = issue_rows(db, &search, &viewer.id, &ids[0], &query, 1).await.unwrap();
+        assert_eq!(results[0].number, 2);
+        query.offset = 0;
+        query.search = "\"fresh cloning\" #2".into();
+        let results = issue_rows(db, &search, &viewer.id, &ids[0], &query, 1).await.unwrap();
+        assert_eq!(results[0].number, 2);
+        query.search = "clon #2".into();
+        let results = issue_rows(db, &search, &viewer.id, &ids[0], &query, 1).await.unwrap();
+        assert_eq!(results[0].number, 2);
+        assert!(search.issues(&ids[0], "lon").await.unwrap().is_empty());
+
+        let matches = search.palette(&ids[0], "clon").await.unwrap();
+        assert_eq!(
+            matches.iter().map(|hit| (hit.kind, hit.number, hit.title.as_str())).collect::<Vec<_>>(),
+            [
+                (crate::server::enums::WorkItemKind::Issue, 1, "Clone hangs"),
+                (crate::server::enums::WorkItemKind::Issue, 2, "Server hangs"),
+            ],
+        );
+        assert!(search.palette(&ids[1], "#2").await.unwrap().is_empty());
+        let exact = search.palette(&ids[0], "#2").await.unwrap();
+        assert_eq!(exact.iter().map(|hit| hit.title.as_str()).collect::<Vec<_>>(), ["Server hangs"]);
+
+        let work_item = issue.work_item_id.clone();
+        let mut edit: issue::ActiveModel = issue.into();
+        edit.name = Set("Fetch stalls".into());
+        let tx = db.begin().await.unwrap();
+        edit.clone().update(&tx).await.unwrap();
+        tx.rollback().await.unwrap();
+        assert!(search.issues(&ids[0], "fetch").await.unwrap().is_empty());
+        edit.update(db).await.unwrap();
+        assert_eq!(search.issues(&ids[0], "fetch").await.unwrap().len(), 1);
+        assert_eq!(search.issues(&ids[0], "clon").await.unwrap().len(), 1);
+        work_item::Entity::delete_by_id(work_item).exec(db).await.unwrap();
+        assert!(search.issues(&ids[0], "fetch").await.unwrap().is_empty());
     }
 
     #[tokio::test]

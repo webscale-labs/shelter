@@ -5,6 +5,7 @@ import { proposalIndex, proposalPreview } from "$/proposals/web_index";
 import type { ProposalSummary } from "$/proposals/dto";
 import { NewProposalForm } from "@/components/proposals/new-proposal-form";
 import { ProposalFilters } from "@/components/proposals/proposal-filters";
+import { SearchHighlight } from "@/components/search-highlight";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -36,13 +37,18 @@ function parseSearch(raw: string): { text: string; author: string; bookmark: str
   let author = "";
   let bookmark = "";
   let ready = false;
+  let inPhrase = false;
   const words = raw.trim().split(/\s+/).filter((word) => {
+    if (inPhrase || word.includes('"')) {
+      if ((word.match(/"/g)?.length ?? 0) % 2 !== 0) inPhrase = !inPhrase;
+      return true;
+    }
     const lower = word.toLowerCase();
-    if (lower.startsWith("author:")) {
+    if (lower.startsWith("author:") && word.length > "author:".length) {
       author = word.slice("author:".length);
       return false;
     }
-    if (lower.startsWith("bookmark:")) {
+    if (lower.startsWith("bookmark:") && word.length > "bookmark:".length) {
       bookmark = word.slice("bookmark:".length);
       return false;
     }
@@ -85,16 +91,14 @@ export function ProposalSearch({ path, searchParams }: { path: string; searchPar
 }
 
 /** An empty proposal page: no proposals at all, or none match the filters. */
-function EmptyPage({ base, filtered, more }: { base: string; filtered: boolean; more: boolean }) {
+function EmptyPage({ base, filtered }: { base: string; filtered: boolean }) {
   return (
     <Empty className="border border-dashed border-border bg-card">
       <EmptyHeader>
-        <EmptyTitle>{more ? "No matching proposals on this page" : filtered ? "No matching proposals" : "No proposals yet"}</EmptyTitle>
+        <EmptyTitle>{filtered ? "No matching proposals" : "No proposals yet"}</EmptyTitle>
         <EmptyDescription>
-          {more
-            ? "Continue to the next page to look for more matches."
-            : filtered ? "Try a different search or clear your filters."
-              : "Push a bookmark with shl push, then propose it here, or run shl pr to open an anonymous proposal."}
+          {filtered ? "Try a different search or clear your filters."
+            : "Push a bookmark with shl push, then propose it here, or run shl pr to open an anonymous proposal."}
         </EmptyDescription>
       </EmptyHeader>
       {filtered && <Button size="sm" variant="secondary" render={<a href={base} />}>Clear filters</Button>}
@@ -109,7 +113,9 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
   const q = (searchParams.get("q") ?? "").trim();
   const parsed = parseSearch(q);
   const author = parsed.author || searchParams.get("author") || "";
-  const sort = searchParams.get("sort") === "oldest" ? "oldest" : "recent";
+  const selectedSort = searchParams.get("sort");
+  const defaultSort = (hasText: boolean) => hasText ? "relevance" : "recent";
+  const sort = selectedSort === "oldest" || selectedSort === "recent" ? selectedSort : defaultSort(Boolean(parsed.text));
   const ready = searchParams.get("ready") === "1" || parsed.ready;
   const offset = Math.min(2147483647, Math.max(0, Number.parseInt(searchParams.get("offset") ?? "0", 10) || 0));
 
@@ -120,7 +126,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
     if (next.state !== "open") params.set("state", next.state);
     if (next.q) params.set("q", next.q);
     if (next.author) params.set("author", next.author);
-    if (next.sort !== "recent") params.set("sort", next.sort);
+    if (next.sort !== defaultSort(Boolean(parseSearch(next.q).text))) params.set("sort", next.sort);
     if (next.ready) params.set("ready", "1");
     if (next.offset > 0) params.set("offset", String(next.offset));
     return params.size ? `${base}?${params}` : base;
@@ -128,9 +134,9 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
 
   const [index, page] = await Promise.all([
     proposalIndex(path),
-    projectProposals(path, state, author || null, parsed.bookmark || null, parsed.text || null, sort === "oldest", offset, PAGE_SIZE),
+    projectProposals(path, state, author || null, parsed.bookmark || null, parsed.text || null, sort, ready, offset, PAGE_SIZE),
   ]);
-  const rows = ready ? page.proposals.filter((proposal) => proposal.next_group_mergeable) : page.proposals;
+  const rows = page.proposals;
   const filtered = Boolean(parsed.text || parsed.bookmark || author || ready);
 
   return (
@@ -161,7 +167,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
         </nav>
         <ProposalFilters key={hrefFor({ offset: 0 })} base={base} state={state}
           q={[parsed.text, parsed.bookmark && `bookmark:${parsed.bookmark}`].filter(Boolean).join(" ")}
-          author={author} authors={index.authors} sort={sort} ready={ready} />
+          author={author} authors={index.authors} sort={sort} ready={ready} hasText={Boolean(parsed.text)} />
       </div>
 
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
@@ -173,7 +179,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
               </ul>
             </Card>
           ) : (
-            <EmptyPage base={base} filtered={filtered} more={page.more} />
+            <EmptyPage base={base} filtered={filtered} />
           )}
           {(offset > 0 || page.more) && (
             <nav aria-label="Proposal pages" className="flex gap-2">
@@ -249,6 +255,9 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
 
 /** One proposal row: number, title, state pill, bookmark, metadata, and the real merge status. */
 function ProposalRow({ path, proposal, checksRequired }: { path: string; proposal: ProposalSummary; checksRequired: boolean }) {
+  const titleMatch = proposal.snippet?.title;
+  const highlightTitle = titleMatch?.some((part) => part.matched)
+    && titleMatch.map((part) => part.text).join("") === proposal.title;
   const stacked = proposal.group_count > 1 || proposal.merged_groups > 0;
   const pill = proposal.state === "merged"
     ? { tone: "success" as const, text: "Merged" }
@@ -276,9 +285,16 @@ function ProposalRow({ path, proposal, checksRequired }: { path: string; proposa
         <span className="flex min-w-0 flex-1 flex-col gap-1.5">
           <span className="flex min-w-0 items-center gap-2">
             <span className="shrink-0 font-mono text-[13px] text-muted-foreground">#{proposal.number}</span>
-            <span className="truncate text-label font-bold">{proposal.title}</span>
+            <span className="truncate text-label font-bold">
+              {titleMatch && highlightTitle ? <SearchHighlight parts={titleMatch} /> : proposal.title}
+            </span>
             {pill && <Badge tone={pill.tone} size="sm" className={cn(pill.tone === "neutral" && "border-border")}>{pill.text}</Badge>}
           </span>
+          {proposal.snippet?.body.some((part) => part.matched) && (
+            <span className="line-clamp-2 break-words text-caption text-muted-foreground">
+              <SearchHighlight parts={proposal.snippet.body} />
+            </span>
+          )}
           <span className="flex min-w-0 flex-wrap items-center gap-2 text-caption text-muted-foreground">
             <Badge size="sm" className="max-w-full truncate border-border font-bold">{proposal.source_ref} → {proposal.to_bookmark}</Badge>
             <span className="truncate">

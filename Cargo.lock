@@ -7433,6 +7433,7 @@ dependencies = [
  "treat-runtime",
  "treat-schema",
  "treat-syntax",
+ "unicode-normalization",
 ]
 
 [[package]]

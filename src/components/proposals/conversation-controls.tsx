@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { refresh } from "@treatjs/vite/client";
+import { refresh } from "@treatjs/client";
 import type { ProposalMergeStrategy, ProposalReviewState, ProposalState } from "$/enums";
 import type { ProposalDetail } from "$/proposals/dto";
 import type { MergeResult } from "$/proposals/merge";

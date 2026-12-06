@@ -10,6 +10,7 @@ use crate::server::enums::{
     IssueState, ProposalGroupState, ProposalMergeStrategy, ProposalRevisionTrigger,
     ProposalSourceKind, ProposalState,
 };
+use crate::server::work_item_search::SearchSnippet;
 
 /// Why the merge gates of a draft or open proposal cannot be evaluated.
 #[treat::schema(rename_all = "snake_case")]
@@ -64,9 +65,10 @@ pub struct ProposalSummary {
     pub updated_at: DateTime<Utc>,
     pub merged_at: Option<DateTime<Utc>>,
     pub closed_at: Option<DateTime<Utc>>,
+    pub snippet: Option<SearchSnippet>,
 }
 
-/// One page of a proposal list, most recently updated first.
+/// One page of a proposal list, in the requested order.
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProposalPage {

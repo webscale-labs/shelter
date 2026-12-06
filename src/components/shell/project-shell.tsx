@@ -107,7 +107,7 @@ export function ProjectShell({
 
   return (
     <AccountProvider>
-      <CommandPaletteProvider groups={paletteGroups} placeholder="Go to a section or run a command…">
+      <CommandPaletteProvider groups={paletteGroups} projectPath={path} placeholder="Find an issue, proposal, or command…">
         <ShellFrame
           header={
             <>

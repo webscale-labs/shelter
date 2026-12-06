@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { navigate } from "@treatjs/vite/client";
+import { navigate } from "@treatjs/client";
 
 import { AnimatedNumber } from "@/components/ui/animated-number";
 import {

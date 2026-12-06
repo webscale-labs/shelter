@@ -14,7 +14,7 @@ use super::reviews::{
     ProposalReviewProgress, ProposalReviewView, ProposalTimelineItem, ReviewScope, SubmitReview,
 };
 use super::service;
-use super::service::{CreateProposal, ProposalFilter, ProposalPatch, ProposalSource};
+use super::service::{CreateProposal, ProposalFilter, ProposalPatch, ProposalSort, ProposalSource};
 use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::enums::{ProposalMergeStrategy, ProposalReviewState, ProposalState};
@@ -74,7 +74,7 @@ fn number(number: i64) -> Result<i32, ApiError> {
         .ok_or_else(|| ApiError::not_found("proposal_not_found", format!("no proposal #{number}")))
 }
 
-/// The proposals of the project at `path`, filtered by state, author, source ref, or title.
+/// The proposals of the project at `path`, filtered by state, author, source ref, readiness, or text.
 #[treat::rpc]
 pub async fn project_proposals(
     state: &AppState,
@@ -84,7 +84,8 @@ pub async fn project_proposals(
     author: Option<String>,
     source_ref: Option<String>,
     search: Option<String>,
-    oldest_first: bool,
+    sort: Option<String>,
+    ready_only: bool,
     offset: Option<i64>,
     limit: Option<i64>,
 ) -> treat::Result<ProposalPage> {
@@ -94,7 +95,12 @@ pub async fn project_proposals(
             author,
             source_ref,
             search,
-            oldest_first,
+            sort: match sort.as_deref() {
+                Some("oldest") => ProposalSort::Oldest,
+                Some("recent") => ProposalSort::Recent,
+                _ => ProposalSort::Relevance,
+            },
+            ready_only,
             offset: offset
                 .and_then(|offset| u64::try_from(offset).ok())
                 .unwrap_or(0),

@@ -122,6 +122,9 @@ impl TestStore {
     ) -> AppState {
         let db = crate::server::db::connect_sqlite(self.storage.pool().clone());
         crate::server::db::sync_schema(&db).await.unwrap();
+        let work_item_search = crate::server::work_item_search::WorkItemSearch::open(self.storage.pool())
+            .await
+            .unwrap();
         treat_auth::Auth::<crate::server::auth::ShelterUsers>::migrate(self.storage.pool())
             .await
             .unwrap();
@@ -131,6 +134,7 @@ impl TestStore {
         let state = AppState {
             registry: Arc::new(Registry::new(self.storage.clone(), limits)),
             db,
+            work_item_search,
             auth,
             auth_runtime,
         };

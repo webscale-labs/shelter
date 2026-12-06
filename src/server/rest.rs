@@ -110,7 +110,7 @@ use crate::server::proposals::reviews;
 use crate::server::proposals::reviews::SubmitReview;
 use crate::server::proposals::service;
 use crate::server::proposals::service::CreateProposal;
-use crate::server::proposals::service::ProposalFilter;
+use crate::server::proposals::service::{ProposalFilter, ProposalSort};
 use crate::server::proposals::service::ProposalPatch;
 use crate::server::proposals::threads;
 use crate::server::reads;
@@ -176,7 +176,8 @@ async fn resource(
                 }),
                 source_ref: param(query, "source_ref").map(str::to_owned),
                 search: None,
-                oldest_first: false,
+                sort: ProposalSort::Recent,
+                ready_only: false,
                 offset: number(query, "offset")?.map_or(0, |offset| offset as u64),
                 limit: number(query, "limit")?.map(|limit| limit as u64),
             };

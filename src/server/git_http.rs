@@ -1491,7 +1491,7 @@ mod tests {
         for path in [
             "/api/v1/info/refs",
             "/api/v1/projects/alice/demo.git/info/refs",
-            "/_treat/live/info/refs",
+            "/_treat/sync/info/refs",
             "/assets/app/info/refs",
             "/acme/tools/demo.git/info/refs",
             "/alice/demo.git.git/info/refs",

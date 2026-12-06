@@ -4,6 +4,7 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import { issueDetail, projectIssues, type IssueLabel, type IssueQuery, type IssueSummary, type IssueTemplate } from "$/issues";
 import { ProjectIssueDetail } from "@/components/project-issue-detail";
 import { CreateIssueDialog, IssueFilters, IssueVote } from "@/components/project-issue-controls";
+import { SearchHighlight } from "@/components/search-highlight";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -34,13 +35,18 @@ export async function ProjectIssues({ path, searchParams, create }: {
   searchParams: { get(name: string): string | null };
   create?: { template?: string };
 }) {
-  const sort = searchParams.get("sort");
+  const selectedSort = searchParams.get("sort");
+  const search = (searchParams.get("q") ?? "").trim();
+  const defaultSort = (text: string) => text ? "relevance" : "votes";
+  const sort = selectedSort === "newest" || selectedSort === "oldest" || selectedSort === "replies" || selectedSort === "votes"
+    ? selectedSort
+    : defaultSort(search);
   const query: IssueQuery = {
     state: searchParams.get("state") === "closed" ? "closed" : "open",
-    search: (searchParams.get("q") ?? "").trim(),
+    search,
     label: searchParams.get("label") ?? "",
     author: searchParams.get("author") ?? "",
-    sort: sort === "newest" || sort === "oldest" || sort === "replies" ? sort : "votes",
+    sort,
     offset: Math.min(2147483647, Math.max(0, Number.parseInt(searchParams.get("offset") ?? "0", 10) || 0)),
   };
   const base = projectHref(path, "/issues");
@@ -51,7 +57,7 @@ export async function ProjectIssues({ path, searchParams, create }: {
     if (search) queryParams.set("q", search);
     if (label) queryParams.set("label", label);
     if (author) queryParams.set("author", author);
-    if (sort !== "votes") queryParams.set("sort", sort);
+    if (sort !== defaultSort(search)) queryParams.set("sort", sort);
     if (offset > 0) queryParams.set("offset", String(offset));
     return queryParams.size ? `?${queryParams}` : "";
   };
@@ -64,7 +70,7 @@ export async function ProjectIssues({ path, searchParams, create }: {
         {query.state === "closed" && <input type="hidden" name="state" value="closed" />}
         {query.label && <input type="hidden" name="label" value={query.label} />}
         {query.author && <input type="hidden" name="author" value={query.author} />}
-        {query.sort !== "votes" && <input type="hidden" name="sort" value={query.sort} />}
+        {selectedSort === sort && <input type="hidden" name="sort" value={sort} />}
         <Input key={query.search} type="search" name="q" aria-label="Search issues" maxLength={128} defaultValue={query.search}
           placeholder="Search issues and filter by label:, author:, or votes:>10…"
           className="min-w-0 flex-1 border-transparent bg-transparent px-1" />
@@ -181,9 +187,16 @@ function IssueRow({ path, item }: { path: string; item: IssueSummary }) {
       <IssueVote path={path} item={item} />
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <a href={href} className="min-w-0 break-words text-label font-semibold hover:underline">{item.title}</a>
+          <a href={href} className="min-w-0 break-words text-label font-semibold hover:underline">
+            {item.snippet?.title.some((part) => part.matched) ? <SearchHighlight parts={item.snippet.title} /> : item.title}
+          </a>
           {item.labels.map((label) => <LabelBadge key={label.name} label={label} />)}
         </div>
+        {item.snippet?.body.some((part) => part.matched) && (
+          <p className="line-clamp-2 break-words text-caption text-muted-foreground">
+            <SearchHighlight parts={item.snippet.body} />
+          </p>
+        )}
         <p className="text-caption text-muted-foreground">
           <span className="font-mono">#{item.number}</span> · opened <IssueDate value={item.createdAt} /> by {item.author}
           {item.linkedProposals > 0 && ` · linked to ${item.linkedProposals} ${item.linkedProposals === 1 ? "proposal" : "proposals"}`}

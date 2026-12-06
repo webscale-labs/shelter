@@ -41,6 +41,7 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait, DbErr, EntityTrait,
     QueryFilter, QueryOrder, QuerySelect, SqlErr, TransactionTrait,
 };
+use sea_orm::sea_query::{Expr, ExprTrait, Func, IntoIden, JoinType, Order, TableRef};
 use serde::Deserialize;
 use serde_json::json;
 use shelter_proto::ids::to_hex;
@@ -62,6 +63,7 @@ use super::stack::{
     StackCommit,
 };
 use crate::AppState;
+use crate::server::work_item_search::{SearchSnippet, ranked_ids};
 use crate::server::db::next_work_item_scoped_id;
 use crate::server::entities::{
     issue, project, project_collaborator, proposal, proposal_issue, proposal_merge_group,
@@ -148,11 +150,19 @@ pub struct ProposalFilter {
     pub source_ref: Option<String>,
     pub author: Option<String>,
     pub search: Option<String>,
-    /// Order by creation instead of the default most-recently-updated first.
-    pub oldest_first: bool,
+    pub sort: ProposalSort,
+    pub ready_only: bool,
     pub offset: u64,
     /// At most [`MAX_LIST_LIMIT`]; defaults to 50.
     pub limit: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum ProposalSort {
+    #[default]
+    Relevance,
+    Recent,
+    Oldest,
 }
 
 /// A project as both stores know it.
@@ -1752,10 +1762,11 @@ fn summary(
         updated_at: proposal.updated_at,
         merged_at: proposal.merged_at,
         closed_at: proposal.closed_at,
+        snippet: None,
     }
 }
 
-/// A page of the proposals of the project at `path`, most recently updated first.
+/// A page of the proposals of the project at `path`, filtered before pagination.
 pub async fn list(
     state: &AppState,
     caller: &user::Model,
@@ -1790,22 +1801,45 @@ pub async fn list(
         };
         query = query.filter(proposal::Column::AuthorId.eq(author.id));
     }
+    let mut snippets = HashMap::new();
+    let mut ranked = false;
     if let Some(search) = filter
         .search
         .as_deref()
         .map(str::trim)
         .filter(|search| !search.is_empty())
     {
-        query = if let Some(number) = search
-            .strip_prefix('#')
-            .and_then(|id| id.parse::<i32>().ok())
-        {
-            query.filter(work_item::Column::ScopedId.eq(number))
+        if let Some(number) = search.strip_prefix('#').and_then(|id| id.parse::<i32>().ok()) {
+            query = query.filter(work_item::Column::ScopedId.eq(number));
         } else {
-            query.filter(proposal::Column::Name.contains(search))
-        };
+            if search.len() > 512 {
+                return Err(ApiError::bad_request("bad_search", "Proposal search is too long"));
+            }
+            let mut hits = state.work_item_search.proposals(&target.row.id, search).await
+                .map_err(|err| ApiError::internal(format!("Searching proposals: {err:#}")))?;
+            if hits.is_empty() {
+                return Ok(ProposalPage { proposals: Vec::new(), more: false });
+            }
+            let ids = ranked_ids(&hits).map_err(|err| ApiError::internal(err.to_string()))?;
+            let join = TableRef::FunctionCall(Func::cust("json_each").arg(ids), "search_hit".into_iden());
+            QuerySelect::query(&mut query).join(
+                JoinType::InnerJoin,
+                join,
+                Expr::col((proposal::Entity, proposal::Column::Id)).equals(("search_hit", "value")),
+            );
+            if matches!(filter.sort, ProposalSort::Relevance) {
+                QuerySelect::query(&mut query).order_by(("search_hit", "key"), Order::Asc);
+                ranked = true;
+            }
+            snippets = hits.drain(..).map(|mut hit| {
+                let snippet = SearchSnippet::from_hit(&mut hit);
+                (hit.id, snippet)
+            }).collect();
+        }
     }
-    let query = if filter.oldest_first {
+    let query = if ranked {
+        query
+    } else if matches!(filter.sort, ProposalSort::Oldest) {
         query
             .order_by_asc(proposal::Column::CreatedAt)
             .order_by_asc(work_item::Column::ScopedId)
@@ -1814,65 +1848,71 @@ pub async fn list(
             .order_by_desc(proposal::Column::UpdatedAt)
             .order_by_desc(work_item::Column::ScopedId)
     };
-    let mut found: Vec<Row> = query
-        .offset(filter.offset)
-        .limit(limit + 1)
-        .all(&state.db)
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .filter_map(|(proposal, item)| {
-            Some(Row {
-                proposal,
-                number: item?.scoped_id,
-            })
-        })
-        .collect();
-    let more = found.len() as u64 > limit;
-    found.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    // Readiness depends on the stack and caller. Walk bounded candidate pages against one
+    // snapshot and count only ready proposals toward the requested offset and limit.
+    let batch_limit = if filter.ready_only { MAX_LIST_LIMIT } else { limit + 1 };
+    let mut offset = if filter.ready_only { 0 } else { filter.offset };
+    let mut skip = if filter.ready_only { filter.offset } else { 0 };
+    let load = async |offset| {
+        query.clone().offset(offset).limit(batch_limit).all(&state.db).await.map_err(db_err)
+    };
+    let mut candidates = load(offset).await?;
+    if candidates.is_empty() {
+        return Ok(ProposalPage { proposals: Vec::new(), more: false });
+    }
     let role = role(state, &target.row, caller).await?;
-    let authors = usernames(
-        state,
-        found.iter().map(|row| row.proposal.author_id.clone()),
-    )
-    .await?;
-    let mut issues = linked_issues(
-        state,
-        found.iter().map(|row| row.proposal.id.clone()).collect(),
-    )
-    .await?;
     let (snapshot, view) = snapshot_view(state, &target.project).await?;
     let keys = KeyRing::load(&state.db).await.map_err(db_err)?;
-    let mut proposals = Vec::with_capacity(found.len());
-    for row in &found {
-        let latest = rows::latest_revision(&state.db, &row.proposal.id)
-            .await
-            .map_err(db_err)?;
-        let groups = rows::groups(&state.db, &row.proposal.id)
-            .await
-            .map_err(db_err)?;
-        let evaluation = evaluate(
-            state,
-            &snapshot,
-            &view,
-            &target.row,
-            row,
-            latest.as_ref(),
-            &groups,
-            role,
-            &keys,
-        )
-        .await?;
-        let closes = issues.remove(&row.proposal.id).unwrap_or_default();
-        proposals.push(summary(
-            row,
-            &authors,
-            latest.as_ref(),
-            &groups,
-            &evaluation,
-            &closes,
-        ));
+    let mut found = Vec::with_capacity(limit as usize);
+    let mut more = false;
+    'pages: loop {
+        let count = candidates.len() as u64;
+        for (proposal, item) in candidates {
+            let Some(item) = item else { continue };
+            if !filter.ready_only && found.len() as u64 == limit {
+                more = true;
+                break 'pages;
+            }
+            let row = Row { proposal, number: item.scoped_id };
+            let latest = rows::latest_revision(&state.db, &row.proposal.id)
+                .await
+                .map_err(db_err)?;
+            let groups = rows::groups(&state.db, &row.proposal.id).await.map_err(db_err)?;
+            let evaluation = evaluate(
+                state, &snapshot, &view, &target.row, &row, latest.as_ref(), &groups, role, &keys,
+            ).await?;
+            if filter.ready_only {
+                if !evaluation.gates.first().is_some_and(|gates| gates.mergeable) {
+                    continue;
+                }
+                if skip != 0 {
+                    skip -= 1;
+                    continue;
+                }
+                if found.len() as u64 == limit {
+                    more = true;
+                    break 'pages;
+                }
+            }
+            found.push((row, latest, groups, evaluation));
+        }
+        if count < batch_limit || !filter.ready_only {
+            break;
+        }
+        offset += count;
+        candidates = load(offset).await?;
     }
+    let authors = usernames(state, found.iter().map(|(row, ..)| row.proposal.author_id.clone())).await?;
+    let mut issues = linked_issues(
+        state,
+        found.iter().map(|(row, ..)| row.proposal.id.clone()).collect(),
+    ).await?;
+    let proposals = found.into_iter().map(|(row, latest, groups, evaluation)| {
+        let closes = issues.remove(&row.proposal.id).unwrap_or_default();
+        let mut item = summary(&row, &authors, latest.as_ref(), &groups, &evaluation, &closes);
+        item.snippet = snippets.remove(row.proposal.id.as_str());
+        item
+    }).collect();
     Ok(ProposalPage { proposals, more })
 }
 

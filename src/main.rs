@@ -34,6 +34,7 @@ mod tests;
 pub struct AppState {
     pub registry: Arc<Registry>,
     pub db: DatabaseConnection,
+    pub(crate) work_item_search: server::work_item_search::WorkItemSearch,
     pub auth: treat_auth::Auth<ShelterUsers>,
     pub auth_runtime: AuthRuntime,
 }
@@ -285,6 +286,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     registry.spawn_janitor(Duration::from_secs(args.project_idle_secs));
     let db = db::connect_sqlite(storage.pool().clone());
     db::sync_schema(&db).await?;
+    let work_item_search = server::work_item_search::WorkItemSearch::open(storage.pool()).await?;
     treat_auth::Auth::<ShelterUsers>::migrate(storage.pool()).await?;
 
     let auth_key = load_or_create_auth_key(data_dir, args.auth.auth_key.as_deref())?;
@@ -306,6 +308,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     let state = AppState {
         registry,
         db,
+        work_item_search,
         auth: auth_service,
         auth_runtime,
     };

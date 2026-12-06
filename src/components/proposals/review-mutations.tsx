@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { navigate, refresh } from "@treatjs/vite/client";
+import { navigate, refresh } from "@treatjs/client";
 import { toast } from "sonner";
 
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";

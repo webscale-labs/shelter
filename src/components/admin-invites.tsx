@@ -1,6 +1,6 @@
 "use client";
 
-import { FieldErrors, FormErrors, useField, useForm } from "@treatjs/vite/forms";
+import { FieldErrors, FormErrors, useField, useForm } from "@treatjs/react";
 import { createInvite, revokeInvite, type ServerInviteSummary } from "$/auth";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";

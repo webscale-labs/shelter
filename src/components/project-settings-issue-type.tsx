@@ -1,7 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { FormErrors, useField, useForm } from "@treatjs/vite/forms";
+import { FormErrors, useField, useForm } from "@treatjs/react";
 import type { FormFieldType } from "$/enums";
 import { saveProjectIssueType } from "$/settings";
 import type { SettingsIssueType } from "$/settings_issue_types";

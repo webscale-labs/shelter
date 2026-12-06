@@ -4,7 +4,9 @@ import * as React from "react";
 import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon";
 import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { navigate } from "@treatjs/vite/client";
+import { navigate } from "@treatjs/client";
+import { defaultFilter } from "cmdk";
+import { projectPaletteMatches, type PaletteMatch } from "$/work_item_search";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -17,6 +19,7 @@ import {
 } from "@/components/ui/command";
 import { DialogClose } from "@/components/ui/dialog";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
+import { projectHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 import { PaletteContext } from "./palette-context";
@@ -29,6 +32,18 @@ export type PaletteItem = {
 } & ({ href: string } | { run: () => void });
 
 export type PaletteGroup = { heading: string; items: readonly PaletteItem[] };
+
+const MATCH_PREFIX = "project-result:";
+
+// Indexed hits may match a description, not their visible title. Keep them in server
+// relevance order, below local commands, without applying cmdk's fuzzy filter a second time.
+function projectFilter(value: string, input: string, keywords?: string[]) {
+  if (value.startsWith(MATCH_PREFIX)) return 0.25;
+  const score = defaultFilter(value, input, keywords);
+  return score > 0 ? 0.5 + score / 2 : 0;
+}
+
+type Lookup = { path: string; text: string; matches: PaletteMatch[] | null };
 
 function usePalette() {
   const context = React.useContext(PaletteContext);
@@ -43,19 +58,49 @@ function usePalette() {
 export function CommandPaletteProvider({
   groups,
   placeholder,
+  projectPath,
   children,
 }: {
   groups: readonly PaletteGroup[];
   placeholder: string;
+  projectPath?: string;
   children: React.ReactNode;
 }) {
   const [open, setOpen] = React.useState(false);
+  const [input, setInput] = React.useState("");
+  const [lookup, setLookup] = React.useState<Lookup | null>(null);
+  const text = input.trim();
+  const canSearch = projectPath !== undefined && text.length >= 2;
+  const current = canSearch && lookup && lookup.path === projectPath && lookup.text === text ? lookup : null;
+
+  function changeOpen(next: boolean) {
+    setOpen(next);
+    setInput("");
+    setLookup(null);
+  }
+
+  React.useEffect(() => {
+    if (!open || projectPath === undefined || text.length < 2) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void projectPaletteMatches(projectPath, text).then(
+        (matches) => { if (active) setLookup({ path: projectPath, text, matches }); },
+        () => { if (active) setLookup({ path: projectPath, text, matches: null }); },
+      );
+    }, 160);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [open, projectPath, text]);
 
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "k") {
         event.preventDefault();
         setOpen((value) => !value);
+        setInput("");
+        setLookup(null);
       }
     };
     document.addEventListener("keydown", onKeyDown);
@@ -65,7 +110,7 @@ export function CommandPaletteProvider({
   const context = React.useMemo(() => ({ open: () => setOpen(true), placeholder }), [placeholder]);
 
   function select(item: PaletteItem) {
-    setOpen(false);
+    changeOpen(false);
     if ("href" in item) void navigate(item.href);
     else item.run();
   }
@@ -75,7 +120,8 @@ export function CommandPaletteProvider({
       {children}
       <CommandDialog
         open={open}
-        onOpenChange={setOpen}
+        onOpenChange={changeOpen}
+        filter={projectPath === undefined ? undefined : projectFilter}
         title="Command palette"
         description={placeholder}
         className={cn(
@@ -89,9 +135,16 @@ export function CommandPaletteProvider({
             <HugeiconsIcon icon={Cancel01Icon} strokeWidth={2} />
           </DialogClose>
         </div>
-        <CommandInput placeholder={placeholder} />
+        <CommandInput
+          placeholder={placeholder}
+          value={input}
+          onValueChange={setInput}
+          maxLength={projectPath === undefined ? undefined : 128}
+        />
         <CommandList>
-          <CommandEmpty>Nothing matches.</CommandEmpty>
+          <CommandEmpty role="status">
+            {canSearch && !current ? "Searching issues and proposals…" : current?.matches === null ? "Project search unavailable." : "Nothing matches."}
+          </CommandEmpty>
           {groups.map((group) => (
             <CommandGroup key={group.heading} heading={group.heading}>
               {group.items.map((item) => (
@@ -110,6 +163,23 @@ export function CommandPaletteProvider({
               ))}
             </CommandGroup>
           ))}
+          {projectPath !== undefined && current?.matches && current.matches.length > 0 && (
+            <CommandGroup heading="Issues and proposals">
+              {current.matches.map(({ kind, number, title }) => {
+                const id = `${MATCH_PREFIX}${kind}:${number}`;
+                const route = kind === "issue" ? "/issues/[number]" : "/proposals/[number]";
+                const hint = `${kind === "issue" ? "Issue" : "Proposal"} #${number}`;
+                return (
+                  <CommandItem key={id} value={id} onSelect={() => select({
+                    id, label: title, href: projectHref(projectPath, route, { number }),
+                  })}>
+                    <span className="truncate">{title}</span>
+                    <span className="ms-auto shrink-0 ps-4 text-caption text-muted-foreground">{hint}</span>
+                  </CommandItem>
+                );
+              })}
+            </CommandGroup>
+          )}
         </CommandList>
       </CommandDialog>
     </PaletteContext>

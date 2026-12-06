@@ -1,7 +1,7 @@
 "use client";
 
-import { FormErrors, useField, useForm } from "@treatjs/vite/forms";
-import { TreatServerError } from "@treatjs/vite/client";
+import { TreatServerError } from "@treatjs/client";
+import { FormErrors, useField, useForm } from "@treatjs/react";
 import { approveDevice, denyDevice } from "$/device";
 import { Button } from "@/components/ui/button";
 

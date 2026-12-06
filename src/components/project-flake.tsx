@@ -181,7 +181,7 @@ function Source({ declared, node }: { declared: NixInput | undefined; node: Lock
 }
 
 /** A flake reference as a URL-like label: `github:owner/repo/ref`, the `url`, or `path:…`. */
-function refLabel(ref: LockRef): string {
+export function refLabel(ref: LockRef): string {
   const attr = (name: string) => ref.attrs.find((item) => item.name === name)?.value ?? "";
   const suffix = ref.refName ? `/${ref.refName}` : "";
   switch (ref.kind) {

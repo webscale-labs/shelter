@@ -36,6 +36,7 @@ function CommandDialog({
   children,
   className,
   showCloseButton = false,
+  filter,
   ...props
 }: Omit<React.ComponentProps<typeof Dialog>, "children"> & {
   children?: React.ReactNode
@@ -43,6 +44,7 @@ function CommandDialog({
   description?: string
   className?: string
   showCloseButton?: boolean
+  filter?: React.ComponentProps<typeof Command>["filter"]
 }) {
   return (
     <Dialog {...props}>
@@ -59,7 +61,7 @@ function CommandDialog({
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
-        <Command className="rounded-none">{children}</Command>
+        <Command className="rounded-none" filter={filter}>{children}</Command>
       </DialogContent>
     </Dialog>
   )

@@ -5,10 +5,10 @@
  * The light palette comes from the Dogwoman Figma design system.
  */
 
-@import "@fontsource/inika/400.css";
-@import "@fontsource/inika/700.css";
-@import "@fontsource-variable/roboto-slab/wght.css";
-@import "@fontsource-variable/roboto-mono/wght.css";
+/* Treat's font classes set the family as well as the variables. Use Inika on the document. */
+html:root {
+  font-family: var(--font-sans);
+}
 
 :root {
   color-scheme: light;
@@ -490,10 +490,10 @@
 }
 
 @theme inline {
-  --font-sans: "Inika", ui-serif, Georgia, serif;
-  --font-serif: "Inika", ui-serif, Georgia, serif;
-  --font-display: "Roboto Slab Variable", "Roboto Slab", ui-serif, Georgia, serif;
-  --font-mono: "Roboto Mono Variable", "Roboto Mono", ui-monospace, monospace;
+  --font-sans: var(--shelter-font-inika, ui-serif, Georgia, serif);
+  --font-serif: var(--shelter-font-inika, ui-serif, Georgia, serif);
+  --font-display: var(--shelter-font-roboto-slab, ui-serif, Georgia, serif);
+  --font-mono: var(--shelter-font-roboto-mono, ui-monospace, monospace);
 
   --color-sand-50: var(--sand-50);
   --color-sand-100: var(--sand-100);

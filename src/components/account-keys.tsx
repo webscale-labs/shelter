@@ -1,8 +1,8 @@
 "use client";
 
 import * as React from "react";
-import { refresh, TreatServerError } from "@treatjs/vite/client";
-import { FieldErrors, FormErrors, useField, useForm } from "@treatjs/vite/forms";
+import { refresh, TreatServerError } from "@treatjs/client";
+import { FieldErrors, FormErrors, useField, useForm } from "@treatjs/react";
 import { addSigningKey, removeSigningKey, type SigningKeySummary } from "$/signing_keys";
 import { type ApiTokenSummary, type CreatedApiToken, createApiToken, revokeApiToken } from "$/tokens";
 import { GitHubSignInForm } from "@/components/github-sign-in-form";

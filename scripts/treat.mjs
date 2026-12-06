@@ -105,7 +105,7 @@ try {
     };
     const cli = join(local, "bin/treat");
     if (args[0] === "check") {
-      run(cli, ["sync"], { env });
+      run(cli, ["gen"], { env });
       run("bun", ["x", "--bun", "tsc", "--noEmit"], { env });
     } else if (args[0] === "start") {
       run(join(project, "target/release/shelter-server"), args.slice(1), { env });

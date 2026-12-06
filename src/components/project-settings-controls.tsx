@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { FormErrors, useField, useForm } from "@treatjs/vite/forms";
+import { FormErrors, useField, useForm } from "@treatjs/react";
 import { changeProjectDeletion, saveProjectSettings, type DangerSettings, type GeneralSettings } from "$/settings";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";

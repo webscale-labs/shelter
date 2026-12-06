@@ -31,7 +31,7 @@ Assets               pack files and clone snapshots, one namespace per project
 * Each project has its own asset namespace, the hex of its `project_id`.
 * Listing projects reads `shelter_projects` in path order and never loads a
   project.
-* The live table `projects` and the SeaORM entities mirror these records for
+* The SeaORM `projects` table mirrors these records for
   the web UI; see the [README](../README.md#storage) and
   [agent-docs/database-schemas.md](../agent-docs/database-schemas.md).
 

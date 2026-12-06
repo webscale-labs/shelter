@@ -15,6 +15,7 @@ export function ProposalFilters({
   author,
   sort,
   ready,
+  hasText,
   authors,
 }: {
   base: string;
@@ -23,6 +24,7 @@ export function ProposalFilters({
   author: string;
   sort: string;
   ready: boolean;
+  hasText: boolean;
   authors: string[];
 }) {
   return (
@@ -52,6 +54,7 @@ export function ProposalFilters({
         className={selectClass}
         onChange={(event) => event.currentTarget.form?.requestSubmit()}
       >
+        {hasText && <option value="relevance">Sort: Relevance</option>}
         <option value="recent">Sort: Recently updated</option>
         <option value="oldest">Sort: Oldest</option>
       </select>

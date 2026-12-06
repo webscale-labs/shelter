@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { useForm } from "@treatjs/vite/forms";
+import { useForm } from "@treatjs/react";
 import { signOut } from "$/auth";
 import type { ShellViewer } from "$/viewer";
 

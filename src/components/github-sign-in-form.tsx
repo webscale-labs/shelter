@@ -1,6 +1,6 @@
 "use client";
 
-import { FormErrors, useField, useForm } from "@treatjs/vite/forms";
+import { FormErrors, useField, useForm } from "@treatjs/react";
 import { startGithubSignIn } from "$/auth";
 import { Button } from "@/components/ui/button";
 

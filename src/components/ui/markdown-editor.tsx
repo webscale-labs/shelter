@@ -104,9 +104,9 @@ type MarkdownUploadResult = { url: string; alt?: string }
 const changeIdTrigger = /[k-z]{3,32}$/
 
 const EASE_OUT = "cubic-bezier(0.23, 1, 0.32, 1)"
-const SANS = 'var(--font-sans, "Inika", ui-serif, Georgia, serif)'
-const MONO = 'var(--font-mono, "Roboto Mono Variable", "Roboto Mono", ui-monospace, monospace)'
-const DISPLAY = 'var(--font-display, "Roboto Slab Variable", "Roboto Slab", ui-serif, Georgia, serif)'
+const SANS = "var(--font-sans, ui-serif, Georgia, serif)"
+const MONO = "var(--font-mono, ui-monospace, monospace)"
+const DISPLAY = "var(--font-display, ui-serif, Georgia, serif)"
 const THEME_COLORS = "var(--theme-color-properties)"
 
 const isMac =

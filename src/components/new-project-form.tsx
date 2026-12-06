@@ -1,6 +1,6 @@
 "use client";
 
-import { FieldErrors, useField, useForm, FormErrors } from "@treatjs/vite/forms";
+import { FieldErrors, useField, useForm, FormErrors } from "@treatjs/react";
 import { createProject } from "$/new_project";
 import { useProjectAddress } from "@/components/shell/clone";
 import { siteLinks } from "@/components/shell/links";

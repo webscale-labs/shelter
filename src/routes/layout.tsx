@@ -1,3 +1,4 @@
+import { FontPreload, fontsource } from "@treatjs/fonts";
 import { AppProviders } from "@/components/app-providers";
 import { withSiteShell } from "@/components/shell/site-page";
 import type { SiteSection } from "@/components/shell/site-shell";
@@ -6,6 +7,32 @@ import { isProjectRoute } from "@/lib/project-route";
 import type { LayoutProps } from "./$types";
 
 import "./layout.css";
+
+const inika = fontsource("@fontsource/inika", {
+  weights: [400, 700],
+  styles: ["normal"],
+  subsets: ["latin-ext", "latin"],
+  fallback: "serif",
+  variable: "--shelter-font-inika",
+  preload: ["latin"],
+});
+
+const robotoSlab = fontsource("@fontsource-variable/roboto-slab", {
+  styles: ["normal"],
+  subsets: ["cyrillic-ext", "cyrillic", "greek-ext", "greek", "vietnamese", "latin-ext", "latin"],
+  fallback: "serif",
+  variable: "--shelter-font-roboto-slab",
+});
+
+const robotoMono = fontsource("@fontsource-variable/roboto-mono", {
+  styles: ["normal"],
+  subsets: ["cyrillic-ext", "cyrillic", "greek", "vietnamese", "latin-ext", "latin"],
+  fallback: "monospace",
+  variable: "--shelter-font-roboto-mono",
+});
+
+// Treat returns the selected Latin faces in Fontsource's weight order (400, then 700).
+const bodyFontPreload = { ...inika, preload: inika.preload.slice(0, 1) };
 
 const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem("dogwoman-theme");document.documentElement.dataset.theme=t==="light"||t==="dark"?t:matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}catch(e){}})();`;
 
@@ -31,11 +58,12 @@ export default async function Layout({ request, children }: LayoutProps) {
       : await withSiteShell((request.routeId !== null && SITE_SECTIONS[request.routeId]) || null, children);
 
   return (
-    <html lang="en" suppressHydrationWarning>
+    <html lang="en" className={`${inika.className} ${robotoSlab.className} ${robotoMono.className}`} suppressHydrationWarning>
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <title>Shelter</title>
+        <FontPreload fonts={[bodyFontPreload]} />
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body className="min-h-dvh">

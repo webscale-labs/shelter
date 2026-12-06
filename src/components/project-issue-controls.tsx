@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
-import { FormErrors, useField, useForm } from "@treatjs/vite/forms";
-import { navigate } from "@treatjs/vite/client";
+import { navigate } from "@treatjs/client";
+import { FormErrors, useField, useForm } from "@treatjs/react";
 import { changeIssueState, commentOnIssue, createIssue, relatedIssues, voteOnIssue, type IssueField, type IssueLabel, type IssueQuery, type IssueSummary, type IssueTemplate, type RelatedIssue } from "$/issues";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogEyebrow, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -33,6 +33,7 @@ export function IssueFilters({ base, query, labels, authors }: { base: string; q
         {authors.map((author) => <option key={author}>{author}</option>)}
       </select>
       <select name="sort" aria-label="Sort issues" defaultValue={query.sort} className={selectClass}>
+        {query.search && <option value="relevance">Sort: Relevance</option>}
         <option value="votes">Sort: Most votes</option>
         <option value="newest">Sort: Newest</option>
         <option value="oldest">Sort: Oldest</option>
