@@ -243,6 +243,45 @@ async fn find_issue(
         .await?)
 }
 
+/// The proposals of the project `project_id` that an issue page offers: those linked to the issue
+/// `issue_id` first, then the other open and draft ones. `bookmark` is each one's source ref.
+async fn issue_proposals(
+    db: &impl ConnectionTrait,
+    project_id: &ProjectId,
+    issue_id: &IssueId,
+) -> treat::Result<Vec<IssueDetailProposal>> {
+    let rows = ProposalRow::find_by_statement(statement(
+        "SELECT w.scoped_id AS number, p.name AS title, p.source_ref AS bookmark, p.state,
+         EXISTS(SELECT 1 FROM proposal_issues pi
+             WHERE pi.proposal_id = p.id AND pi.issue_id = ?) AS linked,
+         (SELECT pi.created_at FROM proposal_issues pi
+             WHERE pi.proposal_id = p.id AND pi.issue_id = ?) AS linked_at
+         FROM proposals p JOIN work_items w ON w.id = p.work_item_id
+         WHERE w.project_id = ? AND (p.state IN ('draft', 'open') OR EXISTS(
+             SELECT 1 FROM proposal_issues pi WHERE pi.proposal_id = p.id AND pi.issue_id = ?))
+         ORDER BY linked DESC, p.updated_at DESC, w.scoped_id DESC",
+        [
+            issue_id.as_str().into(),
+            issue_id.as_str().into(),
+            project_id.as_str().into(),
+            issue_id.as_str().into(),
+        ],
+    ))
+    .all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| IssueDetailProposal {
+            number: row.number,
+            title: row.title,
+            bookmark: row.bookmark,
+            state: row.state,
+            linked: row.linked,
+            linked_at: row.linked_at,
+        })
+        .collect())
+}
+
 impl IssueRow {
     fn into_summary(self) -> treat::Result<IssueSummary> {
         let labels = serde_json::from_str::<Vec<(String, String)>>(&self.labels)
@@ -830,35 +869,7 @@ pub async fn issue_detail(
         linked_at: row.linked_at,
     })
     .collect();
-    let proposals = ProposalRow::find_by_statement(statement(
-        "SELECT w.scoped_id AS number, p.name AS title, p.from_bookmark AS bookmark, p.state,
-         EXISTS(SELECT 1 FROM proposal_issues pi
-             WHERE pi.proposal_id = p.id AND pi.issue_id = ?) AS linked,
-         (SELECT pi.created_at FROM proposal_issues pi
-             WHERE pi.proposal_id = p.id AND pi.issue_id = ?) AS linked_at
-         FROM proposals p JOIN work_items w ON w.id = p.work_item_id
-         WHERE w.project_id = ? AND (p.state IN ('draft', 'open') OR EXISTS(
-             SELECT 1 FROM proposal_issues pi WHERE pi.proposal_id = p.id AND pi.issue_id = ?))
-         ORDER BY linked DESC, p.updated_at DESC, w.scoped_id DESC",
-        [
-            issue.id.as_str().into(),
-            issue.id.as_str().into(),
-            project.id.as_str().into(),
-            issue.id.as_str().into(),
-        ],
-    ))
-    .all(db)
-    .await?
-    .into_iter()
-    .map(|row| IssueDetailProposal {
-        number: row.number,
-        title: row.title,
-        bookmark: row.bookmark,
-        state: row.state,
-        linked: row.linked,
-        linked_at: row.linked_at,
-    })
-    .collect();
+    let proposals = issue_proposals(db, &project.id, &issue.id).await?;
     let week_votes = CountRow::find_by_statement(statement(
         "SELECT count(*) AS count FROM issue_upvotes
          WHERE issue_id = ? AND created_at >= ?",
@@ -1821,6 +1832,50 @@ mod tests {
                 }]
             ),
             "bug"
+        );
+
+        // A linked proposal shows on the issue with the ref it was opened from.
+        let proposal_item = WorkItemId::new();
+        work_item::ActiveModel {
+            id: Set(proposal_item.clone()),
+            project_id: Set(project.id.clone()),
+            scoped_id: Set(3),
+            kind: Set(crate::server::enums::WorkItemKind::Proposal),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        proposal::ActiveModel {
+            id: Set(crate::server::typeid::ProposalId::new()),
+            work_item_id: Set(proposal_item),
+            author_id: Set(owner.id.clone()),
+            name: Set("Fix the hang".into()),
+            body: Set(String::new()),
+            state: Set(crate::server::enums::ProposalState::Open),
+            source_kind: Set(crate::server::enums::ProposalSourceKind::Bookmark),
+            source_ref: Set("fix/hang".into()),
+            to_bookmark: Set("main".into()),
+            last_op_seq: Set(None),
+            pending_merge: Set(None),
+            merged_at: Set(None),
+            closed_at: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        update_proposal_link(db, &project, &bug, "#3", true)
+            .await
+            .unwrap();
+        let proposals = issue_proposals(db, &project.id, &bug.id).await.unwrap();
+        assert_eq!(
+            proposals
+                .iter()
+                .map(|item| (item.number, item.bookmark.as_str(), item.linked))
+                .collect::<Vec<_>>(),
+            [(3, "fix/hang", true)]
         );
     }
 }
