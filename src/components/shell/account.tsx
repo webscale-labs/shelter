@@ -16,11 +16,15 @@ import {
   DropdownMenuItemDescription,
   DropdownMenuLabel,
   DropdownMenuLinkItem,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Separator } from "@/components/ui/separator";
 import { forgetShapes } from "@/components/ui/skeleton";
+import { useTheme } from "@/components/ui/theme-switcher";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 
 import { siteLinks } from "./links";
 import { MenuSheetRow, MenuSheetSection } from "./menu-sheet";
@@ -97,6 +101,70 @@ export function ViewerAvatar({ viewer }: { viewer: ShellViewer }) {
   );
 }
 
+const THEME_CHOICES = { system: "System", light: "Light", dark: "Dark" } as const;
+
+type ThemeChoice = keyof typeof THEME_CHOICES;
+
+/** The stored theme as a choice, or none before hydration, when the provider can't know it. */
+function useThemeChoice() {
+  const { override, systemTheme, mounted, setPreference } = useTheme();
+  return {
+    choice: mounted ? (override ?? "system") : undefined,
+    systemTheme: mounted ? systemTheme : undefined,
+    choose: (choice: ThemeChoice) => setPreference(choice === "system" ? null : choice),
+  };
+}
+
+/**
+ * The menu's theme choice: follow the system, or keep light or dark. It stays open on a pick, so
+ * the page changes behind it. The menu only opens after hydration, so a row is always picked.
+ */
+function ThemeMenuChoice() {
+  const { choice, systemTheme, choose } = useThemeChoice();
+  return (
+    <DropdownMenuRadioGroup value={choice} onValueChange={(value: ThemeChoice) => choose(value)}>
+      <DropdownMenuLabel>Theme</DropdownMenuLabel>
+      {Object.entries(THEME_CHOICES).map(([value, label]) => (
+        <DropdownMenuRadioItem
+          key={value}
+          value={value}
+          // The System row's description would run into its name ("SystemLight").
+          aria-label={value === "system" && systemTheme ? `System (${systemTheme})` : undefined}
+          className="justify-between"
+        >
+          {label}
+          {value === "system" && systemTheme && (
+            <DropdownMenuItemDescription>{THEME_CHOICES[systemTheme]}</DropdownMenuItemDescription>
+          )}
+        </DropdownMenuRadioItem>
+      ))}
+    </DropdownMenuRadioGroup>
+  );
+}
+
+/** The phone sheet's theme choice, one segmented control. A pick keeps the sheet open. */
+function ThemeSheetChoice() {
+  const { choice, choose } = useThemeChoice();
+  return (
+    <div className="border-b border-border pt-1 pb-3">
+      <ToggleGroup
+        type="single"
+        value={choice ?? ""}
+        // Pressing the picked segment again asks for no value; the controlled value keeps it picked.
+        onValueChange={(next) => next && choose(next as ThemeChoice)}
+        aria-label="Theme"
+        className="w-full"
+      >
+        {Object.entries(THEME_CHOICES).map(([value, label]) => (
+          <ToggleGroupItem key={value} value={value} className="flex-1">
+            {label}
+          </ToggleGroupItem>
+        ))}
+      </ToggleGroup>
+    </div>
+  );
+}
+
 /** The divider and the avatar menu that end the actions of a header from `md` up. */
 export function AccountMenu({ viewer }: { viewer: ShellViewer }) {
   const signOutNow = useSignOut();
@@ -144,6 +212,8 @@ export function AccountMenu({ viewer }: { viewer: ShellViewer }) {
             </React.Fragment>
           ))}
           <DropdownMenuSeparator />
+          <ThemeMenuChoice />
+          <DropdownMenuSeparator />
           <DropdownMenuItem onClick={signOutNow}>Sign out</DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
@@ -170,6 +240,9 @@ export function AccountSheetSections({ viewer }: { viewer: ShellViewer }) {
           ))}
         </MenuSheetSection>
       ))}
+      <MenuSheetSection label="Theme">
+        <ThemeSheetChoice />
+      </MenuSheetSection>
       <MenuSheetRow title="Sign out" onSelect={signOutNow} />
     </>
   );

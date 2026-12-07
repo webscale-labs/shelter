@@ -17,6 +17,8 @@ type ThemeContextValue = {
   systemTheme: Theme
   mounted: boolean
   toggleTheme: () => void
+  /** Stores `preference` as the override, or follows the system with `null`. */
+  setPreference: (preference: Theme | null) => void
 }
 
 const ThemeContext = React.createContext<ThemeContextValue | null>(null)
@@ -99,8 +101,7 @@ function ThemeProvider({ children }: { children: React.ReactNode }) {
     return () => preference.removeEventListener("change", handleChange)
   }, [])
 
-  function toggleTheme() {
-    const nextOverride = override === null ? (theme === "light" ? "dark" : "light") : null
+  function setPreference(nextOverride: Theme | null) {
     try {
       if (nextOverride === null) window.localStorage.removeItem("dogwoman-theme")
       else window.localStorage.setItem("dogwoman-theme", nextOverride)
@@ -120,8 +121,12 @@ function ThemeProvider({ children }: { children: React.ReactNode }) {
     })
   }
 
+  function toggleTheme() {
+    setPreference(override === null ? (theme === "light" ? "dark" : "light") : null)
+  }
+
   return (
-    <ThemeContext value={{ theme, override, systemTheme, mounted, toggleTheme }}>
+    <ThemeContext value={{ theme, override, systemTheme, mounted, toggleTheme, setPreference }}>
       {children}
     </ThemeContext>
   )
