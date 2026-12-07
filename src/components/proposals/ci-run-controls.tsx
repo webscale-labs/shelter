@@ -105,7 +105,7 @@ export function CiRunControls({ path, number, commit, group, scope, enabled, can
       {enabled && !eligible && <p className={caption}>Checks run only on the current tip of an unmerged merge group with a readable stack.</p>}
       {enabled && eligible && !canRun && <p className={caption}>Only project maintainers can manually run sandbox checks.</p>}
       {streamError && pending && <p role="status" className={caption}>Live output disconnected. Refresh to reconnect.</p>}
-      <p className={caption}>Sandbox checks are advisory and do not block merging; the project’s merge gates are unchanged.</p>
+      <p className={caption}>Advisory unless the project requires checks to merge; a passing run of this exact candidate then satisfies the gate.</p>
     </Card>
   );
 }

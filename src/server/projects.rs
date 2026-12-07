@@ -197,7 +197,8 @@ pub fn from_info(info: &pb::ProjectInfo, updated_at_millis: i64) -> Option<proje
         default_bookmark: info.default_bookmark.clone(),
         trunk_merge_role: ProjectRole::Admin,
         trunk_merge_approvals_required: 1,
-        trunk_merge_checks_pass: true,
+        // Merging with checks required needs a CI server; new projects opt in explicitly.
+        trunk_merge_checks_pass: false,
         trunk_merge_changes_signed: false,
         trunk_merge_no_conflicts: true,
         trunk_moved_by_admin_push: true,

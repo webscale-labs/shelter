@@ -21,8 +21,11 @@
 #                               dependencies in the offline workload VM.
 #   shelter-ci-fetch-closure    Read the validated output graph on stdin in an isolated
 #                               fetch VM. Stream a tar of verified inputs on stdout.
-#   shelter-ci-import-cache     Load `/dependencies/cache.tar` with Nix signature and
-#                               content-address validation in the offline workload.
+#
+# Build results leave the offline workload as a binary cache for the project:
+#   shelter-ci-export-cache [STORE PATH...]  Dump each path and its runtime closure as NARs,
+#                               with metadata, into a tar that the host validates, signs, and
+#                               serves as the project's Nix binary cache.
 #
 # The workload mounts `/source` read-only and has no egress or host credentials. Fetch guests
 # never mount `/source` or receive Nix derivations, and repository `nixConfig` is ignored.
@@ -241,6 +244,9 @@ let
     statuses=("''${PIPESTATUS[@]}")
     check_status="''${statuses[0]}"
     check_rom="''${statuses[1]}"
+
+    # Optional structured results; never affects the status decided by exit codes below.
+    ${pkgs.python3}/bin/python3 ${collectCheckReport} || true
 
     # The failing command decides the status; ROM only reports an error when Nix passed.
     if (( check_status != 0 )); then
@@ -559,6 +565,86 @@ let
             subprocess.run(["${tar}", "-C", work, "-cf", "-", "cache"], check=True)
   '';
 
+  # Optional structured results: a flake check that wants them writes `report.json` into its
+  # output path. The guest aggregates every present report into one file the host reads; a
+  # missing, malformed, or oversized report is skipped here and never turns a failure green.
+  collectCheckReport = pkgs.writeText "shelter-ci-collect-report.py" ''
+    import json, os, subprocess, sys
+
+    nix = "${nix}"
+    source = "path:/source"
+    out = "/tmp/shelter-ci-report.json"
+    limit = 64 * 1024
+    statuses = {"passed", "failed", "skipped", "error"}
+
+    def nix_json(*args):
+        try:
+            done = subprocess.run([nix, "eval", "--offline", "--json", "--option",
+                                   "accept-flake-config", "false", "--option",
+                                   "flake-registry", "", *args],
+                                  capture_output=True, env=os.environ, timeout=60)
+        except Exception:
+            return None
+        if done.returncode != 0:
+            return None
+        try:
+            return json.loads(done.stdout)
+        except Exception:
+            return None
+
+    checks = source + "#checks.x86_64-linux"
+    names = nix_json("--apply", "x: builtins.attrNames x", checks)
+    results = []
+    if isinstance(names, list) and all(isinstance(n, str) for n in names):
+        for name in names[:256]:
+            if any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.+" for c in name):
+                continue
+            path = nix_json("--raw", checks + "." + name + ".outPath")
+            if not isinstance(path, str) or not path.startswith("/nix/store/"):
+                continue
+            report = os.path.join(path, "report.json")
+            try:
+                with open(report, "rb") as handle:
+                    raw = handle.read(limit + 1)
+            except Exception:
+                continue
+            if len(raw) > limit:
+                print("shelter-ci-check: ignoring oversized report of " + name, file=sys.stderr)
+                continue
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                print("shelter-ci-check: ignoring malformed report of " + name, file=sys.stderr)
+                continue
+            items = parsed.get("results") if isinstance(parsed, dict) else parsed
+            if not isinstance(items, list):
+                continue
+            for item in items[:256]:
+                if not isinstance(item, dict):
+                    continue
+                status = str(item.get("status", "")).lower()
+                unit = str(item.get("name", ""))[:256]
+                if status not in statuses or not unit:
+                    continue
+                entry = {"check": name[:256], "name": unit, "status": status}
+                duration = item.get("duration_ms")
+                if isinstance(duration, int) and not isinstance(duration, bool):
+                    entry["duration_ms"] = max(0, min(duration, 86_400_000))
+                message = item.get("message")
+                if isinstance(message, str) and message:
+                    entry["message"] = message[:4096]
+                results.append(entry)
+                if len(results) >= 256:
+                    break
+            if len(results) >= 256:
+                break
+    try:
+        with open(out, "w", encoding="utf-8") as handle:
+            json.dump({"results": results}, handle, separators=(",", ":"))
+    except Exception:
+        pass
+  '';
+
   importCache = pkgs.writeShellScriptBin "shelter-ci-import-cache" ''
     ${dependencyLib}
     work=$(mktemp -d)
@@ -591,11 +677,127 @@ let
       (( imported > 0 )) || die "no path in the cache archive could be imported"
     fi
   '';
+
+  # Exports built outputs and their runtime closure as NARs, with the metadata the host needs
+  # to sign and serve them. The guest never holds a signing key: it dumps content and says what
+  # it is, and the host validates every hash, size, and reference before it signs anything.
+  #
+  # The tar holds `manifest.json` (one entry per store path) and `nar/<hash>.nar` files. The
+  # host re-hashes every NAR, so a truncated stream loses files rather than misdescribing them.
+  exportCacheScript = pkgs.writeText "shelter-ci-export-cache.py" ''
+    import io, json, os, re, subprocess, sys, tarfile, tempfile
+
+    nix_store = "${pkgs.nix}/bin/nix-store"
+    store_path = re.compile(r"^/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+._?=-]{1,211}$")
+    hash_re = re.compile(r"^[0-9abcdfghijklmnpqrsvwxyz]{52}$")
+    limit = 512  # store paths per export; the host caps far smaller
+
+    def run(*args):
+        return subprocess.run(args, capture_output=True, check=True).stdout
+
+    def die(message):
+        print("shelter-ci-export-cache: " + message, file=sys.stderr)
+        sys.exit(125)
+
+    # Each argument is a derivation path or an output path; a derivation contributes its
+    # outputs, matching what Nix actually built.
+    wanted = []
+    for argument in sys.argv[1:]:
+        if not store_path.match(argument) and not (argument.endswith(".drv") and store_path.match(argument[:-4])):
+            die("not a store path: " + argument)
+        if argument.endswith(".drv"):
+            try:
+                wanted.extend(run(nix_store, "-q", "--outputs", argument).decode().splitlines())
+            except Exception as error:
+                die("cannot read the outputs of " + argument + ": " + str(error))
+        else:
+            wanted.append(argument)
+    if not wanted:
+        die("no output paths to export")
+    # Every path in the runtime closure of each output, the outputs included.
+    paths = []
+    seen = set()
+    for output in wanted:
+        try:
+            closure = run(nix_store, "-q", "--requisites", output).decode().splitlines()
+        except Exception as error:
+            die("cannot read the closure of " + output + ": " + str(error))
+        for path in closure:
+            if path not in seen:
+                seen.add(path)
+                paths.append(path)
+                if len(paths) > limit:
+                    die("the closure exceeds the export limit")
+
+    entries = []
+    with tempfile.TemporaryDirectory() as work:
+        nars = os.path.join(work, "nar")
+        os.makedirs(nars)
+        for path in paths:
+            if not store_path.match(path):
+                die("closure holds a non-store path: " + path)
+            try:
+                hash_out = run(nix_store, "-q", "--hash", path).decode().strip()
+                size_out = run(nix_store, "-q", "--size", path).decode().strip()
+                refs_out = run(nix_store, "-q", "--references", path).decode().splitlines()
+            except Exception as error:
+                die("cannot read the metadata of " + path + ": " + str(error))
+            if not hash_out.startswith("sha256:"):
+                die("unexpected hash for " + path)
+            nar_hash = hash_out[len("sha256:"):]
+            if not hash_re.match(nar_hash):
+                die("unexpected NAR hash for " + path)
+            if not size_out.isdigit():
+                die("unexpected size for " + path)
+            references = sorted({r for r in refs_out if r != path})
+            for reference in references:
+                if not store_path.match(reference):
+                    die("closure holds a non-store reference: " + reference)
+            deriver = None
+            try:
+                deriver_out = run(nix_store, "-q", "--deriver", path).decode().strip()
+                if store_path.match(deriver_out):
+                    deriver = deriver_out
+            except Exception:
+                pass
+            nar_file = os.path.join(nars, nar_hash + ".nar")
+            with open(nar_file, "wb") as handle:
+                try:
+                    subprocess.run([nix_store, "--dump", path], stdout=handle, check=True)
+                except Exception as error:
+                    die("cannot dump " + path + ": " + str(error))
+            entries.append({
+                "nar_hash": nar_hash,
+                "store_path": path,
+                "nar_size": int(size_out),
+                "references": references,
+                "deriver": deriver,
+            })
+
+        with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tar:
+            manifest = json.dumps({"entries": entries}, separators=(",", ":")).encode()
+            info = tarfile.TarInfo("manifest.json")
+            info.size = len(manifest)
+            info.mode = 0o644
+            tar.addfile(info, io.BytesIO(manifest))
+            for entry in entries:
+                nar_file = os.path.join(nars, entry["nar_hash"] + ".nar")
+                info = tarfile.TarInfo("nar/" + entry["nar_hash"] + ".nar")
+                info.size = os.path.getsize(nar_file)
+                info.mode = 0o644
+                with open(nar_file, "rb") as handle:
+                    tar.addfile(info, handle)
+  '';
+
+  exportCache = pkgs.writeShellScriptBin "shelter-ci-export-cache" ''
+    export HOME=/root TMPDIR=/tmp TERM=dumb NO_COLOR=1
+    exec ${pkgs.python3}/bin/python3 ${exportCacheScript} "$@"
+  '';
 in
 {
   inherit (playpen.packages.${system}) vmm;
   image = playpen.lib.${system}.mkNixImage {
     name = "shelter-ci-playpen";
-    packages = [ check eval fetchSources importSources closurePlan fetchClosure importCache ];
+    packages = [ check eval fetchSources importSources closurePlan fetchClosure importCache exportCache ];
   };
 }

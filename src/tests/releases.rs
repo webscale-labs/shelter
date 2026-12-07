@@ -319,3 +319,132 @@ async fn drafts_are_for_maintainers_and_tags_are_not_moved() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["code"], "bad_tag");
 }
+
+/// Seeds a build of `commit` for `attr`/`system` with the NAR `nar` published to the cache.
+async fn seed_build(f: &Fixture, commit: &Bytes, attr: &str, system: &str, nar: &[u8]) -> String {
+    use crate::server::storage::BuildArtifact;
+    let key = crate::server::storage::ProjectPath::parse(PATH).unwrap();
+    let project = f.state.registry.get(&key).await.unwrap();
+    let store_path = format!("/nix/store/{}-{attr}", "0".repeat(32));
+    let nar_hash = crate::server::nix_cache::nar_hash(nar);
+    let nar_sha256 = hex::encode(sha2::Sha256::digest(nar));
+    let narinfo = format!("StorePath: {store_path}\nNarSize: {}\n", nar.len());
+    project
+        .storage
+        .put_nar(
+            project.id,
+            &store_path[11..43],
+            &nar_hash,
+            &narinfo,
+            nar,
+            crate::server::storage::now_millis(),
+        )
+        .await
+        .unwrap();
+    project
+        .storage
+        .record_builds(
+            project.id,
+            &hex_of(commit),
+            &[BuildArtifact {
+                kind: "packages".into(),
+                attr: attr.into(),
+                system: system.into(),
+                store_path: store_path.clone(),
+                nar_hash,
+                nar_sha256,
+                nar_size: nar.len() as i64,
+            }],
+            crate::server::storage::now_millis(),
+        )
+        .await
+        .unwrap();
+    store_path
+}
+
+#[tokio::test]
+async fn a_selected_package_needs_a_build_of_the_exact_commit_and_pins_it() {
+    let (f, first, second) = project().await;
+    // A package selected on a draft whose commit has no build can't publish.
+    let body = json!({
+        "tag": "v1",
+        "revision": format!("commit_id({})", hex_of(&first)),
+        "title": "One",
+        "packages": [{ "attr": "tool", "system": "x86_64-linux" }],
+        "publish": true,
+    });
+    let (status, body) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "build_not_ready");
+
+    // A build of the exact commit is pinned, and its NAR is downloadable with the recorded hash.
+    let nar = b"a NAR of the tool output";
+    let store_path = seed_build(&f, &second, "tool", "x86_64-linux", nar).await;
+    let body = json!({
+        "tag": "v1",
+        "revision": format!("commit_id({})", hex_of(&second)),
+        "title": "One",
+        "packages": [{ "attr": "tool", "system": "x86_64-linux" }],
+        "publish": true,
+    });
+    let (status, release) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{release}");
+    let downloads = release["downloads"].as_array().unwrap();
+    assert_eq!(downloads.len(), 2, "{release}");
+    let package = downloads
+        .iter()
+        .find(|d| d["system"] == "x86_64-linux")
+        .unwrap();
+    assert_eq!(package["name"], "tool-x86_64-linux.nar");
+    assert_eq!(package["label"], "tool");
+    assert_eq!(package["storePath"], store_path);
+    assert_eq!(package["size"], nar.len());
+    assert_eq!(package["sha256"], hex::encode(sha2::Sha256::digest(nar)));
+
+    let (status, bytes) = call(&f, &f.carol, "GET", "releases/v1/tool-x86_64-linux.nar", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes.as_ref(), nar);
+
+    // A build of another commit never attaches: the release of `first` still fails, even now
+    // that `second` has a build.
+    let body = json!({
+        "tag": "v2",
+        "revision": format!("commit_id({})", hex_of(&first)),
+        "title": "Two",
+        "packages": [{ "attr": "tool", "system": "x86_64-linux" }],
+        "publish": true,
+    });
+    let (status, body) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "build_not_ready");
+}
+
+#[tokio::test]
+async fn a_draft_shows_which_selected_packages_have_a_build() {
+    let (f, _first, second) = project().await;
+    seed_build(&f, &second, "tool", "x86_64-linux", b"a NAR").await;
+    let body = json!({
+        "tag": "v1",
+        "revision": format!("commit_id({})", hex_of(&second)),
+        "title": "One",
+        "packages": [
+            { "attr": "tool", "system": "x86_64-linux" },
+            { "attr": "tool", "system": "aarch64-linux" },
+        ],
+    });
+    let (status, draft) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    let builds = draft["builds"].as_array().unwrap();
+    assert_eq!(builds.len(), 2);
+    let linux = builds
+        .iter()
+        .find(|b| b["system"] == "x86_64-linux")
+        .unwrap();
+    assert_eq!(linux["ready"], true);
+    assert_eq!(linux["size"], 5);
+    let arm = builds
+        .iter()
+        .find(|b| b["system"] == "aarch64-linux")
+        .unwrap();
+    assert_eq!(arm["ready"], false);
+}

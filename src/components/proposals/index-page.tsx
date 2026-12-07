@@ -287,7 +287,7 @@ function ProposalRow({ path, proposal, checksRequired }: { path: string; proposa
             <span aria-hidden>{proposal.next_group_mergeable ? "✓" : "·"}</span>
             {status}
           </span>
-          {(proposal.state === "open" || proposal.state === "draft") && <span className="text-muted-foreground">{checksRequired ? "Checks not configured" : "Checks not required"}</span>}
+          {(proposal.state === "open" || proposal.state === "draft") && <span className="text-muted-foreground">{checksRequired ? "Checks required" : "Checks not required"}</span>}
         </span>
       </a>
     </li>

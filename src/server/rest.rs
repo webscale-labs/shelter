@@ -119,6 +119,7 @@ use crate::server::entities::user;
 use crate::server::enums::ProposalState;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::nix_cache;
 use crate::server::proposals::evolution;
 use crate::server::proposals::merge;
 use crate::server::proposals::merge::MergeRequest;
@@ -161,6 +162,16 @@ pub fn error_response(err: ApiError) -> Response {
 
 fn json<T: Serialize>(value: &T) -> Response {
     Json(value).into_response()
+}
+
+/// A `text/plain` response, for the Nix binary cache protocol's metadata reads.
+fn plain(text: impl Into<String>) -> Response {
+    let mut response = text.into().into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
 }
 
 /// `GET /api/v1/projects/{segments…}` by `caller`, with the decoded path segments after
@@ -243,6 +254,19 @@ async fn resource(
             Ok(json(&interdiff))
         }
         [name] if name == "releases" => Ok(json(&releases::list(state, caller, &path).await?)),
+        [name] if name == "nix-cache" => Ok(plain(nix_cache::info(state, path.as_str()).await?)),
+        [name, file] if name == "nix-cache" => {
+            let hash = file.strip_suffix(".narinfo").ok_or_else(|| {
+                ApiError::not_found("narinfo_not_found", "no such NAR in this cache")
+            })?;
+            Ok(plain(nix_cache::narinfo(state, path.as_str(), hash).await?))
+        }
+        [name, dir, file] if name == "nix-cache" && dir == "nar" => {
+            let hash = file
+                .strip_suffix(".nar")
+                .ok_or_else(|| ApiError::not_found("nar_not_found", "no such NAR in this cache"))?;
+            Ok(nix_cache::nar_response(state, path.as_str(), hash).await?)
+        }
         [name, tag] if name == "releases" => {
             Ok(json(&releases::detail(state, caller, &path, tag).await?))
         }

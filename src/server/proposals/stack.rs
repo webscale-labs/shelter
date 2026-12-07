@@ -20,8 +20,9 @@
 //! - [`approvals`]: per group, the users whose latest reviews approve exactly its commits
 //!   ([`Review`]). Which of them count toward the gate (maintainers, the author excluded) is
 //!   the caller's [`GroupStatus`].
-//! - [`gates`] → [`MergeGates`] per group: role, approvals, checks (`not_configured`, never
-//!   blocking, decision D2), conflicts, verified signatures (after
+//! - [`gates`] → [`MergeGates`] per group: role, approvals, checks ([`ChecksGate`]: passed,
+//!   failed, pending, or missing for the exact candidate; enforced when required and CI exists),
+//!   conflicts, verified signatures (after
 //!   [`Stack::verify_signatures`]), next in line, and drafts above. The gate types are wire DTOs
 //!   with snake_case names.
 //!
@@ -569,16 +570,62 @@ pub struct ApprovalGate {
 pub enum ChecksStatus {
     /// The project does not require checks.
     NotRequired,
-    /// The project requires checks, but no CI system exists; this does not block (D2).
+    /// The project requires checks, but this server runs no CI; this does not block (D2).
     NotConfigured,
+    /// A run of this exact candidate passed.
+    Passed,
+    /// A run of this exact candidate failed, timed out, or could not run.
+    Failed,
+    /// A run of this candidate is queued or running.
+    Pending,
+    /// No run covers this candidate: none ran, or the one that did was built on another base.
+    Missing,
 }
 
 #[treat::schema(rename_all = "snake_case")]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChecksGate {
     pub status: ChecksStatus,
+    /// The project requires checks and this server can run them.
+    pub required: bool,
+    /// The gate lets the group through.
+    pub satisfied: bool,
 }
 
+impl ChecksGate {
+    /// Checks are not a gate of the project.
+    pub fn not_required() -> Self {
+        Self {
+            status: ChecksStatus::NotRequired,
+            required: false,
+            satisfied: true,
+        }
+    }
+
+    /// Checks are required, but a server without CI cannot enforce them (D2).
+    pub fn not_configured() -> Self {
+        Self {
+            status: ChecksStatus::NotConfigured,
+            required: false,
+            satisfied: true,
+        }
+    }
+
+    /// A gate on an exact candidate whose run is `status`.
+    pub fn of(status: ChecksStatus) -> Self {
+        Self {
+            status,
+            required: !matches!(
+                status,
+                ChecksStatus::NotRequired | ChecksStatus::NotConfigured
+            ),
+            satisfied: !matches!(
+                status,
+                ChecksStatus::Failed | ChecksStatus::Pending | ChecksStatus::Missing
+            ),
+        }
+    }
+}
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictGate {
@@ -633,30 +680,31 @@ fn meets(caller: Option<ProjectRole>, required: ProjectRole) -> bool {
 }
 
 /// The merge gates of each group of `stack` (Section 4, step 6), for a caller with the role
-/// `caller` (see [`meets`]). `statuses` lines up with `groups`, which are in merge order.
+/// `caller` (see [`meets`]). `statuses` lines up with `groups`, which are in merge order;
+/// `checks` does too, holding each group's checks gate when the project requires checks.
 pub fn gates(
     stack: &Stack,
     groups: &[Group],
     statuses: &[GroupStatus],
     settings: &MergeSettings,
     caller: Option<ProjectRole>,
+    checks: &[Option<ChecksGate>],
 ) -> Vec<MergeGates> {
     debug_assert_eq!(groups.len(), statuses.len());
     let role = RoleGate {
         required: settings.role,
         satisfied: meets(caller, settings.role),
     };
-    let checks = ChecksGate {
-        status: if settings.checks_pass {
-            ChecksStatus::NotConfigured
-        } else {
-            ChecksStatus::NotRequired
-        },
+    let fallback = if settings.checks_pass {
+        ChecksGate::not_configured()
+    } else {
+        ChecksGate::not_required()
     };
     let mut draft_above = false;
     let mut blocked_above = false;
     let mut reports = Vec::with_capacity(groups.len());
     for (index, (group, status)) in groups.iter().zip(statuses).enumerate() {
+        let checks = checks.get(index).copied().flatten().unwrap_or(fallback);
         let commits = stack.group_commits(group);
         let changes = |keep: fn(&StackCommit) -> bool| -> Vec<String> {
             commits
@@ -683,7 +731,8 @@ pub fn gates(
             satisfied: !settings.changes_signed || unverified_change_ids.is_empty(),
             unverified_change_ids,
         };
-        let ready = approvals.satisfied && conflicts.satisfied && signatures.satisfied;
+        let ready =
+            approvals.satisfied && checks.satisfied && conflicts.satisfied && signatures.satisfied;
         reports.push(MergeGates {
             mergeable: role.satisfied
                 && ready
@@ -693,7 +742,7 @@ pub fn gates(
                 && !commits.is_empty(),
             role: role.clone(),
             approvals,
-            checks: checks.clone(),
+            checks,
             conflicts,
             signatures,
             is_next: index == 0,
@@ -1058,6 +1107,7 @@ mod tests {
             &statuses,
             &settings(),
             Some(ProjectRole::Admin),
+            &[None, Some(ChecksGate::of(ChecksStatus::Passed)), None],
         );
 
         let first = &reports[0];
@@ -1123,6 +1173,7 @@ mod tests {
             &statuses,
             &settings,
             Some(ProjectRole::Contributor),
+            &[None, None],
         );
         assert!(!reports[0].role.satisfied && !reports[0].approvals.satisfied);
         assert!(!reports[0].signatures.satisfied);
@@ -1130,7 +1181,7 @@ mod tests {
         assert!(reports[1].approvals.satisfied && reports[1].signatures.satisfied);
         assert!(reports[1].blocked_above && !reports[1].mergeable);
 
-        let anonymous = gates(&stack, &groups, &statuses, &settings, None);
+        let anonymous = gates(&stack, &groups, &statuses, &settings, None, &[None, None]);
         assert!(!anonymous[1].role.satisfied);
         let maintainer = gates(
             &stack,
@@ -1138,6 +1189,7 @@ mod tests {
             &statuses[1..],
             &settings,
             Some(ProjectRole::Maintainer),
+            &[None],
         );
         assert!(maintainer[0].mergeable);
     }

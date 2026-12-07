@@ -16,6 +16,7 @@ mod conformance;
 mod crud;
 mod entities;
 mod git_http;
+mod nix_cache;
 mod projects;
 mod proposals;
 mod proposals_merge;
@@ -138,6 +139,7 @@ impl TestStore {
             db,
             work_item_search,
             ci: None,
+            nix_cache: Arc::new(crate::server::nix_cache::Cache::from_seed([9u8; 32])),
             auth,
             auth_runtime,
         };

@@ -59,8 +59,8 @@ use super::rows;
 use super::rows::{Row, db_err};
 use super::stack;
 use super::stack::{
-    CutProblem, GroupStatus, MAX_STACK_COMMITS, MergeGates, MergeSettings, Partition, Stack,
-    StackCommit,
+    ChecksGate, ChecksStatus, CutProblem, GroupStatus, MAX_STACK_COMMITS, MergeGates,
+    MergeSettings, Partition, Stack, StackCommit,
 };
 use crate::AppState;
 use crate::server::db::next_work_item_scoped_id;
@@ -1546,12 +1546,19 @@ pub(super) async fn evaluate(
                     total_approvals: approvers.len(),
                 })
                 .collect();
+            let settings = MergeSettings::of(project_row);
+            let checks = if settings.checks_pass && state.ci.is_some() {
+                checks_gates(state, &proposal.id, stack, &partition.groups).await?
+            } else {
+                Vec::new()
+            };
             gates = stack::gates(
                 stack,
                 &partition.groups,
                 &statuses,
-                &MergeSettings::of(project_row),
+                &settings,
                 role,
+                &checks,
             );
         }
     }
@@ -1564,6 +1571,49 @@ pub(super) async fn evaluate(
         approvals,
         gates,
     })
+}
+
+/// The checks gate of each unmerged group, from the recorded run of its tip commit: a passed
+/// run counts only when it was exported on the same base the merge would rebase onto, so a
+/// moved trunk or a pushed source invalidates it.
+async fn checks_gates(
+    state: &AppState,
+    proposal_id: &ProposalId,
+    stack: &Stack,
+    groups: &[stack::Group],
+) -> ApiResult<Vec<Option<ChecksGate>>> {
+    let mut gates = Vec::with_capacity(groups.len());
+    for group in groups {
+        let Some(tip) = stack.tip(group) else {
+            gates.push(Some(ChecksGate::of(ChecksStatus::Missing)));
+            continue;
+        };
+        let commit = tip.commit_id.hex();
+        let status = match crate::server::ci::recorded_run(&state.db, proposal_id.as_str(), &commit)
+            .await
+            .map_err(db_err)?
+        {
+            // A run without its recorded base (or on another base) does not cover this
+            // candidate: the trunk moved or the run predates identity.
+            Some(run) if run.base_commit_id.as_deref() == Some(stack.base().hex().as_str()) => {
+                checks_status(run.status)
+            }
+            _ => ChecksStatus::Missing,
+        };
+        gates.push(Some(ChecksGate::of(status)));
+    }
+    Ok(gates)
+}
+
+/// Maps a recorded run's [`CheckStatus`](crate::server::ci::CheckStatus) to the gate's view of
+/// it: still-running runs do not satisfy the gate.
+fn checks_status(status: crate::server::ci::CheckStatus) -> ChecksStatus {
+    use crate::server::ci::CheckStatus as Run;
+    match status {
+        Run::Passed => ChecksStatus::Passed,
+        Run::Failed | Run::Error | Run::TimedOut => ChecksStatus::Failed,
+        Run::Queued | Run::Running => ChecksStatus::Pending,
+    }
 }
 
 /// The users among `users` who maintain the project ([`can_maintain`]): only their approvals

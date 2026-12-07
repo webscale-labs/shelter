@@ -681,6 +681,7 @@ impl Run<'_> {
                             proposal_id,
                             *number,
                             &latest.head,
+                            &latest.base,
                             latest.version,
                         )
                         .await

@@ -2,14 +2,16 @@
 
 use anyhow::{Context as _, ensure};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
+use sha2::Digest as _;
 use std::time::Duration;
 use treat::extract::Extract;
 
 use super::ci::{self, CheckStatus, Runner, sql};
 use crate::AppState;
 use crate::server::auth::SignedIn;
+use crate::server::nix_cache;
 use crate::server::reads::{project_path, rpc_error};
-use crate::server::storage::ProjectPath;
+use crate::server::storage::{ProjectPath, now_millis};
 use crate::server::typeid::{ProjectId, ProposalId};
 
 pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
@@ -77,12 +79,13 @@ pub(crate) async fn queue_proposal(
     proposal: &ProposalId,
     number: i32,
     commit: &str,
+    base: &str,
     version: i32,
 ) -> Result<(), DbErr> {
     tx.execute_raw(sql(
-        "INSERT INTO sandbox_jobs (project_id, kind, job_key, proposal_id, proposal_number, commit_id)
-         VALUES (?, 'proposal', ?, ?, ?, ?) ON CONFLICT (project_id, kind, job_key) DO NOTHING",
-        [project.to_string().into(), format!("{proposal}:{version}").into(), proposal.to_string().into(), number.into(), commit.into()],
+        "INSERT INTO sandbox_jobs (project_id, kind, job_key, proposal_id, proposal_number, commit_id, before_commit)
+         VALUES (?, 'proposal', ?, ?, ?, ?, ?) ON CONFLICT (project_id, kind, job_key) DO NOTHING",
+        [project.to_string().into(), format!("{proposal}:{version}").into(), proposal.to_string().into(), number.into(), commit.into(), base.into()],
     )).await?;
     Ok(())
 }
@@ -390,8 +393,12 @@ async fn execute(
         let number = job
             .proposal_number
             .context("Missing sandbox proposal number")?;
+        let base = job
+            .before_commit
+            .as_deref()
+            .context("Missing proposal check base")?;
         ensure!(
-            ci::claim(&state.db, proposal, &job.commit_id).await?,
+            ci::claim(&state.db, proposal, &job.commit_id, base).await?,
             "Sandbox check slot is busy"
         );
         let updates = ci::live_updates(runner, job.path.clone(), number, &job.commit_id);
@@ -461,7 +468,7 @@ async fn run_flake(
                 log.push_str(&error);
                 // Checks still run if manifest evaluation fails for one output. Never guess a diff.
                 if trunk && status != CheckStatus::TimedOut {
-                    let (_, checks) = ci::check_guest(runner, &vm, &[], None).await;
+                    let (_, checks, _) = ci::check_guest(runner, &vm, &[], None).await;
                     log.push_str("\n\nChecks:\n");
                     log.push_str(&checks);
                 }
@@ -475,8 +482,20 @@ async fn run_flake(
                 "Building {} changed local derivation(s) and running flake checks.\n",
                 packages.len()
             ));
-            let (status, checks) = ci::check_guest(runner, &vm, &packages, None).await;
+            let (status, checks, _) = ci::check_guest(runner, &vm, &packages, None).await;
             log.push_str(&checks);
+            // A trunk build records the outputs it published for the exact commit, so a release
+            // of this commit can pin them as package downloads.
+            if status == CheckStatus::Passed && !packages.is_empty() {
+                let (cache_log, published) = publish_cache(state, &vm.vm, path, &packages).await;
+                log.push_str(&cache_log);
+                match record_published(state, path, &job.commit_id, &manifest, &published).await {
+                    Ok(()) => {}
+                    Err(error) => log.push_str(&format!(
+                        "\nNix binary cache: could not record the build's outputs: {error:#}"
+                    )),
+                }
+            }
             status
         } else {
             CheckStatus::Passed
@@ -493,6 +512,143 @@ async fn run_flake(
     .await;
     vm.kill().await;
     result
+}
+
+/// A store path a trunk build published: enough to pin it as a release download.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct Published {
+    store_path: String,
+    nar_hash: String,
+    nar_sha256: String,
+    nar_size: i64,
+    deriver: Option<String>,
+}
+
+/// Exports the built packages and their runtime closures from the guest and publishes them to
+/// the project's Nix binary cache. Every entry is re-validated on the host (hash, size,
+/// references), then signed; a failure is reported in the build log, never silently. Returns the
+/// log and the entries that were published.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn publish_cache(
+    state: &AppState,
+    guest: &playpen::Sandbox,
+    path: &ProjectPath,
+    packages: &[&str],
+) -> (String, Vec<Published>) {
+    use std::fmt::Write as _;
+    let mut log = String::new();
+    let bundle = match ci::export_cache(
+        guest,
+        packages,
+        nix_cache::MAX_BUNDLE_BYTES,
+        Duration::from_secs(180),
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = writeln!(log, "\nNix binary cache: export failed: {error:#}");
+            return (log, Vec::new());
+        }
+    };
+    let bundle = match nix_cache::parse_bundle(&bundle) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            let _ = writeln!(log, "\nNix binary cache: export rejected: {error:#}");
+            return (log, Vec::new());
+        }
+    };
+    let count = bundle.entries.len();
+    let project = match state.registry.get(path).await {
+        Ok(project) => project,
+        Err(error) => {
+            let _ = writeln!(log, "\nNix binary cache: {error}");
+            return (log, Vec::new());
+        }
+    };
+    let mut entries = Vec::with_capacity(count);
+    for (export, nar) in bundle.entries {
+        match nix_cache::publish(
+            &project.storage,
+            &state.nix_cache,
+            project.id,
+            &export,
+            &nar,
+        )
+        .await
+        {
+            Ok(()) => entries.push(Published {
+                store_path: export.store_path,
+                nar_hash: export.nar_hash,
+                nar_sha256: hex::encode(sha2::Sha256::digest(&nar)),
+                nar_size: export.nar_size as i64,
+                deriver: export.deriver,
+            }),
+            Err(error) => {
+                let _ = writeln!(
+                    log,
+                    "\nNix binary cache: could not publish {}: {error:#}",
+                    export.store_path
+                );
+            }
+        }
+    }
+    let _ = writeln!(
+        log,
+        "\nNix binary cache: published {} of {count} store path(s).",
+        entries.len()
+    );
+    (log, entries)
+}
+
+/// Records the outputs of `manifest`'s packages in `published` as this commit's builds, keyed by
+/// attribute and system. Only a top-level package output is recorded: its deriver is the
+/// manifest output's derivation, so runtime-closure entries (which share no such deriver) are
+/// skipped.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn record_published(
+    state: &AppState,
+    path: &ProjectPath,
+    commit: &str,
+    manifest: &Manifest,
+    published: &[Published],
+) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let project = state.registry.get(path).await?;
+    let mut builds = Vec::new();
+    for output in &manifest.outputs {
+        let (Some(system), Some(derivation)) =
+            (output.system.as_deref(), output.derivation.as_deref())
+        else {
+            continue;
+        };
+        if output.kind != "packages" {
+            continue;
+        }
+        let Some(entry) = published
+            .iter()
+            .find(|entry| entry.deriver.as_deref() == Some(derivation))
+        else {
+            continue;
+        };
+        builds.push(crate::server::storage::BuildArtifact {
+            kind: output.kind.clone(),
+            attr: output.name.clone(),
+            system: system.to_owned(),
+            store_path: entry.store_path.clone(),
+            nar_hash: entry.nar_hash.clone(),
+            nar_sha256: entry.nar_sha256.clone(),
+            nar_size: entry.nar_size,
+        });
+    }
+    if builds.is_empty() {
+        return Ok(());
+    }
+    project
+        .storage
+        .record_builds(project.id, commit, &builds, now_millis())
+        .await
+        .context("record the build's outputs")
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]

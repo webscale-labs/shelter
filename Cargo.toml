@@ -103,10 +103,15 @@ serde.workspace = true
 serde_json.workspace = true
 sha1 = "0.11"
 sha2 = "0.11"
+# Signs the Nix binary cache metadata (narinfo fingerprints) with a dedicated cache key
+# (`src/server/nix_cache.rs`); Nix verifies it with the key in its `trusted-public-keys`.
+base64 = "0.22"
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
 # Verifies the SSH signatures of commits (`gpgsig` headers, sshsig namespace `git`) and parses the
 # public keys users register (`src/server/signing.rs`). No `getrandom`: the server never makes keys.
 ssh-key = { version = "0.6.7", default-features = false, features = ["std", "ed25519", "p256", "p384", "rsa"] }
 tempfile = "3"
+tar = "0.4"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true

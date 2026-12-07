@@ -65,7 +65,7 @@ pub struct ProposalIndexData {
     pub bookmarks: Vec<ProposalBookmark>,
     /// The last few merged proposals, most recently updated first.
     pub recently_merged: Vec<ProposalSummary>,
-    /// The project requires checks to pass (no check system is configured, so this does not block).
+    /// The project requires checks to pass before merging.
     pub checks_required: bool,
 }
 

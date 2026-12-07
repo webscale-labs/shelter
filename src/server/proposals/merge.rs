@@ -99,7 +99,7 @@ use super::indexer;
 use super::rows;
 use super::rows::db_err;
 use super::service;
-use super::stack::{Group, MergeGates, MergeSettings, Stack};
+use super::stack::{ChecksStatus, Group, MergeGates, MergeSettings, Stack};
 use crate::AppState;
 use crate::server::entities::{
     issue, proposal, proposal_issue, proposal_merge_group, proposal_review, proposal_review_commit,
@@ -760,6 +760,16 @@ fn blockers(gates: &MergeGates) -> Vec<String> {
             "has {} of {} approvals by maintainers",
             gates.approvals.count, gates.approvals.required
         ));
+    }
+    if !gates.checks.satisfied {
+        reasons.push(
+            match gates.checks.status {
+                ChecksStatus::Missing => "has no passing check of this exact candidate",
+                ChecksStatus::Pending => "is waiting for its check to finish",
+                _ => "failed its check",
+            }
+            .to_owned(),
+        );
     }
     if !gates.conflicts.satisfied {
         reasons.push("has conflicted changes".to_owned());

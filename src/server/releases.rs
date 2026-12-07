@@ -60,7 +60,7 @@ use crate::server::projects::can_maintain;
 use crate::server::proposals::service::{publish_server, usernames};
 use crate::server::reads::{self, CommitSummary, project_path};
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
-use crate::server::storage::ProjectPath;
+use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath};
 use crate::server::typeid::ReleaseId;
 
 /// Most published releases a list holds, newest first.
@@ -114,6 +114,9 @@ pub struct ReleaseView {
     /// The published release before this one.
     pub previous: Option<PreviousRelease>,
     pub downloads: Vec<ReleaseDownload>,
+    /// The packages a draft selects, each with whether a build at its revision is ready; empty
+    /// for a published release (its `downloads` carry the pinned artifacts).
+    pub builds: Vec<ReleaseBuild>,
     /// The source archive is a flake (its root has a `flake.nix`), so `nix` can install from it.
     pub has_flake: bool,
 }
@@ -131,19 +134,47 @@ pub struct PreviousRelease {
     pub more: bool,
 }
 
-/// A file of a release.
+/// A file of a release: the source archive, or an archive of a Nix output built at the release's
+/// commit.
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseDownload {
-    /// What the file is, such as `Source`.
+    /// What the file is: `Source`, or the package's attribute name.
     pub label: String,
     /// The file name, the last segment of its URL.
     pub name: String,
-    /// The Nix system it is for, or `any`.
+    /// The Nix system it is for, or `any` for the source archive.
     pub system: String,
     pub size: i64,
     /// Hex.
     pub sha256: String,
+    /// For a package download, the Nix store path of the built output, so a reader can
+    /// `nix copy --from` the NAR and its dependencies from the project's cache; `None` for the
+    /// source archive.
+    pub store_path: Option<String>,
+}
+
+/// A package a draft selects, by flake output attribute and Nix system.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleasePackage {
+    /// The `packages.<system>.<attr>` attribute name.
+    pub attr: String,
+    /// The Nix system (`x86_64-linux`).
+    pub system: String,
+}
+
+/// A build available at a commit, which a draft may select: shown with whether it is ready to
+/// pin (built at this exact commit), and its facts if it is.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseBuild {
+    pub attr: String,
+    pub system: String,
+    /// A build of this exact commit exists and its NAR is in the cache.
+    pub ready: bool,
+    pub size: Option<i64>,
+    pub sha256: Option<String>,
 }
 
 /// The body of `POST releases`.
@@ -157,6 +188,9 @@ pub struct ReleaseBody {
     pub title: String,
     #[serde(default)]
     pub notes: String,
+    /// The package selection; empty publishes the source archive only.
+    #[serde(default)]
+    pub packages: Vec<ReleasePackage>,
     /// Publish now instead of saving a draft.
     #[serde(default)]
     pub publish: bool,
@@ -170,6 +204,8 @@ pub struct ReleasePatch {
     pub revision: Option<String>,
     pub title: Option<String>,
     pub notes: Option<String>,
+    /// Replaces the draft's package selection.
+    pub packages: Option<Vec<ReleasePackage>>,
     #[serde(default)]
     pub publish: bool,
 }
@@ -180,10 +216,17 @@ struct Fields {
     revision: String,
     title: String,
     notes: String,
+    packages: Vec<ReleasePackage>,
 }
 
 impl Fields {
-    fn new(tag: &str, revision: &str, title: &str, notes: &str) -> ApiResult<Self> {
+    fn new(
+        tag: &str,
+        revision: &str,
+        title: &str,
+        notes: &str,
+        packages: Vec<ReleasePackage>,
+    ) -> ApiResult<Self> {
         let tag = tag.trim();
         if !is_valid_ref_name(tag) {
             return Err(ApiError::bad_request(
@@ -208,13 +251,70 @@ impl Fields {
             "" => "trunk()",
             revision => revision,
         };
+        let packages = check_packages(packages)?;
         Ok(Self {
             tag: tag.to_owned(),
             revision: revision.to_owned(),
             title: title.to_owned(),
             notes: notes.trim_end().to_owned(),
+            packages,
         })
     }
+}
+
+/// Most packages one release may pin.
+pub const MAX_PACKAGES: usize = 64;
+
+/// Checks a package selection: distinct, well-formed `packages.<system>.<attr>` attributes.
+fn check_packages(packages: Vec<ReleasePackage>) -> ApiResult<Vec<ReleasePackage>> {
+    if packages.len() > MAX_PACKAGES {
+        return Err(ApiError::bad_request(
+            "too_many_packages",
+            format!("a release pins at most {MAX_PACKAGES} packages"),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut checked = Vec::with_capacity(packages.len());
+    for package in packages {
+        let attr = package.attr.trim();
+        let system = package.system.trim();
+        if !valid_attr(attr) || !valid_system(system) {
+            return Err(ApiError::bad_request(
+                "bad_package",
+                format!("{attr:?} of {system:?} is not a package attribute and system"),
+            ));
+        }
+        if !seen.insert((attr.to_owned(), system.to_owned())) {
+            continue;
+        }
+        checked.push(ReleasePackage {
+            attr: attr.to_owned(),
+            system: system.to_owned(),
+        });
+    }
+    checked.sort_by(|a, b| (&a.system, &a.attr).cmp(&(&b.system, &b.attr)));
+    Ok(checked)
+}
+
+/// A flake package attribute chain: non-empty `.`-separated Nix identifiers.
+fn valid_attr(attr: &str) -> bool {
+    !attr.is_empty()
+        && attr.len() <= 256
+        && attr.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_'".contains(&b))
+        })
+}
+
+/// A Nix system: `<cpu>-<os>`, such as `x86_64-linux`.
+fn valid_system(system: &str) -> bool {
+    !system.is_empty()
+        && system.len() <= 64
+        && system
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.'".contains(&b))
 }
 
 fn db_err(err: DbErr) -> ApiError {
@@ -322,7 +422,7 @@ pub async fn list(
             .all(&state.db)
             .await
             .map_err(db_err)?;
-        draft_views(state, rows).await?
+        draft_views(state, path, rows).await?
     } else {
         Vec::new()
     };
@@ -364,7 +464,7 @@ async fn view(
             return Err(not_found(&found.tag));
         }
         let tag = found.tag.clone();
-        return draft_views(state, vec![found])
+        return draft_views(state, path, vec![found])
             .await?
             .pop()
             .ok_or_else(|| not_found(&tag));
@@ -429,16 +529,22 @@ async fn published_views(
             }
             _ => None,
         };
-        let downloads = match (&row.archive_sha256, row.archive_size) {
+        let mut downloads = match (&row.archive_sha256, row.archive_size) {
             (Some(sha256), Some(size)) => vec![ReleaseDownload {
                 label: "Source".to_owned(),
                 name: archive_name(&path, &row.tag),
                 system: "any".to_owned(),
                 size,
                 sha256: sha256.clone(),
+                store_path: None,
             }],
             _ => Vec::new(),
         };
+        downloads.extend(
+            artifacts_of(row)
+                .into_iter()
+                .map(|artifact| artifact.download(&row.tag)),
+        );
         views.push(ReleaseView {
             commit: info.as_ref().map(CommitSummary::from),
             signer,
@@ -450,9 +556,63 @@ async fn published_views(
     Ok(views)
 }
 
-async fn draft_views(state: &AppState, rows: Vec<release::Model>) -> ApiResult<Vec<ReleaseView>> {
+/// The views of drafts: their selection, each package with whether a build at the draft's
+/// revision is ready, resolved for a maintainer. A draft whose revision names no commit (or which
+/// can't be evaluated) lists its selection as not ready.
+async fn draft_views(
+    state: &AppState,
+    path: &ProjectPath,
+    rows: Vec<release::Model>,
+) -> ApiResult<Vec<ReleaseView>> {
     let names = usernames(state, rows.iter().filter_map(|row| row.author_id.clone())).await?;
-    Ok(rows.iter().map(|row| base_view(row, &names)).collect())
+    let snapshot = state.registry.snapshot(path, None).await.ok();
+    let project = state.registry.get(path).await.ok();
+    let mut views = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut view = base_view(row, &names);
+        let selection = parse_packages(row);
+        if !selection.is_empty() {
+            view.builds = draft_builds(snapshot.as_ref(), project.as_ref(), row, &selection).await;
+        }
+        views.push(view);
+    }
+    Ok(views)
+}
+
+/// The draft's packages, each with whether the build at its revision's commit is ready.
+async fn draft_builds(
+    snapshot: Option<&Snapshot>,
+    project: Option<&std::sync::Arc<crate::server::project::Project>>,
+    row: &release::Model,
+    selection: &[ReleasePackage],
+) -> Vec<ReleaseBuild> {
+    let commit = match snapshot {
+        Some(snapshot) => snapshot.resolve(&row.revision).await.ok(),
+        None => None,
+    };
+    let builds = match (&commit, project) {
+        (Some(commit), Some(project)) => project
+            .storage
+            .read_builds(project.id, &commit.hex())
+            .await
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    selection
+        .iter()
+        .map(|package| {
+            let found = builds
+                .iter()
+                .find(|build| build.attr == package.attr && build.system == package.system);
+            ReleaseBuild {
+                attr: package.attr.clone(),
+                system: package.system.clone(),
+                ready: found.is_some(),
+                size: found.map(|build| build.nar_size),
+                sha256: found.map(|build| build.nar_hash.clone()),
+            }
+        })
+        .collect()
 }
 
 /// The view of `row` without anything from the repository.
@@ -475,8 +635,125 @@ fn base_view(
         signer: None,
         previous: None,
         downloads: Vec::new(),
+        builds: Vec::new(),
         has_flake: row.has_flake,
     }
+}
+
+/// A package download pinned in a release manifest: the build at the release's exact commit.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PinnedArtifact {
+    attr: String,
+    system: String,
+    store_path: String,
+    /// Nix base32 hash of the NAR: the cache's name for it.
+    nar_hash: String,
+    /// Hex SHA-256 of the NAR bytes: the download's checksum.
+    nar_sha256: String,
+    size: i64,
+}
+
+impl PinnedArtifact {
+    /// The download row of this artifact: bytes are the NAR of the output, named
+    /// `<attr>-<system>.nar` (sanitized to a safe file name).
+    fn download(&self, tag: &str) -> ReleaseDownload {
+        let _ = tag;
+        ReleaseDownload {
+            label: self.attr.clone(),
+            name: format!("{}.nar", artifact_file(&self.attr, &self.system)),
+            system: self.system.clone(),
+            size: self.size,
+            sha256: self.nar_sha256.clone(),
+            store_path: Some(self.store_path.clone()),
+        }
+    }
+}
+
+/// The file name (without extension) of a package download: `<attr>-<system>`, with anything
+/// outside `[A-Za-z0-9._-]` replaced by `_` so it is a safe `Content-Disposition` file name.
+fn artifact_file(attr: &str, system: &str) -> String {
+    let clean = |text: &str| -> String {
+        text.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    format!("{}-{}", clean(attr), clean(system))
+}
+
+/// The package selection stored in a draft's `packages` JSON.
+fn parse_packages(row: &release::Model) -> Vec<ReleasePackage> {
+    row.packages
+        .as_ref()
+        .and_then(|json| serde_json::from_value::<Vec<ReleasePackage>>(json.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// The pinned artifacts stored in a published release's `artifacts` JSON.
+fn artifacts_of(row: &release::Model) -> Vec<PinnedArtifact> {
+    row.artifacts
+        .as_ref()
+        .and_then(|json| serde_json::from_value::<Vec<PinnedArtifact>>(json.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// The `packages` JSON of a selection; empty selection gives `[]`.
+fn json_packages(packages: &[ReleasePackage]) -> sea_orm::entity::prelude::Json {
+    serde_json::to_value(packages).unwrap_or_else(|_| serde_json::Value::Array(Vec::new()))
+}
+
+/// The `artifacts` JSON of a pinned manifest.
+fn json_artifacts(artifacts: &[PinnedArtifact]) -> sea_orm::entity::prelude::Json {
+    serde_json::to_value(artifacts).unwrap_or_else(|_| serde_json::Value::Array(Vec::new()))
+}
+
+/// Pins `selection` to builds recorded for the exact `commit`: each selected package must have a
+/// build at this commit whose NAR is in the cache, else publishing is a `409 build_not_ready`
+/// naming it. A system the server never built therefore can't be attached.
+async fn pin_artifacts(
+    storage: &crate::server::storage::Storage,
+    project: StorageProjectId,
+    commit: &CommitId,
+    selection: &[ReleasePackage],
+) -> ApiResult<Vec<PinnedArtifact>> {
+    if selection.is_empty() {
+        return Ok(Vec::new());
+    }
+    let builds = storage.read_builds(project, &commit.hex()).await?;
+    let mut pinned = Vec::with_capacity(selection.len());
+    let mut missing = Vec::new();
+    for package in selection {
+        match builds
+            .iter()
+            .find(|build| build.attr == package.attr && build.system == package.system)
+        {
+            Some(build) => pinned.push(PinnedArtifact {
+                attr: build.attr.clone(),
+                system: build.system.clone(),
+                store_path: build.store_path.clone(),
+                nar_hash: build.nar_hash.clone(),
+                nar_sha256: build.nar_sha256.clone(),
+                size: build.nar_size,
+            }),
+            None => missing.push(format!("{}.{}", package.system, package.attr)),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(ApiError::conflict(
+            "build_not_ready",
+            format!(
+                "no build of this commit for {}; run CI on the release's commit first, or remove \
+                 them from the selection",
+                missing.join(", ")
+            ),
+        ));
+    }
+    Ok(pinned)
 }
 
 /// Creates release `body.tag` as a draft, or publishes it with `body.publish`.
@@ -487,7 +764,13 @@ pub async fn create(
     body: ReleaseBody,
 ) -> ApiResult<ReleaseView> {
     let row = maintained(state, caller, path).await?;
-    let fields = Fields::new(&body.tag, &body.revision, &body.title, &body.notes)?;
+    let fields = Fields::new(
+        &body.tag,
+        &body.revision,
+        &body.title,
+        &body.notes,
+        body.packages,
+    )?;
     save(state, caller, path, &row, None, fields, body.publish).await
 }
 
@@ -503,11 +786,13 @@ pub async fn update(
     let draft = find(state, &row, tag)
         .await?
         .ok_or_else(|| not_found(tag))?;
+    let packages = patch.packages.unwrap_or_else(|| parse_packages(&draft));
     let fields = Fields::new(
         patch.tag.as_deref().unwrap_or(&draft.tag),
         patch.revision.as_deref().unwrap_or(&draft.revision),
         patch.title.as_deref().unwrap_or(&draft.title),
         patch.notes.as_deref().unwrap_or(&draft.notes),
+        packages,
     )?;
     save(
         state,
@@ -590,6 +875,8 @@ async fn save(
             change_id: Set(None),
             archive_sha256: Set(None),
             archive_size: Set(None),
+            packages: Set(None),
+            artifacts: Set(None),
             has_flake: Set(false),
             created_at: Set(now),
             published_at: Set(None),
@@ -600,6 +887,7 @@ async fn save(
     model.title = Set(fields.title.clone());
     model.notes = Set(fields.notes.clone());
     model.revision = Set(fields.revision.clone());
+    model.packages = Set(Some(json_packages(&fields.packages)));
     model.author_id = Set(Some(caller.id.clone()));
     model.updated_at = Set(now);
     if publish {
@@ -609,6 +897,7 @@ async fn save(
         model.change_id = Set(Some(published.change.reverse_hex()));
         model.archive_sha256 = Set(Some(published.archive_sha256));
         model.archive_size = Set(Some(published.archive_size));
+        model.artifacts = Set(Some(json_artifacts(&published.artifacts)));
         model.has_flake = Set(published.has_flake);
         model.published_at = Set(Some(now));
     }
@@ -629,6 +918,7 @@ struct Published {
     change: jj_lib::backend::ChangeId,
     archive_sha256: String,
     archive_size: i64,
+    artifacts: Vec<PinnedArtifact>,
     has_flake: bool,
 }
 
@@ -675,6 +965,9 @@ async fn publish_tag(
     let prefix = name.strip_suffix(".tar.gz").unwrap_or(&name);
     let archive = snapshot.archive(&commit, prefix).await?;
     let project = snapshot.project().clone();
+    // Only builds recorded for this exact commit may attach; a selection without one blocks
+    // publishing rather than silently becoming a source-only release.
+    let artifacts = pin_artifacts(&project.storage, project.id, &commit, &fields.packages).await?;
     let archive_sha256 = project
         .storage
         .put_archive(project.id, &archive.bytes)
@@ -700,6 +993,7 @@ async fn publish_tag(
         change: info.change_id,
         archive_sha256,
         archive_size: int(archive.bytes.len()),
+        artifacts,
         has_flake: archive.has_flake,
     })
 }
@@ -716,25 +1010,42 @@ pub async fn download(
         .await?
         .filter(|found| found.state == ReleaseState::Published)
         .ok_or_else(|| not_found(tag))?;
-    let name = archive_name(path, tag);
-    let missing = || ApiError::not_found("not_found", format!("release {tag} has no file {file}"));
-    let sha256 = found
-        .archive_sha256
-        .as_deref()
-        .filter(|_| file == name)
-        .ok_or_else(missing)?;
     let project = state.registry.get(path).await?;
-    let bytes = project
-        .storage
-        .read_archive(project.id, sha256)
-        .await?
-        .ok_or_else(missing)?;
-    let mut response = bytes.into_body().into_response();
+    let source = archive_name(path, tag);
+    let missing = || ApiError::not_found("not_found", format!("release {tag} has no file {file}"));
+    // The source archive, or a pinned package artifact (its NAR bytes).
+    let (mut response, content_type, etag, size) = if file == source {
+        let sha256 = found.archive_sha256.as_deref().ok_or_else(missing)?;
+        let bytes = project
+            .storage
+            .read_archive(project.id, sha256)
+            .await?
+            .ok_or_else(missing)?;
+        (
+            bytes.into_body().into_response(),
+            "application/gzip",
+            sha256.to_owned(),
+            found.archive_size,
+        )
+    } else {
+        let artifact = artifacts_of(&found)
+            .into_iter()
+            .find(|artifact| artifact.download(tag).name == file)
+            .ok_or_else(missing)?;
+        let bytes = project
+            .storage
+            .read_nar(project.id, &artifact.nar_hash, None)
+            .await?
+            .ok_or_else(missing)?;
+        (
+            bytes.into_body().into_response(),
+            "application/x-nix-nar",
+            artifact.nar_sha256,
+            Some(artifact.size),
+        )
+    };
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/gzip"),
-    );
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -743,19 +1054,19 @@ pub async fn download(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, max-age=31536000, immutable"),
     );
-    if let Some(size) = found.archive_size
+    if let Some(size) = size
         && let Ok(value) = HeaderValue::from_str(&size.to_string())
     {
         headers.insert(header::CONTENT_LENGTH, value);
     }
     let disposition = format!(
         "attachment; filename=\"{}\"",
-        name.replace(['"', '\\'], "_")
+        file.replace(['"', '\\'], "_")
     );
     if let Ok(value) = HeaderValue::from_str(&disposition) {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
-    if let Ok(value) = HeaderValue::from_str(&format!("\"{sha256}\"")) {
+    if let Ok(value) = HeaderValue::from_str(&format!("\"{etag}\"")) {
         headers.insert(header::ETAG, value);
     }
     Ok(response)
@@ -860,6 +1171,52 @@ pub async fn project_release(
     .map_err(rpc_error)
 }
 
+/// The packages a trunk build of `revision`'s commit recorded, ready to pin: the choices a
+/// release form offers. Empty when the revision names no commit or has no build.
+#[treat::rpc(browser)]
+pub async fn release_builds(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    revision: String,
+) -> treat::Result<Vec<ReleaseBuild>> {
+    async {
+        let path = project_path(&path)?;
+        let row = project_row(state, &path).await?;
+        if !can_maintain(&state.db, &row.id, signed_in.0.0.user())
+            .await
+            .map_err(db_err)?
+        {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                format!("only maintainers of {path} write its releases"),
+            ));
+        }
+        let project = state.registry.get(&path).await?;
+        let snapshot = state.registry.snapshot(&path, None).await?;
+        let Ok(commit) = snapshot.resolve(&revision).await else {
+            return Ok(Vec::new());
+        };
+        let builds = project
+            .storage
+            .read_builds(project.id, &commit.hex())
+            .await?;
+        Ok(builds
+            .into_iter()
+            .map(|build| ReleaseBuild {
+                attr: build.attr,
+                system: build.system,
+                ready: true,
+                size: Some(build.nar_size),
+                sha256: Some(build.nar_hash),
+            })
+            .collect())
+    }
+    .await
+    .map_err(rpc_error)
+}
+
 /// Saves a release of the project at `path`: the draft `draft` (its tag) or a new one, as a draft
 /// or, with `publish`, published.
 #[treat::rpc(browser)]
@@ -872,6 +1229,7 @@ pub async fn save_release(
     revision: String,
     title: String,
     notes: String,
+    packages: Vec<ReleasePackage>,
     publish: bool,
 ) -> treat::Result<ReleaseView> {
     let caller = signed_in.0.0.user();
@@ -884,6 +1242,7 @@ pub async fn save_release(
                     revision: Some(revision),
                     title: Some(title),
                     notes: Some(notes),
+                    packages: Some(packages),
                     publish,
                 };
                 update(state, caller, &path, &draft, patch).await
@@ -894,6 +1253,7 @@ pub async fn save_release(
                     revision,
                     title,
                     notes,
+                    packages,
                     publish,
                 };
                 create(state, caller, &path, body).await

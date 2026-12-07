@@ -12,6 +12,7 @@ This directory documents Shelter's SeaORM database architecture, entity relation
 - [file-icons.md](file-icons.md) — The Catppuccin icons of directory listings: how `FileIcon` picks one, `scripts/catppuccin-icons.mjs` and its pinned commit, the inlining safety rules, and the `--file-icon-*` tokens.
 - [proposals.md](proposals.md) — Jujutsu-native Proposals: named and anonymous source refs, merge groups, CLI, schema, server merge pipeline, the project Proposals pages, and [sandbox checks](proposals.md#running-sandbox-checks).
 - [releases.md](releases.md) — Releases: drafts, publishing (resolve, tag check, source archive, server tag operation with a pin), the `releases` table and `shelter_archives`, RPCs and REST, the Releases pages, and what the design shows that needs CI (package builds, signed downloads, checks).
+- [nix-cache.md](nix-cache.md) — The project-scoped signed Nix binary cache: `nix-cache-info`, `.narinfo`, and NAR reads under the REST path, the `shelter-cache` ed25519 key, and how a passing trunk CI job exports and publishes its outputs and their runtime closure.
 - [visual-checks.md](visual-checks.md) — The required way to look at signed-in pages: a debug build (`npm run build -- --profile dev`) on a copy of `shelter-data`, a local mock GitHub through `SHELTER_DEV_GITHUB_URL` (debug builds only), omp's managed Chromium on `localhost`, and cleanup.
 
 ## Database & Treat Sync Workflow

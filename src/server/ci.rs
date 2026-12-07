@@ -109,7 +109,26 @@ struct LiveCheck {
     updates: tokio::sync::watch::Receiver<Arc<CheckRun>>,
 }
 
+// Runs recorded before candidate identity and structured reports existed stay advisory:
+// their base_commit_id is null, so the checks gate treats them as not covering the candidate.
+async fn add_missing_columns(db: &DatabaseConnection) -> Result<(), DbErr> {
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "ALTER TABLE proposal_ci_runs ADD COLUMN base_commit_id TEXT",
+    ))
+    .await
+    .ok();
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "ALTER TABLE proposal_ci_runs ADD COLUMN report TEXT",
+    ))
+    .await
+    .ok();
+    Ok(())
+}
+
 pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
+    add_missing_columns(db).await?;
     db.execute_raw(Statement::from_string(DbBackend::Sqlite,
         "CREATE TABLE IF NOT EXISTS proposal_ci_runs (
              proposal_id TEXT NOT NULL REFERENCES proposals (id) ON DELETE CASCADE,
@@ -117,6 +136,8 @@ pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              status TEXT NOT NULL CHECK (status IN ('running', 'passed', 'failed', 'timed_out', 'error')),
              log TEXT NOT NULL DEFAULT '',
              elapsed_ms INTEGER,
+             base_commit_id TEXT,
+             report TEXT,
              PRIMARY KEY (proposal_id, commit_id)
          ) WITHOUT ROWID",
     )).await?;
@@ -152,12 +173,41 @@ pub enum CheckStatus {
     Error,
 }
 
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckResultStatus {
+    Passed,
+    Failed,
+    Skipped,
+    Error,
+}
+
+/// One unit a check reported from its `report.json`.
 #[treat::schema]
-#[derive(Clone, FromQueryResult)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckResult {
+    /// The flake check that reported it.
+    pub check: String,
+    pub name: String,
+    pub status: CheckResultStatus,
+    pub duration_ms: Option<i64>,
+    pub message: Option<String>,
+}
+
+/// The structured results of a run, aggregated from each check's `report.json`.
+#[treat::schema]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckReport {
+    pub results: Vec<CheckResult>,
+}
+
+#[treat::schema]
+#[derive(Clone)]
 pub struct CheckRun {
     pub status: CheckStatus,
     pub log: String,
     pub elapsed_ms: Option<i32>,
+    pub report: Option<CheckReport>,
 }
 
 impl CheckRun {
@@ -166,12 +216,67 @@ impl CheckRun {
             status: CheckStatus::Running,
             log,
             elapsed_ms: None,
+            report: None,
         }
     }
 
     fn pending(&self) -> bool {
         matches!(self.status, CheckStatus::Queued | CheckStatus::Running)
     }
+}
+
+/// A run as stored, before its report JSON is decoded.
+#[derive(Clone, FromQueryResult)]
+struct StoredRun {
+    status: CheckStatus,
+    log: String,
+    elapsed_ms: Option<i32>,
+    report: Option<String>,
+}
+
+impl From<StoredRun> for CheckRun {
+    fn from(run: StoredRun) -> Self {
+        Self {
+            status: run.status,
+            log: run.log,
+            elapsed_ms: run.elapsed_ms,
+            report: run
+                .report
+                .and_then(|json| parse_report(json.as_bytes()).ok()),
+        }
+    }
+}
+
+/// A run of one candidate: the trunk base it was exported on, and its status.
+#[derive(Clone, FromQueryResult)]
+pub(crate) struct RecordedRun {
+    pub base_commit_id: Option<String>,
+    pub status: CheckStatus,
+}
+
+pub(super) const MAX_REPORT_BYTES: usize = 64 << 10;
+const MAX_RESULTS: usize = 256;
+
+/// Validates a guest-collected report. Malformed bounds fail the run, never pass it.
+fn parse_report(bytes: &[u8]) -> anyhow::Result<CheckReport> {
+    ensure!(bytes.len() <= MAX_REPORT_BYTES, "check report is too large");
+    let mut report: CheckReport = serde_json::from_slice(bytes)
+        .map_err(|error| anyhow::anyhow!("invalid check report: {error}"))?;
+    ensure!(
+        report.results.len() <= MAX_RESULTS,
+        "check report has more than {MAX_RESULTS} results"
+    );
+    for result in &mut report.results {
+        ensure!(
+            result.check.len() <= 256 && result.name.len() <= 256,
+            "check report has an overlong name"
+        );
+        if let Some(message) = result.message.as_mut() {
+            ensure!(message.len() <= 4096, "check report message is too long");
+        }
+        result.duration_ms = result.duration_ms.map(|ms| ms.clamp(0, 86_400_000));
+    }
+    Ok(report)
 }
 
 #[treat::schema]
@@ -208,26 +313,42 @@ async fn read_run(
     number: i64,
     commit: &str,
 ) -> Result<Option<CheckRun>, DbErr> {
-    CheckRun::find_by_statement(sql(
+    StoredRun::find_by_statement(sql(
         "WITH target AS (
              SELECT p.id FROM proposals p JOIN work_items w ON w.id = p.work_item_id
              JOIN projects j ON j.id = w.project_id WHERE j.path = ?1 AND w.scoped_id = ?2
          )
-         SELECT c.status, c.log, c.elapsed_ms FROM proposal_ci_runs c
+         SELECT c.status, c.log, c.elapsed_ms, c.report FROM proposal_ci_runs c
          JOIN target t ON t.id = c.proposal_id WHERE c.commit_id = ?3 AND c.status = 'running'
          UNION ALL
-         SELECT 'queued', '', NULL FROM sandbox_jobs s JOIN target t ON t.id = s.proposal_id
+         SELECT 'queued', '', NULL, NULL FROM sandbox_jobs s JOIN target t ON t.id = s.proposal_id
          WHERE s.commit_id = ?3 AND s.status IN ('queued', 'running') AND ?4
          UNION ALL
-         SELECT c.status, c.log, c.elapsed_ms FROM proposal_ci_runs c
+         SELECT c.status, c.log, c.elapsed_ms, c.report FROM proposal_ci_runs c
          JOIN target t ON t.id = c.proposal_id WHERE c.commit_id = ?3
          UNION ALL
-         SELECT s.status, coalesce(s.log, ''), NULL FROM sandbox_jobs s JOIN target t ON t.id = s.proposal_id
+         SELECT s.status, coalesce(s.log, ''), NULL, NULL FROM sandbox_jobs s JOIN target t ON t.id = s.proposal_id
          WHERE s.commit_id = ?3 AND s.status = 'error'
          LIMIT 1",
         [path.into(), number.into(), commit.into(), state.ci.is_some().into()],
     ))
     .one(&state.db)
+    .await
+    .map(|row| row.map(CheckRun::from))
+}
+
+/// The recorded run of `proposal`'s commit `commit`, for the checks gate.
+pub(crate) async fn recorded_run(
+    db: &DatabaseConnection,
+    proposal: &str,
+    commit: &str,
+) -> Result<Option<RecordedRun>, DbErr> {
+    RecordedRun::find_by_statement(sql(
+        "SELECT base_commit_id, status FROM proposal_ci_runs
+         WHERE proposal_id = ? AND commit_id = ? AND status != 'running'",
+        [proposal.into(), commit.into()],
+    ))
+    .one(db)
     .await
 }
 
@@ -334,12 +455,16 @@ pub async fn run_proposal_check(
         .with_status(FailureStatus::CONFLICT)
         .into());
     }
+    let base = detail.proposal.base_commit_id.clone().ok_or_else(|| {
+        treat::Error::public("The proposal's target bookmark is unavailable")
+            .with_status(FailureStatus::CONFLICT)
+    })?;
     let permit = runner
         .slot
         .clone()
         .try_acquire_owned()
         .map_err(|_| busy())?;
-    if !claim(&state.db, &detail.proposal.id, &form.commit)
+    if !claim(&state.db, &detail.proposal.id, &form.commit, &base)
         .await
         .map_err(treat::Error::from)?
     {
@@ -387,12 +512,13 @@ pub(super) async fn claim(
     db: &DatabaseConnection,
     proposal: &str,
     commit: &str,
+    base: &str,
 ) -> Result<bool, DbErr> {
     let result = db.execute_raw(sql(
-        "INSERT INTO proposal_ci_runs (proposal_id, commit_id, status)
-         SELECT ?, ?, 'running' WHERE NOT EXISTS (SELECT 1 FROM proposal_ci_runs WHERE status = 'running')
-         ON CONFLICT (proposal_id, commit_id) DO UPDATE SET status = 'running', log = '', elapsed_ms = NULL",
-        [proposal.into(), commit.into()],
+        "INSERT INTO proposal_ci_runs (proposal_id, commit_id, base_commit_id, status)
+         SELECT ?, ?, ?, 'running' WHERE NOT EXISTS (SELECT 1 FROM proposal_ci_runs WHERE status = 'running')
+         ON CONFLICT (proposal_id, commit_id) DO UPDATE SET status = 'running', log = '', elapsed_ms = NULL, base_commit_id = ?",
+        [proposal.into(), commit.into(), base.into(), base.into()],
     )).await?;
     Ok(result.rows_affected() == 1)
 }
@@ -406,23 +532,38 @@ pub(super) async fn run(
     updates: RunUpdates,
 ) -> CheckStatus {
     let start = Instant::now();
-    let (status, log) = match run_isolated(&state, &runner, &path, &commit, &updates).await {
+    let (status, log, report) = match run_isolated(&state, &runner, &path, &commit, &updates).await
+    {
         Ok(outcome) => outcome,
         Err(error) => {
             tracing::warn!(%path, %proposal, %commit, error = %format!("{error:#}"), "sandbox CI could not run");
-            (CheckStatus::Error, error.to_string())
+            (CheckStatus::Error, error.to_string(), None)
         }
     };
     let elapsed = i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX);
+    let encoded = report
+        .as_ref()
+        .and_then(|report| match serde_json::to_string(report) {
+            Ok(json) if json.len() <= MAX_REPORT_BYTES => Some(json),
+            Ok(_) => {
+                tracing::error!("sandbox check report exceeds {MAX_REPORT_BYTES} bytes");
+                None
+            }
+            Err(error) => {
+                tracing::error!(%error, "failed to encode sandbox check report");
+                None
+            }
+        });
     if let Err(error) = state
         .db
         .execute_raw(sql(
-            "UPDATE proposal_ci_runs SET status = ?, log = ?, elapsed_ms = ?
+            "UPDATE proposal_ci_runs SET status = ?, log = ?, elapsed_ms = ?, report = ?
          WHERE proposal_id = ? AND commit_id = ? AND status = 'running'",
             [
                 sea_orm::ActiveEnum::to_value(&status).into(),
                 log.as_str().into(),
                 elapsed.into(),
+                encoded.into(),
                 proposal.into(),
                 commit.into(),
             ],
@@ -435,10 +576,14 @@ pub(super) async fn run(
         status,
         log,
         elapsed_ms: Some(elapsed),
+        report,
     }));
     *runner.live.lock() = None;
     status
 }
+
+/// Where `shelter-ci-check` leaves its aggregated `report.json` inside the guest.
+const REPORT_PATH: &str = "/tmp/shelter-ci-report.json";
 
 async fn run_isolated(
     state: &AppState,
@@ -446,7 +591,7 @@ async fn run_isolated(
     path: &ProjectPath,
     commit: &str,
     updates: &RunUpdates,
-) -> anyhow::Result<(CheckStatus, String)> {
+) -> anyhow::Result<(CheckStatus, String, Option<CheckReport>)> {
     let source = export_source(state, path, commit).await?;
     updates.send_replace(Arc::new(CheckRun::running(
         "Preparing locked dependencies…".into(),
@@ -585,7 +730,7 @@ async fn run_guest(
     runner: &Runner,
     source: &Path,
     updates: &RunUpdates,
-) -> anyhow::Result<(CheckStatus, String)> {
+) -> anyhow::Result<(CheckStatus, String, Option<CheckReport>)> {
     let vm = start_guest(runner, source).await?;
     let result = check_guest(runner, &vm, &[], Some(updates)).await;
     vm.kill().await;
@@ -598,7 +743,7 @@ pub(super) async fn check_guest(
     guest: &PreparedGuest,
     packages: &[&str],
     updates: Option<&RunUpdates>,
-) -> (CheckStatus, String) {
+) -> (CheckStatus, String, Option<CheckReport>) {
     let mut tail = VecDeque::new();
     let mut truncated = false;
     if let Some(updates) = updates {
@@ -668,7 +813,80 @@ pub(super) async fn check_guest(
             log.ceil_char_boundary(log.len().saturating_sub(MAX_LOG_BYTES - preparation.len()));
         log.replace_range(..cut, &preparation);
     }
-    (status, log)
+    let report = match guest
+        .vm
+        .guest()
+        .read_file_limited(REPORT_PATH, MAX_REPORT_BYTES)
+        .await
+    {
+        Ok(bytes) => match parse_report(&bytes) {
+            Ok(report) => Some(report),
+            Err(error) => {
+                use std::fmt::Write as _;
+                let _ = writeln!(log, "\nShelter CI: ignoring check report: {error}");
+                None
+            }
+        },
+        Err(error) => {
+            // A passing run that opted out is fine; log that no report was collected.
+            if status == CheckStatus::Passed {
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    log,
+                    "\nShelter CI: no structured report at {REPORT_PATH}: {error}"
+                );
+            }
+            None
+        }
+    };
+    (status, log, report)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(super) async fn export_cache(
+    guest: &playpen::Sandbox,
+    outputs: &[&str],
+    max: u64,
+    timeout: Duration,
+) -> anyhow::Result<Vec<u8>> {
+    use anyhow::ensure;
+    let argv = std::iter::once("/bin/shelter-ci-export-cache").chain(outputs.iter().copied());
+    let mut out = Vec::new();
+    let mut tail = VecDeque::new();
+    let mut truncated = false;
+    let result = tokio::time::timeout(timeout, async {
+        let mut process = guest.exec(argv, playpen::ExecOptions::default()).await?;
+        while let Some(event) = process.next().await? {
+            match event {
+                playpen::Output::Stdout(bytes) => {
+                    ensure!(
+                        out.len() as u64 + bytes.len() as u64 <= max,
+                        "the cache export exceeds the byte limit"
+                    );
+                    out.extend_from_slice(&bytes);
+                }
+                playpen::Output::Stderr(bytes) => append_log(&mut tail, &mut truncated, &bytes),
+            }
+        }
+        ensure!(
+            process.status().is_some_and(|status| status.success()),
+            "the cache export did not succeed"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("the cache export timed out");
+    match result.and_then(|result| result) {
+        Ok(()) => Ok(out),
+        Err(error) => {
+            let detail = render_log(&mut tail, truncated);
+            if detail.is_empty() {
+                Err(error)
+            } else {
+                Err(anyhow::anyhow!("{error:#}\n{detail}"))
+            }
+        }
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -690,7 +908,11 @@ pub(super) fn render_log(tail: &mut VecDeque<u8>, truncated: bool) -> String {
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-async fn run_guest(_: &Runner, _: &Path, _: &RunUpdates) -> anyhow::Result<(CheckStatus, String)> {
+async fn run_guest(
+    _: &Runner,
+    _: &Path,
+    _: &RunUpdates,
+) -> anyhow::Result<(CheckStatus, String, Option<CheckReport>)> {
     bail!("Sandbox CI requires x86_64 Linux")
 }
 
@@ -705,8 +927,8 @@ mod tests {
             .await.unwrap();
         sync_schema(&db).await.unwrap();
         let (first, second) = tokio::join!(
-            claim(&db, "proposal", "first"),
-            claim(&db, "proposal", "second")
+            claim(&db, "proposal", "first", "base"),
+            claim(&db, "proposal", "second", "base")
         );
         let (claimed, waiting) = match (first.unwrap(), second.unwrap()) {
             (true, false) => ("first", "second"),
@@ -714,11 +936,11 @@ mod tests {
             results => panic!("expected exactly one active run, got {results:?}"),
         };
         mark_interrupted(&db).await.unwrap();
-        assert!(claim(&db, "proposal", waiting).await.unwrap());
-        let previous = CheckRun::find_by_statement(sql(
-            "SELECT status, log, elapsed_ms FROM proposal_ci_runs WHERE proposal_id = ? AND commit_id = ?",
+        assert!(claim(&db, "proposal", waiting, "base").await.unwrap());
+        let previous: CheckRun = StoredRun::find_by_statement(sql(
+            "SELECT status, log, elapsed_ms, report FROM proposal_ci_runs WHERE proposal_id = ? AND commit_id = ?",
             ["proposal".into(), claimed.into()],
-        )).one(&db).await.unwrap().unwrap();
+        )).one(&db).await.unwrap().unwrap().into();
         assert_eq!(previous.status, CheckStatus::Error);
         assert!(previous.log.contains("server stopped"));
     }

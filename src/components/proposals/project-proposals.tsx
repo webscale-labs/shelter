@@ -301,7 +301,7 @@ function MergeStatus({ detail, path, next }: { detail: ProposalDetail; path: str
       <h2 className="font-semibold">{item.state === "closed" ? "Proposal closed" : item.state === "draft" ? "Draft proposal" : gates?.mergeable ? "Ready to merge" : "Merge status"}{grouped && groupNumber && ` · Group ${groupNumber}`}</h2>
       {gates ? <>
         <ul className="grid gap-1.5 text-caption">
-          <li><span className="text-muted-foreground">–</span> {gates.checks.status === "not_required" ? "Checks not required" : "Checks not configured"}</li>
+          <Gate pass={gates.checks.satisfied}>{checkGateLabel(gates.checks)}</Gate>
           <Gate pass={gates.approvals.satisfied}>{gates.approvals.count}/{gates.approvals.required} required approvals{next.approved_by.length > 0 && ` · ${next.approved_by.join(", ")}`}</Gate>
           <Gate pass={gates.conflicts.conflicted_change_ids.length === 0}>{gates.conflicts.conflicted_change_ids.length ? `${gates.conflicts.conflicted_change_ids.length} conflicted ${gates.conflicts.conflicted_change_ids.length === 1 ? "change" : "changes"}${gates.conflicts.enforced ? " (merge blocked)" : " (allowed by policy)"}` : "No conflicts in the stack"}</Gate>
           <Gate pass={gates.signatures.unverified_change_ids.length === 0}>{gates.signatures.unverified_change_ids.length ? `${gates.signatures.unverified_change_ids.length} ${gates.signatures.unverified_change_ids.length === 1 ? "change" : "changes"} without a verified signature${gates.signatures.required ? " (signatures required)" : " (signatures optional)"}` : "All changes have verified signatures"}</Gate>
@@ -312,6 +312,29 @@ function MergeStatus({ detail, path, next }: { detail: ProposalDetail; path: str
       </> : <p className={caption}>{item.state === "closed" ? "Reopen it to resume review and merging." : "Merge gates are unavailable for this stack."}</p>}
     </Card>
   );
+}
+
+function checkGateLabel(checks: NonNullable<ProposalGroup["gates"]>["checks"]): string {
+  switch (checks.status) {
+    case "not_required": return "Checks not required";
+    case "not_configured": return "Checks required · no CI on this server";
+    case "passed": return "Checks passed for this candidate";
+    case "pending": return "Checks running";
+    case "missing": return "Checks needed for this candidate";
+    case "failed": return "Checks failed";
+  }
+}
+
+function checksCaption(status: string | undefined): string {
+  switch (status) {
+    case "not_required": return "This project does not require checks to merge.";
+    case "not_configured": return "Checks are required, but this server runs no sandbox CI.";
+    case "passed": return "The current candidate has a passing check.";
+    case "pending": return "A check of this candidate is running.";
+    case "missing": return "A passing check of this exact base and tip is needed before merging.";
+    case "failed": return "The check of this candidate failed; rerun it after a fix.";
+    default: return "Checks are required to merge.";
+  }
 }
 
 function Gate({ pass, children }: { pass: boolean; children: React.ReactNode }) {
@@ -344,13 +367,13 @@ async function Checks({ path, number, detail, base, groupId }: {
           : <Card className="p-4">
             <h2 className="font-semibold">Sandbox check</h2>
             <p className={caption}>No check target: this group has no boundary commit.</p>
-            <p className={caption}>Sandbox checks are advisory and do not block merging; the project’s merge gates are unchanged.</p>
+            <p className={caption}>{checksCaption(configured)}</p>
           </Card>}
         <Card className={sidebar}>
           <h2 className="font-semibold">Check target</h2>
           {tip ? <>
             <a className="font-mono text-caption break-all hover:underline" href={changeHref(path, tip)}>{tip}</a>
-            <p className={caption}>{!group ? "Automatic checks target the exact proposal tip." : unreadable ? "The stack cannot be read, so this target may be stale." : configured === "not_required" ? "Checks are not required by this project." : "Checks are not configured as a merge gate."}</p>
+            <p className={caption}>{!group ? "Automatic checks target the exact proposal tip." : unreadable ? "The stack cannot be read, so this target may be stale." : checksCaption(configured)}</p>
           </> : <p className={caption}>No boundary commit available.</p>}
         </Card>
       </div>

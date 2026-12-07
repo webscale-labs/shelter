@@ -34,6 +34,11 @@ pub struct Model {
     /// The asset ID of the source archive (the SHA-256 of its bytes, hex); set when published.
     pub archive_sha256: Option<String>,
     pub archive_size: Option<i64>,
+    /// The package selection of a draft: `[{ "attr", "system" }]`; `None` is source-only.
+    pub packages: Option<Json>,
+    /// The artifact manifest pinned at publish: the selected builds at the release's exact
+    /// commit. It never changes, so a moving tag or revision can't attach a different build.
+    pub artifacts: Option<Json>,
     /// The commit's root directory has a `flake.nix`; set when published.
     #[sea_orm(default_value = false)]
     pub has_flake: bool,

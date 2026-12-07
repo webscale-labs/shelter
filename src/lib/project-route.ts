@@ -112,6 +112,11 @@ export function releaseDownloadHref(path: string, tag: string, name: string): st
   return href("/api/v1/projects/[...rest]", { rest: [...path.split("/"), "releases", tag, name] });
 }
 
+/** The URL of the project's Nix binary cache, a substituter in nix.conf. */
+export function projectCacheHref(path: string): string {
+  return href("/api/v1/projects/[...rest]", { rest: [...path.split("/"), "nix-cache"] });
+}
+
 /**
  * The URL of the Compare page from `from` to `to` (revisions as typed). With both commit IDs
  * (`fromId`, `toId`) the link is pinned; otherwise the page pins the sides it lacks to the

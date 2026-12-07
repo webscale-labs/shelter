@@ -312,7 +312,7 @@ async fn users_and_projects_reconcile_and_foreign_keys() {
     assert_eq!(created.owner_id, Some(tester.id));
     assert_eq!(created.trunk_merge_role, ProjectRole::Admin);
     assert_eq!(created.trunk_merge_approvals_required, 1);
-    assert!(created.trunk_merge_checks_pass);
+    assert!(!created.trunk_merge_checks_pass);
     assert!(!created.trunk_merge_changes_signed);
     assert!(created.trunk_merge_no_conflicts);
     assert!(created.trunk_moved_by_admin_push);

@@ -36,6 +36,8 @@ pub struct AppState {
     pub db: DatabaseConnection,
     pub(crate) work_item_search: server::work_item_search::WorkItemSearch,
     pub(crate) ci: Option<Arc<server::ci::Runner>>,
+    /// The project binary caches' signing key and metadata.
+    pub(crate) nix_cache: Arc<server::nix_cache::Cache>,
     pub auth: treat_auth::Auth<ShelterUsers>,
     pub auth_runtime: AuthRuntime,
 }
@@ -321,11 +323,17 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         tracing::warn!("GITHUB_CLIENT_ID is not set; GitHub OAuth sign-in is disabled");
     }
 
+    let nix_cache = Arc::new(
+        server::nix_cache::Cache::open(data_dir)
+            .context("failed to open the Nix binary cache key")?,
+    );
+    tracing::info!(key = %nix_cache.public_key(), "Nix binary cache public key");
     let state = AppState {
         registry,
         db,
         work_item_search,
         ci,
+        nix_cache,
         auth: auth_service,
         auth_runtime,
     };

@@ -14,7 +14,7 @@ import { ChangeId } from "@/components/ui/change-id";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { SearchArea } from "@/components/shell/command-palette";
-import { changeHref, compareHref, projectHref, releaseDownloadHref, releaseHref } from "@/lib/project-route";
+import { changeHref, compareHref, projectCacheHref, projectHref, releaseDownloadHref, releaseHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 const LINK = "font-bold text-accent hover:text-accent-hover";
@@ -36,8 +36,8 @@ export async function ProjectReleases({ path, query }: { path: string; query: st
   const needle = query.trim().toLowerCase();
   const matches = needle
     ? list.releases.filter((release) =>
-        [release.tag, release.title, release.notes].some((text) => text.toLowerCase().includes(needle)),
-      )
+      [release.tag, release.title, release.notes].some((text) => text.toLowerCase().includes(needle)),
+    )
     : list.releases;
   const latest = list.releases[0];
   const [first, ...older] = matches;
@@ -178,7 +178,11 @@ export function ReleaseCard({ path, release, latest }: { path: string; release: 
       )}
       {release.downloads.length > 0 && <Downloads path={path} release={release} />}
       {release.hasFlake && release.downloads[0] && (
-        <NixInstall href={releaseDownloadHref(path, release.tag, release.downloads[0].name)} />
+        <NixInstall
+          href={releaseDownloadHref(path, release.tag, release.downloads[0].name)}
+          cacheHref={projectCacheHref(path)}
+          packages={release.downloads.filter((file) => file.storePath !== null)}
+        />
       )}
     </Card>
   );
@@ -461,7 +465,15 @@ export async function NewRelease({ path, draftTag }: { path: string; draftTag: s
       <h1 className="font-display text-lead text-foreground">{draft ? `Draft ${draft.tag}` : "New release"}</h1>
       <ReleaseForm
         path={path}
-        draft={draft && { tag: draft.tag, title: draft.title, notes: draft.notes, revision: draft.revision }}
+        draft={
+          draft && {
+            tag: draft.tag,
+            title: draft.title,
+            notes: draft.notes,
+            revision: draft.revision,
+            packages: draft.builds.map((build) => ({ attr: build.attr, system: build.system })),
+          }
+        }
         lastTag={list.releases[0]?.tag ?? null}
         preview={await preview(path, revision)}
       />

@@ -394,7 +394,7 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
     );
     assert_eq!(detail["groups"][1]["boundary_change_id"], Value::Null);
     let gates = &detail["groups"][0]["gates"];
-    assert_eq!(gates["checks"]["status"], "not_configured");
+    assert_eq!(gates["checks"]["status"], "not_required");
     assert_eq!(gates["approvals"]["count"], 0);
     assert_eq!(gates["is_next"], true);
     assert_eq!(gates["mergeable"], false);
@@ -1177,7 +1177,7 @@ async fn the_indexer_queues_sandbox_jobs_for_accepted_moves() {
         sandbox_jobs(&f).await,
         [
             format!("trunk|1|{t1_hex}||"),
-            format!("proposal|{pid}:1|{}||2", hex::encode(&e)),
+            format!("proposal|{pid}:1|{}|{t1_hex}|2", hex::encode(&e)),
         ]
     );
 
@@ -1223,9 +1223,9 @@ async fn the_indexer_queues_sandbox_jobs_for_accepted_moves() {
         sandbox_jobs(&f).await,
         [
             format!("trunk|1|{t1_hex}||"),
-            format!("proposal|{pid}:1|{}||2", hex::encode(&e)),
-            format!("proposal|{pid}:2|{}||2", hex::encode(&g)),
-            format!("proposal|{pid}:3|{}||2", hex::encode(&e)),
+            format!("proposal|{pid}:1|{}|{t1_hex}|2", hex::encode(&e)),
+            format!("proposal|{pid}:2|{}|{t1_hex}|2", hex::encode(&g)),
+            format!("proposal|{pid}:3|{}|{t1_hex}|2", hex::encode(&e)),
         ]
     );
 

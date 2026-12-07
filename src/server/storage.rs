@@ -7,8 +7,8 @@
 //! shelter_packs        the pack files of a project and when each may be released
 //! shelter_clones       cached full-clone responses and the view each one answers
 //! shelter_archives     the release archives of a project
-//! shelter_deletions    project_id → when the project is permanently deleted
-//! Assets               pack files, clone snapshots, and release archives, one namespace per project
+//! shelter_nars         the NAR bytes and signed metadata of a project's Nix binary cache
+//! Assets               pack files, clone snapshots, release archives, and NARs, one namespace per project
 //!
 //! A pack file is an Asset whose ID, the SHA-256 of its bytes, is the pack ID. Each project has
 //! its own asset namespace, the hex of its `project_id`. A pack is referenced by the referrer
@@ -62,6 +62,9 @@ pub const CLONES: &str = "clones";
 
 /// The referrer of the release archives of a project.
 pub const ARCHIVES: &str = "archives";
+
+/// The referrer of the NAR bytes a project's Nix binary cache serves.
+pub const NARS: &str = "nars";
 
 /// The protocol a clone snapshot answers. Each kind keeps its own snapshot of the latest view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +143,44 @@ CREATE TABLE IF NOT EXISTS shelter_archives (
     archive_id TEXT NOT NULL,
     PRIMARY KEY (project_id, archive_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS shelter_nars (
+    project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
+    -- The 32-character hash prefix of the store path: the `.narinfo` name Nix requests.
+    path_hash TEXT NOT NULL,
+    -- Nix's base32 hash of the NAR: the name of the `.nar` file a narinfo's URL points at.
+    nar_hash TEXT NOT NULL,
+    -- The `.narinfo` text, signed.
+    narinfo TEXT NOT NULL,
+    -- The asset ID of the NAR bytes (the SHA-256 of their bytes, hex).
+    nar_id TEXT NOT NULL,
+    -- When the NAR entered the cache, in milliseconds since the epoch.
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, path_hash)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS shelter_nars_by_nar ON shelter_nars (project_id, nar_hash);
+-- The flake outputs a trunk CI build produced, by exact commit: what a release may pin as a
+-- package download. The NAR itself lives in `shelter_nars`.
+CREATE TABLE IF NOT EXISTS shelter_builds (
+    project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
+    -- The commit the build was of, lower-case hex.
+    commit_id TEXT NOT NULL,
+    -- The flake output kind (`packages`) and its attribute name.
+    kind TEXT NOT NULL,
+    attr TEXT NOT NULL,
+    -- The Nix system the output was built for (`x86_64-linux`).
+    system TEXT NOT NULL,
+    -- The store path of the output, the Nix base32 hash of its NAR, and the hex SHA-256 of the
+    -- NAR bytes (the download's checksum).
+    store_path TEXT NOT NULL,
+    nar_hash TEXT NOT NULL,
+    nar_sha256 TEXT NOT NULL,
+    -- The NAR's size in bytes.
+    nar_size INTEGER NOT NULL,
+    -- When the build recorded it, in milliseconds since the epoch.
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, commit_id, kind, system, attr)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS shelter_builds_by_commit ON shelter_builds (project_id, commit_id);
 CREATE TABLE IF NOT EXISTS shelter_deletions (
     project_id BLOB NOT NULL PRIMARY KEY REFERENCES shelter_projects (project_id) ON DELETE CASCADE,
     -- When the project is permanently deleted, in milliseconds since the epoch.
@@ -203,6 +244,26 @@ impl ProjectId {
     fn namespace(&self) -> AssetNamespace {
         AssetNamespace::new(hex::encode(self.0))
     }
+}
+
+/// A flake output a trunk CI build produced at a commit: its identity for a release manifest,
+/// and the NAR the cache holds for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildArtifact {
+    /// The flake output kind (`packages`).
+    pub kind: String,
+    /// The output's attribute name (`hello`).
+    pub attr: String,
+    /// The Nix system it was built for.
+    pub system: String,
+    /// The store path of the output.
+    pub store_path: String,
+    /// The Nix base32 hash of its NAR.
+    pub nar_hash: String,
+    /// The hex SHA-256 of the NAR's bytes.
+    pub nar_sha256: String,
+    /// The NAR's size in bytes.
+    pub nar_size: i64,
 }
 
 /// Where the asset service keeps the bytes.
@@ -305,6 +366,12 @@ impl Storage {
         self.local_dir
             .join("jj")
             .join(hex::encode(project.as_bytes()))
+    }
+
+    /// The directory of the server's own metadata files (auth and cache keys), next to the
+    /// database.
+    pub fn local_dir(&self) -> &Path {
+        &self.local_dir
     }
 
     /// The database, which SeaORM shares.
@@ -576,7 +643,17 @@ impl Storage {
                 .bind(project.as_bytes())
                 .fetch_all(&mut **tx)
                 .await?;
-        for (referrer, ids) in [(CLONES, &clones), (PACKS, &packs), (ARCHIVES, &archives)] {
+        let nars: Vec<String> =
+            sqlx::query_scalar("DELETE FROM shelter_nars WHERE project_id = ? RETURNING nar_id")
+                .bind(project.as_bytes())
+                .fetch_all(&mut **tx)
+                .await?;
+        for (referrer, ids) in [
+            (CLONES, &clones),
+            (PACKS, &packs),
+            (ARCHIVES, &archives),
+            (NARS, &nars),
+        ] {
             for id in ids {
                 let id: AssetId = id.parse().map_err(ApiError::internal)?;
                 self.assets
@@ -593,6 +670,10 @@ impl Storage {
                 .execute(&mut **tx)
                 .await?;
         }
+        sqlx::query("DELETE FROM shelter_builds WHERE project_id = ?")
+            .bind(project.as_bytes())
+            .execute(&mut **tx)
+            .await?;
         let deleted = sqlx::query("DELETE FROM shelter_projects WHERE project_id = ?")
             .bind(project.as_bytes())
             .execute(&mut **tx)
@@ -927,6 +1008,162 @@ impl Storage {
             .assets
             .read(&project.namespace(), &id, ARCHIVES, None)
             .await?)
+    }
+
+    /// Stores a validated NAR and its signed `.narinfo` in the project's binary cache. `path_hash`
+    /// is the store path's hash prefix (the `.narinfo` name Nix requests); `nar_hash` names the
+    /// `.nar` file the narinfo's `URL:` points at. Storing an existing path again changes nothing.
+    /// The NAR bytes are referenced from the asset service, so the collection keeps them as long
+    /// as the project lives.
+    pub async fn put_nar(
+        &self,
+        project: ProjectId,
+        path_hash: &str,
+        nar_hash: &str,
+        narinfo: &str,
+        body: &[u8],
+        now: i64,
+    ) -> ApiResult<()> {
+        let namespace = project.namespace();
+        let id = self.assets.put(&namespace, None, body).await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let inserted = sqlx::query(
+            "INSERT INTO shelter_nars (project_id, path_hash, nar_hash, narinfo, nar_id, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(project.as_bytes())
+        .bind(path_hash)
+        .bind(nar_hash)
+        .bind(narinfo)
+        .bind(id.to_string())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| written(err, project))?
+        .rows_affected();
+        if inserted == 1 {
+            self.assets
+                .reference(&mut tx, &namespace, &id, NARS)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The signed `.narinfo` of the store path with prefix `path_hash`: its text and the asset ID
+    /// of its NAR. `None` if the cache has no such path.
+    pub async fn read_narinfo(
+        &self,
+        project: ProjectId,
+        path_hash: &str,
+    ) -> ApiResult<Option<(String, String)>> {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT narinfo, nar_id FROM shelter_nars WHERE project_id = ? AND path_hash = ?",
+        )
+        .bind(project.as_bytes())
+        .bind(path_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Opens the NAR bytes named `nar_hash` in the project's cache with `range`. `None` if the
+    /// cache has no NAR with that hash.
+    pub async fn read_nar(
+        &self,
+        project: ProjectId,
+        nar_hash: &str,
+        range: Option<ByteRange>,
+    ) -> ApiResult<Option<AssetBytes>> {
+        let nar_id: Option<String> = sqlx::query_scalar(
+            "SELECT nar_id FROM shelter_nars WHERE project_id = ? AND nar_hash = ? LIMIT 1",
+        )
+        .bind(project.as_bytes())
+        .bind(nar_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(nar_id) = nar_id else {
+            return Ok(None);
+        };
+        let Ok(id) = nar_id.parse::<AssetId>() else {
+            return Ok(None);
+        };
+        Ok(self
+            .assets
+            .read(&project.namespace(), &id, NARS, range)
+            .await?)
+    }
+
+    /// Records the flake outputs a trunk build of `commit` produced, replacing any earlier
+    /// record of the same commit. Each entry is a `packages` output of `x86_64-linux` whose NAR
+    /// the cache holds; a release pins them by commit and attribute, so a later build of another
+    /// commit never becomes this one's artifact.
+    pub async fn record_builds(
+        &self,
+        project: ProjectId,
+        commit: &str,
+        builds: &[BuildArtifact],
+        now: i64,
+    ) -> ApiResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM shelter_builds WHERE project_id = ? AND commit_id = ?")
+            .bind(project.as_bytes())
+            .bind(commit)
+            .execute(&mut *tx)
+            .await?;
+        for build in builds {
+            sqlx::query(
+                "INSERT INTO shelter_builds (project_id, commit_id, kind, attr, system, store_path, \
+                 nar_hash, nar_sha256, nar_size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(project.as_bytes())
+            .bind(commit)
+            .bind(&build.kind)
+            .bind(&build.attr)
+            .bind(&build.system)
+            .bind(&build.store_path)
+            .bind(&build.nar_hash)
+            .bind(&build.nar_sha256)
+            .bind(build.nar_size)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| written(err, project))?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The package artifacts a trunk build of `commit` produced, ordered by attribute.
+    pub async fn read_builds(
+        &self,
+        project: ProjectId,
+        commit: &str,
+    ) -> ApiResult<Vec<BuildArtifact>> {
+        let rows: Vec<(String, String, String, String, String, String, i64)> = sqlx::query_as(
+            "SELECT kind, attr, system, store_path, nar_hash, nar_sha256, nar_size FROM \
+             shelter_builds WHERE project_id = ? AND commit_id = ? AND kind = 'packages' \
+             ORDER BY attr",
+        )
+        .bind(project.as_bytes())
+        .bind(commit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(kind, attr, system, store_path, nar_hash, nar_sha256, nar_size)| BuildArtifact {
+                    kind,
+                    attr,
+                    system,
+                    store_path,
+                    nar_hash,
+                    nar_sha256,
+                    nar_size,
+                },
+            )
+            .collect())
     }
 
     /// Releases every clone snapshot of a project at once (prune: they may hold pruned
