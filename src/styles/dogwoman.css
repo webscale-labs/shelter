@@ -121,6 +121,27 @@ html:root {
   /* Frames conflicted regions. The warning hue darkened to 3.5:1 on sand, enough for a 2px frame. */
   --conflict: color-mix(in oklab, var(--warning) 50%, var(--warning-text));
 
+  /*
+   * File icons (file-icon.tsx): Catppuccin's palette slots, with Catppuccin Latte's hues at
+   * Dogwoman's lightness and chroma. Each stays at 3:1 or better on the card.
+   */
+  --file-icon-text: var(--muted-foreground);
+  --file-icon-overlay1: var(--sand-600);
+  --file-icon-rosewater: #a17166;
+  --file-icon-flamingo: #a46766;
+  --file-icon-pink: #aa6696;
+  --file-icon-mauve: #7054a8;
+  --file-icon-red: #a44247;
+  --file-icon-maroon: #ad5053;
+  --file-icon-peach: #b85f39;
+  --file-icon-yellow: #a3733d;
+  --file-icon-green: #4c8141;
+  --file-icon-teal: #3f797d;
+  --file-icon-sky: #3e82a7;
+  --file-icon-sapphire: #427f8c;
+  --file-icon-blue: #3d65b2;
+  --file-icon-lavender: #6272b7;
+
   --radius: 7px;
 
   /* Motion. Exits use fast; enters use base, or slow and slower for large surfaces. */
@@ -292,6 +313,22 @@ html:root {
   --diff-remove-word: color-mix(in oklab, var(--destructive) 28%, var(--card));
   --diff-gutter: color-mix(in oklab, var(--foreground) 5%, var(--card));
   --conflict: var(--warning);
+  /* Catppuccin Mocha's hues at Dogwoman's dark lightness and chroma, 6:1 or better on the card. */
+  --file-icon-overlay1: var(--theme-500);
+  --file-icon-rosewater: #d3c0bd;
+  --file-icon-flamingo: #d4b4b4;
+  --file-icon-pink: #d8abcc;
+  --file-icon-mauve: #ba9bdf;
+  --file-icon-red: #da8ba0;
+  --file-icon-maroon: #d895a0;
+  --file-icon-peach: #e1a27b;
+  --file-icon-yellow: #d7c296;
+  --file-icon-green: #94c98f;
+  --file-icon-teal: #84c8bd;
+  --file-icon-sky: #7bc4d1;
+  --file-icon-sapphire: #6eb7d8;
+  --file-icon-blue: #82a8e7;
+  --file-icon-lavender: #a4ade5;
 
   --chart-1: var(--plum-300);
   --chart-2: var(--persimmon-400);
@@ -393,6 +430,21 @@ html:root {
     --diff-remove-word: color-mix(in oklab, var(--destructive) 28%, var(--card));
     --diff-gutter: color-mix(in oklab, var(--foreground) 5%, var(--card));
     --conflict: var(--warning);
+    --file-icon-overlay1: var(--theme-500);
+    --file-icon-rosewater: #d3c0bd;
+    --file-icon-flamingo: #d4b4b4;
+    --file-icon-pink: #d8abcc;
+    --file-icon-mauve: #ba9bdf;
+    --file-icon-red: #da8ba0;
+    --file-icon-maroon: #d895a0;
+    --file-icon-peach: #e1a27b;
+    --file-icon-yellow: #d7c296;
+    --file-icon-green: #94c98f;
+    --file-icon-teal: #84c8bd;
+    --file-icon-sky: #7bc4d1;
+    --file-icon-sapphire: #6eb7d8;
+    --file-icon-blue: #82a8e7;
+    --file-icon-lavender: #a4ade5;
 
     --chart-1: var(--plum-300);
     --chart-2: var(--persimmon-400);

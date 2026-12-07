@@ -1,8 +1,4 @@
-import File01Icon from "@hugeicons/core-free-icons/File01Icon";
-import Folder01Icon from "@hugeicons/core-free-icons/Folder01Icon";
 import GitMergeIcon from "@hugeicons/core-free-icons/GitMergeIcon";
-import Link01Icon from "@hugeicons/core-free-icons/Link01Icon";
-import PackageIcon from "@hugeicons/core-free-icons/PackageIcon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   browseFiles,
@@ -12,6 +8,8 @@ import {
   type FileView as File,
   type PathView,
 } from "$/reads";
+import { FileIcon, fileIconName } from "@/components/file-icon";
+import type { FileIconName } from "@/components/file-icons.generated";
 import { FileView } from "@/components/file-view";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -29,12 +27,11 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
 import { toConflictFile } from "@/lib/conflicts";
 import { commitRev, filesHref, rawHref } from "@/lib/project-route";
 
-const ENTRY_ICONS: Record<EntryKind, typeof File01Icon> = {
-  directory: Folder01Icon,
-  file: File01Icon,
-  symlink: Link01Icon,
-  submodule: PackageIcon,
-  conflict: GitMergeIcon,
+/** The icon of each entry kind that isn't a file by its name. A conflict gets the warning glyph. */
+const ENTRY_ICONS: Record<Exclude<EntryKind, "file" | "conflict">, FileIconName> = {
+  directory: "_folder",
+  symlink: "symlink",
+  submodule: "folder_git",
 };
 
 const IMAGE = /\.(png|jpe?g|gif|webp|avif|ico|svg)$/i;
@@ -168,11 +165,13 @@ function Entries({ path, view }: { path: string; view: PathView }) {
               href={filesHref(path, view.rev, base + entry.name)}
               className="flex items-center gap-2 px-3 py-2 text-label text-foreground hover:bg-secondary/50"
             >
-              <HugeiconsIcon
-                icon={ENTRY_ICONS[entry.kind]}
-                strokeWidth={1.8}
-                className={entry.kind === "conflict" ? "size-4 text-conflict" : "size-4 text-muted-foreground"}
-              />
+              {entry.kind === "conflict" ? (
+                <HugeiconsIcon icon={GitMergeIcon} strokeWidth={1.8} className="size-4 text-conflict" />
+              ) : (
+                <FileIcon
+                  icon={entry.kind === "file" ? fileIconName(entry.name, entry.executable) : ENTRY_ICONS[entry.kind]}
+                />
+              )}
               <span className="font-mono">{entry.name}</span>
               {entry.executable && <span className="text-caption text-muted-foreground">executable</span>}
               {entry.kind === "conflict" && (

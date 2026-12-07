@@ -1,0 +1,35 @@
+import { FILE_EXTENSION_ICONS, FILE_ICONS, FILE_NAME_ICONS, type FileIconName } from "@/components/file-icons.generated";
+import { cn } from "@/lib/utils";
+
+/**
+ * The Catppuccin icon of the file `name`, picked as VS Code picks it: by its whole name, then by
+ * each extension from the longest (`d.ts` before `ts`). A dotfile's name is its extension, so
+ * `.envrc` reaches `envrc`. An executable that neither names gets the shell icon.
+ */
+export function fileIconName(name: string, executable: boolean): FileIconName {
+  const lower = name.toLowerCase();
+  const named = FILE_NAME_ICONS.get(lower);
+  if (named !== undefined) return named;
+  const segments = lower.split(".");
+  for (let index = 1; index < segments.length; index += 1) {
+    const icon = FILE_EXTENSION_ICONS.get(segments.slice(index).join("."));
+    if (icon !== undefined) return icon;
+  }
+  return executable ? "bash" : "_file";
+}
+
+/**
+ * A Catppuccin icon, 16px by default. Its strokes take the `--file-icon-*` tokens of the theme.
+ * The markup is vendored: `scripts/catppuccin-icons.mjs` rejects scripts, styles, and handlers.
+ */
+export function FileIcon({ icon, className }: { icon: FileIconName; className?: string }) {
+  const { viewBox, body } = FILE_ICONS[icon];
+  return (
+    <svg
+      viewBox={viewBox}
+      aria-hidden="true"
+      className={cn("size-4 shrink-0", className)}
+      dangerouslySetInnerHTML={{ __html: body }}
+    />
+  );
+}
