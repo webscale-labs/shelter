@@ -5,14 +5,12 @@ import type { ShellViewer } from "$/viewer";
 
 import { Button } from "@/components/ui/button";
 import { projectHref } from "@/lib/project-route";
-import { cn } from "@/lib/utils";
 
-import { AccountMenu, AccountProvider, AccountSheetSections } from "./account";
-import { CommandPaletteProvider, type PaletteGroup, SearchButton } from "./command-palette";
+import { AccountProvider, accountSections } from "./account";
+import { CommandPaletteProvider, type PaletteGroup } from "./command-palette";
 import { Identity, ShellFrame } from "./frame";
+import { ShellHeader } from "./header";
 import { siteLinks } from "./links";
-import { MenuSheet } from "./menu-sheet";
-import { SectionNav } from "./section-nav";
 import type { NavItem } from "./types";
 
 export type SiteSection = "projects" | "proposals" | "issues";
@@ -29,7 +27,6 @@ export function SiteShell({
 }: {
   viewer: ShellViewer;
   active: SiteSection | null;
-  /** The projects that the palette lists. */
   projects: readonly { path: string; description: string }[];
   children: React.ReactNode;
 }) {
@@ -61,17 +58,10 @@ export function SiteShell({
 
   const paletteGroups = React.useMemo<PaletteGroup[]>(
     () => [
-      {
-        heading: "Go to",
-        items: [
-          { id: "home", label: "Your projects", href: siteLinks.home },
-          { id: "proposals", label: "Your proposals", href: siteLinks.proposals },
-          { id: "issues", label: "Assigned issues", href: siteLinks.assignedIssues },
-          ...(viewer.isAdmin
-            ? [{ id: "invites", label: "Invite contributors", href: siteLinks.inviteContributors }]
-            : []),
-        ],
-      },
+      ...accountSections(viewer).map((section) => ({
+        heading: section.label,
+        items: section.items.map(({ label, href }) => ({ id: href, label, href })),
+      })),
       {
         heading: "Projects",
         items: projects.map((project) => ({
@@ -82,7 +72,7 @@ export function SiteShell({
         })),
       },
     ],
-    [viewer.isAdmin, projects],
+    [viewer, projects],
   );
 
   return (
@@ -90,56 +80,21 @@ export function SiteShell({
       <CommandPaletteProvider groups={paletteGroups} placeholder="Go to a project or page…">
         <ShellFrame
           header={
-            <>
-              <header className="flex flex-col gap-3 md:hidden">
-                <div className="flex items-center gap-2">
-                  <div className="min-w-0 flex-1">
-                    <Identity href={siteLinks.home} name="shelter" tagline="give your code a good home" size="sm" />
-                  </div>
-                  <SearchButton />
-                  <MenuSheet title="Account">
-                    <AccountSheetSections viewer={viewer} />
-                  </MenuSheet>
-                </div>
-                <SectionNav
-                  label="Site"
-                  items={phoneNavItems}
-                  active={active}
-                  size="lg"
-                  scroll
-                  plainCounts
-                  linkClassName="px-2"
-                />
-              </header>
-
-              <header
-                className={cn(
-                  "hidden items-center gap-x-7 gap-y-3.5 md:grid",
-                  "md:grid-cols-[minmax(0,1fr)_auto] md:[grid-template-areas:'identity_actions'_'nav_nav']",
-                  "lg:grid-cols-[auto_auto_minmax(0,1fr)_auto] lg:[grid-template-areas:'identity_nav_._actions']",
-                )}
-              >
-                <div className="min-w-0 [grid-area:identity]">
-                  <Identity href={siteLinks.home} name="shelter" tagline="give your code a good home" size="lg" />
-                </div>
-                <SectionNav
-                  label="Site"
-                  items={navItems}
-                  active={active}
-                  size="xl"
-                  className="[grid-area:nav]"
-                  listClassName="w-full lg:w-fit"
-                  // Equal segments on their own row; from `lg` the nav sits beside the name and hugs.
-                  linkClassName="grow basis-0 lg:grow-0 lg:basis-auto"
-                />
-                <div className="flex items-center gap-2 [grid-area:actions]">
-                  <Button variant="primary" size="xl" render={<a href={siteLinks.newRepository} />}>
-                    New repository
-                  </Button>
-                  <AccountMenu viewer={viewer} />
-                </div>
-              </header>
-            </>
+            <ShellHeader
+              label="Site"
+              nav={navItems}
+              phoneNav={phoneNavItems}
+              active={active}
+              wide="lg"
+              identity={(size) => <Identity href={siteLinks.home} name="shelter" tagline="give your code a good home" size={size} />}
+              sheetTitle="Account"
+              actions={
+                <Button variant="primary" size="xl" render={<a href={siteLinks.newRepository} />}>
+                  New repository
+                </Button>
+              }
+              viewer={viewer}
+            />
           }
         >
           {children}

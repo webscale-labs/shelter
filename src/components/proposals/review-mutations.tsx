@@ -4,12 +4,13 @@ import * as React from "react";
 import Tick02Icon from "@hugeicons/core-free-icons/Tick02Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { navigate, refresh } from "@treatjs/client";
+import { FormErrors, useField, useForm } from "@treatjs/react";
 import { toast } from "sonner";
 
+import { FieldIssues } from "@/components/field-issues";
 import { LiningFigures } from "@/components/lining-figures";
 import { errorMessage } from "@/components/problem";
 import { Time } from "@/components/time";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -19,7 +20,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { shortId } from "@/lib/format";
-import { projectHref } from "@/lib/project-route";
+import { projectHref, withSearch } from "@/lib/project-route";
 import { cn, isEditableTarget } from "@/lib/utils";
 import type { DiffThread } from "$/proposals/threads";
 import {
@@ -30,6 +31,7 @@ import {
   setProposalFileViewed,
 } from "$/proposals/rpc";
 
+import { PersonAvatar } from "./person-avatar";
 import { canAnchorInline, diffAnchor, outdatedLabel } from "./review-data";
 import { useAction } from "./use-action";
 
@@ -48,16 +50,7 @@ type ReviewAnnotation =
   };
 
 /** Where a file's lines may be commented on: its last change in the shown range. */
-export type FileOwner = { changeId: string; commitId: string };
-
-/** Avatar of a username, without any profile lookup the page does not have. */
-function AuthorAvatar({ name }: { name: string }) {
-  return (
-    <Avatar size="sm" className="size-5">
-      <AvatarFallback className="text-[10px]">{name.slice(0, 1)}</AvatarFallback>
-    </Avatar>
-  );
-}
+type FileOwner = { changeId: string; commitId: string };
 
 /**
  * One inline diff thread: its comments, a reply box, and resolve/unresolve. A thread that no
@@ -68,37 +61,24 @@ function ThreadCard({
   number,
   thread,
   readOnly,
-  className,
 }: {
   path: string;
   number: number;
   thread: DiffThread;
   /** A merged or closed view shows the thread without letting it be answered. */
   readOnly: boolean;
-  className?: string;
 }) {
-  const [body, setBody] = React.useState("");
-  const reply = useAction({ toastErrors: true });
   const resolve = useAction({ toastErrors: true });
   const outdated = outdatedLabel(thread.outdated, thread.addressed_in);
-  const anchorHref = `${projectHref(path, "/proposals/[number]/changes", { number })}?change=${encodeURIComponent(thread.change_id)}`;
-  const comments = thread.comments;
-
-  const send = () => {
-    const text = body.trim();
-    if (!text || reply.pending || resolve.pending) return;
-    void reply.run(() => replyProposalThread(path, number, thread.id, text, false), () => setBody(""));
-  };
-
-  const toggleResolved = () => {
-    if (reply.pending || resolve.pending) return;
-    void resolve.run(() => resolveProposalThread(path, number, thread.id, !thread.resolved));
-  };
+  const anchorHref = withSearch(
+    projectHref(path, "/proposals/[number]/changes", { number }),
+    new URLSearchParams({ change: thread.change_id }),
+  );
 
   return (
-    <Card size="sm" className={cn("gap-2 bg-card px-3 py-2.5", className)}>
+    <Card size="sm" className="gap-2 bg-card px-3 py-2.5">
       <div className="flex flex-wrap items-center gap-2">
-        <AuthorAvatar name={thread.starter} />
+        <PersonAvatar name={thread.starter} />
         <span className="text-label font-bold">{thread.starter}</span>
         {thread.comments.some((comment) => comment.pending) && (
           <Badge tone="outline" size="sm">
@@ -120,14 +100,15 @@ function ThreadCard({
         )}
         <Time value={thread.created_at} className="ms-auto text-caption text-muted-foreground" />
         {!readOnly && (
-          <Button size="sm" variant="ghost" status={resolve.pending ? "loading" : "idle"} onClick={toggleResolved}>
+          <Button size="sm" variant="ghost" status={resolve.pending ? "loading" : "idle"}
+            onClick={() => void resolve.run(() => resolveProposalThread(path, number, thread.id, !thread.resolved))}>
             {thread.resolved ? "Unresolve" : "Resolve"}
           </Button>
         )}
       </div>
 
       <div className="flex flex-col gap-2">
-        {comments.map((comment, index) => (
+        {thread.comments.map((comment, index) => (
           <div key={comment.id} className="flex flex-col gap-0.5">
             {index > 0 && (
               <span className="text-caption text-muted-foreground">
@@ -145,34 +126,49 @@ function ThreadCard({
         </a>
       )}
 
-      {!readOnly && (
-        <div className="flex flex-col gap-1.5">
-          <Textarea
-            value={body}
-            onChange={(event) => setBody(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-                event.preventDefault();
-                send();
-              }
-            }}
-            rows={2}
-            placeholder="Reply…"
-            aria-label={`Reply to ${thread.starter}`}
-            className="min-h-16 text-label"
-          />
-          <div className="flex items-center justify-end">
-            <Button size="sm" variant="secondary" status={reply.pending ? "loading" : "idle"} disabled={!body.trim()} onClick={send}>
-              Reply
-            </Button>
-          </div>
-        </div>
-      )}
+      {!readOnly && <ThreadReply path={path} number={number} thread={thread} />}
     </Card>
   );
 }
 
-/** The composer a selection opens: a new thread at the selected line of the shown diff. */
+function ThreadReply({ path, number, thread }: { path: string; number: number; thread: DiffThread }) {
+  const form = useForm(replyProposalThread, {
+    key: `reply#${thread.id}`,
+    initial: { path, number, threadId: thread.id, body: "" },
+  });
+  const pathField = useField(form.fields.path);
+  const numberField = useField(form.fields.number);
+  const threadId = useField(form.fields.threadId);
+  const body = useField(form.fields.body);
+  return (
+    <form {...form.props} className="flex flex-col gap-1.5">
+      {form.hidden}
+      <input {...pathField.input({ type: "hidden" })} />
+      <input {...numberField.input({ type: "hidden" })} />
+      <input {...threadId.input({ type: "hidden" })} />
+      <Textarea
+        {...body.textarea({ rows: 2 })}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+            event.preventDefault();
+            event.currentTarget.form?.requestSubmit();
+          }
+        }}
+        placeholder="Reply…"
+        aria-label={`Reply to ${thread.starter}`}
+        className="min-h-16 text-label"
+      />
+      <FieldIssues field={body} />
+      <FormErrors form={form} />
+      <div className="flex items-center justify-end">
+        <Button type="submit" size="sm" variant="secondary" status={form.pending ? "loading" : "idle"} disabled={!body.value.trim()}>
+          Reply
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 function ThreadComposer({
   path,
   number,
@@ -264,7 +260,6 @@ function ThreadComposer({
   );
 }
 
-/** A file's changed lines with its threads; selections open a new thread. */
 export function ReviewDiff({
   path,
   number,
@@ -278,7 +273,6 @@ export function ReviewDiff({
   viewedEditable = false,
   layout,
   commentable = true,
-  className,
 }: {
   path: string;
   number: number;
@@ -299,42 +293,33 @@ export function ReviewDiff({
   viewedEditable?: boolean;
   layout: DiffLayout;
   commentable?: boolean;
-  className?: string;
 }) {
   const anchor = React.useMemo(() => diffAnchor(toCommit, commitDiff), [commitDiff, toCommit]);
   const [selection, setSelection] = React.useState<DiffSelection | null>(null);
-  const [viewedList, setViewedList] = React.useState<readonly string[]>(viewed ?? []);
+  // The marks of this page's render, with the clicks since on top until the next render has them.
   const viewedKey = (viewed ?? []).join("\n");
-  React.useEffect(() => setViewedList(viewed ?? []), [viewedKey, viewed]);
+  const [syncedViewed, setSyncedViewed] = React.useState(viewedKey);
+  const [viewedList, setViewedList] = React.useState<readonly string[]>(viewed ?? []);
+  if (syncedViewed !== viewedKey) {
+    setSyncedViewed(viewedKey);
+    setViewedList(viewed ?? []);
+  }
 
-  const baseAnnotations = React.useMemo<DiffAnnotation<ReviewAnnotation>[]>(() => {
-    return threads.map((thread) => {
+  const composerOwner = commentable && selection && (selection.side === "additions" || commitDiff) ? threadAnchor : undefined;
+
+  const annotations = React.useMemo(() => {
+    const out: Record<string, DiffAnnotation<ReviewAnnotation>[]> = Object.create(null);
+    for (const thread of threads) {
       const line = inlineLines ? inlineLines[thread.id]
         : canAnchorInline(thread, anchor) ? thread.position?.line : undefined;
-      return {
+      (out[thread.file_path] ??= []).push({
         id: `thread:${thread.id}`,
         side: line !== undefined && thread.side === "old" ? "deletions" : "additions",
         lineNumber: line ?? 0,
         data: { kind: "thread", thread },
-      };
-    });
-  }, [anchor, inlineLines, threads]);
-
-  const selectedOwner = selection ? threadAnchor : undefined;
-  const canCompose =
-    commentable &&
-    selection !== null &&
-    selectedOwner !== undefined &&
-    (selection.side === "additions" || commitDiff);
-
-  const annotations = React.useMemo(() => {
-    const out: Record<string, DiffAnnotation<ReviewAnnotation>[]> = Object.create(null);
-    for (const annotation of baseAnnotations) {
-      const filePath = annotation.data.kind === "thread" ? annotation.data.thread.file_path : null;
-      if (filePath === null) continue;
-      (out[filePath] ??= []).push(annotation);
+      });
     }
-    if (selection && selectedOwner && canCompose) {
+    if (selection && composerOwner) {
       (out[selection.path] ??= []).push({
         id: `composer:${selection.path}:${selection.side}:${selection.endLine}`,
         side: selection.side,
@@ -342,8 +327,8 @@ export function ReviewDiff({
         data: {
           kind: "composer",
           path: selection.path,
-          changeId: selectedOwner.changeId,
-          commitId: selectedOwner.commitId,
+          changeId: composerOwner.changeId,
+          commitId: composerOwner.commitId,
           attributed: commitDiff,
           side: selection.side,
           line: selection.endLine,
@@ -351,20 +336,20 @@ export function ReviewDiff({
       });
     }
     return out;
-  }, [baseAnnotations, canCompose, commitDiff, selectedOwner, selection]);
+  }, [anchor, commitDiff, composerOwner, inlineLines, selection, threads]);
 
   const handleViewed = (filePath: string, next: boolean) => {
-    if (!viewedEditable) return;
     const before = viewedList;
     setViewedList((current) =>
       next ? (current.includes(filePath) ? current : [...current, filePath]) : current.filter((item) => item !== filePath),
     );
-    setProposalFileViewed(path, number, filePath, next)
-      .then(() => void refresh())
-      .catch((error: unknown) => {
+    setProposalFileViewed(path, number, filePath, next).then(
+      () => refresh().catch(() => window.location.reload()),
+      (error: unknown) => {
         setViewedList(before);
         toast.error(errorMessage(error));
-      });
+      },
+    );
   };
 
   return (
@@ -376,7 +361,6 @@ export function ReviewDiff({
       onSelectionChange={setSelection}
       viewed={viewed === undefined ? undefined : viewedList}
       onViewedChange={viewedEditable ? handleViewed : undefined}
-      className={className}
       renderAnnotation={(annotation) => {
         if (annotation.data.kind === "thread") {
           return (
@@ -423,7 +407,6 @@ export function ChangeKeyboard({ older, newer, children }: {
   }}>{children}</div>;
 }
 
-/** Marks the selected change reviewed, or clears its mark. */
 export function MarkReviewedButton({
   path,
   number,
@@ -436,13 +419,12 @@ export function MarkReviewedButton({
   reviewed: boolean;
 }) {
   const action = useAction({ toastErrors: true });
-  const toggle = () => void action.run(() => setProposalChangeReviewed(path, number, changeId, !reviewed));
   return (
     <Button
       size="sm"
       variant={reviewed ? "secondary" : "primary"}
       status={action.pending ? "loading" : "idle"}
-      onClick={toggle}
+      onClick={() => void action.run(() => setProposalChangeReviewed(path, number, changeId, !reviewed))}
     >
       {reviewed ? "Reviewed ✓ · clear" : "Mark change reviewed"}
     </Button>
@@ -450,7 +432,7 @@ export function MarkReviewedButton({
 }
 
 /** `icon` is the file's rendered `FileIcon`: the server picks it, so the icon table stays out of the browser bundle. */
-type FileRow = { path: string; additions: number; deletions: number; changeId?: string; icon?: React.ReactNode };
+type FileRow = { path: string; additions: number; deletions: number; icon?: React.ReactNode };
 
 type TreeNode = {
   name: string;
@@ -481,83 +463,69 @@ function fileTree(files: readonly FileRow[]): TreeNode {
   return root;
 }
 
-function TreeBranch({
-  node,
-  viewed,
-  unresolved,
-  depth,
-  onPick,
-  picked,
-  folderIcon,
-}: {
-  node: TreeNode;
+/** Directories first, then by name. */
+function sortedChildren(node: TreeNode): TreeNode[] {
+  return [...node.children.values()].sort((left, right) =>
+    left.dir !== right.dir ? (left.dir ? -1 : 1) : left.name.localeCompare(right.name),
+  );
+}
+
+type TreeView = {
   viewed: ReadonlySet<string>;
   unresolved: Readonly<Record<string, number>>;
-  depth: number;
   onPick: (path: string) => void;
   picked: string | null;
   folderIcon?: React.ReactNode;
-}) {
-  const children = [...node.children.values()].sort((left, right) => {
-    if (left.dir !== right.dir) return left.dir ? -1 : 1;
-    return left.name.localeCompare(right.name);
-  });
-  if (!node.dir && node.file) {
-    const file = node.file;
-    const count = unresolved[file.path] ?? 0;
-    return (
-      <li>
-        <button
-          type="button"
-          data-path={file.path}
-          onClick={() => onPick(file.path)}
-          className={cn(
-            "flex w-full items-center gap-2 rounded-sm px-2 py-1 text-start text-caption hover:bg-secondary",
-            picked === file.path && "bg-secondary",
-          )}
-          style={{ paddingInlineStart: `${depth * 10 + 8}px` }}
-        >
-          {file.icon}
-          <span className={cn("min-w-0 flex-1 truncate", viewed.has(file.path) && "text-muted-foreground")} title={file.path}>
-            {node.name}
+};
+
+function FileButton({ file, name, depth, view }: { file: FileRow; name: string; depth: number; view: TreeView }) {
+  const count = view.unresolved[file.path] ?? 0;
+  const viewed = view.viewed.has(file.path);
+  return (
+    <li>
+      <button
+        type="button"
+        data-path={file.path}
+        onClick={() => view.onPick(file.path)}
+        className={cn(
+          "flex w-full items-center gap-2 rounded-sm px-2 py-1 text-start text-caption hover:bg-secondary",
+          view.picked === file.path && "bg-secondary",
+        )}
+        style={{ paddingInlineStart: `${depth * 10 + 8}px` }}
+      >
+        {file.icon}
+        <span className={cn("min-w-0 flex-1 truncate", viewed && "text-muted-foreground")} title={file.path}>
+          {name}
+        </span>
+        {/* Every file here is modified; only a viewed mark tells them apart. */}
+        {viewed && (
+          <HugeiconsIcon icon={Tick02Icon} strokeWidth={2} aria-label="Viewed" className="size-3.5 shrink-0 text-success" />
+        )}
+        {count > 0 && (
+          <span className="shrink-0 text-caption text-warning-text" title={`${count} unresolved`}>
+            {count}
           </span>
-          {/* Every file here is modified; only a viewed mark tells them apart. */}
-          {viewed.has(file.path) && (
-            <HugeiconsIcon icon={Tick02Icon} strokeWidth={2} aria-label="Viewed" className="size-3.5 shrink-0 text-success" />
-          )}
-          {count > 0 && (
-            <span className="shrink-0 text-caption text-warning-text" title={`${count} unresolved`}>
-              {count}
-            </span>
-          )}
-          <span className="shrink-0 font-mono text-caption text-syntax-string">+{file.additions}</span>
-          <span className="shrink-0 font-mono text-caption text-syntax-constant">−{file.deletions}</span>
-        </button>
-      </li>
-    );
-  }
+        )}
+        <span className="shrink-0 font-mono text-caption text-syntax-string">+{file.additions}</span>
+        <span className="shrink-0 font-mono text-caption text-syntax-constant">−{file.deletions}</span>
+      </button>
+    </li>
+  );
+}
+
+function TreeBranch({ node, depth, view }: { node: TreeNode; depth: number; view: TreeView }) {
+  if (!node.dir && node.file) return <FileButton file={node.file} name={node.name} depth={depth} view={view} />;
   return (
     <li>
       <div
         className="flex items-center gap-2 px-2 py-0.5 text-caption text-muted-foreground"
         style={{ paddingInlineStart: `${depth * 10 + 8}px` }}
       >
-        {folderIcon}
+        {view.folderIcon}
         <span className="min-w-0 truncate">{node.name}/</span>
       </div>
       <ul>
-        {children.map((child) => (
-          <TreeBranch
-            key={child.path}
-            node={child}
-            viewed={viewed}
-            unresolved={unresolved}
-            depth={depth + 1}
-            onPick={onPick}
-            picked={picked}
-            folderIcon={folderIcon}
-          />
-        ))}
+        {sortedChildren(node).map((child) => <TreeBranch key={child.path} node={child} depth={depth + 1} view={view} />)}
       </ul>
     </li>
   );
@@ -587,6 +555,11 @@ export function FileTreePanel({
 }) {
   const [filter, setFilter] = React.useState("");
   const [picked, setPicked] = React.useState<string | null>(focus);
+  const [syncedFocus, setSyncedFocus] = React.useState(focus);
+  if (syncedFocus !== focus) {
+    setSyncedFocus(focus);
+    if (focus) setPicked(focus);
+  }
   const viewedSet = React.useMemo(() => new Set(viewed), [viewed]);
   const tree = React.useMemo(() => fileTree(files), [files]);
 
@@ -599,12 +572,8 @@ export function FileTreePanel({
     target?.querySelector<HTMLElement>('[data-slot="diff-file-toggle"]')?.focus({ preventScroll: true });
   };
 
-  React.useEffect(() => {
-    if (focus) setPicked(focus);
-  }, [focus]);
-
+  const view: TreeView = { viewed: viewedSet, unresolved, onPick: pick, picked, folderIcon };
   const needle = filter.trim().toLowerCase();
-  const matches = needle ? files.filter((file) => file.path.toLowerCase().includes(needle)) : [];
 
   return (
     <Card size="sm" className="w-full gap-1 p-2.5 lg:sticky lg:top-[calc(var(--diff-sticky-top,0px)+1rem)] lg:max-h-[calc(100dvh-var(--diff-sticky-top,0px)-2rem)] lg:w-[280px] lg:shrink-0">
@@ -624,38 +593,13 @@ export function FileTreePanel({
           <p className="px-2 py-1 text-caption text-muted-foreground">No changed files.</p>
         ) : needle ? (
           <ul>
-            {matches.map((file) => (
-              <TreeBranch
-                key={file.path}
-                node={{ name: file.path.split("/").at(-1) ?? file.path, path: file.path, dir: false, children: new Map(), file }}
-                viewed={viewedSet}
-                unresolved={unresolved}
-                depth={0}
-                onPick={pick}
-                picked={picked}
-                folderIcon={folderIcon}
-              />
+            {files.filter((file) => file.path.toLowerCase().includes(needle)).map((file) => (
+              <FileButton key={file.path} file={file} name={file.path.split("/").at(-1) ?? file.path} depth={0} view={view} />
             ))}
           </ul>
         ) : (
           <ul>
-            {[...tree.children.values()]
-              .sort((left, right) => {
-                if (left.dir !== right.dir) return left.dir ? -1 : 1;
-                return left.name.localeCompare(right.name);
-              })
-              .map((child) => (
-                <TreeBranch
-                  key={child.path}
-                  node={child}
-                  viewed={viewedSet}
-                  unresolved={unresolved}
-                  depth={0}
-                  onPick={pick}
-                  picked={picked}
-                  folderIcon={folderIcon}
-                />
-              ))}
+            {sortedChildren(tree).map((child) => <TreeBranch key={child.path} node={child} depth={0} view={view} />)}
           </ul>
         )}
       </div>
@@ -694,30 +638,26 @@ export function StickyReviewHeader({ header, children }: { header: React.ReactNo
   );
 }
 
-/** Selects the two revisions an interdiff compares, and whether rebase-only changes are hidden. */
 export function InterdiffControls({
   path,
   number,
-  revisions,
+  versions,
   from,
   to,
   hideRebaseOnly,
 }: {
   path: string;
   number: number;
-  revisions: { version: number }[];
+  versions: number[];
   from: number;
   to: number;
   hideRebaseOnly: boolean;
 }) {
   const go = (nextFrom: number, nextTo: number, hide: boolean) => {
-    const search = new URLSearchParams();
-    search.set("from", String(nextFrom));
-    search.set("to", String(nextTo));
+    const search = new URLSearchParams({ from: String(nextFrom), to: String(nextTo) });
     if (!hide) search.set("hide", "0");
-    void navigate(`${projectHref(path, "/proposals/[number]/evolution", { number })}?${search.toString()}`);
+    void navigate(withSearch(projectHref(path, "/proposals/[number]/evolution", { number }), search));
   };
-  const versions = revisions.map((revision) => revision.version);
   const older = versions.filter((version) => version < to);
   const newer = versions.filter((version) => version > from);
   // One revision has nothing to compare it with.
@@ -756,28 +696,14 @@ export function InterdiffControls({
   );
 }
 
-/** Threads a rewrite made outdated, shown beside the interdiff change they belong to. */
-export function AddressedThreads({
-  path,
-  number,
-  threads,
-  readOnly = true,
-  className,
-}: {
-  path: string;
-  number: number;
-  threads: DiffThread[];
-  /** Historic interdiffs show the thread without letting it be answered. */
-  readOnly?: boolean;
-  className?: string;
-}) {
+/** Threads a rewrite made outdated, shown read-only beside the interdiff change they belong to. */
+export function AddressedThreads({ path, number, threads }: { path: string; number: number; threads: DiffThread[] }) {
   if (threads.length === 0) return null;
   return (
-    <div className={cn("flex flex-col gap-2 px-3 py-2.5", className)}>
+    <div className="flex flex-col gap-2 px-3 py-2.5">
       {threads.map((thread) => (
-        <ThreadCard key={thread.id} path={path} number={number} thread={thread} readOnly={readOnly} />
+        <ThreadCard key={thread.id} path={path} number={number} thread={thread} readOnly />
       ))}
     </div>
   );
 }
-

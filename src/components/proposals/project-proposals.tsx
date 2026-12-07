@@ -1,3 +1,4 @@
+import { TreatServerError } from "@treatjs/client";
 import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
 import type { ProposalReviewProgress, ProposalTimelineItem } from "$/proposals/reviews";
 import { proposalCheck } from "$/ci";
@@ -8,19 +9,19 @@ import { Markdown } from "@/components/markdown";
 import { siteLinks } from "@/components/shell/links";
 import { BackLink } from "@/components/text-links";
 import { Time } from "@/components/time";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
 import { SearchArea } from "@/components/shell/command-palette";
 import { plural, shortId } from "@/lib/format";
-import { changeHref, codeHref, commitRev, projectHref, rawHref, resolveRepoPath, scopedNumber } from "@/lib/project-route";
+import { changeHref, codeHref, commitRev, projectHref, rawHref, resolveRepoPath, scopedNumber, withSearch } from "@/lib/project-route";
 import { PROPOSAL_STATES } from "@/lib/proposal-states";
 import { cn } from "@/lib/utils";
 
 import { CiRunControls } from "./ci-run-controls";
 import { CutPoint, GroupReadiness, MergeProposalControls, ProposalCheckout, ProposalComposer, ProposalMenu } from "./conversation-controls";
-import { groupNumber } from "./review-data";
+import { PersonAvatar } from "./person-avatar";
+import { groupNumber, isActiveState, pendingCommentCount, unmergedGroups } from "./review-data";
 import { ProposalChanges, ProposalEvolution, ProposalFiles } from "./review-tabs";
 
 type Query = { get(name: string): string | null };
@@ -38,6 +39,7 @@ const caption = "text-caption text-muted-foreground";
 const sidebar = "gap-2 p-3.5";
 
 export type ProposalTab = (typeof tabs)[number][0];
+type TabHrefs = Record<ProposalTab, string>;
 
 /** The page `tab` of the proposal `number` (as the route gives it) of the project at `path`. */
 export async function ProjectProposal({ path, number: id, tab: active, searchParams, notFound }: {
@@ -49,13 +51,19 @@ export async function ProjectProposal({ path, number: id, tab: active, searchPar
   try {
     detail = await proposalDetail(path, number);
   } catch (error) {
-    if (error && typeof error === "object" && "code" in error && error.code === "proposal-not-found") return notFound();
+    if (error instanceof TreatServerError && error.code === "proposal-not-found") return notFound();
     throw error;
   }
   const item = detail.proposal;
   const progress = await proposalReviewProgress(path, number);
   const props = { path, detail, progress, searchParams };
-  const base = projectHref(path, "/proposals/[number]", { number });
+  const hrefs: TabHrefs = {
+    conversation: projectHref(path, "/proposals/[number]", { number }),
+    files: projectHref(path, "/proposals/[number]/files", { number }),
+    changes: projectHref(path, "/proposals/[number]/changes", { number }),
+    evolution: projectHref(path, "/proposals/[number]/evolution", { number }),
+    checks: projectHref(path, "/proposals/[number]/checks", { number }),
+  };
   const next = detail.groups.find((group) => group.gates?.is_next);
   const conflict = detail.commits.find((change) => change.conflicted);
   const counts = { conversation: null, files: item.state === "merged" ? null : progress.file_count, changes: item.change_count, evolution: item.revision, checks: null };
@@ -86,7 +94,7 @@ export async function ProjectProposal({ path, number: id, tab: active, searchPar
       </header>
       <nav aria-label="Proposal sections" className="flex gap-3 overflow-x-auto border-b sm:gap-4">
         {tabs.map(([tab, label]) => (
-          <a key={tab} href={tab === "conversation" ? base : projectHref(path, `/proposals/[number]/${tab}`, { number })} aria-current={tab === active ? "page" : undefined}
+          <a key={tab} href={hrefs[tab]} aria-current={tab === active ? "page" : undefined}
             className={cn("focus-ring flex shrink-0 items-center gap-1.5 border-b-2 border-transparent px-1.5 py-2 text-label text-muted-foreground hover:text-foreground", tab === active && "border-primary text-foreground")}>
             {label}{counts[tab] !== null && <span className={caption}>{counts[tab]}</span>}
           </a>
@@ -96,21 +104,21 @@ export async function ProjectProposal({ path, number: id, tab: active, searchPar
         <p className="font-semibold">{gateErrors[item.gate_error]}</p>
         <p className={caption}>Showing the last available revision. Merge gates can’t be evaluated until the current stack is readable.</p>
       </Card>}
-      {conflict && (item.state === "open" || item.state === "draft") && (
-        <ConflictNotice detail={detail} changeHref={`${base}/changes?${new URLSearchParams({ change: conflict.change_id })}`} />
+      {conflict && isActiveState(item.state) && (
+        <ConflictNotice detail={detail} changeHref={withSearch(hrefs.changes, new URLSearchParams({ change: conflict.change_id }))} />
       )}
       {active === "files" ? <ProposalFiles {...props} />
         : active === "changes" ? <ProposalChanges {...props} />
           : active === "evolution" ? <ProposalEvolution {...props} />
-            : active === "checks" ? <Checks path={path} number={item.number} detail={detail} base={base} groupId={searchParams.get("group")} />
-              : <Conversation path={path} detail={detail} progress={progress} base={base} next={next} />}
+            : active === "checks" ? <Checks path={path} number={item.number} detail={detail} hrefs={hrefs} groupId={searchParams.get("group")} />
+              : <Conversation path={path} detail={detail} progress={progress} hrefs={hrefs} next={next} />}
     </section>
   );
 }
 
 function Actor({ name, avatarUrl }: { name: string | null; avatarUrl?: string | null }) {
   const label = name ?? "Shelter";
-  const contents = <><Avatar size="sm">{avatarUrl && <AvatarImage src={avatarUrl} alt="" />}<AvatarFallback aria-hidden>{label[0]?.toUpperCase()}</AvatarFallback></Avatar>{label}</>;
+  const contents = <><PersonAvatar name={label} avatarUrl={avatarUrl} />{label}</>;
   const className = "inline-flex items-center gap-2 font-semibold";
   return name === null ? <span className={className}>{contents}</span> : (
     <a href={siteLinks.profile(name)} className={`${className} hover:underline`}>{contents}</a>
@@ -132,16 +140,16 @@ function ConflictNotice({ detail, changeHref }: { detail: ProposalDetail; change
   );
 }
 
-async function Conversation({ path, detail, progress, base, next }: {
-  path: string; detail: ProposalDetail; progress: ProposalReviewProgress; base: string; next?: ProposalGroup;
+async function Conversation({ path, detail, progress, hrefs, next }: {
+  path: string; detail: ProposalDetail; progress: ProposalReviewProgress; hrefs: TabHrefs; next?: ProposalGroup;
 }) {
   const item = detail.proposal;
-  const active = item.state === "open" || item.state === "draft";
+  const active = isActiveState(item.state);
   const [timeline, threads] = await Promise.all([
     proposalTimeline(path, item.number),
     active ? proposalThreads(path, item.number, null) : null,
   ]);
-  const pendingCount = threads?.threads.reduce((total, thread) => total + thread.comments.filter((comment) => comment.pending).length, 0) ?? 0;
+  const pendingCount = pendingCommentCount(threads);
   const reviews = new Map<string, NonNullable<ProposalTimelineItem["review"]>>();
   for (const { review } of timeline) if (review) reviews.set(`${review.author}\0${review.group_id ?? ""}`, review);
   const people = new Set([item.author, ...timeline.flatMap((entry) => [entry.actor, entry.review?.author].filter((name) => name != null))]);
@@ -153,8 +161,8 @@ async function Conversation({ path, detail, progress, base, next }: {
           <div className="flex flex-wrap items-center gap-2"><Actor name={item.author} avatarUrl={avatars.get(item.author)} /><span className={caption}>opened <Time value={item.created_at} /></span></div>
           {detail.body ? <ProposalMarkdown path={path} head={item.head_commit_id} text={detail.body} /> : <p className={caption}>No description provided.</p>}
         </Card>
-        <MergeStack path={path} detail={detail} base={base} />
-        {timeline.map((entry, index) => <Activity key={`${entry.created_at}:${index}`} path={path} entry={entry} detail={detail} base={base} avatars={avatars} />)}
+        <MergeStack path={path} detail={detail} hrefs={hrefs} />
+        {timeline.map((entry, index) => <Activity key={`${entry.created_at}:${index}`} path={path} entry={entry} detail={detail} hrefs={hrefs} avatars={avatars} />)}
         <Card className="p-4"><ProposalComposer path={path} detail={detail} progress={progress} pendingCount={pendingCount} /></Card>
       </div>
       <aside className="grid min-w-0 gap-2.5" aria-label="Proposal information">
@@ -175,12 +183,12 @@ async function Conversation({ path, detail, progress, base, next }: {
   );
 }
 
-function MergeStack({ path, detail, base }: { path: string; detail: ProposalDetail; base: string }) {
+function MergeStack({ path, detail, hrefs }: { path: string; detail: ProposalDetail; hrefs: TabHrefs }) {
   const item = detail.proposal;
   const grouped = detail.groups.length > 1;
-  const active = item.state === "open" || item.state === "draft";
+  const active = isActiveState(item.state);
   const edits = detail.can_edit && active;
-  const cuts = new Set(detail.groups.filter((group) => group.state !== "merged").map((group) => group.boundary_change_id));
+  const cuts = new Set(unmergedGroups(detail).map((group) => group.boundary_change_id));
   const addable = detail.valid_cuts.filter((change) => !cuts.has(change));
   const addableSet = new Set(addable);
   let offset = 0;
@@ -194,7 +202,7 @@ function MergeStack({ path, detail, base }: { path: string; detail: ProposalDeta
       {detail.groups.map((group, index) => {
         const label = `Group ${groupNumber(detail, group)}${group.title ? ` · ${group.title}` : ""}`;
         if (group.state === "merged") return (
-          <a key={group.id} href={`${base}/files?${new URLSearchParams({ group: group.id })}`} className="flex flex-wrap items-center gap-2 border-t px-4 py-3 hover:bg-secondary/60">
+          <a key={group.id} href={withSearch(hrefs.files, new URLSearchParams({ group: group.id }))} className="flex flex-wrap items-center gap-2 border-t px-4 py-3 hover:bg-secondary/60">
             <Badge tone="success" size="sm">✓ Merged</Badge><span className="font-semibold"><LiningFigures>{label}</LiningFigures></span>
             <span className={`ml-auto ${caption}`}>{group.change_ids.length} {plural(group.change_ids.length, "change")} landed{group.merged_by && ` by ${group.merged_by}`} · View diff ›</span>
           </a>
@@ -212,7 +220,7 @@ function MergeStack({ path, detail, base }: { path: string; detail: ProposalDeta
             {commits.map((commit) => {
               const id = commit.change_id;
               return <div key={commit.commit_id}>
-                <a href={`${base}/changes?${new URLSearchParams({ change: id })}`} className="flex items-center gap-2.5 border-t px-4 py-2.5 hover:bg-secondary/60">
+                <a href={withSearch(hrefs.changes, new URLSearchParams({ change: id }))} className="flex items-center gap-2.5 border-t px-4 py-2.5 hover:bg-secondary/60">
                   <span aria-hidden className="text-muted-foreground">{commit.conflicted ? "×" : "◇"}</span>
                   <code className="shrink-0 text-caption">{shortId(id)}</code>
                   <span className="min-w-0 flex-1 wrap-break-word">{commit.description || "(no description)"}</span>
@@ -250,8 +258,8 @@ function ProposalMarkdown({ path, head, text }: { path: string; head: string | n
     }} />;
 }
 
-function Activity({ path, entry, detail, base, avatars }: {
-  path: string; entry: ProposalTimelineItem; detail: ProposalDetail; base: string; avatars: ReadonlyMap<string, string | null>;
+function Activity({ path, entry, detail, hrefs, avatars }: {
+  path: string; entry: ProposalTimelineItem; detail: ProposalDetail; hrefs: TabHrefs; avatars: ReadonlyMap<string, string | null>;
 }) {
   const actor = entry.actor ?? "Shelter";
   if (entry.comment || entry.review) {
@@ -266,7 +274,7 @@ function Activity({ path, entry, detail, base, avatars }: {
           <span className={caption}><Time value={entry.created_at} />{review?.revision && ` · revision ${review.revision}`}</span>
         </div>
         {body && <ProposalMarkdown path={path} head={detail.proposal.head_commit_id} text={body} />}
-        {review && review.comment_count > 0 && <a className={`${caption} hover:underline`} href={`${base}/files`}>{review.comment_count} inline {plural(review.comment_count, "comment")}</a>}
+        {review && review.comment_count > 0 && <a className={`${caption} hover:underline`} href={hrefs.files}>{review.comment_count} inline {plural(review.comment_count, "comment")}</a>}
       </Card>
     );
   }
@@ -276,7 +284,7 @@ function Activity({ path, entry, detail, base, avatars }: {
       <span className="rounded-full border bg-secondary px-1.5 py-0.5" aria-hidden>{entry.revision ? "↻" : "◇"}</span>
       <span>{actor} {entry.event ? eventLabels[entry.event.kind] : entry.revision ? `${revisionLabels[entry.revision.trigger]} ${entry.revision.version}` : ""}</span>
       <Time value={entry.created_at} />
-      {entry.revision && entry.revision.version > 1 && <a className="underline" href={`${base}/evolution?${new URLSearchParams({ to: String(entry.revision.version) })}`}>View interdiff</a>}
+      {entry.revision && entry.revision.version > 1 && <a className="underline" href={withSearch(hrefs.evolution, new URLSearchParams({ to: String(entry.revision.version) }))}>View interdiff</a>}
     </p>
   );
 }
@@ -298,7 +306,7 @@ function MergeStatus({ detail, path, next }: { detail: ProposalDetail; path: str
       <h2 className="font-semibold">{item.state === "closed" ? "Proposal closed" : item.state === "draft" ? "Draft proposal" : gates?.mergeable ? "Ready to merge" : "Merge status"}{grouped && nextNumber && <LiningFigures>{` · Group ${nextNumber}`}</LiningFigures>}</h2>
       {gates ? <>
         <ul className="grid gap-1.5 text-caption">
-          <Gate pass={gates.checks.satisfied}>{checkGateLabel(gates.checks)}</Gate>
+          <Gate pass={gates.checks.satisfied}>{CHECKS[gates.checks.status].label}</Gate>
           <Gate pass={gates.approvals.satisfied}>{gates.approvals.count}/{gates.approvals.required} required approvals{next.approved_by.length > 0 && ` · ${next.approved_by.join(", ")}`}</Gate>
           <Gate pass={gates.conflicts.conflicted_change_ids.length === 0}>{gates.conflicts.conflicted_change_ids.length ? `${gates.conflicts.conflicted_change_ids.length} conflicted ${plural(gates.conflicts.conflicted_change_ids.length, "change")}${gates.conflicts.enforced ? " (merge blocked)" : " (allowed by policy)"}` : "No conflicts in the stack"}</Gate>
           <Gate pass={gates.signatures.unverified_change_ids.length === 0}>{gates.signatures.unverified_change_ids.length ? `${gates.signatures.unverified_change_ids.length} ${plural(gates.signatures.unverified_change_ids.length, "change")} without a verified signature${gates.signatures.required ? " (signatures required)" : " (signatures optional)"}` : "All changes have verified signatures"}</Gate>
@@ -311,44 +319,30 @@ function MergeStatus({ detail, path, next }: { detail: ProposalDetail; path: str
   );
 }
 
-function checkGateLabel(checks: NonNullable<ProposalGroup["gates"]>["checks"]): string {
-  switch (checks.status) {
-    case "not_required": return "Checks not required";
-    case "not_configured": return "Checks required · no CI on this server";
-    case "passed": return "Checks passed for this candidate";
-    case "pending": return "Checks running";
-    case "missing": return "Checks needed for this candidate";
-    case "failed": return "Checks failed";
-  }
-}
-
-function checksCaption(status: string | undefined): string {
-  switch (status) {
-    case "not_required": return "This project does not require checks to merge.";
-    case "not_configured": return "Checks are required, but this server runs no sandbox CI.";
-    case "passed": return "The current candidate has a passing check.";
-    case "pending": return "A check of this candidate is running.";
-    case "missing": return "A passing check of this exact base and tip is needed before merging.";
-    case "failed": return "The check of this candidate failed; rerun it after a fix.";
-    default: return "Checks are required to merge.";
-  }
-}
+const CHECKS: Record<NonNullable<ProposalGroup["gates"]>["checks"]["status"], { label: string; caption: string }> = {
+  not_required: { label: "Checks not required", caption: "This project does not require checks to merge." },
+  not_configured: { label: "Checks required · no CI on this server", caption: "Checks are required, but this server runs no sandbox CI." },
+  passed: { label: "Checks passed for this candidate", caption: "The current candidate has a passing check." },
+  pending: { label: "Checks running", caption: "A check of this candidate is running." },
+  missing: { label: "Checks needed for this candidate", caption: "A passing check of this exact base and tip is needed before merging." },
+  failed: { label: "Checks failed", caption: "The check of this candidate failed; rerun it after a fix." },
+};
 
 function Gate({ pass, children }: { pass: boolean; children: React.ReactNode }) {
   return <li className="flex items-baseline gap-1.5"><span aria-hidden className={pass ? "text-success" : "text-warning"}>{pass ? "✓" : "–"}</span>{children}</li>;
 }
 
-async function Checks({ path, number, detail, base, groupId }: {
-  path: string; number: number; detail: ProposalDetail; base: string; groupId: string | null;
+async function Checks({ path, number, detail, hrefs, groupId }: {
+  path: string; number: number; detail: ProposalDetail; hrefs: TabHrefs; groupId: string | null;
 }) {
   const head = detail.proposal.head_commit_id;
   const group = detail.groups.find((entry) => entry.id === groupId)
     ?? detail.groups.find((entry) => entry.tip_commit_id === head);
   const scopeNumber = group ? groupNumber(detail, group) : null;
   const tip = group?.tip_commit_id ?? head;
-  const configured = group?.gates?.checks.status;
+  const checksCaption = group?.gates ? CHECKS[group.gates.checks.status].caption : "Checks are required to merge.";
   const unreadable = detail.proposal.gate_error !== null;
-  const active = detail.proposal.state === "open" || detail.proposal.state === "draft";
+  const active = isActiveState(detail.proposal.state);
   const eligible = active && !unreadable && Boolean(group?.id) && group?.state !== "merged" && Boolean(group?.gates) && tip !== null;
   const check = tip ? await proposalCheck(path, number, tip) : null;
   return (
@@ -356,7 +350,7 @@ async function Checks({ path, number, detail, base, groupId }: {
       {detail.groups.length > 1 && <nav aria-label="Check scope" className="flex flex-wrap gap-2">
         {detail.groups.map((entry, index) => <a key={entry.id || index} aria-current={entry === group ? "page" : undefined}
           className={cn("rounded-md border px-2.5 py-1.5 text-label hover:bg-secondary", entry === group && "border-primary bg-secondary")}
-          href={`${base}/checks?${new URLSearchParams({ group: entry.id })}`}><LiningFigures>{`Group ${groupNumber(detail, entry)}`}</LiningFigures>{entry.state === "merged" ? " · Merged" : entry.gates?.is_next ? " · Next to merge" : entry.state === "draft" ? " · Draft" : ""}</a>)}
+          href={withSearch(hrefs.checks, new URLSearchParams({ group: entry.id }))}><LiningFigures>{`Group ${groupNumber(detail, entry)}`}</LiningFigures>{entry.state === "merged" ? " · Merged" : entry.gates?.is_next ? " · Next to merge" : entry.state === "draft" ? " · Draft" : ""}</a>)}
       </nav>}
       <div className={sideLayout}>
         {tip && check ? <CiRunControls key={tip} path={path} number={number} commit={tip} group={group?.id ?? ""} scope={scopeNumber ? <LiningFigures>{`Group ${scopeNumber}`}</LiningFigures> : "Proposal tip"}
@@ -364,13 +358,13 @@ async function Checks({ path, number, detail, base, groupId }: {
           : <Card className="p-4">
             <h2 className="font-semibold">Sandbox check</h2>
             <p className={caption}>No check target: this group has no boundary commit.</p>
-            <p className={caption}>{checksCaption(configured)}</p>
+            <p className={caption}>{checksCaption}</p>
           </Card>}
         <Card className={sidebar}>
           <h2 className="font-semibold">Check target</h2>
           {tip ? <>
             <a className="font-mono text-caption break-all hover:underline" href={changeHref(path, tip)}>{tip}</a>
-            <p className={caption}>{!group ? "Automatic checks target the exact proposal tip." : unreadable ? "The stack cannot be read, so this target may be stale." : checksCaption(configured)}</p>
+            <p className={caption}>{!group ? "Automatic checks target the exact proposal tip." : unreadable ? "The stack cannot be read, so this target may be stale." : checksCaption}</p>
           </> : <p className={caption}>No boundary commit available.</p>}
         </Card>
       </div>

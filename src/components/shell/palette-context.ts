@@ -19,4 +19,7 @@ export const PaletteContext = React.createContext<{
   placeholder: string;
   groups: readonly PaletteGroup[];
   projectPath: string | undefined;
+  /** How a project's palette ranks its rows; the default fuzzy filter elsewhere. */
+  filter: ((value: string, input: string, keywords?: string[]) => number) | undefined;
+  maxLength: number | undefined;
 } | null>(null);

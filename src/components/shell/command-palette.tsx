@@ -84,7 +84,6 @@ function usePalette() {
   return context;
 }
 
-/** The issues and proposals of the project that match `input`, while `active`. */
 function useProjectMatches(projectPath: string | undefined, input: string, active: boolean) {
   const [lookup, setLookup] = React.useState<Lookup | null>(null);
   const text = input.trim();
@@ -179,11 +178,6 @@ export function CommandPaletteProvider({
   const [phoneOpen, setPhoneOpen] = React.useState(false);
   const phoneInput = React.useRef<HTMLInputElement>(null);
 
-  function changeOpen(next: boolean, text = "") {
-    setOpen(next);
-    setInput(text);
-  }
-
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "k") {
@@ -215,6 +209,8 @@ export function CommandPaletteProvider({
     placeholder,
     groups,
     projectPath,
+    filter: projectPath === undefined ? undefined : projectFilter,
+    maxLength: projectPath === undefined ? undefined : 128,
   }), [placeholder, groups, projectPath]);
 
   return (
@@ -223,8 +219,11 @@ export function CommandPaletteProvider({
       {phoneOpen && <PhoneSearch inputRef={phoneInput} onClose={() => setPhoneOpen(false)} />}
       <CommandDialog
         open={open}
-        onOpenChange={(next) => changeOpen(next)}
-        filter={projectPath === undefined ? undefined : projectFilter}
+        onOpenChange={(next) => {
+          setOpen(next);
+          setInput("");
+        }}
+        filter={context.filter}
         title="Command palette"
         description={placeholder}
         className={cn(
@@ -242,7 +241,7 @@ export function CommandPaletteProvider({
           placeholder={placeholder}
           value={input}
           onValueChange={setInput}
-          maxLength={projectPath === undefined ? undefined : 128}
+          maxLength={context.maxLength}
         />
         <CommandList>
           <PaletteResults input={input} active={open} />
@@ -259,7 +258,6 @@ const barClass = cn(
   "transition-[var(--theme-color-properties)] duration-base ease-out",
 );
 const barInputClass = "h-auto min-w-0 flex-1 bg-transparent text-body text-foreground outline-hidden placeholder:text-muted-foreground";
-/** The root of a bar's `Command`: none of the palette's own box. */
 const barRootClass = "h-auto overflow-visible rounded-none bg-transparent text-body text-foreground";
 /** The rows under a bar. They appear in the fast token and leave at once, like the palette. */
 const panelClass = cn(
@@ -267,7 +265,6 @@ const panelClass = cn(
   "[animation:dogwoman-rise-in_var(--duration-fast)_var(--ease-out)_both]",
 );
 
-/** `/` focuses the bar while it is shown. */
 function useSlashFocus(inputRef: React.RefObject<HTMLInputElement | null>) {
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -295,7 +292,7 @@ export function SearchArea({ className, list }: { className?: string; list?: Lis
 }
 
 function PageSearchBar({ className }: { className?: string }) {
-  const { placeholder, projectPath } = usePalette();
+  const { placeholder, filter, maxLength } = usePalette();
   const inputRef = React.useRef<HTMLInputElement>(null);
   const [open, setOpen] = React.useState(false);
   const [input, setInput] = React.useState("");
@@ -309,7 +306,7 @@ function PageSearchBar({ className }: { className?: string }) {
   return (
     <Command
       label="Search"
-      filter={projectPath === undefined ? undefined : projectFilter}
+      filter={filter}
       className={cn(barRootClass, "relative hidden md:flex", className)}
       onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) close(); }}
       onKeyDown={(event) => {
@@ -328,7 +325,7 @@ function PageSearchBar({ className }: { className?: string }) {
           onFocus={() => setOpen(true)}
           placeholder={placeholder}
           aria-keyshortcuts="/"
-          maxLength={projectPath === undefined ? undefined : 128}
+          maxLength={maxLength}
           className={barInputClass}
         />
         <Kbd aria-hidden>{open ? "esc" : "/"}</Kbd>
@@ -344,7 +341,6 @@ function PageSearchBar({ className }: { className?: string }) {
   );
 }
 
-/** The rows of the list under a list page's bar, by their `data-list-row` links, in page order. */
 function listRows() {
   return Array.from(document.querySelectorAll<HTMLElement>("[data-list-row]")).filter((row) => row.getClientRects().length > 0);
 }
@@ -490,9 +486,8 @@ function ListSearchBar({ list, className }: { list: ListSearch; className?: stri
   );
 }
 
-/** The search of the phone header: the header row becomes the bar, and the palette's rows hang under it. */
 function PhoneSearch({ inputRef, onClose }: { inputRef: React.RefObject<HTMLInputElement | null>; onClose: () => void }) {
-  const { placeholder, projectPath } = usePalette();
+  const { placeholder, filter, maxLength } = usePalette();
   const [input, setInput] = React.useState("");
 
   return (
@@ -500,7 +495,7 @@ function PhoneSearch({ inputRef, onClose }: { inputRef: React.RefObject<HTMLInpu
       <div aria-hidden onClick={onClose} className="fixed inset-0 z-40 bg-background/60 [animation:dogwoman-fade-in_var(--duration-fast)_var(--ease-out)_both]" />
       <Command
         label="Search"
-        filter={projectPath === undefined ? undefined : projectFilter}
+        filter={filter}
         className={cn(barRootClass, "fixed inset-x-0 top-0 z-50 gap-1.5 px-4 pt-4")}
         onKeyDown={(event) => {
           if (event.key !== "Escape") return;
@@ -516,7 +511,7 @@ function PhoneSearch({ inputRef, onClose }: { inputRef: React.RefObject<HTMLInpu
               value={input}
               onValueChange={setInput}
               placeholder={placeholder}
-              maxLength={projectPath === undefined ? undefined : 128}
+              maxLength={maxLength}
               enterKeyHint="go"
               className={barInputClass}
             />
@@ -533,7 +528,6 @@ function PhoneSearch({ inputRef, onClose }: { inputRef: React.RefObject<HTMLInpu
   );
 }
 
-/** The search button of the phone header. */
 export function SearchButton() {
   const { openPhone } = usePalette();
 

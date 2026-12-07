@@ -15,7 +15,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { projectHref } from "@/lib/project-route";
+import { projectHref, withSearch } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 import { ClosesField } from "./closes-field";
@@ -76,7 +76,7 @@ export function NewProposalForm({ path, bookmark, target, targets, preview, prev
     setSwitchingTo(next);
     setSwitchError(null);
     try {
-      await navigate(`${projectHref(path, "/proposals/new")}?${new URLSearchParams({ bookmark, target: next })}`);
+      await navigate(withSearch(projectHref(path, "/proposals/new"), new URLSearchParams({ bookmark, target: next })));
     } catch (error) {
       setSwitchError(errorMessage(error));
     } finally {

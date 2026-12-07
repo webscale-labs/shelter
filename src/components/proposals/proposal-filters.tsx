@@ -1,5 +1,6 @@
 "use client";
 
+import type { ProposalState } from "$/enums";
 import { ListFilters, optionalFilterItems } from "@/components/list-filters";
 
 export function ProposalFilters({
@@ -13,7 +14,7 @@ export function ProposalFilters({
   authors,
 }: {
   base: string;
-  state: string;
+  state: ProposalState;
   q: string;
   author: string;
   sort: string;

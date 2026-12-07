@@ -5,10 +5,7 @@ import { Button } from "@/components/ui/button";
 
 import { PaletteButton } from "./command-palette";
 
-/**
- * The body of a not-found page: the 404, what went missing, a way back, and search. A shell
- * around it gives the header and the palette that Search opens.
- */
+/** The body of a not-found page. A shell around it gives the header and the palette that Search opens. */
 export function NotFoundView({
   title,
   description,

@@ -3,7 +3,7 @@ import { projectProposals, proposalIndex, proposalPreview } from "$/proposals/rp
 import type { ProposalSummary } from "$/proposals/dto";
 import { EmptyState } from "@/components/empty-state";
 import { PageLinks } from "@/components/page-links";
-import { errorMessage } from "@/components/problem";
+import { settle } from "@/components/problem";
 import { NewProposalForm } from "@/components/proposals/new-proposal-form";
 import { ProposalFilters } from "@/components/proposals/proposal-filters";
 import { SearchHighlight } from "@/components/search-highlight";
@@ -17,11 +17,15 @@ import { Card } from "@/components/ui/card";
 import { CopyButton } from "@/components/ui/copy-button";
 import { Input } from "@/components/ui/input";
 import { plural, shortId } from "@/lib/format";
-import { pageOffset, projectHref } from "@/lib/project-route";
+import { pageOffset, projectHref, withSearch } from "@/lib/project-route";
 import { PROPOSAL_STATES } from "@/lib/proposal-states";
 import { cn } from "@/lib/utils";
 
+import { isActiveState } from "./review-data";
+
 const PAGE_SIZE = 25;
+const STATE_IDS = ["open", "draft", "merged", "closed"] as const;
+const SORTS = ["recent", "oldest"] as const;
 
 type SearchParams = { get(name: string): string | null };
 
@@ -54,7 +58,6 @@ function parseSearch(raw: string): { text: string; author: string; bookmark: str
   return { text: words.join(" "), author, bookmark, ready };
 }
 
-/** An empty proposal page: no proposals at all, or none match the filters. */
 function EmptyPage({ base, filtered }: { base: string; filtered: boolean }) {
   return (
     <EmptyState
@@ -67,16 +70,14 @@ function EmptyPage({ base, filtered }: { base: string; filtered: boolean }) {
   );
 }
 
-/** The Proposals section: state tabs, real counts, filters, the page of proposals, and the sidebar. */
 export async function ProposalIndex({ path, searchParams }: { path: string; searchParams: SearchParams }) {
-  const rawState = searchParams.get("state");
-  const state = rawState === "draft" || rawState === "merged" || rawState === "closed" ? rawState : "open";
+  const state = STATE_IDS.find((id) => id === searchParams.get("state")) ?? "open";
   const q = (searchParams.get("q") ?? "").trim();
   const parsed = parseSearch(q);
   const author = parsed.author || searchParams.get("author") || "";
   const selectedSort = searchParams.get("sort");
   const defaultSort = (hasText: boolean) => hasText ? "relevance" : "recent";
-  const sort = selectedSort === "oldest" || selectedSort === "recent" ? selectedSort : defaultSort(Boolean(parsed.text));
+  const sort = SORTS.find((id) => id === selectedSort) ?? defaultSort(Boolean(parsed.text));
   const ready = searchParams.get("ready") === "1" || parsed.ready;
   const offset = pageOffset(searchParams);
 
@@ -90,7 +91,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
     if (next.sort !== defaultSort(Boolean(parseSearch(next.q).text))) params.set("sort", next.sort);
     if (next.ready) params.set("ready", "1");
     if (next.offset > 0) params.set("offset", String(next.offset));
-    return params.size ? `${base}?${params}` : base;
+    return withSearch(base, params);
   };
 
   const [index, page] = await Promise.all([
@@ -125,7 +126,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
           scroll
           className="min-w-0 max-w-full max-sm:w-full"
           linkClassName="max-sm:px-1.5"
-          items={(["open", "draft", "merged", "closed"] as const).map((id) => ({
+          items={STATE_IDS.map((id) => ({
             id,
             label: PROPOSAL_STATES[id].label,
             href: hrefFor({ state: id, offset: 0 }),
@@ -133,7 +134,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
             countLabel: "proposals",
           }))}
         />
-        <ProposalFilters key={base} base={base} state={state}
+        <ProposalFilters base={base} state={state}
           q={[parsed.text, parsed.bookmark && `bookmark:${parsed.bookmark}`].filter(Boolean).join(" ")}
           author={author} authors={index.authors} sort={sort} ready={ready} hasText={Boolean(parsed.text)} />
       </div>
@@ -204,7 +205,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
                     <Button
                       size="sm"
                       variant="secondary"
-                      render={<a href={`${projectHref(path, "/proposals/new")}?bookmark=${encodeURIComponent(bookmark.name)}`} />}
+                      render={<a href={withSearch(projectHref(path, "/proposals/new"), new URLSearchParams({ bookmark: bookmark.name }))} />}
                     >
                       Propose
                     </Button>
@@ -221,23 +222,24 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
   );
 }
 
-/** One proposal row: number, title, state pill, bookmark, metadata, and the real merge status. */
+const STATE_PILLS = {
+  draft: { tone: "outline", text: "Draft" },
+  merged: { tone: "success", text: "Merged" },
+  closed: { tone: "neutral", text: "Closed" },
+} as const;
+
 function ProposalRow({ path, proposal, checksRequired }: { path: string; proposal: ProposalSummary; checksRequired: boolean }) {
   const titleMatch = proposal.snippet?.title;
   const highlightTitle = titleMatch?.some((part) => part.matched)
     && titleMatch.map((part) => part.text).join("") === proposal.title;
   const stacked = proposal.group_count > 1 || proposal.merged_groups > 0;
-  const pill = proposal.state === "merged"
-    ? { tone: "success" as const, text: "Merged" }
-    : proposal.state === "closed"
-      ? { tone: "neutral" as const, text: "Closed" }
-      : proposal.state === "draft"
-        ? { tone: "outline" as const, text: "Draft" }
-        : stacked
-          ? { tone: "neutral" as const, text: `${proposal.merged_groups}/${proposal.group_count} groups merged` }
-          : proposal.next_group_mergeable
-            ? { tone: "success" as const, text: "Ready to merge" }
-            : null;
+  const pill = proposal.state !== "open"
+    ? STATE_PILLS[proposal.state]
+    : stacked
+      ? { tone: "neutral" as const, text: `${proposal.merged_groups}/${proposal.group_count} groups merged` }
+      : proposal.next_group_mergeable
+        ? { tone: "success" as const, text: "Ready to merge" }
+        : null;
   const status = proposal.gate_error
     ? "Stack unavailable"
     : proposal.next_group_mergeable
@@ -277,7 +279,7 @@ function ProposalRow({ path, proposal, checksRequired }: { path: string; proposa
             <span aria-hidden>{proposal.next_group_mergeable ? "✓" : "·"}</span>
             {status}
           </span>
-          {(proposal.state === "open" || proposal.state === "draft") && <span className="text-muted-foreground">{checksRequired ? "Checks required" : "Checks not required"}</span>}
+          {isActiveState(proposal.state) && <span className="text-muted-foreground">{checksRequired ? "Checks required" : "Checks not required"}</span>}
         </span>
       </a>
     </li>
@@ -317,7 +319,7 @@ export async function NewProposal({ path, searchParams }: { path: string; search
                         <span className="font-bold">{candidate.name}</span>
                         <span className="text-muted-foreground">{candidate.head_change_prefix} · head committed <Time value={candidate.head_committed_at} /></span>
                       </span>
-                      <Button size="sm" variant="secondary" render={<a href={`${projectHref(path, "/proposals/new")}?bookmark=${encodeURIComponent(candidate.name)}`} />}>Propose</Button>
+                      <Button size="sm" variant="secondary" render={<a href={withSearch(projectHref(path, "/proposals/new"), new URLSearchParams({ bookmark: candidate.name }))} />}>Propose</Button>
                     </li>
                   ))}
                 </ul>
@@ -353,15 +355,12 @@ export async function NewProposal({ path, searchParams }: { path: string; search
   );
 }
 
-/** The server-rendered preview, handed to the client form. */
 async function Preview({ path, bookmark, target }: { path: string; bookmark: string; target: string | null }) {
   const refs = await projectRefs(path);
   const selected = target ?? refs.defaultBookmark;
   const targets = refs.bookmarks.filter((ref) => !ref.conflicted && ref.name !== bookmark).map((ref) => ref.name);
-  const { preview, error } = await proposalPreview(path, bookmark, selected).then(
-    (preview) => ({ preview, error: null }),
-    (error: unknown) => ({ preview: null, error: errorMessage(error) }),
-  );
+  const preview = await settle(proposalPreview(path, bookmark, selected));
+  const failed = "failed" in preview;
   return (
     <NewProposalForm
       key={JSON.stringify([path, bookmark])}
@@ -369,8 +368,8 @@ async function Preview({ path, bookmark, target }: { path: string; bookmark: str
       bookmark={bookmark}
       target={selected}
       targets={targets}
-      preview={preview}
-      previewError={error}
+      preview={failed ? null : preview}
+      previewError={failed ? preview.failed : null}
     />
   );
 }

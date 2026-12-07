@@ -118,7 +118,6 @@ export function SectionNav({
     return () => observer.disconnect();
   }, [shown, items]);
 
-  // Keep the current link of the strip in view, scrolling only the strip itself.
   React.useEffect(() => {
     const list = listRef.current;
     const link = shown === null ? null : findLink(list, shown);

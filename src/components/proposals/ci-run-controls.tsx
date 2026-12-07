@@ -1,13 +1,15 @@
 "use client";
 
-import * as React from "react";
+import type * as React from "react";
 import { refresh } from "@treatjs/client";
 import { FormErrors, useField, useForm } from "@treatjs/react";
-import { openStream } from "@treatjs/stream";
+import { useEventStream } from "@treatjs/stream";
+import { href } from "$routes";
 import { CheckRun, runProposalCheck } from "$/ci";
 import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { withSearch } from "@/lib/project-route";
 
 const statusLabels = {
   queued: "Queued",
@@ -39,11 +41,16 @@ export function CiRunControls({ path, number, commit, group, scope, enabled, can
   eligible: boolean;
   run: CheckRun | null;
 }) {
-  const [live, setLive] = React.useState<CheckRun | null>(null);
-  const [streamError, setStreamError] = React.useState(false);
+  const follow = recordedRun?.status === "running" || recordedRun?.status === "queued";
+  const stream = useEventStream(
+    follow ? withSearch(href("/api/ci/events"), new URLSearchParams({ path, number: String(number), commit })) : null,
+    { schema: CheckRun },
+  );
+  const live = stream.events.at(-1)?.value ?? null;
   const run = live ?? recordedRun;
   const running = run?.status === "running";
   const pending = running || run?.status === "queued";
+  const disconnected = stream.error !== undefined || (stream.done && pending);
   const form = useForm(runProposalCheck, {
     key: `${group}#${commit}`,
     initial: { path, number, commit, group },
@@ -53,24 +60,6 @@ export function CiRunControls({ path, number, commit, group, scope, enabled, can
   const commitField = useField(form.fields.commit);
   const groupField = useField(form.fields.group);
   const duration = elapsed(run?.elapsedMs ?? null);
-
-  React.useEffect(() => {
-    setLive(null);
-    setStreamError(false);
-    if (recordedRun?.status !== "running" && recordedRun?.status !== "queued") return;
-    const abort = new AbortController();
-    const query = new URLSearchParams({ path, number: String(number), commit });
-    const follow = async () => {
-      let finished = false;
-      for await (const event of openStream(`/api/ci/events?${query}`, { schema: CheckRun, signal: abort.signal })) {
-        setLive(event.value);
-        finished = event.value.status !== "running" && event.value.status !== "queued";
-      }
-      if (!finished && !abort.signal.aborted) setStreamError(true);
-    };
-    void follow().catch(() => { if (!abort.signal.aborted) setStreamError(true); });
-    return () => abort.abort();
-  }, [path, number, commit, recordedRun]);
 
   return (
     <Card className="min-w-0 p-4">
@@ -104,7 +93,7 @@ export function CiRunControls({ path, number, commit, group, scope, enabled, can
       )}
       {enabled && !eligible && <p className={caption}>Checks run only on the current tip of an unmerged merge group with a readable stack.</p>}
       {enabled && eligible && !canRun && <p className={caption}>Only project maintainers can manually run sandbox checks.</p>}
-      {streamError && pending && <p role="status" className={caption}>Live output disconnected. Refresh to reconnect.</p>}
+      {disconnected && pending && <p role="status" className={caption}>Live output disconnected. Refresh to reconnect.</p>}
       <p className={caption}>Advisory unless the project requires checks to merge; a passing run of this exact candidate then satisfies the gate.</p>
     </Card>
   );

@@ -1,3 +1,4 @@
+import type { ProposalState } from "$/enums";
 import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
 import type {
   DiffThread,
@@ -32,7 +33,6 @@ export function canAnchorInline(thread: DiffThread, anchor: DiffAnchor): boolean
   return thread.side === "new" || anchor.oldSideSafe;
 }
 
-/** The anchor of a diff rendered at `toCommit`. */
 export function diffAnchor(toCommit: string | null, commitDiff: boolean): DiffAnchor {
   return { toCommit, oldSideSafe: commitDiff };
 }
@@ -54,9 +54,9 @@ export function unmergedRange(detail: ProposalDetail): { from: string; to: strin
   return from && to ? { from, to } : null;
 }
 
-/** The proposal still accepts writes: it is a draft or open. */
-export function isActiveProposal(detail: ProposalDetail): boolean {
-  return detail.proposal.state === "draft" || detail.proposal.state === "open";
+/** A proposal in `state` still accepts writes: it is a draft or open. */
+export function isActiveState(state: ProposalState): boolean {
+  return state === "draft" || state === "open";
 }
 
 /**
@@ -79,13 +79,11 @@ export function groupRange(
   return from && to ? { from, to } : null;
 }
 
-/** The commit of `changeId` in the current stack, when it is there. */
 export function commitOfChange(detail: ProposalDetail, changeId: string | undefined) {
   if (changeId === undefined) return null;
   return detail.commits.find((commit) => commit.change_id === changeId) ?? null;
 }
 
-/** The group holding `changeId`, when one does. */
 export function groupOfChange(
   detail: ProposalDetail,
   changeId: string,
@@ -120,7 +118,6 @@ export function groupLabel(detail: ProposalDetail, group: ProposalGroup): string
   return `${prefix}Group ${number}${title}${next ? " · Next to merge" : ""}`;
 }
 
-/** The unmerged changes of all groups, oldest first. */
 export function unmergedChanges(
   detail: ProposalDetail,
 ): { group: ProposalGroup; commitId: string; changeId: string }[] {
@@ -134,7 +131,6 @@ export function unmergedChanges(
   return rows;
 }
 
-/** The changes before and after `changeId` among the unmerged changes. */
 export function changeNeighbours(
   detail: ProposalDetail,
   changeId: string,
@@ -185,7 +181,6 @@ export function pendingCommentCount(threads: DiffThreads | null): number {
   );
 }
 
-/** Progress as `2 of 4 reviewed` / `3 viewed`. */
 export function progressLabel(progress: ProposalReviewProgress): string {
   return `${progress.changes_reviewed} of ${progress.change_count} reviewed`;
 }
@@ -194,7 +189,6 @@ export function viewedLabel(progress: ProposalReviewProgress): string {
   return `${progress.files_viewed} viewed`;
 }
 
-/** The review states as compact badges. */
 export function interdiffStatusLabel(status: InterdiffStatus): string {
   switch (status) {
     case "added":

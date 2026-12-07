@@ -5,14 +5,13 @@ import type {
   InterdiffChange,
   ProposalEvolution as Evolution,
 } from "$/proposals/evolution";
-import type { ProposalInterdiff } from "$/proposals/evolution";
 import type { DiffThread, DiffThreads } from "$/proposals/threads";
 import type { ProposalReviewProgress } from "$/proposals/reviews";
 import { proposalEvolution, proposalInterdiff, proposalRangeThreads, proposalThreads } from "$/proposals/rpc";
 import { EmptyState } from "@/components/empty-state";
 import { FileIcon, fileIconName } from "@/components/file-icon";
 import { LiningFigures } from "@/components/lining-figures";
-import { Problem, errorMessage } from "@/components/problem";
+import { type Failed, Problem, errorMessage, settle } from "@/components/problem";
 import { SectionNav } from "@/components/shell/section-nav";
 import { Time } from "@/components/time";
 import { ChangeId } from "@/components/ui/change-id";
@@ -21,7 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { toDiffFile } from "@/lib/diff-files";
 import { plural, shortId } from "@/lib/format";
-import { commitRev, projectHref } from "@/lib/project-route";
+import { commitRev, projectHref, withSearch } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 import { ProposalReview } from "./conversation-controls";
@@ -45,7 +44,7 @@ import {
   groupRange,
   interdiffStatusLabel,
   interdiffTotals,
-  isActiveProposal,
+  isActiveState,
   mergedGroups,
   mergedRange,
   pendingCommentCount,
@@ -63,10 +62,27 @@ type ProposalTabProps = {
   progress: ProposalReviewProgress;
 };
 
-/** The threads of the proposal, or why they could not be read: the tab shows the failure. */
-function loadThreads(path: string, number: number, revision: number | null = null): Promise<DiffThreads | Error> {
-  return proposalThreads(path, number, revision).catch((error: unknown) =>
-    error instanceof Error ? error : new Error(String(error)),
+/** Threads, with their lines on the sides of a combined diff when they were read for one. */
+type LoadedThreads = { threads: DiffThreads; lines: ReadonlyMap<string, number> | null };
+
+/** The threads of the proposal at `revision` (default: the latest); the tab shows a failure. */
+function loadThreads(path: string, number: number, revision: number | null = null): Promise<LoadedThreads | Failed> {
+  return settle(proposalThreads(path, number, revision).then((threads) => ({ threads, lines: null })));
+}
+
+function loadRangeThreads(path: string, number: number, range: { from: string; to: string }): Promise<LoadedThreads | Failed> {
+  return settle(proposalRangeThreads(path, number, range.from, range.to).then(({ data, lines }) => ({
+    threads: data,
+    lines: new Map(lines.map((line) => [line.thread_id, line.line])),
+  })));
+}
+
+function ThreadsFailed({ message }: { message: string }) {
+  return (
+    <Card size="sm" className="border-warning/60 px-3.5 py-2.5">
+      <p className="text-label font-bold">Comments could not be loaded</p>
+      <p className="text-caption text-muted-foreground">{message}</p>
+    </Card>
   );
 }
 
@@ -113,14 +129,6 @@ function displayedThreadLines(
   }));
 }
 
-async function loadRangeThreads(path: string, number: number, range: { from: string; to: string }) {
-  try {
-    return await proposalRangeThreads(path, number, range.from, range.to);
-  } catch (error) {
-    return error instanceof Error ? error : new Error(String(error));
-  }
-}
-
 /** The group scope of a tab's URL: `all`, or the id of one of the proposal's groups. */
 function scopeOf(detail: ProposalDetail, value: string | null): ProposalGroup | null {
   if (value === null || value === "all") return null;
@@ -148,11 +156,6 @@ function diffStats(diff: Diff) {
   );
 }
 
-/**
- * The Files tab: the combined diff of the unmerged stack (or of one merge group), the file tree
- * with `Viewed` marks, and the proposal's diff threads anchored to their lines where the diff
- * shows the thread's own commit.
- */
 export async function ProposalFiles({ path, detail, searchParams, progress }: ProposalTabProps) {
   const number = detail.proposal.number;
   const scope = scopeOf(detail, searchParams.get("group") ?? searchParams.get("scope"));
@@ -178,38 +181,28 @@ export async function ProposalFiles({ path, detail, searchParams, progress }: Pr
     return <Problem message={errorMessage(error)} />;
   }
 
-  const threadResult = await threadsPromise;
-  const threadList = threadResult instanceof Error ? null : threadResult.data;
-  const changesInScope = new Set((scope ? [scope] : mergedOnly ? merged : unmerged).flatMap((group) => group.change_ids));
+  const loaded = await threadsPromise;
+  const threadList = "failed" in loaded ? null : loaded.threads;
+  const scopeGroups = scope ? [scope] : mergedOnly ? merged : unmerged;
+  const changesInScope = new Set(scopeGroups.flatMap((group) => group.change_ids));
   const threads = threadList ? threadsFor(threadList, diff, range.to, false).filter((thread) => changesInScope.has(thread.change_id)) : [];
-  const inlineLines = threadResult instanceof Error ? {}
-    : displayedThreadLines(diff.files, threads, new Map(threadResult.lines.map((line) => [line.thread_id, line.line])));
+  const inlineLines = "failed" in loaded || loaded.lines === null ? {} : displayedThreadLines(diff.files, threads, loaded.lines);
   const toCommit = range.to;
   const files = diff.files.map((file) => toDiffFile(file));
   // Only the unmerged combined diff of an active proposal is the stack the Viewed marks belong
   // to: groups (merged or not), merged ranges, and closed proposals show the diff read-only.
-  const reviewable = isActiveProposal(detail) && !mergedOnly && (scope === null || scope.state !== "merged");
+  const reviewable = isActiveState(detail.proposal.state) && !mergedOnly && (scope === null || scope.state !== "merged");
   const viewedEditable = reviewable && scope === null;
   const viewed = viewedEditable ? progress.viewed_files : undefined;
   const unresolved = Object.fromEntries(diff.files.map(({ path }) => [path, 0]));
   for (const thread of threads) if (!thread.resolved) unresolved[thread.file_path]++;
 
-  const hrefFor = (nextLayout: "stacked" | "split") => {
-    const search = new URLSearchParams();
-    if (scope) search.set("group", scope.id);
-    if (focus) search.set("file", focus);
-    if (nextLayout === "split") search.set("layout", "split");
-    const query = search.toString();
-    return `${projectHref(path, "/proposals/[number]/files", { number })}${query ? `?${query}` : ""}`;
-  };
-
-  const changeCount = scope ? scope.change_ids.length : mergedOnly ? merged.reduce((count, group) => count + group.change_ids.length, 0) : unmergedChanges(detail).length;
-  const filesHref = (group: string | null) => {
+  const filesHref = (group: string | null, nextLayout: "stacked" | "split", file: string | null = null) => {
     const search = new URLSearchParams();
     if (group) search.set("group", group);
-    if (layout === "split") search.set("layout", "split");
-    const query = search.toString();
-    return `${projectHref(path, "/proposals/[number]/files", { number })}${query ? `?${query}` : ""}`;
+    if (file) search.set("file", file);
+    if (nextLayout === "split") search.set("layout", "split");
+    return withSearch(projectHref(path, "/proposals/[number]/files", { number }), search);
   };
 
   const header = (
@@ -226,7 +219,7 @@ export async function ProposalFiles({ path, detail, searchParams, progress }: Pr
         </h2>
         <p className="flex flex-wrap items-center gap-x-1.5 text-caption text-muted-foreground">
           <span>
-            {mergedOnly && `What landed in ${detail.proposal.to_bookmark} · `}{changeCount} changes ·
+            {mergedOnly && `What landed in ${detail.proposal.to_bookmark} · `}{changesInScope.size} {plural(changesInScope.size, "change")} ·
           </span>
           <ChangeId id={range.from} prefixLength={0} aria-label="Copy base commit ID" className="text-caption" />
           <span aria-hidden>→</span>
@@ -241,11 +234,11 @@ export async function ProposalFiles({ path, detail, searchParams, progress }: Pr
           size="lg"
           active={scope ? scope.id : "all"}
           items={[
-            { id: "all", label: mergedOnly ? "All merged" : "All unmerged", href: filesHref(null) },
+            { id: "all", label: mergedOnly ? "All merged" : "All unmerged", href: filesHref(null, layout) },
             ...detail.groups.map((group) => ({
               id: group.id,
               label: <LiningFigures>{`${group.state === "merged" ? "✓ " : ""}Group ${groupNumber(detail, group)}`}</LiningFigures>,
-              href: filesHref(group.id),
+              href: filesHref(group.id, layout),
             })),
           ]}
         />
@@ -256,8 +249,8 @@ export async function ProposalFiles({ path, detail, searchParams, progress }: Pr
           size="lg"
           active={layout}
           items={[
-            { id: "stacked", label: "Unified", href: hrefFor("stacked") },
-            { id: "split", label: "Split", href: hrefFor("split") },
+            { id: "stacked", label: "Unified", href: filesHref(scope?.id ?? null, "stacked", focus) },
+            { id: "split", label: "Split", href: filesHref(scope?.id ?? null, "split", focus) },
           ]}
         />
         {reviewable && (
@@ -293,12 +286,7 @@ export async function ProposalFiles({ path, detail, searchParams, progress }: Pr
           summary={viewedEditable ? viewedLabel(progress) : undefined}
         />
         <div className="flex min-w-0 flex-1 flex-col gap-3">
-          {threadResult instanceof Error && (
-            <Card size="sm" className="border-warning/60 px-3.5 py-2.5">
-              <p className="text-label font-bold">Comments could not be loaded</p>
-              <p className="text-caption text-muted-foreground">{threadResult.message}</p>
-            </Card>
-          )}
+          {"failed" in loaded && <ThreadsFailed message={loaded.failed} />}
           {diff.files.length === 0 ? (
             <EmptyState title="No changes">This scope changes no files against its base.</EmptyState>
           ) : (
@@ -343,7 +331,7 @@ function ChangeRow({
 }) {
   const commit = commitOfChange(detail, changeId);
   if (!commit) return null;
-  const href = `${projectHref(path, "/proposals/[number]/changes", { number })}?change=${changeId}`;
+  const href = withSearch(projectHref(path, "/proposals/[number]/changes", { number }), new URLSearchParams({ change: changeId }));
   return (
     <li>
       <a
@@ -380,11 +368,6 @@ function ChangeRow({
   );
 }
 
-/**
- * The Changes tab: the group/changes rail, the selected change (`?change=`) with its diff as one
- * commit (`this`), as the stack up to it (`upto`), or as its whole group (`group`), and the
- * change's review mark.
- */
 export async function ProposalChanges({ path, detail, searchParams, progress }: ProposalTabProps) {
   const number = detail.proposal.number;
   const groups = unmergedGroups(detail);
@@ -407,7 +390,8 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
     try {
       if (scope === "this") {
         diff = await revisionDiff(path, commitRev(selectedCommit.commit_id));
-      } else if (scope === "group" && selectedGroup) {
+      } else if (scope === "group") {
+        if (selectedGroup === null) throw new Error("The selected change is in no group.");
         range = groupRange(detail, selectedGroup);
         if (range === null) throw new Error("This group's stack could not be read.");
         diff = await compareRevisions(path, commitRev(range.from), commitRev(range.to));
@@ -431,22 +415,21 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
   // several changes, so no file is labelled with the selected (or head) change.
   const ownerChange = commitDiff ? selectedCommit?.change_id : undefined;
   const files = diff ? diff.files.map((file) => toDiffFile(file, ownerChange)) : [];
-  const threadResult = range && diff ? await loadRangeThreads(path, number, range) : await loadThreads(path, number);
-  const threads = threadResult instanceof Error ? threadResult : "data" in threadResult ? threadResult.data : threadResult;
-  const threadList = threads instanceof Error ? null : threads;
+  const loaded = range && diff ? await loadRangeThreads(path, number, range) : await loadThreads(path, number);
+  const threadList = "failed" in loaded ? null : loaded.threads;
   const selectedIndex = changes.findIndex((change) => change.changeId === selectedId);
   const scopedChanges = new Set(scope === "group" ? selectedGroup?.change_ids : changes.slice(0, selectedIndex + 1).map((change) => change.changeId));
   const threadsInDiff = diff && threadList ? threadsFor(threadList, diff, toCommit, commitDiff)
     .filter((thread) => commitDiff || scopedChanges.has(thread.change_id)) : [];
-  const inlineLines = diff && "lines" in threadResult
-    ? displayedThreadLines(diff.files, threadsInDiff, new Map(threadResult.lines.map((line) => [line.thread_id, line.line])))
+  const inlineLines = diff && !("failed" in loaded) && loaded.lines !== null
+    ? displayedThreadLines(diff.files, threadsInDiff, loaded.lines)
     : undefined;
   const reviewed = new Set(progress.reviewed_changes);
-  const active = isActiveProposal(detail);
+  const active = isActiveState(detail.proposal.state);
 
   const neighbours = selectedId ? changeNeighbours(detail, selectedId) : { older: null, newer: null };
   const href = (changeId: string, nextScope = scope) =>
-    `${projectHref(path, "/proposals/[number]/changes", { number })}?change=${changeId}&scope=${nextScope}`;
+    withSearch(projectHref(path, "/proposals/[number]/changes", { number }), new URLSearchParams({ change: changeId, scope: nextScope }));
   const scopeHref = (nextScope: "this" | "upto" | "group") => href(selectedId ?? "", nextScope);
   const merged = mergedGroups(detail);
 
@@ -459,7 +442,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
           </h2>
           <p className="text-caption text-muted-foreground">{progressLabel(progress)}</p>
         </div>
-        {active && unmergedGroups(detail).length > 0 && selectedGroup?.state !== "merged" && (
+        {active && groups.length > 0 && selectedGroup?.state !== "merged" && (
           <ProposalReview
             path={path}
             detail={detail}
@@ -474,7 +457,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
       <ChangeKeyboard older={neighbours.older ? href(neighbours.older) : null} newer={neighbours.newer ? href(neighbours.newer) : null}>
         <Card size="sm" className="w-full gap-0 p-0 lg:w-[300px] lg:shrink-0">
           <div className="flex items-center gap-2 px-3.5 py-2.5">
-            <span className="text-label font-bold">{groups.length} groups</span>
+            <span className="text-label font-bold">{groups.length} {plural(groups.length, "group")}</span>
             <span className="ms-auto text-caption text-muted-foreground">{progressLabel(progress)}</span>
           </div>
           <div className="border-t border-border px-3.5 py-2.5 text-caption text-muted-foreground">
@@ -487,7 +470,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
             {merged.map((group) => (
               <li key={group.id} className="border-t border-border bg-card-muted px-3.5 py-2.5">
                 <a
-                  href={`${projectHref(path, "/proposals/[number]/files", { number })}?group=${encodeURIComponent(group.id)}`}
+                  href={withSearch(projectHref(path, "/proposals/[number]/files", { number }), new URLSearchParams({ group: group.id }))}
                   className="flex flex-col gap-0.5"
                 >
                   <span className="flex items-center gap-2 text-caption">
@@ -542,12 +525,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
         </Card>
 
         <div className="flex min-w-0 flex-1 flex-col gap-3">
-          {threads instanceof Error && (
-            <Card size="sm" className="border-warning/60 px-3.5 py-2.5">
-              <p className="text-label font-bold">Comments could not be loaded</p>
-              <p className="text-caption text-muted-foreground">{threads.message}</p>
-            </Card>
-          )}
+          {"failed" in loaded && <ThreadsFailed message={loaded.failed} />}
           {selectedCommit === null || selectedId === null ? (
             <EmptyState title="No change selected">The proposal has no unmerged change to show.</EmptyState>
           ) : (
@@ -713,13 +691,11 @@ function InterdiffCard({
   path,
   number,
   change,
-  revisions,
   threads,
 }: {
   path: string;
   number: number;
   change: InterdiffChange;
-  revisions: EvolutionRevision[];
   threads: DiffThread[] | null;
 }) {
   const diff = change.diff;
@@ -773,18 +749,10 @@ function InterdiffCard({
         </div>
       )}
       <AddressedThreads path={path} number={number} threads={addressed} />
-      {/* Revisions keep the column order stable; the card only names the ones it spans. */}
-      <span className="sr-only">
-        {revisions.length} revisions compared
-      </span>
     </Card>
   );
 }
 
-/**
- * The Evolution tab: the revision matrix, the interdiff between two revisions (`from`/`to`), the
- * rebase-only toggle, per-change interdiffs, and the threads a rewrite made outdated.
- */
 export async function ProposalEvolution({ path, detail, searchParams }: ProposalTabProps) {
   const number = detail.proposal.number;
   let evolution: Evolution;
@@ -803,19 +771,15 @@ export async function ProposalEvolution({ path, detail, searchParams }: Proposal
   const from = versions.includes(requestedFrom) && requestedFrom < to ? requestedFrom : previous;
   const hideRebaseOnly = searchParams.get("hide") !== "0";
 
-  const [interdiffResult, threads] = await Promise.all([
-    proposalInterdiff(path, number, from, to, hideRebaseOnly).then(
-      (interdiff): ProposalInterdiff | Error => interdiff,
-      (error: unknown): ProposalInterdiff | Error =>
-        error instanceof Error ? error : new Error(String(error)),
-    ),
+  const [interdiffResult, loaded] = await Promise.all([
+    settle(proposalInterdiff(path, number, from, to, hideRebaseOnly)),
     loadThreads(path, number, versions.includes(to) ? to : null),
   ]);
-  const threadList = threads instanceof Error ? null : threads;
+  const threadList = "failed" in loaded ? null : loaded.threads;
   const addressed = addressedThreads(threadList).filter((thread) =>
     thread.original_revision <= from && (thread.addressed_in ?? 0) > from,
   );
-  const totals = interdiffResult instanceof Error ? null : interdiffTotals(interdiffResult);
+  const totals = "failed" in interdiffResult ? null : interdiffTotals(interdiffResult);
   const transitions = new Set(evolution.changes.flatMap((change) => change.cells.map((cell) => cell.transition)));
   const legend = Object.entries(transitionMeanings).filter(([transition]) => transitions.has(transition as keyof typeof transitionMeanings));
 
@@ -824,12 +788,7 @@ export async function ProposalEvolution({ path, detail, searchParams }: Proposal
       <h2 className="text-label font-bold text-foreground">
         <LiningFigures>{`${evolution.revisions.length} ${plural(evolution.revisions.length, "revision")}`}</LiningFigures>
       </h2>
-      {threads instanceof Error && (
-        <Card size="sm" className="border-warning/60 px-3.5 py-2.5">
-          <p className="text-label font-bold">Comments could not be loaded</p>
-          <p className="text-caption text-muted-foreground">{threads.message}</p>
-        </Card>
-      )}
+      {"failed" in loaded && <ThreadsFailed message={loaded.failed} />}
 
       <Card size="sm" className="gap-0 overflow-x-auto p-0">
         <table className="w-full min-w-[640px] border-collapse text-caption">
@@ -902,19 +861,19 @@ export async function ProposalEvolution({ path, detail, searchParams }: Proposal
       <InterdiffControls
         path={path}
         number={number}
-        revisions={evolution.revisions.map((revision) => ({ version: revision.revision.version }))}
+        versions={versions}
         from={from}
         to={to}
         hideRebaseOnly={hideRebaseOnly}
       />
 
-      {interdiffResult instanceof Error ? (
-        <Problem message={interdiffResult.message} />
+      {"failed" in interdiffResult ? (
+        <Problem message={interdiffResult.failed} />
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-3">
             {totals && <span className="text-caption text-muted-foreground">
-              {totals.rewritten} changes rewritten · {totals.rebasedOnly} rebased only · {totals.added} new · {totals.removed} removed ·{" "}
+              {totals.rewritten} {plural(totals.rewritten, "change")} rewritten · {totals.rebasedOnly} rebased only · {totals.added} new · {totals.removed} removed ·{" "}
               <span className="text-syntax-string">+{totals.additions}</span>{" "}
               <span className="text-syntax-constant">−{totals.deletions}</span>
             </span>}
@@ -934,7 +893,6 @@ export async function ProposalEvolution({ path, detail, searchParams }: Proposal
                 path={path}
                 number={number}
                 change={change}
-                revisions={evolution.revisions}
                 threads={threadList?.threads ?? null}
               />
             ))

@@ -17,9 +17,7 @@ use super::reviews::{
 use super::service;
 use super::service::{CreateProposal, ProposalFilter, ProposalPatch, ProposalSort, ProposalSource};
 use super::threads;
-use super::threads::{
-    DeletedComment, DiffComment, DiffThread, DiffThreads, RangeThreads, ThreadDraft,
-};
+use super::threads::{DeletedComment, DiffThread, DiffThreads, RangeThreads, ThreadDraft};
 use super::web_index;
 use super::web_index::{ProposalIndexData, ProposalPreview};
 use crate::AppState;
@@ -31,6 +29,14 @@ use crate::server::reads;
 /// `err` as an issue of the form field at `field`.
 fn issue_at<T>(err: ApiError, field: FieldPath<T>) -> ActionError {
     field_issue(err.code, err.message).at(field).into()
+}
+
+/// `err` as an issue of the comment body at `field` when the body is what it rejects.
+fn body_error<T>(err: ApiError, field: FieldPath<T>) -> ActionError {
+    match err.code {
+        "bad_body" | "empty_review" => issue_at(err, field),
+        _ => err.into(),
+    }
 }
 
 /// The proposals of the project at `path`, filtered by state, author, source ref, readiness, or
@@ -257,29 +263,43 @@ pub async fn set_proposal_group_draft(
     service::set_group_draft(state, signed_in.user(), &path, number, &group_id, draft).await
 }
 
+/// The form that reviews proposal `#number`.
+#[treat::schema]
+pub struct ProposalReviewForm {
+    pub path: String,
+    pub number: i32,
+    pub review_state: ProposalReviewState,
+    #[check(max_bytes(65536))]
+    pub body: String,
+    /// The unmerged group reviewed; empty for the whole unmerged stack.
+    pub group_id: String,
+    /// The head the reviewer saw.
+    pub head_commit_id: String,
+}
+
 /// Submits a review of proposal `#number`: `approved`, `changes_requested`, or `commented`, of
 /// the unmerged group `group_id` or of the whole unmerged stack. It submits the caller's pending
-/// diff comments. With `head_commit_id` (the head the reviewer saw), it fails `stale_state`
-/// when the proposal's head moved since.
+/// diff comments, and fails `stale_state` when the proposal's head moved since `head_commit_id`.
 #[treat::rpc(browser)]
 pub async fn submit_proposal_review(
     state: &AppState,
     signed_in: Extract<SignedIn>,
-    path: String,
-    number: i32,
-    review_state: ProposalReviewState,
-    body: Option<String>,
-    group_id: Option<String>,
-    head_commit_id: Option<String>,
-) -> ApiResult<ProposalReviewView> {
-    let path = reads::project_path(&path)?;
+    form: ValidatedForm<ProposalReviewForm>,
+) -> ActionResult<()> {
+    let form = form.into_inner();
+    let path = reads::project_path(&form.path)?;
     let input = SubmitReview {
-        state: review_state,
-        body,
-        scope: group_id.map(|group_id| ReviewScope { group_id }),
-        head_commit_id,
+        state: form.review_state,
+        body: Some(form.body),
+        scope: (!form.group_id.is_empty()).then_some(ReviewScope {
+            group_id: form.group_id,
+        }),
+        head_commit_id: Some(form.head_commit_id),
     };
-    reviews::submit(state, signed_in.user(), &path, number, input).await
+    reviews::submit(state, signed_in.user(), &path, form.number, input)
+        .await
+        .map_err(|err| body_error(err, treat::field!(ProposalReviewForm.body)))?;
+    Ok(())
 }
 
 /// The reviews of proposal `#number`, oldest first.
@@ -338,17 +358,27 @@ pub async fn set_proposal_change_reviewed(
     reviews::set_change_reviewed(state, caller, &path, number, &change_id, reviewed).await
 }
 
+/// The form that comments on proposal `#number` without submitting a review.
+#[treat::schema]
+pub struct ProposalCommentForm {
+    pub path: String,
+    pub number: i32,
+    #[check(non_empty, max_bytes(65536))]
+    pub body: String,
+}
+
 /// Adds a comment to the proposal conversation without submitting a review.
 #[treat::rpc(browser)]
 pub async fn comment_on_proposal(
     state: &AppState,
     signed_in: Extract<SignedIn>,
-    path: String,
-    number: i32,
-    body: String,
-) -> ApiResult<()> {
-    let path = reads::project_path(&path)?;
-    reviews::add_comment(state, signed_in.user(), &path, number, &body).await
+    form: ValidatedForm<ProposalCommentForm>,
+) -> ActionResult<()> {
+    let form = form.into_inner();
+    let path = reads::project_path(&form.path)?;
+    reviews::add_comment(state, signed_in.user(), &path, form.number, &form.body)
+        .await
+        .map_err(|err| body_error(err, treat::field!(ProposalCommentForm.body)))
 }
 
 /// The activity timeline of proposal `#number`: comments, reviews, events, and revisions,
@@ -433,20 +463,51 @@ pub async fn create_proposal_thread(
     threads::create(state, signed_in.user(), &path, number, thread.into()).await
 }
 
+/// The form that replies to diff thread `thread_id`.
+#[treat::schema]
+pub struct ThreadReplyForm {
+    pub path: String,
+    pub number: i32,
+    pub thread_id: String,
+    #[check(non_empty, max_bytes(65536))]
+    pub body: String,
+}
+
 /// Replies to diff thread `thread_id`.
 #[treat::rpc(browser)]
 pub async fn reply_proposal_thread(
     state: &AppState,
     signed_in: Extract<SignedIn>,
-    path: String,
-    number: i32,
-    thread_id: String,
-    body: String,
-    pending: bool,
-) -> ApiResult<DiffComment> {
-    let path = reads::project_path(&path)?;
-    let input = threads::NewComment { body, pending };
-    threads::reply(state, signed_in.user(), &path, number, &thread_id, input).await
+    form: ValidatedForm<ThreadReplyForm>,
+) -> ActionResult<()> {
+    let form = form.into_inner();
+    let path = reads::project_path(&form.path)?;
+    let input = threads::NewComment {
+        body: form.body,
+        pending: false,
+    };
+    threads::reply(
+        state,
+        signed_in.user(),
+        &path,
+        form.number,
+        &form.thread_id,
+        input,
+    )
+    .await
+    .map_err(|err| body_error(err, treat::field!(ThreadReplyForm.body)))?;
+    Ok(())
+}
+
+/// The form that edits the caller's comment `comment_id` of diff thread `thread_id`.
+#[treat::schema]
+pub struct ThreadCommentEditForm {
+    pub path: String,
+    pub number: i32,
+    pub thread_id: String,
+    pub comment_id: String,
+    #[check(non_empty, max_bytes(65536))]
+    pub body: String,
 }
 
 /// Edits the caller's comment `comment_id` of diff thread `thread_id`.
@@ -454,16 +515,24 @@ pub async fn reply_proposal_thread(
 pub async fn edit_proposal_thread_comment(
     state: &AppState,
     signed_in: Extract<SignedIn>,
-    path: String,
-    number: i32,
-    thread_id: String,
-    comment_id: String,
-    body: String,
-) -> ApiResult<DiffComment> {
-    let path = reads::project_path(&path)?;
+    form: ValidatedForm<ThreadCommentEditForm>,
+) -> ActionResult<()> {
+    let form = form.into_inner();
+    let path = reads::project_path(&form.path)?;
+    let input = threads::CommentEdit { body: form.body };
     let user = signed_in.user();
-    let input = threads::CommentEdit { body };
-    threads::edit_comment(state, user, &path, number, &thread_id, &comment_id, input).await
+    threads::edit_comment(
+        state,
+        user,
+        &path,
+        form.number,
+        &form.thread_id,
+        &form.comment_id,
+        input,
+    )
+    .await
+    .map_err(|err| body_error(err, treat::field!(ThreadCommentEditForm.body)))?;
+    Ok(())
 }
 
 /// Deletes the caller's comment `comment_id` of diff thread `thread_id`.

@@ -4,13 +4,9 @@ import { cn } from "@/lib/utils";
 
 import { siteLinks } from "./links";
 
-/** The space between the header and each top-level block of a page: 14, 18, then 20px. */
-export const shellGap = "gap-3.5 md:gap-4.5 xl:gap-5";
+const shellGap = "gap-3.5 md:gap-4.5 xl:gap-5";
 
-/**
- * The page frame of every shell: the header, then the page in `<main>`. The padding grows with
- * the window (16px on phones, 24px from `md`, 32px from `xl`); the content stays fluid.
- */
+/** The page frame of every shell: the header, then the page in `<main>`. */
 export function ShellFrame({ header, children }: { header: React.ReactNode; children: React.ReactNode }) {
   return (
     <div

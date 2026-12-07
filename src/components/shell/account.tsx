@@ -5,6 +5,7 @@ import { useForm } from "@treatjs/react";
 import { signOut } from "$/auth";
 import type { ShellViewer } from "$/viewer";
 
+import { SingleToggleGroup } from "@/components/single-toggle-group";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -24,7 +25,6 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { forgetShapes } from "@/components/ui/skeleton";
 import { useTheme } from "@/components/ui/theme-switcher";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 
 import { siteLinks } from "./links";
 import { MenuSheetRow, MenuSheetSection } from "./menu-sheet";
@@ -34,8 +34,8 @@ type AccountSection = {
   items: { label: string; href: string; count?: number }[];
 };
 
-/** The account entries of the viewer, which the dropdown and the phone sheet both render. */
-function accountSections(viewer: ShellViewer): AccountSection[] {
+/** The account entries of the viewer, which the dropdown, the phone sheet, and the site palette render. */
+export function accountSections(viewer: ShellViewer): AccountSection[] {
   return [
     {
       label: "You",
@@ -92,7 +92,7 @@ export function AccountProvider({ children }: { children: React.ReactNode }) {
   );
 }
 
-export function ViewerAvatar({ viewer, className }: { viewer: ShellViewer; className?: string }) {
+function ViewerAvatar({ viewer, className }: { viewer: ShellViewer; className?: string }) {
   return (
     <Avatar className={className}>
       {viewer.avatarUrl != null && <AvatarImage src={viewer.avatarUrl} alt="" />}
@@ -101,15 +101,16 @@ export function ViewerAvatar({ viewer, className }: { viewer: ShellViewer; class
   );
 }
 
-const THEME_CHOICES = { system: "System", light: "Light", dark: "Dark" } as const;
+type ThemeChoice = "system" | "light" | "dark";
 
-type ThemeChoice = keyof typeof THEME_CHOICES;
+const THEME_CHOICES: readonly (readonly [ThemeChoice, string])[] = [["system", "System"], ["light", "Light"], ["dark", "Dark"]];
 
 /** The stored theme as a choice, or none before hydration, when the provider can't know it. */
 function useThemeChoice() {
   const { override, systemTheme, mounted, setPreference } = useTheme();
+  const choice: ThemeChoice = override ?? "system";
   return {
-    choice: mounted ? (override ?? "system") : undefined,
+    choice: mounted ? choice : undefined,
     systemTheme: mounted ? systemTheme : undefined,
     choose: (choice: ThemeChoice) => setPreference(choice === "system" ? null : choice),
   };
@@ -122,9 +123,12 @@ function useThemeChoice() {
 function ThemeMenuChoice() {
   const { choice, systemTheme, choose } = useThemeChoice();
   return (
-    <DropdownMenuRadioGroup value={choice} onValueChange={(value: ThemeChoice) => choose(value)}>
+    <DropdownMenuRadioGroup value={choice} onValueChange={(value) => {
+      const picked = THEME_CHOICES.find(([option]) => option === value);
+      if (picked) choose(picked[0]);
+    }}>
       <DropdownMenuLabel>Theme</DropdownMenuLabel>
-      {Object.entries(THEME_CHOICES).map(([value, label]) => (
+      {THEME_CHOICES.map(([value, label]) => (
         <DropdownMenuRadioItem
           key={value}
           value={value}
@@ -134,7 +138,7 @@ function ThemeMenuChoice() {
         >
           {label}
           {value === "system" && systemTheme && (
-            <DropdownMenuItemDescription>{THEME_CHOICES[systemTheme]}</DropdownMenuItemDescription>
+            <DropdownMenuItemDescription>{THEME_CHOICES.find(([option]) => option === systemTheme)?.[1]}</DropdownMenuItemDescription>
           )}
         </DropdownMenuRadioItem>
       ))}
@@ -142,30 +146,16 @@ function ThemeMenuChoice() {
   );
 }
 
-/** The phone sheet's theme choice, one segmented control. A pick keeps the sheet open. */
 function ThemeSheetChoice() {
   const { choice, choose } = useThemeChoice();
   return (
     <div className="border-b border-border pt-1 pb-3">
-      <ToggleGroup
-        type="single"
-        value={choice ?? ""}
-        // Pressing the picked segment again asks for no value; the controlled value keeps it picked.
-        onValueChange={(next) => next && choose(next as ThemeChoice)}
-        aria-label="Theme"
-        className="w-full"
-      >
-        {Object.entries(THEME_CHOICES).map(([value, label]) => (
-          <ToggleGroupItem key={value} value={value} className="flex-1">
-            {label}
-          </ToggleGroupItem>
-        ))}
-      </ToggleGroup>
+      <SingleToggleGroup label="Theme" options={THEME_CHOICES} value={choice} onValueChange={choose}
+        className="w-full" itemClassName="flex-1" />
     </div>
   );
 }
 
-/** The divider and the avatar menu that end the actions of a header from `md` up. */
 export function AccountMenu({ viewer }: { viewer: ShellViewer }) {
   const signOutNow = useSignOut();
 
@@ -221,7 +211,6 @@ export function AccountMenu({ viewer }: { viewer: ShellViewer }) {
   );
 }
 
-/** The account part of a phone ☰ sheet. */
 export function AccountSheetSections({ viewer }: { viewer: ShellViewer }) {
   const signOutNow = useSignOut();
 
