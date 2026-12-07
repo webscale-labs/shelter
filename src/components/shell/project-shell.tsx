@@ -26,7 +26,7 @@ import { cn } from "@/lib/utils";
 import { AccountMenu, AccountProvider, AccountSheetSections } from "./account";
 import { CloneOptions, CloneSnippet, cloneCommand, copyWithToast, projectAddress, useProjectAddress } from "./clone";
 import { CommandPaletteProvider, type PaletteGroup, SearchButton } from "./command-palette";
-import { BackLink, Identity, ShellFrame } from "./frame";
+import { HomeLink, Identity, ShellFrame } from "./frame";
 import { MenuSheet, MenuSheetRow, MenuSheetSection } from "./menu-sheet";
 import { SectionNav } from "./section-nav";
 import type { NavItem } from "./types";
@@ -116,7 +116,7 @@ export function ProjectShell({
               <header className="flex flex-col gap-3 md:hidden">
                 <div className="flex items-center gap-2">
                   <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                    <BackLink size="sm" />
+                    <HomeLink size="sm" />
                     <Identity href={projectHref(path)} name={name} tagline={project.description} size="sm" />
                   </div>
                   <SearchButton />
@@ -155,7 +155,7 @@ export function ProjectShell({
                 )}
               >
                 <div className="flex min-w-0 items-center gap-3.5 [grid-area:identity]">
-                  <BackLink size="lg" />
+                  <HomeLink size="lg" />
                   <Identity href={projectHref(path)} name={name} tagline={project.description} size="lg" />
                 </div>
                 <SectionNav

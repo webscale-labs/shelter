@@ -1,6 +1,6 @@
 /** The site pages the shell links to, in one place. */
 export const siteLinks = {
-  /** Your projects: the home page, where each back arrow leads. */
+  /** Your projects: the home page, where each project's kennel mark leads. */
   home: "/",
   proposals: "/proposals",
   assignedIssues: "/issues",
