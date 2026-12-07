@@ -49,9 +49,9 @@ use treat::assets::DirectoryStore;
 use treat::assets::S3Store;
 use treat::assets::sqlx;
 use treat::assets::sqlx::SqlitePool;
-use treat::sqlite::{WriteQueue, WriteTx};
 use treat::assets::sqlx::sqlite::SqliteConnectOptions;
 use treat::assets::sqlx::sqlite::SqliteJournalMode;
+use treat::sqlite::{WriteQueue, WriteTx};
 use uuid::Uuid;
 
 use crate::server::error::ApiError;
@@ -631,11 +631,7 @@ impl Storage {
     /// The body of [`Storage::delete_project`] and [`Storage::delete_due`]: releases the assets
     /// of `project` and removes its rows, in the open transaction `tx`. Returns `false` if the
     /// project record was gone.
-    async fn delete_records(
-        &self,
-        tx: &mut WriteTx,
-        project: ProjectId,
-    ) -> ApiResult<bool> {
+    async fn delete_records(&self, tx: &mut WriteTx, project: ProjectId) -> ApiResult<bool> {
         let namespace = project.namespace();
         for (referrer, delete) in [
             (

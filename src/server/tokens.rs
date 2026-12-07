@@ -18,6 +18,7 @@ use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 use sea_orm::DatabaseConnection;
+use sha2::Digest as _;
 use shelter_proto::http::DEVICE_SCOPE;
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
@@ -281,7 +282,7 @@ pub async fn issue(
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).context("random token failed")?;
     let token = hex::encode(bytes);
-    let key = ApiTokenKey::of(&token);
+    let key = token_key(&token);
     let expires = now.saturating_add(CLI_TOKEN_LIFETIME.as_secs());
     let added = store
         .add_api_token(NewApiToken {
@@ -352,7 +353,6 @@ fn parse_key(key: &str) -> Result<ApiTokenKey, String> {
         .map_err(|_| format!("invalid API token key {key:?}: expected 64 hex digits"))
 }
 
-
 /// Seconds since the Unix epoch, as the auth store counts time.
 pub(crate) fn now() -> u64 {
     SystemTime::now()
@@ -366,4 +366,9 @@ pub(crate) fn from_seconds(seconds: u64) -> DateTime<Utc> {
         .ok()
         .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
         .unwrap_or(DateTime::<Utc>::MAX_UTC)
+}
+
+/// The key the auth store files the API token `token` under: its SHA-256 hash.
+pub(crate) fn token_key(token: &str) -> ApiTokenKey {
+    ApiTokenKey::from_bytes(sha2::Sha256::digest(token.as_bytes()).into())
 }

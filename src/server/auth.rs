@@ -459,7 +459,7 @@ async fn token_user(state: &AppState, token: &str) -> treat::Result<Option<user:
     if token.is_empty() {
         return Ok(None);
     }
-    let key = ApiTokenKey::of(token);
+    let key = tokens::token_key(token);
     let Some(found) = state
         .auth_runtime
         .tokens
