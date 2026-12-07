@@ -35,7 +35,6 @@ const tickDraw =
 const infoIn =
   "[animation:dogwoman-fade-in_var(--duration-base)_var(--ease-out)_var(--toast-icon-delay)_both,dogwoman-hop_var(--duration-gesture)_var(--ease-out)_var(--toast-icon-delay)]"
 
-/* The triangle rocks on its base. */
 const warningIn =
   "origin-[50%_85%] [animation:dogwoman-fade-in_var(--duration-base)_var(--ease-out)_var(--toast-icon-delay)_both,dogwoman-tilt_var(--duration-gesture)_var(--ease-out)_var(--toast-icon-delay)]"
 

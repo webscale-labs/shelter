@@ -109,9 +109,7 @@ const MONO = "var(--font-mono, ui-monospace, monospace)"
 const DISPLAY = "var(--font-display, ui-serif, Georgia, serif)"
 const THEME_COLORS = "var(--theme-color-properties)"
 
-/* ------------------------------------------------------------------------------------------ */
 /* Commands. Each works on every selection range and toggles: run twice, get the input back. */
-/* ------------------------------------------------------------------------------------------ */
 
 const FORMAT_EVENT = "input.format"
 
@@ -174,7 +172,6 @@ function toggleInline(format: InlineFormat): StateCommand {
             range: directed(range, from - size, to - size),
           }
         }
-        // Marks at the edges of the selection.
         if (to - from > 2 * size && hasMark(runIn(text, char, false), size) && hasMark(runIn(text, char, true), size)) {
           return {
             changes: [
@@ -185,7 +182,6 @@ function toggleInline(format: InlineFormat): StateCommand {
           }
         }
       }
-      // A cursor or selection somewhere inside formatted text.
       const node = enclosingNode(state, from, to, format.node)
       const open = node?.firstChild
       const close = node?.lastChild
@@ -481,10 +477,6 @@ function activeFormats(state: EditorState): FormatName[] {
   return [...found].sort()
 }
 
-/* ------------------------------------------------------------------------------------------ */
-/* Tracked ranges: inserted references and uploads in flight, mapped through every edit.       */
-/* ------------------------------------------------------------------------------------------ */
-
 class ReferenceValue extends RangeValue {
   constructor(readonly kind: MarkdownCompletionKind) {
     super()
@@ -587,44 +579,34 @@ function uploadFiles(
     })
     announce(`Uploading ${file.name}`)
 
+    const settle = (insert: string, userEvent: string) => {
+      if (!view.dom.isConnected) return false
+      const placeholder = findUpload(view.state, id)
+      const effects = removeUpload.of(id)
+      if (!placeholder || view.state.sliceDoc(placeholder.from, placeholder.to) !== placeholder.text) {
+        view.dispatch({ effects })
+        return false
+      }
+      view.dispatch({ changes: { from: placeholder.from, to: placeholder.to, insert }, effects, userEvent })
+      return true
+    }
+
     onUpload(file).then(
       (result) => {
-        if (!view.dom.isConnected) return
-        const placeholder = findUpload(view.state, id)
-        const effects = removeUpload.of(id)
-        if (!placeholder || view.state.sliceDoc(placeholder.from, placeholder.to) !== placeholder.text) {
-          view.dispatch({ effects })
-          return
-        }
         const alt = (result.alt ?? file.name).replace(/[[\]]/g, "")
-        view.dispatch({
-          changes: { from: placeholder.from, to: placeholder.to, insert: `![${alt}](${markdownUrl(result.url)})` },
-          effects,
-          userEvent: "input.upload",
-        })
-        announce(`Uploaded ${file.name}`)
+        if (settle(`![${alt}](${markdownUrl(result.url)})`, "input.upload")) announce(`Uploaded ${file.name}`)
       },
       () => {
         const message = `Couldn't upload ${file.name}`
         toast.error(message)
         announce(message)
-        if (!view.dom.isConnected) return
-        const placeholder = findUpload(view.state, id)
-        const effects = removeUpload.of(id)
-        if (!placeholder || view.state.sliceDoc(placeholder.from, placeholder.to) !== placeholder.text) {
-          view.dispatch({ effects })
-          return
-        }
-        view.dispatch({ changes: { from: placeholder.from, to: placeholder.to }, effects, userEvent: "delete.upload" })
+        settle("", "delete.upload")
       }
     )
   }
 }
 
-/* ------------------------------------------------------------------------------------------ */
-/* Live preview: renders markdown in place, except inside the span the cursor is in.            */
-/* The approach follows codemirror-markdown-hybrid (MIT) but works from the lezer syntax tree.  */
-/* ------------------------------------------------------------------------------------------ */
+/* The live preview approach follows codemirror-markdown-hybrid (MIT) but works from the lezer syntax tree. */
 
 const CHECK_PATH = `<path d="${TICK_PATH}" pathLength="1"/>`
 
@@ -1022,10 +1004,6 @@ const uploadShimmer = EditorView.decorations.compute([uploadsField], (state) => 
   return Decoration.set(marks, true)
 })
 
-/* ------------------------------------------------------------------------------------------ */
-/* Theme. Colors, fonts and motion all come from the Dogwoman CSS variables.                   */
-/* ------------------------------------------------------------------------------------------ */
-
 const highlightStyle = HighlightStyle.define([
   { tag: tags.heading, fontWeight: "600" },
   { tag: tags.strong, fontWeight: "700" },
@@ -1070,7 +1048,6 @@ const editorTheme = EditorView.theme({
   },
   ".cm-placeholder": { color: "var(--muted-foreground)" },
 
-  // Live preview
   ".cm-line.cm-md-heading": { fontFamily: DISPLAY, color: "var(--foreground)" },
   ".cm-line.cm-md-h1": { fontSize: "1.75rem", lineHeight: "2.5rem" },
   ".cm-line.cm-md-h2": { fontSize: "1.375rem", lineHeight: "2rem" },
@@ -1181,7 +1158,6 @@ const editorTheme = EditorView.theme({
   },
   ".cm-md-task[data-checked=true]:has(input:focus-visible)": { outlineColor: "var(--ring-primary)" },
 
-  // Completions rise into place like other Dogwoman popups.
   "&.cm-editor .cm-tooltip": {
     backgroundColor: "var(--popover)",
     color: "var(--popover-foreground)",
@@ -1222,10 +1198,6 @@ const editorTheme = EditorView.theme({
   ".cm-completionMatchedText": { textDecoration: "none", fontWeight: "700" },
   ".cm-md-completion-change .cm-completionLabel": { fontFamily: MONO, fontSize: "0.8125rem" },
 })
-
-/* ------------------------------------------------------------------------------------------ */
-/* Completions                                                                                 */
-/* ------------------------------------------------------------------------------------------ */
 
 const NO_COMPLETIONS: Record<string, true> = {
   InlineCode: true,
@@ -1298,10 +1270,6 @@ function completionSource(providers: () => MarkdownCompletionProvider[] | undefi
     return null
   }
 }
-
-/* ------------------------------------------------------------------------------------------ */
-/* Lazily loaded fence languages, raw/preview memory and the frame's height glide.             */
-/* ------------------------------------------------------------------------------------------ */
 
 let codeLanguages: readonly LanguageDescription[] | null = null
 let codeLanguagesLoad: Promise<readonly LanguageDescription[]> | null = null
@@ -1393,10 +1361,6 @@ function diffDocs(from: string, to: string): ChangeSpec {
   return { from: start, to: from.length - end, insert: to.slice(start, to.length - end) }
 }
 
-/* ------------------------------------------------------------------------------------------ */
-/* Toolbar                                                                                     */
-/* ------------------------------------------------------------------------------------------ */
-
 type Shortcut = { key: string; label?: string; shift?: boolean; keys?: string[] }
 
 const tooltipKbd =
@@ -1478,9 +1442,7 @@ const blockActions: ToolbarAction[] = [
   { id: "task", label: "Task list", icon: CheckListIcon, command: toggleTaskList },
 ]
 
-/* ------------------------------------------------------------------------------------------ */
-/* MarkdownEditor                                                                              */
-/* ------------------------------------------------------------------------------------------ */
+type EditorTab = "write" | "preview"
 
 type MarkdownEditorProps = {
   value?: string
@@ -1583,6 +1545,7 @@ function MarkdownEditor({
 
   const [labelledBy, setLabelledBy] = React.useState<string | undefined>()
   const labelId = ariaLabelledBy ?? labelledBy
+  const invalid = ariaInvalid === true || ariaInvalid === "true"
   const contentAttributes = React.useMemo(
     () =>
       EditorView.contentAttributes.of({
@@ -1595,9 +1558,9 @@ function MarkdownEditor({
         ...(id ? { id } : {}),
         ...(labelId ? { "aria-labelledby": labelId } : { "aria-label": ariaLabel ?? "Markdown" }),
         ...(ariaDescribedBy ? { "aria-describedby": ariaDescribedBy } : {}),
-        ...(ariaInvalid === true || ariaInvalid === "true" ? { "aria-invalid": "true" } : {}),
+        ...(invalid ? { "aria-invalid": "true" } : {}),
       }),
-    [id, labelId, ariaLabel, ariaDescribedBy, ariaInvalid]
+    [id, labelId, ariaLabel, ariaDescribedBy, invalid]
   )
 
   const focusToolbar = React.useCallback(() => {
@@ -1719,7 +1682,7 @@ function MarkdownEditor({
                 )
                 return true
               }
-              // HTML without a plain-text flavor still pastes as its text in v1.
+              // HTML-only clipboards paste as their text content.
               const html = data.getData("text/html")
               if (!text && html) {
                 event.preventDefault()
@@ -1785,7 +1748,6 @@ function MarkdownEditor({
       view.destroy()
       viewRef.current = null
     }
-    // Created once per mount; the effects below keep it in sync with props.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -1880,8 +1842,7 @@ function MarkdownEditor({
     storeRawMode(variant, next)
   }
 
-  // Preview
-  const [tab, setTab] = React.useState<"write" | "preview">("write")
+  const [tab, setTab] = React.useState<EditorTab>("write")
   const [preview, setPreview] = React.useState<{ markdown: string; content: React.ReactNode } | null>(null)
   const [previewLoading, setPreviewLoading] = React.useState(false)
   const [previewHeight, setPreviewHeight] = React.useState<number>()
@@ -1914,7 +1875,7 @@ function MarkdownEditor({
     )
   }
 
-  const showTab = (next: "write" | "preview") => {
+  const showTab = (next: EditorTab) => {
     if (next === "preview" && renderPreview) {
       const markdownText = viewRef.current?.state.doc.toString() ?? lastValue.current
       setPreviewHeight(frameRef.current?.offsetHeight)
@@ -2060,7 +2021,6 @@ function MarkdownEditor({
     </Toolbar.Root>
   )
 
-  const invalid = ariaInvalid === true || ariaInvalid === "true"
   const frameClassName = cn(
     "relative w-full min-w-0 rounded-sm border border-input bg-background text-foreground",
     "outline-solid outline-0 outline-transparent",
@@ -2076,7 +2036,7 @@ function MarkdownEditor({
       data-disabled={disabled || undefined}
       className={cn("group/markdown-editor flex w-full min-w-0 flex-col gap-2", className)}
     >
-      <Tabs value={tab} onValueChange={(next) => showTab(next as "write" | "preview")} className="gap-2">
+      <Tabs value={tab} onValueChange={(next) => showTab(next as EditorTab)} className="gap-2">
         <div data-slot="markdown-editor-header" className="flex min-h-8 flex-wrap items-end gap-x-3 gap-y-1">
           {renderPreview && (
             <TabsList className="w-auto gap-3 border-b-0">

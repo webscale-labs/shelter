@@ -367,7 +367,6 @@ const MenuRadioContext = React.createContext<{ value: unknown; dotId: string; en
   enterFromEmpty: false,
 })
 
-/* Same feel as RadioGroup's dot. */
 const dotSpring = { type: "spring", stiffness: 500, damping: 32, mass: 0.6 } as const
 
 const dotEase = [0.23, 1, 0.32, 1] as const

@@ -6,16 +6,8 @@ import { SkeletonBox as SkulletBox } from "skullet/react"
 import { cn } from "@/lib/utils"
 
 /*
- * Skeletons come from Skullet: `Skeleton` lays its content out unseen and draws a bar for each
- * line of text and a block for each image or control, so nothing moves when the content arrives.
- * Pass `data` with a `sample` to draw your own component from sample data, or `loading` to
- * measure the children as they are. `SkeletonSuspense` is a Suspense boundary with a measured
- * fallback, and `SkulletProvider` sets the reveal for everything inside.
- *
- * The theme sets the colours and radius through `--skullet-*` (dogwoman.css). Every bar on the
- * page shares one diagonal shimmer that moves at the same pace however wide a bar is, and holds
- * still under reduced motion. Skullet remembers each skeleton's last shape in localStorage, so
- * call `forgetShapes` on sign-out.
+ * The theme sets Skullet's colours and radius through `--skullet-*` (dogwoman.css). Skullet
+ * remembers each skeleton's last shape in localStorage, so call `forgetShapes` on sign-out.
  */
 
 /**

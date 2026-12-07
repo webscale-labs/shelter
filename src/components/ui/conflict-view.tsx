@@ -32,8 +32,6 @@ import {
 import { plural, shortId } from "@/lib/format"
 import { cn, isEditableTarget, prefersReducedMotion } from "@/lib/utils"
 
-/* --- Data model and parser --- */
-
 /**
  * One term of a jj conflict: a side (a version that wants to land) or a base (the version
  * a side started from). `label` is jj's own marker text for the term, without the
@@ -290,7 +288,6 @@ export function parseJjConflictMarkers(text: string): Region[] {
   if (resolved.length > 0) regions.push({ kind: "resolved", lines: resolved })
   return regions
 }
-/* --- View --- */
 
 type ConflictRegion = Extract<Region, { kind: "conflict" }>
 
@@ -424,7 +421,6 @@ function DiffCode({ path, from, to }: { path: string; from: string[]; to: string
   return <PierreFileDiff fileDiff={diff} options={DIFF_OPTIONS} style={DIFF_VARIABLES} className="block" />
 }
 
-/* One term with its rail. Sides carry a palette rail; bases a dashed neutral one. */
 function TermSection({
   rail,
   label,
@@ -446,6 +442,15 @@ function sideRail(index: number) {
   return SIDE_RAILS[index % SIDE_RAILS.length]
 }
 
+/* Sides and bases interleaved as jj writes them: side 1, base 1, side 2, …, side n + 1. */
+function interleavedTerms(region: ConflictRegion) {
+  return region.sides.flatMap((side, index) => {
+    const base = region.bases[index]
+    const sideTerm = { term: side, isBase: false, index }
+    return base ? [sideTerm, { term: base, isBase: true, index }] : [sideTerm]
+  })
+}
+
 const BASE_RAIL = "border-dashed border-muted-foreground"
 
 function ConflictRegionView({
@@ -463,51 +468,39 @@ function ConflictRegionView({
   mode: ConflictMode
   actions?: React.ReactNode
 }) {
-  const sections: React.ReactNode[] = []
-  const [first, ...rest] = region.sides
-  if (mode === "diff") {
-    sections.push(
-      <TermSection key="side-1" rail={sideRail(0)} label={<TermLabel term={first} title="Side 1" />}>
-        {first.lines.length ? <SnapshotCode path={path} lines={first.lines} /> : <EmptyTerm>Side 1 removes these lines.</EmptyTerm>}
-      </TermSection>
-    )
-    rest.forEach((side, offset) => {
-      const base = region.bases[offset]
-      sections.push(
-        <TermSection
-          key={`side-${offset + 2}`}
-          rail={sideRail(offset + 1)}
-          label={<TermLabel term={side} title={`Side ${offset + 2}`} detail={`changes from base ${offset + 1}`} />}
-        >
-          <DiffCode path={path} from={base?.lines ?? []} to={side.lines} />
-        </TermSection>
-      )
-    })
-  } else {
-    region.sides.forEach((side, sideIndex) => {
-      sections.push(
-        <TermSection key={`side-${sideIndex + 1}`} rail={sideRail(sideIndex)} label={<TermLabel term={side} title={`Side ${sideIndex + 1}`} />}>
-          {side.lines.length ? (
-            <SnapshotCode path={path} lines={side.lines} />
+  const sections =
+    mode === "diff"
+      ? region.sides.map((side, sideIndex) =>
+          sideIndex === 0 ? (
+            <TermSection key="side-1" rail={sideRail(0)} label={<TermLabel term={side} title="Side 1" />}>
+              {side.lines.length ? <SnapshotCode path={path} lines={side.lines} /> : <EmptyTerm>Side 1 removes these lines.</EmptyTerm>}
+            </TermSection>
           ) : (
-            <EmptyTerm>Side {sideIndex + 1} removes these lines.</EmptyTerm>
-          )}
-        </TermSection>
-      )
-      const base = region.bases[sideIndex]
-      if (base) {
-        sections.push(
-          <TermSection key={`base-${sideIndex + 1}`} rail={BASE_RAIL} label={<TermLabel term={base} title={`Base ${sideIndex + 1}`} />}>
-            {base.lines.length ? (
-              <SnapshotCode path={path} lines={base.lines} />
-            ) : (
-              <EmptyTerm>Base {sideIndex + 1} has no lines here.</EmptyTerm>
-            )}
-          </TermSection>
+            <TermSection
+              key={`side-${sideIndex + 1}`}
+              rail={sideRail(sideIndex)}
+              label={<TermLabel term={side} title={`Side ${sideIndex + 1}`} detail={`changes from base ${sideIndex}`} />}
+            >
+              <DiffCode path={path} from={region.bases[sideIndex - 1]?.lines ?? []} to={side.lines} />
+            </TermSection>
+          )
         )
-      }
-    })
-  }
+      : interleavedTerms(region).map(({ term, isBase, index: termIndex }) => {
+          const title = `${isBase ? "Base" : "Side"} ${termIndex + 1}`
+          return (
+            <TermSection
+              key={title}
+              rail={isBase ? BASE_RAIL : sideRail(termIndex)}
+              label={<TermLabel term={term} title={title} />}
+            >
+              {term.lines.length ? (
+                <SnapshotCode path={path} lines={term.lines} />
+              ) : (
+                <EmptyTerm>{isBase ? `${title} has no lines here.` : `${title} removes these lines.`}</EmptyTerm>
+              )}
+            </TermSection>
+          )
+        })
 
   const summary = `Conflict ${index + 1} of ${total} · ${region.sides.length} ${plural(region.sides.length, "side")}`
 
@@ -593,8 +586,8 @@ function FileLevelSummary({
   renderRegionActions?: ConflictViewOptions["renderRegionActions"]
 }) {
   const region = file.regions.find((item): item is ConflictRegion => item.kind === "conflict")
-  const actions = region ? renderRegionActions?.(region, 0) : undefined
   if (!region) return <EmptyTerm>jj recorded no terms for this conflict.</EmptyTerm>
+  const actions = renderRegionActions?.(region, 0)
 
   const explain = (term: Term, isBase: boolean) => {
     switch (file.fileConflict) {
@@ -609,21 +602,15 @@ function FileLevelSummary({
     }
   }
 
-  const rows: React.ReactNode[] = []
-  region.sides.forEach((side, index) => {
-    rows.push(
-      <TermSection key={`side-${index}`} rail={sideRail(index)} label={<TermLabel term={side} title={`Side ${index + 1}`} />}>
-        <p className="px-3 pb-2 text-label text-foreground">{explain(side, false)}</p>
+  const rows = interleavedTerms(region).map(({ term, isBase, index }) => {
+    const title = `${isBase ? "Base" : "Side"} ${index + 1}`
+    return (
+      <TermSection key={title} rail={isBase ? BASE_RAIL : sideRail(index)} label={<TermLabel term={term} title={title} />}>
+        <p className={cn("px-3 pb-2 text-label", isBase ? "text-muted-foreground" : "text-foreground")}>
+          {explain(term, isBase)}
+        </p>
       </TermSection>
     )
-    const base = region.bases[index]
-    if (base) {
-      rows.push(
-        <TermSection key={`base-${index}`} rail={BASE_RAIL} label={<TermLabel term={base} title={`Base ${index + 1}`} />}>
-          <p className="px-3 pb-2 text-label text-muted-foreground">{explain(base, true)}</p>
-        </TermSection>
-      )
-    }
   })
 
   return (
@@ -638,10 +625,23 @@ function FileLevelSummary({
   )
 }
 
+type ConflictViewParts = {
+  meta: React.ReactNode
+  actions: React.ReactNode
+  body: React.ReactNode
+  onKeyDown: (event: React.KeyboardEvent) => void
+}
+
+function Command({ children }: { children: React.ReactNode }) {
+  return <code className="rounded-sm bg-secondary px-1 font-mono text-foreground">{children}</code>
+}
+
 /**
  * State and parts for a conflicted file, shared by `ConflictView` and `DiffFile`. Returns the
  * header's meta and actions, the body, and a keydown handler for n / p; `null` without a file.
  */
+function useConflictView(options: ConflictViewOptions & { file: ConflictFile }): ConflictViewParts
+function useConflictView(options: ConflictViewOptions): ConflictViewParts | null
 function useConflictView({
   file,
   mode: modeProp,
@@ -651,7 +651,7 @@ function useConflictView({
   renderRegionActions,
   help,
   contextLines = 3,
-}: ConflictViewOptions) {
+}: ConflictViewOptions): ConflictViewParts | null {
   const [uncontrolledMode, setUncontrolledMode] = React.useState<ConflictMode>(defaultMode)
   const mode = modeProp ?? uncontrolledMode
   const bodyRef = React.useRef<HTMLDivElement>(null)
@@ -746,23 +746,24 @@ function useConflictView({
               Next conflict <Kbd>n</Kbd>
             </TooltipContent>
           </Tooltip>
+          <ToggleGroup
+            type="single"
+            size="sm"
+            value={mode}
+            onValueChange={(next) => next && setMode(next as ConflictMode)}
+            aria-label="Conflict display"
+          >
+            <ToggleGroupItem value="diff">Diff</ToggleGroupItem>
+            <ToggleGroupItem value="sides">Sides</ToggleGroupItem>
+          </ToggleGroup>
         </>
-      )}
-      {total > 0 && (
-        <ToggleGroup
-          type="single"
-          size="sm"
-          value={mode}
-          onValueChange={(next) => next && setMode(next as ConflictMode)}
-          aria-label="Conflict display"
-        >
-          <ToggleGroupItem value="diff">Diff</ToggleGroupItem>
-          <ToggleGroupItem value="sides">Sides</ToggleGroupItem>
-        </ToggleGroup>
       )}
     </div>
   )
 
+  const conflictIndices = file.regions.flatMap((region, index) => (region.kind === "conflict" ? [index] : []))
+  const firstConflict = conflictIndices[0] ?? Infinity
+  const lastConflict = conflictIndices.at(-1) ?? -1
   let conflictIndex = 0
   const body = (
     <div ref={bodyRef} data-slot="conflict-view-body" data-mode={mode} className="border-t bg-card pb-1">
@@ -776,8 +777,8 @@ function useConflictView({
                 key={`resolved-${index}`}
                 path={file.path}
                 lines={region.lines}
-                before={file.regions.slice(0, index).some((item) => item.kind === "conflict")}
-                after={file.regions.slice(index + 1).some((item) => item.kind === "conflict")}
+                before={index > firstConflict}
+                after={index < lastConflict}
                 contextLines={contextLines}
               />
             )
@@ -800,10 +801,8 @@ function useConflictView({
         <p data-slot="conflict-view-help" className="px-3 pt-2 pb-1.5 text-caption text-muted-foreground">
           {help ?? (
             <>
-              Resolve it locally: run{" "}
-              <code className="rounded-sm bg-secondary px-1 font-mono text-foreground">jj new {changeId ?? "<change>"}</code>, then{" "}
-              <code className="rounded-sm bg-secondary px-1 font-mono text-foreground">jj resolve {file.path}</code>, and squash the
-              fix back with <code className="rounded-sm bg-secondary px-1 font-mono text-foreground">jj squash</code>.
+              Resolve it locally: run <Command>jj new {changeId ?? "<change>"}</Command>, then{" "}
+              <Command>jj resolve {file.path}</Command>, and squash the fix back with <Command>jj squash</Command>.
             </>
           )}
         </p>
@@ -846,7 +845,7 @@ function ConflictView({
   onKeyDown,
   ...props
 }: ConflictViewProps) {
-  const view = useConflictView({ file, mode, defaultMode, onModeChange, changeId, renderRegionActions, help, contextLines })!
+  const view = useConflictView({ file, mode, defaultMode, onModeChange, changeId, renderRegionActions, help, contextLines })
 
   return (
     <section

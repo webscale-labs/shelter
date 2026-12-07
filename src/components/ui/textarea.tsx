@@ -28,9 +28,8 @@ const FIELD_SIZING = typeof CSS !== "undefined" && CSS.supports("field-sizing", 
  * growing in both modes.
  */
 type HeightGlide = {
-  /* Runs after React commits a new `value`. Typed edits have already glided. */
+  /* Typed edits have already glided. */
   valueChanged: () => void
-  /* Runs when web fonts load, which changes the text's widths. */
   fontsChanged: () => void
   destroy: () => void
 }
@@ -39,7 +38,7 @@ type Box = {
   style: TextStyle
   /* The width the text wraps at: the content box without a scrollbar. */
   wrapWidth: number
-  /* Vertical padding and border. */
+  /* Vertical padding plus border; `borderY` is the border alone. */
   inset: number
   borderY: number
   borderBox: boolean
@@ -90,9 +89,9 @@ function glideHeight(textarea: HTMLTextAreaElement): HeightGlide {
     textarea.style.height = `${next}px`
   }
 
-  const fit = (natural: number): Fit => ({
-    height: Math.max(box!.minHeight, Math.min(natural, box!.maxHeight)),
-    overflows: natural > box!.maxHeight,
+  const fit = ({ minHeight, maxHeight }: Box, natural: number): Fit => ({
+    height: Math.max(minHeight, Math.min(natural, maxHeight)),
+    overflows: natural > maxHeight,
   })
 
   // The `height` the text needs within min and max, and whether it overflows max and scrolls.
@@ -102,7 +101,7 @@ function glideHeight(textarea: HTMLTextAreaElement): HeightGlide {
 
     // A textarea shows one more line than pretext when its text is empty or ends with a newline.
     const extraLine = shown === "" || shown.endsWith("\n") ? box.style.lineHeight : 0
-    return fit(textHeight(shown, box.style, box.wrapWidth, PRE_WRAP) + extraLine + (box.borderBox ? box.inset : 0))
+    return fit(box, textHeight(shown, box.style, box.wrapWidth, PRE_WRAP) + extraLine + (box.borderBox ? box.inset : 0))
   }
 
   // Without `field-sizing`, the text's height is the scroll height at the smallest box.
@@ -112,7 +111,7 @@ function glideHeight(textarea: HTMLTextAreaElement): HeightGlide {
     textarea.style.height = "0px"
     const scroll = textarea.scrollHeight
     textarea.style.height = inline
-    return fit(box.borderBox ? scroll + box.borderY : scroll - (box.inset - box.borderY))
+    return fit(box, box.borderBox ? scroll + box.borderY : scroll - (box.inset - box.borderY))
   }
 
   const settleAt = (real: number) => {

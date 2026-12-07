@@ -24,10 +24,6 @@ import {
 } from "@/lib/diffs"
 import { cn, durationMs, EASE_OUT, isEditableTarget, prefersReducedMotion } from "@/lib/utils"
 
-/* ---------------------------------------------------------------------------------------------
- * Types
- * ------------------------------------------------------------------------------------------- */
-
 /**
  * One file of a diff. `patch` is a unified diff for this file and the primary input, because the
  * server shapes the hunks. `oldContents` and `newContents` are the alternative: the diff is then
@@ -66,10 +62,6 @@ type PierreOptions = FileDiffOptions<DiffAnnotation<unknown>, undefined>
 type TokenHandler = NonNullable<PierreOptions["onTokenEnter"]>
 
 const WIDE_QUERY = "(min-width: 1024px)"
-
-/* ---------------------------------------------------------------------------------------------
- * Diff data
- * ------------------------------------------------------------------------------------------- */
 
 function parseFile(file: DiffFileData): FileDiffMetadata | null {
   if (file.status === "binary") return null
@@ -139,10 +131,6 @@ function useLatest<T>(value: T) {
   })
   return ref
 }
-
-/* ---------------------------------------------------------------------------------------------
- * Height glide
- * ------------------------------------------------------------------------------------------- */
 
 /*
  * Glides a file between its full height and its header, like Collapsible's panel. Pierre owns the
@@ -293,10 +281,6 @@ function useHeightGlide(
   return { collapse, expand }
 }
 
-/* ---------------------------------------------------------------------------------------------
- * DiffFile
- * ------------------------------------------------------------------------------------------- */
-
 type DiffFileProps<T> = Omit<React.ComponentProps<"section">, "children"> & {
   file: DiffFileData
   layout?: DiffLayout
@@ -362,7 +346,6 @@ function DiffFile<T = unknown>({
   // On a cold page Pierre can leave a diff empty if it mounts before its highlighter loads, so the
   // file shows just its header for that first moment.
   const highlighterReady = useHighlighterReady(file.path)
-  // Split diffs wait for a wide window, as in the wireframes.
   const wide = useMediaQuery(WIDE_QUERY)
   const effectiveLayout = wide ? layout : "stacked"
 
@@ -389,12 +372,14 @@ function DiffFile<T = unknown>({
   }
 
   // Viewed is controlled: the file folds when the parent accepts the change, not when it's asked.
+  const followViewed = React.useEffectEvent((next: boolean) => {
+    if (next !== collapsed) setCollapsed(next)
+  })
   const previousViewed = React.useRef(viewed)
   React.useEffect(() => {
     if (previousViewed.current === viewed) return
     previousViewed.current = viewed
-    if (viewed !== undefined && viewed !== collapsed) setCollapsed(viewed)
-    // Only a change in `viewed` should fold or open the file.
+    if (viewed !== undefined) followViewed(viewed)
   }, [viewed])
 
   // Rendering thousands of lines blocks the page for a moment, so the spinner paints first. The
@@ -601,10 +586,6 @@ function DiffFilePlaceholder({ className, ...props }: React.ComponentProps<"div"
     />
   )
 }
-
-/* ---------------------------------------------------------------------------------------------
- * DiffView
- * ------------------------------------------------------------------------------------------- */
 
 type DiffViewProps<T> = Omit<React.ComponentProps<"div">, "children"> & {
   files: readonly DiffFileData[]

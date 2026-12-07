@@ -24,11 +24,11 @@ let measureContext: CanvasRenderingContext2D | null = null
 /* The widest digit in the element's font, in em, so the slot scales with font size. */
 function widestDigit(element: HTMLElement) {
   const style = getComputedStyle(element)
-  measureContext ??= document.createElement("canvas").getContext("2d")
-  if (!measureContext) return undefined
+  const context = (measureContext ??= document.createElement("canvas").getContext("2d"))
+  if (!context) return undefined
   const size = parseFloat(style.fontSize)
-  measureContext.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
-  return Math.max(...DIGITS.map((digit) => measureContext!.measureText(digit).width)) / size
+  context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
+  return Math.max(...DIGITS.map((digit) => context.measureText(digit).width)) / size
 }
 
 /**

@@ -91,7 +91,8 @@ function AvatarGroup({
     if (!fan || !group) return
 
     const index = () => {
-      const stacked = (Array.from(group.children) as HTMLElement[]).filter((child) => {
+      const stacked = [...group.children].filter((child): child is HTMLElement => {
+        if (!(child instanceof HTMLElement)) return false
         const { position } = getComputedStyle(child)
         return position !== "fixed" && position !== "absolute"
       })
