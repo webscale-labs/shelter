@@ -348,7 +348,7 @@ pub(crate) async fn insert_user(state: &AppState, username: &str, is_admin: bool
             verified: true,
             password_hash: None,
             password_signup: None,
-            session_version: treat_auth::SessionVersion([7; 16]),
+            session_version: treat_auth::SessionVersion::from_bytes([7; 16]),
         })
         .await
         .unwrap();

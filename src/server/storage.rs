@@ -49,6 +49,7 @@ use treat::assets::DirectoryStore;
 use treat::assets::S3Store;
 use treat::assets::sqlx;
 use treat::assets::sqlx::SqlitePool;
+use treat::sqlite::{WriteQueue, WriteTx};
 use treat::assets::sqlx::sqlite::SqliteConnectOptions;
 use treat::assets::sqlx::sqlite::SqliteJournalMode;
 use uuid::Uuid;
@@ -326,6 +327,9 @@ pub struct Released {
 
 pub struct Storage {
     pool: SqlitePool,
+    /// Each write transaction takes a turn of the file's write queue, which the asset service and
+    /// treat-auth share, so none of them fails with `database is locked`.
+    queue: WriteQueue,
     assets: AssetService,
     description: String,
     /// The local directory of the database, which also holds the jj caches (`jj/`).
@@ -386,6 +390,7 @@ impl Storage {
             .filter(|parent| !parent.as_os_str().is_empty())
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         Ok(Self {
+            queue: WriteQueue::new(pool.clone()),
             pool,
             assets,
             description,
@@ -431,7 +436,7 @@ impl Storage {
         op: &pb::StoredOperation,
     ) -> ApiResult<bool> {
         let id = config_id(config)?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.queue.begin().await?;
         let created = sqlx::query(
             "INSERT INTO shelter_projects (project_id, path, sort_key, config) \
              VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -480,7 +485,7 @@ impl Storage {
     /// epoch). A pending schedule keeps its date, so a repeated request doesn't extend the
     /// delay. Fails with `project_not_found` if the project doesn't exist.
     pub async fn schedule_deletion(&self, project: ProjectId, delete_at: i64) -> ApiResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.queue.begin().await?;
         if !project_exists(&mut tx, project).await? {
             return Err(gone(project));
         }
@@ -501,7 +506,7 @@ impl Storage {
     /// from their start, so one of them wins: the cancel keeps the project, or the deletion
     /// removes it and the cancel fails with `project_not_found`.
     pub async fn cancel_deletion(&self, project: ProjectId) -> ApiResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.queue.begin().await?;
         if !project_exists(&mut tx, project).await? {
             return Err(gone(project));
         }
@@ -544,7 +549,7 @@ impl Storage {
         config: &pb::ProjectConfig,
         description: String,
     ) -> ApiResult<pb::StoredOperation> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.queue.begin().await?;
         let updated = sqlx::query(
             "UPDATE shelter_projects SET path = ?, sort_key = ?, config = ? WHERE project_id = ?",
         )
@@ -583,7 +588,7 @@ impl Storage {
     /// packs (published or not) are released, so the asset collection removes their bytes, and
     /// its operations and record are deleted. Returns `false` if it doesn't exist.
     pub async fn delete_project(&self, project: ProjectId) -> ApiResult<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.queue.begin().await?;
         let deleted = self.delete_records(&mut tx, project).await?;
         tx.commit().await?;
         Ok(deleted)
@@ -595,7 +600,7 @@ impl Storage {
     /// deleted the project; `None` when nothing is scheduled, the schedule isn't due, or a cancel
     /// claimed it first.
     pub async fn delete_due(&self, project: ProjectId, now: i64) -> ApiResult<Option<ProjectPath>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.queue.begin().await?;
         let due: Option<i64> = sqlx::query_scalar(
             "DELETE FROM shelter_deletions WHERE project_id = ? AND delete_at <= ? \
              RETURNING delete_at",
@@ -628,7 +633,7 @@ impl Storage {
     /// project record was gone.
     async fn delete_records(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        tx: &mut WriteTx,
         project: ProjectId,
     ) -> ApiResult<bool> {
         let namespace = project.namespace();
@@ -769,7 +774,7 @@ impl Storage {
         project: ProjectId,
         op: &pb::StoredOperation,
     ) -> ApiResult<bool> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.queue.begin().await?;
         if !insert_op(&mut *tx, project, op).await? {
             return Ok(false);
         }
@@ -815,7 +820,7 @@ impl Storage {
         let namespace = project.namespace();
         let bytes = (&file.head[..]).chain(&file.pack[..]);
         self.assets.put(&namespace, Some(&id), bytes).await?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.queue.begin().await?;
         sqlx::query(
             "INSERT INTO shelter_packs (project_id, pack_id, uploaded_at) VALUES (?, ?, ?) \
              ON CONFLICT (project_id, pack_id) DO UPDATE SET \
@@ -902,7 +907,7 @@ impl Storage {
         let namespace = project.namespace();
         let id = self.assets.put(&namespace, None, &body[..]).await?;
         let clone_id = id.to_string();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.queue.begin().await?;
         sqlx::query(
             "UPDATE shelter_clones SET view_key = NULL, retired_at = ? \
              WHERE project_id = ? AND kind = ? AND view_key IS NOT NULL AND clone_id != ?",
@@ -953,7 +958,7 @@ impl Storage {
         let namespace = project.namespace();
         let id = self.assets.put(&namespace, None, body).await?;
         let archive_id = id.to_string();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.queue.begin().await?;
         let inserted = sqlx::query(
             "INSERT INTO shelter_archives (project_id, archive_id) VALUES (?, ?) \
              ON CONFLICT DO NOTHING",
@@ -1004,7 +1009,7 @@ impl Storage {
     ) -> ApiResult<()> {
         let namespace = project.namespace();
         let id = self.assets.put(&namespace, None, body).await?;
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.queue.begin().await?;
         let inserted = sqlx::query(
             "INSERT INTO shelter_nars (project_id, path_hash, nar_hash, narinfo, nar_id, created_at) \
              VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -1081,7 +1086,7 @@ impl Storage {
         builds: &[BuildArtifact],
         now: i64,
     ) -> ApiResult<()> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.queue.begin().await?;
         sqlx::query("DELETE FROM shelter_builds WHERE project_id = ? AND commit_id = ?")
             .bind(project.as_bytes())
             .bind(commit)
@@ -1146,7 +1151,7 @@ impl Storage {
     /// objects). Returns how many there were.
     pub async fn drop_clones(&self, project: ProjectId) -> ApiResult<u64> {
         let namespace = project.namespace();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.queue.begin().await?;
         let clones: Vec<String> = sqlx::query_scalar(
             "DELETE FROM shelter_clones WHERE project_id = ? RETURNING clone_id",
         )
@@ -1170,7 +1175,7 @@ impl Storage {
     pub async fn release_expired(&self, now: i64) -> ApiResult<Released> {
         let upload_cutoff = now - saturating_i64(UPLOAD_GRACE.as_millis());
         let superseded_cutoff = now - saturating_i64(SUPERSEDED_GRACE.as_millis());
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.queue.begin().await?;
         let packs: Vec<(Vec<u8>, String)> = sqlx::query_as(
             "DELETE FROM shelter_packs \
              WHERE (published = 0 AND uploaded_at < ?) OR retired_at < ? \
