@@ -123,7 +123,7 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
         </div>
         <aside className="flex min-w-0 w-full shrink-0 flex-col gap-2.5 lg:w-[300px]">
           <InputsCard inputs={flakeInputs(nix?.inputs ?? [], view.lock)} />
-          <FlakeBinaryCache path={path} />
+          <FlakeBinaryCache path={path} publicKey={view.cachePublicKey} />
         </aside>
       </div>
     </div>

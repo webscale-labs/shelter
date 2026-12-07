@@ -60,10 +60,10 @@ export function UseFlake({ path, commit }: { path: string; commit: string }) {
 
 /**
  * The project's signed Nix binary cache: the substituter URL and the key line an operator adds to
- * `trusted-public-keys`. The key itself is printed by `shelter-server` at startup, so the page
- * names it rather than repeating it.
+ * `trusted-public-keys`, which the server hands over with the flake so the page never tells the
+ * reader to go find it in the startup log.
  */
-export function FlakeBinaryCache({ path }: { path: string }) {
+export function FlakeBinaryCache({ path, publicKey }: { path: string; publicKey: string }) {
   const origin = useOrigin();
   const substituter = origin === null ? null : `${origin}${projectCacheHref(path)}`;
   const label =
@@ -80,17 +80,22 @@ export function FlakeBinaryCache({ path }: { path: string }) {
           {label}
         </span>
       </div>
+      <div className="flex min-w-0 items-baseline gap-2 text-caption">
+        <span className="text-muted-foreground">Public key</span>
+        <div className="flex-1" />
+        <span className="truncate font-mono font-bold text-foreground" title={publicKey}>
+          {publicKey}
+        </span>
+      </div>
       <div className="mt-1 flex min-w-0 flex-col gap-1.5">
         <Snippet
           lines={[
             `nix.settings.substituters = [ "${substituter ?? ""}" ];`,
-            'nix.settings.trusted-public-keys = [ "shelter-cache:<key>" ];',
+            `nix.settings.trusted-public-keys = [ "${publicKey}" ];`,
           ]}
         />
         <p className="text-caption text-muted-foreground">
-          <span className="font-mono">shelter-server</span> logs the public key at startup (
-          <span className="font-mono">nix-cache.key</span> in its data directory). Built by CI in sandboxed
-          microVMs from trunk; proposal builds are never pushed here.
+          Built by CI in sandboxed microVMs from trunk; proposal builds are never pushed here.
         </p>
       </div>
     </Card>

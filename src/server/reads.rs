@@ -1124,6 +1124,9 @@ pub struct FlakeView {
     pub nix: Option<FlakeNix>,
     /// `flake.lock`, when the commit has it and it could be read.
     pub lock: Option<FlakeLock>,
+    /// The `trusted-public-keys` line of the project's Nix binary cache, so the page shows the
+    /// key an operator pins instead of naming where to find it.
+    pub cache_public_key: String,
     pub problems: Vec<String>,
 }
 
@@ -1234,6 +1237,7 @@ pub async fn flake(
                 commit: CommitSummary::from(&info),
                 nix,
                 lock,
+                cache_public_key: state.nix_cache.public_key(),
                 problems,
             }))
         })
