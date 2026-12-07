@@ -181,6 +181,7 @@ pub async fn update_proposal(
     title: Option<String>,
     body: Option<String>,
     proposal_state: Option<ProposalState>,
+    closes: Option<Vec<i64>>,
 ) -> treat::Result<ProposalDetail> {
     async {
         let path = reads::project_path(&path)?;
@@ -188,6 +189,7 @@ pub async fn update_proposal(
             title,
             body,
             state: proposal_state,
+            closes,
         };
         service::update(
             state,

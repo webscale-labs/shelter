@@ -49,7 +49,7 @@
 //! | Write | Body | Effect |
 //! | --- | --- | --- |
 //! | `POST proposals` | [`CreateProposal`](crate::server::proposals::service::CreateProposal) | opens a proposal (`201`) |
-//! | `PATCH proposals/{n}` | [`ProposalPatch`](crate::server::proposals::service::ProposalPatch) | edits the title, body, or state (`draft`, `open` also reopening, `closed`) |
+//! | `PATCH proposals/{n}` | [`ProposalPatch`](crate::server::proposals::service::ProposalPatch) | edits the title, body, state (`draft`, `open` also reopening, `closed`), or the issues it closes |
 //! | `PUT proposals/{n}/cuts/{change_id}` | `{ "replaces"?: change_id }` | adds a cut point, or moves the one at `replaces` |
 //! | `DELETE proposals/{n}/cuts/{change_id}` | — | removes a cut point |
 //! | `POST proposals/{n}/threads` | [`NewThread`](crate::server::proposals::threads::NewThread) | opens a diff thread (`201`, [`DiffThread`](crate::server::proposals::threads::DiffThread)) |

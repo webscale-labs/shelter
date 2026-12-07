@@ -140,6 +140,9 @@ pub struct ProposalPatch {
     pub title: Option<String>,
     pub body: Option<String>,
     pub state: Option<ProposalState>,
+    /// The full set of issue numbers the proposal closes, replacing its current links; `None`
+    /// leaves them alone.
+    pub closes: Option<Vec<i64>>,
 }
 
 /// The query of a proposal list.
@@ -913,6 +916,10 @@ pub async fn update(
         let row = find(state, &target, number).await?;
         authorize(state, &target, &row, caller).await?;
         ensure_mutable(&row, false)?;
+        let closes = match &patch.closes {
+            Some(numbers) => Some(issue_ids(state, &target, numbers).await?),
+            None => None,
+        };
         let proposal = &row.proposal;
         let now = Utc::now();
         let mut edit = proposal::ActiveModel {
@@ -982,6 +989,11 @@ pub async fn update(
         let txn = state.db.begin().await.map_err(db_err)?;
         if !reopened {
             edit.update(&txn).await.map_err(db_err)?;
+        }
+        if let Some(closes) = closes {
+            rows::set_linked_issues(&txn, &proposal.id, &closes, now)
+                .await
+                .map_err(db_err)?;
         }
         if let Some((from, to, seq)) = transition {
             let payload = json!({ "from": from.as_str(), "to": to.as_str(), "op_seq": seq });

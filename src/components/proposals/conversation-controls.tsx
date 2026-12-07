@@ -85,9 +85,24 @@ export function ProposalMenu({ path, detail }: { path: string; detail: ProposalD
   const [editing, setEditing] = React.useState(false);
   const [title, setTitle] = React.useState(item.title);
   const [body, setBody] = React.useState(detail.body);
+  const [closesText, setClosesText] = React.useState(detail.issues.map((issue) => `#${issue.number}`).join(", "));
+  const [closesError, setClosesError] = React.useState<string | null>(null);
   const action = useMutation();
   if (!detail.can_edit || item.state === "merged") return null;
-  const setState = (state: ProposalState) => action.run(() => updateProposal(path, item.number, null, null, state));
+  const setState = (state: ProposalState) => action.run(() => updateProposal(path, item.number, null, null, state, null));
+  const save = () => {
+    const numbers: number[] = [];
+    for (const part of closesText.split(/[\s,]+/).filter(Boolean)) {
+      const value = part.replace(/^#/, "");
+      if (!/^[1-9]\d*$/.test(value) || Number(value) > 2147483647) {
+        setClosesError(`“${part}” is not an issue number.`);
+        return;
+      }
+      numbers.push(Number(value));
+    }
+    setClosesError(null);
+    void action.run(() => updateProposal(path, item.number, title, body, null, numbers), () => setEditing(false));
+  };
   return (
     <div className="flex items-center gap-2">
       <ActionError error={editing ? null : action.error} />
@@ -105,12 +120,14 @@ export function ProposalMenu({ path, detail }: { path: string; detail: ProposalD
       <Dialog open={editing} onOpenChange={setEditing}>
         <DialogContent>
           <DialogHeader><DialogTitle>Edit proposal #{item.number}</DialogTitle></DialogHeader>
-          <form className="grid gap-3" onSubmit={(event) => {
-            event.preventDefault();
-            void action.run(() => updateProposal(path, item.number, title, body, null), () => setEditing(false));
-          }}>
+          <form className="grid gap-3" onSubmit={(event) => { event.preventDefault(); save(); }}>
             <label className="grid gap-1">Title<Input value={title} required onChange={(event) => setTitle(event.target.value)} /></label>
             <MarkdownEditor aria-label="Description" variant="comment" value={body} onChange={setBody} />
+            <label className="grid gap-1">
+              Closes
+              <Input value={closesText} placeholder="#139, #140" onChange={(event) => { setClosesText(event.target.value); setClosesError(null); }} />
+            </label>
+            {closesError ? <p role="alert" className="text-caption text-destructive">{closesError}</p> : <p className="text-caption text-muted-foreground">Issue numbers, comma-separated. They close when the final merge group lands.</p>}
             <ActionError error={action.error} />
             <DialogFooter>
               <DialogClose render={<Button type="button" variant="secondary" />}>Cancel</DialogClose>

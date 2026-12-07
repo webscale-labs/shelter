@@ -1552,3 +1552,124 @@ async fn concurrent_creates_from_one_bookmark_open_one_proposal() {
         "{body}"
     );
 }
+
+/// Inserts a plain open issue with the project's next number, and gives the issue's row.
+async fn insert_plain_issue(f: &Fixture, scoped_id: i32) -> crate::server::typeid::IssueId {
+    let project = f.project().await;
+    let now = Utc::now();
+    let work_item_id = WorkItemId::new();
+    work_item::ActiveModel {
+        id: Set(work_item_id.clone()),
+        project_id: Set(rows::project_id(&project)),
+        scoped_id: Set(scoped_id),
+        kind: Set(WorkItemKind::Issue),
+        created_at: Set(now),
+    }
+    .insert(&f.state.db)
+    .await
+    .unwrap();
+    crate::server::entities::issue::ActiveModel {
+        id: Set(crate::server::typeid::IssueId::new()),
+        work_item_id: Set(work_item_id),
+        author_id: Set(f.alice.id.clone()),
+        issue_type_id: Set(None),
+        name: Set(format!("Issue {scoped_id}")),
+        body: Set(String::new()),
+        form_values: Set(None),
+        answer_comment_id: Set(None),
+        state: Set(crate::server::enums::IssueState::Open),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&f.state.db)
+    .await
+    .unwrap()
+    .id
+}
+
+#[tokio::test]
+async fn patch_edits_the_issues_a_proposal_closes() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit(1, &[], "trunk");
+    let a = objects.commit(10, &[&t1], "a");
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("feature", None, Some(&a)),
+        ],
+    )
+    .await;
+    let one = insert_plain_issue(&f, 1).await;
+    let two = insert_plain_issue(&f, 2).await;
+
+    let (status, detail) = f
+        .rest(
+            &f.alice,
+            "POST",
+            "proposals",
+            Some(json!({ "title": "Feature", "source": { "bookmark": "feature" } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    assert_eq!(detail["issues"], json!([]));
+    let number = detail["proposal"]["number"].as_i64().unwrap();
+
+    let resource = format!("proposals/{number}");
+
+    let (status, detail) = f
+        .rest(
+            &f.alice,
+            "PATCH",
+            &resource,
+            Some(json!({ "closes": [1, 2] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(
+        detail["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["number"].clone())
+            .collect::<Vec<_>>(),
+        [json!(1), json!(2)]
+    );
+    let (status, detail) = f
+        .rest(&f.alice, "PATCH", &resource, Some(json!({ "closes": [2] })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["issues"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["issues"][0]["number"], 2);
+    let (status, detail) = f
+        .rest(&f.alice, "PATCH", &resource, Some(json!({ "closes": [] })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["issues"], json!([]));
+
+    // Omitting `closes` keeps the links; an unknown number is `issue_not_found`.
+    let (status, detail) = f
+        .rest(&f.alice, "PATCH", &resource, Some(json!({ "closes": [2] })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let (status, detail) = f
+        .rest(
+            &f.alice,
+            "PATCH",
+            &resource,
+            Some(json!({ "title": "Renamed" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["issues"].as_array().unwrap().len(), 1);
+    let (status, body) = f
+        .rest(&f.alice, "PATCH", &resource, Some(json!({ "closes": [9] })))
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::BAD_REQUEST, "issue_not_found"),
+        "{body}"
+    );
+    let _ = (one, two);
+}

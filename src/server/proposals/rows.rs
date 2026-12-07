@@ -9,14 +9,14 @@ use sea_orm::{
 use shelter_proto::pb;
 
 use crate::server::entities::{
-    proposal, proposal_event, proposal_merge_group, proposal_revision, work_item,
+    proposal, proposal_event, proposal_issue, proposal_merge_group, proposal_revision, work_item,
 };
 use crate::server::enums::{
     ProposalEventKind, ProposalGroupState, ProposalSourceKind, ProposalState, WorkItemKind,
 };
 use crate::server::error::ApiError;
 use crate::server::project::Project;
-use crate::server::typeid::{ProjectId, ProposalEventId, ProposalId, UserId};
+use crate::server::typeid::{IssueId, ProjectId, ProposalEventId, ProposalId, UserId};
 
 /// The states of a proposal that can still change: its revisions are indexed and its source ref
 /// is guarded by pushes.
@@ -172,6 +172,43 @@ pub fn source_kind(proposal: &proposal::Model) -> pb::RefKind {
         ProposalSourceKind::Bookmark => pb::RefKind::Bookmark,
         ProposalSourceKind::Anonymous => pb::RefKind::Proposal,
     }
+}
+
+/// Replaces the issues proposal `proposal_id` closes with `issues`: links to issues it no longer
+/// closes are removed and missing ones are inserted, in the caller's transaction.
+pub async fn set_linked_issues<C: ConnectionTrait>(
+    db: &C,
+    proposal_id: &ProposalId,
+    issues: &[IssueId],
+    now: chrono::DateTime<Utc>,
+) -> Result<(), DbErr> {
+    let wanted: std::collections::BTreeSet<&IssueId> = issues.iter().collect();
+    let current = proposal_issue::Entity::find()
+        .filter(proposal_issue::Column::ProposalId.eq(proposal_id.clone()))
+        .all(db)
+        .await?;
+    for link in &current {
+        if !wanted.contains(&link.issue_id) {
+            proposal_issue::Entity::delete_by_id((proposal_id.clone(), link.issue_id.clone()))
+                .exec(db)
+                .await?;
+        }
+    }
+    let existing: std::collections::BTreeSet<&IssueId> =
+        current.iter().map(|link| &link.issue_id).collect();
+    for issue_id in issues {
+        if existing.contains(issue_id) {
+            continue;
+        }
+        proposal_issue::ActiveModel {
+            proposal_id: Set(proposal_id.clone()),
+            issue_id: Set(issue_id.clone()),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Appends an event to a proposal's activity timeline.
