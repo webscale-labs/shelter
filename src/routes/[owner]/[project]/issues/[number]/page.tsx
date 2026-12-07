@@ -1,4 +1,6 @@
 import { issueDetail } from "$/issues";
+import { projectLiveStamp } from "$/live";
+import { LiveRefresh } from "@/components/live-refresh";
 import { ProjectIssueDetail } from "@/components/project-issue-detail";
 import { projectPath, scopedNumber } from "@/lib/project-route";
 
@@ -9,5 +11,11 @@ export default async function IssuePage({ request, response }: PageProps) {
   const number = scopedNumber(request.params.number);
   const detail = number === null ? null : await issueDetail(path, number);
   if (detail === null) return response.notFound();
-  return <ProjectIssueDetail path={path} detail={detail} />;
+  const live = await projectLiveStamp.reactive(path);
+  return (
+    <>
+      <LiveRefresh seed={live} />
+      <ProjectIssueDetail path={path} detail={detail} />
+    </>
+  );
 }

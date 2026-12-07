@@ -37,6 +37,8 @@ pub struct AppState {
     pub(crate) nix_cache: Arc<server::nix_cache::Cache>,
     pub auth: treat_auth::Auth<ShelterUsers>,
     pub auth_runtime: AuthRuntime,
+    /// The live stamps of the projects' proposal and issue pages.
+    pub live: server::live::Live,
 }
 
 #[treat::treat(AppState)]
@@ -331,6 +333,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         nix_cache,
         auth: auth_service,
         auth_runtime,
+        live: server::live::Live::new(),
     };
     projects::reconcile(&state).await?;
     server::proposals::indexer::reconcile(&state).await?;
@@ -346,14 +349,25 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     // SAFETY: setup copies the trusted checkout's published artifact and its fingerprint.
     let artifact = unsafe { treat::Artifact::load(Path::new(&path), fingerprint) }?;
     let auth = state.auth.clone();
+    let live = state.live.clone();
     let tracker = treat::Tracker::new(auth.clone());
+    // A fresh key per start: one process, and a restart already drops every older grant.
+    let mut reactive_key = [0u8; 32];
+    getrandom::fill(&mut reactive_key)
+        .map_err(|err| anyhow::anyhow!("random reactive key failed: {err}"))?;
+    let reactive = treat::reactive::ReactiveService::builder()
+        .tracker(&tracker)
+        .key(reactive_key)
+        .build()?;
     let (router, app) = App::builder(state)
         .artifact(artifact)
         .tracker(&tracker)
+        .reactive(&reactive)
         .workers(NonZeroUsize::MIN)
         .assets(storage.assets())
         .start()
         .await?;
+    live.set_cache(app.cache());
     let router = router
         .layer(auth.layer(&app))
         .layer(treat::axum::middleware::from_fn(api::protobuf_errors))

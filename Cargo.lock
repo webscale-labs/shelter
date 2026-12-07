@@ -7498,11 +7498,14 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "cookie",
  "form_urlencoded",
  "futures-util",
  "getrandom 0.4.3",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
  "http-body",
  "http-body-util",
  "instant-xml",
@@ -7531,6 +7534,7 @@ dependencies = [
  "treat-schema",
  "treat-syntax",
  "unicode-normalization",
+ "uuid",
 ]
 
 [[package]]
@@ -7562,6 +7566,7 @@ dependencies = [
  "serde",
  "serde_json",
  "treat-syntax",
+ "uuid",
  "zmij",
 ]
 

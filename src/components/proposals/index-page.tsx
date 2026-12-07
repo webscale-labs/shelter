@@ -1,6 +1,8 @@
 import { projectRefs } from "$/reads";
 import { projectProposals, proposalIndex, proposalPreview } from "$/proposals/rpc";
 import type { ProposalSummary } from "$/proposals/dto";
+import { projectLiveStamp } from "$/live";
+import { LiveRefresh } from "@/components/live-refresh";
 import { EmptyState } from "@/components/empty-state";
 import { PageLinks } from "@/components/page-links";
 import { settle } from "@/components/problem";
@@ -94,15 +96,17 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
     return withSearch(base, params);
   };
 
-  const [index, page] = await Promise.all([
+  const [index, page, live] = await Promise.all([
     proposalIndex(path),
     projectProposals(path, state, author || null, parsed.bookmark || null, parsed.text || null, sort, ready, offset, PAGE_SIZE),
+    projectLiveStamp.reactive(path),
   ]);
   const rows = page.proposals;
   const filtered = Boolean(parsed.text || parsed.bookmark || author || ready);
 
   return (
     <section aria-label="Project proposals" className="flex min-w-0 flex-col gap-5">
+      <LiveRefresh seed={live} />
       <SearchArea list={{
         noun: "proposals",
         base,

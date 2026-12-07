@@ -124,7 +124,9 @@ pub(crate) async fn index_project_with_automation(
 ) -> ApiResult<()> {
     let project_id = rows::project_id(project);
     let _guard = lock(&project_id).await;
-    index_locked_with(state, project, &project_id, actor.as_ref(), automation).await
+    index_locked_with(state, project, &project_id, actor.as_ref(), automation).await?;
+    state.live.touch(project.key.as_str()).await;
+    Ok(())
 }
 
 /// [`index_project`] for a caller that holds the project's [`lock`].
@@ -971,5 +973,7 @@ async fn reconcile_project(
         );
         rows::delete(&state.db, proposal).await?;
     }
-    index_locked(state, &project, project_id, None).await
+    index_locked(state, &project, project_id, None).await?;
+    state.live.touch(path.as_str()).await;
+    Ok(())
 }

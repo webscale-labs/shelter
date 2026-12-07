@@ -1089,6 +1089,7 @@ pub async fn create_issue(
 ) -> ActionResult<()> {
     let form = form.into_inner();
     let number = insert_issue(&state.db, &viewer.user().id, &form).await?;
+    state.live.touch(&form.path).await;
     Err(treat::redirect_local(issues_href(&form.path, Some(number))?).into())
 }
 
@@ -1213,6 +1214,7 @@ pub async fn vote_on_issue(
     let form = form.into_inner();
     let (_, issue) = require_issue(&state.db, &form.path, form.number).await?;
     set_vote(&state.db, &viewer.user().id, issue.id, form.voted).await?;
+    state.live.touch(&form.path).await;
     Ok(())
 }
 
@@ -1273,6 +1275,7 @@ pub async fn comment_on_issue(
     .insert(&state.db)
     .await
     .map_err(ApiError::from)?;
+    state.live.touch(&form.path).await;
     Ok(())
 }
 
@@ -1299,6 +1302,7 @@ pub async fn change_issue_state(
     });
     active.updated_at = Set(Utc::now());
     active.update(&state.db).await?;
+    state.live.touch(&form.path).await;
     Ok(())
 }
 
@@ -1353,6 +1357,7 @@ pub async fn edit_issue(
     active.body = Set(form.body.trim().into());
     active.updated_at = Set(Utc::now());
     active.update(&state.db).await.map_err(ApiError::from)?;
+    state.live.touch(&form.path).await;
     Err(treat::redirect_local(issues_href(&form.path, Some(form.number))?).into())
 }
 
@@ -1369,6 +1374,7 @@ pub async fn delete_issue(
         .exec(&state.db)
         .await
         .map_err(ApiError::from)?;
+    state.live.touch(&form.path).await;
     Err(treat::redirect_local(issues_href(&form.path, None)?).into())
 }
 
@@ -1423,14 +1429,17 @@ pub async fn update_issue_detail(
         )));
     }
     let (target, enabled) = (form.target.as_str(), form.enabled);
-    match form.kind {
+    let outcome = match form.kind {
         IssueChange::Assignee => {
             update_assignee(db, viewer, &project, &issue, target, enabled, manager).await
         }
         IssueChange::Label => update_label(db, &project, &issue, target, enabled).await,
         IssueChange::Proposal => update_proposal_link(db, &project, &issue, target, enabled).await,
         IssueChange::Answer => update_answer(db, &issue, target, enabled).await,
-    }
+    };
+    outcome?;
+    state.live.touch(&form.path).await;
+    Ok(())
 }
 
 #[derive(FromQueryResult)]

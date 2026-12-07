@@ -151,6 +151,7 @@ pub async fn create_proposal(
             _ => err.into(),
         })?;
     let number = created.proposal.number;
+    state.live.touch(path.as_str()).await;
     Err(treat::redirect_local(format!("/{path}/proposals/{number}")).into())
 }
 
@@ -189,6 +190,7 @@ pub async fn edit_proposal(
             "issue_not_found" => issue_at(err, treat::field!(EditProposalForm.closes)),
             _ => err.into(),
         })?;
+    state.live.touch(path.as_str()).await;
     Ok(())
 }
 
@@ -206,7 +208,9 @@ pub async fn set_proposal_state(
         state: Some(proposal_state),
         ..ProposalPatch::default()
     };
-    service::update(state, signed_in.user(), &path, number, patch).await
+    let detail = service::update(state, signed_in.user(), &path, number, patch).await?;
+    state.live.touch(path.as_str()).await;
+    Ok(detail)
 }
 
 /// Adds a cut point after `change_id`.
@@ -219,7 +223,9 @@ pub async fn add_proposal_cut(
     change_id: String,
 ) -> ApiResult<ProposalDetail> {
     let path = reads::project_path(&path)?;
-    service::set_cut(state, signed_in.user(), &path, number, &change_id, None).await
+    let detail = service::set_cut(state, signed_in.user(), &path, number, &change_id, None).await?;
+    state.live.touch(path.as_str()).await;
+    Ok(detail)
 }
 
 /// Moves the cut point after `from` to after `to`.
@@ -233,7 +239,9 @@ pub async fn move_proposal_cut(
     to: String,
 ) -> ApiResult<ProposalDetail> {
     let path = reads::project_path(&path)?;
-    service::set_cut(state, signed_in.user(), &path, number, &to, Some(&from)).await
+    let detail = service::set_cut(state, signed_in.user(), &path, number, &to, Some(&from)).await?;
+    state.live.touch(path.as_str()).await;
+    Ok(detail)
 }
 
 /// Removes the cut point after `change_id`.
@@ -246,7 +254,9 @@ pub async fn remove_proposal_cut(
     change_id: String,
 ) -> ApiResult<ProposalDetail> {
     let path = reads::project_path(&path)?;
-    service::remove_cut(state, signed_in.user(), &path, number, &change_id).await
+    let detail = service::remove_cut(state, signed_in.user(), &path, number, &change_id).await?;
+    state.live.touch(path.as_str()).await;
+    Ok(detail)
 }
 
 /// Marks an individual merge group as draft or ready for review.
@@ -260,7 +270,9 @@ pub async fn set_proposal_group_draft(
     draft: bool,
 ) -> ApiResult<()> {
     let path = reads::project_path(&path)?;
-    service::set_group_draft(state, signed_in.user(), &path, number, &group_id, draft).await
+    service::set_group_draft(state, signed_in.user(), &path, number, &group_id, draft).await?;
+    state.live.touch(path.as_str()).await;
+    Ok(())
 }
 
 /// The form that reviews proposal `#number`.
@@ -299,6 +311,7 @@ pub async fn submit_proposal_review(
     reviews::submit(state, signed_in.user(), &path, form.number, input)
         .await
         .map_err(|err| body_error(err, treat::field!(ProposalReviewForm.body)))?;
+    state.live.touch(path.as_str()).await;
     Ok(())
 }
 
@@ -355,7 +368,10 @@ pub async fn set_proposal_change_reviewed(
 ) -> ApiResult<ProposalReviewProgress> {
     let path = reads::project_path(&path)?;
     let caller = signed_in.user();
-    reviews::set_change_reviewed(state, caller, &path, number, &change_id, reviewed).await
+    let progress =
+        reviews::set_change_reviewed(state, caller, &path, number, &change_id, reviewed).await?;
+    state.live.touch(path.as_str()).await;
+    Ok(progress)
 }
 
 /// The form that comments on proposal `#number` without submitting a review.
@@ -378,7 +394,9 @@ pub async fn comment_on_proposal(
     let path = reads::project_path(&form.path)?;
     reviews::add_comment(state, signed_in.user(), &path, form.number, &form.body)
         .await
-        .map_err(|err| body_error(err, treat::field!(ProposalCommentForm.body)))
+        .map_err(|err| body_error(err, treat::field!(ProposalCommentForm.body)))?;
+    state.live.touch(path.as_str()).await;
+    Ok(())
 }
 
 /// The activity timeline of proposal `#number`: comments, reviews, events, and revisions,
@@ -460,7 +478,9 @@ pub async fn create_proposal_thread(
     thread: ThreadDraft,
 ) -> ApiResult<DiffThread> {
     let path = reads::project_path(&path)?;
-    threads::create(state, signed_in.user(), &path, number, thread.into()).await
+    let created = threads::create(state, signed_in.user(), &path, number, thread.into()).await?;
+    state.live.touch(path.as_str()).await;
+    Ok(created)
 }
 
 /// The form that replies to diff thread `thread_id`.
@@ -496,6 +516,7 @@ pub async fn reply_proposal_thread(
     )
     .await
     .map_err(|err| body_error(err, treat::field!(ThreadReplyForm.body)))?;
+    state.live.touch(path.as_str()).await;
     Ok(())
 }
 
@@ -532,6 +553,7 @@ pub async fn edit_proposal_thread_comment(
     )
     .await
     .map_err(|err| body_error(err, treat::field!(ThreadCommentEditForm.body)))?;
+    state.live.touch(path.as_str()).await;
     Ok(())
 }
 
@@ -547,7 +569,10 @@ pub async fn delete_proposal_thread_comment(
 ) -> ApiResult<DeletedComment> {
     let path = reads::project_path(&path)?;
     let user = signed_in.user();
-    threads::delete_comment(state, user, &path, number, &thread_id, &comment_id).await
+    let deleted =
+        threads::delete_comment(state, user, &path, number, &thread_id, &comment_id).await?;
+    state.live.touch(path.as_str()).await;
+    Ok(deleted)
 }
 
 /// Resolves or unresolves diff thread `thread_id`.
@@ -561,7 +586,10 @@ pub async fn resolve_proposal_thread(
     resolved: bool,
 ) -> ApiResult<DiffThread> {
     let path = reads::project_path(&path)?;
-    threads::set_resolved(state, signed_in.user(), &path, number, &thread_id, resolved).await
+    let thread =
+        threads::set_resolved(state, signed_in.user(), &path, number, &thread_id, resolved).await?;
+    state.live.touch(path.as_str()).await;
+    Ok(thread)
 }
 
 /// Plans the merge `options` describes of proposal `#number`, without publishing it.

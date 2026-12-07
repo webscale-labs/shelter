@@ -444,6 +444,7 @@ pub async fn merge(
                     {
                         tracing::warn!(project = %path, "proposal indexing failed: {err}");
                     }
+                    state.live.touch(path.as_str()).await;
                     break (pending, seq);
                 }
                 Published::TargetMoved if attempt < ATTEMPTS => attempt += 1,
@@ -1515,6 +1516,7 @@ pub(super) async fn recover(
                     "finishing an interrupted merge"
                 );
                 finalize(state, &proposal.id, &intent, seq).await?;
+                state.live.touch(project.key.as_str()).await;
             }
             None => {
                 tracing::info!(

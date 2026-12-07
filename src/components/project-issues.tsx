@@ -1,6 +1,8 @@
 import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { projectIssues, type IssueLabel, type IssueQuery, type IssueSummary, type IssueTemplate } from "$/issues";
+import { projectLiveStamp } from "$/live";
+import { LiveRefresh } from "@/components/live-refresh";
 import { EmptyState } from "@/components/empty-state";
 import { IssueStateNav } from "@/components/issue-lists";
 import { PageLinks } from "@/components/page-links";
@@ -52,10 +54,11 @@ export async function ProjectIssues({ path, searchParams, renderDialog }: {
     if (offset > 0) queryParams.set("offset", String(offset));
     return queryParams.size ? `?${queryParams}` : "";
   };
-  const page = await projectIssues(path, query);
+  const [page, live] = await Promise.all([projectIssues(path, query), projectLiveStamp.reactive(path)]);
   const newHref = (template: string) => `${projectHref(path, "/issues/new/[template]", { template })}${params()}`;
   return (
     <section aria-label="Project issues" className="flex min-w-0 flex-col gap-5">
+      <LiveRefresh seed={live} />
       <SearchArea list={{
         noun: "issues",
         base,

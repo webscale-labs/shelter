@@ -4,6 +4,8 @@ import type { ProposalReviewProgress, ProposalTimelineItem } from "$/proposals/r
 import { proposalCheck } from "$/ci";
 import { proposalDetail, proposalReviewProgress, proposalThreads, proposalTimeline } from "$/proposals/rpc";
 import { userAvatars } from "$/profiles";
+import { projectLiveStamp } from "$/live";
+import { LiveRefresh } from "@/components/live-refresh";
 import { LiningFigures } from "@/components/lining-figures";
 import { Markdown } from "@/components/markdown";
 import { siteLinks } from "@/components/shell/links";
@@ -55,7 +57,7 @@ export async function ProjectProposal({ path, number: id, tab: active, searchPar
     throw error;
   }
   const item = detail.proposal;
-  const progress = await proposalReviewProgress(path, number);
+  const [progress, live] = await Promise.all([proposalReviewProgress(path, number), projectLiveStamp.reactive(path)]);
   const props = { path, detail, progress, searchParams };
   const hrefs: TabHrefs = {
     conversation: projectHref(path, "/proposals/[number]", { number }),
@@ -70,6 +72,7 @@ export async function ProjectProposal({ path, number: id, tab: active, searchPar
   return (
     <section aria-label="Proposal detail" className="flex min-w-0 flex-col gap-5">
       <SearchArea />
+      <LiveRefresh seed={live} />
       <header className="grid min-w-0 gap-3">
         <BackLink href={projectHref(path, "/proposals")}>← All proposals</BackLink>
         <div className="flex flex-wrap items-center justify-between gap-3">
