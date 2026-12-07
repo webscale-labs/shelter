@@ -106,28 +106,25 @@ pub async fn general_settings(
     state: &AppState,
     viewer: Extract<SignedIn>,
     path: String,
-    include_bookmarks: bool,
 ) -> treat::Result<Option<GeneralSettings>> {
     let viewer = viewer.0.0.user();
     let Some(project) = authorized_project(state, viewer, &path).await? else {
         return Ok(None);
     };
     let can_edit_trunk = projects::project_admin(&state.db, &project.id, viewer).await?;
-    let mut bookmarks = Vec::new();
-    if include_bookmarks {
-        let path = ProjectPath::parse(&project.path).ok_or_else(|| bad("Invalid project path"))?;
-        let refs = crate::server::reads::refs(state, &path)
-            .await
-            .map_err(rpc_error)?;
-        bookmarks.extend(
-            refs.bookmarks
-                .into_iter()
-                .filter(|r| !r.conflicted)
-                .map(|r| r.name),
-        );
-        if !bookmarks.contains(&project.default_bookmark) {
-            bookmarks.insert(0, project.default_bookmark.clone());
-        }
+    let project_path =
+        ProjectPath::parse(&project.path).ok_or_else(|| bad("Invalid project path"))?;
+    let refs = crate::server::reads::refs(state, &project_path)
+        .await
+        .map_err(rpc_error)?;
+    let mut bookmarks: Vec<String> = refs
+        .bookmarks
+        .into_iter()
+        .filter(|r| !r.conflicted)
+        .map(|r| r.name)
+        .collect();
+    if !bookmarks.contains(&project.default_bookmark) {
+        bookmarks.insert(0, project.default_bookmark.clone());
     }
     Ok(Some(GeneralSettings {
         id: project.id.into_string(),
@@ -148,7 +145,6 @@ pub async fn general_settings(
 pub struct SaveProjectSettings {
     pub path: String,
     pub project_id: String,
-    pub trunk_only: bool,
     pub description: String,
     pub default_bookmark: String,
     pub role: String,
@@ -190,7 +186,7 @@ async fn apply_settings(
     } else {
         0
     };
-    let trunk_changed = (!form.trunk_only && form.default_bookmark != project.default_bookmark)
+    let trunk_changed = form.default_bookmark != project.default_bookmark
         || role != project.trunk_merge_role
         || approvals != project.trunk_merge_approvals_required
         || form.checks != project.trunk_merge_checks_pass
@@ -203,45 +199,43 @@ async fn apply_settings(
         )
         .with_status(FailureStatus::FORBIDDEN));
     }
-    if !form.trunk_only {
-        if form.description.len() > 2048 || form.default_bookmark.is_empty() {
-            return Err(bad(
-                "Enter a trunk bookmark and a description of at most 2048 bytes",
-            ));
-        }
-        let path = ProjectPath::parse(&project.path).ok_or_else(|| bad("Invalid project path"))?;
-        if form.default_bookmark != project.default_bookmark {
-            let refs = crate::server::reads::refs(state, &path)
-                .await
-                .map_err(rpc_error)?;
-            if !refs
-                .bookmarks
-                .iter()
-                .any(|r| r.name == form.default_bookmark && !r.conflicted)
-            {
-                return Err(bad("Choose an existing, unconflicted bookmark"));
-            }
-        }
-        // An unchanged bookmark stays out of the update, so it cannot undo a concurrent change.
-        let default_bookmark =
-            (form.default_bookmark != project.default_bookmark).then_some(form.default_bookmark);
-        state.registry.update(
-            &path,
-            Ok(Some(ProjectId::new(*project.id.uuid().as_bytes()))),
-            pb::UpdateProjectRequest {
-                description: Some(form.description.trim().to_owned()),
-                default_bookmark,
-                ..Default::default()
-            },
-            async |info: &pb::ProjectInfo, at| {
-                if let Some(row) = projects::from_info(info, at)
-                    && let Err(error) = projects::edit(state, row).await
-                {
-                    tracing::warn!(project = %path, "the projects table missed a settings edit: {error}");
-                }
-            },
-        ).await.map_err(rpc_error)?;
+    if form.description.len() > 2048 || form.default_bookmark.is_empty() {
+        return Err(bad(
+            "Enter a trunk bookmark and a description of at most 2048 bytes",
+        ));
     }
+    let path = ProjectPath::parse(&project.path).ok_or_else(|| bad("Invalid project path"))?;
+    if form.default_bookmark != project.default_bookmark {
+        let refs = crate::server::reads::refs(state, &path)
+            .await
+            .map_err(rpc_error)?;
+        if !refs
+            .bookmarks
+            .iter()
+            .any(|r| r.name == form.default_bookmark && !r.conflicted)
+        {
+            return Err(bad("Choose an existing, unconflicted bookmark"));
+        }
+    }
+    // An unchanged bookmark stays out of the update, so it cannot undo a concurrent change.
+    let default_bookmark =
+        (form.default_bookmark != project.default_bookmark).then_some(form.default_bookmark);
+    state.registry.update(
+        &path,
+        Ok(Some(ProjectId::new(*project.id.uuid().as_bytes()))),
+        pb::UpdateProjectRequest {
+            description: Some(form.description.trim().to_owned()),
+            default_bookmark,
+            ..Default::default()
+        },
+        async |info: &pb::ProjectInfo, at| {
+            if let Some(row) = projects::from_info(info, at)
+                && let Err(error) = projects::edit(state, row).await
+            {
+                tracing::warn!(project = %path, "the projects table missed a settings edit: {error}");
+            }
+        },
+    ).await.map_err(rpc_error)?;
     if !trunk_changed {
         return Ok(());
     }
@@ -317,7 +311,7 @@ pub async fn save_project_issue_type(
         &form.labels_json,
     )
     .await?;
-    Err(treat::redirect_local(format!("/{}/settings/issue-types", project.path)).into())
+    Err(treat::redirect_local(format!("/{}/settings#issue-types", project.path)).into())
 }
 
 #[treat::rpc]
@@ -355,7 +349,7 @@ pub async fn change_project_deletion(
         return Err(bad("Type the full project path to confirm deletion").into());
     }
     change_deletion(state, &project, form.cancel).await?;
-    Err(treat::redirect_local(format!("/{}/settings/danger-zone", project.path)).into())
+    Err(treat::redirect_local(format!("/{}/settings#danger-zone", project.path)).into())
 }
 
 #[cfg(test)]
@@ -432,7 +426,6 @@ mod tests {
             SaveProjectSettings {
                 path: path.into(),
                 project_id,
-                trunk_only: false,
                 description: "Updated description".into(),
                 default_bookmark: "main".into(),
                 role: "maintainer".into(),
@@ -463,9 +456,8 @@ mod tests {
             SaveProjectSettings {
                 path: path.into(),
                 project_id,
-                trunk_only: true,
-                description: "Must not overwrite General".into(),
-                default_bookmark: String::new(),
+                description: "Updated description".into(),
+                default_bookmark: "main".into(),
                 role: "admin".into(),
                 approvals: 3,
                 require_approvals: false,
@@ -481,8 +473,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(updated.description, "Updated description");
-        assert_eq!(updated.default_bookmark, "main");
+        assert_eq!(updated.trunk_merge_role, ProjectRole::Admin);
         assert_eq!(updated.trunk_merge_approvals_required, 0);
     }
 
@@ -541,7 +532,6 @@ mod tests {
         let stored = |row: &project::Model, description: &str| SaveProjectSettings {
             path: path.into(),
             project_id: row.id.to_string(),
-            trunk_only: false,
             description: description.into(),
             default_bookmark: row.default_bookmark.clone(),
             role: row.trunk_merge_role.as_str().into(),

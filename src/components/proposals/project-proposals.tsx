@@ -2,10 +2,12 @@ import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
 import type { ProposalReviewProgress, ProposalTimelineItem } from "$/proposals/reviews";
 import { proposalCheck } from "$/ci";
 import { proposalDetail, proposalReviewProgress, proposalTimeline } from "$/proposals/rpc";
+import { userAvatars } from "$/profiles";
 import { proposalThreads } from "$/proposals/threads";
+import { LiningFigures } from "@/components/lining-figures";
 import { Markdown } from "@/components/markdown";
 import { siteLinks } from "@/components/shell/links";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
@@ -68,7 +70,7 @@ export async function ProjectProposal({ path, number: id, tab: active, searchPar
                 {stateLabels[item.state]}{item.state !== "merged" && item.merged_groups > 0 && ` · ${item.merged_groups}/${item.group_count} groups merged`}
               </Badge>
               <Badge size="sm" className="max-w-full truncate font-mono">{item.source_ref} → {item.to_bookmark}</Badge>
-              <span>proposed {item.source_kind === "anonymous" ? "via shl pr " : ""}by <a className="hover:underline" href={siteLinks.profile(item.author)}>{item.author}</a> · <DateText value={item.created_at} /></span>
+              <span>proposed by <a className="hover:underline" href={siteLinks.profile(item.author)}>{item.author}</a> · <DateText value={item.created_at} /></span>
               {item.change_count !== null && <span>· {item.change_count} {item.change_count === 1 ? "change" : "changes"}</span>}
               {item.revision !== null && <span>· revision {item.revision}</span>}
               {item.closes.map((issue) => <a key={issue} className="hover:underline" href={projectHref(path, "/issues/[number]", { number: issue })}>· closes #{issue}</a>)}
@@ -110,9 +112,9 @@ function DateText({ value }: { value: string }) {
   return <time dateTime={value} title={value}>{text}</time>;
 }
 
-function Actor({ name }: { name: string | null }) {
+function Actor({ name, avatarUrl }: { name: string | null; avatarUrl?: string | null }) {
   const label = name ?? "Shelter";
-  const contents = <><Avatar size="sm"><AvatarFallback aria-hidden>{label[0]?.toUpperCase()}</AvatarFallback></Avatar>{label}</>;
+  const contents = <><Avatar size="sm">{avatarUrl && <AvatarImage src={avatarUrl} alt="" />}<AvatarFallback aria-hidden>{label[0]?.toUpperCase()}</AvatarFallback></Avatar>{label}</>;
   const className = "inline-flex items-center gap-2 font-semibold";
   return name === null ? <span className={className}>{contents}</span> : (
     <a href={siteLinks.profile(name)} className={`${className} hover:underline`}>{contents}</a>
@@ -146,15 +148,17 @@ async function Conversation({ path, detail, progress, base, next }: {
   const pendingCount = threads?.threads.reduce((total, thread) => total + thread.comments.filter((comment) => comment.pending).length, 0) ?? 0;
   const reviews = new Map<string, NonNullable<ProposalTimelineItem["review"]>>();
   for (const { review } of timeline) if (review) reviews.set(`${review.author}\0${review.group_id ?? ""}`, review);
+  const people = new Set([item.author, ...timeline.flatMap((entry) => [entry.actor, entry.review?.author].filter((name) => name != null))]);
+  const avatars = new Map((await userAvatars([...people])).map((person) => [person.username, person.avatarUrl]));
   return (
     <div className={sideLayout}>
       <div className="flex min-w-0 flex-col gap-3.5">
         <Card className="gap-3 p-4">
-          <div className="flex flex-wrap items-center gap-2"><Actor name={item.author} /><span className={caption}>opened {item.source_kind === "anonymous" && "via shl pr · "}<DateText value={item.created_at} /></span></div>
+          <div className="flex flex-wrap items-center gap-2"><Actor name={item.author} avatarUrl={avatars.get(item.author)} /><span className={caption}>opened <DateText value={item.created_at} /></span></div>
           {detail.body ? <ProposalMarkdown path={path} head={item.head_commit_id} text={detail.body} /> : <p className={caption}>No description provided.</p>}
         </Card>
         <MergeStack path={path} detail={detail} base={base} />
-        {timeline.map((entry, index) => <Activity key={`${entry.created_at}:${index}`} path={path} entry={entry} detail={detail} base={base} />)}
+        {timeline.map((entry, index) => <Activity key={`${entry.created_at}:${index}`} path={path} entry={entry} detail={detail} base={base} avatars={avatars} />)}
         <Card className="p-4"><ProposalComposer path={path} detail={detail} progress={progress} pendingCount={pendingCount} /></Card>
       </div>
       <aside className="grid min-w-0 gap-2.5" aria-label="Proposal information">
@@ -163,18 +167,13 @@ async function Conversation({ path, detail, progress, base, next }: {
           <h2 className="font-semibold">Reviewers</h2>
           {reviews.size === 0 ? <p className={caption}>No reviews yet.</p> : [...reviews.values()].map((review) => {
             const groupIndex = detail.groups.findIndex((group) => group.id === review.group_id);
-            return <div key={review.id} className="flex flex-wrap items-center justify-between gap-1.5"><Actor name={review.author} /><span className={caption}>{verdictLabels[review.state]}{groupIndex !== -1 && ` · Group ${groupIndex + 1}`}</span></div>;
+            return <div key={review.id} className="flex flex-wrap items-center justify-between gap-1.5"><Actor name={review.author} avatarUrl={avatars.get(review.author)} /><span className={caption}>{verdictLabels[review.state]}{groupIndex !== -1 && <LiningFigures>{` · Group ${groupIndex + 1}`}</LiningFigures>}</span></div>;
           })}
         </Card>
         {detail.issues.length > 0 && <Card className={sidebar}>
           <h2 className="font-semibold">Closes</h2>
           <ul className="grid gap-1.5">{detail.issues.map((issue) => <li key={issue.number}><a className="hover:underline" href={projectHref(path, "/issues/[number]", { number: issue.number })}>#{issue.number} {issue.title}</a><span className={caption}> · {issue.state}</span></li>)}</ul>
         </Card>}
-        <Card className={sidebar}>
-          <h2 className="font-semibold">{item.source_kind === "anonymous" ? "Source ref" : "Bookmark"}</h2>
-          <Badge size="sm" className="font-mono">{item.source_ref}</Badge>
-          {item.source_kind === "anonymous" && <p className={caption}>Anonymous · auto-deletes on final merge</p>}
-        </Card>
       </aside>
     </div>
   );
@@ -200,7 +199,7 @@ function MergeStack({ path, detail, base }: { path: string; detail: ProposalDeta
         const groupLabel = `Group ${index + 1}${group.title ? ` · ${group.title}` : ""}`;
         if (group.state === "merged") return (
           <a key={group.id} href={`${base}/files?${new URLSearchParams({ group: group.id })}`} className="flex flex-wrap items-center gap-2 border-t px-4 py-3 hover:bg-secondary/60">
-            <Badge tone="success" size="sm">✓ Merged</Badge><span className="font-semibold">{groupLabel}</span>
+            <Badge tone="success" size="sm">✓ Merged</Badge><span className="font-semibold"><LiningFigures>{groupLabel}</LiningFigures></span>
             <span className={`ml-auto ${caption}`}>{group.change_ids.length} changes landed{group.merged_by && ` by ${group.merged_by}`} · View diff ›</span>
           </a>
         );
@@ -210,7 +209,7 @@ function MergeStack({ path, detail, base }: { path: string; detail: ProposalDeta
           <div key={group.id || index}>
             {grouped && <div className="flex flex-wrap items-center gap-2 border-t bg-secondary/60 px-4 py-2">
               {group.state === "draft" || group.gates?.draft ? <Badge size="sm" tone="warning">Draft</Badge> : group.gates?.is_next && <Badge size="sm" tone="success">Next to merge</Badge>}
-              <h3 className="font-semibold">{groupLabel}</h3>
+              <h3 className="font-semibold"><LiningFigures>{groupLabel}</LiningFigures></h3>
               <span className={`ml-auto ${caption}`}>{group.approved_by.length > 0 && `Approved by ${group.approved_by.join(", ")} · `}{group.change_ids.length} {group.change_ids.length === 1 ? "change" : "changes"}</span>
               {edits && item.state === "open" && group.id && <GroupReadiness path={path} number={item.number} id={group.id} draft={group.state === "draft"} />}
             </div>}
@@ -255,7 +254,9 @@ function ProposalMarkdown({ path, head, text }: { path: string; head: string | n
     }} />;
 }
 
-function Activity({ path, entry, detail, base }: { path: string; entry: ProposalTimelineItem; detail: ProposalDetail; base: string }) {
+function Activity({ path, entry, detail, base, avatars }: {
+  path: string; entry: ProposalTimelineItem; detail: ProposalDetail; base: string; avatars: ReadonlyMap<string, string | null>;
+}) {
   const actor = entry.actor ?? "Shelter";
   if (entry.comment || entry.review) {
     const review = entry.review;
@@ -264,8 +265,8 @@ function Activity({ path, entry, detail, base }: { path: string; entry: Proposal
     return (
       <Card className="gap-2.5 p-4">
         <div className="flex flex-wrap items-center gap-2">
-          <Actor name={entry.actor} />
-          {review && <Badge size="sm" tone={review.state === "approved" ? "success" : review.state === "changes_requested" ? "warning" : "neutral"}>{verdictLabels[review.state]}{group >= 0 && ` Group ${group + 1}`}</Badge>}
+          <Actor name={entry.actor} avatarUrl={entry.actor ? avatars.get(entry.actor) : null} />
+          {review && <Badge size="sm" tone={review.state === "approved" ? "success" : review.state === "changes_requested" ? "warning" : "neutral"}>{verdictLabels[review.state]}{group >= 0 && <LiningFigures>{` Group ${group + 1}`}</LiningFigures>}</Badge>}
           <span className={caption}><DateText value={entry.created_at} />{review?.revision && ` · revision ${review.revision}`}</span>
         </div>
         {body && <ProposalMarkdown path={path} head={detail.proposal.head_commit_id} text={body} />}
@@ -298,7 +299,7 @@ function MergeStatus({ detail, path, next }: { detail: ProposalDetail; path: str
   );
   return (
     <Card className={sidebar}>
-      <h2 className="font-semibold">{item.state === "closed" ? "Proposal closed" : item.state === "draft" ? "Draft proposal" : gates?.mergeable ? "Ready to merge" : "Merge status"}{grouped && groupNumber && ` · Group ${groupNumber}`}</h2>
+      <h2 className="font-semibold">{item.state === "closed" ? "Proposal closed" : item.state === "draft" ? "Draft proposal" : gates?.mergeable ? "Ready to merge" : "Merge status"}{grouped && groupNumber && <LiningFigures>{` · Group ${groupNumber}`}</LiningFigures>}</h2>
       {gates ? <>
         <ul className="grid gap-1.5 text-caption">
           <Gate pass={gates.checks.satisfied}>{checkGateLabel(gates.checks)}</Gate>
@@ -359,10 +360,10 @@ async function Checks({ path, number, detail, base, groupId }: {
       {detail.groups.length > 1 && <nav aria-label="Check scope" className="flex flex-wrap gap-2">
         {detail.groups.map((entry, index) => <a key={entry.id || index} aria-current={entry === group ? "page" : undefined}
           className={cn("rounded-md border px-2.5 py-1.5 text-label hover:bg-secondary", entry === group && "border-primary bg-secondary")}
-          href={`${base}/checks?${new URLSearchParams({ group: entry.id })}`}>Group {index + 1}{entry.state === "merged" ? " · Merged" : entry.gates?.is_next ? " · Next to merge" : entry.state === "draft" ? " · Draft" : ""}</a>)}
+          href={`${base}/checks?${new URLSearchParams({ group: entry.id })}`}><LiningFigures>{`Group ${index + 1}`}</LiningFigures>{entry.state === "merged" ? " · Merged" : entry.gates?.is_next ? " · Next to merge" : entry.state === "draft" ? " · Draft" : ""}</a>)}
       </nav>}
       <div className={sideLayout}>
-        {tip && check ? <CiRunControls key={tip} path={path} number={number} commit={tip} group={group?.id ?? ""} scope={groupNumber ? `Group ${groupNumber}` : "Proposal tip"}
+        {tip && check ? <CiRunControls key={tip} path={path} number={number} commit={tip} group={group?.id ?? ""} scope={groupNumber ? <LiningFigures>{`Group ${groupNumber}`}</LiningFigures> : "Proposal tip"}
           enabled={check.enabled} canRun={check.canRun} eligible={eligible} run={check.run} />
           : <Card className="p-4">
             <h2 className="font-semibold">Sandbox check</h2>

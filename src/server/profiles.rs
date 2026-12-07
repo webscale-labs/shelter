@@ -116,6 +116,37 @@ pub async fn edit_profile(
     Err(treat::redirect_local(format!("/@{}", viewer.username)).into())
 }
 
+/// Most usernames one [`user_avatars`] call looks up.
+const MAX_AVATAR_LOOKUPS: usize = 200;
+
+#[treat::schema]
+pub struct UserAvatar {
+    pub username: String,
+    pub avatar_url: Option<String>,
+}
+
+/// The avatars of the users among `usernames`, for pages that name people (a proposal's author,
+/// reviewers, and timeline). Names that match no user are left out; past
+/// [`MAX_AVATAR_LOOKUPS`] names, the rest are ignored.
+#[treat::rpc]
+pub async fn user_avatars(
+    state: &AppState,
+    _viewer: Extract<SignedIn>,
+    mut usernames: Vec<String>,
+) -> treat::Result<Vec<UserAvatar>> {
+    usernames.truncate(MAX_AVATAR_LOOKUPS);
+    Ok(user::Entity::find()
+        .filter(user::Column::Username.is_in(usernames))
+        .all(&state.db)
+        .await?
+        .into_iter()
+        .map(|person| UserAvatar {
+            username: person.username,
+            avatar_url: person.avatar_url,
+        })
+        .collect())
+}
+
 #[treat::rpc]
 pub async fn user_profile(
     state: &AppState,

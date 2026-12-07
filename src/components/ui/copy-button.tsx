@@ -20,6 +20,8 @@ const swapOut = [
 
 /**
  * Copies `value` to the clipboard and confirms with a tick for `timeout` ms.
+ * `value` may be a function that reads the text when clicked (a fetch); it is
+ * written through a `ClipboardItem`, so Safari keeps the click's permission.
  * Without children it is an icon button; with children it is a text button
  * whose label swaps to `copiedLabel`.
  */
@@ -36,7 +38,7 @@ function CopyButton({
   "aria-label": ariaLabel,
   ...props
 }: Omit<React.ComponentProps<typeof Button>, "value" | "onCopy"> & {
-  value: string
+  value: string | (() => Promise<string>)
   onCopy?: (value: string) => void
   timeout?: number
   copiedLabel?: string
@@ -50,12 +52,22 @@ function CopyButton({
   async function handleClick(event: React.MouseEvent<HTMLButtonElement>) {
     onClick?.(event)
     if (event.defaultPrevented) return
+    let text: string
     try {
-      await navigator.clipboard.writeText(value)
+      if (typeof value === "string") {
+        text = value
+        await navigator.clipboard.writeText(text)
+      } else {
+        const read = value()
+        await navigator.clipboard.write([
+          new ClipboardItem({ "text/plain": read.then((body) => new Blob([body], { type: "text/plain" })) }),
+        ])
+        text = await read
+      }
     } catch {
       return
     }
-    onCopy?.(value)
+    onCopy?.(text)
     setCopied(true)
     window.clearTimeout(timer.current)
     timer.current = window.setTimeout(() => setCopied(false), timeout)

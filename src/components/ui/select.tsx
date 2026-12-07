@@ -152,7 +152,7 @@ function SelectTrigger({
   onMouseDown,
   ...props
 }: WithClassName<React.ComponentProps<typeof SelectPrimitive.Trigger>> & {
-  size?: "sm" | "default"
+  size?: "sm" | "default" | "lg"
   fit?: "widest" | { label: string }
 }) {
   const labelsContext = React.useContext(SelectLabelsContext)
@@ -203,10 +203,12 @@ function SelectTrigger({
       data-fit={typeof fit === "object" ? "selected" : fit}
       className={cn(
         "group/select-trigger flex w-[var(--select-fit-width,fit-content)] items-center justify-between gap-2 rounded-sm border border-input bg-background font-sans text-label whitespace-nowrap text-foreground select-none",
-        "data-[size=default]:h-8 data-[size=default]:pe-2 data-[size=default]:ps-2.5 data-[size=sm]:h-7 data-[size=sm]:pe-1.5 data-[size=sm]:ps-2",
+        "data-[size=default]:h-8 data-[size=default]:pe-2 data-[size=default]:ps-2.5 data-[size=sm]:h-7 data-[size=sm]:pe-1.5 data-[size=sm]:ps-2 data-[size=lg]:h-10 data-[size=lg]:pe-2.5 data-[size=lg]:ps-3",
         "data-fit:max-w-full",
         "data-placeholder:text-muted-foreground",
-        "focus-ring outline-transparent focus-visible:outline-ring data-popup-open:outline-ring",
+        // The open ring marks which trigger a popup beside it belongs to. An item-aligned popup
+        // (side `none`) lies over the trigger, so the ring would only peek out under its edge.
+        "focus-ring outline-transparent focus-visible:outline-ring [:root:not(:has([data-side=none]>[data-slot=select-content]))_&]:data-popup-open:outline-ring",
         "transition-[var(--theme-color-properties),outline-width,outline-offset] duration-base ease-out",
         "data-[fit=selected]:transition-[width,var(--theme-color-properties),outline-width,outline-offset]",
         "aria-invalid:outline-destructive aria-invalid:animate-shake",

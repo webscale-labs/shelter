@@ -1,6 +1,7 @@
 import { deviceSessionFresh, pendingDevice } from "$/device";
 import { DeviceDecisionForms } from "@/components/device-approval";
 import { GitHubSignInForm } from "@/components/github-sign-in-form";
+import { siteLinks } from "@/components/shell/links";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -76,7 +77,7 @@ export default async function DevicePage({ request }: PageProps) {
             The request expires{" "}
             <time dateTime={pending.expiresAt}>{relativeExpiry(pending.expiresAt)}</time>. An approval
             creates an API token named “{pending.clientName}” for 90 days; revoke it any time in{" "}
-            <a href="/settings/keys" className="text-accent link-underline">
+            <a href={siteLinks.keys} className="text-accent link-underline">
               Keys &amp; access tokens
             </a>
             .
@@ -143,7 +144,7 @@ function DecisionCard({ approved }: { readonly approved: boolean }) {
       {approved && (
         <CardContent className="p-0 text-caption text-muted-foreground">
           You can see and revoke its token in{" "}
-          <a href="/settings/keys" className="text-accent link-underline">
+          <a href={siteLinks.keys} className="text-accent link-underline">
             Keys &amp; access tokens
           </a>
           .

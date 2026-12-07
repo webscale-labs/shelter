@@ -9,7 +9,7 @@ import { GitHubSignInForm } from "@/components/github-sign-in-form";
 import { siteLinks } from "@/components/shell/links";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
+import { SettingsSection } from "@/components/settings-nav";
 import { Field, FieldError } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Snippet } from "@/components/ui/snippet";
@@ -22,20 +22,20 @@ function formatDate(value: string): string {
   return dateFormat.format(new Date(value));
 }
 
-/** Asks for a fresh sign-in, which comes back to `/settings/keys`. */
-function ReauthNotice({ action }: { readonly action: string }) {
+/** Asks for a fresh sign-in, which comes back to `next`. */
+function ReauthNotice({ action, next }: { readonly action: string; readonly next: string }) {
   return (
     <div className="flex flex-col gap-2.5 rounded-md border border-border bg-card-muted px-3 py-2.5">
       <p className="text-caption text-foreground">
         To {action}, sign in again: your last sign-in is too old for this.
       </p>
-      <GitHubSignInForm next="/settings/keys" />
+      <GitHubSignInForm next={next} />
     </div>
   );
 }
 
 /** The signed-in user's API tokens: create one (shown once), list, and revoke. */
-export function ApiTokensCard({ tokens }: { readonly tokens: ApiTokenSummary[] }) {
+export function ApiTokensSection({ tokens }: { readonly tokens: ApiTokenSummary[] }) {
   const [name, setName] = React.useState("");
   const [created, setCreated] = React.useState<CreatedApiToken | null>(null);
   const [pending, setPending] = React.useState(false);
@@ -61,16 +61,14 @@ export function ApiTokensCard({ tokens }: { readonly tokens: ApiTokenSummary[] }
   }
 
   return (
-    <Card className="gap-3.5 p-4 lg:p-[18px]">
-      <div>
-        <h2 className="font-semibold">API tokens</h2>
-        <p className="text-caption text-muted-foreground">
-          Tokens let <code className="font-mono">shl</code>, <code className="font-mono">git</code>, and scripts act as
-          you. Send one as <code className="font-mono">Authorization: Bearer &lt;token&gt;</code>, or as the password of
-          Git’s HTTP sign-in. Each lasts 90 days. Manage device sign-ins in{" "}
-          <a href={siteLinks.sessions} className="text-accent link-underline">Sessions</a>.
-        </p>
-      </div>
+    <SettingsSection id="api-tokens" title="API tokens" description={
+      <p className="text-caption text-muted-foreground">
+        Tokens let <code className="font-mono">shl</code>, <code className="font-mono">git</code>, and scripts act as
+        you. Send one as <code className="font-mono">Authorization: Bearer &lt;token&gt;</code>, or as the password of
+        Git’s HTTP sign-in. Each lasts 90 days. Manage device sign-ins in{" "}
+        <a href={siteLinks.sessions} className="text-accent link-underline">Sessions</a>.
+      </p>
+    }>
 
       {created && (
         <div role="status" className="flex flex-col gap-2 rounded-md border border-success bg-card-muted px-3 py-2.5">
@@ -87,7 +85,7 @@ export function ApiTokensCard({ tokens }: { readonly tokens: ApiTokenSummary[] }
       )}
 
       {reauth ? (
-        <ReauthNotice action="create a token" />
+        <ReauthNotice action="create a token" next={siteLinks.keys} />
       ) : (
         <form onSubmit={create} className="flex flex-col gap-2 sm:flex-row">
           <Input
@@ -119,19 +117,17 @@ export function ApiTokensCard({ tokens }: { readonly tokens: ApiTokenSummary[] }
           ))}
         </ul>
       )}
-    </Card>
+    </SettingsSection>
   );
 }
 
-export function CliSessionsCard({ sessions }: { readonly sessions: ApiTokenSummary[] }) {
+export function CliSessionsSection({ sessions }: { readonly sessions: ApiTokenSummary[] }) {
   return (
-    <Card className="gap-3.5 p-3.5 md:p-[18px]">
-      <div className="grid gap-[3px]">
-        <h2 className="text-body font-bold">CLI sessions</h2>
-        <p className="text-caption text-muted-foreground">
-          Devices signed in with <code className="font-mono">shl auth login</code>.
-        </p>
-      </div>
+    <SettingsSection id="cli-sessions" title="CLI sessions" description={
+      <p className="text-caption text-muted-foreground">
+        Devices signed in with <code className="font-mono">shl auth login</code>.
+      </p>
+    }>
       {sessions.length === 0 ? (
         <p className="rounded-md border border-dashed px-3 py-6 text-center text-caption text-muted-foreground">
           No active CLI sessions.
@@ -141,7 +137,7 @@ export function CliSessionsCard({ sessions }: { readonly sessions: ApiTokenSumma
           {sessions.map((session) => <TokenRow key={session.key} token={session} cli />)}
         </ul>
       )}
-    </Card>
+    </SettingsSection>
   );
 }
 
@@ -191,7 +187,7 @@ function TokenRow({ token, cli = false }: { readonly token: ApiTokenSummary; cli
  * The signed-in user's SSH signing keys: list, add, remove, and how to sign with jj. Adding a key
  * needs a fresh sign-in (`fresh`), like creating a token.
  */
-export function SigningKeysCard({
+export function SigningKeysSection({
   signingKeys,
   fresh,
 }: {
@@ -203,14 +199,12 @@ export function SigningKeysCard({
   const publicKey = useField(form.fields.publicKey);
 
   return (
-    <Card className="gap-3.5 p-4 lg:p-[18px]">
-      <div>
-        <h2 className="font-semibold">Signing keys</h2>
-        <p className="text-caption text-muted-foreground">
-          Shelter verifies SSH-signed commits against these public keys and shows them as signed by you. Trunk rules
-          that require signed changes count only verified signatures.
-        </p>
-      </div>
+    <SettingsSection id="signing-keys" title="Signing keys" description={
+      <p className="text-caption text-muted-foreground">
+        Shelter verifies SSH-signed commits against these public keys and shows them as signed by you. Trunk rules
+        that require signed changes count only verified signatures.
+      </p>
+    }>
 
       {signingKeys.length === 0 ? (
         <p className="rounded-md border border-dashed px-3 py-6 text-center text-caption text-muted-foreground">
@@ -237,7 +231,7 @@ export function SigningKeysCard({
       )}
 
       {!fresh ? (
-        <ReauthNotice action="add a signing key" />
+        <ReauthNotice action="add a signing key" next={`${siteLinks.settings}#signing-keys`} />
       ) : (
         <form
           {...form.props}
@@ -298,7 +292,7 @@ export function SigningKeysCard({
           shl key add ~/.ssh/id_ed25519.pub
         </Snippet>
       </div>
-    </Card>
+    </SettingsSection>
   );
 }
 

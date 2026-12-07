@@ -1,6 +1,7 @@
-// Vendors the file icons of Catppuccin's VS Code icon theme into
-// `src/components/file-icons.generated.ts`: each icon that a file name or extension names, the
-// icons that `src/components/file-icon.tsx` names itself, and the two association tables.
+// Vendors the file and folder icons of Catppuccin's VS Code icon theme into
+// `src/components/file-icons.generated.ts`: each icon that a file name, an extension, or a folder
+// name names (a folder's closed and open icon), the icons that `src/components/file-icon.tsx`
+// names itself, and the three association tables.
 //
 // Usage: node scripts/catppuccin-icons.mjs
 //
@@ -18,7 +19,7 @@ const COMMIT = "b6915da9f6889b683a110aa747de96c2820a537d";
 const OUTPUT = resolve(import.meta.dirname, "../src/components/file-icons.generated.ts");
 
 /** The icons that no association names, which `file-icon.tsx` uses for entry kinds. */
-const ENTRY_ICONS = ["_file", "_folder", "symlink", "folder_git"];
+const ENTRY_ICONS = ["_file", "_folder", "_folder_open", "symlink", "folder_git"];
 
 /**
  * Extensions that Catppuccin reaches only through a VS Code language ID, which Shelter doesn't
@@ -54,6 +55,9 @@ try {
   git("checkout", "--quiet", "FETCH_HEAD");
 
   const { fileIcons } = await import(pathToFileURL(join(checkout, "src/defaults/fileIcons.ts")).href);
+  const { folderNames: folderIcons } = await import(pathToFileURL(join(checkout, "src/defaults/folderIcons.ts")).href);
+  // A folder's icon, by its lowercase name: `folder_src`, whose open variant is `folder_src_open`.
+  const folderNames = new Map(Object.entries(folderIcons).map(([name, icon]) => [name.toLowerCase(), icon]));
   // Later entries win, as in Catppuccin's own tables.
   const fileNames = new Map();
   const fileExtensions = new Map();
@@ -65,7 +69,8 @@ try {
     if (!fileExtensions.has(extension)) fileExtensions.set(extension, icon);
   }
 
-  const names = [...new Set([...ENTRY_ICONS, ...fileNames.values(), ...fileExtensions.values()])].sort();
+  const folderIconNames = [...new Set(folderNames.values())].flatMap((icon) => [icon, `${icon}_open`]);
+  const names = [...new Set([...ENTRY_ICONS, ...fileNames.values(), ...fileExtensions.values(), ...folderIconNames])].sort();
   const icons = names.map((name) => [name, readIcon(name, readFileSync(join(checkout, "icons/css-variables", `${name}.svg`), "utf8"))]);
   const license = readFileSync(join(checkout, "LICENSE"), "utf8").trim();
 
@@ -94,9 +99,16 @@ try {
     ...[...fileExtensions].sort(([a], [b]) => (a < b ? -1 : 1)).map((entry) => `  ${JSON.stringify(entry)},`),
     "]);",
     "",
+    "/** The closed icon of each folder name, lowercase; its open icon adds `_open`. */",
+    "export const FOLDER_NAME_ICONS = new Map<string, FileIconName>([",
+    ...[...folderNames].sort(([a], [b]) => (a < b ? -1 : 1)).map((entry) => `  ${JSON.stringify(entry)},`),
+    "]);",
+    "",
   ];
   writeFileSync(OUTPUT, lines.join("\n"));
-  console.log(`wrote ${icons.length} icons, ${fileNames.size} file names, and ${fileExtensions.size} extensions to ${OUTPUT}`);
+  console.log(
+    `wrote ${icons.length} icons, ${fileNames.size} file names, ${fileExtensions.size} extensions, and ${folderNames.size} folder names to ${OUTPUT}`,
+  );
 } finally {
   rmSync(checkout, { recursive: true, force: true });
 }

@@ -7,7 +7,6 @@ import type { PageProps } from "./$types";
 export default function IssueTypePage({ request, response }: PageProps) {
   return ProjectSettings({
     path: projectPath(request.params),
-    section: "issue-types",
     issueType: request.params.key,
     notFound: () => response.notFound(),
   });

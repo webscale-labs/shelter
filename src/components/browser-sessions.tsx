@@ -4,18 +4,15 @@ import { FormErrors, useField, useForm } from "@treatjs/react";
 import { signOutBrowserSession, type BrowserSessionSummary } from "$/browser_sessions";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
+import { SettingsSection } from "@/components/settings-nav";
 import { forgetShapes } from "@/components/ui/skeleton";
 
 const timestamp = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
 
-export function BrowserSessionsCard({ sessions }: { readonly sessions: BrowserSessionSummary[] }) {
+export function BrowserSessionsSection({ sessions }: { readonly sessions: BrowserSessionSummary[] }) {
   return (
-    <Card className="gap-3.5 p-3.5 md:p-[18px]">
-      <div className="grid gap-[3px]">
-        <h2 className="text-body font-bold">Browser sessions</h2>
-        <p className="text-caption text-muted-foreground">Browsers signed in to your Shelter account.</p>
-      </div>
+    <SettingsSection id="browser-sessions" title="Browser sessions"
+      description={<p className="text-caption text-muted-foreground">Browsers signed in to your Shelter account.</p>}>
       {sessions.length === 0 ? (
         <p className="rounded-md border border-dashed px-3 py-6 text-center text-caption text-muted-foreground">No active browser sessions.</p>
       ) : (
@@ -23,7 +20,7 @@ export function BrowserSessionsCard({ sessions }: { readonly sessions: BrowserSe
           {sessions.map((session) => <BrowserSessionRow key={session.key} session={session} />)}
         </ul>
       )}
-    </Card>
+    </SettingsSection>
   );
 }
 

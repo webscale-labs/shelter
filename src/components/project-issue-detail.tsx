@@ -295,8 +295,9 @@ function IssueDiscussion({ path, detail, now }: { path: string; detail: IssueDet
       node: <ActivityLine symbol="↗">Linked proposal <a className="hover:underline" href={projectHref(path, "/proposals/[number]", { number: proposal.number })}>“{proposal.title}”</a> · <IssueTime value={proposal.linkedAt} now={now} /></ActivityLine>,
     });
   }
+  // Labels the issue was created with are part of the report, not later activity.
   for (const label of detail.projectLabels) {
-    if (label.linkedAt && (label.name !== detail.articleKind || Date.parse(label.linkedAt) !== Date.parse(issue.createdAt))) activity.push({
+    if (label.linkedAt && Date.parse(label.linkedAt) !== Date.parse(issue.createdAt)) activity.push({
       key: `label-${label.name}`, time: label.linkedAt,
       node: <div className={detail.articleKind === "feature" ? "max-md:hidden" : undefined}><ActivityLine symbol="#">Added the {label.name} label · <IssueTime value={label.linkedAt} now={now} /></ActivityLine></div>,
     });

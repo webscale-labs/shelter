@@ -3,98 +3,72 @@ import { browserSessions } from "$/browser_sessions";
 import { deviceSessionFresh } from "$/device";
 import { signingKeys } from "$/signing_keys";
 import { apiTokens, cliSessions } from "$/tokens";
-import { ApiTokensCard, CliSessionsCard, SigningKeysCard } from "@/components/account-keys";
-import { BrowserSessionsCard } from "@/components/browser-sessions-card";
+import { ApiTokensSection, CliSessionsSection, SigningKeysSection } from "@/components/account-keys";
+import { BrowserSessionsSection } from "@/components/browser-sessions";
 import { ProfileSettingsForm } from "@/components/profile-settings-form";
+import { SettingsNav, SettingsSection } from "@/components/settings-nav";
 import { siteLinks } from "@/components/shell/links";
 import { Card } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
-import { cn } from "@/lib/utils";
 
+/** The sidebar links, each to the first section of its group. */
 const sections = [
-  ["", "Account", siteLinks.settings],
-  ["keys", "Keys & access tokens", siteLinks.keys],
-  ["sessions", "Sessions", siteLinks.sessions],
+  ["profile", "Account"],
+  ["api-tokens", "Keys & access tokens"],
+  ["browser-sessions", "Sessions"],
 ] as const;
 
-export type AccountSettingsSection = (typeof sections)[number][0];
-
 /**
- * The signed-in user's profile, keys and manually issued tokens, or browser and CLI sessions.
+ * The signed-in user's settings in one panel: profile and CLI sign-in, keys and manually issued
+ * tokens, then browser and CLI sessions.
  */
-export async function AccountSettings({ section }: { section: AccountSettingsSection }) {
-  let content: React.ReactNode;
-  if (section === "keys") {
-    const [tokens, keys, fresh] = await Promise.all([apiTokens(), signingKeys(), deviceSessionFresh()]);
-    content = (
-      <div className="flex min-w-0 flex-col gap-4">
-        <ApiTokensCard tokens={tokens} />
-        <SigningKeysCard signingKeys={keys} fresh={fresh} />
-      </div>
-    );
-  } else if (section === "sessions") {
-    const [browsers, cli] = await Promise.all([browserSessions(), cliSessions()]);
-    content = (
-      <div className="flex min-w-0 flex-col gap-4">
-        <BrowserSessionsCard sessions={browsers} />
-        <CliSessionsCard sessions={cli} />
-      </div>
-    );
-  } else {
-    const user = await currentUser();
-    content = (
-      <div className="flex min-w-0 flex-col gap-4">
-        <ProfileSettingsForm user={user} />
-        <Card className="gap-3.5 p-4 lg:p-[18px]">
-          <div>
-            <h2 className="font-semibold">Command line</h2>
-            <p className="text-caption text-muted-foreground">
-              Sign in <code className="font-mono">shl</code> from your terminal: it opens this site to approve the
-              device and stores an API token. Every request to Shelter needs one.
-            </p>
-          </div>
-          <Snippet prompt className="w-full">
-            shl auth login
-          </Snippet>
-          <p className="text-caption text-muted-foreground">
-            Manage CLI sign-ins in <a href={siteLinks.sessions} className="text-accent link-underline">Sessions</a>.
-            Manage API tokens and commit signing keys in{" "}
-            <a href={siteLinks.keys} className="text-accent link-underline">Keys &amp; access tokens</a>
-            .
-          </p>
-        </Card>
-      </div>
-    );
-  }
+export async function AccountSettings() {
+  const [user, tokens, keys, fresh, browsers, cli] = await Promise.all([
+    currentUser(), apiTokens(), signingKeys(), deviceSessionFresh(), browserSessions(), cliSessions(),
+  ]);
   return (
     <section aria-labelledby="account-settings-title" className="flex min-w-0 flex-col gap-4 md:gap-5">
-      <header className="flex items-center justify-between gap-2">
-        <h1 id="account-settings-title" className="font-display text-tab">
-          Settings
-        </h1>
+      <header>
+        <h1 id="account-settings-title" className="font-display text-tab">Settings</h1>
       </header>
       <div className="grid min-w-0 items-start gap-4 md:grid-cols-[11rem_minmax(0,1fr)] lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-6">
-        <nav
-          aria-label="Settings sections"
-          className="flex min-w-0 gap-0.5 overflow-x-auto rounded-md border bg-secondary p-0.5 md:flex-col md:bg-card md:p-2"
-        >
-          {sections.map(([id, label, href]) => (
-            <a
-              key={id}
-              href={href}
-              aria-current={section === id ? "page" : undefined}
-              className={cn(
-                "whitespace-nowrap rounded-sm px-2 py-1 text-caption focus-ring md:px-2.5 md:py-2 md:text-label",
-                section === id
-                  ? "bg-background text-foreground md:bg-secondary md:font-semibold"
-                  : "text-muted-foreground hover:bg-background/60 md:text-foreground md:hover:bg-secondary/60",
-              )}
-            >
-              {label}
-            </a>
-          ))}
-        </nav>
-        <div className="min-w-0">{content}</div>
+        <SettingsNav label="Settings sections" base={siteLinks.settings} sections={sections} />
+        {/* Each section is its own card, as on the separate pages before. */}
+        <div className="flex min-w-0 flex-col gap-4">
+          <Card className="min-w-0 gap-0 p-0">
+            <ProfileSettingsForm user={user} />
+          </Card>
+          <Card className="min-w-0 gap-0 p-0">
+            <SettingsSection id="command-line" title="Command line" description={
+              <p className="text-caption text-muted-foreground">
+                Sign in <code className="font-mono">shl</code> from your terminal: it opens this site to approve the
+                device and stores an API token. Every request to Shelter needs one.
+              </p>
+            }>
+              <Snippet prompt className="w-full">
+                shl auth login
+              </Snippet>
+              <p className="text-caption text-muted-foreground">
+                Manage CLI sign-ins in <a href={`${siteLinks.settings}#cli-sessions`} className="text-accent link-underline">CLI sessions</a>.
+                Manage API tokens and commit signing keys in{" "}
+                <a href={siteLinks.keys} className="text-accent link-underline">Keys &amp; access tokens</a>
+                .
+              </p>
+            </SettingsSection>
+          </Card>
+          <Card className="min-w-0 gap-0 p-0">
+            <ApiTokensSection tokens={tokens} />
+          </Card>
+          <Card className="min-w-0 gap-0 p-0">
+            <SigningKeysSection signingKeys={keys} fresh={fresh} />
+          </Card>
+          <Card className="min-w-0 gap-0 p-0">
+            <BrowserSessionsSection sessions={browsers} />
+          </Card>
+          <Card className="min-w-0 gap-0 p-0">
+            <CliSessionsSection sessions={cli} />
+          </Card>
+        </div>
       </div>
     </section>
   );

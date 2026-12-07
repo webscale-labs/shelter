@@ -1,9 +1,12 @@
 "use client";
 
 import * as React from "react";
+import Tick02Icon from "@hugeicons/core-free-icons/Tick02Icon";
+import { HugeiconsIcon } from "@hugeicons/react";
 import { navigate, refresh } from "@treatjs/client";
 import { toast } from "sonner";
 
+import { LiningFigures } from "@/components/lining-figures";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -11,6 +14,7 @@ import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { DiffView, type DiffAnnotation, type DiffFileData, type DiffLayout, type DiffSelection, type DiffSide } from "@/components/ui/diff-view";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { projectHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
@@ -463,7 +467,8 @@ export function MarkReviewedButton({
   );
 }
 
-type FileRow = { path: string; additions: number; deletions: number; changeId?: string };
+/** `icon` is the file's rendered `FileIcon`: the server picks it, so the icon table stays out of the browser bundle. */
+type FileRow = { path: string; additions: number; deletions: number; changeId?: string; icon?: React.ReactNode };
 
 type TreeNode = {
   name: string;
@@ -501,6 +506,7 @@ function TreeBranch({
   depth,
   onPick,
   picked,
+  folderIcon,
 }: {
   node: TreeNode;
   viewed: ReadonlySet<string>;
@@ -508,6 +514,7 @@ function TreeBranch({
   depth: number;
   onPick: (path: string) => void;
   picked: string | null;
+  folderIcon?: React.ReactNode;
 }) {
   const children = [...node.children.values()].sort((left, right) => {
     if (left.dir !== right.dir) return left.dir ? -1 : 1;
@@ -528,13 +535,14 @@ function TreeBranch({
           )}
           style={{ paddingInlineStart: `${depth * 10 + 8}px` }}
         >
-          <span
-            aria-hidden
-            className={cn("size-1.5 shrink-0 rounded-full", viewed.has(file.path) ? "bg-success" : "bg-border")}
-          />
-          <span className="min-w-0 flex-1 truncate" title={file.path}>
+          {file.icon}
+          <span className={cn("min-w-0 flex-1 truncate", viewed.has(file.path) && "text-muted-foreground")} title={file.path}>
             {node.name}
           </span>
+          {/* Every file here is modified; only a viewed mark tells them apart. */}
+          {viewed.has(file.path) && (
+            <HugeiconsIcon icon={Tick02Icon} strokeWidth={2} aria-label="Viewed" className="size-3.5 shrink-0 text-success" />
+          )}
           {count > 0 && (
             <span className="shrink-0 text-caption text-warning-text" title={`${count} unresolved`}>
               {count}
@@ -549,10 +557,11 @@ function TreeBranch({
   return (
     <li>
       <div
-        className="px-2 py-0.5 text-caption text-muted-foreground"
+        className="flex items-center gap-2 px-2 py-0.5 text-caption text-muted-foreground"
         style={{ paddingInlineStart: `${depth * 10 + 8}px` }}
       >
-        {node.name}/
+        {folderIcon}
+        <span className="min-w-0 truncate">{node.name}/</span>
       </div>
       <ul>
         {children.map((child) => (
@@ -564,6 +573,7 @@ function TreeBranch({
             depth={depth + 1}
             onPick={onPick}
             picked={picked}
+            folderIcon={folderIcon}
           />
         ))}
       </ul>
@@ -573,7 +583,8 @@ function TreeBranch({
 
 /**
  * The Files tab's tree: filter, viewed marks and per-file counts. Picking a file scrolls its
- * diff card into view, without changing the URL.
+ * diff card into view, without changing the URL. On wide screens it stays in view beside the
+ * diff, and its list scrolls on its own. `folderIcon` is the server-rendered directory icon.
  */
 export function FileTreePanel({
   files,
@@ -582,6 +593,7 @@ export function FileTreePanel({
   focus,
   title,
   summary,
+  folderIcon,
 }: {
   files: FileRow[];
   viewed: readonly string[];
@@ -589,6 +601,7 @@ export function FileTreePanel({
   focus: string | null;
   title: string;
   summary?: string;
+  folderIcon?: React.ReactNode;
 }) {
   const [filter, setFilter] = React.useState("");
   const [picked, setPicked] = React.useState<string | null>(focus);
@@ -612,7 +625,7 @@ export function FileTreePanel({
   const matches = needle ? files.filter((file) => file.path.toLowerCase().includes(needle)) : [];
 
   return (
-    <Card size="sm" className="w-full gap-1 p-2.5 lg:w-[280px] lg:shrink-0">
+    <Card size="sm" className="w-full gap-1 p-2.5 lg:sticky lg:top-[calc(var(--diff-sticky-top,0px)+1rem)] lg:max-h-[calc(100dvh-var(--diff-sticky-top,0px)-2rem)] lg:w-[280px] lg:shrink-0">
       <div className="flex items-center gap-2 px-1.5 pb-1.5">
         <span className="text-label font-bold">{title}</span>
         {summary && <span className="ms-auto text-caption text-muted-foreground">{summary}</span>}
@@ -624,7 +637,7 @@ export function FileTreePanel({
         aria-label="Filter files"
         className="h-7 text-caption"
       />
-      <div className="max-h-[60vh] overflow-y-auto py-1">
+      <div className="max-h-[60vh] overflow-y-auto py-1 lg:max-h-none lg:min-h-0 lg:flex-1">
         {files.length === 0 ? (
           <p className="px-2 py-1 text-caption text-muted-foreground">No changed files.</p>
         ) : needle ? (
@@ -638,6 +651,7 @@ export function FileTreePanel({
                 depth={0}
                 onPick={pick}
                 picked={picked}
+                folderIcon={folderIcon}
               />
             ))}
           </ul>
@@ -657,12 +671,44 @@ export function FileTreePanel({
                   depth={0}
                   onPick={pick}
                   picked={picked}
+                  folderIcon={folderIcon}
                 />
               ))}
           </ul>
         )}
       </div>
     </Card>
+  );
+}
+
+/**
+ * A tab whose `header` stays at the top of the window on wide screens while `children` scroll
+ * under it. Its measured height becomes `--diff-sticky-top`, so the diff's file headers and the
+ * file tree stick just below it; on narrow screens the header scrolls away and the offset is 0.
+ */
+export function StickyReviewHeader({ header, children }: { header: React.ReactNode; children: React.ReactNode }) {
+  const ref = React.useRef<HTMLDivElement>(null);
+  const [offset, setOffset] = React.useState(0);
+  React.useLayoutEffect(() => {
+    const element = ref.current;
+    if (element === null) return;
+    const measure = () => setOffset(getComputedStyle(element).position === "sticky" ? element.offsetHeight : 0);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, []);
+  return (
+    <div className="flex min-w-0 flex-col gap-4" style={{ "--diff-sticky-top": `${offset}px` } as React.CSSProperties}>
+      <div ref={ref} className="z-20 bg-background lg:sticky lg:top-0 lg:-my-2 lg:py-2">
+        {header}
+      </div>
+      {children}
+    </div>
   );
 }
 
@@ -692,47 +738,36 @@ export function InterdiffControls({
   const versions = revisions.map((revision) => revision.version);
   const older = versions.filter((version) => version < to);
   const newer = versions.filter((version) => version > from);
+  // One revision has nothing to compare it with.
+  const single = versions.length < 2;
+  const items = Object.fromEntries(versions.map((version) => [String(version), <LiningFigures key={version}>{`Rev ${version}`}</LiningFigures>]));
 
   return (
     <div className="flex flex-wrap items-center gap-2">
       <span className="text-label">Interdiff</span>
-      <select
-        aria-label="From revision"
-        value={from}
-        onChange={(event) => {
-          const next = Number(event.target.value);
-          go(next, next >= to ? (versions.find((version) => version > next) ?? to) : to, hideRebaseOnly);
-        }}
-        className="h-7 rounded-sm border border-border bg-background px-2 text-caption text-foreground focus-ring"
-      >
-        {older.length === 0 && <option value={from}>Rev {from}</option>}
-        {older.map((version) => (
-          <option key={version} value={version}>
-            Rev {version}
-          </option>
-        ))}
-      </select>
+      <Select<string> items={items} value={String(from)} disabled={single}
+        onValueChange={(next) => next !== null && go(Number(next), to, hideRebaseOnly)}>
+        <SelectTrigger size="sm" aria-label="From revision">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {(older.length ? older : [from]).map((version) => <SelectItem key={version} value={String(version)}>{items[String(version)]}</SelectItem>)}
+        </SelectContent>
+      </Select>
       <span aria-hidden className="text-caption text-muted-foreground">
         →
       </span>
-      <select
-        aria-label="To revision"
-        value={to}
-        onChange={(event) => {
-          const next = Number(event.target.value);
-          go(next <= from ? (versions.find((version) => version < next) ?? from) : from, next, hideRebaseOnly);
-        }}
-        className="h-7 rounded-sm border border-border bg-background px-2 text-caption text-foreground focus-ring"
-      >
-        {newer.length === 0 && <option value={to}>Rev {to}</option>}
-        {newer.map((version) => (
-          <option key={version} value={version}>
-            Rev {version}
-          </option>
-        ))}
-      </select>
-      <label className="ms-auto flex cursor-pointer items-center gap-1.5 text-caption text-muted-foreground">
-        <Checkbox checked={hideRebaseOnly} onCheckedChange={(checked) => go(from, to, checked === true)} />
+      <Select<string> items={items} value={String(to)} disabled={single}
+        onValueChange={(next) => next !== null && go(from, Number(next), hideRebaseOnly)}>
+        <SelectTrigger size="sm" aria-label="To revision">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {(newer.length ? newer : [to]).map((version) => <SelectItem key={version} value={String(version)}>{items[String(version)]}</SelectItem>)}
+        </SelectContent>
+      </Select>
+      <label className="ms-auto flex cursor-pointer items-center gap-1.5 text-caption text-muted-foreground has-data-disabled:cursor-default">
+        <Checkbox checked={hideRebaseOnly} disabled={single} onCheckedChange={(checked) => go(from, to, checked === true)} />
         Hide rebase-only changes
       </label>
     </div>

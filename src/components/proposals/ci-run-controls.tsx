@@ -32,7 +32,7 @@ export function CiRunControls({ path, number, commit, group, scope, enabled, can
   commit: string;
   group: string;
   /** The label of the group the commit is the tip of, such as `Group 2`. */
-  scope: string | null;
+  scope: React.ReactNode;
   enabled: boolean;
   canRun: boolean;
   /** The commit is the tip of an unmerged group whose stack is readable. */

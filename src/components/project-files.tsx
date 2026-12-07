@@ -1,24 +1,27 @@
 import GitMergeIcon from "@hugeicons/core-free-icons/GitMergeIcon";
+import LinkSquare02Icon from "@hugeicons/core-free-icons/LinkSquare02Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { type CommitSummary, type EntryKind, type FileView as File, type PathView } from "$/reads";
-import { FileIcon, fileIconName } from "@/components/file-icon";
-import type { FileIconName } from "@/components/file-icons.generated";
+import { type CommitSummary, type FileView as File, type PathView, type TreeEntry } from "$/reads";
+import { FileIcon, entryIcons } from "@/components/file-icon";
 import { FileView } from "@/components/file-view";
 import { Age } from "@/components/project-overview";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { ChangeId } from "@/components/ui/change-id";
+import { CopyRawButton } from "@/components/copy-raw-button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { codeHref, rawHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
-/** The icon of each entry kind that isn't a file by its name. A conflict gets the warning glyph. */
-const ENTRY_ICONS: Record<Exclude<EntryKind, "file" | "conflict">, FileIconName> = {
-  directory: "_folder",
-  symlink: "symlink",
-  submodule: "folder_git",
-};
+/** The icon of `entry` (see `entryIcons`); a conflict gets the merge glyph. */
+function EntryIcon({ entry }: { entry: TreeEntry }) {
+  const icons = entryIcons(entry);
+  if (icons === null) {
+    return <HugeiconsIcon icon={GitMergeIcon} strokeWidth={1.8} className="size-4 shrink-0 text-conflict" />;
+  }
+  return <FileIcon icon={icons.icon} />;
+}
 
 const IMAGE = /\.(png|jpe?g|gif|webp|avif|ico|svg)$/i;
 
@@ -102,13 +105,7 @@ export function Entries({ path, view, search }: { path: string; view: PathView; 
               href={codeHref(path, view.rev, base + entry.name, search)}
               className="flex items-center gap-2 px-3 py-2 text-label text-foreground hover:bg-secondary/50"
             >
-              {entry.kind === "conflict" ? (
-                <HugeiconsIcon icon={GitMergeIcon} strokeWidth={1.8} className="size-4 text-conflict" />
-              ) : (
-                <FileIcon
-                  icon={entry.kind === "file" ? fileIconName(entry.name, entry.executable) : ENTRY_ICONS[entry.kind]}
-                />
-              )}
+              <EntryIcon entry={entry} />
               <span className="font-mono">{entry.name}</span>
               {entry.executable && <span className="text-caption text-muted-foreground">executable</span>}
               {entry.kind === "conflict" && (
@@ -129,14 +126,51 @@ export function Entries({ path, view, search }: { path: string; view: PathView; 
   );
 }
 
-export function FileContent({ path, view, file }: { path: string; view: PathView; file: File }) {
+/**
+ * A file of the Code page: a header (its folders, each a link to its page at the same revision
+ * with the query `search`, then its name, size, copy, and raw link) that stays in view while the
+ * file scrolls, over the file's body.
+ */
+export function FileContent({
+  path,
+  view,
+  file,
+  search,
+}: {
+  path: string;
+  view: PathView;
+  file: File;
+  search?: { toString(): string };
+}) {
   const raw = rawHref(path, view.commit.commitId, view.path);
-  const name = view.path.split("/").at(-1) ?? view.path;
+  const parts = view.path.split("/");
+  const name = parts.at(-1) ?? view.path;
+  const folders = parts.slice(0, -1);
   return (
-    <Card size="sm" className="gap-0 overflow-hidden p-0">
-      <div className="flex items-center gap-3 border-b px-3 py-2 text-caption text-muted-foreground">
-        <span className="font-mono text-foreground">{name}</span>
-        <span>{formatSize(file.size)}</span>
+    // Nothing here clips the header: its border lies over the card's, which `overflow-*` on the
+    // card would cut off (a second, inset top edge), so only the body rounds its corners.
+    <Card size="sm" className="gap-0 p-0">
+      {/* The header's own border matches the card's, so it still looks like the card's top once
+          stuck. The sticky wrapper is page-colored: behind the header's rounded corners it hides
+          the card's straight sides scrolling up, and its `before:` covers the 12px above (the
+          gap to the change row, which it must not cover at rest), so no lines show there. */}
+      <div className="sticky top-3 z-10 -mx-px -mt-px bg-background before:absolute before:inset-x-0 before:bottom-full before:h-3 before:bg-background">
+      <div className="flex items-center gap-3 rounded-t-md border bg-card px-3 py-2 text-caption text-muted-foreground">
+        <span className="min-w-0 truncate font-mono">
+          {folders.map((folder, index) => (
+            <span key={index}>
+              <a
+                href={codeHref(path, view.rev, folders.slice(0, index + 1).join("/"), search)}
+                className="hover:text-foreground"
+              >
+                {folder}
+              </a>
+              /
+            </span>
+          ))}
+          <span className="text-foreground">{name}</span>
+        </span>
+        <span className="shrink-0">{formatSize(file.size)}</span>
         {file.executable && <span>executable</span>}
         {file.kind === "conflict" && (
           <Badge tone="warning" size="sm">
@@ -144,12 +178,21 @@ export function FileContent({ path, view, file }: { path: string; view: PathView
           </Badge>
         )}
         {file.kind !== "submodule" && !file.tooLarge && (
-          <a href={raw} className="ms-auto text-accent">
-            Raw
-          </a>
+          <div className="ms-auto flex items-center gap-1">
+            {file.text !== null && !file.kindConflict && !IMAGE.test(view.path) && (
+              <CopyRawButton href={raw} aria-label={`Copy ${name}`} />
+            )}
+            <a href={raw} target="_blank" rel="noreferrer" className="flex items-center gap-1 text-accent hover:text-accent-hover">
+              Raw
+              <HugeiconsIcon icon={LinkSquare02Icon} strokeWidth={2} aria-hidden className="size-3.5" />
+            </a>
+          </div>
         )}
       </div>
-      <FileBody view={view} file={file} raw={raw} />
+      </div>
+      <div className="min-w-0 overflow-hidden rounded-b-md">
+        <FileBody view={view} file={file} raw={raw} />
+      </div>
     </Card>
   );
 }

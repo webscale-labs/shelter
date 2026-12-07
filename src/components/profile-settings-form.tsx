@@ -3,8 +3,9 @@
 import { FieldErrors, FormErrors, useField, useForm } from "@treatjs/react";
 import type { CurrentUser } from "$/auth";
 import { editProfile } from "$/profiles";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
+import { SettingsSection } from "@/components/settings-nav";
 import { Field, FieldError } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -16,14 +17,13 @@ export function ProfileSettingsForm({ user }: { user: CurrentUser }) {
   const label = "text-caption font-semibold";
 
   return (
-    <Card className="gap-3.5 p-4 lg:p-[18px]">
-      <div>
-        <h2 className="font-semibold">Profile</h2>
+    <SettingsSection id="profile" title="Profile"
+      badge={<Badge size="sm" tone={user.isAdmin ? "accent" : "neutral"} className="font-normal">{user.isAdmin ? "Server admin" : "Member"}</Badge>}
+      description={
         <p className="text-caption text-muted-foreground">
           Your display name and bio are visible to signed-in members. GitHub manages your username, avatar, and private email.
         </p>
-        <p className="text-caption text-muted-foreground">{user.isAdmin ? "Server admin" : "Member"}</p>
-      </div>
+      }>
       <form {...form.props} className="grid min-w-0 gap-3.5">
         {form.hidden}
         <div className="grid gap-3.5 md:grid-cols-2">
@@ -49,6 +49,6 @@ export function ProfileSettingsForm({ user }: { user: CurrentUser }) {
         <FormErrors form={form} />
         <Button type="submit" className="justify-self-end" disabled={form.pending}>Save profile</Button>
       </form>
-    </Card>
+    </SettingsSection>
   );
 }

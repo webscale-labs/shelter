@@ -277,7 +277,7 @@ function ProposalRow({ path, proposal, checksRequired }: { path: string; proposa
           <span className="flex min-w-0 flex-wrap items-center gap-2 text-caption text-muted-foreground">
             <Badge size="sm" className="max-w-full truncate border-border font-bold">{proposal.source_ref} → {proposal.to_bookmark}</Badge>
             <span className="truncate">
-              {proposal.head_change_id && `${proposal.head_change_id.slice(0, 8)} · `}{proposal.change_count ?? "?"} changes · {proposal.source_kind === "anonymous" && "via shl pr "}by {proposal.author} · updated {age(proposal.updated_at)}
+              {proposal.head_change_id && `${proposal.head_change_id.slice(0, 8)} · `}{proposal.change_count ?? "?"} changes · by {proposal.author} · updated {age(proposal.updated_at)}
               {proposal.closes.length > 0 && ` · closes ${proposal.closes.map((number) => `#${number}`).join(", ")}`}
             </span>
           </span>

@@ -15,6 +15,9 @@ import {
   type SymbolKind,
 } from "$/reads";
 import { type Failed, Problem, errorMessage, settle } from "@/components/problem";
+import { CodeFileTree, type TreeDir } from "@/components/code-file-tree";
+import { FileIcon, entryIcons } from "@/components/file-icon";
+import type { FileIconName } from "@/components/file-icons.generated";
 import { CommitLine, Entries, FileContent } from "@/components/project-files";
 import { Age } from "@/components/project-overview";
 import { RevsetField, type RevsetRefs } from "@/components/revset-field";
@@ -31,6 +34,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ChangeId } from "@/components/ui/change-id";
 import { type ConflictFile, ConflictView } from "@/components/ui/conflict-view";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsCount, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toConflictFile } from "@/lib/conflicts";
 import {
@@ -187,13 +191,15 @@ export async function ProjectCode({
     );
   }
 
-  const [symbols, history] = await Promise.all([
+  const [symbols, history, tree] = await Promise.all([
     settle(fileSymbols(path, commitRev(view.commit.commitId), view.path)),
     loadRail(path, state, view.path, view.commit),
+    loadTree(path, view),
   ]);
   return (
     <CodeLayout
       breadcrumb={breadcrumb}
+      tree={<FileTree key={view.commit.commitId} path={path} view={view} tree={tree} search={pathSearch} />}
       aside={<FileSidebar path={path} here={here} view={view} state={state} symbols={symbols} history={history} />}
     >
       {top}
@@ -201,7 +207,7 @@ export async function ProjectCode({
         (conflict ? (
           <ConflictView file={conflict} changeId={view.commit.changeId} />
         ) : (
-          <FileContent path={path} view={view} file={view.file} />
+          <FileContent path={path} view={view} file={view.file} search={pathSearch} />
         ))}
     </CodeLayout>
   );
@@ -225,12 +231,21 @@ async function readPath(
   return { view, conflict: lines && !detail.file.truncated ? toConflictFile(detail.file) : null };
 }
 
+/**
+ * The breadcrumb over a row of the file tree (from `xl`), the main column, and `aside` (from
+ * `lg`; stacked below it). Both sidebars stick 12px below the window's top (the gap the file
+ * header's cover fills), as the file's header does, and scroll on their own. Each is shorter than
+ * the window by that 12px and the shell's bottom padding (32px, 40px from `xl`): taller, the end
+ * of the page would push it up.
+ */
 function CodeLayout({
   breadcrumb,
+  tree,
   aside,
   children,
 }: {
   breadcrumb: ReactNode;
+  tree?: ReactNode;
   aside: ReactNode;
   children: ReactNode;
 }) {
@@ -238,10 +253,88 @@ function CodeLayout({
     <div className="flex min-w-0 flex-col gap-3">
       {breadcrumb}
       <div className="flex min-w-0 flex-col items-stretch gap-4 lg:flex-row lg:items-start">
-        <div className="flex min-w-0 flex-1 flex-col gap-3">{children}</div>
-        <aside className="w-full shrink-0 lg:w-[300px]">{aside}</aside>
+        {tree && (
+          <nav
+            aria-label="Files"
+            className="hidden w-[260px] shrink-0 xl:sticky xl:top-3 xl:flex xl:h-[calc(100dvh-3.25rem)] xl:flex-col"
+          >
+            {tree}
+          </nav>
+        )}
+        <div data-slot="code-main" className="flex min-w-0 flex-1 flex-col gap-3">
+          {children}
+        </div>
+        <aside className="w-full shrink-0 lg:sticky lg:top-3 lg:flex lg:max-h-[calc(100dvh-2.75rem)] lg:w-[300px] lg:flex-col xl:max-h-[calc(100dvh-3.25rem)]">
+          {aside}
+        </aside>
       </div>
     </div>
+  );
+}
+
+/** The directories the file tree starts with, and the icons of their entries by name. */
+type InitialTree = { dirs: Record<string, TreeDir>; icons: Partial<Record<FileIconName, ReactNode>> };
+
+/**
+ * Reads the directories above the file `view` at the page's commit: the ones the file tree starts
+ * with open. The tree gets each entry's icon names, and the server renders those icons once, so
+ * the icon table stays on the server unless the reader opens another directory.
+ */
+async function loadTree(path: string, view: PathView): Promise<InitialTree> {
+  const parts = view.path.split("/").filter(Boolean);
+  const dirs = parts.map((_, index) => parts.slice(0, index).join("/"));
+  const rev = commitRev(view.commit.commitId);
+  const reads = await Promise.all(dirs.map((dir) => settle(browseFiles(path, rev, dir))));
+  const names = new Set<FileIconName>();
+  const tree: Record<string, TreeDir> = {};
+  dirs.forEach((dir, index) => {
+    const read = reads[index];
+    if ("failed" in read) {
+      tree[dir] = read;
+      return;
+    }
+    const items = (read.entries ?? []).map((entry) => {
+      const icons = entryIcons(entry);
+      if (icons) names.add(icons.icon);
+      if (icons?.open) names.add(icons.open);
+      return { name: entry.name, kind: entry.kind, icon: icons?.icon ?? null, open: icons?.open ?? null };
+    });
+    tree[dir] = { items, truncated: read.entriesTruncated };
+  });
+  return { dirs: tree, icons: Object.fromEntries([...names].map((name) => [name, <FileIcon key={name} icon={name} />])) };
+}
+
+/**
+ * The file tree beside a file (`CodeFileTree`), in a card that fills its column, as tall as the
+ * window allows, and scrolls under `ScrollArea`'s overlay bar. It is keyed by the commit, so a
+ * file of another revision starts a fresh tree.
+ */
+function FileTree({
+  path,
+  view,
+  tree,
+  search,
+}: {
+  path: string;
+  view: PathView;
+  tree: InitialTree;
+  search: URLSearchParams;
+}) {
+  return (
+    <Card size="sm" className="min-h-0 flex-1 gap-0 p-0">
+      <h2 className="px-3 pt-3 pb-2 text-label font-bold text-foreground">Files</h2>
+      <ScrollArea className="flex-1" viewportClassName="pb-2">
+        <CodeFileTree
+          path={path}
+          rev={view.rev}
+          read={commitRev(view.commit.commitId)}
+          current={view.path}
+          search={search.toString()}
+          dirs={tree.dirs}
+          icons={tree.icons}
+        />
+      </ScrollArea>
+    </Card>
   );
 }
 
@@ -309,21 +402,23 @@ function ChangesRail({
 }) {
   const count = "failed" in rail.log ? null : rail.log.count;
   return (
-    <Card size="sm" className="gap-0 p-0">
+    <Card size="sm" className="gap-0 p-0 lg:min-h-0">
       <header className="flex items-baseline justify-between gap-2 px-3 pt-3 pb-2">
         <h2 className="text-label font-bold text-foreground">Changes</h2>
         {count !== null && (
           <span className="text-caption text-muted-foreground tabular-nums">{count.toLocaleString("en")}</span>
         )}
       </header>
-      <LogPanel
-        path={path}
-        here={here}
-        file={file}
-        state={{ ...state, tab: "symbols" }}
-        rail={rail}
-        selected={selected}
-      />
+      <div className="lg:min-h-0 lg:overflow-y-auto">
+        <LogPanel
+          path={path}
+          here={here}
+          file={file}
+          state={{ ...state, tab: "symbols" }}
+          rail={rail}
+          selected={selected}
+        />
+      </div>
       {selected && <BrowseAt path={path} commit={selected} state={state} />}
     </Card>
   );
@@ -348,9 +443,9 @@ function FileSidebar({
   const symbolCount = "failed" in symbols ? null : symbols.symbols.length;
   const historyCount = "failed" in history.log ? null : history.log.count;
   return (
-    <Card size="sm" className="gap-0 p-0">
+    <Card size="sm" className="gap-0 p-0 lg:min-h-0">
       {/* A new file opens on the tab its URL names, not the one the last file had open. */}
-      <Tabs key={view.path} defaultValue={state.tab} className="gap-0">
+      <Tabs key={view.path} defaultValue={state.tab} className="gap-0 lg:min-h-0 lg:flex-1">
         <div className="p-3">
           <TabsList variant="segmented" size="lg" className="w-full">
             <TabsTrigger value="symbols" className="flex-1">
@@ -363,10 +458,10 @@ function FileSidebar({
             </TabsTrigger>
           </TabsList>
         </div>
-        <TabsContent value="symbols" className="pb-3">
+        <TabsContent value="symbols" className="pb-3 lg:min-h-0 lg:overflow-y-auto">
           <SymbolList outline={symbols} />
         </TabsContent>
-        <TabsContent value="history">
+        <TabsContent value="history" className="lg:min-h-0 lg:overflow-y-auto">
           <LogPanel
             path={path}
             here={here}

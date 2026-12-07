@@ -198,7 +198,7 @@ function PickerRow({
           <>
             <Avatar size="sm">
               {item.avatarUrl && <AvatarImage src={item.avatarUrl} alt="" />}
-              <AvatarFallback>{item.label.slice(0, 1)}</AvatarFallback>
+              <AvatarFallback>{item.value.slice(0, 1)}</AvatarFallback>
             </Avatar>
             <span className={cn("min-w-0 flex-1 truncate", emphasize ? "font-bold" : "font-normal")}>{item.label}</span>
             {item.detail && <span className="shrink-0 text-caption text-muted-foreground">{item.detail}</span>}

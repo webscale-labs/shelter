@@ -73,5 +73,5 @@ pub async fn sign_out_browser_session(
         return Err(treat::redirect_local("/sign-in").into());
     }
     state.auth.revoke(user, &target).await?;
-    Err(treat::redirect_local("/settings/sessions").into())
+    Err(treat::redirect_local("/settings#browser-sessions").into())
 }

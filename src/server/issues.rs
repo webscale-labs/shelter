@@ -21,7 +21,7 @@ use crate::server::entities::{
     work_item, work_item_label,
 };
 use crate::server::enums::{FormFieldType, IssueState, ProjectRole, WorkItemKind};
-use crate::server::projects::read_project_header;
+use crate::server::projects::{can_maintain, read_project_header};
 use crate::server::typeid::{IssueId, IssueTypeId, ProjectId, ThreadCommentId, UserId, WorkItemId};
 use crate::server::work_item_search::{SearchSnippet, WorkItemSearch, ranked_ids};
 
@@ -869,17 +869,22 @@ pub async fn issue_detail(
         is_maintainer: maintainers.contains(&c.author_id),
     })
     .collect();
+    // Assignable people: the owner, accepted collaborators, whoever is already assigned, and the
+    // viewer when they maintain the project (a server admin may be none of the others).
+    let viewer_maintains = can_maintain(db, &project.id, viewer).await?;
     let people = PersonRow::find_by_statement(statement(
         "SELECT u.username, u.avatar_url FROM users u WHERE u.id IN (
              SELECT owner_id FROM projects WHERE id = ?
              UNION SELECT user_id FROM project_collaborators
                  WHERE project_id = ? AND pending_invite = 0
              UNION SELECT user_id FROM issue_assignees WHERE issue_id = ?
-         ) ORDER BY u.username",
+         ) OR (u.id = ? AND ?) ORDER BY u.username",
         [
             project.id.as_str().into(),
             project.id.as_str().into(),
             issue.id.as_str().into(),
+            viewer.id.as_str().into(),
+            viewer_maintains.into(),
         ],
     ))
     .all(db)
@@ -1485,7 +1490,8 @@ async fn update_assignee(
     if !maintainer && assignee.id != viewer.id {
         return require_manager(false, "Only a project maintainer can assign other people");
     }
-    // Assignable people are the owner, accepted collaborators, and whoever is already assigned.
+    // Assignable people are the owner, accepted collaborators, whoever is already assigned, and
+    // a viewer assigning themselves on a project they maintain.
     let member = project.owner_id.as_ref() == Some(&assignee.id)
         || project_collaborator::Entity::find()
             .filter(project_collaborator::Column::ProjectId.eq(project.id.clone()))
@@ -1497,7 +1503,8 @@ async fn update_assignee(
         || issue_assignee::Entity::find_by_id((issue.id.clone(), assignee.id.clone()))
             .one(db)
             .await?
-            .is_some();
+            .is_some()
+        || (assignee.id == viewer.id && can_maintain(db, &project.id, viewer).await?);
     if !member {
         return Err(bad("Only project contributors can be assigned"));
     }

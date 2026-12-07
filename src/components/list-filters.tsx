@@ -30,6 +30,7 @@ type Filter = SingleFilter | MultipleFilter;
 type Fields = Record<string, string | string[]>;
 
 // On phones the first two filters share a row, and the typically longer sort stands on its own.
+// Every control is 40px tall, as tall as the `lg` SectionNav that shares the row with them.
 const filterLayout = "grid w-full min-w-0 max-w-full grid-cols-2 items-center gap-2 sm:flex sm:w-auto sm:flex-wrap";
 
 export function optionalFilterItems(placeholder: string, selected: string, options: string[]): FilterItem[] {
@@ -75,8 +76,8 @@ export function ListFilters({ base, fields, filters }: { base: string; fields: F
             return (
               <Combobox<string, true> key={name} multiple items={items} value={selected} onValueChange={(next) => change(name, next)}>
                 {hiddenInputs(name, selected)}
-                <ComboboxInputGroup className="max-sm:w-full sm:w-64">
-                  <ComboboxChips className="[&_[data-slot=combobox-input]]:w-8">
+                <ComboboxInputGroup className="min-h-10 max-sm:w-full sm:w-64">
+                  <ComboboxChips className="min-h-9.5 ps-1.5 [&_[data-slot=combobox-input]]:w-8">
                     <ComboboxValue>
                       {(values: string[]) => (
                         <>
@@ -107,7 +108,7 @@ export function ListFilters({ base, fields, filters }: { base: string; fields: F
           const selectedLabel = items.find((item) => item.value === selected)?.label ?? selected;
           return (
             <Select<string> key={name} name={name} items={items} value={selected} onValueChange={(next) => change(name, next)}>
-              <SelectTrigger aria-label={label} fit={{ label: selectedLabel }}
+              <SelectTrigger size="lg" aria-label={label} fit={{ label: selectedLabel }}
                 className={cn("max-sm:w-full *:data-[slot=select-value]:block", name === "sort" && "col-span-2")}>
                 <SelectValue className="truncate" />
               </SelectTrigger>
@@ -130,7 +131,7 @@ export function ListFilters({ base, fields, filters }: { base: string; fields: F
               </select>
             ) : (
               <select key={filter.name} name={filter.name} aria-label={filter.label} defaultValue={filter.value}
-                className={cn(select, "h-8", filter.name === "sort" && "col-span-2")}>
+                className={cn(select, "h-10", filter.name === "sort" && "col-span-2")}>
                 {filter.items.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
               </select>
             );

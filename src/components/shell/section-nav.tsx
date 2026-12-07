@@ -17,6 +17,9 @@ import type { NavItem } from "./types";
 
 type Box = { left: number; top: number; width: number; height: number };
 
+/** A link of the nav; its label may hold markup, such as lining figures. */
+type SectionNavItem = Omit<NavItem, "label"> & { label: React.ReactNode };
+
 /**
  * The segmented section links of a header: a `<nav>` of plain links, so each one is in the tab
  * order and `aria-current` marks the page that has loaded.
@@ -45,7 +48,7 @@ export function SectionNav({
   linkClassName,
 }: {
   label: string;
-  items: readonly NavItem[];
+  items: readonly SectionNavItem[];
   /** The `id` of the item of the loaded page, or `null` when the page is none of them. */
   active: string | null;
   size: "lg" | "xl";
@@ -133,7 +136,7 @@ export function SectionNav({
     scrolledOnce.current = true;
   }, [scroll, shown]);
 
-  function follow(event: React.MouseEvent<HTMLAnchorElement>, item: NavItem) {
+  function follow(event: React.MouseEvent<HTMLAnchorElement>, item: SectionNavItem) {
     if (
       event.defaultPrevented ||
       event.button !== 0 ||

@@ -169,4 +169,6 @@ pub struct ProposalDetail {
     pub valid_cuts: Vec<String>,
     /// The caller may edit the proposal: its author or a maintainer.
     pub can_edit: bool,
+    /// The caller wrote the proposal, so a review of theirs can only comment.
+    pub viewer_is_author: bool,
 }

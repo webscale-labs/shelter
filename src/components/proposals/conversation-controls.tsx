@@ -3,7 +3,7 @@
 import * as React from "react";
 import { refresh } from "@treatjs/client";
 import type { ProposalMergeStrategy, ProposalReviewState, ProposalState } from "$/enums";
-import type { ProposalDetail } from "$/proposals/dto";
+import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
 import type { MergeResult } from "$/proposals/merge";
 import type { ProposalReviewProgress } from "$/proposals/reviews";
 import {
@@ -15,15 +15,22 @@ import {
   submitProposalReview,
   updateProposal,
 } from "$/proposals/rpc";
+import { LiningFigures } from "@/components/lining-figures";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { MarkdownEditor } from "@/components/ui/markdown-editor";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Snippet } from "@/components/ui/snippet";
 import { Textarea } from "@/components/ui/textarea";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { commitRev } from "@/lib/project-route";
+
+import { groupNumber, unmergedGroups } from "./review-data";
 
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -138,60 +145,95 @@ export function ProposalComposer({ path, detail, progress, pendingCount }: {
 }
 
 const verdicts = [
-  ["commented", "Comment", "Feedback without a verdict"],
-  ["approved", "Approve", "Approve the commits in this review"],
-  ["changes_requested", "Request changes", "Explain what should change before merging"],
+  ["commented", "Comment"],
+  ["approved", "Approve"],
+  ["changes_requested", "Request changes"],
 ] as const;
 
-export function ProposalReview({ path, detail, progress, groupId, pendingCount = 0, initialBody = "" }: {
-  path: string; detail: ProposalDetail; progress: ProposalReviewProgress; groupId?: string; pendingCount?: number; initialBody?: string;
+/** How many changes of a group the review popover lists before it sums up the rest. */
+const LISTED_CHANGES = 3;
+
+/**
+ * The review popover. The page decides what it reviews: `group` (an unmerged merge group), or
+ * every unmerged change when it is absent. The trigger names that scope; inside, a segmented
+ * verdict, a summary, and a submit button named after the verdict. `size` sizes the trigger to
+ * the controls beside it (`sm` by default).
+ */
+export function ProposalReview({ path, detail, progress, group, pendingCount = 0, initialBody = "", size = "sm" }: {
+  path: string; detail: ProposalDetail; progress: ProposalReviewProgress; group?: ProposalGroup; pendingCount?: number; initialBody?: string;
+  size?: "sm" | "xl";
 }) {
   const item = detail.proposal;
-  const unmerged = detail.groups.filter((group) => group.state !== "merged" && group.id && group.change_ids.length > 0);
-  const scoped = unmerged.find((group) => group.id === groupId) ?? unmerged[0];
-  const grouped = detail.groups.length > 1 && scoped !== undefined;
-  const groupNumber = scoped ? detail.groups.indexOf(scoped) + 1 : 0;
+  const unmerged = unmergedGroups(detail);
+  // A proposal of one unmerged group reviews that group either way, so it needs no scope name.
+  const grouped = unmerged.length > 1;
+  const scoped = grouped ? group : undefined;
   const [open, setOpen] = React.useState(false);
-  const [scope, setScope] = React.useState("");
   const [verdict, setVerdict] = React.useState<ProposalReviewState>("commented");
   const [summary, setSummary] = React.useState("");
   const action = useMutation();
   if ((item.state !== "open" && item.state !== "draft") || !item.head_commit_id || !detail.commits.length) return null;
   const needsBody = verdict === "commented" && pendingCount === 0;
+  const reviewed = new Set(progress.reviewed_changes);
+  const changeIds = scoped ? scoped.change_ids : unmerged.flatMap((entry) => entry.change_ids);
+  const reviewedCount = changeIds.filter((changeId) => reviewed.has(changeId)).length;
+  const changes = `${changeIds.length} ${changeIds.length === 1 ? "change" : "changes"}`;
+  const scopeName = scoped ? `Group ${groupNumber(detail, scoped)}` : grouped ? "all" : "";
+  const help = verdict === "approved"
+    ? scoped ? `Approves the ${changes} of ${scopeName} at their current commits.` : `Approves ${changeIds.length === 1 ? "the change" : `all ${changes}`} at their current commits.`
+    : verdict === "changes_requested" ? "Explain what should change before merging." : "Feedback without a verdict.";
   return (
     <Popover open={open} onOpenChange={(next) => {
-      if (next && !open) {
-        setScope(grouped ? scoped.id : "");
-        setSummary(initialBody);
-      }
+      if (next && !open) setSummary(initialBody);
       if (!action.pending) setOpen(next);
     }}>
-      <PopoverTrigger render={<Button size="sm" />}>{grouped ? `Review Group ${groupNumber}` : "Review"} ▾</PopoverTrigger>
+      <PopoverTrigger render={<Button size={size} />}><LiningFigures>{scopeName ? `Review ${scopeName}` : "Review"}</LiningFigures> ▾</PopoverTrigger>
       <PopoverContent align="end" className="w-90 max-w-[calc(100vw-2rem)]">
         <form className="grid gap-3" onSubmit={(event) => {
           event.preventDefault();
-          void action.run(() => submitProposalReview(path, item.number, verdict, summary.trim() || null, scope || null, item.head_commit_id), () => setOpen(false));
+          void action.run(() => submitProposalReview(path, item.number, verdict, summary.trim() || null, scoped?.id ?? null, item.head_commit_id), () => setOpen(false));
         }}>
-          <h2 className="font-semibold">Finish your review</h2>
-          <p className="text-caption text-muted-foreground">{item.revision ? `Revision ${item.revision} · ` : ""}{progress.changes_reviewed} of {progress.change_count} changes reviewed</p>
-          {grouped && <fieldset className="grid gap-1 rounded-md border p-2.5">
-            <legend className="px-1 text-caption text-muted-foreground">Scope</legend>
-            <label className="flex items-center gap-2"><input type="radio" checked={scope === scoped.id} onChange={() => setScope(scoped.id)} />Group {groupNumber} · {scoped.title ?? `${scoped.change_ids.length} changes`}</label>
-            <label className="flex items-center gap-2"><input type="radio" checked={!scope} onChange={() => setScope("")} />All unmerged changes</label>
-          </fieldset>}
-          <fieldset className="grid gap-2" aria-label="Verdict">
-            {verdicts.map(([value, label, help]) => (
-              <label key={value} className="flex cursor-pointer items-start gap-2.5 rounded-md border p-2.5 has-checked:border-primary has-checked:bg-secondary">
-                <input className="mt-1" type="radio" name="verdict" checked={verdict === value} onChange={() => setVerdict(value)} />
-                <span className="grid"><strong>{label}</strong><span className="text-caption text-muted-foreground">{help}</span></span>
-              </label>
-            ))}
-          </fieldset>
-          <Textarea aria-label="Review summary" placeholder={`Optional summary for ${item.author}…`} value={summary} onChange={(event) => setSummary(event.target.value)} />
+          <div className="grid gap-0.5">
+            <h2 className="font-semibold">
+              <LiningFigures>{scoped ? `Review ${scopeName}${scoped.title ? ` · ${scoped.title}` : ""}` : grouped ? "Review all unmerged changes" : "Review"}</LiningFigures>
+            </h2>
+            <p className="text-caption text-muted-foreground">
+              {changes}{!scoped && grouped && ` in ${unmerged.length} groups`} · {reviewedCount} of {changeIds.length} reviewed{item.revision ? ` · revision ${item.revision}` : ""}
+            </p>
+          </div>
+          {scoped && (
+            <ul className="grid gap-0.5 text-caption">
+              {scoped.change_ids.slice(0, LISTED_CHANGES).map((changeId) => {
+                const description = detail.commits.find((commit) => commit.change_id === changeId)?.description.split("\n")[0];
+                return (
+                  <li key={changeId} className="flex min-w-0 gap-1.5">
+                    <code className="shrink-0 text-muted-foreground">{changeId.slice(0, 8)}</code>
+                    <span className="truncate">{description || "(no description)"}</span>
+                  </li>
+                );
+              })}
+              {scoped.change_ids.length > LISTED_CHANGES && (
+                <li className="text-muted-foreground">and {scoped.change_ids.length - LISTED_CHANGES} more</li>
+              )}
+            </ul>
+          )}
+          {detail.viewer_is_author ? (
+            <p className="text-caption text-muted-foreground">As the author, you can comment. Reviewers approve or request changes.</p>
+          ) : (
+            <div className="grid gap-1.5">
+              <ToggleGroup type="single" aria-label="Verdict" value={verdict} className="w-full"
+                // Pressing the picked verdict again asks for none; the controlled value keeps it.
+                onValueChange={(next) => next && setVerdict(next as ProposalReviewState)}>
+                {verdicts.map(([value, label]) => <ToggleGroupItem key={value} value={value} className="flex-1">{label}</ToggleGroupItem>)}
+              </ToggleGroup>
+              <p className="text-caption text-muted-foreground"><LiningFigures>{help}</LiningFigures></p>
+            </div>
+          )}
+          <Textarea aria-label="Review summary" placeholder={detail.viewer_is_author ? "A note for reviewers…" : `${needsBody ? "Summary" : "Optional summary"} for ${item.author}…`} value={summary} onChange={(event) => setSummary(event.target.value)} />
           <ActionError error={action.error} />
           <div className="flex items-center justify-end gap-2">
-            {pendingCount > 0 && <p className="mr-auto text-caption text-muted-foreground">{pendingCount} pending {pendingCount === 1 ? "comment" : "comments"}{scope && " across the stack"}</p>}
-            <Button type="submit" size="sm" disabled={action.pending || (needsBody && !summary.trim())}>Submit review</Button>
+            {pendingCount > 0 && <p className="mr-auto text-caption text-muted-foreground">{pendingCount} pending {pendingCount === 1 ? "comment" : "comments"} will be posted</p>}
+            <Button type="submit" size="sm" disabled={action.pending || (needsBody && !summary.trim())}>{verdicts.find(([value]) => value === verdict)?.[1]}</Button>
           </div>
         </form>
       </PopoverContent>
@@ -276,33 +318,57 @@ export function MergeProposalControls({ path, detail }: { path: string; detail: 
     return () => { cancelled = true; };
   }, [open, path, item.number, head, count, strategy, deleteSource, closeLinked, key]);
   if (!head || !group) return null;
-  const label = count > 1 ? `Merge Groups ${next}–${next + count - 1}` : grouped ? `Merge Group ${next}` : "Merge proposal";
+  const range = (count: number) => count > 1 ? `Groups ${next}–${next + count - 1}` : `Group ${next}`;
+  const label = grouped ? `Merge ${range(count)}` : "Merge proposal";
   const changes = unmerged.slice(0, count).reduce((sum, group) => sum + group.change_ids.length, 0);
-  function launch(strategy: ProposalMergeStrategy, count = 1) {
-    setPlan(null);
-    setStrategy(strategy);
-    setCount(count);
-    setOpen(true);
-  }
   return (
     <div className="grid gap-2">
-      <Button size="sm" disabled={!max} onClick={() => launch("rebase")}>{grouped ? `Merge Group ${next} (${group.change_ids.length} ${group.change_ids.length === 1 ? "change" : "changes"})` : "Merge all changes individually"}</Button>
-      <Button variant="secondary" size="sm" disabled={!max} onClick={() => launch("squash")}>{grouped ? `Squash Group ${next} into 1 change` : "Squash into one change"}</Button>
-      {max > 1 && <Button variant="secondary" size="sm" onClick={() => launch("rebase", max)}>Merge Groups {next}–{next + max - 1}</Button>}
+      {/* Groups merge in stack order, so the ready ones are the run at the front of the stack. */}
+      <Button size="sm" disabled={!max} onClick={() => {
+        setPlan(null);
+        setStrategy("rebase");
+        setCount(Math.max(1, max));
+        setOpen(true);
+      }}>
+        <LiningFigures>{grouped ? `Merge ${range(Math.max(1, max))}…` : "Merge proposal…"}</LiningFigures>
+      </Button>
+      {max > 1 && <p className="text-caption text-muted-foreground"><LiningFigures>{`${max} groups are ready to merge in order.`}</LiningFigures></p>}
       <Dialog open={open} onOpenChange={(next) => { if (!action.pending) setOpen(next); }}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{label} into {item.to_bookmark}</DialogTitle>
+            <DialogTitle><LiningFigures>{label}</LiningFigures> into {item.to_bookmark}</DialogTitle>
             <DialogDescription>#{item.number} · {item.title} · {changes} {changes === 1 ? "change" : "changes"}</DialogDescription>
           </DialogHeader>
-          <fieldset className="grid gap-2" aria-label="Merge strategy" disabled={action.pending}>
+          {max > 1 && (
+            <div className="flex items-center gap-2 text-label">
+              <span id="merge-groups-label">Merge</span>
+              <Select<string> value={String(count)} disabled={action.pending}
+                items={Object.fromEntries(Array.from({ length: max }, (_, index) => [String(index + 1), range(index + 1)]))}
+                onValueChange={(value) => {
+                  if (value === null) return;
+                  setCount(Number(value));
+                  // Only one group squashes into one change.
+                  if (Number(value) > 1) setStrategy("rebase");
+                }}>
+                <SelectTrigger aria-labelledby="merge-groups-label" fit="widest">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {Array.from({ length: max }, (_, index) => (
+                    <SelectItem key={index} value={String(index + 1)}><LiningFigures>{range(index + 1)}</LiningFigures></SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+          <RadioGroup aria-label="Merge strategy" value={strategy} onValueChange={(value) => setStrategy(value as ProposalMergeStrategy)} disabled={action.pending} className="gap-2.5">
             {([["rebase", `Keep ${changes === 1 ? "the change" : `all ${changes} changes`} (rebase)`, "Preserves the original change IDs."], ["squash", "Squash into one change", "Combines a merge group into one change on the target."]] as const).filter(([mode]) => count === 1 || mode === "rebase").map(([mode, title, description]) => (
-              <label key={mode} className="flex cursor-pointer items-start gap-2.5 rounded-md border p-3 has-checked:border-primary has-checked:bg-secondary">
-                <input className="mt-1" type="radio" name="strategy" checked={strategy === mode} onChange={() => setStrategy(mode)} />
-                <span className="grid"><strong>{title}</strong><span className="text-caption text-muted-foreground">{description}</span></span>
+              <label key={mode} className="flex cursor-pointer items-start gap-2.5">
+                <RadioGroupItem value={mode} className="mt-0.5" />
+                <span className="grid"><span className="font-bold">{title}</span><span className="text-caption text-muted-foreground">{description}</span></span>
               </label>
             ))}
-          </fieldset>
+          </RadioGroup>
           <div aria-live="polite" className="grid gap-1 rounded-md border bg-secondary p-3 font-mono text-caption">
             {current === null ? <p>Preparing merge preview…</p> : "error" in current
               ? <ActionError error={current.error} /> : <>
@@ -310,9 +376,9 @@ export function MergeProposalControls({ path, detail }: { path: string; detail: 
                 {current.result.remaining.length > 0 && <p>{current.result.remaining.length} remaining changes rebased onto the new {item.to_bookmark}{current.result.remaining.some((change) => change.conflicted) && " · conflicts to resolve"}</p>}
               </>}
           </div>
-          {final && item.source_kind === "bookmark" && <label className="flex items-center gap-2"><input type="checkbox" checked={deleteBookmark} onChange={(event) => setDeleteBookmark(event.target.checked)} />Delete {item.source_ref} after merging</label>}
+          {final && item.source_kind === "bookmark" && <label className="flex items-center gap-2"><Checkbox checked={deleteBookmark} onCheckedChange={setDeleteBookmark} />Delete {item.source_ref} after merging</label>}
           {item.source_kind === "anonymous" && <p className="text-caption text-muted-foreground">{item.source_ref} auto-deletes when the final group merges.</p>}
-          {detail.issues.length > 0 && (final ? <label className="flex items-center gap-2"><input type="checkbox" checked={closeIssues} onChange={(event) => setCloseIssues(event.target.checked)} />Close linked issues</label> : <p className="text-caption text-muted-foreground">Linked issues stay open until the final group lands.</p>)}
+          {detail.issues.length > 0 && (final ? <label className="flex items-center gap-2"><Checkbox checked={closeIssues} onCheckedChange={setCloseIssues} />Close linked issues</label> : <p className="text-caption text-muted-foreground">Linked issues stay open until the final group lands.</p>)}
           <ActionError error={action.error} />
           <DialogFooter>
             <DialogClose render={<Button variant="secondary" disabled={action.pending} />}>Cancel</DialogClose>

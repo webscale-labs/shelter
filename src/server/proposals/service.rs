@@ -2261,6 +2261,7 @@ pub async fn detail(
         cut_issues,
         valid_cuts,
         can_edit,
+        viewer_is_author: proposal.author_id == caller.id,
     })
 }
 

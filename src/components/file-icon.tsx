@@ -1,4 +1,11 @@
-import { FILE_EXTENSION_ICONS, FILE_ICONS, FILE_NAME_ICONS, type FileIconName } from "@/components/file-icons.generated";
+import type { TreeEntry } from "$/reads";
+import {
+  FILE_EXTENSION_ICONS,
+  FILE_ICONS,
+  FILE_NAME_ICONS,
+  FOLDER_NAME_ICONS,
+  type FileIconName,
+} from "@/components/file-icons.generated";
 import { cn } from "@/lib/utils";
 
 /**
@@ -16,6 +23,35 @@ export function fileIconName(name: string, executable: boolean): FileIconName {
     if (icon !== undefined) return icon;
   }
   return executable ? "bash" : "_file";
+}
+
+/**
+ * The Catppuccin icon of the directory `name`: its folder's own (`src`, `.github`, `tests`), else
+ * the plain folder; `open` picks the variant of a directory whose entries show.
+ */
+export function folderIconName(name: string, open = false): FileIconName {
+  const icon = FOLDER_NAME_ICONS.get(name.toLowerCase()) ?? "_folder";
+  return open ? (`${icon}_open` as FileIconName) : icon;
+}
+
+/**
+ * The icons of the directory entry `entry`: a file's by its name, a directory's closed and open
+ * one by its name, a symlink's and a submodule's by their kind. `null` for a conflict, which shows
+ * the HugeIcons merge glyph instead, since it marks a state, not a type.
+ */
+export function entryIcons(entry: TreeEntry): { icon: FileIconName; open: FileIconName | null } | null {
+  switch (entry.kind) {
+    case "conflict":
+      return null;
+    case "file":
+      return { icon: fileIconName(entry.name, entry.executable), open: null };
+    case "directory":
+      return { icon: folderIconName(entry.name), open: folderIconName(entry.name, true) };
+    case "symlink":
+      return { icon: "symlink", open: null };
+    case "submodule":
+      return { icon: "folder_git", open: null };
+  }
 }
 
 /**

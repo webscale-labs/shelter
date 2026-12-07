@@ -1584,8 +1584,9 @@ pub async fn commit_detail(
 }
 
 /// The path `file` (`""` for the root) of the revision `rev` (default: the default bookmark) in
-/// the project at `path`: a directory's entries or a file.
-#[treat::rpc]
+/// the project at `path`: a directory's entries or a file. Browsers call it too: the Code page's
+/// file tree reads a directory when it is opened.
+#[treat::rpc(browser)]
 pub async fn browse_files(
     state: &AppState,
     _signed_in: treat::extract::Extract<SignedIn>,

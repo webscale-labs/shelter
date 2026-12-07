@@ -10,7 +10,11 @@ import { proposalRangeThreads, proposalThreads } from "$/proposals/threads";
 import type { DiffThread, DiffThreads } from "$/proposals/threads";
 import type { ProposalReviewProgress } from "$/proposals/reviews";
 import { proposalEvolution, proposalInterdiff } from "$/proposals/rpc";
+import { FileIcon, fileIconName } from "@/components/file-icon";
+import { LiningFigures } from "@/components/lining-figures";
 import { Problem, errorMessage } from "@/components/problem";
+import { SectionNav } from "@/components/shell/section-nav";
+import { ChangeId } from "@/components/ui/change-id";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -27,6 +31,7 @@ import {
   InterdiffControls,
   MarkReviewedButton,
   ReviewDiff,
+  StickyReviewHeader,
 } from "./review-mutations";
 import {
   addressedThreads,
@@ -34,6 +39,7 @@ import {
   commitOfChange,
   diffAnchor,
   groupLabel,
+  groupNumber,
   groupOfChange,
   groupRange,
   interdiffStatusLabel,
@@ -114,102 +120,6 @@ async function loadRangeThreads(path: string, number: number, range: { from: str
   } catch (error) {
     return error instanceof Error ? error : new Error(String(error));
   }
-}
-
-
-function LayoutSwitch({
-  href,
-  layout,
-}: {
-  href: { stacked: string; split: string };
-  layout: "stacked" | "split";
-}) {
-  return (
-    <div className="flex items-center gap-0.5 rounded-md bg-secondary p-0.5">
-      <a
-        href={href.stacked}
-        aria-current={layout === "stacked" ? "page" : undefined}
-        className={cn(
-          "rounded-sm px-3 py-1 text-caption",
-          layout === "stacked" ? "border border-border bg-background text-foreground" : "text-muted-foreground hover:text-foreground",
-        )}
-      >
-        Unified
-      </a>
-      <a
-        href={href.split}
-        aria-current={layout === "split" ? "page" : undefined}
-        className={cn(
-          "rounded-sm px-3 py-1 text-caption",
-          layout === "split" ? "border border-border bg-background text-foreground" : "text-muted-foreground hover:text-foreground",
-        )}
-      >
-        Split
-      </a>
-    </div>
-  );
-}
-
-function ScopePills({
-  path,
-  number,
-  detail,
-  scope,
-  tab,
-}: {
-  path: string;
-  number: number;
-  detail: ProposalDetail;
-  scope: string;
-  tab: "files" | "changes";
-}) {
-  const groups = detail.groups;
-  if (groups.length <= 1 && mergedGroups(detail).length === 0) return null;
-  const href = (value: string) =>
-    `${projectHref(path, `/proposals/[number]/${tab}`, { number })}${value === "all" ? "" : `?group=${encodeURIComponent(value)}`}`;
-  const unmergedCount = unmergedChanges(detail).length;
-  const mergedOnly = mergedGroups(detail).length > 0 && unmergedCount === 0;
-  return (
-    <div className="flex flex-wrap items-center gap-2">
-      <span className="text-caption text-muted-foreground">Scope:</span>
-      {[{
-        value: "all",
-        label: mergedOnly
-          ? `All merged · ${groups.reduce((count, group) => count + group.change_ids.length, 0)} changes`
-          : `All unmerged · ${unmergedCount} changes`,
-      }].map((pill) => (
-        <a
-          key={pill.value}
-          href={href(pill.value)}
-          aria-current={scope === "all" ? "page" : undefined}
-          className={cn(
-            "rounded-md border px-3 py-1.5 text-caption",
-            scope === "all"
-              ? "border-accent bg-secondary text-foreground"
-              : "border-border bg-card text-muted-foreground hover:text-foreground",
-          )}
-        >
-          {pill.label}
-        </a>
-      ))}
-      {groups.map((group) => (
-        <a
-          key={group.id}
-          href={href(group.id)}
-          aria-current={scope === group.id ? "page" : undefined}
-          className={cn(
-            "rounded-md border px-3 py-1.5 text-caption",
-            scope === group.id
-              ? "border-accent bg-secondary text-foreground"
-              : "border-border bg-card text-muted-foreground hover:text-foreground",
-          )}
-        >
-          {group.state === "merged" ? "✓ " : ""}
-          {groupLabel(detail, group).replace(" · Next to merge", "")} ({group.change_ids.length})
-        </a>
-      ))}
-    </div>
-  );
 }
 
 /** The group scope of a tab's URL: `all`, or the id of one of the proposal's groups. */
@@ -294,53 +204,89 @@ export async function ProposalFiles({ path, detail, searchParams, progress }: Pr
     return `${projectHref(path, "/proposals/[number]/files", { number })}${query ? `?${query}` : ""}`;
   };
 
-  const next = unmerged[0];
-  const reviewGroup = scope ?? next;
   const changeCount = scope ? scope.change_ids.length : mergedOnly ? merged.reduce((count, group) => count + group.change_ids.length, 0) : unmergedChanges(detail).length;
+  const filesHref = (group: string | null) => {
+    const search = new URLSearchParams();
+    if (group) search.set("group", group);
+    if (layout === "split") search.set("layout", "split");
+    const query = search.toString();
+    return `${projectHref(path, "/proposals/[number]/files", { number })}${query ? `?${query}` : ""}`;
+  };
 
-  return (
-    <div className="flex min-w-0 flex-col gap-4">
-      <ScopePills path={path} number={number} detail={detail} scope={scope ? scope.id : "all"} tab="files" />
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="min-w-0 flex-1">
-          <h2 className="text-label font-bold text-foreground">
-            {scope
-              ? groupLabel(detail, scope)
-              : mergedOnly
-                ? "All merged groups combined"
-                : merged.length > 0
-                  ? "All unmerged changes combined"
-                  : "All changes combined"}
-          </h2>
-          <p className="flex flex-wrap items-center gap-x-1.5 text-caption text-muted-foreground">
-            <span>
-              {mergedOnly
-                ? `What landed in ${detail.proposal.to_bookmark} · ${changeCount} changes · ${shortId(range.from)} → ${shortId(range.to)}`
-                : `${changeCount} changes · ${shortId(range.from)} → ${shortId(range.to)}`}
-            </span>
-            <span aria-hidden>·</span>
-            {diffStats(diff)}
-          </p>
-        </div>
-        <LayoutSwitch layout={layout} href={{ stacked: hrefFor("stacked"), split: hrefFor("split") }} />
-        {reviewGroup && reviewable && (
+  const header = (
+    <div className="flex flex-wrap items-center gap-3">
+      <div className="min-w-0">
+        <h2 className="text-label font-bold text-foreground">
+          {scope
+            ? <LiningFigures>{groupLabel(detail, scope)}</LiningFigures>
+            : mergedOnly
+              ? "All merged groups combined"
+              : merged.length > 0
+                ? "All unmerged changes combined"
+                : "All changes combined"}
+        </h2>
+        <p className="flex flex-wrap items-center gap-x-1.5 text-caption text-muted-foreground">
+          <span>
+            {mergedOnly && `What landed in ${detail.proposal.to_bookmark} · `}{changeCount} changes ·
+          </span>
+          <ChangeId id={range.from} prefixLength={0} aria-label="Copy base commit ID" className="text-caption" />
+          <span aria-hidden>→</span>
+          <ChangeId id={range.to} prefixLength={0} aria-label="Copy head commit ID" className="text-caption" />
+          <span aria-hidden>·</span>
+          {diffStats(diff)}
+        </p>
+      </div>
+      {(detail.groups.length > 1 || merged.length > 0) && (
+        <SectionNav
+          label="Diff scope"
+          size="lg"
+          active={scope ? scope.id : "all"}
+          items={[
+            { id: "all", label: mergedOnly ? "All merged" : "All unmerged", href: filesHref(null) },
+            ...detail.groups.map((group) => ({
+              id: group.id,
+              label: <LiningFigures>{`${group.state === "merged" ? "✓ " : ""}Group ${groupNumber(detail, group)}`}</LiningFigures>,
+              href: filesHref(group.id),
+            })),
+          ]}
+        />
+      )}
+      <div className="ms-auto flex flex-wrap items-center gap-3">
+        <SectionNav
+          label="Diff layout"
+          size="lg"
+          active={layout}
+          items={[
+            { id: "stacked", label: "Unified", href: hrefFor("stacked") },
+            { id: "split", label: "Split", href: hrefFor("split") },
+          ]}
+        />
+        {reviewable && (
           <ProposalReview
             path={path}
             detail={detail}
             progress={progress}
-            groupId={reviewGroup.id}
+            group={scope ?? undefined}
             pendingCount={pendingCommentCount(threadList)}
+            size="xl"
           />
         )}
       </div>
+    </div>
+  );
 
+  return (
+    <StickyReviewHeader header={header}>
       <div className="flex min-w-0 flex-col items-start gap-4 lg:flex-row">
         <FileTreePanel
           files={diff.files.map((file) => ({
             path: file.path,
             additions: file.additions,
             deletions: file.deletions,
+            // Diffs carry no executable bit, so a file is picked by its name alone.
+            icon: <FileIcon icon={fileIconName(file.path.split("/").at(-1) ?? file.path, false)} />,
           }))}
+          folderIcon={<FileIcon icon="_folder" />}
           viewed={viewed ?? []}
           unresolved={unresolved}
           focus={focus}
@@ -378,15 +324,9 @@ export async function ProposalFiles({ path, detail, searchParams, progress }: Pr
               commentable={reviewable}
             />
           )}
-          {threadList !== null && (
-            <p className="text-caption text-muted-foreground">
-              {threads.filter((thread) => !thread.resolved).length} unresolved threads in this scope.
-              {reviewable && " Select a line on the new side to comment. To comment on a removed line, open its individual change."}
-            </p>
-          )}
         </div>
       </div>
-    </div>
+    </StickyReviewHeader>
   );
 }
 
@@ -525,13 +465,14 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
           </h2>
           <p className="text-caption text-muted-foreground">{progressLabel(progress)}</p>
         </div>
-        {unmergedGroups(detail)[0] && active && (
+        {active && unmergedGroups(detail).length > 0 && selectedGroup?.state !== "merged" && (
           <ProposalReview
             path={path}
             detail={detail}
             progress={progress}
-            groupId={unmergedGroups(detail)[0]?.id}
+            group={selectedGroup ?? undefined}
             pendingCount={pendingCommentCount(threadList)}
+            size="xl"
           />
         )}
       </div>
@@ -560,7 +501,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
                     <Badge tone="neutral" size="sm">
                       Merged
                     </Badge>
-                    <span className="font-bold text-foreground">{groupLabel(detail, group)}</span>
+                    <span className="font-bold text-foreground"><LiningFigures>{groupLabel(detail, group)}</LiningFigures></span>
                   </span>
                   <span className="text-caption text-muted-foreground">
                     {group.change_ids.map((changeId) => shortId(changeId)).join(" · ")}
@@ -576,7 +517,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
                       Draft
                     </Badge>
                   ) : (
-                    <span className="font-bold text-foreground">{groupLabel(detail, group)}</span>
+                    <span className="font-bold text-foreground"><LiningFigures>{groupLabel(detail, group)}</LiningFigures></span>
                   )}
                   <span className="ms-auto text-caption text-muted-foreground">
                     {group.change_ids.length} {group.change_ids.length === 1 ? "change" : "changes"}
@@ -604,7 +545,6 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
               </li>
             )}
           </ul>
-          <p className="border-t bg-secondary px-3.5 py-2 text-caption text-muted-foreground">J / K moves through the stack.</p>
         </Card>
 
         <div className="flex min-w-0 flex-1 flex-col gap-3">
@@ -625,11 +565,10 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
             <>
               <Card size="sm" className="gap-2.5 px-4 py-3.5">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-caption text-foreground">○ {selectedId}</span>
-                  <span className="text-caption text-muted-foreground">
-                    commit {shortId(selectedCommit.commit_id)}
-                    {selectedGroup ? ` · ${groupLabel(detail, selectedGroup)}` : ""}
-                  </span>
+                  <ChangeId id={selectedId} prefixLength={0} className="text-caption" />
+                  <span className="text-caption text-muted-foreground">commit</span>
+                  <ChangeId id={selectedCommit.commit_id} prefixLength={0} aria-label="Copy commit ID" className="text-caption" />
+                  {selectedGroup && <span className="text-caption text-muted-foreground">· <LiningFigures>{groupLabel(detail, selectedGroup)}</LiningFigures></span>}
                   {selectedCommit.verified_signer
                     ? <span className="text-caption text-success">✓ signed by {selectedCommit.verified_signer}</span>
                     : selectedCommit.signed && <span className="text-caption text-warning">unverified signature</span>}
@@ -641,20 +580,20 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
                   <span className="ms-auto flex items-center gap-2">
                     {neighbours.older ? (
                       <Button size="sm" variant="secondary" render={<a href={href(neighbours.older)} />}>
-                        ↑ Older
+                        Older
                       </Button>
                     ) : (
                       <Button size="sm" variant="secondary" disabled>
-                        ↑ Older
+                        Older
                       </Button>
                     )}
                     {neighbours.newer ? (
                       <Button size="sm" variant="secondary" render={<a href={href(neighbours.newer)} />}>
-                        Newer ↓
+                        Newer
                       </Button>
                     ) : (
                       <Button size="sm" variant="secondary" disabled>
-                        Newer ↓
+                        Newer
                       </Button>
                     )}
                   </span>
@@ -685,29 +624,17 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
                   {diff ? `${diff.files.length} ${diff.files.length === 1 ? "file" : "files"} in this view` : "No diff"}
                 </span>
                 {diff && diffStats(diff)}
-                <div className="ms-auto flex items-center gap-0.5 rounded-md bg-secondary p-0.5">
-                  {(
-                    [
-                      ["this", "This change only"],
-                      ["upto", "Up to this change"],
-                      ["group", selectedGroup ? `Whole ${groupLabel(detail, selectedGroup).replace(" · Next to merge", "")}` : "Whole group"],
-                    ] as const
-                  ).map(([value, label]) => (
-                    <a
-                      key={value}
-                      href={scopeHref(value)}
-                      aria-current={scope === value ? "page" : undefined}
-                      className={cn(
-                        "rounded-sm px-3 py-1 text-caption",
-                        scope === value
-                          ? "border border-border bg-background text-foreground"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      {label}
-                    </a>
-                  ))}
-                </div>
+                <SectionNav
+                  label="Diff scope"
+                  size="lg"
+                  className="ms-auto"
+                  active={scope}
+                  items={[
+                    { id: "this", label: "This change only", href: scopeHref("this") },
+                    { id: "upto", label: "Up to this change", href: scopeHref("upto") },
+                    { id: "group", label: <LiningFigures>{selectedGroup ? `Whole ${groupLabel(detail, selectedGroup).replace(" · Next to merge", "")}` : "Whole group"}</LiningFigures>, href: scopeHref("group") },
+                  ]}
+                />
               </div>
 
               {diffError ? (
@@ -737,6 +664,17 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
   );
 }
 
+/** What each transition of the revision matrix means, in the order the legend lists them. */
+const transitionMeanings = {
+  new: "first seen in this revision",
+  unchanged: "same commit",
+  rebased: "new parents, same diff",
+  auto_rebased: "rebased by Shelter after a merge",
+  rewritten: "content changed",
+  merged: "landed with its group",
+  abandoned: "left the stack",
+} as const;
+
 function TransitionBadge({ transition }: { transition: string | null }) {
   if (transition === null) return null;
   const tone =
@@ -761,7 +699,7 @@ function revisionCell(revision: EvolutionRevision) {
   return (
     <div className="flex flex-col gap-0.5">
       <span className="flex items-center gap-1.5">
-        <span className="text-label text-foreground">Rev {detail.version}</span>
+        <span className="text-label text-foreground"><LiningFigures>{`Rev ${detail.version}`}</LiningFigures></span>
         {detail.trigger === "group_merged" && (
           <Badge tone="success" size="sm">
             merged
@@ -771,8 +709,9 @@ function revisionCell(revision: EvolutionRevision) {
       <span className="text-caption text-muted-foreground">
         {timeAgo(detail.created_at)} · {detail.actor ?? "unknown"}
       </span>
-      <span className="font-mono text-caption text-muted-foreground">
-        base {shortId(detail.base_commit_id)} · head {shortId(detail.head_commit_id)}
+      <span className="flex flex-wrap items-center gap-1 text-caption text-muted-foreground">
+        base <ChangeId id={detail.base_commit_id} prefixLength={0} aria-label="Copy base commit ID" className="text-caption" />
+        · head <ChangeId id={detail.head_commit_id} prefixLength={0} aria-label="Copy head commit ID" className="text-caption" />
       </span>
       {!revision.available && (
         <span className="text-caption text-warning-text">stack unavailable</span>
@@ -805,12 +744,15 @@ function InterdiffCard({
       : [];
   const addressed = changeThreads.filter((thread) => thread.addressed_in !== null);
   return (
-    <Card size="sm" className="gap-0 p-0">
+    // `overflow-clip` keeps the header's square corners inside the rounded border without making a
+    // scroll container, so the diff's sticky file headers still stick.
+    <Card size="sm" className="gap-0 overflow-clip p-0">
       <div className="flex flex-wrap items-center gap-2 border-b border-border bg-background px-3.5 py-2.5">
-        <span className="font-mono text-caption text-foreground">○ {shortId(change.change_id)}</span>
-        <span className="text-caption text-muted-foreground">
-          {change.old_commit_id ? shortId(change.old_commit_id) : "—"} →{" "}
-          {change.new_commit_id ? shortId(change.new_commit_id) : "—"}
+        <ChangeId id={change.change_id} prefixLength={0} className="text-caption" />
+        <span className="flex items-center gap-1 text-caption text-muted-foreground">
+          {change.old_commit_id ? <ChangeId id={change.old_commit_id} prefixLength={0} aria-label="Copy old commit ID" className="text-caption" /> : "—"}
+          <span aria-hidden>→</span>
+          {change.new_commit_id ? <ChangeId id={change.new_commit_id} prefixLength={0} aria-label="Copy new commit ID" className="text-caption" /> : "—"}
         </span>
         <Badge tone={change.status === "changed" ? "accent" : change.status === "removed" ? "danger" : "neutral"} size="sm">
           {interdiffStatusLabel(change.status)}
@@ -854,7 +796,7 @@ function InterdiffCard({
  * The Evolution tab: the revision matrix, the interdiff between two revisions (`from`/`to`), the
  * rebase-only toggle, per-change interdiffs, and the threads a rewrite made outdated.
  */
-export async function ProposalEvolution({ path, detail, searchParams, progress }: ProposalTabProps) {
+export async function ProposalEvolution({ path, detail, searchParams }: ProposalTabProps) {
   const number = detail.proposal.number;
   let evolution: Evolution;
   try {
@@ -884,30 +826,15 @@ export async function ProposalEvolution({ path, detail, searchParams, progress }
   const addressed = addressedThreads(threadList).filter((thread) =>
     thread.original_revision <= from && (thread.addressed_in ?? 0) > from,
   );
-  const active = isActiveProposal(detail) && to === latest;
   const totals = interdiffResult instanceof Error ? null : interdiffTotals(interdiffResult);
+  const transitions = new Set(evolution.changes.flatMap((change) => change.cells.map((cell) => cell.transition)));
+  const legend = Object.entries(transitionMeanings).filter(([transition]) => transitions.has(transition as keyof typeof transitionMeanings));
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="min-w-0 flex-1">
-          <h2 className="text-label font-bold text-foreground">
-            {evolution.revisions.length} {evolution.revisions.length === 1 ? "revision" : "revisions"}
-          </h2>
-          <p className="text-caption text-muted-foreground">
-            Each push, rebase, and merge records a revision. The matrix shows where every change
-            went; the interdiff shows what a reviewer must read again.
-          </p>
-        </div>
-        {active && (
-          <ProposalReview
-            path={path}
-            detail={detail}
-            progress={progress}
-            pendingCount={pendingCommentCount(threadList)}
-          />
-        )}
-      </div>
+      <h2 className="text-label font-bold text-foreground">
+        <LiningFigures>{`${evolution.revisions.length} ${evolution.revisions.length === 1 ? "revision" : "revisions"}`}</LiningFigures>
+      </h2>
       {threads instanceof Error && (
         <Card size="sm" className="border-warning/60 px-3.5 py-2.5">
           <p className="text-label font-bold">Comments could not be loaded</p>
@@ -941,7 +868,7 @@ export async function ProposalEvolution({ path, detail, searchParams, progress }
               <tr key={change.change_id} className="border-b border-border align-top">
                 <th scope="row" className="px-3.5 py-2.5 text-start font-normal">
                   <span className="flex flex-col gap-0.5">
-                    <span className="font-mono text-foreground">{shortId(change.change_id)}</span>
+                    <ChangeId id={change.change_id} prefixLength={0} className="self-start text-caption" />
                     <span className="text-muted-foreground">{change.description || "(no description)"}</span>
                   </span>
                 </th>
@@ -952,7 +879,7 @@ export async function ProposalEvolution({ path, detail, searchParams, progress }
                   >
                     <span className="flex flex-wrap items-center gap-2">
                       {cell.commit_id ? (
-                        <span className="font-mono text-foreground">{shortId(cell.commit_id)}</span>
+                        <ChangeId id={cell.commit_id} prefixLength={0} aria-label="Copy commit ID" className="text-caption" />
                       ) : (
                         <span className="text-muted-foreground">—</span>
                       )}
@@ -972,9 +899,16 @@ export async function ProposalEvolution({ path, detail, searchParams, progress }
           </tbody>
         </table>
       </Card>
-      <p className="text-caption text-muted-foreground">
-        rewritten: content changed · rebased: new parent, same diff · unchanged: identical commit.
-      </p>
+      {legend.length > 0 && (
+        <ul aria-label="Transitions" className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-caption text-muted-foreground">
+          {legend.map(([transition, meaning]) => (
+            <li key={transition} className="flex items-center gap-1.5">
+              <TransitionBadge transition={transition} />
+              {meaning}
+            </li>
+          ))}
+        </ul>
+      )}
 
       <InterdiffControls
         path={path}
