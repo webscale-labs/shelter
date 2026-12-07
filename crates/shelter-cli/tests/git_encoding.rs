@@ -4,11 +4,6 @@
 //! a conflicted commit, and `commit_signature` must agree with the backend's
 //! `SecureSig`.
 
-use std::path::Path;
-use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 use futures::executor::block_on;
 use jj_lib::backend::Backend as _;
@@ -37,37 +32,14 @@ use shelter_proto::git;
 use shelter_proto::pb;
 use shelter_proto::pb::tree_entry::Value;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("shl-git-encoding-test-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 struct Repo {
-    _dir: TempDir,
+    _dir: tempfile::TempDir,
     backend: GitBackend,
 }
 
 impl Repo {
     fn new() -> Self {
-        let dir = TempDir::new();
+        let dir = tempfile::tempdir().unwrap();
         let settings = UserSettings::from_config(StackedConfig::with_defaults()).unwrap();
         let backend =
             GitBackend::init_internal(&settings, dir.path(), gix::hash::Kind::Sha1).unwrap();
@@ -180,7 +152,6 @@ impl Repo {
             assert_eq!(&self.raw(&object_id), &(*kind, payload.clone()));
         }
 
-        // Decoding the raw commit gives back the same commit.
         let decoded = git::decode_commit(&commit_id, &encoded.payload, &self.format()).unwrap();
         let mut expected = pb_commit(&commit);
         expected.extra_trees = decoded.extra_trees.clone();
@@ -352,7 +323,6 @@ fn trees_and_commits_match_git_backend() {
         3,
     ));
 
-    // Merge commit.
     let merge = repo.commit(new_commit(
         vec![c2.clone(), c3.clone()],
         Merge::resolved(side2.clone()),

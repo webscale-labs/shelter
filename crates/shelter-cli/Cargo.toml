@@ -40,3 +40,5 @@ toml.workspace = true
 # server parts of treat-auth.
 treat-auth = { path = "../../.treat-local/source/crates/treat-auth", version = "=0.1.0", default-features = false, features = ["device-client"] }
 
+[dev-dependencies]
+tempfile = "3"

@@ -6,119 +6,32 @@
 //! as one pack). Tests stand in for the server's own proposal writes (create,
 //! rebase, delete) by editing its refs directly.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::io::Read as _;
-use std::io::Write as _;
-use std::net::TcpListener;
-use std::net::TcpStream;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
-use std::process::Output;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use bytes::Bytes;
+use common::Response;
+use common::Shl;
+use common::TOKEN;
+use common::git_ok;
 use prost::Message as _;
 use shelter_proto::ObjectKind;
 use shelter_proto::pack::PackReader;
 use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
 use shelter_proto::pb::ref_update_result::Outcome;
+use tempfile::TempDir;
 
 const PROJECT: &str = "alice/demo";
-/// The API token the mock accepts; every request must carry it, like on a
-/// real server.
-const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "shl-proposals-test-{}-{label}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Runs `shl` with an isolated configuration.
-struct Shl {
-    config: PathBuf,
-    credentials: PathBuf,
-    servers: PathBuf,
-}
 
 impl Shl {
-    fn new(tmp: &TempDir) -> Self {
-        let config = tmp.path().join("jj-config.toml");
-        std::fs::write(&config, "[ui]\npaginate = \"never\"\n").unwrap();
-        Self {
-            config,
-            credentials: tmp.path().join("credentials.toml"),
-            servers: tmp.path().join("servers.toml"),
-        }
-    }
-
-    fn run(&self, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_shl"))
-            .current_dir(cwd)
-            .env("JJ_CONFIG", &self.config)
-            .env("JJ_USER", "Alice")
-            .env("JJ_EMAIL", "alice@example.com")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("SHELTER_CREDENTIALS", &self.credentials)
-            .env("SHELTER_SERVERS", &self.servers)
-            .env("SHELTER_TOKEN", TOKEN)
-            .args(args)
-            .output()
-            .expect("failed to execute shl")
-    }
-
-    /// Runs `shl` and returns its stdout and stderr; panics on failure.
-    fn ok(&self, cwd: &Path, args: &[&str]) -> (String, String) {
-        let out = self.run(cwd, args);
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(
-            out.status.success(),
-            "shl {args:?} failed:\nstdout: {stdout}\nstderr: {stderr}"
-        );
-        (stdout, stderr)
-    }
-
-    /// Runs `shl` and returns its stderr; panics on success.
-    fn fails(&self, cwd: &Path, args: &[&str]) -> String {
-        let out = self.run(cwd, args);
-        assert!(
-            !out.status.success(),
-            "shl {args:?} succeeded:\nstdout: {}",
-            String::from_utf8_lossy(&out.stdout)
-        );
-        String::from_utf8_lossy(&out.stderr).into_owned()
-    }
-
     /// The template `template` for the single revision `revset`.
     fn show(&self, cwd: &Path, revset: &str, template: &str) -> String {
         self.ok(cwd, &["log", "--no-graph", "-r", revset, "-T", template])
@@ -127,14 +40,7 @@ impl Shl {
 }
 
 fn git_refs(repo: &Path) -> String {
-    let out = Command::new("git")
-        .current_dir(repo)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(["show-ref"])
-        .output()
-        .expect("failed to execute git");
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    String::from_utf8_lossy(&common::git(repo, &["show-ref"]).stdout).into_owned()
 }
 
 fn tracking_file(repo: &Path) -> Option<String> {
@@ -170,7 +76,6 @@ struct ServerState {
     writes: Vec<String>,
 }
 
-/// A proposal of the mock's REST API.
 #[derive(Clone, Debug)]
 struct MockProposal {
     number: u64,
@@ -187,7 +92,6 @@ struct MockProposal {
     merged: usize,
 }
 
-/// A commit as the mock reads it from its Git object.
 struct MockCommit {
     parents: Vec<Vec<u8>>,
     change_id: String,
@@ -605,69 +509,30 @@ fn target(id: &[u8]) -> pb::RefTarget {
 }
 
 struct MockServer {
-    url: String,
+    http: common::MockServer,
     state: Arc<Mutex<ServerState>>,
-    stop: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Drop for MockServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(self.url.trim_start_matches("http://"));
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
 }
 
 impl MockServer {
     fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(ServerState::default()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let handle = {
+        let http = common::MockServer::start({
             let state = state.clone();
-            let stop = stop.clone();
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let Ok(mut stream) = stream else { break };
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                    let Some((method, path, body, authorized)) = read_request(&mut stream) else {
-                        continue;
-                    };
-                    let (status, content_type, body) = if authorized {
-                        handle(&state, &method, &path, &body)
-                    } else {
-                        unauthorized()
-                    };
-                    if std::mem::take(&mut state.lock().unwrap().drop_response) {
-                        continue;
-                    }
-                    let header = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: \
-                         {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(&body);
-                }
-            })
-        };
-        Self {
-            url: format!("http://{addr}"),
-            state,
-            stop,
-            handle: Some(handle),
-        }
+            move |_, request| {
+                let response = if request.authorized {
+                    handle(&state, &request.method, &request.target, &request.body)
+                } else {
+                    common::unauthorized()
+                };
+                let drop_response = std::mem::take(&mut state.lock().unwrap().drop_response);
+                (!drop_response).then_some(response)
+            }
+        });
+        Self { http, state }
     }
 
     fn project_url(&self) -> String {
-        format!("{}/{PROJECT}", self.url)
+        format!("{}/{PROJECT}", self.http.url)
     }
 
     /// Turns bookmark `bookmark` into proposal ref `proposal`, like the
@@ -703,82 +568,14 @@ impl MockServer {
     }
 }
 
-/// The answer to a request without the API token.
-fn unauthorized() -> (&'static str, &'static str, Vec<u8>) {
-    (
-        "401 Unauthorized",
-        "application/x-protobuf",
-        pb::Error {
-            code: "unauthorized".into(),
-            message: "authentication required".into(),
-        }
-        .encode_to_vec(),
-    )
-}
-
-/// Reads a request: its method, target, body, and whether it carries
-/// `Authorization: Bearer <TOKEN>`.
-fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>, bool)> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
-    let header_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            return None;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    };
-    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-    let mut lines = head.lines();
-    let mut request_line = lines.next()?.split_whitespace();
-    let method = request_line.next()?.to_owned();
-    let path = request_line.next()?.to_owned();
-    let headers: Vec<(&str, &str)> = lines
-        .filter_map(|line| line.split_once(':'))
-        .map(|(name, value)| (name, value.trim()))
-        .collect();
-    let header = |wanted: &str| {
-        headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
-            .map(|(_, value)| *value)
-    };
-    let length = header("content-length")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
-    let authorized = header("authorization") == Some(format!("Bearer {TOKEN}").as_str());
-    let mut body = buf[header_end..].to_vec();
-    while body.len() < length {
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            return None;
-        }
-        body.extend_from_slice(&chunk[..n]);
-    }
-    Some((method, path, body, authorized))
-}
-
 fn handle(
     state: &Mutex<ServerState>,
     method: &str,
     target: &str,
     body: &[u8],
-) -> (&'static str, &'static str, Vec<u8>) {
+) -> Response {
     const PROTOBUF: &str = "application/x-protobuf";
     let ok = |message: Vec<u8>| ("200 OK", PROTOBUF, message);
-    let git_format = pb::ObjectFormat {
-        name: "git".into(),
-        object_id_length: 20,
-        change_id_length: 16,
-        root_commit_id: Bytes::from(vec![0; 20]),
-        root_change_id: Bytes::from(vec![0; 16]),
-        empty_tree_id: Bytes::from(
-            hex::decode("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap(),
-        ),
-    };
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let project_prefix = format!("/api/shelter/v1/projects/{PROJECT}");
     let rest_prefix = format!("/api/v1/projects/{PROJECT}/");
@@ -795,23 +592,18 @@ fn handle(
         );
     }
     match (method, path) {
-        ("GET", "/api/shelter/v1/info") => ok(pb::ServerInfo {
-            server_version: "mock/0.1".into(),
-            api_versions: vec![1],
-            capabilities: if state.no_proposals {
-                vec!["abort-record".into()]
+        ("GET", "/api/shelter/v1/info") => {
+            let capabilities: &[&str] = if state.no_proposals {
+                &["abort-record"]
             } else {
-                vec!["abort-record".into(), "proposals".into()]
-            },
-            max_pack_size: 1 << 30,
-            max_inline_pack_size: 8 << 20,
-            object_formats: vec!["git".into()],
+                &["abort-record", "proposals"]
+            };
+            ok(common::server_info(capabilities).encode_to_vec())
         }
-        .encode_to_vec()),
         ("GET", path) if path == project_prefix => ok(pb::ProjectInfo {
             path: PROJECT.into(),
             project_id: Bytes::from(vec![7; 16]),
-            object_format: Some(git_format),
+            object_format: Some(common::git_format()),
             default_bookmark: "main".into(),
             ..Default::default()
         }
@@ -870,8 +662,8 @@ fn handle(
 #[test]
 fn tracked_proposal_lifecycle() {
     let server = MockServer::start();
-    let tmp = TempDir::new("lifecycle");
-    let shl = Shl::new(&tmp);
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
     let url = server.project_url();
 
     // Alice publishes `main`.
@@ -1017,8 +809,8 @@ fn tracked_proposal_lifecycle() {
 #[test]
 fn deleted_proposal_moves_local_descendants() {
     let server = MockServer::start();
-    let tmp = TempDir::new("deleted");
-    let shl = Shl::new(&tmp);
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
     let url = server.project_url();
 
     shl.ok(tmp.path(), &["init", "alice"]);
@@ -1106,8 +898,8 @@ fn published_repo(shl: &Shl, tmp: &TempDir, url: &str) -> PathBuf {
 #[test]
 fn smart_create_and_update() {
     let server = MockServer::start();
-    let tmp = TempDir::new("smart");
-    let shl = Shl::new(&tmp);
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
     let alice = published_repo(&shl, &tmp, &server.project_url());
 
     // Rule 3: a fresh stack opens an anonymous proposal, titled after its
@@ -1237,8 +1029,8 @@ fn smart_create_and_update() {
 #[test]
 fn bookmark_proposal_and_dry_run() {
     let server = MockServer::start();
-    let tmp = TempDir::new("bookmark");
-    let shl = Shl::new(&tmp);
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
     let alice = published_repo(&shl, &tmp, &server.project_url());
     shl.ok(&alice, &["describe", "-m", "feature"]);
     std::fs::write(alice.join("feature.txt"), "feature\n").unwrap();
@@ -1298,8 +1090,8 @@ fn bookmark_proposal_and_dry_run() {
 #[test]
 fn checkout_groups() {
     let server = MockServer::start();
-    let tmp = TempDir::new("checkout");
-    let shl = Shl::new(&tmp);
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
     let url = server.project_url();
     let alice = published_repo(&shl, &tmp, &url);
     shl.ok(&alice, &["describe", "-m", "one"]);
@@ -1340,30 +1132,14 @@ fn checkout_groups() {
     assert!(stderr.contains("immutable"), "{stderr}");
 }
 
-/// Runs `git` in `repo` (a colocated workspace); panics on failure.
-fn git(repo: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .current_dir(repo)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(args)
-        .output()
-        .expect("failed to execute git");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
 /// `shl pr -b` refuses what `shl push -b` refuses (an untracked remote
 /// bookmark someone else pushed) and a bookmark proposed into itself, before
 /// pushing anything.
 #[test]
 fn bookmark_proposal_push_checks() {
     let server = MockServer::start();
-    let tmp = TempDir::new("bookmark-checks");
-    let shl = Shl::new(&tmp);
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
     let url = server.project_url();
     let alice = published_repo(&shl, &tmp, &url);
     shl.ok(tmp.path(), &["clone", &url, "bob"]);
@@ -1416,8 +1192,8 @@ fn bookmark_proposal_push_checks() {
 #[test]
 fn target_inside_tracked_proposal() {
     let server = MockServer::start();
-    let tmp = TempDir::new("inside");
-    let shl = Shl::new(&tmp);
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
     let alice = published_repo(&shl, &tmp, &server.project_url());
     shl.ok(&alice, &["describe", "-m", "one"]);
     std::fs::write(alice.join("one.txt"), "one\n").unwrap();
@@ -1465,8 +1241,8 @@ fn target_inside_tracked_proposal() {
 #[test]
 fn stack_base_is_the_target_bookmark() {
     let server = MockServer::start();
-    let tmp = TempDir::new("base");
-    let shl = Shl::new(&tmp);
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
     shl.ok(tmp.path(), &["init", "alice"]);
     let alice = tmp.path().join("alice");
     shl.ok(&alice, &["remote", "add", "shelter", &server.project_url()]);
@@ -1495,8 +1271,8 @@ fn stack_base_is_the_target_bookmark() {
 #[test]
 fn reserved_bookmark_names_are_skipped() {
     let server = MockServer::start();
-    let tmp = TempDir::new("reserved");
-    let shl = Shl::new(&tmp);
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
     let url = server.project_url();
     let alice = published_repo(&shl, &tmp, &url);
     shl.ok(&alice, &["describe", "-m", "one"]);
@@ -1532,8 +1308,8 @@ fn reserved_bookmark_names_are_skipped() {
 #[test]
 fn create_recovers_untracked_proposals() {
     let server = MockServer::start();
-    let tmp = TempDir::new("recover");
-    let shl = Shl::new(&tmp);
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
     let alice = published_repo(&shl, &tmp, &server.project_url());
     let main = shl.show(&alice, "main", "commit_id");
 
@@ -1557,7 +1333,7 @@ fn create_recovers_untracked_proposals() {
     // says that #2 exists, and the next `shl pr` tracks it.
     shl.ok(&alice, &["new", "main", "-m", "two"]);
     std::fs::write(alice.join("two.txt"), "two\n").unwrap();
-    git(&alice, &["update-ref", "refs/remotes/origin/pr-2/x", &main]);
+    git_ok(&alice, &["update-ref", "refs/remotes/origin/pr-2/x", &main]);
     let stderr = shl.fails(&alice, &["pr"]);
     assert!(stderr.contains("Created proposal #2: two."), "{stderr}");
     assert!(
@@ -1565,7 +1341,7 @@ fn create_recovers_untracked_proposals() {
         "{stderr}"
     );
     assert!(!tracking_file(&alice).unwrap().contains("number = 2"));
-    git(&alice, &["update-ref", "-d", "refs/remotes/origin/pr-2/x"]);
+    git_ok(&alice, &["update-ref", "-d", "refs/remotes/origin/pr-2/x"]);
     let (_, stderr) = shl.ok(&alice, &["pr"]);
     assert!(stderr.contains("Proposal #2 already has head"), "{stderr}");
     assert!(
@@ -1582,8 +1358,8 @@ fn create_recovers_untracked_proposals() {
 fn create_resends_unknown_packs() {
     let server1 = MockServer::start();
     let server2 = MockServer::start();
-    let tmp = TempDir::new("unknown-pack");
-    let shl = Shl::new(&tmp);
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
     let alice = published_repo(&shl, &tmp, &server1.project_url());
     {
         let s1 = server1.state.lock().unwrap();
@@ -1614,8 +1390,8 @@ fn create_resends_unknown_packs() {
 #[test]
 fn untrack_keeps_local_work() {
     let server = MockServer::start();
-    let tmp = TempDir::new("untrack");
-    let shl = Shl::new(&tmp);
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
     let url = server.project_url();
     let alice = published_repo(&shl, &tmp, &url);
     shl.ok(&alice, &["describe", "-m", "alice's proposal"]);
@@ -1645,8 +1421,8 @@ fn untrack_keeps_local_work() {
 #[test]
 fn group_numbers_skip_merged_groups() {
     let server = MockServer::start();
-    let tmp = TempDir::new("groups");
-    let shl = Shl::new(&tmp);
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
     let url = server.project_url();
     let alice = published_repo(&shl, &tmp, &url);
     shl.ok(&alice, &["describe", "-m", "one"]);
@@ -1675,8 +1451,8 @@ fn group_numbers_skip_merged_groups() {
 #[test]
 fn server_text_is_stripped_of_control_characters() {
     let server = MockServer::start();
-    let tmp = TempDir::new("controls");
-    let shl = Shl::new(&tmp);
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
     let alice = published_repo(&shl, &tmp, &server.project_url());
     shl.ok(&alice, &["describe", "-m", "one"]);
     std::fs::write(alice.join("one.txt"), "one\n").unwrap();
@@ -1706,8 +1482,8 @@ fn server_text_is_stripped_of_control_characters() {
 #[test]
 fn server_without_proposals() {
     let server = MockServer::start();
-    let tmp = TempDir::new("no-proposals");
-    let shl = Shl::new(&tmp);
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
     let alice = published_repo(&shl, &tmp, &server.project_url());
     shl.ok(&alice, &["describe", "-m", "one"]);
     std::fs::write(alice.join("one.txt"), "one\n").unwrap();
