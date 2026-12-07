@@ -367,8 +367,8 @@ impl Guard for ApiCaller {}
 treat_auth::guard!(ApiCaller, Caller<ShelterUsers>, AppState);
 
 /// The authenticated caller of a Shelter protocol request (decision 1 of the CLI auth work; D1
-/// of `agent-docs/proposals.md`): every route under `/api/shelter/v1` takes it, and the Git
-/// Smart HTTP middleware checks the same credentials with [`header_user`]. It accepts
+/// of `agent-docs/proposals.md`): every route under `/api/shelter/v1` takes it, and so does the
+/// Git Smart HTTP adapter (`git_http::serve`). It accepts
 ///
 /// - `Authorization: Bearer <token>`, authenticated by `treat-auth` as [`ApiCaller`]'s bearer
 ///   path does (API tokens, with its sign-in throttle);
@@ -466,20 +466,6 @@ pub fn protocol_credential(headers: &HeaderMap) -> Option<ProtocolCredential<'_>
     let decoded = String::from_utf8(decode_base64(rest)?).ok()?;
     let (_user, password) = decoded.split_once(':')?;
     (!password.is_empty()).then(|| ProtocolCredential::Basic(password.to_owned()))
-}
-
-/// The user of the credentials of `headers` (Bearer or Basic, both read as API tokens), or
-/// `None` without valid ones. For callers outside a Treat request context, such as the Git
-/// Smart HTTP middleware; Treat routes take [`ProtocolCaller`].
-pub async fn header_user(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> treat::Result<Option<user::Model>> {
-    match protocol_credential(headers) {
-        Some(ProtocolCredential::Bearer(token)) => token_user(state, token).await,
-        Some(ProtocolCredential::Basic(token)) => token_user(state, &token).await,
-        None => Ok(None),
-    }
 }
 
 /// The user of the API token `token`, or `None` when the auth store has no live token with its

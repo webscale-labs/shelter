@@ -15,14 +15,16 @@
 //! [`PACKS`] from its upload until [`Storage::release_expired`] releases it: an upload that no
 //! operation published after [`UPLOAD_GRACE`], or a pack that the latest operation stopped
 //! listing (compaction, prune) after [`SUPERSEDED_GRACE`]. Clone snapshots work the same way with
-//! the referrer [`CLONES`]. A release archive is referenced by [`ARCHIVES`] for as long as the
-//! project lives. The collection of the asset service then removes the bytes that nothing
-//! references.
+//! the referrer [`CLONES`]; each snapshot has a `kind`, the protocol it answers ([`CloneKind`]). A
+//! release archive is referenced by [`ARCHIVES`], and the NAR bytes of the binary cache by
+//! [`NARS`], for as long as the project lives. The collection of the asset service then removes
+//! the bytes that nothing references.
 //!
 //! Publishing an operation is an insert of `(project_id, seq)`: exactly one writer creates a
-//! given sequence number, and a writer that loses the race reloads and retries, as before on
-//! object stores. The insert also records which packs the operation lists, and applies the
-//! operation's `added_pins` and `removed_pins` to `shelter_pins`, in the same transaction.
+//! given sequence number, and a writer that loses the race reloads and retries (at most
+//! [`MAX_PUBLISH_ATTEMPTS`] times). The insert also records which packs the operation lists, and
+//! applies the operation's `added_pins` and `removed_pins` to `shelter_pins`, in the same
+//! transaction.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -55,32 +57,30 @@ use crate::server::error::ApiResult;
 use crate::server::num::saturating_i64;
 use crate::server::pack_file::PackFile;
 
-/// The referrer of the pack files of a project.
 pub const PACKS: &str = "packs";
-
-/// The referrer of the clone snapshots of a project.
 pub const CLONES: &str = "clones";
-
-/// The referrer of the release archives of a project.
 pub const ARCHIVES: &str = "archives";
-
-/// The referrer of the NAR bytes a project's Nix binary cache serves.
 pub const NARS: &str = "nars";
+
+/// How many times a writer tries to publish an operation while other writers take its sequence
+/// number first.
+pub const MAX_PUBLISH_ATTEMPTS: usize = 5;
 
 /// The protocol a clone snapshot answers. Each kind keeps its own snapshot of the latest view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloneKind {
     /// A Shelter fetch response.
     Shelter,
-    /// A Git packfile (`git-upload-pack`), stored with the view key prefixed by `git:`.
+    /// A Git packfile (`git-upload-pack`).
     Git,
 }
 
 impl CloneKind {
-    fn key(self, view_key: &str) -> String {
+    /// The value of the `kind` column of `shelter_clones`.
+    fn as_str(self) -> &'static str {
         match self {
-            Self::Shelter => view_key.to_owned(),
-            Self::Git => format!("git:{view_key}"),
+            Self::Shelter => "shelter",
+            Self::Git => "git",
         }
     }
 }
@@ -131,13 +131,14 @@ CREATE TABLE IF NOT EXISTS shelter_packs (
 CREATE TABLE IF NOT EXISTS shelter_clones (
     project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
     clone_id TEXT NOT NULL,
+    -- The protocol the snapshot answers: `shelter` or `git`.
+    kind TEXT NOT NULL,
     -- The view the snapshot answers; NULL once a newer snapshot replaced it.
     view_key TEXT,
     -- When a newer snapshot replaced it.
     retired_at INTEGER,
     PRIMARY KEY (project_id, clone_id)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS shelter_clones_by_view ON shelter_clones (project_id, view_key);
 CREATE TABLE IF NOT EXISTS shelter_archives (
     project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
     -- The asset ID: the SHA-256 of the archive, hex.
@@ -190,6 +191,35 @@ CREATE TABLE IF NOT EXISTS shelter_deletions (
 CREATE INDEX IF NOT EXISTS shelter_deletions_by_due ON shelter_deletions (delete_at);
 "#;
 
+/// Gives the `shelter_clones` of an older database its `kind` column, which the `git:` prefix of
+/// the view key of a Git snapshot used to stand for, then indexes the column. Idempotent.
+async fn migrate_clone_kind(pool: &SqlitePool) -> anyhow::Result<()> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let has_kind: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('shelter_clones') WHERE name = 'kind')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !has_kind {
+        sqlx::raw_sql(
+            "ALTER TABLE shelter_clones ADD COLUMN kind TEXT NOT NULL DEFAULT 'shelter';
+             UPDATE shelter_clones SET kind = 'git', view_key = substr(view_key, 5)
+               WHERE view_key GLOB 'git:*';
+             DROP INDEX IF EXISTS shelter_clones_by_view;",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS shelter_clones_by_view \
+         ON shelter_clones (project_id, kind, view_key)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// A validated project path (`owner/name`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProjectPath(String);
@@ -236,7 +266,6 @@ impl ProjectId {
         &self.0
     }
 
-    /// The UUID embedded in this project ID.
     pub fn uuid(&self) -> Uuid {
         Uuid::from_bytes(self.0)
     }
@@ -255,15 +284,12 @@ pub struct BuildArtifact {
     pub kind: String,
     /// The output's attribute name (`hello`).
     pub attr: String,
-    /// The Nix system it was built for.
     pub system: String,
-    /// The store path of the output.
     pub store_path: String,
-    /// The Nix base32 hash of its NAR.
+    /// The Nix base32 hash of the NAR, which names its `.nar` file in the cache.
     pub nar_hash: String,
-    /// The hex SHA-256 of the NAR's bytes.
+    /// The hex SHA-256 of the NAR bytes: the checksum of a download.
     pub nar_sha256: String,
-    /// The NAR's size in bytes.
     pub nar_size: i64,
 }
 
@@ -342,12 +368,13 @@ impl Storage {
         };
         let assets = builder.database(pool.clone()).build();
         sqlx::raw_sql(TABLES).execute(&pool).await?;
+        migrate_clone_kind(&pool).await?;
         assets.migrate().await?;
         let description = format!("{location} (records in {})", database.display());
-        let local_dir = match database.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
+        let local_dir = database
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         Ok(Self {
             pool,
             assets,
@@ -424,14 +451,8 @@ impl Storage {
         config.map(|bytes| decode_config(&bytes)).transpose()
     }
 
-    /// Whether a project with this ID exists.
     pub async fn project_exists(&self, project: ProjectId) -> ApiResult<bool> {
-        let found: Option<i64> =
-            sqlx::query_scalar("SELECT 1 FROM shelter_projects WHERE project_id = ?")
-                .bind(project.as_bytes())
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(found.is_some())
+        project_exists(&mut *self.pool.acquire().await?, project).await
     }
 
     /// When the pending permanent deletion of `project` is due, in milliseconds since the
@@ -450,12 +471,7 @@ impl Storage {
     /// delay. Fails with `project_not_found` if the project doesn't exist.
     pub async fn schedule_deletion(&self, project: ProjectId, delete_at: i64) -> ApiResult<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let exists: Option<i64> =
-            sqlx::query_scalar("SELECT 1 FROM shelter_projects WHERE project_id = ?")
-                .bind(project.as_bytes())
-                .fetch_optional(&mut *tx)
-                .await?;
-        if exists.is_none() {
+        if !project_exists(&mut tx, project).await? {
             return Err(gone(project));
         }
         sqlx::query(
@@ -476,12 +492,7 @@ impl Storage {
     /// removes it and the cancel fails with `project_not_found`.
     pub async fn cancel_deletion(&self, project: ProjectId) -> ApiResult<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let exists: Option<i64> =
-            sqlx::query_scalar("SELECT 1 FROM shelter_projects WHERE project_id = ?")
-                .bind(project.as_bytes())
-                .fetch_optional(&mut *tx)
-                .await?;
-        if exists.is_none() {
+        if !project_exists(&mut tx, project).await? {
             return Err(gone(project));
         }
         sqlx::query("DELETE FROM shelter_deletions WHERE project_id = ?")
@@ -543,29 +554,12 @@ impl Storage {
         if updated == 0 {
             return Err(gone(project));
         }
-        let latest: Vec<u8> = sqlx::query_scalar(
-            "SELECT operation FROM shelter_operations WHERE project_id = ? \
-             ORDER BY seq DESC LIMIT 1",
-        )
-        .bind(project.as_bytes())
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| ApiError::internal(format!("project {path} has no operation")))?;
-        let latest = decode_op(&latest)?;
-        let seq = latest.seq + 1;
-        let op = pb::StoredOperation {
-            seq,
-            timestamp_millis: now_millis(),
-            description,
-            client: "shelter-server".into(),
-            view: latest.view.map(|view| pb::View {
-                op_seq: seq,
-                ..view
-            }),
-            packs: latest.packs,
-            ..Default::default()
-        };
-        if !insert_op(&mut *tx, project, &op).await? {
+        let latest = read_latest_op(&mut tx, project)
+            .await?
+            .ok_or_else(|| ApiError::internal(format!("project {path} has no operation")))?;
+        let op = next_op(&latest, description, "shelter-server".into());
+        let seq = op.seq;
+        if !insert_op(&mut tx, project, &op).await? {
             return Err(ApiError::internal(format!(
                 "operation {seq} of project {path} appeared during the update"
             )));
@@ -627,34 +621,28 @@ impl Storage {
         project: ProjectId,
     ) -> ApiResult<bool> {
         let namespace = project.namespace();
-        let clones: Vec<String> = sqlx::query_scalar(
-            "DELETE FROM shelter_clones WHERE project_id = ? RETURNING clone_id",
-        )
-        .bind(project.as_bytes())
-        .fetch_all(&mut **tx)
-        .await?;
-        let archives: Vec<String> = sqlx::query_scalar(
-            "DELETE FROM shelter_archives WHERE project_id = ? RETURNING archive_id",
-        )
-        .bind(project.as_bytes())
-        .fetch_all(&mut **tx)
-        .await?;
-        let packs: Vec<String> =
-            sqlx::query_scalar("DELETE FROM shelter_packs WHERE project_id = ? RETURNING pack_id")
-                .bind(project.as_bytes())
-                .fetch_all(&mut **tx)
-                .await?;
-        let nars: Vec<String> =
-            sqlx::query_scalar("DELETE FROM shelter_nars WHERE project_id = ? RETURNING nar_id")
-                .bind(project.as_bytes())
-                .fetch_all(&mut **tx)
-                .await?;
-        for (referrer, ids) in [
-            (CLONES, &clones),
-            (PACKS, &packs),
-            (ARCHIVES, &archives),
-            (NARS, &nars),
+        for (referrer, delete) in [
+            (
+                CLONES,
+                "DELETE FROM shelter_clones WHERE project_id = ? RETURNING clone_id",
+            ),
+            (
+                ARCHIVES,
+                "DELETE FROM shelter_archives WHERE project_id = ? RETURNING archive_id",
+            ),
+            (
+                PACKS,
+                "DELETE FROM shelter_packs WHERE project_id = ? RETURNING pack_id",
+            ),
+            (
+                NARS,
+                "DELETE FROM shelter_nars WHERE project_id = ? RETURNING nar_id",
+            ),
         ] {
+            let ids: Vec<String> = sqlx::query_scalar(delete)
+                .bind(project.as_bytes())
+                .fetch_all(&mut **tx)
+                .await?;
             for id in ids {
                 let id: AssetId = id.parse().map_err(ApiError::internal)?;
                 self.assets
@@ -665,16 +653,13 @@ impl Storage {
         for delete in [
             "DELETE FROM shelter_operations WHERE project_id = ?",
             "DELETE FROM shelter_pins WHERE project_id = ?",
+            "DELETE FROM shelter_builds WHERE project_id = ?",
         ] {
             sqlx::query(delete)
                 .bind(project.as_bytes())
                 .execute(&mut **tx)
                 .await?;
         }
-        sqlx::query("DELETE FROM shelter_builds WHERE project_id = ?")
-            .bind(project.as_bytes())
-            .execute(&mut **tx)
-            .await?;
         let deleted = sqlx::query("DELETE FROM shelter_projects WHERE project_id = ?")
             .bind(project.as_bytes())
             .execute(&mut **tx)
@@ -714,7 +699,6 @@ impl Storage {
             .collect()
     }
 
-    /// Reads operation `seq` of a project.
     pub async fn read_op(
         &self,
         project: ProjectId,
@@ -730,16 +714,8 @@ impl Storage {
         bytes.map(|bytes| decode_op(&bytes)).transpose()
     }
 
-    /// Reads the latest operation of a project.
     pub async fn latest_op(&self, project: ProjectId) -> ApiResult<Option<pb::StoredOperation>> {
-        let bytes: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT operation FROM shelter_operations WHERE project_id = ? \
-             ORDER BY seq DESC LIMIT 1",
-        )
-        .bind(project.as_bytes())
-        .fetch_optional(&self.pool)
-        .await?;
-        bytes.map(|bytes| decode_op(&bytes)).transpose()
+        read_latest_op(&mut *self.pool.acquire().await?, project).await
     }
 
     /// Reads the latest operation of a project and its pinned commits as of that operation, in
@@ -749,14 +725,7 @@ impl Storage {
         project: ProjectId,
     ) -> ApiResult<Option<(pb::StoredOperation, BTreeSet<Bytes>)>> {
         let mut tx = self.pool.begin().await?;
-        let bytes: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT operation FROM shelter_operations WHERE project_id = ? \
-             ORDER BY seq DESC LIMIT 1",
-        )
-        .bind(project.as_bytes())
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(bytes) = bytes else {
+        let Some(op) = read_latest_op(&mut tx, project).await? else {
             return Ok(None);
         };
         let pins: Vec<Vec<u8>> =
@@ -765,13 +734,9 @@ impl Storage {
                 .fetch_all(&mut *tx)
                 .await?;
         tx.commit().await?;
-        Ok(Some((
-            decode_op(&bytes)?,
-            pins.into_iter().map(Bytes::from).collect(),
-        )))
+        Ok(Some((op, pins.into_iter().map(Bytes::from).collect())))
     }
 
-    /// The sequence number of the latest operation of a project.
     pub async fn latest_seq(&self, project: ProjectId) -> ApiResult<Option<u64>> {
         let seq: Option<i64> =
             sqlx::query_scalar("SELECT MAX(seq) FROM shelter_operations WHERE project_id = ?")
@@ -903,10 +868,11 @@ impl Storage {
         view_key: &str,
     ) -> ApiResult<Option<String>> {
         Ok(sqlx::query_scalar(
-            "SELECT clone_id FROM shelter_clones WHERE project_id = ? AND view_key = ?",
+            "SELECT clone_id FROM shelter_clones WHERE project_id = ? AND kind = ? AND view_key = ?",
         )
         .bind(project.as_bytes())
-        .bind(kind.key(view_key))
+        .bind(kind.as_str())
+        .bind(view_key)
         .fetch_optional(&self.pool)
         .await?)
     }
@@ -928,23 +894,23 @@ impl Storage {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "UPDATE shelter_clones SET view_key = NULL, retired_at = ? \
-             WHERE project_id = ? AND view_key IS NOT NULL AND clone_id != ? \
-               AND (view_key GLOB 'git:*') = ?",
+             WHERE project_id = ? AND kind = ? AND view_key IS NOT NULL AND clone_id != ?",
         )
         .bind(now_millis())
         .bind(project.as_bytes())
+        .bind(kind.as_str())
         .bind(&clone_id)
-        .bind(kind == CloneKind::Git)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "INSERT INTO shelter_clones (project_id, clone_id, view_key) VALUES (?, ?, ?) \
+            "INSERT INTO shelter_clones (project_id, clone_id, kind, view_key) VALUES (?, ?, ?, ?) \
              ON CONFLICT (project_id, clone_id) DO UPDATE SET \
-               view_key = excluded.view_key, retired_at = NULL",
+               kind = excluded.kind, view_key = excluded.view_key, retired_at = NULL",
         )
         .bind(project.as_bytes())
         .bind(&clone_id)
-        .bind(kind.key(view_key))
+        .bind(kind.as_str())
+        .bind(view_key)
         .execute(&mut *tx)
         .await
         .map_err(|err| written(err, project))?;
@@ -1086,9 +1052,7 @@ impl Storage {
         let Some(nar_id) = nar_id else {
             return Ok(None);
         };
-        let Ok(id) = nar_id.parse::<AssetId>() else {
-            return Ok(None);
-        };
+        let id: AssetId = nar_id.parse().map_err(ApiError::internal)?;
         Ok(self
             .assets
             .read(&project.namespace(), &id, NARS, range)
@@ -1193,8 +1157,8 @@ impl Storage {
     /// and snapshots superseded more than [`SUPERSEDED_GRACE`] ago. The asset collection then
     /// removes their bytes.
     pub async fn release_expired(&self, now: i64) -> ApiResult<Released> {
-        let upload_cutoff = now - UPLOAD_GRACE.as_millis() as i64;
-        let superseded_cutoff = now - SUPERSEDED_GRACE.as_millis() as i64;
+        let upload_cutoff = now - saturating_i64(UPLOAD_GRACE.as_millis());
+        let superseded_cutoff = now - saturating_i64(SUPERSEDED_GRACE.as_millis());
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let packs: Vec<(Vec<u8>, String)> = sqlx::query_as(
             "DELETE FROM shelter_packs \
@@ -1227,6 +1191,50 @@ impl Storage {
             clones: clones.len() as u64,
         })
     }
+}
+
+/// The operation after `current`, with its view and pack list, made now by `client`.
+pub fn next_op(
+    current: &pb::StoredOperation,
+    description: String,
+    client: String,
+) -> pb::StoredOperation {
+    let seq = current.seq + 1;
+    pb::StoredOperation {
+        seq,
+        timestamp_millis: now_millis(),
+        description,
+        client,
+        view: current.view.as_ref().map(|view| pb::View {
+            op_seq: seq,
+            ..view.clone()
+        }),
+        packs: current.packs.clone(),
+        ..Default::default()
+    }
+}
+
+async fn project_exists(conn: &mut sqlx::SqliteConnection, project: ProjectId) -> ApiResult<bool> {
+    let found: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM shelter_projects WHERE project_id = ?")
+            .bind(project.as_bytes())
+            .fetch_optional(conn)
+            .await?;
+    Ok(found.is_some())
+}
+
+async fn read_latest_op(
+    conn: &mut sqlx::SqliteConnection,
+    project: ProjectId,
+) -> ApiResult<Option<pb::StoredOperation>> {
+    let bytes: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT operation FROM shelter_operations WHERE project_id = ? \
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(project.as_bytes())
+    .fetch_optional(conn)
+    .await?;
+    bytes.map(|bytes| decode_op(&bytes)).transpose()
 }
 
 /// Inserts an operation and applies its pin deltas to `shelter_pins`. Returns `false` (and
@@ -1278,7 +1286,6 @@ fn written(err: sqlx::Error, project: ProjectId) -> ApiError {
     }
 }
 
-/// The error of a request for a project that no longer exists.
 fn gone(project: ProjectId) -> ApiError {
     ApiError::not_found(
         "project_not_found",
@@ -1286,7 +1293,6 @@ fn gone(project: ProjectId) -> ApiError {
     )
 }
 
-/// Reads the whole body of an asset read.
 async fn read_all(read: AssetBytes) -> ApiResult<Bytes> {
     treat::axum::body::to_bytes(read.into_body(), usize::MAX)
         .await
@@ -1316,6 +1322,5 @@ fn unknown_pack(pack_id: &str) -> ApiError {
 pub fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+        .map_or(0, |since| saturating_i64(since.as_millis()))
 }

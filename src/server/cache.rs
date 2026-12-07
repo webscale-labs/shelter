@@ -10,6 +10,8 @@ use bytes::Bytes;
 use lru::LruCache;
 use parking_lot::Mutex;
 
+use crate::server::storage::ProjectId;
+
 /// An LRU cache of [`Bytes`] values that evicts by total size.
 pub struct ByteLru<K: Hash + Eq> {
     inner: Mutex<Inner<K>>,
@@ -76,13 +78,13 @@ pub struct ReadCache {
 
 struct ReadCacheInner {
     map: LruCache<ReadKey, ReadEntry>,
-    fills: HashMap<ReadKey, std::sync::Weak<tokio::sync::watch::Sender<Option<ReadEntry>>>>,
+    fills: HashMap<ReadKey, Weak<tokio::sync::watch::Sender<Option<ReadEntry>>>>,
 }
 
 /// One memoized read: which method of which project with which JSON arguments.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ReadKey {
-    pub project: crate::server::storage::ProjectId,
+    pub project: ProjectId,
     pub method: &'static str,
     pub args: String,
 }
@@ -101,23 +103,17 @@ impl ReadEntry {
     }
 }
 
-/// The stored entry of `key`, if one exists at `op_seq` of `cache_id`. The caller holds
-/// `inner`: lookups of the map need no await.
-fn take_entry(
-    inner: &mut tokio::sync::MutexGuard<'_, ReadCacheInner>,
-    key: &ReadKey,
-    op_seq: u64,
-    cache_id: u64,
-) -> Option<ReadEntry> {
-    inner
-        .map
-        .get(key)
-        .filter(|entry| entry.at(op_seq, cache_id))
-        .cloned()
+impl ReadCacheInner {
+    /// The stored entry of `key`, if one exists at `op_seq` of `cache_id`.
+    fn entry(&mut self, key: &ReadKey, op_seq: u64, cache_id: u64) -> Option<ReadEntry> {
+        self.map
+            .get(key)
+            .filter(|entry| entry.at(op_seq, cache_id))
+            .cloned()
+    }
 }
 
 impl ReadCache {
-    /// A cache of at most `entries` reads.
     pub fn new(entries: usize) -> Self {
         Self {
             inner: tokio::sync::Mutex::new(ReadCacheInner {
@@ -140,7 +136,7 @@ impl ReadCache {
         read: impl Future<Output = Option<serde_json::Value>>,
     ) -> Option<serde_json::Value> {
         let mut inner = self.inner.lock().await;
-        if let Some(entry) = take_entry(&mut inner, &key, op_seq, cache_id) {
+        if let Some(entry) = inner.entry(&key, op_seq, cache_id) {
             return Some(entry.value);
         }
         let running = inner.fills.get(&key).and_then(Weak::upgrade);
@@ -165,7 +161,7 @@ impl ReadCache {
             // The fill ended for another operation: the read runs again below, unless it stored
             // an entry this caller can use.
             inner = self.inner.lock().await;
-            if let Some(entry) = take_entry(&mut inner, &key, op_seq, cache_id) {
+            if let Some(entry) = inner.entry(&key, op_seq, cache_id) {
                 return Some(entry.value);
             }
         }
@@ -201,6 +197,7 @@ impl ReadCache {
         value
     }
 }
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
@@ -210,7 +207,7 @@ mod tests {
 
     fn key(method: &'static str) -> ReadKey {
         ReadKey {
-            project: crate::server::storage::ProjectId::new([0; 16]),
+            project: ProjectId::new([0; 16]),
             method,
             args: String::new(),
         }

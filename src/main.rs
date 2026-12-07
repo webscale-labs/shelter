@@ -16,7 +16,6 @@ use tracing_subscriber::EnvFilter;
 use crate::server::api;
 use crate::server::auth::{self, AuthConfig, AuthRuntime, GitHubEndpoints, ShelterUsers};
 use crate::server::db;
-use crate::server::git_http;
 use crate::server::project::Limits;
 use crate::server::project::Registry;
 use crate::server::projects;
@@ -331,7 +330,6 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         .parse()?;
     // SAFETY: setup copies the trusted checkout's published artifact and its fingerprint.
     let artifact = unsafe { treat::Artifact::load(Path::new(&path), fingerprint) }?;
-    let git_state = state.clone();
     let auth_layer_service = state.auth.clone();
     let tracker = treat::Tracker::new(auth_layer_service.clone());
     let (router, app) = App::builder(state)
@@ -343,10 +341,6 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         .await?;
     let router = router
         .layer(auth_layer_service.layer(&app))
-        .layer(treat::axum::middleware::from_fn_with_state(
-            git_state,
-            git_http::middleware,
-        ))
         .layer(treat::axum::middleware::from_fn(api::protobuf_errors))
         .layer(treat::axum::middleware::from_fn(deny_framing))
         .layer(TraceLayer::new_for_http());

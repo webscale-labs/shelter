@@ -27,6 +27,9 @@ const MAGIC: &[u8; 4] = b"SHSP";
 const VERSION: u8 = 1;
 const PREFIX_LEN: usize = 16;
 
+/// `PackIndex.version` of the indexes this server writes.
+const INDEX_VERSION: u32 = 1;
+
 /// Bytes read to load an index. Covers the prefix and index of most packs.
 pub const INDEX_READ_SIZE: u64 = 64 << 10;
 
@@ -34,13 +37,28 @@ pub const INDEX_READ_SIZE: u64 = 64 << 10;
 pub struct PackFile {
     /// Lower-case hex SHA-256 of the whole file: the pack ID.
     pub id: String,
-    /// The prefix and the index.
     pub head: Bytes,
-    /// The pack.
     pub pack: Bytes,
 }
 
 impl PackFile {
+    /// The pack file of the stored pack `pack` with the index `entries` and `commits`, and that
+    /// index.
+    pub fn build(
+        mut entries: Vec<pb::PackIndexEntry>,
+        commits: Vec<pb::IndexedCommit>,
+        pack: Vec<u8>,
+    ) -> (Self, pb::PackIndex) {
+        entries.sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
+        let index = pb::PackIndex {
+            version: INDEX_VERSION,
+            pack_size: pack.len() as u64,
+            entries,
+            commits,
+        };
+        (Self::new(&index, Bytes::from(pack)), index)
+    }
+
     pub fn new(index: &pb::PackIndex, pack: Bytes) -> Self {
         let index_len = index.encoded_len();
         let mut head = Vec::with_capacity(PREFIX_LEN + index_len);
@@ -70,12 +88,11 @@ impl PackFile {
     }
 }
 
-/// Length of the prefix plus the index, read from the prefix.
-fn head_len(pack_id: &str, bytes: &[u8]) -> ApiResult<u64> {
+/// Length of the prefix plus the index, read from the prefix of a file of `file_size` bytes.
+fn head_len(pack_id: &str, bytes: &[u8], file_size: u64) -> ApiResult<u64> {
     let corrupt = |what: &str| ApiError::internal(format!("pack file {pack_id} {what}"));
-    let prefix = bytes
-        .get(..PREFIX_LEN)
-        .ok_or_else(|| corrupt("is truncated"))?;
+    let truncated = || corrupt("is truncated");
+    let prefix = bytes.get(..PREFIX_LEN).ok_or_else(truncated)?;
     if &prefix[..4] != MAGIC {
         return Err(corrupt("has a bad magic number"));
     }
@@ -83,9 +100,13 @@ fn head_len(pack_id: &str, bytes: &[u8]) -> ApiResult<u64> {
         return Err(corrupt(&format!("has unknown version {}", prefix[4])));
     }
     let index_len = u64::from_le_bytes(prefix[8..16].try_into().unwrap());
-    index_len
+    let head_len = index_len
         .checked_add(PREFIX_LEN as u64)
-        .ok_or_else(|| corrupt("has a bad index length"))
+        .ok_or_else(|| corrupt("has a bad index length"))?;
+    if head_len > file_size {
+        return Err(truncated());
+    }
+    Ok(head_len)
 }
 
 /// Decodes the index from the file's head and checks the file size.
@@ -123,12 +144,7 @@ pub async fn read_index(
     else {
         return Ok(None);
     };
-    let head_len = head_len(pack_id, &first)?;
-    if head_len > file_size {
-        return Err(ApiError::internal(format!(
-            "pack file {pack_id} is truncated"
-        )));
-    }
+    let head_len = head_len(pack_id, &first, file_size)?;
     let head = if head_len <= first.len() as u64 {
         first.slice(..head_len as usize)
     } else {
@@ -145,13 +161,7 @@ pub async fn read_index(
 
 /// Splits a whole pack file into its index and its pack.
 pub fn split(pack_id: &str, file: Bytes) -> ApiResult<(pb::PackIndex, Bytes)> {
-    let head_len = head_len(pack_id, &file)?;
-    if head_len > file.len() as u64 {
-        return Err(ApiError::internal(format!(
-            "pack file {pack_id} is truncated"
-        )));
-    }
-    let head_len = head_len as usize;
+    let head_len = head_len(pack_id, &file, file.len() as u64)? as usize;
     let (_, index) = decode_index(pack_id, &file[..head_len], file.len() as u64)?;
     Ok((index, file.slice(head_len..)))
 }

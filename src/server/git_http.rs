@@ -8,8 +8,8 @@
 //! - `POST /{owner}/{name}.git/git-upload-pack` (and `/{owner}/{name}/git-upload-pack` with
 //!   `Content-Type: application/x-git-upload-pack-request`)
 //! - `git-receive-pack` is rejected with `403 Forbidden` (read-only; use `shl push`).
-//! - Every route needs an API token (HTTP Basic password or `Bearer`), else `401` with
-//!   `WWW-Authenticate: Basic realm="Shelter"` ([`middleware`]).
+//! - Every route needs the credentials of [`ProtocolCaller`] (an API token as HTTP Basic password
+//!   or `Bearer`), else `401` with `WWW-Authenticate: Basic realm="Shelter"` ([`serve`]).
 //!
 //! Because Shelter stores raw Git object bodies in its pack store and `shelter-proto` already
 //! provides the commit/tree walker (`Planner`), this module is a thin protocol adapter: it maps
@@ -38,9 +38,9 @@ use shelter_proto::walk::Planner;
 use shelter_proto::walk::WalkError;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use treat::RequestContext;
 use treat::axum::body::Body;
 use treat::axum::extract::Request;
-use treat::axum::extract::State;
 use treat::axum::http::HeaderMap;
 use treat::axum::http::HeaderValue;
 use treat::axum::http::Method;
@@ -49,17 +49,22 @@ use treat::axum::http::header;
 use treat::axum::middleware::Next;
 use treat::axum::response::IntoResponse;
 use treat::axum::response::Response;
+use treat::extract::FromTreatRequest as _;
 
 use crate::AppState;
-use crate::server::auth;
+use crate::server::auth::ProtocolCaller;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::fetch::CloneSnapshot;
+use crate::server::fetch::clone_snapshot;
 use crate::server::fetch::view_key;
 use crate::server::git_pack;
 use crate::server::git_pack::GitObject;
 use crate::server::git_pack::PackChunk;
 use crate::server::git_pack::PackOptions;
 use crate::server::git_pack::git_type;
+use crate::server::pkt_line;
+use crate::server::pkt_line::Pkt;
 use crate::server::project::Project;
 use crate::server::project::ProjectSource;
 use crate::server::project::Registry;
@@ -98,14 +103,19 @@ enum GitRoute {
     ReceivePack,
 }
 
-/// Axum middleware that intercepts read-only Git Smart HTTP requests and passes all other
-/// requests unchanged to the Shelter API / Treat router.
+/// Answers a read-only Git Smart HTTP request, and passes every other request to `next`.
 ///
-/// Every Git request needs an API token, as HTTP Basic password (what `git` sends from a
-/// credential helper or `https://user:token@host/…` URL; the user name is ignored) or as
-/// `Authorization: Bearer`. Without valid credentials it gets `401` with
+/// A Git request needs the credentials of [`ProtocolCaller`]: an API token as HTTP Basic
+/// password (what `git` sends from a credential helper or `https://user:token@host/…` URL; the
+/// user name is ignored) or as `Authorization: Bearer`, which takes `treat-auth`'s sign-in
+/// throttle. A refused request gets the status of the refusal; a `401` also gets
 /// `WWW-Authenticate: Basic realm="Shelter"`, so `git` asks its credential helper.
-pub async fn middleware(State(state): State<AppState>, request: Request, next: Next) -> Response {
+pub async fn serve(
+    state: &AppState,
+    context: &RequestContext,
+    request: Request,
+    next: Next,
+) -> Response {
     let Some(route) = parse_route(
         request.method(),
         request.uri().path(),
@@ -114,14 +124,8 @@ pub async fn middleware(State(state): State<AppState>, request: Request, next: N
     ) else {
         return next.run(request).await;
     };
-
-    match auth::header_user(&state, request.headers()).await {
-        Ok(Some(_user)) => {}
-        Ok(None) => return unauthorized(),
-        Err(err) => {
-            tracing::error!("git-http authentication failed: {err}");
-            return plain_error(StatusCode::INTERNAL_SERVER_ERROR, "authentication failed\n");
-        }
+    if let Err(err) = ProtocolCaller::from_treat_request(context, state).await {
+        return refused(err);
     }
 
     let registry = &state.registry;
@@ -137,20 +141,19 @@ pub async fn middleware(State(state): State<AppState>, request: Request, next: N
     }
 }
 
-/// The `401` of a Git request without valid credentials.
-fn unauthorized() -> Response {
-    let mut response = plain_error(
-        StatusCode::UNAUTHORIZED,
-        "authentication required: use an API token as the password\n",
-    );
-    response.headers_mut().insert(
-        header::WWW_AUTHENTICATE,
-        HeaderValue::from_static("Basic realm=\"Shelter\""),
-    );
+fn refused(err: treat::Error) -> Response {
+    let unauthorized = err.status() == StatusCode::UNAUTHORIZED;
+    let mut response = err.into_response();
+    if unauthorized {
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"Shelter\""),
+        );
+    }
     response
 }
 
-/// Returns `true` for reserved server path prefixes that must never be treated as project paths.
+/// Treat's own prefixes, which are never project paths.
 fn is_reserved_prefix(path: &str) -> bool {
     matches!(path, "/api" | "/_treat" | "/assets")
         || path.starts_with("/api/")
@@ -158,17 +161,15 @@ fn is_reserved_prefix(path: &str) -> bool {
         || path.starts_with("/assets/")
 }
 
-/// Strips an optional `.git` suffix and validates the remaining project path.
+/// The project of `repo_path`, and whether it had a `.git` suffix.
 fn extract_project_path(repo_path: &str) -> Option<(ProjectPath, bool)> {
-    let (raw, had_git_suffix) = match repo_path.strip_suffix(".git") {
-        Some(stripped) => (stripped, true),
-        None => (repo_path, false),
-    };
-    let key = ProjectPath::parse(raw)?;
-    Some((key, had_git_suffix))
+    let stripped = repo_path.strip_suffix(".git");
+    Some((
+        ProjectPath::parse(stripped.unwrap_or(repo_path))?,
+        stripped.is_some(),
+    ))
 }
 
-/// Extracts the first `service=...` parameter from a raw query string.
 fn query_service(query: Option<&str>) -> Option<String> {
     query?.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
@@ -176,11 +177,14 @@ fn query_service(query: Option<&str>) -> Option<String> {
     })
 }
 
-fn header_content_type<'a>(headers: &'a HeaderMap) -> Option<&'a str> {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
+/// Whether a `POST` to a Git service path is a Git request: a `.git` path always is, and a bare
+/// project path is one with the service's request content type, so it never shadows a page.
+fn is_git_post(had_git_suffix: bool, headers: &HeaderMap, content_type: &str) -> bool {
+    had_git_suffix
+        || headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.trim().starts_with(content_type))
 }
 
 fn parse_route(
@@ -203,25 +207,25 @@ fn parse_route(
         }
         return Some(GitRoute::InfoRefs { key, service });
     }
-    if method == Method::POST {
-        if let Some(repo_path) = trimmed.strip_suffix("/git-upload-pack") {
-            let (key, had_git_suffix) = extract_project_path(repo_path)?;
-            let is_git_ct = header_content_type(headers)
-                .is_some_and(|ct| ct.starts_with(CONTENT_TYPE_UPLOAD_PACK_REQUEST));
-            if !had_git_suffix && !is_git_ct {
-                return None;
-            }
-            return Some(GitRoute::UploadPack { key });
+    if method != Method::POST {
+        return None;
+    }
+    for (suffix, content_type) in [
+        ("/git-upload-pack", CONTENT_TYPE_UPLOAD_PACK_REQUEST),
+        ("/git-receive-pack", CONTENT_TYPE_RECEIVE_PACK_REQUEST),
+    ] {
+        let Some(repo_path) = trimmed.strip_suffix(suffix) else {
+            continue;
+        };
+        let (key, had_git_suffix) = extract_project_path(repo_path)?;
+        if !is_git_post(had_git_suffix, headers, content_type) {
+            return None;
         }
-        if let Some(repo_path) = trimmed.strip_suffix("/git-receive-pack") {
-            let (_key, had_git_suffix) = extract_project_path(repo_path)?;
-            let is_git_ct = header_content_type(headers)
-                .is_some_and(|ct| ct.starts_with(CONTENT_TYPE_RECEIVE_PACK_REQUEST));
-            if !had_git_suffix && !is_git_ct {
-                return None;
-            }
-            return Some(GitRoute::ReceivePack);
-        }
+        return Some(if content_type == CONTENT_TYPE_UPLOAD_PACK_REQUEST {
+            GitRoute::UploadPack { key }
+        } else {
+            GitRoute::ReceivePack
+        });
     }
     None
 }
@@ -235,19 +239,23 @@ fn wants_protocol_v2(headers: &HeaderMap) -> bool {
         .any(|token| token.trim() == "version=2")
 }
 
-fn plain_error(status: StatusCode, message: impl Into<String>) -> Response {
+fn plain_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
     (
         status,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        message.into(),
+        format!("{message}\n"),
     )
         .into_response()
+}
+
+fn bad_request(message: impl std::fmt::Display) -> Response {
+    plain_error(StatusCode::BAD_REQUEST, message)
 }
 
 fn receive_pack_forbidden() -> Response {
     plain_error(
         StatusCode::FORBIDDEN,
-        "git-receive-pack is not supported; Shelter Git HTTP is read-only (use `shl push`)\n",
+        "git-receive-pack is not supported; Shelter Git HTTP is read-only (use `shl push`)",
     )
 }
 
@@ -255,27 +263,27 @@ fn map_api_error(err: ApiError) -> Response {
     if err.status.is_server_error() {
         tracing::error!(code = err.code, "git-http error: {}", err.message);
     }
-    if err.code == "project_not_found" {
-        return plain_error(StatusCode::NOT_FOUND, "repository not found\n");
-    }
-    plain_error(err.status, format!("{}\n", err.message))
+    plain_error(err.status, err.message)
 }
 
 async fn load_git_project(
     registry: &Registry,
     key: &ProjectPath,
 ) -> Result<Arc<Project>, Response> {
-    let project = registry.get(key).await.map_err(map_api_error)?;
+    let project = registry.get(key).await.map_err(|err| {
+        if err.status == StatusCode::NOT_FOUND {
+            plain_error(StatusCode::NOT_FOUND, "repository not found")
+        } else {
+            map_api_error(err)
+        }
+    })?;
     project.refresh().await.map_err(map_api_error)?;
     let format = project.format();
     if format.name != shelter_proto::git::FORMAT_NAME || format.object_id_length != 20 {
-        return Err(plain_error(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "project {key} uses unsupported object format {:?} ({}-byte ids)\n",
-                format.name, format.object_id_length
-            ),
-        ));
+        return Err(bad_request(format!(
+            "project {key} uses unsupported object format {:?} ({}-byte ids)",
+            format.name, format.object_id_length
+        )));
     }
     Ok(project)
 }
@@ -290,30 +298,24 @@ struct ProjectRefs {
     refs: Vec<(String, Bytes)>,
 }
 
-/// The Git refs of `view`.
 fn collect_refs(project: &Project, view: &pb::View) -> ProjectRefs {
     let default_bookmark = &project.config.default_bookmark;
-    let head_symref = format!("refs/heads/{default_bookmark}");
     let mut head_oid = None;
     let mut refs = Vec::with_capacity(view.bookmarks.len() + view.tags.len());
-
-    for r in &view.bookmarks {
-        if let Some(id) = r.target.as_ref().and_then(|t| t.as_normal()) {
-            if r.name == *default_bookmark {
+    for (prefix, list) in [("refs/heads/", &view.bookmarks), ("refs/tags/", &view.tags)] {
+        for r in list {
+            let Some(id) = r.target.as_ref().and_then(|t| t.as_normal()) else {
+                continue;
+            };
+            if prefix == "refs/heads/" && r.name == *default_bookmark {
                 head_oid = Some(id.clone());
             }
-            refs.push((format!("refs/heads/{}", r.name), id.clone()));
-        }
-    }
-    for r in &view.tags {
-        if let Some(id) = r.target.as_ref().and_then(|t| t.as_normal()) {
-            refs.push((format!("refs/tags/{}", r.name), id.clone()));
+            refs.push((format!("{prefix}{}", r.name), id.clone()));
         }
     }
     refs.sort_by(|a, b| a.0.cmp(&b.0));
-
     ProjectRefs {
-        head_symref,
+        head_symref: format!("refs/heads/{default_bookmark}"),
         head_oid,
         refs,
     }
@@ -332,13 +334,13 @@ async fn handle_info_refs(
         Some(other) => {
             return plain_error(
                 StatusCode::FORBIDDEN,
-                format!("unsupported git service {other:?}\n"),
+                format!("unsupported git service {other:?}"),
             );
         }
         None => {
             return plain_error(
                 StatusCode::FORBIDDEN,
-                "dumb HTTP protocol is not supported; use Smart HTTP (?service=git-upload-pack)\n",
+                "dumb HTTP protocol is not supported; use Smart HTTP (?service=git-upload-pack)",
             );
         }
     }
@@ -349,16 +351,16 @@ async fn handle_info_refs(
     };
 
     let mut out = Vec::new();
-    push_pkt_line(&mut out, b"# service=git-upload-pack\n");
-    push_flush(&mut out);
+    pkt_line::push_line(&mut out, b"# service=git-upload-pack\n");
+    pkt_line::push_flush(&mut out);
 
     if wants_protocol_v2(headers) {
-        push_pkt_line(&mut out, b"version 2\n");
-        push_pkt_line(&mut out, format!("agent={AGENT}\n").as_bytes());
-        push_pkt_line(&mut out, b"ls-refs=unborn\n");
-        push_pkt_line(&mut out, b"fetch=shallow wait-for-done\n");
-        push_pkt_line(&mut out, b"object-format=sha1\n");
-        push_flush(&mut out);
+        pkt_line::push_line(&mut out, b"version 2\n");
+        pkt_line::push_fmt(&mut out, format_args!("agent={AGENT}\n"));
+        pkt_line::push_line(&mut out, b"ls-refs=unborn\n");
+        pkt_line::push_line(&mut out, b"fetch=shallow wait-for-done\n");
+        pkt_line::push_line(&mut out, b"object-format=sha1\n");
+        pkt_line::push_flush(&mut out);
     } else {
         let project_refs = collect_refs(&project, &project.current_view());
         let mut caps = String::from(
@@ -372,27 +374,26 @@ async fn handle_info_refs(
         caps.push_str(" object-format=sha1 agent=");
         caps.push_str(AGENT);
 
-        let mut all_refs: Vec<(&str, &Bytes)> = Vec::with_capacity(project_refs.refs.len() + 1);
-        if let Some(head) = &project_refs.head_oid {
-            all_refs.push(("HEAD", head));
-        }
-        for (name, oid) in &project_refs.refs {
-            all_refs.push((name.as_str(), oid));
-        }
-
-        if all_refs.is_empty() {
-            let line = format!("{} capabilities^{{}}\0{caps}\n", "0".repeat(40));
-            push_pkt_line(&mut out, line.as_bytes());
-        } else {
-            let (first_name, first_oid) = all_refs[0];
-            let first_line = format!("{} {first_name}\0{caps}\n", hex::encode(first_oid));
-            push_pkt_line(&mut out, first_line.as_bytes());
-            for &(name, oid) in &all_refs[1..] {
-                let line = format!("{} {name}\n", hex::encode(oid));
-                push_pkt_line(&mut out, line.as_bytes());
+        let mut refs = project_refs.head_oid.iter().map(|oid| ("HEAD", oid)).chain(
+            project_refs
+                .refs
+                .iter()
+                .map(|(name, oid)| (name.as_str(), oid)),
+        );
+        match refs.next() {
+            Some((name, oid)) => {
+                let oid = hex::encode(oid);
+                pkt_line::push_fmt(&mut out, format_args!("{oid} {name}\0{caps}\n"));
+            }
+            None => {
+                let zero = "0".repeat(40);
+                pkt_line::push_fmt(&mut out, format_args!("{zero} capabilities^{{}}\0{caps}\n"));
             }
         }
-        push_flush(&mut out);
+        for (name, oid) in refs {
+            pkt_line::push_fmt(&mut out, format_args!("{} {name}\n", hex::encode(oid)));
+        }
+        pkt_line::push_flush(&mut out);
     }
 
     (
@@ -426,9 +427,9 @@ async fn handle_upload_pack(
         Err(resp) => return resp,
     };
 
-    let packets = match parse_pkt_lines(&raw_body) {
+    let packets = match pkt_line::parse(&raw_body) {
         Ok(packets) => packets,
-        Err(err) => return plain_error(StatusCode::BAD_REQUEST, format!("{err}\n")),
+        Err(err) => return bad_request(err),
     };
 
     if wants_protocol_v2(headers) {
@@ -446,13 +447,12 @@ async fn read_upload_pack_body(headers: &HeaderMap, body: Body) -> Result<Bytes,
             if inner.is::<http_body_util::LengthLimitError>() {
                 plain_error(
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    "git-upload-pack request body is too large\n",
+                    "git-upload-pack request body is too large",
                 )
             } else {
-                plain_error(
-                    StatusCode::BAD_REQUEST,
-                    format!("failed to read git-upload-pack request body: {inner}\n"),
-                )
+                bad_request(format!(
+                    "failed to read git-upload-pack request body: {inner}"
+                ))
             }
         })?;
 
@@ -468,16 +468,10 @@ async fn read_upload_pack_body(headers: &HeaderMap, body: Body) -> Result<Bytes,
     }
     gunzip(&bytes, MAX_REQUEST_BYTES)
         .map(Bytes::from)
-        .map_err(|err| {
-            plain_error(
-                StatusCode::BAD_REQUEST,
-                format!("invalid gzip body: {err}\n"),
-            )
-        })
+        .map_err(|err| bad_request(format!("invalid gzip body: {err}")))
 }
 
-/// Decompresses a gzip-encoded request body up to `max_bytes`.
-fn gunzip(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+fn gunzip(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, &'static str> {
     let mut inflate = zlib_rs::Inflate::new(true, 16 + 15);
     let mut out = Vec::new();
     let mut chunk = vec![0u8; 16 * 1024];
@@ -487,19 +481,19 @@ fn gunzip(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
         let before_out = inflate.total_out();
         let status = inflate
             .decompress(&input[in_pos..], &mut chunk, zlib_rs::InflateFlush::NoFlush)
-            .map_err(|err| err.as_str().to_owned())?;
+            .map_err(|err| err.as_str())?;
         let consumed = (inflate.total_in() - before_in) as usize;
         let produced = (inflate.total_out() - before_out) as usize;
         in_pos += consumed;
         if out.len().saturating_add(produced) > max_bytes {
-            return Err("decompressed request body exceeds size limit".to_owned());
+            return Err("decompressed request body exceeds size limit");
         }
         out.extend_from_slice(&chunk[..produced]);
         match status {
             zlib_rs::Status::StreamEnd => return Ok(out),
             zlib_rs::Status::Ok | zlib_rs::Status::BufError => {
                 if consumed == 0 && produced == 0 {
-                    return Err("truncated gzip stream".to_owned());
+                    return Err("truncated gzip stream");
                 }
             }
         }
@@ -525,8 +519,20 @@ fn upload_pack_response(body: Body) -> Response {
 /// `remote error: <message>` (an HTTP error status only shows the status).
 fn err_response(message: impl std::fmt::Display) -> Response {
     let mut out = Vec::new();
-    push_pkt_line(&mut out, format!("ERR {message}\n").as_bytes());
+    pkt_line::push_fmt(&mut out, format_args!("ERR {message}\n"));
     upload_pack_response(Body::from(out))
+}
+
+/// The text of a data packet without its trailing LF; a control packet or non-UTF-8 data is a
+/// `400` naming `what`.
+fn data_line<'a>(pkt: &Pkt<'a>, what: &str) -> Result<&'a str, Response> {
+    match *pkt {
+        Pkt::Data(data) => std::str::from_utf8(pkt_line::strip_lf(data))
+            .map_err(|_| bad_request(format!("non-UTF-8 {what}"))),
+        Pkt::Flush | Pkt::Delim | Pkt::ResponseEnd => {
+            Err(bad_request(format!("unexpected control packet in {what}")))
+        }
+    }
 }
 
 /// A fetch request (protocol v1 or v2).
@@ -578,73 +584,42 @@ impl FetchArgs {
 /// Handles a Protocol v2 `POST .../git-upload-pack` request (`ls-refs` or `fetch`).
 async fn handle_v2_command(project: Arc<Project>, packets: &[Pkt<'_>]) -> Response {
     let mut command: Option<&str> = None;
-    let mut idx = 0;
-
-    // Header section: command and capabilities until Delim or Flush.
-    while idx < packets.len() {
-        match packets[idx] {
-            Pkt::Delim => {
-                idx += 1;
-                break;
-            }
-            Pkt::Flush => {
-                idx += 1;
-                break;
-            }
+    let mut packets = packets.iter();
+    for pkt in packets.by_ref() {
+        match pkt {
+            Pkt::Delim | Pkt::Flush => break,
             Pkt::ResponseEnd => {
-                return plain_error(
-                    StatusCode::BAD_REQUEST,
-                    "unexpected response-end packet in v2 request\n",
-                );
+                return bad_request("unexpected response-end packet in v2 request");
             }
-            Pkt::Data(data) => {
-                let Ok(line) = std::str::from_utf8(strip_lf(data)) else {
-                    return plain_error(StatusCode::BAD_REQUEST, "non-UTF-8 v2 header line\n");
+            Pkt::Data(_) => {
+                let line = match data_line(pkt, "v2 header line") {
+                    Ok(line) => line,
+                    Err(resp) => return resp,
                 };
                 if let Some(cmd) = line.strip_prefix("command=") {
                     command = Some(cmd);
                 } else if let Some(fmt) = line.strip_prefix("object-format=")
                     && fmt != "sha1"
                 {
-                    return plain_error(
-                        StatusCode::BAD_REQUEST,
-                        format!("unsupported object-format {fmt:?}\n"),
-                    );
+                    return bad_request(format!("unsupported object-format {fmt:?}"));
                 }
-                idx += 1;
             }
         }
     }
 
-    // Argument section: lines until Flush.
     let mut args = Vec::new();
-    while idx < packets.len() {
-        match packets[idx] {
-            Pkt::Flush => break,
-            Pkt::Data(data) => {
-                let Ok(line) = std::str::from_utf8(strip_lf(data)) else {
-                    return plain_error(StatusCode::BAD_REQUEST, "non-UTF-8 v2 argument line\n");
-                };
-                args.push(line);
-                idx += 1;
-            }
-            Pkt::Delim | Pkt::ResponseEnd => {
-                return plain_error(
-                    StatusCode::BAD_REQUEST,
-                    "unexpected control packet in v2 arguments\n",
-                );
-            }
+    for pkt in packets.take_while(|pkt| **pkt != Pkt::Flush) {
+        match data_line(pkt, "v2 arguments") {
+            Ok(line) => args.push(line),
+            Err(resp) => return resp,
         }
     }
 
     match command {
         Some("ls-refs") => handle_v2_ls_refs(&project, &args),
         Some("fetch") => handle_v2_fetch(project, &args).await,
-        Some(other) => plain_error(
-            StatusCode::BAD_REQUEST,
-            format!("unsupported protocol v2 command {other:?}\n"),
-        ),
-        None => plain_error(StatusCode::BAD_REQUEST, "missing protocol v2 command\n"),
+        Some(other) => bad_request(format!("unsupported protocol v2 command {other:?}")),
+        None => bad_request("missing protocol v2 command"),
     }
 }
 
@@ -653,14 +628,16 @@ fn handle_v2_ls_refs(project: &Project, args: &[&str]) -> Response {
     let mut unborn = false;
     let mut prefixes: Vec<&str> = Vec::new();
     for &arg in args {
-        if arg == "symrefs" {
-            symrefs = true;
-        } else if arg == "unborn" {
-            unborn = true;
-        } else if arg == "peel" {
+        match arg {
+            "symrefs" => symrefs = true,
+            "unborn" => unborn = true,
             // Shelter tags point directly to commits (lightweight tags); nothing to peel.
-        } else if let Some(prefix) = arg.strip_prefix("ref-prefix ") {
-            prefixes.push(prefix);
+            "peel" => {}
+            _ => {
+                if let Some(prefix) = arg.strip_prefix("ref-prefix ") {
+                    prefixes.push(prefix);
+                }
+            }
         }
     }
 
@@ -672,32 +649,26 @@ fn handle_v2_ls_refs(project: &Project, args: &[&str]) -> Response {
     let mut out = Vec::new();
 
     if matches_prefix("HEAD") {
-        if let Some(oid) = &project_refs.head_oid {
-            let mut line = format!("{} HEAD", hex::encode(oid));
-            if symrefs {
-                line.push_str(" symref-target:");
-                line.push_str(&project_refs.head_symref);
-            }
-            line.push('\n');
-            push_pkt_line(&mut out, line.as_bytes());
-        } else if unborn {
-            let mut line = String::from("unborn HEAD");
-            if symrefs {
-                line.push_str(" symref-target:");
-                line.push_str(&project_refs.head_symref);
-            }
-            line.push('\n');
-            push_pkt_line(&mut out, line.as_bytes());
+        let head = match &project_refs.head_oid {
+            Some(oid) => Some(hex::encode(oid)),
+            None => unborn.then(|| "unborn".to_owned()),
+        };
+        if let Some(head) = head {
+            let (symref, target) = if symrefs {
+                (" symref-target:", project_refs.head_symref.as_str())
+            } else {
+                ("", "")
+            };
+            pkt_line::push_fmt(&mut out, format_args!("{head} HEAD{symref}{target}\n"));
         }
     }
 
     for (name, oid) in &project_refs.refs {
         if matches_prefix(name) {
-            let line = format!("{} {name}\n", hex::encode(oid));
-            push_pkt_line(&mut out, line.as_bytes());
+            pkt_line::push_fmt(&mut out, format_args!("{} {name}\n", hex::encode(oid)));
         }
     }
-    push_flush(&mut out);
+    pkt_line::push_flush(&mut out);
 
     upload_pack_response(Body::from(out))
 }
@@ -717,10 +688,13 @@ async fn handle_v2_fetch(project: Arc<Project>, lines: &[&str]) -> Response {
             args.ofs_delta = true;
         } else if line == "wait-for-done" {
             wait_for_done = true;
-        } else if let Err(resp) = args.parse_line(line) {
-            // `no-progress`, `include-tag` (tags are lightweight) and
-            // unknown lines are ignored.
-            return resp;
+        } else {
+            match args.parse_line(line) {
+                Ok(true) => {}
+                // `no-progress`, `include-tag` (tags are lightweight) and unknown lines.
+                Ok(false) => {}
+                Err(resp) => return resp,
+            }
         }
     }
 
@@ -731,28 +705,28 @@ async fn handle_v2_fetch(project: Arc<Project>, lines: &[&str]) -> Response {
 
     let mut out = Vec::new();
     if !args.done {
-        push_pkt_line(&mut out, b"acknowledgments\n");
+        pkt_line::push_line(&mut out, b"acknowledgments\n");
         if negotiation.common_haves.is_empty() {
-            push_pkt_line(&mut out, b"NAK\n");
+            pkt_line::push_line(&mut out, b"NAK\n");
         } else {
             for oid in &negotiation.common_haves {
-                push_pkt_line(&mut out, format!("ACK {}\n", hex::encode(oid)).as_bytes());
+                pkt_line::push_fmt(&mut out, format_args!("ACK {}\n", hex::encode(oid)));
             }
         }
         if !negotiation.ready || wait_for_done {
-            push_flush(&mut out);
+            pkt_line::push_flush(&mut out);
             return upload_pack_response(Body::from(out));
         }
         // Enough is known in common: send the pack without waiting for `done`.
-        push_pkt_line(&mut out, b"ready\n");
-        push_delim(&mut out);
+        pkt_line::push_line(&mut out, b"ready\n");
+        pkt_line::push_delim(&mut out);
     }
     if args.depth.is_some() || !args.shallow.is_empty() {
-        push_pkt_line(&mut out, b"shallow-info\n");
+        pkt_line::push_line(&mut out, b"shallow-info\n");
         negotiation.write_shallow_update(&mut out);
-        push_delim(&mut out);
+        pkt_line::push_delim(&mut out);
     }
-    push_pkt_line(&mut out, b"packfile\n");
+    pkt_line::push_line(&mut out, b"packfile\n");
     send_pack(project, &args, negotiation, out, PackFraming::SideBand64k).await
 }
 
@@ -764,101 +738,73 @@ async fn handle_v1_upload_pack(project: Arc<Project>, packets: &[Pkt<'_>]) -> Re
     let mut multi_ack = false;
     let mut multi_ack_detailed = false;
 
-    let mut idx = 0;
-    // Phase 1: want lines (the first may carry client capabilities), then
-    // `shallow` and `deepen` lines, up to a flush.
-    while idx < packets.len() {
-        match packets[idx] {
-            Pkt::Flush => {
-                idx += 1;
-                break;
+    // Want lines (the first may carry client capabilities), then `shallow` and `deepen` lines,
+    // up to a flush.
+    let mut packets = packets.iter().peekable();
+    while let Some(pkt) = packets.next_if(|pkt| **pkt != Pkt::Flush) {
+        let line = match data_line(pkt, "want line") {
+            Ok(line) => line,
+            Err(resp) => return resp,
+        };
+        let Some(rest) = line.strip_prefix("want ") else {
+            if let Err(resp) = args.parse_line(line) {
+                return resp;
             }
-            Pkt::Data(data) => {
-                let Ok(line) = std::str::from_utf8(strip_lf(data)) else {
-                    return plain_error(StatusCode::BAD_REQUEST, "non-UTF-8 want line\n");
-                };
-                if let Some(rest) = line.strip_prefix("want ") {
-                    let mut parts = rest.split_whitespace();
-                    let Some(hex_oid) = parts.next() else {
-                        return plain_error(StatusCode::BAD_REQUEST, "malformed want line\n");
-                    };
-                    match parse_oid(hex_oid) {
-                        Ok(oid) => args.wants.push(oid),
-                        Err(response) => return response,
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(hex_oid) = parts.next() else {
+            return bad_request("malformed want line");
+        };
+        match parse_oid(hex_oid) {
+            Ok(oid) => args.wants.push(oid),
+            Err(response) => return response,
+        }
+        if args.wants.len() > 1 {
+            continue;
+        }
+        for cap in parts {
+            match cap {
+                "side-band-64k" => side_band_64k = true,
+                "side-band" => side_band = true,
+                "multi_ack_detailed" => multi_ack_detailed = true,
+                "multi_ack" => multi_ack = true,
+                "thin-pack" => args.thin_pack = true,
+                "ofs-delta" => args.ofs_delta = true,
+                "deepen-relative" => {
+                    if let Err(resp) = args.parse_line(cap) {
+                        return resp;
                     }
-                    if args.wants.len() == 1 {
-                        for cap in parts {
-                            match cap {
-                                "side-band-64k" => side_band_64k = true,
-                                "side-band" => side_band = true,
-                                "multi_ack_detailed" => multi_ack_detailed = true,
-                                "multi_ack" => multi_ack = true,
-                                "thin-pack" => args.thin_pack = true,
-                                "ofs-delta" => args.ofs_delta = true,
-                                "deepen-relative" => {
-                                    if let Err(resp) = args.parse_line(cap) {
-                                        return resp;
-                                    }
-                                }
-                                other if other.starts_with("object-format=") => {
-                                    if other != "object-format=sha1" {
-                                        return plain_error(
-                                            StatusCode::BAD_REQUEST,
-                                            format!("unsupported {other}\n"),
-                                        );
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                } else if let Err(resp) = args.parse_line(line) {
-                    return resp;
                 }
-                idx += 1;
-            }
-            Pkt::Delim | Pkt::ResponseEnd => {
-                return plain_error(
-                    StatusCode::BAD_REQUEST,
-                    "unexpected v2 control packet in v1 request\n",
-                );
+                other if other.starts_with("object-format=") && other != "object-format=sha1" => {
+                    return bad_request(format!("unsupported {other}"));
+                }
+                _ => {}
             }
         }
     }
+    packets.next();
 
     if args.wants.is_empty() {
         // Client aborted before requesting any commits (valid in Smart HTTP v1).
         return upload_pack_response(Body::empty());
     }
-    let has_negotiation = idx < packets.len();
+    let has_negotiation = packets.peek().is_some();
 
-    // Phase 2: have lines and optional `done`.
-    while idx < packets.len() {
-        match packets[idx] {
-            Pkt::Flush => {
-                idx += 1;
-            }
-            Pkt::Data(data) => {
-                let Ok(line) = std::str::from_utf8(strip_lf(data)) else {
-                    return plain_error(StatusCode::BAD_REQUEST, "non-UTF-8 have line\n");
-                };
-                if line == "done" {
-                    args.done = true;
-                    break;
-                }
-                if let Some(hex_oid) = line.strip_prefix("have ") {
-                    match parse_oid(hex_oid) {
-                        Ok(oid) => args.haves.push(oid),
-                        Err(response) => return response,
-                    }
-                }
-                idx += 1;
-            }
-            Pkt::Delim | Pkt::ResponseEnd => {
-                return plain_error(
-                    StatusCode::BAD_REQUEST,
-                    "unexpected v2 control packet in v1 request\n",
-                );
+    // Have lines and an optional `done`.
+    for pkt in packets.filter(|pkt| **pkt != Pkt::Flush) {
+        let line = match data_line(pkt, "have line") {
+            Ok(line) => line,
+            Err(resp) => return resp,
+        };
+        if line == "done" {
+            args.done = true;
+            break;
+        }
+        if let Some(hex_oid) = line.strip_prefix("have ") {
+            match parse_oid(hex_oid) {
+                Ok(oid) => args.haves.push(oid),
+                Err(response) => return response,
             }
         }
     }
@@ -880,7 +826,7 @@ async fn handle_v1_upload_pack(project: Arc<Project>, packets: &[Pkt<'_>]) -> Re
     if args.depth.is_some() {
         // Each response to a deepening client starts with the shallow update.
         negotiation.write_shallow_update(&mut out);
-        push_flush(&mut out);
+        pkt_line::push_flush(&mut out);
         // A stateless client sends its wants alone first and reads only this.
         if !has_negotiation {
             return upload_pack_response(Body::from(out));
@@ -890,51 +836,46 @@ async fn handle_v1_upload_pack(project: Arc<Project>, packets: &[Pkt<'_>]) -> Re
     if !args.done {
         if multi_ack_detailed {
             for oid in &negotiation.common_haves {
-                push_pkt_line(
-                    &mut out,
-                    format!("ACK {} common\n", hex::encode(oid)).as_bytes(),
-                );
+                pkt_line::push_fmt(&mut out, format_args!("ACK {} common\n", hex::encode(oid)));
             }
             if negotiation.ready
                 && let Some(last) = negotiation.common_haves.last()
             {
-                push_pkt_line(
-                    &mut out,
-                    format!("ACK {} ready\n", hex::encode(last)).as_bytes(),
-                );
+                pkt_line::push_fmt(&mut out, format_args!("ACK {} ready\n", hex::encode(last)));
             }
-            push_pkt_line(&mut out, b"NAK\n");
+            pkt_line::push_line(&mut out, b"NAK\n");
             return upload_pack_response(Body::from(out));
         }
         if multi_ack {
             for oid in &negotiation.common_haves {
-                push_pkt_line(
+                pkt_line::push_fmt(
                     &mut out,
-                    format!("ACK {} continue\n", hex::encode(oid)).as_bytes(),
+                    format_args!("ACK {} continue\n", hex::encode(oid)),
                 );
             }
-            push_pkt_line(&mut out, b"NAK\n");
+            pkt_line::push_line(&mut out, b"NAK\n");
             return upload_pack_response(Body::from(out));
         }
         // Plain v1 (no multi_ack): NAK ends this round; a common ACK sends the pack right away.
         let Some(first_common) = negotiation.common_haves.first() else {
-            push_pkt_line(&mut out, b"NAK\n");
+            pkt_line::push_line(&mut out, b"NAK\n");
             return upload_pack_response(Body::from(out));
         };
-        push_pkt_line(
+        pkt_line::push_fmt(
             &mut out,
-            format!("ACK {}\n", hex::encode(first_common)).as_bytes(),
+            format_args!("ACK {}\n", hex::encode(first_common)),
         );
         return send_pack(project, &args, negotiation, out, framing).await;
     }
 
-    if let Some(first_common) = negotiation.common_haves.first() {
-        push_pkt_line(
-            &mut out,
-            format!("ACK {}\n", hex::encode(first_common)).as_bytes(),
-        );
-    } else {
-        push_pkt_line(&mut out, b"NAK\n");
+    match negotiation.common_haves.first() {
+        Some(first_common) => {
+            pkt_line::push_fmt(
+                &mut out,
+                format_args!("ACK {}\n", hex::encode(first_common)),
+            );
+        }
+        None => pkt_line::push_line(&mut out, b"NAK\n"),
     }
     send_pack(project, &args, negotiation, out, framing).await
 }
@@ -961,10 +902,10 @@ struct Negotiation {
 impl Negotiation {
     fn write_shallow_update(&self, out: &mut Vec<u8>) {
         for oid in &self.new_shallow {
-            push_pkt_line(out, format!("shallow {}\n", hex::encode(oid)).as_bytes());
+            pkt_line::push_fmt(out, format_args!("shallow {}\n", hex::encode(oid)));
         }
         for oid in &self.unshallow {
-            push_pkt_line(out, format!("unshallow {}\n", hex::encode(oid)).as_bytes());
+            pkt_line::push_fmt(out, format_args!("unshallow {}\n", hex::encode(oid)));
         }
     }
 }
@@ -1058,12 +999,10 @@ async fn send_pack(
         thin: args.thin_pack,
     };
     let pack = match full_clone_view(&project, args) {
-        Some(view_key) => full_clone_pack(&project, view_key, &negotiation, options).await,
-        None => plan_git_objects(&project, &negotiation)
+        Some(view_key) => full_clone_pack(&project, &view_key, &negotiation, options).await,
+        None => fresh_pack(&project, &negotiation, options)
             .await
-            .map(|objects| {
-                ReceiverStream::new(git_pack::spawn_pack(project.clone(), objects, options)).boxed()
-            }),
+            .map(|rx| ReceiverStream::new(rx).boxed()),
     };
     match pack {
         Ok(pack) => pack_response(prefix, pack, framing),
@@ -1093,64 +1032,44 @@ fn full_clone_view(project: &Project, args: &FetchArgs) -> Option<String> {
 
 type PackStream = BoxStream<'static, PackChunk>;
 
+async fn fresh_pack(
+    project: &Arc<Project>,
+    negotiation: &Negotiation,
+    options: PackOptions,
+) -> ApiResult<mpsc::Receiver<PackChunk>> {
+    let objects = plan_git_objects(project, negotiation).await?;
+    Ok(git_pack::spawn_pack(project.clone(), objects, options))
+}
+
 /// The pack of a full clone of the view `view_key`: its stored snapshot, or
-/// a new one. Only one task builds a snapshot at a time; packs larger than
-/// the cache limit are streamed instead.
+/// a new one.
 async fn full_clone_pack(
     project: &Arc<Project>,
-    view_key: String,
+    view_key: &str,
     negotiation: &Negotiation,
     options: PackOptions,
 ) -> ApiResult<PackStream> {
-    if let Some(pack) = stored_clone_pack(project, &view_key).await? {
-        return Ok(pack);
-    }
-    let _guard = project.clone_lock.lock().await;
-    if let Some(pack) = stored_clone_pack(project, &view_key).await? {
-        return Ok(pack);
-    }
-    let objects = plan_git_objects(project, negotiation).await?;
-    let mut rx = git_pack::spawn_pack(project.clone(), objects, options);
-    let limit = project.limits().clone_cache_max;
-    let mut chunks: Vec<Bytes> = Vec::new();
-    let mut size = 0u64;
-    while let Some(chunk) = rx.recv().await {
-        let chunk = chunk?;
-        size += chunk.len() as u64;
-        chunks.push(chunk);
-        if size > limit {
-            let head = futures::stream::iter(chunks.into_iter().map(Ok));
-            return Ok(head.chain(ReceiverStream::new(rx)).boxed());
+    let snapshot = clone_snapshot(project, CloneKind::Git, view_key, async || {
+        fresh_pack(project, negotiation, options).await
+    })
+    .await?;
+    match snapshot {
+        CloneSnapshot::Stored(hash) => match project.storage.read_clone(project.id, &hash).await? {
+            Some(snapshot) => Ok(snapshot
+                .into_body()
+                .into_data_stream()
+                .map(|chunk| chunk.map_err(ApiError::internal))
+                .boxed()),
+            // Released since the lookup.
+            None => {
+                Ok(ReceiverStream::new(fresh_pack(project, negotiation, options).await?).boxed())
+            }
+        },
+        CloneSnapshot::Built { body, .. } => {
+            Ok(futures::stream::once(async move { Ok(body) }).boxed())
         }
+        CloneSnapshot::Streamed(pack) => Ok(pack),
     }
-    let pack = Bytes::from(chunks.concat());
-    let hash = project
-        .storage
-        .put_clone(project.id, CloneKind::Git, &view_key, pack.clone())
-        .await?;
-    tracing::info!(project = %project.key, clone = %hash, "cached git clone");
-    Ok(futures::stream::once(async move { Ok(pack) }).boxed())
-}
-
-async fn stored_clone_pack(project: &Project, view_key: &str) -> ApiResult<Option<PackStream>> {
-    let storage = &project.storage;
-    let Some(hash) = storage
-        .clone_for_view(project.id, CloneKind::Git, view_key)
-        .await?
-    else {
-        return Ok(None);
-    };
-    // `None` if the snapshot was released since.
-    let Some(snapshot) = storage.read_clone(project.id, &hash).await? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        snapshot
-            .into_body()
-            .into_data_stream()
-            .map(|chunk| chunk.map_err(ApiError::internal))
-            .boxed(),
-    ))
 }
 
 /// [`ProjectSource`] that shows the commits in `cut` without parents, so the
@@ -1248,6 +1167,17 @@ enum PackFraming {
     SideBand64k,
 }
 
+impl PackFraming {
+    /// The largest side-band payload, or `None` for a raw pack.
+    fn sideband_max(self) -> Option<usize> {
+        match self {
+            Self::Raw => None,
+            Self::SideBand1k => Some(SIDEBAND_1K_MAX),
+            Self::SideBand64k => Some(SIDEBAND_64K_MAX),
+        }
+    }
+}
+
 /// Streams `prefix`, then `pack` in `framing`. A failure mid-pack is sent on
 /// the side-band error channel, or aborts a raw body.
 fn pack_response(prefix: Vec<u8>, mut pack: PackStream, framing: PackFraming) -> Response {
@@ -1258,7 +1188,7 @@ fn pack_response(prefix: Vec<u8>, mut pack: PackStream, framing: PackFraming) ->
         }
         while let Some(chunk) = pack.next().await {
             let out = match chunk {
-                Ok(bytes) => Ok(Bytes::from(frame_pack_bytes(&bytes, framing))),
+                Ok(bytes) => Ok(frame_pack_bytes(bytes, framing)),
                 Err(err) => {
                     let _ = tx.send(pack_error(&err, framing)).await;
                     return;
@@ -1276,110 +1206,29 @@ fn pack_response(prefix: Vec<u8>, mut pack: PackStream, framing: PackFraming) ->
 }
 
 fn pack_error(err: &ApiError, framing: PackFraming) -> Result<Bytes, std::io::Error> {
-    match framing {
-        PackFraming::SideBand64k | PackFraming::SideBand1k => {
-            let mut out = Vec::new();
-            let msg = format!("error: {}\n", err.message);
-            push_sideband(&mut out, 3, msg.as_bytes(), SIDEBAND_1K_MAX);
-            push_flush(&mut out);
-            Ok(Bytes::from(out))
-        }
-        PackFraming::Raw => Err(std::io::Error::other(err.to_string())),
+    if framing == PackFraming::Raw {
+        return Err(std::io::Error::other(err.to_string()));
     }
+    let mut out = Vec::new();
+    let msg = format!("error: {}\n", err.message);
+    pkt_line::push_sideband(&mut out, 3, msg.as_bytes(), SIDEBAND_1K_MAX);
+    pkt_line::push_flush(&mut out);
+    Ok(Bytes::from(out))
 }
 
-fn frame_pack_bytes(pack_bytes: &[u8], framing: PackFraming) -> Vec<u8> {
-    match framing {
-        PackFraming::Raw => pack_bytes.to_vec(),
-        PackFraming::SideBand64k => {
-            let mut out = Vec::with_capacity(pack_bytes.len() + 64);
-            push_sideband(&mut out, 1, pack_bytes, SIDEBAND_64K_MAX);
-            out
-        }
-        PackFraming::SideBand1k => {
-            let mut out = Vec::with_capacity(pack_bytes.len() + (pack_bytes.len() / 995 + 1) * 5);
-            push_sideband(&mut out, 1, pack_bytes, SIDEBAND_1K_MAX);
-            out
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Pkt<'a> {
-    Flush,
-    Delim,
-    ResponseEnd,
-    Data(&'a [u8]),
-}
-
-fn parse_pkt_lines(mut input: &[u8]) -> Result<Vec<Pkt<'_>>, String> {
-    let mut packets = Vec::new();
-    while !input.is_empty() {
-        if input.len() < 4 {
-            return Err("truncated pkt-line length".to_owned());
-        }
-        let len_str = std::str::from_utf8(&input[..4])
-            .map_err(|_| "invalid non-UTF-8 pkt-line length".to_owned())?;
-        let len = usize::from_str_radix(len_str, 16)
-            .map_err(|_| format!("invalid pkt-line length {len_str:?}"))?;
-        input = &input[4..];
-        match len {
-            0 => packets.push(Pkt::Flush),
-            1 => packets.push(Pkt::Delim),
-            2 => packets.push(Pkt::ResponseEnd),
-            3 => return Err("invalid pkt-line length 0003".to_owned()),
-            4..=65520 => {
-                let data_len = len - 4;
-                if input.len() < data_len {
-                    return Err("truncated pkt-line payload".to_owned());
-                }
-                packets.push(Pkt::Data(&input[..data_len]));
-                input = &input[data_len..];
-            }
-            _ => return Err(format!("pkt-line length {len} exceeds maximum")),
-        }
-    }
-    Ok(packets)
-}
-
-fn strip_lf(bytes: &[u8]) -> &[u8] {
-    bytes.strip_suffix(b"\n").unwrap_or(bytes)
-}
-
-fn push_flush(out: &mut Vec<u8>) {
-    out.extend_from_slice(b"0000");
-}
-
-fn push_delim(out: &mut Vec<u8>) {
-    out.extend_from_slice(b"0001");
-}
-
-fn push_pkt_line(out: &mut Vec<u8>, data: &[u8]) {
-    let len = data.len() + 4;
-    debug_assert!(len <= 65520);
-    let hex_len = format!("{len:04x}");
-    out.extend_from_slice(hex_len.as_bytes());
-    out.extend_from_slice(data);
-}
-
-fn push_sideband(out: &mut Vec<u8>, channel: u8, data: &[u8], max_chunk: usize) {
-    for chunk in data.chunks(max_chunk) {
-        let len = chunk.len() + 5;
-        let hex_len = format!("{len:04x}");
-        out.extend_from_slice(hex_len.as_bytes());
-        out.push(channel);
-        out.extend_from_slice(chunk);
-    }
+fn frame_pack_bytes(pack_bytes: Bytes, framing: PackFraming) -> Bytes {
+    let Some(max) = framing.sideband_max() else {
+        return pack_bytes;
+    };
+    let mut out = Vec::with_capacity(pack_bytes.len() + pack_bytes.len().div_ceil(max) * 5);
+    pkt_line::push_sideband(&mut out, 1, &pack_bytes, max);
+    Bytes::from(out)
 }
 
 /// Parses a SHA-1 object ID of a request line; a malformed one is a `400` response.
 fn parse_oid(hex_oid: &str) -> Result<Bytes, Response> {
-    git::decode_object_id(hex_oid.as_bytes(), 20).ok_or_else(|| {
-        plain_error(
-            StatusCode::BAD_REQUEST,
-            format!("invalid object id {hex_oid:?}\n"),
-        )
-    })
+    git::decode_object_id(hex_oid.as_bytes(), 20)
+        .ok_or_else(|| bad_request(format!("invalid object id {hex_oid:?}")))
 }
 
 #[cfg(test)]
@@ -1491,26 +1340,5 @@ mod tests {
                 "{path} should not match"
             );
         }
-    }
-
-    #[test]
-    fn pkt_line_roundtrip() {
-        let mut buf = Vec::new();
-        push_pkt_line(&mut buf, b"command=ls-refs\n");
-        buf.extend_from_slice(b"0001");
-        push_pkt_line(&mut buf, b"symrefs\n");
-        push_flush(&mut buf);
-        assert_eq!(
-            parse_pkt_lines(&buf).unwrap(),
-            vec![
-                Pkt::Data(b"command=ls-refs\n"),
-                Pkt::Delim,
-                Pkt::Data(b"symrefs\n"),
-                Pkt::Flush,
-            ]
-        );
-        assert!(parse_pkt_lines(b"0003").is_err());
-        assert!(parse_pkt_lines(b"000").is_err());
-        assert!(parse_pkt_lines(b"0010short").is_err());
     }
 }

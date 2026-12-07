@@ -153,7 +153,8 @@ shl push
  │             decode, hash every object, dedupe;
  │             store a full frame per object (+ the uploaded delta);
  │             evaluate updates, verify closure (Planner(ProjectSource)),
- │             apply the default bookmark rules (403 forbidden / 409 trunk_rule),
+ │             apply the default bookmark rules (403 trunk_push_forbidden /
+ │             409 unsigned_commits or trunk_rule),
  │             insert operation (project, seq+1), update the in-memory index
  │             → maybe compact in the background
  └─ refs.lock; jj transaction: set name@origin, export refs/remotes/origin/*;

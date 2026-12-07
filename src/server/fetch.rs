@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::StreamExt as _;
+use futures::stream::BoxStream;
 use prost::Message as _;
 use shelter_proto::ObjectKind;
 use shelter_proto::http::CAPABILITY_ABORT_RECORD;
@@ -45,6 +46,7 @@ use shelter_proto::walk::PlanItem;
 use shelter_proto::walk::Planner;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use treat::assets::AssetId;
 use treat::axum::body::Body;
 use treat::axum::http::HeaderMap;
 use treat::axum::http::header;
@@ -67,6 +69,12 @@ type Chunks = mpsc::Sender<Chunk>;
 
 /// Flush the pack writer to the response once this much is buffered.
 const CHUNK_SIZE: usize = 256 * 1024;
+
+/// Adjacent stored frames are copied with reads of at most this size.
+const MAX_READ: u64 = 8 << 20;
+
+/// Most commits the client has, outside the wanted history, offered to the planner as bases.
+const MAX_HINTS: usize = 10_000;
 
 /// A stored frame to copy into the response.
 struct FrameRef {
@@ -161,7 +169,7 @@ fn select(project: &Project, view: pb::View, request: &pb::FetchRequest) -> ApiR
             // change ID so the planner can use them as bases.
             let mut hints: PredecessorHints = HashMap::new();
             if !missing.is_empty() && !haves.is_empty() {
-                for node in graph.missing(&haves, &wants).into_iter().take(10_000) {
+                for node in graph.missing(&haves, &wants).into_iter().take(MAX_HINTS) {
                     if let Some(commit) = graph.commit(graph.id(node)) {
                         hints
                             .entry(commit.change_id.clone())
@@ -249,7 +257,7 @@ async fn copy_frames(
         while j < frames.len()
             && Arc::ptr_eq(&frames[j].pack, &first.pack)
             && frames[j].offset == end
-            && end - first.offset < 8 << 20
+            && end - first.offset < MAX_READ
         {
             end += u64::from(frames[j].len);
             j += 1;
@@ -369,45 +377,69 @@ async fn cached_clone(project: Arc<Project>, request: pb::FetchRequest) -> ApiRe
     // One read of the view: the snapshot must hold exactly the view it is stored under.
     let view = project.current_view();
     let view_key = view_key(&view);
+    let snapshot = clone_snapshot(&project, CloneKind::Shelter, &view_key, async || {
+        let selection = select(&project, view, &request)?;
+        // Snapshots are shared by every cloner, so they never carry an abort record.
+        Ok(spawn_producer(project.clone(), selection, false))
+    })
+    .await?;
+    Ok(match snapshot {
+        CloneSnapshot::Stored(hash) | CloneSnapshot::Built { hash, .. } => redirect_to_clone(&hash),
+        CloneSnapshot::Streamed(body) => fetch_response(Body::from_stream(body)),
+    })
+}
+
+/// The full clone of one view, as [`clone_snapshot`] gives it.
+pub(crate) enum CloneSnapshot<E> {
+    /// The stored snapshot `hash`.
+    Stored(String),
+    /// A snapshot this call built and stored as `hash`.
+    Built { hash: String, body: Bytes },
+    /// A response larger than the cache limit, streamed instead of stored.
+    Streamed(BoxStream<'static, Result<Bytes, E>>),
+}
+
+/// The full clone of `kind` of the view `view_key`: its stored snapshot, or the chunks of
+/// `produce`, stored unless they outgrow the cache limit. Only one task of a project builds a
+/// snapshot at a time; concurrent cloners wait for it, then find it stored.
+pub(crate) async fn clone_snapshot<E: Send + 'static>(
+    project: &Project,
+    kind: CloneKind,
+    view_key: &str,
+    produce: impl AsyncFnOnce() -> ApiResult<mpsc::Receiver<Result<Bytes, E>>>,
+) -> ApiResult<CloneSnapshot<E>>
+where
+    ApiError: From<E>,
+{
     let storage = &project.storage;
-    if let Some(hash) = storage
-        .clone_for_view(project.id, CloneKind::Shelter, &view_key)
-        .await?
-    {
-        return Ok(redirect_to_clone(&hash));
+    if let Some(hash) = storage.clone_for_view(project.id, kind, view_key).await? {
+        return Ok(CloneSnapshot::Stored(hash));
     }
     let _guard = project.clone_lock.lock().await;
-    if let Some(hash) = storage
-        .clone_for_view(project.id, CloneKind::Shelter, &view_key)
-        .await?
-    {
-        return Ok(redirect_to_clone(&hash));
+    if let Some(hash) = storage.clone_for_view(project.id, kind, view_key).await? {
+        return Ok(CloneSnapshot::Stored(hash));
     }
-    let selection = select(&project, view, &request)?;
-    // Snapshots are shared by every cloner, so they never carry an abort
-    // record.
-    let mut rx = spawn_producer(project.clone(), selection, false);
+    let mut rx = produce().await?;
     let limit = project.limits().clone_cache_max;
     let mut chunks: Vec<Bytes> = Vec::new();
     let mut size = 0u64;
     while let Some(chunk) = rx.recv().await {
-        let chunk = chunk.map_err(ApiError::internal)?;
+        let chunk = chunk?;
         size += chunk.len() as u64;
         chunks.push(chunk);
         if size > limit {
-            // Too large to cache: send what was produced so far, then the rest.
-            let head = futures::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>));
-            let body = head.chain(ReceiverStream::new(rx));
-            return Ok(fetch_response(Body::from_stream(body)));
+            let head = futures::stream::iter(chunks.into_iter().map(Ok));
+            return Ok(CloneSnapshot::Streamed(
+                head.chain(ReceiverStream::new(rx)).boxed(),
+            ));
         }
     }
     let body = Bytes::from(chunks.concat());
-    let hash = project
-        .storage
-        .put_clone(project.id, CloneKind::Shelter, &view_key, body)
+    let hash = storage
+        .put_clone(project.id, kind, view_key, body.clone())
         .await?;
-    tracing::info!(project = %project.key, clone = %hash, "cached full clone");
-    Ok(redirect_to_clone(&hash))
+    tracing::info!(project = %project.key, clone = %hash, ?kind, "cached full clone");
+    Ok(CloneSnapshot::Built { hash, body })
 }
 
 fn redirect_to_clone(hash: &str) -> Response {
@@ -426,7 +458,7 @@ pub async fn clone_body(
     hash: &str,
     headers: &HeaderMap,
 ) -> ApiResult<Response> {
-    if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if hash.parse::<AssetId>().is_err() {
         return Err(ApiError::bad_request("bad_clone_id", "invalid clone id"));
     }
     let etag = format!("\"{hash}\"");
@@ -463,12 +495,14 @@ fn clone_expired() -> ApiError {
 /// operations that don't change them, like compaction or a proposal update,
 /// keep the cache warm).
 pub(crate) fn view_key(view: &pb::View) -> String {
-    let refs = pb::View {
-        op_seq: 0,
-        bookmarks: view.bookmarks.clone(),
-        tags: view.tags.clone(),
-        proposals: Vec::new(),
-    };
-    let hash = blake3::hash(&refs.encode_to_vec());
+    // The encoding of a `View` with only these refs, without copying them into one.
+    let mut refs = Vec::new();
+    for bookmark in &view.bookmarks {
+        prost::encoding::message::encode(2, bookmark, &mut refs);
+    }
+    for tag in &view.tags {
+        prost::encoding::message::encode(3, tag, &mut refs);
+    }
+    let hash = blake3::hash(&refs);
     hex::encode(&hash.as_bytes()[..16])
 }

@@ -29,9 +29,9 @@ use crate::server::error::ApiResult;
 use crate::server::project::Project;
 
 /// Git object type codes in pack entry headers.
-pub const OBJ_COMMIT: u8 = 1;
+const OBJ_COMMIT: u8 = 1;
 pub const OBJ_TREE: u8 = 2;
-pub const OBJ_BLOB: u8 = 3;
+const OBJ_BLOB: u8 = 3;
 const OBJ_OFS_DELTA: u8 = 6;
 const OBJ_REF_DELTA: u8 = 7;
 
@@ -39,6 +39,9 @@ const OBJ_REF_DELTA: u8 = 7;
 /// 180-commit repository a third larger (10.0 MiB instead of 7.5) for a
 /// fifth less build time, and full clones are cached anyway.
 const ZLIB_LEVEL: i32 = 6;
+
+/// Length of the SHA-1 trailer of a pack.
+const TRAILER_LEN: u64 = 20;
 
 /// Hand the buffered pack to the response once this much is written.
 const CHUNK_SIZE: usize = 256 * 1024;
@@ -123,7 +126,6 @@ async fn write_pack(
         .iter()
         .map(|object| (git_type(object.kind), &object.id))
         .collect();
-    // Pack offset and delta-chain depth of each entry written so far.
     let mut placed: HashMap<(u8, Bytes), (u64, u8)> = HashMap::with_capacity(objects.len());
     let recent: ByteLru<(u8, Bytes)> = ByteLru::new(RECENT_PAYLOADS);
     let empty_tree_id = project.empty_tree_id();
@@ -138,49 +140,46 @@ async fn write_pack(
         for (object, payload) in batch.iter().zip(payloads) {
             let ty = git_type(object.kind);
             let offset = writer.offset();
-            let mut depth = 0;
             let base = object
                 .base
                 .as_ref()
                 .filter(|_| ty != OBJ_COMMIT)
                 .filter(|base| **base != empty_tree_id)
                 .filter(|_| (MIN_DELTA_SIZE..=MAX_DELTA_SIZE).contains(&payload.len()));
-            let mut written = false;
-            if let Some(base_id) = base {
-                let key = (ty, base_id.clone());
-                let target = match placed.get(&key) {
-                    Some(&(_, base_depth)) if base_depth >= MAX_DELTA_DEPTH => None,
-                    Some(&(base_offset, base_depth)) => Some((Some(base_offset), base_depth + 1)),
-                    // A base later in the pack can't be referenced before
-                    // the client has it; the planner never does this.
-                    None if in_pack.contains(&(ty, base_id)) => None,
-                    None if options.thin => Some((None, 1)),
-                    None => None,
-                };
-                if let Some((base_offset, new_depth)) = target {
-                    let base_payload = match recent.get(&key) {
-                        Some(payload) => payload,
-                        None => project.read_payload(None, object.kind, base_id).await?,
+            let delta = match base {
+                Some(base_id) => {
+                    let bases = DeltaBases {
+                        project,
+                        placed: &placed,
+                        recent: &recent,
+                        in_pack: &in_pack,
+                        thin: options.thin,
                     };
-                    if base_payload.len() <= MAX_DELTA_SIZE
-                        && let Some(delta) =
-                            encode_delta(&base_payload, &payload, payload.len() / 2)
-                    {
-                        match base_offset {
-                            Some(base_offset) if options.ofs_delta => {
-                                writer.push_ofs_delta(offset - base_offset, &delta)?;
-                            }
-                            _ => writer.push_ref_delta(base_id, &delta)?,
-                        }
-                        depth = new_depth;
-                        deltas += 1;
-                        written = true;
-                    }
+                    bases.delta(object.kind, base_id, &payload).await?
                 }
-            }
-            if !written {
-                writer.push_whole(ty, &payload)?;
-            }
+                None => None,
+            };
+            let depth = match delta {
+                Some(Delta {
+                    base_id,
+                    base_offset,
+                    depth,
+                    data,
+                }) => {
+                    match base_offset {
+                        Some(base_offset) if options.ofs_delta => {
+                            writer.push_ofs_delta(offset - base_offset, &data)?;
+                        }
+                        _ => writer.push_ref_delta(base_id, &data)?,
+                    }
+                    deltas += 1;
+                    depth
+                }
+                None => {
+                    writer.push_whole(ty, &payload)?;
+                    0
+                }
+            };
             placed.insert((ty, object.id.clone()), (offset, depth));
             if ty != OBJ_COMMIT {
                 recent.insert((ty, object.id.clone()), payload);
@@ -190,7 +189,7 @@ async fn write_pack(
             }
         }
     }
-    let size = writer.offset() + 20;
+    let size = writer.offset() + TRAILER_LEN;
     let _ = tx.send(Ok(writer.finish())).await;
     tracing::info!(
         project = %project.key,
@@ -200,6 +199,63 @@ async fn write_pack(
         "git pack sent"
     );
     Ok(())
+}
+
+/// A Git delta of an object against its suggested base.
+struct Delta<'a> {
+    base_id: &'a Bytes,
+    /// The pack offset of the base, or `None` for a base on the client.
+    base_offset: Option<u64>,
+    /// The delta-chain depth of the object.
+    depth: u8,
+    data: Vec<u8>,
+}
+
+/// What [`write_pack`] knows about the possible delta bases of the next object.
+struct DeltaBases<'a> {
+    project: &'a Project,
+    /// Pack offset and delta-chain depth of each entry written so far.
+    placed: &'a HashMap<(u8, Bytes), (u64, u8)>,
+    recent: &'a ByteLru<(u8, Bytes)>,
+    in_pack: &'a HashSet<(u8, &'a Bytes)>,
+    thin: bool,
+}
+
+impl DeltaBases<'_> {
+    /// The delta of `payload` against `base_id`, or `None` when the base can't be referenced,
+    /// would make the chain too deep, or doesn't at least halve the object.
+    async fn delta<'b>(
+        &self,
+        kind: ObjectKind,
+        base_id: &'b Bytes,
+        payload: &[u8],
+    ) -> ApiResult<Option<Delta<'b>>> {
+        let ty = git_type(kind);
+        let key = (ty, base_id.clone());
+        let (base_offset, depth) = match self.placed.get(&key) {
+            Some(&(_, base_depth)) if base_depth >= MAX_DELTA_DEPTH => return Ok(None),
+            Some(&(base_offset, base_depth)) => (Some(base_offset), base_depth + 1),
+            // A base later in the pack can't be referenced before the client has it; the
+            // planner never does this.
+            None if self.thin && !self.in_pack.contains(&(ty, base_id)) => (None, 1),
+            None => return Ok(None),
+        };
+        let base_payload = match self.recent.get(&key) {
+            Some(payload) => payload,
+            None => self.project.read_payload(None, kind, base_id).await?,
+        };
+        if base_payload.len() > MAX_DELTA_SIZE {
+            return Ok(None);
+        }
+        Ok(
+            encode_delta(&base_payload, payload, payload.len() / 2).map(|data| Delta {
+                base_id,
+                base_offset,
+                depth,
+                data,
+            }),
+        )
+    }
 }
 
 /// Builds a Git Packfile v2, hashing it as it goes.
@@ -277,7 +333,6 @@ impl PackWriter {
         self.buf.push(byte);
     }
 
-    /// Appends `data` as one zlib stream.
     fn deflate(&mut self, data: &[u8]) -> ApiResult<()> {
         self.deflate.reset();
         let start = self.buf.len();
@@ -296,7 +351,6 @@ impl PackWriter {
         Ok(())
     }
 
-    /// Hands out the buffered bytes.
     fn take(&mut self) -> Bytes {
         self.hasher.update(&self.buf);
         self.taken += self.buf.len() as u64;
@@ -322,7 +376,7 @@ impl PackWriter {
 /// target is scanned byte by byte, and each block match is extended in both
 /// directions into one copy instruction. Bytes between copies become insert
 /// instructions.
-pub fn encode_delta(base: &[u8], target: &[u8], max_len: usize) -> Option<Vec<u8>> {
+fn encode_delta(base: &[u8], target: &[u8], max_len: usize) -> Option<Vec<u8>> {
     if base.len() < DELTA_BLOCK || target.len() < DELTA_BLOCK {
         return None;
     }

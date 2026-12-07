@@ -66,7 +66,6 @@ use crate::server::api::protobuf_errors;
 use crate::server::auth::ApiCaller;
 use crate::server::auth::ProtocolCaller;
 use crate::server::entities::user;
-use crate::server::git_http::middleware as git_http_middleware;
 use crate::server::project::Limits;
 use crate::server::project::Registry;
 use crate::server::project::STORAGE_VERSION;
@@ -205,12 +204,9 @@ pub(crate) async fn temp_project(storage: &Storage, path: &str) -> ProjectId {
     ProjectId::new(id)
 }
 
-/// Runs the Treat extractor `T` on a request with the method, URI, and headers of `parts`, as a
-/// native route behind the auth layer of `main.rs` does.
-async fn extract<T: FromTreatRequest<AppState, Rejection = treat::Error>>(
-    state: &AppState,
-    parts: &Parts,
-) -> Result<T, treat::Error> {
+/// The request context of a request with the method, URI, and headers of `parts`, as a route
+/// behind the auth layer of `main.rs` gets it.
+fn request_context(state: &AppState, parts: &Parts) -> Arc<RequestContext> {
     let mut request = treat::axum::http::Request::builder()
         .method(parts.method.clone())
         .uri(parts.uri.clone())
@@ -218,7 +214,27 @@ async fn extract<T: FromTreatRequest<AppState, Rejection = treat::Error>>(
         .unwrap();
     *request.headers_mut() = parts.headers.clone();
     request.extensions_mut().insert(state.auth.clone());
-    T::from_treat_request(&RequestContext::for_test(request), state).await
+    RequestContext::for_test(request)
+}
+
+/// Runs the Treat extractor `T` on a request with the method, URI, and headers of `parts`, as a
+/// native route behind the auth layer of `main.rs` does.
+async fn extract<T: FromTreatRequest<AppState, Rejection = treat::Error>>(
+    state: &AppState,
+    parts: &Parts,
+) -> Result<T, treat::Error> {
+    T::from_treat_request(&request_context(state, parts), state).await
+}
+
+/// The Git Smart HTTP adapter, as the route middleware of the project pages runs it.
+async fn git_http_middleware(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let context = request_context(&state, &parts);
+    crate::server::git_http::serve(&state, &context, Request::from_parts(parts, body), next).await
 }
 
 /// The REST write `write` by the caller of `request`, as the routes of `src/routes/api/v1` run it.

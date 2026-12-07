@@ -955,7 +955,8 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 400 | `bad_kind` | Unknown kind in the object URL. |
 | 400 | `bad_clone_id` | The clone hash is not 64 lower-case hex characters. |
 | 401 | `unauthorized` | The request carries no credentials, credentials of another scheme, a wrong, expired or revoked token, or an `Authorization` header that isn't visible ASCII (§7.2). |
-| 403 | `forbidden` | The token is valid but its user is refused (banned), or the caller may not make the request: a create under another owner, a `PATCH` or `DELETE` by a non-maintainer, a `PATCH` that changes the default bookmark by a caller who isn't a project admin, a move under another owner, or a push that creates, moves or deletes the default bookmark without the right to (§7.2, §5.13.1, §5.11.6b). |
+| 403 | `forbidden` | The token is valid but its user is refused (banned), or the caller may not make the request: a create under another owner, a `PATCH` or `DELETE` by a non-maintainer, a `PATCH` that changes the default bookmark by a caller who isn't a project admin, or a move under another owner (§7.2, §5.13.1). |
+| 403 | `trunk_push_forbidden` | A push creates, moves or deletes the default bookmark without the right to (§5.11.6b). |
 | 404 | `not_found` | Unknown route or endpoint. |
 | 404 | `project_not_found` | The project doesn't exist, was moved away or deleted (§5.13, §5.14), or is still being moved to this path. |
 | 404 | `unknown_commit` | `FetchRequest.wants` names a commit the server lacks. |
@@ -965,7 +966,8 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 409 | `project_exists` | Creation of an existing project, or a move onto one. |
 | 409 | `project_id_mismatch` | The project at the path doesn't have the `project_id` a `PATCH` or `DELETE` names. |
 | 409 | `concurrent_push` | The push, or a `PATCH` or `DELETE`, lost the race for the next operation 5 times. |
-| 409 | `trunk_rule` | A push moves the default bookmark to commits that break the project's rules: a landing commit without a verified signature, or a conflicted one (§5.11.6b). The message names the bookmark and the commits. |
+| 409 | `unsigned_commits` | A push moves the default bookmark to a landing commit without a verified signature (§5.11.6b). The message names the bookmark and the commits, also any conflicted ones. |
+| 409 | `trunk_rule` | A push moves the default bookmark to conflicted commits, all of them signed if the project requires it (§5.11.6b). The message names the bookmark and the commits. |
 | 413 | `too_large` | A body exceeds its limit (§4.6), or a `has` request lists more than 50,000 IDs. |
 | 429 | `rate_limited` | Too many authentication attempts; retry after the `Retry-After` header. |
 | 500 | `internal` | Storage failure or another server-side fault. |
@@ -1388,7 +1390,8 @@ In a `RefUpdate`, unset `expected` means "the ref must not exist", unset
    e. If any result is STALE or INVALID: reject (§5.11.5).
    f. If no result is UPDATED: accept without writing (§5.11.5).
    g. Verify closure (§5.11.6)                       → 400 missing_object
-   g'. Apply the default bookmark rules (§5.11.6b)  → 403 forbidden / 409 trunk_rule
+   g'. Apply the default bookmark rules (§5.11.6b)  → 403 trunk_push_forbidden /
+                                                      409 unsigned_commits / trunk_rule
    h. Write operation seq+1 only if absent: exactly one writer creates a
       given sequence number. If it already exists, continue at (a).
    i. Publish the overlay packs and return accepted.
@@ -1518,7 +1521,7 @@ found `UPDATED` (a create, move or delete) is allowed only when the project
 allows direct admin pushes (`trunk_moved_by_admin_push`) **and** the caller is
 a project admin: a server administrator, the project's owner, or a
 collaborator with the accepted role `admin`. Otherwise the whole push fails
-with `403 forbidden`, message
+with `403 trunk_push_forbidden`, message
 `pushing the default bookmark {name} needs a project admin, with direct admin pushes allowed in the project settings; open a proposal instead`.
 
 When an allowed push creates or moves the default bookmark, its **landing
@@ -1530,7 +1533,8 @@ verified signature: an SSH signature (jj's `ssh` signing backend; the Git
 `git`) that is cryptographically valid and made by a public key registered to
 an active Shelter user. OpenPGP and X.509 signatures count as unverified.
 With `trunk_merge_no_conflicts`, no landing commit may be conflicted. A
-violation fails the whole push with `409 trunk_rule`, message
+violation fails the whole push with `409 unsigned_commits` when a landing
+commit is unsigned, else with `409 trunk_rule`, message
 `the default bookmark {name} only takes commits that follow its rules; not signed with a verified key: {hex}, …; conflicted: {hex}, …`
 (each part only when it applies). A delete lands nothing. Nothing is written
 on either error, so a client can fix the commits and push again.

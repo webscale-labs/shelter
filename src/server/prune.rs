@@ -36,9 +36,10 @@ use crate::server::project::PackMeta;
 use crate::server::project::Project;
 use crate::server::project::ProjectSource;
 use crate::server::project::Registry;
+use crate::server::storage::MAX_PUBLISH_ATTEMPTS;
 use crate::server::storage::ProjectPath;
 use crate::server::storage::Storage;
-use crate::server::storage::now_millis;
+use crate::server::storage::next_op;
 
 /// Removes objects that are unreachable from a project's bookmarks, tags,
 /// proposal refs and pinned commits.
@@ -64,10 +65,6 @@ pub struct UnpinArgs {
     #[arg(required = true)]
     pub commits: Vec<String>,
 }
-
-/// How often prune starts over after another writer published an operation
-/// first.
-const MAX_ATTEMPTS: usize = 5;
 
 /// Coalesce adjacent frames of a source pack into reads of at most this size.
 const MAX_READ: u64 = 8 << 20;
@@ -116,14 +113,14 @@ pub async fn run(storage: Arc<Storage>, args: PruneArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Prunes `key`, starting over (up to [`MAX_ATTEMPTS`] times) when another
+/// Prunes `key`, starting over (up to [`MAX_PUBLISH_ATTEMPTS`] times) when another
 /// writer publishes an operation in the meantime.
 pub async fn prune(
     storage: Arc<Storage>,
     key: &ProjectPath,
     dry_run: bool,
 ) -> anyhow::Result<PruneReport> {
-    for attempt in 1..=MAX_ATTEMPTS {
+    for attempt in 1..=MAX_PUBLISH_ATTEMPTS {
         // A fresh registry loads the latest state from storage.
         let registry = Registry::new(storage.clone(), Limits::default());
         let project = registry.get(key).await?;
@@ -135,20 +132,10 @@ pub async fn prune(
         let current = project.current_op();
         storage.put_pack(project.id, &rewrite.file).await?;
         let pack_id = rewrite.file.id.clone();
-        let seq = current.seq + 1;
-        let op = pb::StoredOperation {
-            seq,
-            timestamp_millis: now_millis(),
-            description: "prune".into(),
-            client: "shelter-server prune".into(),
-            view: current.view.clone().map(|view| pb::View {
-                op_seq: seq,
-                ..view
-            }),
-            packs: vec![pack_id.clone()],
-            added_packs: vec![pack_id],
-            ..Default::default()
-        };
+        let mut op = next_op(&current, "prune".into(), "shelter-server prune".into());
+        op.packs = vec![pack_id.clone()];
+        op.added_packs = vec![pack_id];
+        let seq = op.seq;
         if !storage.publish_op(project.id, &op).await? {
             tracing::info!(project = %key, attempt, "another writer published operation {seq}; starting over");
             continue;
@@ -157,7 +144,7 @@ pub async fn prune(
         report.removed_cache_entries = storage.drop_clones(project.id).await?;
         return Ok(report);
     }
-    bail!("project {key} kept changing; gave up after {MAX_ATTEMPTS} attempts")
+    bail!("project {key} kept changing; gave up after {MAX_PUBLISH_ATTEMPTS} attempts")
 }
 
 pub async fn run_unpin(storage: Arc<Storage>, args: UnpinArgs) -> anyhow::Result<()> {
@@ -188,7 +175,7 @@ pub async fn unpin(
     key: &ProjectPath,
     commits: &[Bytes],
 ) -> anyhow::Result<u64> {
-    for attempt in 1..=MAX_ATTEMPTS {
+    for attempt in 1..=MAX_PUBLISH_ATTEMPTS {
         let registry = Registry::new(storage.clone(), Limits::default());
         let project = registry.get(key).await?;
         let pinned = project.pinned_commits();
@@ -196,26 +183,19 @@ pub async fn unpin(
             bail!("commit {} is not pinned in {key}", hex::encode(id));
         }
         let current = project.current_op();
-        let seq = current.seq + 1;
-        let op = pb::StoredOperation {
-            seq,
-            timestamp_millis: now_millis(),
-            description: format!("unpin {} commits", commits.len()),
-            client: "shelter-server unpin".into(),
-            view: current.view.clone().map(|view| pb::View {
-                op_seq: seq,
-                ..view
-            }),
-            packs: current.packs.clone(),
-            removed_pins: commits.to_vec(),
-            ..Default::default()
-        };
+        let mut op = next_op(
+            &current,
+            format!("unpin {} commits", commits.len()),
+            "shelter-server unpin".into(),
+        );
+        op.removed_pins = commits.to_vec();
+        let seq = op.seq;
         if storage.publish_op(project.id, &op).await? {
             return Ok(seq);
         }
         tracing::info!(project = %key, attempt, "another writer published operation {seq}; starting over");
     }
-    bail!("project {key} kept changing; gave up after {MAX_ATTEMPTS} attempts")
+    bail!("project {key} kept changing; gave up after {MAX_PUBLISH_ATTEMPTS} attempts")
 }
 
 struct Rewrite {
@@ -235,16 +215,15 @@ struct FrameCopy {
 /// Builds the pack of every object reachable from the current view and pins.
 async fn plan_rewrite(project: &Project) -> anyhow::Result<Rewrite> {
     let op = project.current_op();
-    let view = op.view.clone().unwrap_or_default();
-    let commit_ids: Vec<Bytes> = project.with_graph(|graph| -> anyhow::Result<Vec<Bytes>> {
-        let mut wants = Vec::new();
-        for target in view
-            .bookmarks
+    let refs = op.view.iter().flat_map(|view| {
+        view.bookmarks
             .iter()
             .chain(&view.tags)
             .chain(&view.proposals)
-            .filter_map(|r| r.target.as_ref())
-        {
+    });
+    let commit_ids: Vec<Bytes> = project.with_graph(|graph| -> anyhow::Result<Vec<Bytes>> {
+        let mut wants = Vec::new();
+        for target in refs.filter_map(|r| r.target.as_ref()) {
             for id in target.terms.iter().filter(|id| !id.is_empty()) {
                 let node = graph.lookup(id).with_context(|| {
                     format!("ref target {} is not in the commit graph", hex::encode(id))
@@ -360,21 +339,16 @@ async fn plan_rewrite(project: &Project) -> anyhow::Result<Rewrite> {
     let mut writer = PackWriter::new();
     let mut offset = HEADER_LEN as u64;
     for (meta, pack_copies) in &copies {
-        let mut i = 0;
-        while i < pack_copies.len() {
-            let start = pack_copies[i].offset;
-            let mut end = start + u64::from(pack_copies[i].len);
-            let mut j = i + 1;
-            while j < pack_copies.len() && pack_copies[j].offset == end && end - start < MAX_READ {
-                end += u64::from(pack_copies[j].len);
-                j += 1;
-            }
-            let run = project
+        for run in runs(pack_copies) {
+            let start = run[0].offset;
+            let last = &run[run.len() - 1];
+            let end = last.offset + u64::from(last.len);
+            let bytes = project
                 .read_pack_range(meta, start, u32::try_from(end - start)?)
                 .await?;
-            for copy in &pack_copies[i..j] {
+            for copy in run {
                 let at = (copy.offset - start) as usize;
-                writer.push_encoded_frame(&run[at..at + copy.len as usize]);
+                writer.push_encoded_frame(&bytes[at..at + copy.len as usize]);
                 let entry = &mut entries[copy.entry];
                 if copy.delta {
                     entry.delta_offset = offset;
@@ -383,18 +357,10 @@ async fn plan_rewrite(project: &Project) -> anyhow::Result<Rewrite> {
                 }
                 offset += u64::from(copy.len);
             }
-            i = j;
         }
     }
     let (bytes, _) = writer.finish_to_vec();
-    entries.sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
-    let index = pb::PackIndex {
-        version: 1,
-        pack_size: bytes.len() as u64,
-        entries,
-        commits,
-    };
-    let file = PackFile::new(&index, Bytes::from(bytes));
+    let (file, index) = PackFile::build(entries, commits, bytes);
     let report = PruneReport {
         op_seq: None,
         pack_id: Some(file.id.clone()),
@@ -406,4 +372,25 @@ async fn plan_rewrite(project: &Project) -> anyhow::Result<Rewrite> {
         removed_cache_entries: 0,
     };
     Ok(Rewrite { report, file })
+}
+
+/// Splits `copies`, sorted by offset, into runs of adjacent frames to read at once. A run stops
+/// growing once it reaches [`MAX_READ`] bytes.
+fn runs(copies: &[FrameCopy]) -> impl Iterator<Item = &[FrameCopy]> {
+    let mut rest = copies;
+    std::iter::from_fn(move || {
+        let first = rest.first()?;
+        let mut end = first.offset + u64::from(first.len);
+        let mut len = 1;
+        while let Some(next) = rest.get(len)
+            && next.offset == end
+            && end - first.offset < MAX_READ
+        {
+            end += u64::from(next.len);
+            len += 1;
+        }
+        let (run, tail) = rest.split_at(len);
+        rest = tail;
+        Some(run)
+    })
 }

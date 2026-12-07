@@ -37,10 +37,11 @@
 //!    ([`Project::pinned_commits`]), so proposal history stays readable.
 //! 5. A protocol push that changes the project's default bookmark (trunk)
 //!    follows [`PushContext::trunk`] ([`check_trunk`]): without the right to
-//!    push it, the whole request fails with `403 forbidden`; a move whose
-//!    landing commits (reachable from the new target, not from the old)
-//!    break `trunk_merge_changes_signed` or `trunk_merge_no_conflicts`
-//!    fails with `409 trunk_rule`. Server publishes are exempt.
+//!    push it, the whole request fails with `403 trunk_push_forbidden`; a move
+//!    whose landing commits (reachable from the new target, not from the old)
+//!    break `trunk_merge_changes_signed` fails with `409 unsigned_commits`, and
+//!    one that only breaks `trunk_merge_no_conflicts` with `409 trunk_rule`.
+//!    Server publishes are exempt.
 //! 6. A new operation `seq + 1` is written with create-if-absent. If another
 //!    server process won the race, the push is re-evaluated against the new
 //!    state and retried.
@@ -68,14 +69,15 @@ use treat::axum::http::StatusCode;
 
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::graph::CommitGraph;
+use crate::server::graph::NodeIndex;
 use crate::server::ingest::ingest_pack;
 use crate::server::project::Overlay;
 use crate::server::project::Project;
 use crate::server::project::ProjectSource;
 use crate::server::signing::KeyRing;
+use crate::server::storage::MAX_PUBLISH_ATTEMPTS;
 use crate::server::storage::now_millis;
-
-const MAX_ATTEMPTS: usize = 5;
 
 /// Facts from the database that a push needs, gathered before the write lock.
 #[derive(Default)]
@@ -120,7 +122,6 @@ pub enum Authority {
 /// A request to [`publish`]: packs to publish and ref updates to apply in
 /// one operation.
 pub struct Publish<'a> {
-    /// Uploaded packs (`POST .../packs`) to publish.
     pub packs: Vec<String>,
     /// An inline pack, ingested with `packs` as its bases; empty for none.
     pub pack: Bytes,
@@ -221,17 +222,16 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
     };
 
     let _guard = project.write_lock.lock().await;
-    for _ in 0..MAX_ATTEMPTS {
+    for _ in 0..MAX_PUBLISH_ATTEMPTS {
         project.refresh_locked().await?;
         let current = project.current_op();
-        let view = current.view.clone().unwrap_or_default();
+        let view = current.view.as_ref();
         let mut overlay = project.load_overlay(&request.packs).await?;
         if let Some((meta, index)) = &inline {
             project.add_loaded_to_overlay(&mut overlay, meta.clone(), index.clone())?;
         }
         for id in &request.pins {
-            if !project.with_graph(|graph| graph.contains(id)) && !overlay.commits.contains_key(id)
-            {
+            if !knows_commit(project, &overlay, id) {
                 return Err(ApiError::bad_request(
                     "unknown_commit",
                     format!(
@@ -244,15 +244,14 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
 
         // Indexed by `RefKind`.
         let mut refs = [
-            to_map(&view.bookmarks),
-            to_map(&view.tags),
-            to_map(&view.proposals),
+            to_map(view.map_or(&[][..], |view| &view.bookmarks[..])),
+            to_map(view.map_or(&[][..], |view| &view.tags[..])),
+            to_map(view.map_or(&[][..], |view| &view.proposals[..])),
         ];
         let mut results = Vec::new();
         let mut changes = Vec::new();
         let mut seen = HashSet::new();
-        for (kind, update) in &request.updates {
-            let kind = *kind;
+        for &(kind, ref update) in &request.updates {
             let actual = refs[kind as usize].get(&update.name).cloned();
             let (outcome, message) = check_update(
                 project,
@@ -322,11 +321,7 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
         let pinned = project.pinned_commits();
         let mut added_pins = BTreeSet::new();
         for change in &changes {
-            if pins_old_target(project, &overlay, request.context, change) {
-                let old = change
-                    .old_target
-                    .as_ref()
-                    .expect("checked by pins_old_target");
+            if let Some(old) = pinned_old_target(project, &overlay, request.context, change) {
                 added_pins.extend(old.added_ids().filter(|id| !pinned.contains(*id)).cloned());
             }
         }
@@ -406,14 +401,15 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
 }
 
 /// Applies the trunk `rules` to the change of the project's default bookmark
-/// among `changes`, if any (decision 2 of the CLI auth work):
+/// among `changes`, if any:
 ///
 /// - without [`TrunkRules::may_push`], creating, moving, or deleting it fails
-///   with `403 forbidden`;
+///   with `403 trunk_push_forbidden`;
 /// - a create or move whose landing commits ([`landing_commits`]) include one
-///   without a verified signature (with `require_signed`) or a conflicted one
-///   (with `no_conflicts`) fails with `409 trunk_rule`, naming the bookmark and
-///   the commits.
+///   without a verified signature (with `require_signed`) fails with
+///   `409 unsigned_commits`, and otherwise one that is conflicted (with
+///   `no_conflicts`) with `409 trunk_rule`; the message names the bookmark and
+///   the commits of each broken rule.
 async fn check_trunk(
     project: &Project,
     overlay: &Overlay,
@@ -430,7 +426,7 @@ async fn check_trunk(
     if !rules.may_push {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "forbidden",
+            "trunk_push_forbidden",
             format!(
                 "pushing the default bookmark {trunk} needs a project admin, with direct admin \
                  pushes allowed in the project settings; open a proposal instead"
@@ -481,8 +477,13 @@ async fn check_trunk(
     if reasons.is_empty() {
         return Ok(());
     }
+    let code = if unverified.is_empty() {
+        "trunk_rule"
+    } else {
+        "unsigned_commits"
+    };
     Err(ApiError::conflict(
-        "trunk_rule",
+        code,
         format!(
             "the default bookmark {trunk} only takes commits that follow its rules; {}",
             reasons.join("; ")
@@ -501,23 +502,9 @@ fn landing_commits(
     new: &Bytes,
 ) -> Vec<(Bytes, Arc<pb::Commit>)> {
     project.with_graph(|graph| {
-        let mut landing = Vec::new();
         // The pushed commits lead down to the graph, whose commits never have
         // a pushed commit as an ancestor, so none of them is reachable from `old`.
-        let mut frontier = Vec::new();
-        let mut seen = HashSet::new();
-        let mut stack = vec![new.clone()];
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            if let Some(node) = graph.lookup(&id) {
-                frontier.push(node);
-            } else if let Some(commit) = overlay.commits.get(&id) {
-                stack.extend(commit.parents.iter().cloned());
-                landing.push((id, commit.clone()));
-            }
-        }
+        let (frontier, mut landing) = walk_overlay(graph, overlay, new);
         let haves: Vec<_> = old
             .into_iter()
             .flat_map(pb::RefTarget::added_ids)
@@ -533,26 +520,24 @@ fn landing_commits(
     })
 }
 
-/// Whether `change` pins the commits of its old target (see the module
-/// documentation).
-fn pins_old_target(
+/// The old target of `change` when the push pins its commits: a proposal
+/// ref, or a bookmark of an open proposal, deleted or moved off its history.
+fn pinned_old_target<'a>(
     project: &Project,
     overlay: &Overlay,
     context: &PushContext,
-    change: &pb::RefChange,
-) -> bool {
-    let Some(old) = &change.old_target else {
-        return false;
-    };
-    match change.kind() {
+    change: &'a pb::RefChange,
+) -> Option<&'a pb::RefTarget> {
+    let old = change.old_target.as_ref()?;
+    let pins = match change.kind() {
         RefKind::Tag => false,
-        RefKind::Proposal => !is_fast_forward(project, overlay, old, change.new_target.as_ref()),
+        RefKind::Proposal => true,
         RefKind::Bookmark => {
-            (context.source_bookmarks.contains(&change.name)
-                || context.target_bookmarks.contains(&change.name))
-                && !is_fast_forward(project, overlay, old, change.new_target.as_ref())
+            context.source_bookmarks.contains(&change.name)
+                || context.target_bookmarks.contains(&change.name)
         }
-    }
+    };
+    (pins && !is_fast_forward(project, overlay, old, change.new_target.as_ref())).then_some(old)
 }
 
 /// Whether moving a ref from `old` to `new` keeps `old` in its history:
@@ -571,24 +556,41 @@ fn is_fast_forward(
         let Some(old) = graph.lookup(old) else {
             return false;
         };
-        // Walk the overlay's new commits down to the graph.
-        let mut from = Vec::new();
-        let mut seen = HashSet::new();
-        let mut stack = vec![new];
-        while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            if let Some(node) = graph.lookup(id) {
-                from.push(node);
-            } else if let Some(commit) = overlay.commits.get(id) {
-                stack.extend(&commit.parents);
-            }
-        }
+        let (from, _) = walk_overlay(graph, overlay, new);
         let targets = HashSet::from([old]);
         from.into_iter()
             .any(|node| graph.all_reach(&[node], &targets, usize::MAX))
     })
+}
+
+/// Walks from `start` down the pushed commits of `overlay` to the graph: the graph commits it
+/// reaches, and the overlay commits on the way.
+fn walk_overlay(
+    graph: &CommitGraph,
+    overlay: &Overlay,
+    start: &Bytes,
+) -> (Vec<NodeIndex>, Vec<(Bytes, Arc<pb::Commit>)>) {
+    let mut frontier = Vec::new();
+    let mut walked = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![start.clone()];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        if let Some(node) = graph.lookup(&id) {
+            frontier.push(node);
+        } else if let Some(commit) = overlay.commits.get(&id) {
+            stack.extend(commit.parents.iter().cloned());
+            walked.push((id, commit.clone()));
+        }
+    }
+    (frontier, walked)
+}
+
+/// Whether `id` is a commit of the server or of the push's `overlay`.
+fn knows_commit(project: &Project, overlay: &Overlay, id: &Bytes) -> bool {
+    project.with_graph(|graph| graph.contains(id)) || overlay.commits.contains_key(id)
 }
 
 /// Returns a ref in `refs` whose name is a `/`-path prefix of `name`, or of
@@ -686,9 +688,7 @@ fn check_update(
                 "refs cannot point at the root commit".into(),
             );
         }
-        let exists =
-            project.with_graph(|graph| graph.contains(id)) || overlay.commits.contains_key(id);
-        if !exists {
+        if !knows_commit(project, overlay, id) {
             return (
                 Outcome::Invalid,
                 format!(

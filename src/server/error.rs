@@ -238,6 +238,12 @@ impl From<treat::assets::AssetError> for ApiError {
     }
 }
 
+impl From<std::io::Error> for ApiError {
+    fn from(err: std::io::Error) -> Self {
+        Self::internal(err)
+    }
+}
+
 impl From<PackError> for ApiError {
     fn from(err: PackError) -> Self {
         Self::bad_request("bad_pack", err.to_string())

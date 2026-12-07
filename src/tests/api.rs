@@ -2068,9 +2068,9 @@ async fn default_bookmark_changes_need_a_project_admin() {
 }
 
 /// Decision 2: a direct push that creates, moves, or deletes the default bookmark needs
-/// `trunk_moved_by_admin_push` and a project admin (403 `forbidden` otherwise), and with
-/// `trunk_merge_changes_signed` every commit it lands needs a verified signature (409
-/// `trunk_rule`). Other bookmarks take any caller.
+/// `trunk_moved_by_admin_push` and a project admin (403 `trunk_push_forbidden` otherwise), and
+/// with `trunk_merge_changes_signed` every commit it lands needs a verified signature (409
+/// `unsigned_commits`). Other bookmarks take any caller.
 #[tokio::test]
 async fn trunk_pushes_need_a_project_admin_and_follow_the_trunk_rules() {
     let store = TestStore::new().await;
@@ -2119,7 +2119,7 @@ async fn trunk_pushes_need_a_project_admin_and_follow_the_trunk_rules() {
     // Bob is no project admin: no trunk create, but any other bookmark.
     let message = refused(
         push_as(&bob, "main", None, Some(&c1)).await,
-        (StatusCode::FORBIDDEN, "forbidden"),
+        (StatusCode::FORBIDDEN, "trunk_push_forbidden"),
     );
     assert!(message.contains("default bookmark main"), "{message}");
     accepted(push_as(&bob, "feature", None, Some(&c2)).await);
@@ -2138,7 +2138,7 @@ async fn trunk_pushes_need_a_project_admin_and_follow_the_trunk_rules() {
     for (old, new) in [(Some(&c2), Some(&c3)), (Some(&c2), None)] {
         refused(
             push_as(&alice, "main", old, new).await,
-            (StatusCode::FORBIDDEN, "forbidden"),
+            (StatusCode::FORBIDDEN, "trunk_push_forbidden"),
         );
     }
 
@@ -2146,7 +2146,7 @@ async fn trunk_pushes_need_a_project_admin_and_follow_the_trunk_rules() {
     super::set_trunk_rules(&state, "alice/demo", rules(true, true)).await;
     let message = refused(
         push_as(&alice, "main", Some(&c2), Some(&c3)).await,
-        (StatusCode::CONFLICT, "trunk_rule"),
+        (StatusCode::CONFLICT, "unsigned_commits"),
     );
     assert!(message.contains("main"), "{message}");
     assert!(message.contains("verified"), "{message}");

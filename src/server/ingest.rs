@@ -30,7 +30,6 @@ use shelter_proto::ObjectKind;
 use shelter_proto::git;
 use shelter_proto::ids::short_hex;
 use shelter_proto::pack;
-use shelter_proto::pack::Encoding;
 use shelter_proto::pack::Frame;
 use shelter_proto::pack::PackReader;
 use shelter_proto::pack::PackWriter;
@@ -45,6 +44,9 @@ use crate::server::project::ObjKey;
 use crate::server::project::Overlay;
 use crate::server::project::PackMeta;
 use crate::server::project::Project;
+
+/// Bytes of decoded payloads kept as delta bases during an ingest.
+const DECODED_CACHE: usize = 256 << 20;
 
 struct LocalObject {
     /// Location of the frame in the *uploaded* pack.
@@ -156,7 +158,7 @@ pub struct Ingested {
 /// whose objects may serve as delta bases.
 pub async fn ingest_pack(project: &Project, body: Bytes, bases: &[String]) -> ApiResult<Ingested> {
     let id_len = project.id_len();
-    let limits = project.limits().clone();
+    let limits = project.limits();
     let base_overlay = project.load_overlay(bases).await?;
     let mut reader = PackReader::new(&body)?;
     let mut ingest = Ingest {
@@ -164,7 +166,7 @@ pub async fn ingest_pack(project: &Project, body: Bytes, bases: &[String]) -> Ap
         body: &body,
         bases: &base_overlay,
         local: HashMap::new(),
-        decoded: ByteLru::new(256 << 20),
+        decoded: ByteLru::new(DECODED_CACHE),
     };
     let mut writer = PackWriter::new();
     let mut stored_offset = pack::HEADER_LEN as u64;
@@ -208,7 +210,7 @@ pub async fn ingest_pack(project: &Project, body: Bytes, bases: &[String]) -> Ap
             id: key.1.clone(),
             ..Default::default()
         };
-        if frame.encoding == Encoding::ZstdDelta {
+        if let Some(base_id) = frame.base {
             // Store a self-contained copy, and keep the delta if it's smaller.
             let encoded = pack::encode_payload(&payload, None, limits.compression_level)?;
             let mut full = Vec::new();
@@ -227,7 +229,7 @@ pub async fn ingest_pack(project: &Project, body: Bytes, bases: &[String]) -> Ap
             writer.push_encoded_frame(&full);
             stored_offset += full.len() as u64;
             if uploaded.len() < full.len() {
-                entry.delta_base_id = Bytes::copy_from_slice(frame.base.unwrap());
+                entry.delta_base_id = Bytes::copy_from_slice(base_id);
                 entry.delta_offset = stored_offset;
                 entry.delta_length = uploaded.len() as u32;
                 writer.push_encoded_frame(uploaded);
@@ -265,16 +267,9 @@ pub async fn ingest_pack(project: &Project, body: Bytes, bases: &[String]) -> Ap
     }
 
     let (pack_bytes, _) = writer.finish_to_vec();
-    entries.sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
     let objects_stored = entries.len() as u64;
     let commits_stored = commits.len() as u64;
-    let index = pb::PackIndex {
-        version: 1,
-        pack_size: pack_bytes.len() as u64,
-        entries,
-        commits,
-    };
-    let file = PackFile::new(&index, Bytes::from(pack_bytes));
+    let (file, index) = PackFile::build(entries, commits, pack_bytes);
     project.storage.put_pack(project.id, &file).await?;
     let pack_id = file.id.clone();
     tracing::info!(
