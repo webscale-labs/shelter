@@ -17,5 +17,5 @@ pub async fn handler(
     params: super::Params,
     body: Body,
 ) -> Response {
-    rest::project_put(&state, caller.0.0.user(), &params.rest, body).await
+    rest::project_put(&state, caller.user(), &params.rest, body).await
 }

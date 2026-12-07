@@ -28,6 +28,7 @@ use treat::axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use treat::axum::routing::{get, post};
 use treat::axum::{Form, Json, Router};
 use treat::extract::{Extract, FromTreatRequest};
+use treat::form::ValidatedForm;
 use treat_auth::{Callback, NativeResponse, SqlStore};
 
 
@@ -42,7 +43,10 @@ use crate::server::enums::ProjectRole;
 use crate::server::project::Limits;
 use crate::server::projects::{can_maintain, read_project_header};
 use crate::server::rest::MAX_JSON_BODY;
-use crate::server::tokens::{api_tokens, create_api_token, find_user, issue, revoke_api_token};
+use crate::server::tokens::{
+    CreateApiTokenForm, RevokeApiTokenForm, api_tokens, create_api_token, find_user, issue,
+    revoke_api_token,
+};
 use crate::server::typeid::{ProjectCollaboratorId, ProjectId, ServerInviteId, UserId};
 
 #[derive(Clone)]
@@ -529,7 +533,11 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
     };
 
     // A token from the RPC, and one from `shelter-server token create`.
-    let created = create_api_token(&state, &context, signed_in().await, " laptop ".to_owned())
+    let name = CreateApiTokenForm {
+        name: " laptop ".to_owned(),
+    };
+    let form = ValidatedForm::validate(name, &state, &context).await.unwrap();
+    let created = create_api_token(&state, &context, signed_in().await, form)
         .await
         .unwrap();
     assert_eq!(created.summary.name, "laptop");
@@ -623,17 +631,15 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
     assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
 
     // A revoked token is a wrong token.
-    let key = created.summary.key.clone();
-    assert!(
-        revoke_api_token(&state, signed_in().await, key.clone())
+    let revoke = || async {
+        let key = created.summary.key.clone();
+        let form = ValidatedForm::validate(RevokeApiTokenForm { key }, &state, &context);
+        revoke_api_token(&state, signed_in().await, form.await.unwrap())
             .await
             .unwrap()
-    );
-    assert!(
-        !revoke_api_token(&state, signed_in().await, key)
-            .await
-            .unwrap()
-    );
+    };
+    assert!(revoke().await);
+    assert!(!revoke().await);
     let (status, _, _) = send(&app, "POST", has_uri, Some(&created.token), has).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

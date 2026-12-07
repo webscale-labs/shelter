@@ -21,7 +21,7 @@ import {
 import { FieldIssues } from "@/components/field-issues";
 import { LiningFigures } from "@/components/lining-figures";
 import { errorMessage } from "@/components/problem";
-import { SingleToggleGroup } from "@/components/single-toggle-group";
+import { SingleToggleGroup } from "@/components/ui/single-toggle-group";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";

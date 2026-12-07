@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { refresh, TreatServerError } from "@treatjs/client";
+import { TreatServerError } from "@treatjs/client";
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import { addSigningKey, removeSigningKey, type SigningKeySummary } from "$/signing_keys";
 import { type ApiTokenSummary, type CreatedApiToken, createApiToken, revokeApiToken } from "$/tokens";
@@ -9,7 +9,6 @@ import { HiddenFields } from "@/components/hidden-fields";
 import { EmptyNote } from "@/components/empty-state";
 import { FieldIssues } from "@/components/field-issues";
 import { GitHubSignInForm } from "@/components/github-sign-in-form";
-import { errorMessage } from "@/components/problem";
 import { siteLinks } from "@/components/shell/links";
 import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
@@ -35,29 +34,10 @@ function ReauthNotice({ action, next }: { readonly action: string; readonly next
 
 /** The signed-in user's API tokens: create one (shown once), list, and revoke. */
 export function ApiTokensSection({ tokens }: { readonly tokens: ApiTokenSummary[] }) {
-  const [name, setName] = React.useState("");
+  const form = useForm(createApiToken, { initial: { name: "" } });
+  const name = useField(form.fields.name);
   const [created, setCreated] = React.useState<CreatedApiToken | null>(null);
-  const [pending, setPending] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
   const [reauth, setReauth] = React.useState(false);
-
-  function create(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!name.trim()) return;
-    setPending(true);
-    setError(null);
-    createApiToken(name.trim())
-      .then((token) => {
-        setCreated(token);
-        setName("");
-        void refresh();
-      })
-      .catch((failure: unknown) => {
-        if (failure instanceof TreatServerError && failure.code === "reauth-required") setReauth(true);
-        else setError(errorMessage(failure));
-      })
-      .finally(() => setPending(false));
-  }
 
   return (
     <SettingsSection id="api-tokens" title="API tokens" description={
@@ -86,23 +66,27 @@ export function ApiTokensSection({ tokens }: { readonly tokens: ApiTokenSummary[
       {reauth ? (
         <ReauthNotice action="create a token" next={siteLinks.keys} />
       ) : (
-        <form onSubmit={create} className="flex flex-col gap-2 sm:flex-row">
-          <Input
-            aria-label="Token name"
-            placeholder="Token name, e.g. laptop or CI"
-            value={name}
-            maxLength={100}
-            onChange={(event) => setName(event.target.value)}
-          />
-          <Button type="submit" disabled={pending || !name.trim()} className="shrink-0">
-            Create token
-          </Button>
+        <form
+          {...form.props}
+          className="flex flex-col gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void form.submit().then((outcome) => {
+              if (outcome.type === "success") setCreated(outcome.result);
+              else if (outcome.type === "error" && outcome.error instanceof TreatServerError && outcome.error.code === "reauth-required") setReauth(true);
+            });
+          }}
+        >
+          {form.hidden}
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <Input {...name.input({ "aria-label": "Token name", placeholder: "Token name, e.g. laptop or CI", maxLength: 100 })} />
+            <Button type="submit" disabled={form.pending} className="shrink-0">
+              Create token
+            </Button>
+          </div>
+          <FieldIssues field={name} />
+          <FormErrors form={form} />
         </form>
-      )}
-      {error != null && (
-        <p role="alert" className="text-caption text-destructive">
-          {error}
-        </p>
       )}
 
       {tokens.length === 0 ? (
@@ -137,43 +121,33 @@ export function CliSessionsSection({ sessions }: { readonly sessions: ApiTokenSu
 }
 
 function TokenRow({ token, cli = false }: { readonly token: ApiTokenSummary; cli?: boolean }) {
-  const [pending, setPending] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
+  const form = useForm(revokeApiToken, { key: token.key, initial: { key: token.key } });
   const keyPrefix = token.key.slice(0, 12);
   const label = cli ? "Sign out" : "Revoke";
 
-  function revoke() {
-    setPending(true);
-    setError(null);
-    revokeApiToken(token.key)
-      .then(() => void refresh())
-      .catch((failure: unknown) => setError(errorMessage(failure)))
-      .finally(() => setPending(false));
-  }
-
   return (
-    <li className={cn("flex items-center gap-3 py-3", cli ? "px-3 md:px-3.5" : "flex-wrap px-3.5")}>
-      <div className="min-w-0 flex-1">
-        <div className={cn("flex flex-col gap-0.5", cli && "gap-1 lg:flex-row lg:items-center lg:justify-between lg:gap-3")}>
-          <span className={cn("min-w-0", cli ? "wrap-anywhere font-mono text-caption md:text-label" : "truncate text-label font-semibold")}>
-            {token.name}{cli && ` · ${keyPrefix}`}
-          </span>
-          <span className="text-caption text-muted-foreground">
-            {cli ? "Signed in " : "Created "}<Time value={token.createdAt} format="date" />
-            {" · expires "}<Time value={token.expiresAt} format="date" />
-            {!cli && <> · <span className="font-mono">{keyPrefix}</span></>}
-          </span>
+    <li>
+      <form {...form.props} className={cn("flex items-center gap-3 py-3", cli ? "px-3 md:px-3.5" : "flex-wrap px-3.5")}>
+        {form.hidden}
+        <HiddenFields fields={[form.fields.key]} />
+        <div className="min-w-0 flex-1">
+          <div className={cn("flex flex-col gap-0.5", cli && "gap-1 lg:flex-row lg:items-center lg:justify-between lg:gap-3")}>
+            <span className={cn("min-w-0", cli ? "wrap-anywhere font-mono text-caption md:text-label" : "truncate text-label font-semibold")}>
+              {token.name}{cli && ` · ${keyPrefix}`}
+            </span>
+            <span className="text-caption text-muted-foreground">
+              {cli ? "Signed in " : "Created "}<Time value={token.createdAt} format="date" />
+              {" · expires "}<Time value={token.expiresAt} format="date" />
+              {!cli && <> · <span className="font-mono">{keyPrefix}</span></>}
+            </span>
+          </div>
+          <FormErrors form={form} />
         </div>
-        {error && (
-          <span role="alert" className="text-caption text-destructive">
-            {error}
-          </span>
-        )}
-      </div>
-      <Button variant="secondary" size="sm" className={cn(cli && "md:h-8 md:text-label")} disabled={pending} onClick={revoke}
-        aria-label={cli ? `Sign out CLI session ${keyPrefix}` : `Revoke ${token.name}`}>
-        {label}
-      </Button>
+        <Button type="submit" variant="secondary" size="sm" className={cn(cli && "md:h-8 md:text-label")} disabled={form.pending}
+          aria-label={cli ? `Sign out CLI session ${keyPrefix}` : `Revoke ${token.name}`}>
+          {label}
+        </Button>
+      </form>
     </li>
   );
 }

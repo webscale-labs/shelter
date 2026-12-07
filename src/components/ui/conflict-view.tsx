@@ -12,13 +12,13 @@ import {
   type FileOptions,
 } from "@pierre/diffs/react"
 
+import { SingleToggleGroup } from "@/components/ui/single-toggle-group"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { ChangeId } from "@/components/ui/change-id"
 import { Collapsible, CollapsibleChevron, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { DiffFileHeader } from "@/components/ui/diff-file-header"
 import { Kbd } from "@/components/ui/kbd"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import {
   DIFF_CSS,
@@ -292,6 +292,11 @@ export function parseJjConflictMarkers(text: string): Region[] {
 type ConflictRegion = Extract<Region, { kind: "conflict" }>
 
 type ConflictMode = "diff" | "sides"
+
+const CONFLICT_MODES = [
+  ["diff", "Diff"],
+  ["sides", "Sides"],
+] as const satisfies readonly (readonly [ConflictMode, string])[]
 
 type ConflictViewOptions = {
   file: ConflictFile | null
@@ -746,16 +751,7 @@ function useConflictView({
               Next conflict <Kbd>n</Kbd>
             </TooltipContent>
           </Tooltip>
-          <ToggleGroup
-            type="single"
-            size="sm"
-            value={mode}
-            onValueChange={(next) => next && setMode(next as ConflictMode)}
-            aria-label="Conflict display"
-          >
-            <ToggleGroupItem value="diff">Diff</ToggleGroupItem>
-            <ToggleGroupItem value="sides">Sides</ToggleGroupItem>
-          </ToggleGroup>
+          <SingleToggleGroup label="Conflict display" size="sm" options={CONFLICT_MODES} value={mode} onValueChange={setMode} />
         </>
       )}
     </div>

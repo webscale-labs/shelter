@@ -21,6 +21,8 @@ use sea_orm::DatabaseConnection;
 use sha2::Digest as _;
 use shelter_proto::http::DEVICE_SCOPE;
 use treat::extract::Extract;
+use treat::form::{ActionResult, ValidatedForm};
+use treat::schema::issue as field_issue;
 use treat::{FailureStatus, RequestContext};
 use treat_auth::{ApiToken, ApiTokenKey, AuthStore as _, IssuedApiToken, NewApiToken, SqlStore};
 
@@ -115,6 +117,22 @@ async fn listed_tokens(
     Ok((summaries(manual), summaries(sessions)))
 }
 
+/// The form that creates an API token.
+#[treat::schema]
+#[derive(Clone, Debug)]
+pub struct CreateApiTokenForm {
+    #[check(non_empty, max_chars(100))]
+    pub name: String,
+}
+
+/// The form that revokes an API token by its key.
+#[treat::schema]
+#[derive(Clone, Debug)]
+pub struct RevokeApiTokenForm {
+    #[check(min_length(1))]
+    pub key: String,
+}
+
 /// Creates an API token named `name` for the signed-in user. Its token is in this answer only.
 /// A session that is not fresh fails with `reauth-required`.
 #[treat::rpc(browser)]
@@ -122,10 +140,12 @@ pub async fn create_api_token(
     state: &AppState,
     request: &RequestContext,
     signed_in: Extract<SignedIn>,
-    name: String,
-) -> treat::Result<CreatedApiToken> {
-    let name = token_name(&name)
-        .map_err(|message| treat::Error::public(message).with_status(FailureStatus::BAD_REQUEST))?;
+    form: ValidatedForm<CreateApiTokenForm>,
+) -> ActionResult<CreatedApiToken> {
+    let form = form.into_inner();
+    let name = token_name(&form.name).map_err(|message| {
+        field_issue("bad_name", message).at(treat::field!(CreateApiTokenForm.name))
+    })?;
     let issued = state
         .auth
         .api_tokens()
@@ -139,11 +159,15 @@ pub async fn create_api_token(
 pub async fn revoke_api_token(
     state: &AppState,
     signed_in: Extract<SignedIn>,
-    key: String,
-) -> treat::Result<bool> {
-    let key = parse_key(&key)
+    form: ValidatedForm<RevokeApiTokenForm>,
+) -> ActionResult<bool> {
+    let key = parse_key(&form.key)
         .map_err(|message| treat::Error::public(message).with_status(FailureStatus::BAD_REQUEST))?;
-    state.auth.api_tokens().revoke(signed_in.user(), &key).await
+    Ok(state
+        .auth
+        .api_tokens()
+        .revoke(signed_in.user(), &key)
+        .await?)
 }
 
 /// Manages the API tokens of a user.

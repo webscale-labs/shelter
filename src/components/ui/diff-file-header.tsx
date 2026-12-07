@@ -13,6 +13,7 @@ import { HugeiconsIcon } from "@hugeicons/react"
 import { Checkbox } from "@/components/ui/checkbox"
 import { CollapsibleChevron } from "@/components/ui/collapsible"
 import { MiddleTruncate } from "@/components/ui/middle-truncate"
+import { plural } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
 type DiffFileStatus = "added" | "modified" | "deleted" | "renamed" | "binary"
@@ -158,8 +159,8 @@ function DiffFileHeader({
             )}
             <span className="sr-only">
               {[
-                additions != null && `${additions.toLocaleString()} ${additions === 1 ? "addition" : "additions"}`,
-                deletions != null && `${deletions.toLocaleString()} ${deletions === 1 ? "deletion" : "deletions"}`,
+                additions != null && `${additions.toLocaleString()} ${plural(additions, "addition")}`,
+                deletions != null && `${deletions.toLocaleString()} ${plural(deletions, "deletion")}`,
               ]
                 .filter(Boolean)
                 .join(", ")}

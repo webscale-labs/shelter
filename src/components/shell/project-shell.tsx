@@ -21,10 +21,11 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { copyWithToast } from "@/lib/clipboard";
 import { type ProjectSection, projectHref } from "@/lib/project-route";
 
 import { AccountProvider } from "./account";
-import { CloneOptions, CloneSnippet, cloneCommand, copyWithToast, projectAddress, useProjectAddress } from "./clone";
+import { CloneOptions, CloneSnippet, cloneCommand, projectAddress, useProjectAddress } from "./clone";
 import { CommandPaletteProvider, type PaletteGroup } from "./command-palette";
 import { HomeLink, Identity, ShellFrame } from "./frame";
 import { ShellHeader } from "./header";

@@ -5,7 +5,7 @@ import { useForm } from "@treatjs/react";
 import { signOut } from "$/auth";
 import type { ShellViewer } from "$/viewer";
 
-import { SingleToggleGroup } from "@/components/single-toggle-group";
+import { SingleToggleGroup } from "@/components/ui/single-toggle-group";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

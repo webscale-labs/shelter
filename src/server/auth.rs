@@ -335,6 +335,12 @@ treat_auth::guard!(Visitor, MaybeSignedIn<ShelterUsers>, AppState);
 #[derive(Clone)]
 pub struct ApiCaller(pub Caller<ShelterUsers>);
 
+impl ApiCaller {
+    pub fn user(&self) -> &user::Model {
+        self.0.user()
+    }
+}
+
 impl Guard for ApiCaller {}
 
 treat_auth::guard!(ApiCaller, Caller<ShelterUsers>, AppState);

@@ -20,5 +20,5 @@ pub async fn handler(
     Query(query): Query<QueryPairs>,
     body: Body,
 ) -> Response {
-    rest::project_post(&state, caller.0.0.user(), &params.rest, &query, body).await
+    rest::project_post(&state, caller.user(), &params.rest, &query, body).await
 }

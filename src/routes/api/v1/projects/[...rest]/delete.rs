@@ -14,5 +14,5 @@ pub async fn handler(
     caller: Extract<ApiCaller>,
     params: super::Params,
 ) -> Response {
-    rest::project_delete(&state, caller.0.0.user(), &params.rest).await
+    rest::project_delete(&state, caller.user(), &params.rest).await
 }

@@ -1,7 +1,6 @@
 "use client";
 
 import * as React from "react";
-import { toast } from "sonner";
 
 import { Snippet } from "@/components/ui/snippet";
 import { projectHref } from "@/lib/project-route";
@@ -34,13 +33,6 @@ export function useProjectAddress(path: string): string | null {
 
 export function cloneCommand(address: string): string {
   return `shl clone ${address}`;
-}
-
-export function copyWithToast(text: string, message: string) {
-  navigator.clipboard.writeText(text).then(
-    () => toast.success(message),
-    () => toast.error("Couldn't copy to the clipboard"),
-  );
 }
 
 export function CloneOptions({ path }: { path: string }) {

@@ -14,5 +14,5 @@ pub async fn handler(
     caller: Extract<ApiCaller>,
     params: super::Params,
 ) -> Response {
-    signing_keys::rest_delete(&state, caller.0.0.user(), &params.id).await
+    signing_keys::rest_delete(&state, caller.user(), &params.id).await
 }

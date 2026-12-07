@@ -16,5 +16,5 @@ pub async fn handler(
     caller: Extract<ApiCaller>,
     body: Body,
 ) -> Response {
-    signing_keys::rest_add(&state, caller.0.0.user(), body).await
+    signing_keys::rest_add(&state, caller.user(), body).await
 }
