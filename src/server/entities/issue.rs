@@ -1,5 +1,3 @@
-//! SeaORM entity for `issues`.
-
 use sea_orm::entity::prelude::*;
 
 use crate::server::enums::IssueState;

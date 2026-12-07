@@ -1,5 +1,3 @@
-//! SeaORM entity for `issue_type_labels` (composite PK).
-
 use sea_orm::entity::prelude::*;
 
 use crate::server::typeid::{IssueTypeId, LabelId};

@@ -111,6 +111,7 @@ ed25519-dalek = { version = "2", default-features = false, features = ["std", "z
 # Verifies the SSH signatures of commits (`gpgsig` headers, sshsig namespace `git`) and parses the
 # public keys users register (`src/server/signing.rs`). No `getrandom`: the server never makes keys.
 ssh-key = { version = "0.6.7", default-features = false, features = ["std", "ed25519", "p256", "p384", "rsa"] }
+strum = { version = "0.28", features = ["derive"] }
 tempfile = "3"
 tar = "0.4"
 thiserror.workspace = true

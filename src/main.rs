@@ -27,8 +27,6 @@ treat::modules!();
 #[cfg(test)]
 mod tests;
 
-/// The state of the server: the projects of its store, the SeaORM database connection, and
-/// `treat-auth` authentication service.
 #[derive(Clone)]
 pub struct AppState {
     pub registry: Arc<Registry>,
@@ -195,7 +193,7 @@ struct ServeArgs {
 }
 
 /// Authentication configuration for `treat-auth` and GitHub OAuth2.
-#[derive(Args, Debug)]
+#[derive(Args)]
 struct AuthArgs {
     /// Public origin of the Shelter web server (used to build OAuth redirect URIs).
     #[arg(long, env = "SHELTER_ORIGIN", default_value = "http://127.0.0.1:7070")]
@@ -219,8 +217,19 @@ struct AuthArgs {
     admin_github_logins: String,
 }
 
+/// Leaves out the master key and the OAuth client secret.
+impl std::fmt::Debug for AuthArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthArgs")
+            .field("origin", &self.origin)
+            .field("github_client_id", &self.github_client_id)
+            .field("admin_github_logins", &self.admin_github_logins)
+            .finish_non_exhaustive()
+    }
+}
+
 fn load_or_create_auth_key(data_dir: &Path, explicit: Option<&str>) -> anyhow::Result<Vec<u8>> {
-    if let Some(hex_key) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(hex_key) = auth::non_blank(explicit) {
         let bytes = hex::decode(hex_key)
             .context("SHELTER_AUTH_KEY must be valid hexadecimal (64 hex chars / 32 bytes)")?;
         anyhow::ensure!(
@@ -287,13 +296,19 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     server::ci::mark_interrupted(&db).await?;
     treat_auth::Auth::<ShelterUsers>::migrate(storage.pool()).await?;
 
-    let auth_key = load_or_create_auth_key(data_dir, args.auth.auth_key.as_deref())?;
-    let auth_config = AuthConfig {
-        origin: args.auth.origin.clone(),
+    let AuthArgs {
+        origin,
         auth_key,
-        github_client_id: args.auth.github_client_id.clone(),
-        github_client_secret: args.auth.github_client_secret.clone(),
-        admin_github_logins: auth::parse_github_logins(&args.auth.admin_github_logins),
+        github_client_id,
+        github_client_secret,
+        admin_github_logins,
+    } = args.auth;
+    let auth_config = AuthConfig {
+        origin,
+        auth_key: load_or_create_auth_key(data_dir, auth_key.as_deref())?,
+        github_client_id,
+        github_client_secret,
+        admin_github_logins: auth::parse_github_logins(&admin_github_logins),
         github_endpoints: GitHubEndpoints::from_env(),
     };
     let (auth_service, auth_runtime) =
@@ -322,7 +337,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     server::ci_automation::spawn(&state);
     server::settings_deletion::spawn_due_janitor(state.clone());
 
-    // Before Treat's release packaging, the local launcher supplies the verified artifact.
+    // `npm run` builds the artifact and exports its path and fingerprint.
     let path = std::env::var("TREAT_TEST_BUN_ARTIFACT")
         .context("TREAT_TEST_BUN_ARTIFACT is not set; start the server through `npm run`")?;
     let fingerprint = std::env::var("TREAT_TEST_BUN_BUILD_FINGERPRINT")
@@ -330,8 +345,8 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         .parse()?;
     // SAFETY: setup copies the trusted checkout's published artifact and its fingerprint.
     let artifact = unsafe { treat::Artifact::load(Path::new(&path), fingerprint) }?;
-    let auth_layer_service = state.auth.clone();
-    let tracker = treat::Tracker::new(auth_layer_service.clone());
+    let auth = state.auth.clone();
+    let tracker = treat::Tracker::new(auth.clone());
     let (router, app) = App::builder(state)
         .artifact(artifact)
         .tracker(&tracker)
@@ -340,7 +355,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         .start()
         .await?;
     let router = router
-        .layer(auth_layer_service.layer(&app))
+        .layer(auth.layer(&app))
         .layer(treat::axum::middleware::from_fn(api::protobuf_errors))
         .layer(treat::axum::middleware::from_fn(deny_framing))
         .layer(TraceLayer::new_for_http());

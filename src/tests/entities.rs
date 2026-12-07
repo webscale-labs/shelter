@@ -171,25 +171,28 @@ fn typeid_spec_vector_and_typed_wrappers() {
     assert_eq!(bare, "01h455vb4pex5vsknk084sn02q");
     assert_eq!(typeid::parse("", &bare), Ok(uuid));
 
-    check_typeid_wrapper!(UserId, typeid::PREFIX_USER);
-    check_typeid_wrapper!(ProjectId, typeid::PREFIX_PROJECT);
-    check_typeid_wrapper!(ProjectCollaboratorId, typeid::PREFIX_PROJECT_COLLABORATOR);
-    check_typeid_wrapper!(WorkItemId, typeid::PREFIX_WORK_ITEM);
-    check_typeid_wrapper!(IssueId, typeid::PREFIX_ISSUE);
-    check_typeid_wrapper!(LabelId, typeid::PREFIX_LABEL);
-    check_typeid_wrapper!(ProposalId, typeid::PREFIX_PROPOSAL);
-    check_typeid_wrapper!(ProposalReviewId, typeid::PREFIX_PROPOSAL_REVIEW);
-    check_typeid_wrapper!(ProposalMergeGroupId, typeid::PREFIX_PROPOSAL_MERGE_GROUP);
-    check_typeid_wrapper!(ProposalRevisionId, typeid::PREFIX_PROPOSAL_REVISION);
-    check_typeid_wrapper!(ProposalEventId, typeid::PREFIX_PROPOSAL_EVENT);
-    check_typeid_wrapper!(ProposalDiffThreadId, typeid::PREFIX_PROPOSAL_DIFF_THREAD);
-    check_typeid_wrapper!(ProposalDiffCommentId, typeid::PREFIX_PROPOSAL_DIFF_COMMENT);
-    check_typeid_wrapper!(ThreadCommentId, typeid::PREFIX_THREAD_COMMENT);
-    check_typeid_wrapper!(
-        ThreadCommentRevisionId,
-        typeid::PREFIX_THREAD_COMMENT_REVISION
-    );
-    check_typeid_wrapper!(IssueTypeId, typeid::PREFIX_ISSUE_TYPE);
+    check_typeid_wrapper!(UserId, "user");
+    check_typeid_wrapper!(ProjectId, "project");
+    check_typeid_wrapper!(ProjectCollaboratorId, "project_collaborator");
+    check_typeid_wrapper!(WorkItemId, "work_item");
+    check_typeid_wrapper!(IssueId, "issue");
+    check_typeid_wrapper!(LabelId, "label");
+    check_typeid_wrapper!(ProposalId, "proposal");
+    check_typeid_wrapper!(ProposalReviewId, "proposal_review");
+    check_typeid_wrapper!(ProposalMergeGroupId, "proposal_merge_group");
+    check_typeid_wrapper!(ProposalRevisionId, "proposal_revision");
+    check_typeid_wrapper!(ProposalEventId, "proposal_event");
+    check_typeid_wrapper!(ProposalDiffThreadId, "proposal_diff_thread");
+    check_typeid_wrapper!(ProposalDiffCommentId, "proposal_diff_comment");
+    check_typeid_wrapper!(ThreadCommentId, "thread_comment");
+    check_typeid_wrapper!(ThreadCommentRevisionId, "thread_comment_revision");
+    check_typeid_wrapper!(IssueTypeId, "issue_type");
+
+    let id = UserId::new();
+    let json = serde_json::to_string(&id).unwrap();
+    assert_eq!(serde_json::from_str::<UserId>(&json).unwrap(), id);
+    assert!(serde_json::from_str::<UserId>("\"user_bad\"").is_err());
+    assert!(serde_json::from_str::<UserId>(&json.replace("user_", "issue_")).is_err());
 
     assert_eq!(
         UserId::parse(&encoded),

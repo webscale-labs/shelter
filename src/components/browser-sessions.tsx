@@ -49,7 +49,7 @@ function BrowserSessionRow({ session }: { readonly session: BrowserSessionSummar
               {session.current && <Badge size="sm" tone="accent">This browser</Badge>}
             </div>
             <div className="text-caption text-muted-foreground">
-              Signed in <Time value={new Date(session.signedIn * 1000).toISOString()} format="dateTime" /> · Last seen <Time value={new Date(session.lastSeen * 1000).toISOString()} format="dateTime" />
+              Signed in <Time value={session.signedIn} format="dateTime" /> · Last seen <Time value={session.lastSeen} format="dateTime" />
             </div>
           </div>
           <Button

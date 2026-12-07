@@ -17,15 +17,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
-use sea_orm::sea_query::{Expr, ExprTrait as _, Func};
-use sea_orm::{DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::DatabaseConnection;
 use sha2::Digest as _;
 use treat::extract::Extract;
 use treat::{FailureStatus, RequestContext};
 use treat_auth::{ApiToken, ApiTokenKey, AuthStore as _, IssuedApiToken, NewApiToken, SqlStore};
 
 use crate::AppState;
-use crate::server::auth::{ShelterUsers, SignedIn, normalize_github_login};
+use crate::server::auth::{ShelterUsers, SignedIn};
 use crate::server::db;
 use crate::server::device::{CLIENT_NAME, SCOPE};
 use crate::server::entities::user;
@@ -35,7 +34,6 @@ use crate::server::storage::Storage;
 /// [`ApiTokens::create`](treat_auth::ApiTokens::create), which the RPC uses.
 const CLI_TOKEN_LIFETIME: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
-/// Longest token name, in characters.
 const MAX_NAME_CHARS: usize = 100;
 
 /// One live API token, without the token itself.
@@ -85,12 +83,7 @@ pub async fn api_tokens(
     state: &AppState,
     signed_in: Extract<SignedIn>,
 ) -> treat::Result<Vec<ApiTokenSummary>> {
-    let tokens = state.auth.api_tokens().list(signed_in.0.0.user()).await?;
-    Ok(tokens
-        .iter()
-        .filter(|token| !is_cli_session(token))
-        .map(ApiTokenSummary::from)
-        .collect())
+    Ok(listed_tokens(state, &signed_in.0).await?.0)
 }
 
 /// Live device sign-ins created by `shl auth login`, the newest first.
@@ -99,18 +92,26 @@ pub async fn cli_sessions(
     state: &AppState,
     signed_in: Extract<SignedIn>,
 ) -> treat::Result<Vec<ApiTokenSummary>> {
-    let tokens = state.auth.api_tokens().list(signed_in.0.0.user()).await?;
-    Ok(tokens
-        .iter()
-        .rev()
-        .filter(|token| is_cli_session(token))
-        .map(ApiTokenSummary::from)
-        .collect())
+    let mut sessions = listed_tokens(state, &signed_in.0).await?.1;
+    sessions.reverse();
+    Ok(sessions)
 }
 
-fn is_cli_session(token: &ApiToken) -> bool {
-    // Device login grants `api`; manually issued tokens have no scopes even if named Shelter CLI.
-    token.name == CLIENT_NAME && token.scopes == [SCOPE]
+/// The signed-in user's live tokens, the oldest first: manually issued ones, then device
+/// sign-ins.
+async fn listed_tokens(
+    state: &AppState,
+    signed_in: &SignedIn,
+) -> treat::Result<(Vec<ApiTokenSummary>, Vec<ApiTokenSummary>)> {
+    let tokens = state.auth.api_tokens().list(signed_in.0.user()).await?;
+    let (sessions, manual): (Vec<_>, Vec<_>) = tokens.iter().partition(|token| {
+        // Device login grants `api`; manually issued tokens have no scopes even if named Shelter CLI.
+        token.name == CLIENT_NAME && token.scopes == [SCOPE]
+    });
+    let summaries = |tokens: Vec<&ApiToken>| -> Vec<ApiTokenSummary> {
+        tokens.into_iter().map(ApiTokenSummary::from).collect()
+    };
+    Ok((summaries(manual), summaries(sessions)))
 }
 
 /// Creates an API token named `name` for the signed-in user. Its token is in this answer only.
@@ -160,27 +161,31 @@ pub enum TokenCommand {
     /// Creates an API token for a user who has signed in before, and prints it once. It lives
     /// 90 days.
     Create {
-        /// The user's GitHub login (Shelter username), case-insensitive.
-        #[arg(long)]
-        user: String,
+        #[command(flatten)]
+        user: UserArg,
         /// A name to tell the token apart, such as the machine it is for.
         #[arg(long, default_value = "shl")]
         name: String,
     },
     /// Lists a user's live API tokens: key, name, creation, and end.
     List {
-        /// The user's GitHub login (Shelter username), case-insensitive.
-        #[arg(long)]
-        user: String,
+        #[command(flatten)]
+        user: UserArg,
     },
     /// Revokes a user's API token by the key that `token list` prints.
     Revoke {
-        /// The user's GitHub login (Shelter username), case-insensitive.
-        #[arg(long)]
-        user: String,
+        #[command(flatten)]
+        user: UserArg,
         /// The token's key: 64 hex digits.
         key: String,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct UserArg {
+    /// The user's GitHub login (Shelter username), case-insensitive.
+    #[arg(long = "user")]
+    login: String,
 }
 
 /// Runs `shelter-server token …` on the database of `storage`.
@@ -191,7 +196,7 @@ pub async fn run(storage: Arc<Storage>, args: TokenArgs) -> anyhow::Result<()> {
     let store = SqlStore::new(storage.pool().clone());
     match args.command {
         TokenCommand::Create { user, name } => {
-            let user = find_user(&db, &user).await?;
+            let user = find_user(&db, &user.login).await?;
             let name = token_name(&name).map_err(anyhow::Error::msg)?;
             let issued = issue(&store, &user, name, now()).await?;
             let summary = ApiTokenSummary::from(&issued.api_token);
@@ -202,7 +207,7 @@ pub async fn run(storage: Arc<Storage>, args: TokenArgs) -> anyhow::Result<()> {
             println!("{}", issued.token);
         }
         TokenCommand::List { user } => {
-            let user = find_user(&db, &user).await?;
+            let user = find_user(&db, &user.login).await?;
             let tokens = store
                 .api_tokens(user.id.as_ref(), now())
                 .await
@@ -219,7 +224,7 @@ pub async fn run(storage: Arc<Storage>, args: TokenArgs) -> anyhow::Result<()> {
             }
         }
         TokenCommand::Revoke { user, key } => {
-            let user = find_user(&db, &user).await?;
+            let user = find_user(&db, &user.login).await?;
             let key = parse_key(&key).map_err(anyhow::Error::msg)?;
             let removed = store
                 .remove_api_token(user.id.as_ref(), &key)
@@ -254,9 +259,9 @@ pub async fn issue(
             )
         })?;
     let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes).map_err(|err| anyhow::anyhow!("random token failed: {err}"))?;
+    getrandom::fill(&mut bytes).context("random token failed")?;
     let token = hex::encode(bytes);
-    let key = ApiTokenKey(sha2::Sha256::digest(token.as_bytes()).into());
+    let key = token_key(&token);
     let expires = now.saturating_add(CLI_TOKEN_LIFETIME.as_secs());
     let added = store
         .add_api_token(NewApiToken {
@@ -290,19 +295,15 @@ pub async fn issue(
     })
 }
 
-/// The user whose username is `login`, compared case-insensitively, with an optional `@`.
-/// Usernames are unique only case-sensitively (after GitHub renames, `Alice` and `alice` can
-/// both exist), so a login that matches several users fails instead of picking one.
-pub async fn find_user(db: &DatabaseConnection, login: &str) -> anyhow::Result<user::Model> {
-    let login = normalize_github_login(login);
-    let mut users = user::Entity::find()
-        .filter(Expr::expr(Func::lower(Expr::col(user::Column::Username))).eq(login.as_str()))
-        .all(db)
-        .await?;
-    match users.len() {
-        0 => anyhow::bail!("no user {login}"),
-        1 => Ok(users.remove(0)),
-        _ => {
+/// The user whose username is `login`, compared case-insensitively, with an optional `@`. A
+/// login that matches several users fails instead of picking one.
+pub(crate) async fn find_user(db: &DatabaseConnection, login: &str) -> anyhow::Result<user::Model> {
+    let login = login.trim().trim_start_matches('@');
+    let users = user::Entity::find_by_username_ci(login).all(db).await?;
+    match <[_; 1]>::try_from(users) {
+        Ok([user]) => Ok(user),
+        Err(users) if users.is_empty() => anyhow::bail!("no user {login}"),
+        Err(users) => {
             let names: Vec<&str> = users.iter().map(|user| user.username.as_str()).collect();
             anyhow::bail!(
                 "{login} matches several users ({}); rename one of them first",
@@ -312,7 +313,6 @@ pub async fn find_user(db: &DatabaseConnection, login: &str) -> anyhow::Result<u
     }
 }
 
-/// The trimmed token name `name`: not empty, at most [`MAX_NAME_CHARS`] characters.
 fn token_name(name: &str) -> Result<&str, String> {
     let name = name.trim();
     if name.is_empty() {
@@ -326,22 +326,26 @@ fn token_name(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
-/// The key `key` of an API token: 64 hex digits.
 fn parse_key(key: &str) -> Result<ApiTokenKey, String> {
     key.trim()
         .parse()
         .map_err(|_| format!("invalid API token key {key:?}: expected 64 hex digits"))
 }
 
-/// The current time in seconds since the Unix epoch.
-fn now() -> u64 {
+/// The key the auth store files the API token `token` under: its SHA-256 hash.
+pub(crate) fn token_key(token: &str) -> ApiTokenKey {
+    ApiTokenKey(sha2::Sha256::digest(token.as_bytes()).into())
+}
+
+/// Seconds since the Unix epoch, as the auth store counts time.
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// The time `seconds` after the Unix epoch.
-fn from_seconds(seconds: u64) -> DateTime<Utc> {
+/// The time of an auth store timestamp; one past chrono's range saturates to its maximum.
+pub(crate) fn from_seconds(seconds: u64) -> DateTime<Utc> {
     i64::try_from(seconds)
         .ok()
         .and_then(|seconds| DateTime::from_timestamp(seconds, 0))

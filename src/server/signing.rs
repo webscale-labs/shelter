@@ -22,9 +22,8 @@ use ssh_key::{HashAlg, PublicKey, SshSig};
 use crate::server::typeid::{SigningKeyId, UserId};
 
 /// The sshsig namespace of Git (and jj) commit signatures.
-pub const GIT_NAMESPACE: &str = "git";
+const GIT_NAMESPACE: &str = "git";
 
-/// The armor that starts an SSH signature.
 const SSH_ARMOR: &str = "-----BEGIN SSH SIGNATURE-----";
 
 /// What the signature of a commit proves.
@@ -35,34 +34,30 @@ pub enum CommitSignature {
     /// The commit has a signature that does not verify: not SSH, malformed, of another
     /// namespace, not over this commit, or made by a key no active user registered.
     Unverified,
-    /// A valid signature by the registered key `key_id` of the user `user_id` (`username`).
-    Verified {
-        key_id: SigningKeyId,
-        user_id: UserId,
-        username: String,
-    },
+    /// A valid signature by a registered key.
+    Verified(Signer),
 }
 
 impl CommitSignature {
     pub fn is_verified(&self) -> bool {
-        matches!(self, Self::Verified { .. })
+        matches!(self, Self::Verified(_))
     }
 
     /// The username of the signer of a verified signature.
     pub fn signer(&self) -> Option<&str> {
         match self {
-            Self::Verified { username, .. } => Some(username),
+            Self::Verified(signer) => Some(&signer.username),
             Self::Unsigned | Self::Unverified => None,
         }
     }
 }
 
-/// A registered key's owner.
-#[derive(Clone, Debug)]
-struct Signer {
-    key_id: SigningKeyId,
-    user_id: UserId,
-    username: String,
+/// A registered key and its owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signer {
+    pub key_id: SigningKeyId,
+    pub user_id: UserId,
+    pub username: String,
 }
 
 /// The signing keys of active (not banned) users, by SHA-256 fingerprint (`SHA256:...`).
@@ -112,34 +107,30 @@ impl KeyRing {
     /// without that header), as [`shelter_proto::git::commit_signature`] splits a commit and
     /// jj's `SecureSig` holds them.
     pub fn verify(&self, data: &[u8], sig: &[u8]) -> CommitSignature {
-        let Ok(text) = std::str::from_utf8(sig) else {
-            return CommitSignature::Unverified;
-        };
-        let text = text.trim();
+        self.signer(data, sig)
+            .map_or(CommitSignature::Unverified, |signer| {
+                CommitSignature::Verified(signer.clone())
+            })
+    }
+
+    fn signer(&self, data: &[u8], sig: &[u8]) -> Option<&Signer> {
+        let text = std::str::from_utf8(sig).ok()?.trim();
         if !text.starts_with(SSH_ARMOR) {
-            return CommitSignature::Unverified;
+            return None;
         }
-        let Ok(signature) = SshSig::from_pem(text) else {
-            return CommitSignature::Unverified;
-        };
+        let signature = SshSig::from_pem(text).ok()?;
         if signature.namespace() != GIT_NAMESPACE {
-            return CommitSignature::Unverified;
+            return None;
         }
         let key = signature.public_key();
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         // Unknown keys need no cryptography.
-        let Some(signer) = self.keys.get(&fingerprint) else {
-            return CommitSignature::Unverified;
-        };
-        let public = PublicKey::new(key.clone(), "");
-        if public.verify(GIT_NAMESPACE, data, &signature).is_err() {
-            return CommitSignature::Unverified;
-        }
-        CommitSignature::Verified {
-            key_id: signer.key_id.clone(),
-            user_id: signer.user_id.clone(),
-            username: signer.username.clone(),
-        }
+        let signer = self
+            .keys
+            .get(&key.fingerprint(HashAlg::Sha256).to_string())?;
+        PublicKey::new(key.clone(), "")
+            .verify(GIT_NAMESPACE, data, &signature)
+            .ok()?;
+        Some(signer)
     }
 
     /// Verifies the signature of the raw Git commit object `payload` (as
@@ -159,10 +150,5 @@ impl KeyRing {
             None => CommitSignature::Unsigned,
             Some(sig) => self.verify(&sig.data, &sig.sig),
         }
-    }
-
-    /// Whether no active user registered a key.
-    pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
     }
 }

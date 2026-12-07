@@ -1,7 +1,9 @@
 //! Contributor profiles, visible to signed-in users. Account email and key details stay private.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
-use sea_orm::sea_query::{Expr, ExprTrait, Func};
+use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::{Set, Unchanged},
@@ -19,6 +21,13 @@ use crate::server::entities::{
     user, work_item,
 };
 use crate::server::enums::{ProjectRole, ProposalEventKind, ProposalReviewState, ProposalState};
+use crate::server::typeid::{ProjectId, UserId};
+
+/// Most activity entries beside a profile's projects.
+const PROJECTS_ACTIVITY: u64 = 3;
+
+/// Most activity entries of a profile's activity section.
+const ACTIVITY: u64 = 30;
 
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,11 +171,7 @@ pub async fn user_profile(
     let person = match exact {
         Some(person) => person,
         None => {
-            let matches = user::Entity::find()
-                .filter(
-                    Expr::expr(Func::lower(Expr::col(user::Column::Username)))
-                        .eq(username.to_ascii_lowercase()),
-                )
+            let matches = user::Entity::find_by_username_ci(&username)
                 .limit(2)
                 .all(db)
                 .await?;
@@ -222,11 +227,11 @@ pub async fn user_profile(
             .column(work_item::Column::ProjectId)
             .column_as(proposal::Column::Id.count(), "total")
             .group_by(work_item::Column::ProjectId)
-            .into_tuple::<(crate::server::typeid::ProjectId, i64)>()
+            .into_tuple::<(ProjectId, i64)>()
             .all(db)
             .await?
             .into_iter()
-            .collect::<std::collections::HashMap<_, _>>();
+            .collect::<HashMap<_, _>>();
         projects = maintained
             .into_iter()
             .map(|row| ProfileProject {
@@ -255,16 +260,12 @@ pub async fn user_profile(
     let activity = if section == ProfileSection::Proposals {
         Vec::new()
     } else {
-        recent_activity(
-            state,
-            id,
-            if section == ProfileSection::Projects {
-                3
-            } else {
-                30
-            },
-        )
-        .await?
+        let limit = if section == ProfileSection::Projects {
+            PROJECTS_ACTIVITY
+        } else {
+            ACTIVITY
+        };
+        recent_activity(state, id, limit).await?
     };
     Ok(Some(Profile {
         username: person.username,
@@ -284,7 +285,7 @@ pub async fn user_profile(
 
 async fn recent_activity(
     state: &AppState,
-    user_id: &crate::server::typeid::UserId,
+    user_id: &UserId,
     limit: u64,
 ) -> Result<Vec<ProfileActivity>, DbErr> {
     use ProfileActivityKind::*;
@@ -347,20 +348,28 @@ async fn recent_activity(
     ]
     .into_iter()
     .flat_map(|(kind, rows)| {
-        rows.into_iter()
-            .map(move |(id, path, number, title, at)| ProfileActivity {
-                id,
-                kind,
-                path,
-                number,
-                title,
-                at,
-            })
+        rows.into_iter().map(move |row| ProfileActivity {
+            id: row.id,
+            kind,
+            path: row.path,
+            number: row.number,
+            title: row.title,
+            at: row.at,
+        })
     })
     .collect();
     activity.sort_unstable_by(|a, b| b.at.cmp(&a.at).then_with(|| b.id.cmp(&a.id)));
-    activity.truncate(limit as usize);
+    activity.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
     Ok(activity)
+}
+
+#[derive(FromQueryResult)]
+struct ActivityRow {
+    id: String,
+    path: String,
+    number: i32,
+    title: String,
+    at: DateTime<Utc>,
 }
 
 fn activity_rows<E: EntityTrait>(
@@ -369,17 +378,17 @@ fn activity_rows<E: EntityTrait>(
     title: impl ColumnTrait,
     at: E::Column,
     limit: u64,
-) -> sea_orm::Selector<sea_orm::SelectGetableTuple<(String, String, i32, String, DateTime<Utc>)>> {
+) -> sea_orm::Selector<sea_orm::SelectModel<ActivityRow>> {
     query
         .join(JoinType::InnerJoin, work_item::Relation::Project.def())
         .select_only()
-        .column(id)
-        .column(project::Column::Path)
-        .column(work_item::Column::ScopedId)
-        .column(title)
-        .column(at)
+        .column_as(id, "id")
+        .column_as(project::Column::Path, "path")
+        .column_as(work_item::Column::ScopedId, "number")
+        .column_as(title, "title")
+        .column_as(at, "at")
         .order_by_desc(at)
         .order_by_desc(id)
         .limit(limit)
-        .into_tuple()
+        .into_model()
 }

@@ -1,5 +1,5 @@
-//! SeaORM entity for `proposal_diff_threads`: an inline diff comment thread anchored to the change
-//! that last touched the line, so the thread follows rewrites of that change.
+//! An inline diff comment thread anchored to the change that last touched the line, so the
+//! thread follows rewrites of that change.
 //!
 //! `db::sync_schema` adds the composite index `(proposal_id, change_id)`.
 

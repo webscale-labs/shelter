@@ -9,6 +9,7 @@ use treat::FailureStatus;
 use treat::IntoError as _;
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
+use treat::schema::issue as field_issue;
 
 use crate::AppState;
 use crate::server::auth::SignedIn;
@@ -16,9 +17,9 @@ use crate::server::entities::{label, project, user};
 use crate::server::enums::ProjectRole;
 use crate::server::error::ApiError;
 use crate::server::projects::{self, can_maintain};
-use crate::server::settings_deletion::{change_deletion, deletion_due};
-use crate::server::settings_issue_types::{self, SettingsIssueType};
-use crate::server::storage::{ProjectId, ProjectPath};
+use crate::server::settings_deletion::{self, cancel_deletion, deletion_due, schedule_deletion};
+use crate::server::settings_issue_types::{self, IssueFieldInput, SettingsIssueType};
+use crate::server::storage::ProjectPath;
 
 #[treat::schema]
 pub struct GeneralSettings {
@@ -50,8 +51,11 @@ pub struct DangerSettings {
     pub delete_at: Option<DateTime<Utc>>,
 }
 
-fn bad(message: &str) -> treat::Error {
-    treat::Error::public(message.to_owned()).with_status(FailureStatus::BAD_REQUEST)
+/// The storage path of the stored row `project`, whose path was valid when it was written.
+fn storage_path(project: &project::Model) -> treat::Result<ProjectPath> {
+    ProjectPath::parse(&project.path).ok_or_else(|| {
+        treat::Error::internal(format!("project row with invalid path {:?}", project.path))
+    })
 }
 
 async fn authorized_project(
@@ -104,9 +108,7 @@ pub async fn general_settings(
         return Ok(None);
     };
     let can_edit_trunk = projects::project_admin(&state.db, &project.id, viewer).await?;
-    let project_path =
-        ProjectPath::parse(&project.path).ok_or_else(|| bad("Invalid project path"))?;
-    let refs = crate::server::reads::refs(state, &project_path)
+    let refs = crate::server::reads::refs(state, &storage_path(&project)?)
         .await
         .map_err(ApiError::into_error)?;
     let mut bookmarks: Vec<String> = refs
@@ -137,9 +139,12 @@ pub async fn general_settings(
 pub struct SaveProjectSettings {
     pub path: String,
     pub project_id: String,
+    #[check(max_bytes(2048))]
     pub description: String,
+    #[check(min_length(1))]
     pub default_bookmark: String,
-    pub role: String,
+    pub role: ProjectRole,
+    #[check(min(1), max(10))]
     pub approvals: i32,
     pub require_approvals: bool,
     pub checks: bool,
@@ -157,8 +162,7 @@ pub async fn save_project_settings(
     let form = form.into_inner();
     let viewer = viewer.0.0.user();
     let project = writable_project(state, viewer, &form.path, &form.project_id).await?;
-    apply_settings(state, viewer, project, form).await?;
-    Ok(())
+    apply_settings(state, viewer, project, form).await
 }
 
 /// Saves `form` over `project`. A maintainer may save the description; changing the trunk
@@ -168,73 +172,75 @@ async fn apply_settings(
     viewer: &user::Model,
     project: project::Model,
     form: SaveProjectSettings,
-) -> treat::Result<()> {
-    let role = ProjectRole::parse(&form.role).ok_or_else(|| bad("Choose a project role"))?;
-    if !(1..=10).contains(&form.approvals) {
-        return Err(bad("Choose between 1 and 10 approvals"));
-    }
+) -> ActionResult<()> {
     let approvals = if form.require_approvals {
         form.approvals
     } else {
         0
     };
     let trunk_changed = form.default_bookmark != project.default_bookmark
-        || role != project.trunk_merge_role
+        || form.role != project.trunk_merge_role
         || approvals != project.trunk_merge_approvals_required
         || form.checks != project.trunk_merge_checks_pass
         || form.signed != project.trunk_merge_changes_signed
         || form.no_conflicts != project.trunk_merge_no_conflicts
         || form.admin_push != project.trunk_moved_by_admin_push;
-    if trunk_changed && !projects::project_admin(&state.db, &project.id, viewer).await? {
+    if trunk_changed
+        && !projects::project_admin(&state.db, &project.id, viewer)
+            .await
+            .map_err(treat::Error::from)?
+    {
         return Err(treat::Error::public(
             "Only project admins can change trunk rules and the trunk bookmark",
         )
-        .with_status(FailureStatus::FORBIDDEN));
+        .with_status(FailureStatus::FORBIDDEN)
+        .into());
     }
-    if form.description.len() > 2048 || form.default_bookmark.is_empty() {
-        return Err(bad(
-            "Enter a trunk bookmark and a description of at most 2048 bytes",
-        ));
-    }
-    let path = ProjectPath::parse(&project.path).ok_or_else(|| bad("Invalid project path"))?;
+    let path = storage_path(&project)?;
     if form.default_bookmark != project.default_bookmark {
-        let refs = crate::server::reads::refs(state, &path)
-            .await
-            .map_err(ApiError::into_error)?;
+        let refs = crate::server::reads::refs(state, &path).await?;
         if !refs
             .bookmarks
             .iter()
             .any(|r| r.name == form.default_bookmark && !r.conflicted)
         {
-            return Err(bad("Choose an existing, unconflicted bookmark"));
+            return Err(field_issue(
+                "unknown_bookmark",
+                "Choose an existing, unconflicted bookmark",
+            )
+            .at(treat::field!(SaveProjectSettings.default_bookmark))
+            .into());
         }
     }
     // An unchanged bookmark stays out of the update, so it cannot undo a concurrent change.
     let default_bookmark =
         (form.default_bookmark != project.default_bookmark).then_some(form.default_bookmark);
-    state.registry.update(
-        &path,
-        Ok(Some(ProjectId::new(*project.id.uuid().as_bytes()))),
-        pb::UpdateProjectRequest {
-            description: Some(form.description.trim().to_owned()),
-            default_bookmark,
-            ..Default::default()
-        },
-        async |info: &pb::ProjectInfo, at| {
-            if let Some(row) = projects::from_info(info, at)
-                && let Err(error) = projects::edit(state, row).await
-            {
-                tracing::warn!(project = %path, "the projects table missed a settings edit: {error}");
-            }
-        },
-    ).await.map_err(ApiError::into_error)?;
+    state
+        .registry
+        .update(
+            &path,
+            Ok(Some(settings_deletion::storage_id(&project))),
+            pb::UpdateProjectRequest {
+                description: Some(form.description.trim().to_owned()),
+                default_bookmark,
+                ..Default::default()
+            },
+            async |info: &pb::ProjectInfo, at| {
+                if let Some(row) = projects::from_info(info, at)
+                    && let Err(error) = projects::edit(state, row).await
+                {
+                    tracing::warn!(project = %path, "the projects table missed a settings edit: {error}");
+                }
+            },
+        )
+        .await?;
     if !trunk_changed {
         return Ok(());
     }
     // The registry owns the description and bookmark; update only the policy columns here.
     project::ActiveModel {
         id: Set(project.id),
-        trunk_merge_role: Set(role),
+        trunk_merge_role: Set(form.role),
         trunk_merge_approvals_required: Set(approvals),
         trunk_merge_checks_pass: Set(form.checks),
         trunk_merge_changes_signed: Set(form.signed),
@@ -243,7 +249,8 @@ async fn apply_settings(
         ..Default::default()
     }
     .update(&state.db)
-    .await?;
+    .await
+    .map_err(treat::Error::from)?;
     Ok(())
 }
 
@@ -279,8 +286,10 @@ pub struct SaveProjectIssueType {
     pub description: String,
     pub form_title: String,
     pub form_intro: String,
-    pub fields_json: String,
-    pub labels_json: String,
+    #[check(max_items(50))]
+    pub fields: Vec<IssueFieldInput>,
+    #[check(max_items(20))]
+    pub labels: Vec<String>,
 }
 
 #[treat::rpc(browser)]
@@ -291,18 +300,7 @@ pub async fn save_project_issue_type(
 ) -> ActionResult<()> {
     let form = form.into_inner();
     let project = writable_project(state, viewer.0.0.user(), &form.path, &form.project_id).await?;
-    settings_issue_types::save_issue_type(
-        state,
-        &project,
-        &form.key,
-        &form.name,
-        &form.description,
-        &form.form_title,
-        &form.form_intro,
-        &form.fields_json,
-        &form.labels_json,
-    )
-    .await?;
+    settings_issue_types::save_issue_type(state, &project, &form).await?;
     Err(treat::redirect_local(format!("/{}/settings#issue-types", project.path)).into())
 }
 
@@ -339,15 +337,25 @@ pub async fn change_project_deletion(
 ) -> ActionResult<()> {
     let form = form.into_inner();
     let project = writable_project(state, viewer.0.0.user(), &form.path, &form.project_id).await?;
-    if !form.cancel && form.confirmation != project.path {
-        return Err(bad("Type the full project path to confirm deletion").into());
+    if form.cancel {
+        cancel_deletion(state, &project).await?;
+    } else if form.confirmation != project.path {
+        return Err(field_issue(
+            "confirmation_mismatch",
+            "Type the full project path to confirm deletion",
+        )
+        .at(treat::field!(ProjectDeletionForm.confirmation))
+        .into());
+    } else {
+        schedule_deletion(state, &project).await?;
     }
-    change_deletion(state, &project, form.cancel).await?;
     Err(treat::redirect_local(format!("/{}/settings#danger-zone", project.path)).into())
 }
 
 #[cfg(test)]
 mod tests {
+    use treat::form::ActionError;
+
     use super::*;
     use crate::server::project::Limits;
     use crate::server::typeid::UserId;
@@ -422,7 +430,7 @@ mod tests {
                 project_id,
                 description: "Updated description".into(),
                 default_bookmark: "main".into(),
-                role: "maintainer".into(),
+                role: ProjectRole::Maintainer,
                 approvals: 3,
                 require_approvals: true,
                 checks: false,
@@ -452,7 +460,7 @@ mod tests {
                 project_id,
                 description: "Updated description".into(),
                 default_bookmark: "main".into(),
-                role: "admin".into(),
+                role: ProjectRole::Admin,
                 approvals: 3,
                 require_approvals: false,
                 checks: true,
@@ -528,7 +536,7 @@ mod tests {
             project_id: row.id.to_string(),
             description: description.into(),
             default_bookmark: row.default_bookmark.clone(),
-            role: row.trunk_merge_role.as_str().into(),
+            role: row.trunk_merge_role,
             approvals: row.trunk_merge_approvals_required.clamp(1, 10),
             require_approvals: row.trunk_merge_approvals_required > 0,
             checks: row.trunk_merge_checks_pass,
@@ -545,9 +553,12 @@ mod tests {
 
         let mut changed = stored(&row, "Signed");
         changed.signed = !row.trunk_merge_changes_signed;
-        let error = apply_settings(&state, maintainer, row.clone(), changed)
+        let ActionError::Error(error) = apply_settings(&state, maintainer, row.clone(), changed)
             .await
-            .unwrap_err();
+            .unwrap_err()
+        else {
+            panic!("expected an error");
+        };
         assert_eq!(error.status(), treat::axum::http::StatusCode::FORBIDDEN);
         let description = row.description.clone();
         let row = reload().await;

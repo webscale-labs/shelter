@@ -1,5 +1,3 @@
-//! SeaORM entity for `signing_keys`.
-//!
 //! The SSH public keys a user signs commits with (jj's `ssh` signing backend, Git's `gpgsig`
 //! SSH signatures). A commit whose signature verifies with one of them counts as signed by that
 //! user ([`crate::server::signing`]). A key belongs to one user: its SHA-256 `fingerprint` is

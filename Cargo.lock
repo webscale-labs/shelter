@@ -6423,6 +6423,7 @@ dependencies = [
  "sha2 0.11.1",
  "shelter-proto",
  "ssh-key",
+ "strum",
  "tar",
  "tempfile",
  "thiserror 2.0.21",

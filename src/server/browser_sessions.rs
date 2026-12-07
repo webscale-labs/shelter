@@ -1,5 +1,6 @@
 //! Browser sessions are separate from the CLI's device tokens.
 
+use chrono::{DateTime, Utc};
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
 use treat::{FailureStatus, RequestContext, ResponseHeaders};
@@ -7,6 +8,7 @@ use treat_auth::SessionKey;
 
 use crate::AppState;
 use crate::server::auth::SignedIn;
+use crate::server::tokens::from_seconds;
 
 #[treat::schema]
 pub struct BrowserSessionSummary {
@@ -14,8 +16,8 @@ pub struct BrowserSessionSummary {
     pub key: String,
     pub current: bool,
     pub user_agent: Option<String>,
-    pub signed_in: u64,
-    pub last_seen: u64,
+    pub signed_in: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
 }
 
 #[treat::rpc]
@@ -33,8 +35,8 @@ pub async fn browser_sessions(
             key: session.key.to_string(),
             current: session.is_current(viewer),
             user_agent: session.user_agent,
-            signed_in: session.signed_in,
-            last_seen: session.last_use,
+            signed_in: from_seconds(session.signed_in),
+            last_seen: from_seconds(session.last_use),
         })
         .collect();
     sessions.sort_by_key(|session| {
@@ -45,7 +47,6 @@ pub async fn browser_sessions(
 
 #[treat::schema]
 pub struct BrowserSessionForm {
-    #[check(min_length(64), max_length(64))]
     pub session_key: String,
 }
 

@@ -1,5 +1,5 @@
-//! SeaORM entity for `proposal_events`: the activity timeline entries (cut changes, group updates,
-//! state changes) interleaved with the proposal's `thread_comments`.
+//! The activity timeline entries (cut changes, group updates, state changes) interleaved with
+//! the proposal's `thread_comments`.
 
 use sea_orm::entity::prelude::*;
 

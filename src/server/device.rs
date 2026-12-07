@@ -17,18 +17,16 @@ use treat_auth::{DeviceClient, PendingDevice};
 
 use crate::AppState;
 use crate::server::auth::SignedIn;
+use crate::server::tokens::from_seconds;
 
-/// The client ID of the Shelter CLI.
 pub const CLIENT_ID: &str = "shl";
 /// The display name of the Shelter CLI: the verification page shows it, and the API token of an
 /// approval takes it as its name.
 pub const CLIENT_NAME: &str = "Shelter CLI";
 /// The one scope of the CLI. Tokens are not limited by scope: it only names the access.
 pub const SCOPE: &str = "api";
-/// The local path of the verification page.
 pub const VERIFICATION_PATH: &str = "/device";
 
-/// The device client of the Shelter CLI, which `build_auth` registers.
 pub fn client() -> DeviceClient {
     DeviceClient::new(CLIENT_ID, CLIENT_NAME, [SCOPE])
 }
@@ -50,10 +48,7 @@ impl From<PendingDevice> for PendingDeviceView {
             client_name: pending.client_name,
             scopes: pending.scopes,
             user_code: pending.user_code,
-            expires_at: i64::try_from(pending.expires)
-                .ok()
-                .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
-                .unwrap_or_default(),
+            expires_at: from_seconds(pending.expires),
         }
     }
 }

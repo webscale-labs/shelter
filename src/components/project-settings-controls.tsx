@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import { changeProjectDeletion, saveProjectSettings, type DangerSettings, type GeneralSettings } from "$/settings";
+import { FieldIssues } from "@/components/field-issues";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -62,6 +63,7 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
         <label className="flex flex-col gap-1.5 text-caption font-semibold" htmlFor={description.id}>
           Description
           <Input {...description.input({ maxLength: 2048 })} className="font-normal" />
+          <FieldIssues field={description} />
         </label>
         <div className="flex flex-col gap-1.5 sm:w-1/2">
           <label className="text-caption font-semibold" htmlFor={`${bookmark.id}-trigger`}>Trunk bookmark</label>
@@ -73,6 +75,7 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
               {settings.bookmarks.map((name) => <SelectItem key={name} value={name} className="font-mono">{name}</SelectItem>)}
             </SelectContent>
           </Select>
+          <FieldIssues field={bookmark} />
         </div>
       </SettingsSection>
       <SettingsSection id="trunk-rules" title="Trunk rules" description={<>
@@ -108,6 +111,7 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
           </Select>
           <span>maintainer approval on the latest revision</span>
         </div>
+        <FieldIssues field={approvals} />
         {([
           [checks, "Require all checks to pass"],
           [signed, "Require every change to be signed"],
@@ -175,6 +179,7 @@ export function DangerSettingsSection({ path, settings }: { path: string; settin
               <label htmlFor={confirmation.id} className="flex flex-col gap-1.5 text-caption">
                 <span>Type <code className="font-mono">{path}</code> to confirm.</span>
                 <Input {...confirmation.input({ autoComplete: "off", spellCheck: false })} />
+                <FieldIssues field={confirmation} />
               </label>
               <FormErrors form={form} />
               <AlertDialogFooter>

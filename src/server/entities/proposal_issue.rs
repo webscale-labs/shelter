@@ -1,5 +1,3 @@
-//! SeaORM entity for `proposal_issues` (composite PK).
-
 use sea_orm::entity::prelude::*;
 
 use crate::server::typeid::{IssueId, ProposalId};

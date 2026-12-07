@@ -1,5 +1,3 @@
-//! SeaORM entity for `server_invites`.
-//!
 //! Server admins invite contributors by GitHub username (`github_login`, stored lowercased).
 //! When an invited user signs in via GitHub OAuth for the first time, the identity gate admits
 //! them and the callback marks their invite as accepted.

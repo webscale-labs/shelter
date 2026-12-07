@@ -1,5 +1,5 @@
-//! SeaORM entity for `proposal_review_commits` (composite PK): the exact `(change_id, commit_id)`
-//! snapshot a review covered. Both IDs are lower-case hex (change IDs in jj's reverse hex).
+//! The exact `(change_id, commit_id)` snapshot a review covered. Both IDs are lower-case hex
+//! (change IDs in jj's reverse hex).
 
 use sea_orm::entity::prelude::*;
 

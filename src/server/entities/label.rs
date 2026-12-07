@@ -1,5 +1,3 @@
-//! SeaORM entity for `labels`.
-
 use sea_orm::entity::prelude::*;
 
 use crate::server::typeid::{LabelId, ProjectId};

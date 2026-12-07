@@ -254,8 +254,9 @@ impl Store {
         };
         rows.into_iter()
             .map(|(kind, number, title)| {
-                let kind = WorkItemKind::parse(&kind)
-                    .ok_or_else(|| anyhow::anyhow!("Unexpected work item kind: {kind}"))?;
+                let kind: WorkItemKind = kind
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("Unexpected work item kind: {kind}"))?;
                 Ok(PaletteMatch {
                     kind,
                     number,

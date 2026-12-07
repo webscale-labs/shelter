@@ -1,5 +1,3 @@
-//! SeaORM entity for `project_collaborators`.
-
 use sea_orm::entity::prelude::*;
 
 use crate::server::enums::ProjectRole;

@@ -1,5 +1,3 @@
-//! SeaORM entity for `issue_upvotes` (composite PK).
-
 use sea_orm::entity::prelude::*;
 
 use crate::server::typeid::{IssueId, UserId};

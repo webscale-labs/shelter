@@ -1,5 +1,3 @@
-//! SeaORM entity for `proposal_merge_groups`.
-//!
 //! Every proposal has one unmerged tail row (`boundary_change_id = None`), one row per cut point
 //! (`boundary_change_id` is the change ID of the group's top commit), and one frozen row per merged
 //! group. The `merged_*` columns are set when a group lands.

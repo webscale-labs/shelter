@@ -1,5 +1,5 @@
-//! SeaORM entity for `proposal_diff_comments`: replies inside a diff thread. A pending comment
-//! (`is_pending`) belongs to a review not yet submitted.
+//! Replies inside a diff thread. A pending comment (`is_pending`) belongs to a review not yet
+//! submitted.
 
 use sea_orm::entity::prelude::*;
 

@@ -1,5 +1,4 @@
-//! SeaORM entity for `proposal_change_reviews` (composite PK): a user's `Mark change reviewed`
-//! progress for one change at `commit_id`.
+//! A user's `Mark change reviewed` progress for one change at `commit_id`.
 
 use sea_orm::entity::prelude::*;
 

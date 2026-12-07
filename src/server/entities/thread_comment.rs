@@ -1,5 +1,3 @@
-//! SeaORM entity for `thread_comments`.
-
 use sea_orm::entity::prelude::*;
 
 use crate::server::typeid::{ThreadCommentId, UserId, WorkItemId};

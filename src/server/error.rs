@@ -19,7 +19,8 @@ use treat::{ErrorCode, FailureStatus};
 use crate::server::api::MessageName;
 use crate::server::repo::job::{Cancelled, JobError};
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{status} ({code}): {message}")]
 pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
@@ -39,7 +40,6 @@ impl ApiError {
         }
     }
 
-    /// The error with structured `details`.
     pub fn with_details(mut self, details: serde_json::Value) -> Self {
         self.details = Some(details);
         self
@@ -69,14 +69,6 @@ impl ApiError {
         )
     }
 }
-
-impl std::fmt::Display for ApiError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} ({}): {}", self.status, self.code, self.message)
-    }
-}
-
-impl std::error::Error for ApiError {}
 
 impl From<Cancelled> for ApiError {
     fn from(_: Cancelled) -> Self {

@@ -1,5 +1,3 @@
-//! SeaORM entity for `work_items`.
-
 use sea_orm::entity::prelude::*;
 
 use crate::server::enums::WorkItemKind;

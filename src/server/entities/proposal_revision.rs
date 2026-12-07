@@ -1,5 +1,5 @@
-//! SeaORM entity for `proposal_revisions`: version `N` of a proposal's stack (`base_commit_id`..
-//! `head_commit_id`) as recorded at operation `op_seq`. Versions are unique per proposal.
+//! Version `N` of a proposal's stack (`base_commit_id`..`head_commit_id`) as recorded at
+//! operation `op_seq`. Versions are unique per proposal.
 
 use sea_orm::entity::prelude::*;
 

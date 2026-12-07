@@ -1,5 +1,4 @@
-//! SeaORM entity for `proposal_file_views` (composite PK): a user's `Viewed` checkbox for a file,
-//! valid while the file's `commit_id` is unchanged.
+//! A user's `Viewed` checkbox for a file, valid while the file's `commit_id` is unchanged.
 
 use sea_orm::entity::prelude::*;
 

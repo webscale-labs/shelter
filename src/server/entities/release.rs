@@ -1,5 +1,3 @@
-//! SeaORM entity for `releases`.
-//!
 //! A release names a tag of its project, `UNIQUE (project_id, tag)`. A draft keeps the revision
 //! as typed (`revision`, such as `trunk()`) and has no commit yet; publishing resolves it, tags
 //! the commit, and records the commit and its source archive, after which the row only changes

@@ -22,8 +22,8 @@ Development only: in a debug build, `SHELTER_DEV_GITHUB_URL=<base URL>` makes th
 ## Invite-Only Access & Server Admins
 
 - **Identity gate (`ShelterUsers::allow`):** New sign-ups (`Action::SignUp`) look up the GitHub user's current `login` by numeric GitHub user ID (`GET /user/{id}`) and admit the account only if `login` is in `SHELTER_ADMIN_GITHUB_LOGINS` or has an unaccepted row in `server_invites`. All other sign-ups fail with `403 refused`.
-- **Profile & email sync (`sync_github_profile`):** After GitHub sign-in, Shelter refreshes the username, avatar and private email. It imports display name and bio until the user customizes them in Shelter. The email lookup prefers the primary verified address and falls back to `{github_id}+{login}@users.noreply.github.com`.
-- **Admin invite UI:** `/admin/invites` lists pending invitations and server members. Server admins can invite by GitHub username or revoke pending invitations. The route and its `contributor_admin`, `create_invite`, and `revoke_invite` RPCs require `Admin`.
+- **Profile & email sync (`sync_github_profile`):** After GitHub sign-in, Shelter refreshes the username, avatar and private email. It imports display name and bio until the user customizes them in Shelter. The email is the profile's public email, else the primary verified address, else another verified one, else `{github_id}+{login}@users.noreply.github.com`. Unverified addresses are never used: `users.email` is unique, so another account could otherwise claim an address and break the owner's sign-in.
+- **Admin invite UI:** `/admin/invites` lists pending invitations and server members. Server admins can invite by GitHub username (inviting an invited username again keeps the first invite) or revoke pending invitations. The route and its `contributor_admin`, `create_invite`, and `revoke_invite` RPCs require `Admin`.
 
 ## Guard Conventions (`src/server/auth.rs`)
 

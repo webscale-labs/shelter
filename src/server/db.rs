@@ -22,7 +22,7 @@ pub fn connect_sqlite(pool: SqlitePool) -> DatabaseConnection {
     SqlxSqliteConnector::from_sqlx_sqlite_pool(pool)
 }
 
-/// Synchronizes all 28 Shelter SeaORM entities against `db` in topological order without touching
+/// Synchronizes Shelter's SeaORM entities against `db` in topological order without touching
 /// `shelter_*` or `treat_assets_*` tables.
 pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     db.get_schema_builder()

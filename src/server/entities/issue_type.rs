@@ -1,5 +1,3 @@
-//! SeaORM entity for `issue_types`.
-
 use sea_orm::entity::prelude::*;
 
 use crate::server::typeid::{IssueTypeId, ProjectId};

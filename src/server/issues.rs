@@ -520,10 +520,10 @@ pub async fn project_issues(
     .all(db)
     .await?
     {
-        match IssueState::parse(&row.state) {
-            Some(IssueState::Open) => open = row.count,
-            Some(IssueState::Closed) => closed = row.count,
-            None => (),
+        match row.state.parse() {
+            Ok(IssueState::Open) => open = row.count,
+            Ok(IssueState::Closed) => closed = row.count,
+            Err(_) => (),
         }
     }
     Ok(IssuePage {

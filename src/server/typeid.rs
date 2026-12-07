@@ -16,26 +16,6 @@ const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 /// Total length of the base32 suffix encoding 130 bits (2 zero padding bits + 128-bit UUID).
 const SUFFIX_LEN: usize = 26;
 
-pub const PREFIX_USER: &str = "user";
-pub const PREFIX_PROJECT: &str = "project";
-pub const PREFIX_PROJECT_COLLABORATOR: &str = "project_collaborator";
-pub const PREFIX_WORK_ITEM: &str = "work_item";
-pub const PREFIX_ISSUE: &str = "issue";
-pub const PREFIX_LABEL: &str = "label";
-pub const PREFIX_PROPOSAL: &str = "proposal";
-pub const PREFIX_PROPOSAL_REVIEW: &str = "proposal_review";
-pub const PREFIX_PROPOSAL_MERGE_GROUP: &str = "proposal_merge_group";
-pub const PREFIX_PROPOSAL_REVISION: &str = "proposal_revision";
-pub const PREFIX_PROPOSAL_EVENT: &str = "proposal_event";
-pub const PREFIX_PROPOSAL_DIFF_THREAD: &str = "proposal_diff_thread";
-pub const PREFIX_PROPOSAL_DIFF_COMMENT: &str = "proposal_diff_comment";
-pub const PREFIX_THREAD_COMMENT: &str = "thread_comment";
-pub const PREFIX_THREAD_COMMENT_REVISION: &str = "thread_comment_revision";
-pub const PREFIX_ISSUE_TYPE: &str = "issue_type";
-pub const PREFIX_SERVER_INVITE: &str = "server_invite";
-pub const PREFIX_SIGNING_KEY: &str = "signing_key";
-pub const PREFIX_RELEASE: &str = "release";
-
 /// Errors returned when parsing a TypeID string.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TypeIdError {
@@ -49,23 +29,17 @@ pub enum TypeIdError {
     Overflow,
 }
 
-/// Generates a fresh time-ordered UUIDv7.
-pub fn new_v7() -> Uuid {
-    Uuid::now_v7()
-}
-
 /// Formats `id` as a TypeID string with `prefix` (or bare 26-char suffix when `prefix` is empty).
 pub fn format(prefix: &str, id: Uuid) -> String {
     let value = id.as_u128();
-    let mut suffix = [0u8; SUFFIX_LEN];
-    for (i, slot) in suffix.iter_mut().enumerate() {
-        let shift = (SUFFIX_LEN - 1 - i) * 5;
-        let index = ((value >> shift) & 0x1f) as usize;
-        *slot = ALPHABET[index];
-    }
-    let suffix = std::str::from_utf8(&suffix).expect("ALPHABET is valid ASCII");
+    let suffix: String = (0..SUFFIX_LEN)
+        .map(|i| {
+            let shift = (SUFFIX_LEN - 1 - i) * 5;
+            char::from(ALPHABET[((value >> shift) & 0x1f) as usize])
+        })
+        .collect();
     if prefix.is_empty() {
-        suffix.to_owned()
+        suffix
     } else {
         format!("{prefix}_{suffix}")
     }
@@ -112,9 +86,11 @@ fn decode_char(ch: char) -> Option<u8> {
         .map(|idx| idx as u8)
 }
 
+/// Declares a TypeID newtype with the prefix `$prefix`. Every constructor validates, including
+/// serde and database reads (`DeriveValueType` with `value_type = "String"` goes through
+/// `FromStr`), so a value always holds a well-formed TypeID.
 macro_rules! define_typeid {
-    ($name:ident, $prefix:expr, $doc:literal) => {
-        #[doc = $doc]
+    ($name:ident, $prefix:literal) => {
         #[derive(
             Clone,
             Debug,
@@ -127,40 +103,35 @@ macro_rules! define_typeid {
             Deserialize,
             DeriveValueType,
         )]
+        #[serde(try_from = "String")]
         #[sea_orm(value_type = "String")]
         pub struct $name(String);
 
         impl $name {
-            /// Canonical Jetify TypeID prefix for this entity.
             pub const PREFIX: &'static str = $prefix;
 
-            /// Generates a new time-ordered TypeID backed by UUIDv7.
+            /// A new time-ordered TypeID backed by UUIDv7.
             pub fn new() -> Self {
-                Self::from_uuid(new_v7())
+                Self::from_uuid(Uuid::now_v7())
             }
 
-            /// Wraps an existing UUID as a TypeID with [`Self::PREFIX`].
             pub fn from_uuid(uuid: Uuid) -> Self {
                 Self(format(Self::PREFIX, uuid))
             }
 
-            /// Validates and parses a TypeID string with [`Self::PREFIX`].
             pub fn parse(text: &str) -> Result<Self, TypeIdError> {
                 parse(Self::PREFIX, text)?;
                 Ok(Self(text.to_owned()))
             }
 
-            /// Extracts the underlying 128-bit UUID.
             pub fn uuid(&self) -> Uuid {
                 parse(Self::PREFIX, &self.0).expect("TypeID newtype holds a validated TypeID")
             }
 
-            /// Borrows the canonical TypeID string (`<prefix>_<26-char base32>`).
             pub fn as_str(&self) -> &str {
                 &self.0
             }
 
-            /// Unwraps the inner canonical TypeID string.
             pub fn into_string(self) -> String {
                 self.0
             }
@@ -192,6 +163,21 @@ macro_rules! define_typeid {
             }
         }
 
+        impl TryFrom<String> for $name {
+            type Error = TypeIdError;
+
+            fn try_from(text: String) -> Result<Self, Self::Error> {
+                parse(Self::PREFIX, &text)?;
+                Ok(Self(text))
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(id: $name) -> Self {
+                id.0
+            }
+        }
+
         impl sea_orm::TryFromU64 for $name {
             fn try_from_u64(_: u64) -> Result<Self, sea_orm::DbErr> {
                 Err(sea_orm::DbErr::ConvertFromU64(stringify!($name)))
@@ -200,98 +186,22 @@ macro_rules! define_typeid {
     };
 }
 
-define_typeid!(
-    UserId,
-    PREFIX_USER,
-    "Typed TypeID (`user_...`) for `users`."
-);
-define_typeid!(
-    ProjectId,
-    PREFIX_PROJECT,
-    "Typed TypeID (`project_...`) for `projects`."
-);
-define_typeid!(
-    ProjectCollaboratorId,
-    PREFIX_PROJECT_COLLABORATOR,
-    "Typed TypeID (`project_collaborator_...`) for `project_collaborators`."
-);
-define_typeid!(
-    WorkItemId,
-    PREFIX_WORK_ITEM,
-    "Typed TypeID (`work_item_...`) for `work_items`."
-);
-define_typeid!(
-    IssueId,
-    PREFIX_ISSUE,
-    "Typed TypeID (`issue_...`) for `issues`."
-);
-define_typeid!(
-    LabelId,
-    PREFIX_LABEL,
-    "Typed TypeID (`label_...`) for `labels`."
-);
-define_typeid!(
-    ProposalId,
-    PREFIX_PROPOSAL,
-    "Typed TypeID (`proposal_...`) for `proposals`."
-);
-define_typeid!(
-    ProposalReviewId,
-    PREFIX_PROPOSAL_REVIEW,
-    "Typed TypeID (`proposal_review_...`) for `proposal_reviews`."
-);
-define_typeid!(
-    ProposalMergeGroupId,
-    PREFIX_PROPOSAL_MERGE_GROUP,
-    "Typed TypeID (`proposal_merge_group_...`) for `proposal_merge_groups`."
-);
-define_typeid!(
-    ProposalRevisionId,
-    PREFIX_PROPOSAL_REVISION,
-    "Typed TypeID (`proposal_revision_...`) for `proposal_revisions`."
-);
-define_typeid!(
-    ProposalEventId,
-    PREFIX_PROPOSAL_EVENT,
-    "Typed TypeID (`proposal_event_...`) for `proposal_events`."
-);
-define_typeid!(
-    ProposalDiffThreadId,
-    PREFIX_PROPOSAL_DIFF_THREAD,
-    "Typed TypeID (`proposal_diff_thread_...`) for `proposal_diff_threads`."
-);
-define_typeid!(
-    ProposalDiffCommentId,
-    PREFIX_PROPOSAL_DIFF_COMMENT,
-    "Typed TypeID (`proposal_diff_comment_...`) for `proposal_diff_comments`."
-);
-define_typeid!(
-    ThreadCommentId,
-    PREFIX_THREAD_COMMENT,
-    "Typed TypeID (`thread_comment_...`) for `thread_comments`."
-);
-define_typeid!(
-    ThreadCommentRevisionId,
-    PREFIX_THREAD_COMMENT_REVISION,
-    "Typed TypeID (`thread_comment_revision_...`) for `thread_comment_revisions`."
-);
-define_typeid!(
-    IssueTypeId,
-    PREFIX_ISSUE_TYPE,
-    "Typed TypeID (`issue_type_...`) for `issue_types`."
-);
-define_typeid!(
-    ServerInviteId,
-    PREFIX_SERVER_INVITE,
-    "Typed TypeID (`server_invite_...`) for `server_invites`."
-);
-define_typeid!(
-    SigningKeyId,
-    PREFIX_SIGNING_KEY,
-    "Typed TypeID (`signing_key_...`) for `signing_keys`."
-);
-define_typeid!(
-    ReleaseId,
-    PREFIX_RELEASE,
-    "Typed TypeID (`release_...`) for `releases`."
-);
+define_typeid!(UserId, "user");
+define_typeid!(ProjectId, "project");
+define_typeid!(ProjectCollaboratorId, "project_collaborator");
+define_typeid!(WorkItemId, "work_item");
+define_typeid!(IssueId, "issue");
+define_typeid!(LabelId, "label");
+define_typeid!(ProposalId, "proposal");
+define_typeid!(ProposalReviewId, "proposal_review");
+define_typeid!(ProposalMergeGroupId, "proposal_merge_group");
+define_typeid!(ProposalRevisionId, "proposal_revision");
+define_typeid!(ProposalEventId, "proposal_event");
+define_typeid!(ProposalDiffThreadId, "proposal_diff_thread");
+define_typeid!(ProposalDiffCommentId, "proposal_diff_comment");
+define_typeid!(ThreadCommentId, "thread_comment");
+define_typeid!(ThreadCommentRevisionId, "thread_comment_revision");
+define_typeid!(IssueTypeId, "issue_type");
+define_typeid!(ServerInviteId, "server_invite");
+define_typeid!(SigningKeyId, "signing_key");
+define_typeid!(ReleaseId, "release");

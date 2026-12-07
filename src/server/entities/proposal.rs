@@ -1,5 +1,3 @@
-//! SeaORM entity for `proposals`.
-//!
 //! A proposal asks to land `source_ref` onto the bookmark `to_bookmark`. `source_ref` is a bookmark
 //! name for [`ProposalSourceKind::Bookmark`] proposals and the hidden proposal ref `pr-N` for
 //! [`ProposalSourceKind::Anonymous`] ones. `source_ref` is indexed but not unique: closed and

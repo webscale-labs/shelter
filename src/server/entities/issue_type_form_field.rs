@@ -1,5 +1,3 @@
-//! SeaORM entity for `issue_type_form_fields` (composite PK).
-
 use sea_orm::entity::prelude::*;
 
 use crate::server::enums::FormFieldType;

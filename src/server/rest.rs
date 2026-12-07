@@ -583,7 +583,7 @@ fn proposal_number(text: &str) -> ApiResult<i32> {
 
 /// A proposal state in a query.
 fn proposal_state(text: &str) -> ApiResult<ProposalState> {
-    ProposalState::parse(text).ok_or_else(|| {
+    text.parse().map_err(|_| {
         ApiError::bad_request(
             "bad_parameter",
             format!("state must be draft, open, merged, or closed, not {text:?}"),

@@ -1,5 +1,3 @@
-//! SeaORM entity for `work_item_labels` (composite PK).
-
 use sea_orm::entity::prelude::*;
 
 use crate::server::typeid::{LabelId, WorkItemId};

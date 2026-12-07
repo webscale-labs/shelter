@@ -1,5 +1,3 @@
-//! SeaORM entity for `proposal_reviews`.
-//!
 //! `op_seq` is the operation the reviewer saw; the exact commits reviewed live in
 //! `proposal_review_commits`.
 

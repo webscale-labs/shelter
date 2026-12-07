@@ -111,7 +111,7 @@ async fn signatures_verify_only_with_registered_keys_of_active_users() {
     let alice = insert_user(&state, "alice").await;
     let registered = key(1, "alice@laptop");
     let stranger = key(2, "");
-    let added = signing_keys::add(&state, &alice, "", &public_line(&registered))
+    let added = signing_keys::add(&state.db, &alice, "", &public_line(&registered))
         .await
         .unwrap();
     assert_eq!(added.title, "alice@laptop");
@@ -125,14 +125,10 @@ async fn signatures_verify_only_with_registered_keys_of_active_users() {
     let unsigned = unsigned_commit("feat: signed");
     let signed = sign(&unsigned, &registered, "git");
     match keys.verify_payload(&signed) {
-        CommitSignature::Verified {
-            key_id,
-            user_id,
-            username,
-        } => {
-            assert_eq!(key_id.as_str(), added.id);
-            assert_eq!(user_id, alice.id);
-            assert_eq!(username, "alice");
+        CommitSignature::Verified(signer) => {
+            assert_eq!(signer.key_id.as_str(), added.id);
+            assert_eq!(signer.user_id, alice.id);
+            assert_eq!(signer.username, "alice");
         }
         other => panic!("expected a verified signature, got {other:?}"),
     }
@@ -282,7 +278,7 @@ async fn signature_gate_needs_verified_signatures() {
     let state = store.state(Limits::default()).await;
     let alice = insert_user(&state, "alice").await;
     let registered = key(1, "");
-    signing_keys::add(&state, &alice, "", &public_line(&registered))
+    signing_keys::add(&state.db, &alice, "", &public_line(&registered))
         .await
         .unwrap();
     let keys = KeyRing::load(&state.db).await.unwrap();
