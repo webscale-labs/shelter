@@ -15,20 +15,6 @@ pub enum ObjectKind {
 impl ObjectKind {
     pub const ALL: [Self; 4] = [Self::Commit, Self::Tree, Self::File, Self::Symlink];
 
-    pub fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            1 => Some(Self::Commit),
-            2 => Some(Self::Tree),
-            3 => Some(Self::File),
-            4 => Some(Self::Symlink),
-            _ => None,
-        }
-    }
-
-    pub fn from_u32(value: u32) -> Option<Self> {
-        u8::try_from(value).ok().and_then(Self::from_u8)
-    }
-
     /// Lower-case name used in URLs and messages.
     pub fn name(self) -> &'static str {
         match self {
@@ -44,20 +30,31 @@ impl ObjectKind {
     }
 }
 
+impl TryFrom<u8> for ObjectKind {
+    /// The rejected value.
+    type Error = u8;
+
+    fn try_from(value: u8) -> Result<Self, u8> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| *kind as u8 == value)
+            .ok_or(value)
+    }
+}
+
 impl fmt::Display for ObjectKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
     }
 }
 
-/// Formats an object ID as lower-case hex.
-pub fn to_hex(id: &[u8]) -> String {
-    hex::encode(id)
-}
-
 /// Formats a short (12 hex digit) prefix of an object ID for messages.
 pub fn short_hex(id: &[u8]) -> String {
-    let mut hex = hex::encode(id);
-    hex.truncate(12);
-    hex
+    hex::encode(&id[..id.len().min(6)])
+}
+
+/// Whether `n` terms can form a jj merge (a conflicted tree or ref target):
+/// one more added term than removed terms, so an odd number.
+pub fn is_valid_term_count(n: usize) -> bool {
+    !n.is_multiple_of(2)
 }

@@ -75,18 +75,17 @@ pub enum Encoding {
     ZstdDelta = 2,
 }
 
-impl Encoding {
-    pub fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            0 => Some(Self::Raw),
-            1 => Some(Self::Zstd),
-            2 => Some(Self::ZstdDelta),
-            _ => None,
-        }
-    }
+impl TryFrom<u8> for Encoding {
+    /// The rejected value.
+    type Error = u8;
 
-    pub fn from_u32(value: u32) -> Option<Self> {
-        u8::try_from(value).ok().and_then(Self::from_u8)
+    fn try_from(value: u8) -> Result<Self, u8> {
+        match value {
+            0 => Ok(Self::Raw),
+            1 => Ok(Self::Zstd),
+            2 => Ok(Self::ZstdDelta),
+            _ => Err(value),
+        }
     }
 }
 
@@ -99,7 +98,7 @@ pub enum PackError {
     #[error("pack is truncated")]
     Truncated,
     #[error("malformed pack: {0}")]
-    Malformed(String),
+    Malformed(#[from] Malformed),
     #[error("pack checksum mismatch")]
     ChecksumMismatch,
     #[error("pack declares {declared} objects but contains {actual}")]
@@ -111,16 +110,71 @@ pub enum PackError {
         size: u64,
         limit: u64,
     },
-    #[error("failed to decode {kind} {id}: {message}")]
+    #[error("failed to decode {kind} {id}: {source}")]
     Decode {
         kind: ObjectKind,
         id: String,
-        message: String,
+        source: PayloadError,
     },
     #[error("compression failed: {0}")]
-    Compress(String),
+    Compress(&'static str),
     #[error("the sender aborted the pack: {message} (error `{code}`)")]
     Aborted { code: String, message: String },
+}
+
+/// How a pack violates the format.
+#[derive(Debug, Error)]
+pub enum Malformed {
+    #[error("unknown pack flags {0:#04x}")]
+    UnknownFlags(u8),
+    #[error("unknown object kind {0}")]
+    UnknownKind(u8),
+    #[error("unknown encoding {0}")]
+    UnknownEncoding(u8),
+    #[error("empty object id")]
+    EmptyId,
+    #[error("invalid delta base for {kind} {id}")]
+    InvalidDeltaBase { kind: ObjectKind, id: String },
+    #[error("raw {kind} {id} has size {size} but {data_len} bytes of data")]
+    RawSizeMismatch {
+        kind: ObjectKind,
+        id: String,
+        size: u64,
+        data_len: u64,
+    },
+    #[error("invalid varint")]
+    InvalidVarint,
+    #[error("data after end record")]
+    DataAfterEnd,
+    #[error("data after pack trailer")]
+    DataAfterTrailer,
+    #[error("{0}-byte abort record")]
+    AbortRecordTooLarge(u64),
+    #[error("malformed abort record: {0}")]
+    AbortRecord(prost::DecodeError),
+    #[error("trailing bytes after frame")]
+    TrailingBytes,
+    #[error("expected frame, got end")]
+    ExpectedFrame,
+}
+
+/// Why a frame's data does not decode to its payload.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum PayloadError {
+    #[error("missing delta base")]
+    MissingBase,
+    #[error("data is a skippable zstd frame")]
+    SkippableFrame,
+    #[error("data is not exactly one zstd frame")]
+    NotOneFrame,
+    #[error("decoded more than the declared size")]
+    TooLong,
+    #[error("truncated zstd frame")]
+    TruncatedFrame,
+    #[error("decoded {decoded} bytes, frame declares {declared}")]
+    SizeMismatch { decoded: usize, declared: usize },
+    #[error("{0}")]
+    Zstd(&'static str),
 }
 
 /// A borrowed view of one object frame.
@@ -143,7 +197,7 @@ pub enum Record<'a> {
     End { object_count: u64 },
 }
 
-impl<'a> Frame<'a> {
+impl Frame<'_> {
     /// Appends the encoded frame to `out`.
     pub fn write_to(&self, out: &mut Vec<u8>) {
         debug_assert_eq!(self.base.is_some(), self.encoding == Encoding::ZstdDelta);
@@ -210,22 +264,20 @@ pub fn parse_frame_header(buf: &[u8]) -> Result<FrameHeader<'_>, PackError> {
 }
 
 fn frame_header<'a>(cursor: &mut Cursor<'a>, kind_byte: u8) -> Result<FrameHeader<'a>, PackError> {
-    let kind = ObjectKind::from_u8(kind_byte)
-        .ok_or_else(|| PackError::Malformed(format!("unknown object kind {kind_byte}")))?;
-    let encoding_byte = cursor.byte()?;
-    let encoding = Encoding::from_u8(encoding_byte)
-        .ok_or_else(|| PackError::Malformed(format!("unknown encoding {encoding_byte}")))?;
+    let kind = ObjectKind::try_from(kind_byte).map_err(Malformed::UnknownKind)?;
+    let encoding = Encoding::try_from(cursor.byte()?).map_err(Malformed::UnknownEncoding)?;
     let id = cursor.bytes()?;
     if id.is_empty() {
-        return Err(PackError::Malformed("empty object id".into()));
+        return Err(Malformed::EmptyId.into());
     }
     let base = if encoding == Encoding::ZstdDelta {
         let base = cursor.bytes()?;
         if base.is_empty() || base == id {
-            return Err(PackError::Malformed(format!(
-                "invalid delta base for {kind} {}",
-                short_hex(id)
-            )));
+            return Err(Malformed::InvalidDeltaBase {
+                kind,
+                id: short_hex(id),
+            }
+            .into());
         }
         Some(base)
     } else {
@@ -234,10 +286,13 @@ fn frame_header<'a>(cursor: &mut Cursor<'a>, kind_byte: u8) -> Result<FrameHeade
     let size = cursor.varint()?;
     let data_len = cursor.varint()?;
     if encoding == Encoding::Raw && data_len != size {
-        return Err(PackError::Malformed(format!(
-            "raw {kind} {} has size {size} but {data_len} bytes of data",
-            short_hex(id),
-        )));
+        return Err(Malformed::RawSizeMismatch {
+            kind,
+            id: short_hex(id),
+            size,
+            data_len,
+        }
+        .into());
     }
     Ok(FrameHeader {
         kind,
@@ -277,8 +332,8 @@ pub fn parse_record(buf: &[u8]) -> Result<(Record<'_>, usize), PackError> {
 pub fn parse_single_frame(buf: &[u8]) -> Result<Frame<'_>, PackError> {
     match parse_record(buf)? {
         (Record::Object(frame), len) if len == buf.len() => Ok(frame),
-        (Record::Object(_), _) => Err(PackError::Malformed("trailing bytes after frame".into())),
-        (Record::End { .. }, _) => Err(PackError::Malformed("expected frame, got end".into())),
+        (Record::Object(_), _) => Err(Malformed::TrailingBytes.into()),
+        (Record::End { .. }, _) => Err(Malformed::ExpectedFrame.into()),
     }
 }
 
@@ -300,17 +355,12 @@ impl<'a> Cursor<'a> {
     }
 
     fn varint(&mut self) -> Result<u64, PackError> {
-        let rest = &self.buf[self.pos..];
-        match varint::decode(rest) {
-            Some((value, len)) => {
-                self.pos += len;
-                Ok(value)
-            }
-            None if rest.len() < varint::MAX_LEN && rest.iter().all(|b| b & 0x80 != 0) => {
-                Err(PackError::Truncated)
-            }
-            None => Err(PackError::Malformed("invalid varint".into())),
-        }
+        let (value, len) = varint::decode(&self.buf[self.pos..]).map_err(|err| match err {
+            varint::DecodeError::Truncated => PackError::Truncated,
+            varint::DecodeError::Malformed => Malformed::InvalidVarint.into(),
+        })?;
+        self.pos += len;
+        Ok(value)
     }
 
     fn bytes(&mut self) -> Result<&'a [u8], PackError> {
@@ -456,18 +506,19 @@ impl<'a> PackReader<'a> {
             return Err(PackError::Truncated);
         }
         check_header(&data[..HEADER_LEN])?;
-        let body_end = data.len() - CHECKSUM_LEN;
-        let checksum: [u8; CHECKSUM_LEN] = data[body_end..].try_into().unwrap();
-        if blake3::hash(&data[..body_end]).as_bytes() != &checksum {
+        let (body, checksum) = data
+            .split_last_chunk::<CHECKSUM_LEN>()
+            .ok_or(PackError::Truncated)?;
+        if blake3::hash(body).as_bytes() != checksum {
             return Err(PackError::ChecksumMismatch);
         }
         Ok(Self {
             data,
-            body_end,
+            body_end: body.len(),
             pos: HEADER_LEN,
             seen: 0,
             done: false,
-            checksum,
+            checksum: *checksum,
         })
     }
 
@@ -492,7 +543,7 @@ impl<'a> PackReader<'a> {
             Record::End { object_count } => {
                 self.done = true;
                 if self.pos != self.body_end {
-                    return Err(PackError::Malformed("data after end record".into()));
+                    return Err(Malformed::DataAfterEnd.into());
                 }
                 if object_count != self.seen {
                     return Err(PackError::CountMismatch {
@@ -517,10 +568,7 @@ fn check_header(header: &[u8]) -> Result<(), PackError> {
     if header[5] != 0 {
         // No flags are defined in version 1; a flag means a feature this
         // reader doesn't understand.
-        return Err(PackError::Malformed(format!(
-            "unknown pack flags {:#04x}",
-            header[5]
-        )));
+        return Err(Malformed::UnknownFlags(header[5]).into());
     }
     Ok(())
 }
@@ -659,7 +707,7 @@ impl PackDecoder {
                 }
                 DecoderState::Finished => {
                     if !available.is_empty() {
-                        return Err(PackError::Malformed("data after pack trailer".into()));
+                        return Err(Malformed::DataAfterTrailer.into());
                     }
                     return Ok(None);
                 }
@@ -680,7 +728,7 @@ impl PackDecoder {
             return Err(PackError::Truncated);
         }
         if self.pos != self.buf.len() {
-            return Err(PackError::Malformed("data after pack trailer".into()));
+            return Err(Malformed::DataAfterTrailer.into());
         }
         Ok((hex::encode(self.checksum), self.seen))
     }
@@ -690,20 +738,17 @@ impl PackDecoder {
 /// `None` if it is incomplete.
 fn parse_abort(buf: &[u8]) -> Result<Option<PackError>, PackError> {
     let (len, prefix) = match varint::decode(buf) {
-        Some(decoded) => decoded,
-        None if buf.len() < varint::MAX_LEN && buf.iter().all(|b| b & 0x80 != 0) => {
-            return Ok(None);
-        }
-        None => return Err(PackError::Malformed("invalid varint".into())),
+        Ok(decoded) => decoded,
+        Err(varint::DecodeError::Truncated) => return Ok(None),
+        Err(varint::DecodeError::Malformed) => return Err(Malformed::InvalidVarint.into()),
     };
     if len > MAX_ABORT_LEN {
-        return Err(PackError::Malformed(format!("{len}-byte abort record")));
+        return Err(Malformed::AbortRecordTooLarge(len).into());
     }
     let Some(body) = buf.get(prefix..prefix + len as usize) else {
         return Ok(None);
     };
-    let error = pb::Error::decode(body)
-        .map_err(|err| PackError::Malformed(format!("malformed abort record: {err}")))?;
+    let error = pb::Error::decode(body).map_err(Malformed::AbortRecord)?;
     Ok(Some(PackError::Aborted {
         code: error.code,
         message: error.message,
@@ -739,11 +784,12 @@ pub fn encode_payload(
     base: Option<(&[u8], &[u8])>,
     level: i32,
 ) -> Result<EncodedPayload, PackError> {
+    let raw = || EncodedPayload {
+        encoding: Encoding::Raw,
+        data: payload.to_vec(),
+    };
     if payload.len() < MIN_COMPRESS_SIZE {
-        return Ok(EncodedPayload {
-            encoding: Encoding::Raw,
-            data: payload.to_vec(),
-        });
+        return Ok(raw());
     }
     let mut delta = None;
     if let Some((base_id, base_payload)) = base
@@ -762,8 +808,8 @@ pub fn encode_payload(
             delta = Some((data, cost));
         }
     }
-    let data =
-        zstd::bulk::compress(payload, level).map_err(|err| PackError::Compress(err.to_string()))?;
+    let mut data = Vec::with_capacity(zstd_safe::compress_bound(payload.len()));
+    zstd_safe::compress(&mut data, payload, level).map_err(compress_err)?;
     if let Some((delta, cost)) = delta
         && cost < data.len().min(payload.len())
     {
@@ -777,10 +823,7 @@ pub fn encode_payload(
             data,
         })
     } else {
-        Ok(EncodedPayload {
-            encoding: Encoding::Raw,
-            data: payload.to_vec(),
-        })
+        Ok(raw())
     }
 }
 
@@ -789,25 +832,36 @@ fn window_log_for(len: usize) -> u32 {
     bits.clamp(10, MAX_WINDOW_LOG)
 }
 
-fn zstd_err(code: usize) -> String {
-    zstd_safe::get_error_name(code).to_owned()
+fn compress_err(code: usize) -> PackError {
+    PackError::Compress(zstd_safe::get_error_name(code))
+}
+
+fn decompress_err(code: usize) -> PayloadError {
+    PayloadError::Zstd(zstd_safe::get_error_name(code))
+}
+
+/// A decompression context with the window limit every receiver applies.
+fn window_limited_dctx<'a>() -> Result<zstd_safe::DCtx<'a>, PayloadError> {
+    let mut dctx = zstd_safe::DCtx::create();
+    dctx.set_parameter(zstd_safe::DParameter::WindowLogMax(MAX_WINDOW_LOG))
+        .map_err(decompress_err)?;
+    Ok(dctx)
 }
 
 /// Compresses `payload` using `base` as a raw-content prefix dictionary.
 pub fn compress_delta(payload: &[u8], base: &[u8], level: i32) -> Result<Vec<u8>, PackError> {
     let mut cctx = zstd_safe::CCtx::create();
-    let err = |code| PackError::Compress(zstd_err(code));
     cctx.set_parameter(zstd_safe::CParameter::CompressionLevel(level))
-        .map_err(err)?;
+        .map_err(compress_err)?;
     cctx.set_parameter(zstd_safe::CParameter::WindowLog(window_log_for(
         base.len() + payload.len(),
     )))
-    .map_err(err)?;
+    .map_err(compress_err)?;
     cctx.set_parameter(zstd_safe::CParameter::ChecksumFlag(true))
-        .map_err(err)?;
-    cctx.ref_prefix(base).map_err(err)?;
+        .map_err(compress_err)?;
+    cctx.ref_prefix(base).map_err(compress_err)?;
     let mut out = Vec::with_capacity(zstd_safe::compress_bound(payload.len()));
-    cctx.compress2(&mut out, payload).map_err(err)?;
+    cctx.compress2(&mut out, payload).map_err(compress_err)?;
     Ok(out)
 }
 
@@ -829,25 +883,25 @@ pub fn decode_payload(
             limit: max_size,
         });
     }
-    let decode_err = |message: String| PackError::Decode {
+    let decode_err = |source: PayloadError| PackError::Decode {
         kind,
         id: short_hex(id),
-        message,
+        source,
     };
     let size = size as usize;
     let out = match encoding {
         Encoding::Raw => data.to_vec(),
         Encoding::Zstd => decompress(data, size, None).map_err(decode_err)?,
         Encoding::ZstdDelta => {
-            let base = base_payload.ok_or_else(|| decode_err("missing delta base".into()))?;
+            let base = base_payload.ok_or_else(|| decode_err(PayloadError::MissingBase))?;
             decompress(data, size, Some(base)).map_err(decode_err)?
         }
     };
     if out.len() != size {
-        return Err(decode_err(format!(
-            "decoded {} bytes, frame declares {size}",
-            out.len()
-        )));
+        return Err(decode_err(PayloadError::SizeMismatch {
+            decoded: out.len(),
+            declared: size,
+        }));
     }
     Ok(out)
 }
@@ -858,20 +912,18 @@ pub fn decode_payload(
 ///
 /// zstd applies the window limit only to streaming decompression, so this
 /// uses `ZSTD_decompressStream` even though the whole frame is in memory.
-fn decompress(data: &[u8], size: usize, prefix: Option<&[u8]>) -> Result<Vec<u8>, String> {
+fn decompress(data: &[u8], size: usize, prefix: Option<&[u8]>) -> Result<Vec<u8>, PayloadError> {
     // Skippable frames carry no content: magic 0x184D2A50..=0x184D2A5F.
     if data.len() >= 4 && data[0] & 0xf0 == 0x50 && data[1..4] == [0x2a, 0x4d, 0x18] {
-        return Err("data is a skippable zstd frame".into());
+        return Err(PayloadError::SkippableFrame);
     }
-    let frame_len = zstd_safe::find_frame_compressed_size(data).map_err(zstd_err)?;
+    let frame_len = zstd_safe::find_frame_compressed_size(data).map_err(decompress_err)?;
     if frame_len != data.len() {
-        return Err("data is not exactly one zstd frame".into());
+        return Err(PayloadError::NotOneFrame);
     }
-    let mut dctx = zstd_safe::DCtx::create();
-    dctx.set_parameter(zstd_safe::DParameter::WindowLogMax(MAX_WINDOW_LOG))
-        .map_err(zstd_err)?;
+    let mut dctx = window_limited_dctx()?;
     if let Some(prefix) = prefix {
-        dctx.ref_prefix(prefix).map_err(zstd_err)?;
+        dctx.ref_prefix(prefix).map_err(decompress_err)?;
     }
     let mut out = Vec::with_capacity(size);
     let mut input = zstd_safe::InBuffer::around(data);
@@ -880,16 +932,16 @@ fn decompress(data: &[u8], size: usize, prefix: Option<&[u8]>) -> Result<Vec<u8>
         let before = (input.pos(), output.pos());
         if dctx
             .decompress_stream(&mut output, &mut input)
-            .map_err(zstd_err)?
+            .map_err(decompress_err)?
             == 0
         {
             break;
         }
         if (input.pos(), output.pos()) == before {
             return Err(if output.pos() >= size {
-                "decoded more than the declared size".into()
+                PayloadError::TooLong
             } else {
-                "truncated zstd frame".into()
+                PayloadError::TruncatedFrame
             });
         }
     }
@@ -907,12 +959,9 @@ pub struct ZstdHead {
 
 impl ZstdHead {
     /// A decoder of at most `limit` bytes, with the window limit of [`decode_payload`].
-    pub fn new(limit: usize) -> Result<Self, PackError> {
-        let mut dctx = zstd_safe::DCtx::create();
-        dctx.set_parameter(zstd_safe::DParameter::WindowLogMax(MAX_WINDOW_LOG))
-            .map_err(|code| PackError::Malformed(zstd_err(code)))?;
+    pub fn new(limit: usize) -> Result<Self, PayloadError> {
         Ok(Self {
-            dctx,
+            dctx: window_limited_dctx()?,
             out: vec![0; limit],
             pos: 0,
         })
@@ -920,7 +969,7 @@ impl ZstdHead {
 
     /// Decodes the next bytes of `data`. Returns `true` once the head is complete: `limit`
     /// bytes are decoded or the zstd frame ended.
-    pub fn feed(&mut self, data: &[u8]) -> Result<bool, PackError> {
+    pub fn feed(&mut self, data: &[u8]) -> Result<bool, PayloadError> {
         let mut input = zstd_safe::InBuffer::around(data);
         loop {
             if self.pos == self.out.len() {
@@ -930,7 +979,7 @@ impl ZstdHead {
             let remaining = self
                 .dctx
                 .decompress_stream(&mut output, &mut input)
-                .map_err(|code| PackError::Malformed(zstd_err(code)))?;
+                .map_err(decompress_err)?;
             self.pos = output.pos();
             if remaining == 0 {
                 return Ok(true);
@@ -1326,7 +1375,7 @@ mod tests {
         trailing.push(0);
         assert!(matches!(
             decode_in_chunks(&trailing, 5),
-            Err(PackError::Malformed(_))
+            Err(PackError::Malformed(Malformed::DataAfterTrailer))
         ));
 
         let mut decoder = PackDecoder::new();

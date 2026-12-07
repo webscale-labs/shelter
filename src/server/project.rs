@@ -27,7 +27,6 @@ use parking_lot::Mutex;
 use parking_lot::RwLock;
 use shelter_proto::ObjectKind;
 use shelter_proto::ids::short_hex;
-use shelter_proto::ids::to_hex;
 use shelter_proto::pack::Encoding;
 use shelter_proto::pack::HEADER_LEN;
 use shelter_proto::pack::PackWriter;
@@ -324,7 +323,7 @@ pub fn validate_object_format(format: &pb::ObjectFormat) -> ApiResult<()> {
         return bad("root change id has the wrong length".into());
     }
     let empty_tree = shelter_proto::git::object_id(ObjectKind::Tree, &[], id_len)
-        .map_err(|err| ApiError::bad_request("bad_object_format", err))?;
+        .map_err(|err| ApiError::bad_request("bad_object_format", err.to_string()))?;
     if format.empty_tree_id != empty_tree {
         return bad("empty tree id is not the hash of the empty tree".into());
     }
@@ -352,9 +351,13 @@ fn pack_locations(meta: &Arc<PackMeta>, index: &pb::PackIndex) -> ApiResult<Vec<
         .entries
         .iter()
         .map(|entry| {
-            let kind = ObjectKind::from_u32(entry.kind)
+            let kind = u8::try_from(entry.kind)
+                .ok()
+                .and_then(|kind| ObjectKind::try_from(kind).ok())
                 .ok_or_else(|| ApiError::internal("bad kind in pack index"))?;
-            let encoding = Encoding::from_u32(entry.encoding)
+            let encoding = u8::try_from(entry.encoding)
+                .ok()
+                .and_then(|encoding| Encoding::try_from(encoding).ok())
                 .filter(|e| *e != Encoding::ZstdDelta)
                 .ok_or_else(|| ApiError::internal("bad encoding in pack index"))?;
             let delta = (!entry.delta_base_id.is_empty()).then(|| DeltaLoc {
@@ -1212,7 +1215,10 @@ impl Project {
         }
         let payload = self.read_payload(overlay, ObjectKind::Tree, id).await?;
         let tree = shelter_proto::git::decode_tree(&payload, self.id_len()).map_err(|err| {
-            ApiError::internal(format!("stored tree {} is malformed: {err}", to_hex(id)))
+            ApiError::internal(format!(
+                "stored tree {} is malformed: {err}",
+                hex::encode(id)
+            ))
         })?;
         let tree = Arc::new(tree);
         self.caches.trees.lock().put(key, tree.clone());
@@ -1228,7 +1234,7 @@ fn object_not_found(kind: ObjectKind, id: &[u8]) -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         "object_not_found",
-        format!("{kind} {} not found", to_hex(id)),
+        format!("{kind} {} not found", hex::encode(id)),
     )
 }
 

@@ -31,8 +31,10 @@ use std::collections::HashSet;
 
 use bytes::Bytes;
 use sha1::Digest as _;
+use thiserror::Error;
 
 use crate::ids::ObjectKind;
+use crate::ids::is_valid_term_count;
 use crate::pb;
 use crate::pb::tree_entry::Value;
 
@@ -44,8 +46,134 @@ const JJ_CONFLICT_LABELS_HEADER: &[u8] = b"jj:conflict-labels";
 const CHANGE_ID_HEADER: &[u8] = b"change-id";
 const EMPTY_STRING_PLACEHOLDER: &[u8] = b"JJ_EMPTY_STRING";
 
+/// Git tree entry modes as jj's Git backend (through gitoxide) writes them.
+const MODE_FILE: &[u8] = b"100644";
+const MODE_EXECUTABLE: &[u8] = b"100755";
+const MODE_SYMLINK: &[u8] = b"120000";
+const MODE_TREE: &[u8] = b"40000";
+const MODE_SUBMODULE: &[u8] = b"160000";
+/// Non-canonical modes that Git still reads as a file and a tree.
+const MODE_FILE_GROUP_WRITABLE: &[u8] = b"100664";
+const MODE_TREE_ZERO_PADDED: &[u8] = b"040000";
+
+/// [`object_id`] was asked for an ID length other than SHA-1's.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("unsupported object id length {0}")]
+pub struct UnsupportedIdLength(pub usize);
+
+/// Why [`decode_tree`] rejected a tree.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum DecodeTreeError {
+    #[error("truncated tree entry mode")]
+    TruncatedMode,
+    #[error("truncated tree entry name")]
+    TruncatedName,
+    #[error("truncated tree entry id")]
+    TruncatedId,
+    #[error("tree entry name {0:?} is not valid UTF-8")]
+    NameNotUtf8(Vec<u8>),
+    #[error("invalid tree entry name {0:?}")]
+    InvalidName(String),
+    #[error("tree entry {name:?} has unsupported mode {mode:?}")]
+    UnsupportedMode { name: String, mode: String },
+    #[error("tree entries are not sorted at {0:?}")]
+    NotSorted(String),
+    #[error("duplicate tree entry {0:?}")]
+    Duplicate(String),
+}
+
+/// Why [`encode_tree`] rejected a tree.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum EncodeTreeError {
+    #[error("invalid tree entry name {0:?}")]
+    InvalidName(String),
+    #[error("tree entry {0:?} has no value")]
+    MissingValue(String),
+    #[error("duplicate tree entry {0:?}")]
+    Duplicate(String),
+    #[error("tree entry id has {0} bytes")]
+    UnsupportedIdLength(usize),
+    #[error("tree entry {name:?} has a {len}-byte id, expected {expected}")]
+    MixedIdLengths {
+        name: String,
+        len: usize,
+        expected: usize,
+    },
+}
+
+/// Why [`decode_commit`] or [`commit_signature`] rejected a commit.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum DecodeCommitError {
+    #[error("commit id has {len} bytes, expected {expected}")]
+    IdLength { len: usize, expected: usize },
+    #[error("change id length {change_id_len} exceeds object id length {id_len}")]
+    ChangeIdTooLong { change_id_len: usize, id_len: usize },
+    #[error("truncated commit header")]
+    TruncatedHeader,
+    #[error("malformed commit header line {0:?}")]
+    MalformedHeaderLine(String),
+    #[error("expected {expected:?} header, found {found:?}")]
+    UnexpectedHeader {
+        expected: &'static str,
+        found: String,
+    },
+    #[error("missing {0:?} header")]
+    MissingHeader(&'static str),
+    #[error("malformed tree header")]
+    MalformedTree,
+    #[error("malformed parent header")]
+    MalformedParent,
+    #[error("malformed signature {value:?}: {reason}")]
+    MalformedSignature { value: String, reason: &'static str },
+    #[error("signature {0:?} has a timestamp out of range")]
+    TimestampOutOfRange(String),
+    #[error("invalid jj:trees header")]
+    InvalidJjTrees,
+    #[error("jj:trees header has {0} terms")]
+    JjTreesTermCount(usize),
+    #[error("jj:conflict-labels header is not valid UTF-8")]
+    ConflictLabelsNotUtf8,
+    #[error("jj:conflict-labels header has {0} labels")]
+    ConflictLabelsEvenCount(usize),
+    #[error("jj:conflict-labels header has {labels} labels for {trees} trees")]
+    ConflictLabelsMismatch { labels: usize, trees: usize },
+}
+
+/// Why [`encode_commit`] rejected a commit.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum EncodeCommitError {
+    #[error("root tree has {0} terms")]
+    RootTreeTermCount(usize),
+    #[error("{what} id has {len} bytes, expected {expected}")]
+    IdLength {
+        what: &'static str,
+        len: usize,
+        expected: usize,
+    },
+    #[error(transparent)]
+    UnsupportedIdLength(#[from] UnsupportedIdLength),
+    #[error("conflicted commit needs its first tree")]
+    MissingFirstTree,
+    #[error(transparent)]
+    Tree(#[from] EncodeTreeError),
+    #[error("cannot write a commit with no parents")]
+    NoParents,
+    #[error("the root commit cannot be a parent of a merge commit")]
+    RootParentOfMerge,
+    #[error("{labels} conflict labels for {trees} trees")]
+    ConflictLabelsMismatch { labels: usize, trees: usize },
+    #[error("conflict labels cannot contain newlines")]
+    NewlineInConflictLabel,
+    #[error("missing {0}")]
+    MissingSignature(&'static str),
+    #[error("{what} name or email {value:?} contains '<', '>' or a newline")]
+    InvalidIdentity { what: &'static str, value: String },
+    #[error("{0} time zone offset out of range")]
+    TzOffsetOutOfRange(&'static str),
+}
+
 /// The Git object type that stores objects of `kind`.
-pub fn git_type(kind: ObjectKind) -> &'static str {
+fn git_type(kind: ObjectKind) -> &'static str {
     match kind {
         ObjectKind::Commit => "commit",
         ObjectKind::Tree => "tree",
@@ -55,9 +183,13 @@ pub fn git_type(kind: ObjectKind) -> &'static str {
 
 /// Computes the Git object ID of `payload` stored as `kind`. Only SHA-1
 /// (`id_len` 20) is supported.
-pub fn object_id(kind: ObjectKind, payload: &[u8], id_len: usize) -> Result<Vec<u8>, String> {
+pub fn object_id(
+    kind: ObjectKind,
+    payload: &[u8],
+    id_len: usize,
+) -> Result<Vec<u8>, UnsupportedIdLength> {
     if id_len != 20 {
-        return Err(format!("unsupported object id length {id_len}"));
+        return Err(UnsupportedIdLength(id_len));
     }
     let mut hasher = sha1::Sha1::new();
     hasher.update(format!("{} {}\0", git_type(kind), payload.len()).as_bytes());
@@ -82,8 +214,13 @@ pub fn git_name_cmp(a: &[u8], a_is_tree: bool, b: &[u8], b_is_tree: bool) -> Ord
 }
 
 /// True if the entry's value is a tree.
-pub fn is_tree_entry(entry: &pb::TreeEntry) -> bool {
+pub(crate) fn is_tree_entry(entry: &pb::TreeEntry) -> bool {
     matches!(entry.value, Some(Value::TreeId(_)))
+}
+
+/// Whether Git accepts `name` as a tree entry name.
+fn is_valid_entry_name(name: &str) -> bool {
+    !(name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']))
 }
 
 /// Decodes a raw Git tree body.
@@ -91,7 +228,7 @@ pub fn is_tree_entry(entry: &pb::TreeEntry) -> bool {
 /// Entries keep the payload's (Git) order. Unsorted or duplicate entries,
 /// unknown modes, and names that are empty, `.`, `..`, contain `/` or are not
 /// valid UTF-8 are rejected.
-pub fn decode_tree(payload: &[u8], id_len: usize) -> Result<pb::Tree, String> {
+pub fn decode_tree(payload: &[u8], id_len: usize) -> Result<pb::Tree, DecodeTreeError> {
     let mut entries = Vec::new();
     let mut names: HashSet<&[u8]> = HashSet::new();
     let mut previous: Option<(&[u8], bool)> = None;
@@ -100,53 +237,53 @@ pub fn decode_tree(payload: &[u8], id_len: usize) -> Result<pb::Tree, String> {
         let space = rest
             .iter()
             .position(|&b| b == b' ')
-            .ok_or("truncated tree entry mode")?;
+            .ok_or(DecodeTreeError::TruncatedMode)?;
         let mode = &rest[..space];
         rest = &rest[space + 1..];
         let nul = rest
             .iter()
             .position(|&b| b == 0)
-            .ok_or("truncated tree entry name")?;
+            .ok_or(DecodeTreeError::TruncatedName)?;
         let name_bytes = &rest[..nul];
         rest = &rest[nul + 1..];
         if rest.len() < id_len {
-            return Err("truncated tree entry id".into());
+            return Err(DecodeTreeError::TruncatedId);
         }
         let id = Bytes::copy_from_slice(&rest[..id_len]);
         rest = &rest[id_len..];
 
         let name = std::str::from_utf8(name_bytes)
-            .map_err(|_| format!("tree entry name {name_bytes:?} is not valid UTF-8"))?;
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-            return Err(format!("invalid tree entry name {name:?}"));
+            .map_err(|_| DecodeTreeError::NameNotUtf8(name_bytes.to_vec()))?;
+        if !is_valid_entry_name(name) {
+            return Err(DecodeTreeError::InvalidName(name.to_owned()));
         }
         let value = match mode {
-            b"100644" | b"100664" => Value::File(pb::File {
+            MODE_FILE | MODE_FILE_GROUP_WRITABLE => Value::File(pb::File {
                 id,
                 executable: false,
             }),
-            b"100755" => Value::File(pb::File {
+            MODE_EXECUTABLE => Value::File(pb::File {
                 id,
                 executable: true,
             }),
-            b"120000" => Value::SymlinkId(id),
-            b"40000" | b"040000" => Value::TreeId(id),
-            b"160000" => Value::SubmoduleId(id),
+            MODE_SYMLINK => Value::SymlinkId(id),
+            MODE_TREE | MODE_TREE_ZERO_PADDED => Value::TreeId(id),
+            MODE_SUBMODULE => Value::SubmoduleId(id),
             _ => {
-                return Err(format!(
-                    "tree entry {name:?} has unsupported mode {:?}",
-                    String::from_utf8_lossy(mode)
-                ));
+                return Err(DecodeTreeError::UnsupportedMode {
+                    name: name.to_owned(),
+                    mode: String::from_utf8_lossy(mode).into_owned(),
+                });
             }
         };
         let is_tree = matches!(value, Value::TreeId(_));
         if let Some((prev_name, prev_is_tree)) = previous
             && git_name_cmp(prev_name, prev_is_tree, name_bytes, is_tree) != Ordering::Less
         {
-            return Err(format!("tree entries are not sorted at {name:?}"));
+            return Err(DecodeTreeError::NotSorted(name.to_owned()));
         }
         if !names.insert(name_bytes) {
-            return Err(format!("duplicate tree entry {name:?}"));
+            return Err(DecodeTreeError::Duplicate(name.to_owned()));
         }
         previous = Some((name_bytes, is_tree));
         entries.push(pb::TreeEntry {
@@ -169,7 +306,7 @@ struct Header<'a> {
 }
 
 /// Splits a raw commit into headers and message.
-fn split_commit(payload: &[u8]) -> Result<(Vec<Header<'_>>, &[u8]), String> {
+fn split_commit(payload: &[u8]) -> Result<(Vec<Header<'_>>, &[u8]), DecodeCommitError> {
     let mut headers = Vec::new();
     let mut pos = 0;
     loop {
@@ -184,7 +321,7 @@ fn split_commit(payload: &[u8]) -> Result<(Vec<Header<'_>>, &[u8]), String> {
                 .iter()
                 .position(|&b| b == b'\n')
                 .map(|n| from + n)
-                .ok_or("truncated commit header")
+                .ok_or(DecodeCommitError::TruncatedHeader)
         };
         let start = pos;
         let end = line_end(pos)?;
@@ -194,10 +331,7 @@ fn split_commit(payload: &[u8]) -> Result<(Vec<Header<'_>>, &[u8]), String> {
             .position(|&b| b == b' ')
             .filter(|&n| n > 0)
             .ok_or_else(|| {
-                format!(
-                    "malformed commit header line {:?}",
-                    String::from_utf8_lossy(line)
-                )
+                DecodeCommitError::MalformedHeaderLine(String::from_utf8_lossy(line).into_owned())
             })?;
         let name = &line[..name_len];
         let first = &payload[pos + name_len + 1..end];
@@ -227,34 +361,19 @@ fn split_commit(payload: &[u8]) -> Result<(Vec<Header<'_>>, &[u8]), String> {
     }
 }
 
-fn decode_hex(text: &[u8]) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
+/// Decodes an object ID written the way Git headers and the Git protocol
+/// write it: exactly `2 * id_len` lower-case hex digits.
+pub fn decode_object_id(hex: &[u8], id_len: usize) -> Option<Bytes> {
+    if hex.len() != 2 * id_len || hex.iter().any(|b| b.is_ascii_uppercase()) {
         return None;
     }
-    let digit = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    };
-    text.chunks_exact(2)
-        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
-        .collect()
-}
-
-/// Decodes a `tree`/`parent` header value: exactly `2 * id_len` lower-case
-/// hex digits.
-fn decode_object_id(value: &[u8], id_len: usize) -> Option<Bytes> {
-    if value.len() != 2 * id_len || value.iter().any(|b| b.is_ascii_uppercase()) {
-        return None;
-    }
-    decode_hex(value).map(Bytes::from)
+    hex::decode(hex).ok().map(Bytes::from)
 }
 
 /// Decodes jj's "reverse hex" (digits `z` to `k` for 0 to 15, either case),
 /// as used by the `change-id` header. Returns `None` for odd lengths and
 /// invalid digits.
-pub fn decode_reverse_hex(text: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode_reverse_hex(text: &[u8]) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }
@@ -328,12 +447,11 @@ fn parse_time(time: &str) -> Option<(i64, i32)> {
 
 /// Decodes an `author`/`committer` value (`name <email> seconds ±hhmm`).
 /// An unparsable time decodes as the epoch in UTC, like jj does.
-fn decode_signature(value: &[u8]) -> Result<pb::Signature, String> {
-    let bad = |what: &str| {
-        format!(
-            "malformed signature {:?}: {what}",
-            String::from_utf8_lossy(value)
-        )
+fn decode_signature(value: &[u8]) -> Result<pb::Signature, DecodeCommitError> {
+    let lossy = || String::from_utf8_lossy(value).into_owned();
+    let bad = |reason| DecodeCommitError::MalformedSignature {
+        value: lossy(),
+        reason,
     };
     let right = value
         .iter()
@@ -369,7 +487,7 @@ fn decode_signature(value: &[u8]) -> Result<pb::Signature, String> {
     let (seconds, offset) = parse_time(time).unwrap_or((0, 0));
     let timestamp_millis = seconds
         .checked_mul(1000)
-        .ok_or_else(|| bad("timestamp out of range"))?;
+        .ok_or_else(|| DecodeCommitError::TimestampOutOfRange(lossy()))?;
 
     let text = |bytes: &[u8]| {
         if bytes == EMPTY_STRING_PLACEHOLDER {
@@ -396,32 +514,33 @@ pub fn decode_commit(
     id: &[u8],
     payload: &[u8],
     format: &pb::ObjectFormat,
-) -> Result<pb::Commit, String> {
+) -> Result<pb::Commit, DecodeCommitError> {
     let id_len = format.object_id_length as usize;
     let change_id_len = format.change_id_length as usize;
     if id.len() != id_len {
-        return Err(format!(
-            "commit id has {} bytes, expected {id_len}",
-            id.len()
-        ));
+        return Err(DecodeCommitError::IdLength {
+            len: id.len(),
+            expected: id_len,
+        });
     }
     if id_len < change_id_len {
-        return Err(format!(
-            "change id length {change_id_len} exceeds object id length {id_len}"
-        ));
+        return Err(DecodeCommitError::ChangeIdTooLong {
+            change_id_len,
+            id_len,
+        });
     }
     let (headers, message) = split_commit(payload)?;
     let mut headers = headers.into_iter().peekable();
     let tree_value = expect_header(&mut headers, "tree")?;
-    let tree = decode_object_id(&tree_value, id_len).ok_or("malformed tree header")?;
+    let tree = decode_object_id(&tree_value, id_len).ok_or(DecodeCommitError::MalformedTree)?;
     let mut parents = Vec::new();
-    while headers.peek().is_some_and(|h| h.name == b"parent") {
-        let header = headers.next().unwrap();
-        let parent = (!header.multi_line)
-            .then(|| decode_object_id(&header.value, id_len))
-            .flatten()
-            .ok_or("malformed parent header")?;
-        parents.push(parent);
+    while let Some(header) = headers.next_if(|header| header.name == b"parent") {
+        if header.multi_line {
+            return Err(DecodeCommitError::MalformedParent);
+        }
+        parents.push(
+            decode_object_id(&header.value, id_len).ok_or(DecodeCommitError::MalformedParent)?,
+        );
     }
     let author = decode_signature(&expect_header(&mut headers, "author")?)?;
     let committer = decode_signature(&expect_header(&mut headers, "committer")?)?;
@@ -443,14 +562,16 @@ pub fn decode_commit(
             let terms = value
                 .split(|&b| b == b' ')
                 .map(|hex| {
-                    decode_hex(hex)
+                    hex::decode(hex)
+                        .ok()
                         .filter(|id| id.len() == id_len)
                         .map(Bytes::from)
                 })
                 .collect::<Option<Vec<_>>>()
-                .ok_or("invalid jj:trees header")?;
-            if terms.len() == 1 || terms.len().is_multiple_of(2) {
-                return Err(format!("jj:trees header has {} terms", terms.len()));
+                .ok_or(DecodeCommitError::InvalidJjTrees)?;
+            // A single term is a resolved tree, which jj writes as a plain `tree` header.
+            if terms.len() == 1 || !is_valid_term_count(terms.len()) {
+                return Err(DecodeCommitError::JjTreesTermCount(terms.len()));
             }
             let extra_trees = if terms.contains(&tree) {
                 Vec::new()
@@ -465,21 +586,17 @@ pub fn decode_commit(
         None => Vec::new(),
         Some(value) => {
             let value = std::str::from_utf8(value)
-                .map_err(|_| "jj:conflict-labels header is not valid UTF-8")?;
+                .map_err(|_| DecodeCommitError::ConflictLabelsNotUtf8)?;
             let labels: Vec<String> = value.split_terminator('\n').map(str::to_owned).collect();
-            if labels.len().is_multiple_of(2) {
-                return Err(format!(
-                    "jj:conflict-labels header has {} labels",
-                    labels.len()
-                ));
+            if !is_valid_term_count(labels.len()) {
+                return Err(DecodeCommitError::ConflictLabelsEvenCount(labels.len()));
             }
             let labeled = labels.len() > 1 && labels.iter().any(|label| !label.is_empty());
             if labeled && labels.len() != root_tree.len() {
-                return Err(format!(
-                    "jj:conflict-labels header has {} labels for {} trees",
-                    labels.len(),
-                    root_tree.len()
-                ));
+                return Err(DecodeCommitError::ConflictLabelsMismatch {
+                    labels: labels.len(),
+                    trees: root_tree.len(),
+                });
             }
             labels
         }
@@ -510,24 +627,17 @@ pub fn decode_commit(
 /// Takes the next header, which must be the single-line header `name`.
 fn expect_header<'a>(
     headers: &mut impl Iterator<Item = Header<'a>>,
-    name: &str,
-) -> Result<Cow<'a, [u8]>, String> {
+    name: &'static str,
+) -> Result<Cow<'a, [u8]>, DecodeCommitError> {
     match headers.next() {
         Some(header) if header.name == name.as_bytes() && !header.multi_line => Ok(header.value),
-        Some(header) => Err(format!(
-            "expected {name:?} header, found {:?}",
-            String::from_utf8_lossy(header.name)
-        )),
-        None => Err(format!("missing {name:?} header")),
+        Some(header) => Err(DecodeCommitError::UnexpectedHeader {
+            expected: name,
+            found: String::from_utf8_lossy(header.name).into_owned(),
+        }),
+        None => Err(DecodeCommitError::MissingHeader(name)),
     }
 }
-
-/// Git tree entry modes as jj's Git backend (through gitoxide) writes them.
-const MODE_FILE: &[u8] = b"100644";
-const MODE_EXECUTABLE: &[u8] = b"100755";
-const MODE_SYMLINK: &[u8] = b"120000";
-const MODE_TREE: &[u8] = b"40000";
-const MODE_SUBMODULE: &[u8] = b"160000";
 
 /// Name of the file jj adds to the synthesized tree of a conflicted commit.
 const CONFLICT_README_NAME: &str = "JJ-CONFLICT-README";
@@ -553,10 +663,10 @@ struct RawEntry<'a> {
 }
 
 impl<'a> RawEntry<'a> {
-    fn new(entry: &'a pb::TreeEntry) -> Result<Self, String> {
+    fn new(entry: &'a pb::TreeEntry) -> Result<Self, EncodeTreeError> {
         let name = entry.name.as_str();
-        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
-            return Err(format!("invalid tree entry name {name:?}"));
+        if !is_valid_entry_name(name) {
+            return Err(EncodeTreeError::InvalidName(name.to_owned()));
         }
         let (mode, id) = match &entry.value {
             Some(Value::File(file)) if file.executable => (MODE_EXECUTABLE, &file.id),
@@ -564,7 +674,7 @@ impl<'a> RawEntry<'a> {
             Some(Value::SymlinkId(id)) => (MODE_SYMLINK, id),
             Some(Value::TreeId(id)) => (MODE_TREE, id),
             Some(Value::SubmoduleId(id)) => (MODE_SUBMODULE, id),
-            None => return Err(format!("tree entry {name:?} has no value")),
+            None => return Err(EncodeTreeError::MissingValue(name.to_owned())),
         };
         Ok(Self {
             mode,
@@ -579,24 +689,24 @@ impl<'a> RawEntry<'a> {
 }
 
 /// Sorts `entries` in Git order and writes them as a tree body.
-fn write_tree_entries(mut entries: Vec<RawEntry<'_>>) -> Result<Vec<u8>, String> {
+fn write_tree_entries(mut entries: Vec<RawEntry<'_>>) -> Result<Vec<u8>, EncodeTreeError> {
     let mut names = HashSet::new();
     for entry in &entries {
         if !names.insert(entry.name.as_ref()) {
-            return Err(format!("duplicate tree entry {:?}", entry.name));
+            return Err(EncodeTreeError::Duplicate(entry.name.clone().into_owned()));
         }
     }
     if let Some(first) = entries.first() {
         let id_len = first.id.len();
         if id_len != 20 && id_len != 32 {
-            return Err(format!("tree entry id has {id_len} bytes"));
+            return Err(EncodeTreeError::UnsupportedIdLength(id_len));
         }
         if let Some(entry) = entries.iter().find(|entry| entry.id.len() != id_len) {
-            return Err(format!(
-                "tree entry {:?} has a {}-byte id, expected {id_len}",
-                entry.name,
-                entry.id.len()
-            ));
+            return Err(EncodeTreeError::MixedIdLengths {
+                name: entry.name.clone().into_owned(),
+                len: entry.id.len(),
+                expected: id_len,
+            });
         }
     }
     entries.sort_unstable_by(|a, b| {
@@ -626,7 +736,7 @@ fn write_tree_entries(mut entries: Vec<RawEntry<'_>>) -> Result<Vec<u8>, String>
 /// without a value and IDs of mixed or unsupported lengths are rejected.
 /// Non-executable files are written with mode `100644` and trees with
 /// `40000`.
-pub fn encode_tree(tree: &pb::Tree) -> Result<Vec<u8>, String> {
+pub fn encode_tree(tree: &pb::Tree) -> Result<Vec<u8>, EncodeTreeError> {
     let entries = tree
         .entries
         .iter()
@@ -681,21 +791,22 @@ pub fn encode_commit(
     commit: &pb::Commit,
     format: &pb::ObjectFormat,
     first_tree: Option<&pb::Tree>,
-) -> Result<EncodedCommit, String> {
+) -> Result<EncodedCommit, EncodeCommitError> {
     let id_len = format.object_id_length as usize;
-    let check_id = |what: &str, id: &[u8]| {
+    let check_id = |what, id: &[u8]| {
         if id.len() == id_len {
             Ok(())
         } else {
-            Err(format!(
-                "{what} id has {} bytes, expected {id_len}",
-                id.len()
-            ))
+            Err(EncodeCommitError::IdLength {
+                what,
+                len: id.len(),
+                expected: id_len,
+            })
         }
     };
     let terms = &commit.root_tree;
-    if terms.is_empty() || terms.len().is_multiple_of(2) {
-        return Err(format!("root tree has {} terms", terms.len()));
+    if !is_valid_term_count(terms.len()) {
+        return Err(EncodeCommitError::RootTreeTermCount(terms.len()));
     }
     for term in terms {
         check_id("root tree", term)?;
@@ -703,25 +814,27 @@ pub fn encode_commit(
 
     let mut extra_objects = Vec::new();
     let (tree_id, conflict_tree) = if let [tree] = terms.as_slice() {
-        (tree.to_vec(), None)
+        (tree.clone(), None)
     } else {
-        let first_tree = first_tree.ok_or("conflicted commit needs its first tree")?;
+        let first_tree = first_tree.ok_or(EncodeCommitError::MissingFirstTree)?;
         let readme_id = object_id(ObjectKind::File, CONFLICT_README, id_len)?;
-        let mut entries: Vec<RawEntry<'_>> = Vec::new();
-        for (i, id) in terms.iter().skip(1).step_by(2).enumerate() {
-            entries.push(RawEntry {
-                mode: MODE_TREE,
-                name: Cow::Owned(format!(".jjconflict-base-{i}")),
-                id,
-            });
-        }
-        for (i, id) in terms.iter().step_by(2).enumerate() {
-            entries.push(RawEntry {
-                mode: MODE_TREE,
-                name: Cow::Owned(format!(".jjconflict-side-{i}")),
-                id,
-            });
-        }
+        let term_entry = |side: &str, i: usize, id| RawEntry {
+            mode: MODE_TREE,
+            name: Cow::Owned(format!(".jjconflict-{side}-{i}")),
+            id,
+        };
+        let bases = terms
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .enumerate()
+            .map(|(i, id)| term_entry("base", i, id));
+        let sides = terms
+            .iter()
+            .step_by(2)
+            .enumerate()
+            .map(|(i, id)| term_entry("side", i, id));
+        let mut entries: Vec<RawEntry<'_>> = bases.chain(sides).collect();
         entries.push(RawEntry {
             mode: MODE_FILE,
             name: Cow::Borrowed(CONFLICT_README_NAME),
@@ -735,7 +848,7 @@ pub fn encode_commit(
         let payload = write_tree_entries(entries)?;
         extra_objects.push((ObjectKind::File, CONFLICT_README.to_vec()));
         (
-            object_id(ObjectKind::Tree, &payload, id_len)?,
+            Bytes::from(object_id(ObjectKind::Tree, &payload, id_len)?),
             Some(payload),
         )
     };
@@ -747,13 +860,13 @@ pub fn encode_commit(
     }
 
     if commit.parents.is_empty() {
-        return Err("cannot write a commit with no parents".into());
+        return Err(EncodeCommitError::NoParents);
     }
     let mut parents = Vec::new();
     for parent in &commit.parents {
         if *parent == format.root_commit_id {
             if commit.parents.len() > 1 {
-                return Err("the root commit cannot be a parent of a merge commit".into());
+                return Err(EncodeCommitError::RootParentOfMerge);
             }
         } else {
             check_id("parent", parent)?;
@@ -764,14 +877,13 @@ pub fn encode_commit(
     let labels = &commit.conflict_labels;
     if labels.len() > 1 {
         if labels.len() != terms.len() {
-            return Err(format!(
-                "{} conflict labels for {} trees",
-                labels.len(),
-                terms.len()
-            ));
+            return Err(EncodeCommitError::ConflictLabelsMismatch {
+                labels: labels.len(),
+                trees: terms.len(),
+            });
         }
         if labels.iter().any(|label| label.contains('\n')) {
-            return Err("conflict labels cannot contain newlines".into());
+            return Err(EncodeCommitError::NewlineInConflictLabel);
         }
     }
 
@@ -780,8 +892,8 @@ pub fn encode_commit(
     for parent in parents {
         write_header(&mut out, b"parent", hex::encode(parent).as_bytes());
     }
-    write_signature(&mut out, b"author", commit.author.as_ref())?;
-    write_signature(&mut out, b"committer", commit.committer.as_ref())?;
+    write_signature(&mut out, "author", commit.author.as_ref())?;
+    write_signature(&mut out, "committer", commit.committer.as_ref())?;
     if labels.len() > 1 {
         let mut value = labels.join("\n");
         value.push('\n');
@@ -824,16 +936,16 @@ fn write_header(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 /// gitoxide's signature writer.
 fn write_signature(
     out: &mut Vec<u8>,
-    name: &[u8],
+    name: &'static str,
     signature: Option<&pb::Signature>,
-) -> Result<(), String> {
-    let what = String::from_utf8_lossy(name);
-    let signature = signature.ok_or_else(|| format!("missing {what}"))?;
-    fn token<'a>(what: &str, value: &'a str) -> Result<&'a [u8], String> {
+) -> Result<(), EncodeCommitError> {
+    let signature = signature.ok_or(EncodeCommitError::MissingSignature(name))?;
+    fn token<'a>(what: &'static str, value: &'a str) -> Result<&'a [u8], EncodeCommitError> {
         if value.contains(['<', '>', '\n']) {
-            Err(format!(
-                "{what} name or email {value:?} contains '<', '>' or a newline"
-            ))
+            Err(EncodeCommitError::InvalidIdentity {
+                what,
+                value: value.to_owned(),
+            })
         } else if value.is_empty() {
             Ok(EMPTY_STRING_PLACEHOLDER)
         } else {
@@ -844,19 +956,19 @@ fn write_signature(
     let offset = signature
         .tz_offset_minutes
         .checked_mul(60)
-        .ok_or_else(|| format!("{what} time zone offset out of range"))?;
+        .ok_or(EncodeCommitError::TzOffsetOutOfRange(name))?;
     let offset_abs = offset.unsigned_abs();
     let hours = offset_abs / 3600;
     let minutes = (offset_abs - hours * 3600) / 60;
     if hours > 99 {
-        return Err(format!("{what} time zone offset out of range"));
+        return Err(EncodeCommitError::TzOffsetOutOfRange(name));
     }
     let sign = if offset < 0 { '-' } else { '+' };
-    out.extend_from_slice(name);
+    out.extend_from_slice(name.as_bytes());
     out.push(b' ');
-    out.extend_from_slice(token(&what, &signature.name)?);
+    out.extend_from_slice(token(name, &signature.name)?);
     out.extend_from_slice(b" <");
-    out.extend_from_slice(token(&what, &signature.email)?);
+    out.extend_from_slice(token(name, &signature.email)?);
     out.extend_from_slice(format!("> {seconds} {sign}{hours:02}{minutes:02}\n").as_bytes());
     Ok(())
 }
@@ -879,7 +991,9 @@ pub fn encode_reverse_hex(bytes: &[u8]) -> String {
 /// Like jj (through gitoxide's `CommitRefIter::signature`), only a `gpgsig`
 /// header counts: a commit signed only with `gpgsig-sha256` yields `None`,
 /// even though [`decode_commit`] reports it as signed.
-pub fn commit_signature(payload: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+pub fn commit_signature(
+    payload: &[u8],
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, DecodeCommitError> {
     let (headers, _) = split_commit(payload)?;
     let Some(header) = headers.iter().find(|header| header.name == b"gpgsig") else {
         return Ok(None);
@@ -890,7 +1004,7 @@ pub fn commit_signature(payload: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, St
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Fixtures are raw object bodies written by `git` and `jj` 0.44 and
@@ -908,7 +1022,7 @@ mod tests {
         Bytes::from(hex::decode(hex).unwrap())
     }
 
-    fn format() -> pb::ObjectFormat {
+    pub(crate) fn format() -> pb::ObjectFormat {
         pb::ObjectFormat {
             name: FORMAT_NAME.into(),
             object_id_length: 20,
@@ -1017,19 +1131,16 @@ mod tests {
             .is_err()
         );
         assert!(decode_tree(&raw_tree(&[("100644", "b"), ("100644", "b")]), 20).is_err());
-        // Modes.
         assert!(decode_tree(&raw_tree(&[("100664", "x")]), 20).is_ok());
         assert!(decode_tree(&raw_tree(&[("040000", "x")]), 20).is_ok());
         assert!(decode_tree(&raw_tree(&[("100600", "x")]), 20).is_err());
         assert!(decode_tree(&raw_tree(&[("644", "x")]), 20).is_err());
-        // Names.
         for name in ["", ".", "..", "a/b"] {
             assert!(decode_tree(&raw_tree(&[("100644", name)]), 20).is_err());
         }
         let mut non_utf8 = b"100644 \xff\0".to_vec();
         non_utf8.extend_from_slice(&[7; 20]);
         assert!(decode_tree(&non_utf8, 20).is_err());
-        // Truncation.
         let full = raw_tree(&[("100644", "x")]);
         for len in 1..full.len() {
             assert!(decode_tree(&full[..len], 20).is_err(), "{len}");
@@ -1318,11 +1429,9 @@ mod tests {
             )
             .is_err()
         );
-        // Bad ids.
         assert!(decode(format!("tree {}\n{sig}", "A".repeat(40)).as_bytes()).is_err());
         assert!(decode(format!("tree abc\n{sig}").as_bytes()).is_err());
         assert!(decode(format!("{tree}parent xyz\n{sig}").as_bytes()).is_err());
-        // Bad signature.
         assert!(
             decode(format!("{tree}author A a@b 1 +0000\ncommitter A <a@b> 1 +0000\n").as_bytes())
                 .is_err()

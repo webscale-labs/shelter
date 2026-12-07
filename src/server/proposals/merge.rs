@@ -89,7 +89,6 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use shelter_proto::ObjectKind;
-use shelter_proto::ids::to_hex;
 use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
 use shelter_proto::pb::ref_update_result::Outcome;
@@ -272,7 +271,7 @@ impl PendingMerge {
             target
                 .as_ref()
                 .and_then(pb::RefTarget::as_normal)
-                .map(|id| to_hex(id))
+                .map(|id| hex::encode(id))
         };
         let source_kind = if self.source_is_proposal {
             pb::RefKind::Proposal

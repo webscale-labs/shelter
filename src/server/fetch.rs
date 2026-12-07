@@ -38,7 +38,6 @@ use prost::Message as _;
 use shelter_proto::ObjectKind;
 use shelter_proto::http::CAPABILITY_ABORT_RECORD;
 use shelter_proto::http::CONTENT_TYPE_FETCH;
-use shelter_proto::ids::to_hex;
 use shelter_proto::pack;
 use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
@@ -134,7 +133,10 @@ fn select(project: &Project, view: pb::View, request: &pb::FetchRequest) -> ApiR
             {
                 for id in target.added_ids() {
                     let node = graph.lookup(id).ok_or_else(|| {
-                        ApiError::internal(format!("ref target {} is not in the graph", to_hex(id)))
+                        ApiError::internal(format!(
+                            "ref target {} is not in the graph",
+                            hex::encode(id)
+                        ))
                     })?;
                     wants.push(node);
                 }
@@ -143,7 +145,7 @@ fn select(project: &Project, view: pb::View, request: &pb::FetchRequest) -> ApiR
                 let node = graph.lookup(id).ok_or_else(|| {
                     ApiError::not_found(
                         "unknown_commit",
-                        format!("commit {} not found", to_hex(id)),
+                        format!("commit {} not found", hex::encode(id)),
                     )
                 })?;
                 wants.push(node);
@@ -207,7 +209,7 @@ fn choose_frames(
     let mut frames = Vec::with_capacity(items.len());
     for item in items {
         let loc = project.locate(item.kind, &item.id).ok_or_else(|| {
-            ApiError::internal(format!("{} {} vanished", item.kind, to_hex(&item.id)))
+            ApiError::internal(format!("{} {} vanished", item.kind, hex::encode(&item.id)))
         })?;
         let frame = match &loc.delta {
             Some(delta)

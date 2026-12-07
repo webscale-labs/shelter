@@ -31,7 +31,7 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
 use shelter_proto::ObjectKind;
-use shelter_proto::ids::to_hex;
+use shelter_proto::git;
 use shelter_proto::pb;
 use shelter_proto::walk::ObjectSource;
 use shelter_proto::walk::Planner;
@@ -547,14 +547,10 @@ impl FetchArgs {
     /// Parses a `have`, `shallow`, `deepen*`, `filter` or `done` line.
     /// Returns `false` for other lines.
     fn parse_line(&mut self, line: &str) -> Result<bool, Response> {
-        let oid = |hex| {
-            decode_sha1_hex(hex)
-                .map_err(|err| plain_error(StatusCode::BAD_REQUEST, format!("{err}\n")))
-        };
         if let Some(hex) = line.strip_prefix("have ") {
-            self.haves.push(oid(hex)?);
+            self.haves.push(parse_oid(hex)?);
         } else if let Some(hex) = line.strip_prefix("shallow ") {
-            self.shallow.push(oid(hex)?);
+            self.shallow.push(parse_oid(hex)?);
         } else if let Some(depth) = line.strip_prefix("deepen ") {
             match depth.parse::<u32>() {
                 Ok(depth) if depth > 0 => self.depth = Some(depth),
@@ -711,9 +707,9 @@ async fn handle_v2_fetch(project: Arc<Project>, lines: &[&str]) -> Response {
     let mut wait_for_done = false;
     for &line in lines {
         if let Some(hex_oid) = line.strip_prefix("want ") {
-            match decode_sha1_hex(hex_oid) {
+            match parse_oid(hex_oid) {
                 Ok(oid) => args.wants.push(oid),
-                Err(err) => return plain_error(StatusCode::BAD_REQUEST, format!("{err}\n")),
+                Err(response) => return response,
             }
         } else if line == "thin-pack" {
             args.thin_pack = true;
@@ -786,11 +782,9 @@ async fn handle_v1_upload_pack(project: Arc<Project>, packets: &[Pkt<'_>]) -> Re
                     let Some(hex_oid) = parts.next() else {
                         return plain_error(StatusCode::BAD_REQUEST, "malformed want line\n");
                     };
-                    match decode_sha1_hex(hex_oid) {
+                    match parse_oid(hex_oid) {
                         Ok(oid) => args.wants.push(oid),
-                        Err(err) => {
-                            return plain_error(StatusCode::BAD_REQUEST, format!("{err}\n"));
-                        }
+                        Err(response) => return response,
                     }
                     if args.wants.len() == 1 {
                         for cap in parts {
@@ -853,11 +847,9 @@ async fn handle_v1_upload_pack(project: Arc<Project>, packets: &[Pkt<'_>]) -> Re
                     break;
                 }
                 if let Some(hex_oid) = line.strip_prefix("have ") {
-                    match decode_sha1_hex(hex_oid) {
+                    match parse_oid(hex_oid) {
                         Ok(oid) => args.haves.push(oid),
-                        Err(err) => {
-                            return plain_error(StatusCode::BAD_REQUEST, format!("{err}\n"));
-                        }
+                        Err(response) => return response,
                     }
                 }
                 idx += 1;
@@ -989,7 +981,7 @@ fn negotiate(project: &Project, args: &FetchArgs) -> Result<Negotiation, Respons
                 return Err(err_response(format!(
                     "upload-pack: not our ref {}; the project changed since its refs were \
                      listed, run the command again",
-                    to_hex(id)
+                    hex::encode(id)
                 )));
             };
             want_nodes.push(node);
@@ -1380,17 +1372,14 @@ fn push_sideband(out: &mut Vec<u8>, channel: u8, data: &[u8], max_chunk: usize) 
     }
 }
 
-fn decode_sha1_hex(hex_oid: &str) -> Result<Bytes, String> {
-    if hex_oid.len() != 40
-        || !hex_oid
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(format!("invalid object id {hex_oid:?}"));
-    }
-    hex::decode(hex_oid)
-        .map(Bytes::from)
-        .map_err(|_| format!("invalid object id {hex_oid:?}"))
+/// Parses a SHA-1 object ID of a request line; a malformed one is a `400` response.
+fn parse_oid(hex_oid: &str) -> Result<Bytes, Response> {
+    git::decode_object_id(hex_oid.as_bytes(), 20).ok_or_else(|| {
+        plain_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid object id {hex_oid:?}\n"),
+        )
+    })
 }
 
 #[cfg(test)]

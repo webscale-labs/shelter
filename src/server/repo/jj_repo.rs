@@ -66,6 +66,7 @@ use jj_lib::simple_op_store::SimpleOpStore;
 use jj_lib::transaction::Transaction;
 use lru::LruCache;
 use parking_lot::Mutex;
+use shelter_proto::ids::is_valid_term_count;
 use shelter_proto::pb;
 use tokio::sync::Semaphore;
 
@@ -711,7 +712,7 @@ fn ref_targets(refs: &[pb::Ref]) -> BTreeMap<RefNameBuf, RefTarget> {
                 .iter()
                 .map(|id| (!id.is_empty()).then(|| CommitId::from_bytes(id)))
                 .collect();
-            if terms.len() % 2 == 0 {
+            if !is_valid_term_count(terms.len()) {
                 return None;
             }
             let target = RefTarget::from_merge(Merge::from_vec(terms));

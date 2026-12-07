@@ -4,7 +4,9 @@
 //! unset; [`validate_ref_target`] rejects every other encoding of "absent".
 
 use bytes::Bytes;
+use thiserror::Error;
 
+use crate::ids::is_valid_term_count;
 use crate::pb;
 
 impl pb::RefTarget {
@@ -27,35 +29,43 @@ impl pb::RefTarget {
     }
 }
 
+/// Why [`validate_ref_target`] rejected a target.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum RefTargetError {
+    #[error("ref target has no terms")]
+    NoTerms,
+    #[error("ref target has {0} terms")]
+    EvenTermCount(usize),
+    #[error("absent ref target must be encoded as an unset field")]
+    AllTermsEmpty,
+    #[error("ref target term has {len} bytes, expected {expected}")]
+    BadTermLength { len: usize, expected: usize },
+}
+
 /// Checks that a present target is well formed: an odd number of terms,
 /// each either empty (absent inside a conflict) or an `id_len`-byte commit
 /// ID, and not every term empty.
-pub fn validate_ref_target(target: &pb::RefTarget, id_len: usize) -> Result<(), String> {
+pub fn validate_ref_target(target: &pb::RefTarget, id_len: usize) -> Result<(), RefTargetError> {
     let terms = &target.terms;
     if terms.is_empty() {
-        return Err("ref target has no terms".into());
+        return Err(RefTargetError::NoTerms);
     }
-    if terms.len().is_multiple_of(2) {
-        return Err(format!("ref target has {} terms", terms.len()));
+    if !is_valid_term_count(terms.len()) {
+        return Err(RefTargetError::EvenTermCount(terms.len()));
     }
     if terms.iter().all(|term| term.is_empty()) {
-        return Err("absent ref target must be encoded as an unset field".into());
+        return Err(RefTargetError::AllTermsEmpty);
     }
     if let Some(term) = terms
         .iter()
         .find(|term| !term.is_empty() && term.len() != id_len)
     {
-        return Err(format!(
-            "ref target term has {} bytes, expected {id_len}",
-            term.len()
-        ));
+        return Err(RefTargetError::BadTermLength {
+            len: term.len(),
+            expected: id_len,
+        });
     }
     Ok(())
-}
-
-/// Compares two optional targets (`None` = absent).
-pub fn same_target(a: Option<&pb::RefTarget>, b: Option<&pb::RefTarget>) -> bool {
-    a == b
 }
 
 impl pb::RefKind {
@@ -110,22 +120,19 @@ mod tests {
 
     #[test]
     fn validation() {
-        assert!(validate_ref_target(&target(&[b"aa"]), 2).is_ok());
-        assert!(validate_ref_target(&target(&[b"aa", b"", b"bb"]), 2).is_ok());
-        assert!(validate_ref_target(&target(&[]), 2).is_err());
-        assert!(validate_ref_target(&target(&[b""]), 2).is_err());
-        assert!(validate_ref_target(&target(&[b"", b"", b""]), 2).is_err());
-        assert!(validate_ref_target(&target(&[b"aa", b"bb"]), 2).is_err());
-        assert!(validate_ref_target(&target(&[b"aaa"]), 2).is_err());
-        assert!(validate_ref_target(&target(&[b"aa", b"b", b"cc"]), 2).is_err());
-    }
-
-    #[test]
-    fn comparison() {
-        let a = pb::RefTarget::normal(Bytes::from_static(b"a"));
-        assert!(same_target(None, None));
-        assert!(same_target(Some(&a), Some(&a.clone())));
-        assert!(!same_target(Some(&a), None));
+        let validate = |terms: &[&'static [u8]]| validate_ref_target(&target(terms), 2);
+        assert_eq!(validate(&[b"aa"]), Ok(()));
+        assert_eq!(validate(&[b"aa", b"", b"bb"]), Ok(()));
+        assert_eq!(validate(&[]), Err(RefTargetError::NoTerms));
+        assert_eq!(validate(&[b""]), Err(RefTargetError::AllTermsEmpty));
+        assert_eq!(validate(&[b"", b"", b""]), Err(RefTargetError::AllTermsEmpty));
+        assert_eq!(
+            validate(&[b"aa", b"bb"]),
+            Err(RefTargetError::EvenTermCount(2))
+        );
+        let bad_length = |len| Err(RefTargetError::BadTermLength { len, expected: 2 });
+        assert_eq!(validate(&[b"aaa"]), bad_length(3));
+        assert_eq!(validate(&[b"aa", b"b", b"cc"]), bad_length(1));
     }
 
     #[test]

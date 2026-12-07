@@ -44,7 +44,6 @@ use sea_orm::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use shelter_proto::ids::to_hex;
 use shelter_proto::pb;
 use shelter_proto::refs::proposal_ref_name;
 use treat::axum::http::StatusCode;
@@ -534,7 +533,7 @@ async fn overlay_stack(
         let base_node = graph.lookup(base).ok_or_else(|| {
             ApiError::internal(format!(
                 "bookmark target {} is not in the graph",
-                to_hex(base)
+                hex::encode(base)
             ))
         })?;
         let unknown = |id: &Bytes| {
@@ -542,7 +541,7 @@ async fn overlay_stack(
                 "unknown_commit",
                 format!(
                     "commit {} is not on the server and not in the uploaded packs",
-                    to_hex(id)
+                    hex::encode(id)
                 ),
             )
         };
@@ -1018,7 +1017,7 @@ async fn close_ref(state: &AppState, target: &Target, row: &Row) -> ApiResult<u6
     let live = |kind, name: &str| {
         rows::view_target(&view, kind, name)
             .and_then(pb::RefTarget::as_normal)
-            .map(|id| to_hex(id))
+            .map(|id| hex::encode(id))
     };
     let mut ids: Vec<String> = latest
         .iter()
@@ -1453,7 +1452,7 @@ pub(super) async fn evaluate(
     let live = |kind, name: &str| {
         rows::view_target(view, kind, name)
             .and_then(pb::RefTarget::as_normal)
-            .map(|id| to_hex(id))
+            .map(|id| hex::encode(id))
     };
     let mut gate_error = None;
     let (mut head, mut base) = (None, None);

@@ -115,7 +115,7 @@ fn validate_payload(
             format!("{} {}: {message}", frame.kind, short_hex(frame.id)),
         )
     };
-    let actual = git::object_id(frame.kind, payload, id_len).map_err(bad)?;
+    let actual = git::object_id(frame.kind, payload, id_len).map_err(|err| bad(err.to_string()))?;
     if actual != frame.id {
         return Err(ApiError::bad_request(
             "object_id_mismatch",
@@ -129,11 +129,12 @@ fn validate_payload(
     }
     match frame.kind {
         ObjectKind::Commit => {
-            let commit = git::decode_commit(frame.id, payload, format).map_err(bad)?;
+            let commit = git::decode_commit(frame.id, payload, format)
+                .map_err(|err| bad(err.to_string()))?;
             Ok(Some(commit))
         }
         ObjectKind::Tree => {
-            git::decode_tree(payload, id_len).map_err(bad)?;
+            git::decode_tree(payload, id_len).map_err(|err| bad(err.to_string()))?;
             Ok(None)
         }
         ObjectKind::Symlink => {

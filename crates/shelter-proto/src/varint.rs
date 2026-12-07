@@ -5,8 +5,22 @@
 //! Encodings longer than necessary are rejected so that every value has
 //! exactly one representation.
 
+use thiserror::Error;
+
 /// Maximum encoded length of a `u64`.
 pub const MAX_LEN: usize = 10;
+
+/// Why [`decode`] failed.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum DecodeError {
+    /// Fewer than [`MAX_LEN`] bytes, all with the continuation bit set: more
+    /// bytes may complete the varint.
+    #[error("truncated varint")]
+    Truncated,
+    /// Overflows 64 bits, is longer than [`MAX_LEN`] bytes or is not minimal.
+    #[error("invalid varint")]
+    Malformed,
+}
 
 pub fn encode(mut value: u64, out: &mut Vec<u8>) {
     while value >= 0x80 {
@@ -22,24 +36,27 @@ pub fn encoded_len(value: u64) -> usize {
 }
 
 /// Decodes a varint from the start of `buf`, returning the value and the
-/// number of bytes consumed. Returns `None` if `buf` is truncated, the value
-/// overflows 64 bits, or the encoding is not minimal.
-pub fn decode(buf: &[u8]) -> Option<(u64, usize)> {
+/// number of bytes consumed.
+pub fn decode(buf: &[u8]) -> Result<(u64, usize), DecodeError> {
     let mut value: u64 = 0;
     for (i, &byte) in buf.iter().enumerate().take(MAX_LEN) {
         let group = u64::from(byte & 0x7f);
         if i == MAX_LEN - 1 && group > 1 {
-            return None; // overflow
+            return Err(DecodeError::Malformed); // overflow
         }
         value |= group << (7 * i);
         if byte & 0x80 == 0 {
             if i > 0 && byte == 0 {
-                return None; // non-minimal encoding
+                return Err(DecodeError::Malformed); // non-minimal encoding
             }
-            return Some((value, i + 1));
+            return Ok((value, i + 1));
         }
     }
-    None
+    if buf.len() < MAX_LEN {
+        Err(DecodeError::Truncated)
+    } else {
+        Err(DecodeError::Malformed)
+    }
 }
 
 #[cfg(test)]
@@ -62,19 +79,19 @@ mod tests {
             let mut buf = Vec::new();
             encode(value, &mut buf);
             assert_eq!(buf.len(), encoded_len(value), "{value}");
-            assert_eq!(decode(&buf), Some((value, buf.len())), "{value}");
+            assert_eq!(decode(&buf), Ok((value, buf.len())), "{value}");
         }
     }
 
     #[test]
     fn rejects_bad_encodings() {
-        assert_eq!(decode(&[]), None);
-        assert_eq!(decode(&[0x80]), None); // truncated
-        assert_eq!(decode(&[0x80, 0x00]), None); // non-minimal
-        assert_eq!(decode(&[0xff; 11]), None); // too long
+        assert_eq!(decode(&[]), Err(DecodeError::Truncated));
+        assert_eq!(decode(&[0x80]), Err(DecodeError::Truncated));
+        assert_eq!(decode(&[0x80, 0x00]), Err(DecodeError::Malformed)); // non-minimal
+        assert_eq!(decode(&[0xff; 11]), Err(DecodeError::Malformed)); // too long
         assert_eq!(
             decode(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]),
-            None
+            Err(DecodeError::Malformed)
         ); // overflow
     }
 }

@@ -64,7 +64,6 @@ use sea_orm::{
     QueryFilter, TransactionTrait,
 };
 use serde_json::json;
-use shelter_proto::ids::to_hex;
 use shelter_proto::pb;
 
 use super::merge;
@@ -434,7 +433,7 @@ impl Run<'_> {
             );
             return Ok(None);
         };
-        let head = to_hex(head);
+        let head = hex::encode(head);
         let previous = self.latest(&proposal.id).await?;
         let merged = self.merged_at(&proposal.id, seq).await?;
         if !merged && previous.as_ref().is_some_and(|latest| latest.head == head) {
@@ -443,7 +442,7 @@ impl Run<'_> {
         let base = match rows::view_target(view, pb::RefKind::Bookmark, &proposal.to_bookmark)
             .and_then(pb::RefTarget::as_normal)
         {
-            Some(base) => to_hex(base),
+            Some(base) => hex::encode(base),
             None => match &previous {
                 Some(latest) => latest.base.clone(),
                 None => {
@@ -498,7 +497,7 @@ impl Run<'_> {
             );
             return Ok(None);
         };
-        let target = to_hex(target);
+        let target = hex::encode(target);
         let previous = self.latest(&proposal.id).await?;
         if previous
             .as_ref()
@@ -793,12 +792,12 @@ fn trunk_move(bookmark: &str, op: &pb::StoredOperation) -> Option<(Option<String
         .changes
         .iter()
         .find(|change| change.kind() == pb::RefKind::Bookmark && change.name == bookmark)?;
-    let after = to_hex(change.new_target.as_ref()?.as_normal()?);
+    let after = hex::encode(change.new_target.as_ref()?.as_normal()?);
     let before = change
         .old_target
         .as_ref()
         .and_then(pb::RefTarget::as_normal)
-        .map(|id| to_hex(id));
+        .map(|id| hex::encode(id));
     if before.as_deref() == Some(after.as_str()) {
         return None;
     }

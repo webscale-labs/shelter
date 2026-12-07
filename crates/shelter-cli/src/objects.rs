@@ -180,7 +180,7 @@ impl ObjectSource for GitObjects {
             git::decode_commit(id, &raw, &self.format).map_err(|message| WalkError::Malformed {
                 kind: ObjectKind::Commit,
                 id: hex::encode(id),
-                message,
+                message: message.to_string(),
             })?;
         Ok(Arc::new(commit))
     }
@@ -195,7 +195,7 @@ impl ObjectSource for GitObjects {
                 WalkError::Malformed {
                     kind: ObjectKind::Tree,
                     id: hex::encode(id),
-                    message,
+                    message: message.to_string(),
                 }
             })?;
         let tree = Arc::new(tree);
@@ -663,11 +663,12 @@ impl<'a> Importer<'a> {
         match kind {
             ObjectKind::Tree => {
                 git::decode_tree(&payload, self.objects.format.object_id_length as usize)
-                    .map_err(malformed)?;
+                    .map_err(|err| malformed(err.to_string()))?;
             }
             ObjectKind::Commit => {
                 let commit =
-                    git::decode_commit(&id, &payload, &self.objects.format).map_err(malformed)?;
+                    git::decode_commit(&id, &payload, &self.objects.format)
+                        .map_err(|err| malformed(err.to_string()))?;
                 if !self.wrote_empty_tree {
                     let empty = self.objects.format.empty_tree_id.clone();
                     self.objects.write_raw(ObjectKind::Tree, &empty, b"")?;

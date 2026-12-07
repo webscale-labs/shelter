@@ -217,7 +217,7 @@ impl ShelterBackend {
         let payload =
             Self::scratch(ObjectKind::Tree, &id).ok_or_else(|| not_found(ObjectKind::Tree, &id))?;
         let tree = git::decode_tree(&payload, self.id_len())
-            .map_err(|err| read_err(ObjectKind::Tree, &id, err))?;
+            .map_err(|err| read_err(ObjectKind::Tree, &id, err.to_string()))?;
         Ok(Arc::new(tree))
     }
 
@@ -233,7 +233,7 @@ impl ShelterBackend {
         let job = job::current().ok_or_else(|| {
             write_err(
                 kind,
-                "jj may only write objects inside a job (see `crate::server::repo::job`)".into(),
+                "jj may only write objects inside a job (see `crate::server::repo::job`)",
             )
         })?;
         job.scratch()
@@ -337,7 +337,10 @@ fn read_err(kind: ObjectKind, id: &[u8], err: impl Into<ReadError>) -> BackendEr
     }
 }
 
-fn write_err(kind: ObjectKind, err: String) -> BackendError {
+fn write_err(
+    kind: ObjectKind,
+    err: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> BackendError {
     BackendError::WriteObject {
         object_type: object_type(kind),
         source: err.into(),
@@ -545,7 +548,7 @@ impl Backend for ShelterBackend {
         let payload = Self::scratch(ObjectKind::Commit, id.as_bytes())
             .ok_or_else(|| not_found(ObjectKind::Commit, id.as_bytes()))?;
         let commit = git::decode_commit(id.as_bytes(), &payload, &self.format)
-            .map_err(|err| read_err(ObjectKind::Commit, id.as_bytes(), err))?;
+            .map_err(|err| read_err(ObjectKind::Commit, id.as_bytes(), err.to_string()))?;
         let secure_sig = if commit.signed {
             signature_of(&payload)?
         } else {

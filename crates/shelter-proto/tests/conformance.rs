@@ -11,18 +11,23 @@ use serde_json::Value;
 use serde_json::json;
 use shelter_proto::ObjectKind;
 use shelter_proto::git;
+use shelter_proto::git::DecodeCommitError;
+use shelter_proto::git::DecodeTreeError;
 use shelter_proto::http;
 use shelter_proto::pack::Encoding;
+use shelter_proto::pack::Malformed;
 use shelter_proto::pack::OwnedFrame;
 use shelter_proto::pack::PackDecoder;
 use shelter_proto::pack::PackError;
 use shelter_proto::pack::PackReader;
+use shelter_proto::pack::PayloadError;
 use shelter_proto::pb;
 use shelter_proto::pb::tree_entry::Value as EntryValue;
+use shelter_proto::refs::RefTargetError;
 use shelter_proto::refs::validate_ref_target;
 use shelter_proto::varint;
 
-pub fn load(file: &str) -> Vec<Value> {
+fn load(file: &str) -> Vec<Value> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../conformance")
         .join(file);
@@ -44,13 +49,13 @@ pub fn load(file: &str) -> Vec<Value> {
     cases
 }
 
-pub fn str_field<'a>(case: &'a Value, key: &str) -> &'a str {
+fn str_field<'a>(case: &'a Value, key: &str) -> &'a str {
     case[key]
         .as_str()
         .unwrap_or_else(|| panic!("field {key:?} missing or not a string in {case}"))
 }
 
-pub fn hex_field(case: &Value, key: &str) -> Vec<u8> {
+fn hex_field(case: &Value, key: &str) -> Vec<u8> {
     hex::decode(str_field(case, key)).unwrap_or_else(|err| panic!("field {key:?}: {err}"))
 }
 
@@ -83,16 +88,10 @@ fn expect_eq(what: &str, actual: &Value, expected: &Value) -> Result<(), String>
     }
 }
 
-// ---------------------------------------------------------------------------
-// varint.json
-
-pub fn varint_error_class(buf: &[u8]) -> &'static str {
-    // Mirrors the reference decoder (spec §1.1): fewer than 10 bytes that all
-    // have the continuation bit set may still complete.
-    if buf.len() < varint::MAX_LEN && buf.iter().all(|b| b & 0x80 != 0) {
-        "truncated"
-    } else {
-        "malformed"
+fn varint_error_class(err: varint::DecodeError) -> &'static str {
+    match err {
+        varint::DecodeError::Truncated => "truncated",
+        varint::DecodeError::Malformed => "malformed",
     }
 }
 
@@ -102,8 +101,8 @@ fn varint() {
         let bytes = hex_field(case, "bytes");
         match case.get("error") {
             Some(error) => match varint::decode(&bytes) {
-                Some(decoded) => Err(format!("decoded {decoded:?}, expected {error}")),
-                None => expect_eq("error", &json!(varint_error_class(&bytes)), error),
+                Ok(decoded) => Err(format!("decoded {decoded:?}, expected {error}")),
+                Err(err) => expect_eq("error", &json!(varint_error_class(err)), error),
             },
             None => {
                 let value: u64 = str_field(case, "value")
@@ -119,16 +118,13 @@ fn varint() {
                     return Err("encoded_len disagrees".into());
                 }
                 match varint::decode(&bytes) {
-                    Some(decoded) if decoded == (value, consumed) => Ok(()),
+                    Ok(decoded) if decoded == (value, consumed) => Ok(()),
                     other => Err(format!("decode gave {other:?}")),
                 }
             }
         }
     });
 }
-
-// ---------------------------------------------------------------------------
-// names.json
 
 #[test]
 fn names() {
@@ -143,29 +139,21 @@ fn names() {
     });
 }
 
-// ---------------------------------------------------------------------------
-// ref_targets.json
-
-pub fn ref_target_error_class(message: &str) -> &'static str {
-    if message == "ref target has no terms" {
-        "no_terms"
-    } else if message.starts_with("ref target has ") {
-        "even_term_count"
-    } else if message.starts_with("absent ref target") {
-        "all_terms_empty"
-    } else if message.starts_with("ref target term has ") {
-        "bad_term_length"
-    } else {
-        panic!("unclassified ref target error {message:?}")
+fn ref_target_error_class(err: RefTargetError) -> &'static str {
+    match err {
+        RefTargetError::NoTerms => "no_terms",
+        RefTargetError::EvenTermCount(_) => "even_term_count",
+        RefTargetError::AllTermsEmpty => "all_terms_empty",
+        RefTargetError::BadTermLength { .. } => "bad_term_length",
     }
 }
 
-pub fn ref_target_outcome(terms: &[Vec<u8>], id_len: usize) -> Value {
+fn ref_target_outcome(terms: &[Vec<u8>], id_len: usize) -> Value {
     let target = pb::RefTarget {
         terms: terms.iter().cloned().map(Bytes::from).collect(),
     };
     match validate_ref_target(&target, id_len) {
-        Err(message) => json!({ "error": ref_target_error_class(&message) }),
+        Err(err) => json!({ "error": ref_target_error_class(err) }),
         Ok(()) => json!({
             "resolved": target.as_normal().is_some(),
             "added_ids": target.added_ids().map(hex::encode).collect::<Vec<_>>(),
@@ -192,10 +180,7 @@ fn ref_targets() {
     });
 }
 
-// ---------------------------------------------------------------------------
-// objects.json
-
-pub fn git_format() -> pb::ObjectFormat {
+fn git_format() -> pb::ObjectFormat {
     pb::ObjectFormat {
         name: git::FORMAT_NAME.into(),
         object_id_length: 20,
@@ -208,31 +193,26 @@ pub fn git_format() -> pb::ObjectFormat {
     }
 }
 
-pub fn kind_from_name(name: &str) -> ObjectKind {
+fn kind_from_name(name: &str) -> ObjectKind {
     ObjectKind::from_name(name).unwrap_or_else(|| panic!("unknown kind {name:?}"))
 }
 
-pub fn tree_error_class(message: &str) -> &'static str {
-    const CLASSES: &[(&str, &str)] = &[
-        ("truncated tree entry mode", "truncated_tree_entry_mode"),
-        ("truncated tree entry name", "truncated_tree_entry_name"),
-        ("truncated tree entry id", "truncated_tree_entry_id"),
-        ("is not valid UTF-8", "tree_entry_name_not_utf8"),
-        ("invalid tree entry name", "invalid_tree_entry_name"),
-        ("has unsupported mode", "unsupported_tree_entry_mode"),
-        ("tree entries are not sorted", "tree_entries_not_sorted"),
-        ("duplicate tree entry", "duplicate_tree_entry"),
-    ];
-    CLASSES
-        .iter()
-        .find(|(needle, _)| message.contains(needle))
-        .map(|(_, class)| *class)
-        .unwrap_or_else(|| panic!("unclassified tree error {message:?}"))
+fn tree_error_class(err: &DecodeTreeError) -> &'static str {
+    match err {
+        DecodeTreeError::TruncatedMode => "truncated_tree_entry_mode",
+        DecodeTreeError::TruncatedName => "truncated_tree_entry_name",
+        DecodeTreeError::TruncatedId => "truncated_tree_entry_id",
+        DecodeTreeError::NameNotUtf8(_) => "tree_entry_name_not_utf8",
+        DecodeTreeError::InvalidName(_) => "invalid_tree_entry_name",
+        DecodeTreeError::UnsupportedMode { .. } => "unsupported_tree_entry_mode",
+        DecodeTreeError::NotSorted(_) => "tree_entries_not_sorted",
+        DecodeTreeError::Duplicate(_) => "duplicate_tree_entry",
+    }
 }
 
-pub fn tree_outcome(payload: &[u8]) -> Value {
+fn tree_outcome(payload: &[u8]) -> Value {
     match git::decode_tree(payload, 20) {
-        Err(message) => json!({ "error": tree_error_class(&message) }),
+        Err(err) => json!({ "error": tree_error_class(&err) }),
         Ok(tree) => {
             let entries: Vec<Value> = tree
                 .entries
@@ -253,36 +233,25 @@ pub fn tree_outcome(payload: &[u8]) -> Value {
     }
 }
 
-pub fn commit_error_class(message: &str) -> &'static str {
-    const CLASSES: &[(&str, &str)] = &[
-        ("truncated commit header", "truncated_commit_header"),
-        (
-            "malformed commit header line",
-            "malformed_commit_header_line",
-        ),
-        ("expected ", "unexpected_header"),
-        ("missing ", "missing_header"),
-        ("malformed tree header", "malformed_tree_header"),
-        ("malformed parent header", "malformed_parent_header"),
-        ("timestamp out of range", "timestamp_out_of_range"),
-        ("malformed signature", "malformed_signature"),
-        ("invalid jj:trees header", "invalid_jj_trees"),
-        ("jj:trees header has", "jj_trees_term_count"),
-        (
-            "jj:conflict-labels header is not valid UTF-8",
-            "conflict_labels_not_utf8",
-        ),
-        ("labels for", "conflict_labels_mismatch"),
-        (
-            "jj:conflict-labels header has",
-            "conflict_labels_even_count",
-        ),
-    ];
-    CLASSES
-        .iter()
-        .find(|(needle, _)| message.contains(needle))
-        .map(|(_, class)| *class)
-        .unwrap_or_else(|| panic!("unclassified commit error {message:?}"))
+fn commit_error_class(err: &DecodeCommitError) -> &'static str {
+    match err {
+        DecodeCommitError::TruncatedHeader => "truncated_commit_header",
+        DecodeCommitError::MalformedHeaderLine(_) => "malformed_commit_header_line",
+        DecodeCommitError::UnexpectedHeader { .. } => "unexpected_header",
+        DecodeCommitError::MissingHeader(_) => "missing_header",
+        DecodeCommitError::MalformedTree => "malformed_tree_header",
+        DecodeCommitError::MalformedParent => "malformed_parent_header",
+        DecodeCommitError::TimestampOutOfRange(_) => "timestamp_out_of_range",
+        DecodeCommitError::MalformedSignature { .. } => "malformed_signature",
+        DecodeCommitError::InvalidJjTrees => "invalid_jj_trees",
+        DecodeCommitError::JjTreesTermCount(_) => "jj_trees_term_count",
+        DecodeCommitError::ConflictLabelsNotUtf8 => "conflict_labels_not_utf8",
+        DecodeCommitError::ConflictLabelsMismatch { .. } => "conflict_labels_mismatch",
+        DecodeCommitError::ConflictLabelsEvenCount(_) => "conflict_labels_even_count",
+        DecodeCommitError::IdLength { .. } | DecodeCommitError::ChangeIdTooLong { .. } => {
+            panic!("the fixtures' commit ids and format are valid: {err}")
+        }
+    }
 }
 
 fn signature_json(signature: &Option<pb::Signature>) -> Value {
@@ -295,10 +264,10 @@ fn signature_json(signature: &Option<pb::Signature>) -> Value {
     })
 }
 
-pub fn commit_outcome(id: &[u8], payload: &[u8]) -> Value {
+fn commit_outcome(id: &[u8], payload: &[u8]) -> Value {
     let hexes = |ids: &[Bytes]| ids.iter().map(hex::encode).collect::<Vec<_>>();
     match git::decode_commit(id, payload, &git_format()) {
-        Err(message) => json!({ "error": commit_error_class(&message) }),
+        Err(err) => json!({ "error": commit_error_class(&err) }),
         Ok(commit) => json!({ "commit": {
             "parents": hexes(&commit.parents),
             "root_tree": hexes(&commit.root_tree),
@@ -329,7 +298,7 @@ fn objects() {
         match str_field(case, "type") {
             "object_id" => {
                 let kind = kind_from_name(str_field(case, "kind"));
-                let id = git::object_id(kind, &payload, 20)?;
+                let id = git::object_id(kind, &payload, 20).map_err(|err| err.to_string())?;
                 expect_eq("id", &json!(hex::encode(id)), &case["id"])
             }
             "tree" => expect_eq(
@@ -339,7 +308,8 @@ fn objects() {
             ),
             "commit" => {
                 let id = hex_field(case, "id");
-                let computed = git::object_id(ObjectKind::Commit, &payload, 20)?;
+                let computed = git::object_id(ObjectKind::Commit, &payload, 20)
+                    .map_err(|err| err.to_string())?;
                 if computed != id {
                     return Err(format!(
                         "id is not the hash of the payload ({})",
@@ -357,10 +327,7 @@ fn objects() {
     });
 }
 
-// ---------------------------------------------------------------------------
-// packs.json
-
-pub fn encoding_name(encoding: Encoding) -> &'static str {
+fn encoding_name(encoding: Encoding) -> &'static str {
     match encoding {
         Encoding::Raw => "raw",
         Encoding::Zstd => "zstd",
@@ -368,7 +335,7 @@ pub fn encoding_name(encoding: Encoding) -> &'static str {
     }
 }
 
-pub fn pack_error(err: &PackError) -> Value {
+fn pack_error(err: &PackError) -> Value {
     let class = match err {
         PackError::BadMagic => "bad_magic",
         PackError::UnsupportedVersion(_) => "unsupported_version",
@@ -376,33 +343,31 @@ pub fn pack_error(err: &PackError) -> Value {
         PackError::ChecksumMismatch => "checksum_mismatch",
         PackError::CountMismatch { .. } => "count_mismatch",
         PackError::TooLarge { .. } => "too_large",
-        PackError::Decode { message, .. } if message == "missing delta base" => {
-            "missing_delta_base"
-        }
+        PackError::Decode {
+            source: PayloadError::MissingBase,
+            ..
+        } => "missing_delta_base",
         PackError::Decode { .. } => "decode_error",
         PackError::Aborted { code, message } => {
             return json!({ "class": "aborted", "code": code, "message": message });
         }
-        PackError::Malformed(message) => {
-            const CLASSES: &[(&str, &str)] = &[
-                // Checked first: the protobuf error inside may mention varints.
-                ("abort record", "malformed_abort_record"),
-                ("unknown pack flags", "unknown_flags"),
-                ("unknown object kind", "unknown_kind"),
-                ("unknown encoding", "unknown_encoding"),
-                ("empty object id", "empty_id"),
-                ("invalid delta base", "invalid_delta_base"),
-                ("bytes of data", "raw_size_mismatch"),
-                ("invalid varint", "invalid_varint"),
-                ("data after end record", "data_after_end"),
-                ("data after pack trailer", "data_after_trailer"),
-            ];
-            CLASSES
-                .iter()
-                .find(|(needle, _)| message.contains(needle))
-                .map(|(_, class)| *class)
-                .unwrap_or_else(|| panic!("unclassified pack error {message:?}"))
-        }
+        PackError::Malformed(malformed) => match malformed {
+            Malformed::UnknownFlags(_) => "unknown_flags",
+            Malformed::UnknownKind(_) => "unknown_kind",
+            Malformed::UnknownEncoding(_) => "unknown_encoding",
+            Malformed::EmptyId => "empty_id",
+            Malformed::InvalidDeltaBase { .. } => "invalid_delta_base",
+            Malformed::RawSizeMismatch { .. } => "raw_size_mismatch",
+            Malformed::InvalidVarint => "invalid_varint",
+            Malformed::DataAfterEnd => "data_after_end",
+            Malformed::DataAfterTrailer => "data_after_trailer",
+            Malformed::AbortRecordTooLarge(_) | Malformed::AbortRecord(_) => {
+                "malformed_abort_record"
+            }
+            Malformed::TrailingBytes | Malformed::ExpectedFrame => {
+                panic!("only single-frame parsing reports {err}")
+            }
+        },
         PackError::Compress(message) => panic!("compression error while decoding: {message}"),
     };
     json!({ "class": class })
@@ -411,13 +376,13 @@ pub fn pack_error(err: &PackError) -> Value {
 /// Resolves delta bases and decodes frames the way a receiver does: a base
 /// is an earlier frame of the same pack or one of the case's `bases`, looked
 /// up by `(kind, id)`.
-pub struct FrameDecoder {
+struct FrameDecoder {
     known: HashMap<(ObjectKind, Vec<u8>), Vec<u8>>,
     max_size: u64,
 }
 
 impl FrameDecoder {
-    pub fn new(bases: &[(ObjectKind, Vec<u8>, Vec<u8>)], max_size: u64) -> Self {
+    fn new(bases: &[(ObjectKind, Vec<u8>, Vec<u8>)], max_size: u64) -> Self {
         let known = bases
             .iter()
             .map(|(kind, id, payload)| ((*kind, id.clone()), payload.clone()))
@@ -425,7 +390,7 @@ impl FrameDecoder {
         Self { known, max_size }
     }
 
-    pub fn decode(&mut self, frame: &OwnedFrame) -> Result<Value, PackError> {
+    fn decode(&mut self, frame: &OwnedFrame) -> Result<Value, PackError> {
         let base = frame
             .base
             .as_ref()
@@ -449,15 +414,15 @@ impl FrameDecoder {
 
 /// The result of streaming a pack through [`PackDecoder`].
 #[derive(Debug, PartialEq)]
-pub struct StreamOutcome {
-    pub frames: Vec<Value>,
+struct StreamOutcome {
+    frames: Vec<Value>,
     /// `(checksum hex, object count)` or the error.
-    pub result: Result<(String, u64), Value>,
+    result: Result<(String, u64), Value>,
 }
 
 /// Feeds `pack` to a [`PackDecoder`] in chunks of `chunk` bytes, decoding
 /// every frame as soon as it is complete.
-pub fn stream_pack(
+fn stream_pack(
     pack: &[u8],
     abort_records: bool,
     chunk: usize,
@@ -489,7 +454,7 @@ pub fn stream_pack(
 }
 
 /// Reads `pack` with the whole-buffer [`PackReader`], decoding every frame.
-pub fn read_pack(pack: &[u8], mut frames: FrameDecoder) -> Result<(Vec<Value>, String), Value> {
+fn read_pack(pack: &[u8], mut frames: FrameDecoder) -> Result<(Vec<Value>, String), Value> {
     let mut run = || -> Result<(Vec<Value>, String), PackError> {
         let mut reader = PackReader::new(pack)?;
         let mut out = Vec::new();
@@ -501,7 +466,7 @@ pub fn read_pack(pack: &[u8], mut frames: FrameDecoder) -> Result<(Vec<Value>, S
     run().map_err(|err| pack_error(&err))
 }
 
-pub fn case_bases(case: &Value) -> Vec<(ObjectKind, Vec<u8>, Vec<u8>)> {
+fn case_bases(case: &Value) -> Vec<(ObjectKind, Vec<u8>, Vec<u8>)> {
     case["bases"]
         .as_array()
         .map(|bases| {

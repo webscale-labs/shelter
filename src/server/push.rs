@@ -55,13 +55,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use shelter_proto::ObjectKind;
 use shelter_proto::http::is_valid_ref_name;
-use shelter_proto::ids::to_hex;
 use shelter_proto::pb;
 use shelter_proto::pb::RefKind;
 use shelter_proto::pb::ref_update_result::Outcome;
 use shelter_proto::refs::is_proposal_ref_name;
 use shelter_proto::refs::is_reserved_bookmark_name;
-use shelter_proto::refs::same_target;
 use shelter_proto::refs::validate_ref_target;
 use shelter_proto::walk::Planner;
 use shelter_proto::walk::WalkError;
@@ -238,7 +236,7 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
                     "unknown_commit",
                     format!(
                         "pinned commit {} is not on the server and not in the published packs",
-                        to_hex(id)
+                        hex::encode(id)
                     ),
                 ));
             }
@@ -455,7 +453,7 @@ async fn check_trunk(
     let mut conflicted = Vec::new();
     for (id, commit) in &landing {
         if rules.no_conflicts && commit.root_tree.len() > 1 {
-            conflicted.push(to_hex(id));
+            conflicted.push(hex::encode(id));
         }
         if rules.require_signed {
             let payload = project
@@ -466,7 +464,7 @@ async fn check_trunk(
                 .as_ref()
                 .is_some_and(|keys| keys.verify_payload(&payload).is_verified());
             if !verified {
-                unverified.push(to_hex(id));
+                unverified.push(hex::encode(id));
             }
         }
     }
@@ -695,15 +693,15 @@ fn check_update(
                 Outcome::Invalid,
                 format!(
                     "commit {} is not on the server and not in the pushed packs",
-                    to_hex(id)
+                    hex::encode(id)
                 ),
             );
         }
     }
-    if same_target(update.new_target.as_ref(), actual) {
+    if update.new_target.as_ref() == actual {
         return (Outcome::Unchanged, String::new());
     }
-    if !update.force && !same_target(update.expected.as_ref(), actual) {
+    if !update.force && update.expected.as_ref() != actual {
         return (
             Outcome::Stale,
             "the ref changed on the server; fetch first".into(),
@@ -732,7 +730,7 @@ async fn verify_closure(project: &Project, overlay: &Overlay) -> ApiResult<()> {
                 "missing_object",
                 format!(
                     "push is incomplete: {err} (needed by commit {})",
-                    to_hex(id)
+                    hex::encode(id)
                 ),
             ),
             err => err.into(),
@@ -750,7 +748,7 @@ async fn verify_closure(project: &Project, overlay: &Overlay) -> ApiResult<()> {
                 format!(
                     "push is incomplete: {} {}{at} is missing",
                     item.kind,
-                    to_hex(&item.id)
+                    hex::encode(&item.id)
                 ),
             ));
         }
@@ -788,8 +786,8 @@ fn topo_order(
                         "missing_object",
                         format!(
                             "push is incomplete: commit {} has missing parent {}",
-                            to_hex(id),
-                            to_hex(parent)
+                            hex::encode(id),
+                            hex::encode(parent)
                         ),
                     ));
                 }

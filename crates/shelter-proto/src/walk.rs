@@ -42,7 +42,7 @@ use thiserror::Error;
 use crate::git::git_name_cmp;
 use crate::git::is_tree_entry;
 use crate::ids::ObjectKind;
-use crate::ids::to_hex;
+use crate::ids::is_valid_term_count;
 use crate::pb;
 use crate::pb::tree_entry::Value;
 
@@ -64,7 +64,7 @@ impl WalkError {
     pub fn not_found(kind: ObjectKind, id: &[u8]) -> Self {
         Self::NotFound {
             kind,
-            id: to_hex(id),
+            id: hex::encode(id),
         }
     }
 
@@ -112,7 +112,6 @@ pub struct Planner<'a, S: ?Sized> {
     /// Move sources of the current commit, built on first use.
     moves: Option<MoveSources>,
     items: Vec<PlanItem>,
-    commits: usize,
 }
 
 /// Tree reads spent per commit on expanding removed trees into
@@ -148,6 +147,37 @@ impl MoveSources {
             Value::SubmoduleId(_) => {}
         }
     }
+
+    /// True if `key` is a move source. Expands removed trees only until it
+    /// is found or the read budget runs out.
+    async fn find<S: ObjectSource + ?Sized>(
+        &mut self,
+        source: &S,
+        empty_tree_id: &Bytes,
+        key: (ObjectKind, Bytes),
+    ) -> Result<bool, WalkError> {
+        loop {
+            if self.objects.contains(&key) {
+                return Ok(true);
+            }
+            if self.reads_left == 0 {
+                return Ok(false);
+            }
+            let Some((path, tree_id)) = self.unexpanded.pop() else {
+                return Ok(false);
+            };
+            if tree_id == *empty_tree_id {
+                continue;
+            }
+            self.reads_left -= 1;
+            let tree = source.tree(&path, &tree_id).await?;
+            for entry in &tree.entries {
+                if let Some(value) = &entry.value {
+                    self.add(join_path(&path, &entry.name), value);
+                }
+            }
+        }
+    }
 }
 
 type WalkFuture<'b> = Pin<Box<dyn Future<Output = Result<(), WalkError>> + Send + 'b>>;
@@ -163,7 +193,6 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
             new_roots: Vec::new(),
             moves: None,
             items: Vec::new(),
-            commits: 0,
         }
     }
 
@@ -191,10 +220,10 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
             return Ok(());
         }
         let commit = self.source.commit(commit_id).await?;
-        if commit.root_tree.is_empty() || commit.root_tree.len() % 2 == 0 {
+        if !is_valid_term_count(commit.root_tree.len()) {
             return Err(WalkError::Malformed {
                 kind: ObjectKind::Commit,
-                id: to_hex(commit_id),
+                id: hex::encode(commit_id),
                 message: format!("root tree has {} terms", commit.root_tree.len()),
             });
         }
@@ -204,30 +233,21 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
                 continue;
             }
             let parent = self.source.commit(parent_id).await?;
-            for term in &parent.root_tree {
-                if !base_roots.contains(term) {
-                    base_roots.push(term.clone());
-                }
-            }
+            push_unique(&mut base_roots, &parent.root_tree);
         }
         for hint in hints {
             if *hint == self.root_commit_id || hint == commit_id {
                 continue;
             }
             let hinted = self.source.commit(hint).await?;
-            for term in &hinted.root_tree {
-                if !base_roots.contains(term) {
-                    base_roots.push(term.clone());
-                }
-            }
+            push_unique(&mut base_roots, &hinted.root_tree);
         }
         self.known_roots.clone_from(&base_roots);
         self.new_roots.clear();
-        for term in commit.root_tree.iter().chain(&commit.extra_trees) {
-            if !self.new_roots.contains(term) {
-                self.new_roots.push(term.clone());
-            }
-        }
+        push_unique(
+            &mut self.new_roots,
+            commit.root_tree.iter().chain(&commit.extra_trees),
+        );
         self.moves = None;
         for term in self.new_roots.clone() {
             self.walk_tree(String::new(), term, base_roots.clone())
@@ -239,7 +259,6 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
             .filter(|parent| **parent != self.root_commit_id)
             .cloned();
         self.emit(ObjectKind::Commit, commit_id.clone(), String::new(), base);
-        self.commits += 1;
         Ok(())
     }
 
@@ -257,42 +276,19 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
     }
 
     /// True if the object is a move source of the current commit. Builds
-    /// the sources on first use and expands removed trees only until the
-    /// object is found or the read budget runs out.
+    /// the sources on first use.
     async fn is_move_source(&mut self, kind: ObjectKind, id: &Bytes) -> Result<bool, WalkError> {
         if self.known_roots.is_empty() {
             return Ok(false);
         }
-        if self.moves.is_none() {
-            self.moves = Some(self.find_move_sources().await?);
-        }
-        let source = self.source;
-        let empty_tree_id = &self.empty_tree_id;
-        let Some(moves) = self.moves.as_mut() else {
-            return Ok(false);
+        let moves = match self.moves.take() {
+            Some(moves) => moves,
+            None => self.find_move_sources().await?,
         };
-        let key = (kind, id.clone());
-        loop {
-            if moves.objects.contains(&key) {
-                return Ok(true);
-            }
-            if moves.reads_left == 0 {
-                return Ok(false);
-            }
-            let Some((path, tree_id)) = moves.unexpanded.pop() else {
-                return Ok(false);
-            };
-            if tree_id == *empty_tree_id {
-                continue;
-            }
-            moves.reads_left -= 1;
-            let tree = source.tree(&path, &tree_id).await?;
-            for entry in &tree.entries {
-                if let Some(value) = &entry.value {
-                    moves.add(join_path(&path, &entry.name), value);
-                }
-            }
-        }
+        self.moves
+            .insert(moves)
+            .find(self.source, &self.empty_tree_id, (kind, id.clone()))
+            .await
     }
 
     /// Diffs the new trees of the current commit against its base roots and
@@ -373,7 +369,7 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
                 let Some(value) = &entry.value else {
                     return Err(WalkError::Malformed {
                         kind: ObjectKind::Tree,
-                        id: to_hex(&id),
+                        id: hex::encode(&id),
                         message: format!("entry {:?} has no value", entry.name),
                     });
                 };
@@ -456,11 +452,6 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
         }
     }
 
-    /// Number of commits planned so far.
-    pub fn commit_count(&self) -> usize {
-        self.commits
-    }
-
     /// Items planned since the previous call. Objects already returned are
     /// still never planned again.
     pub fn take_items(&mut self) -> Vec<PlanItem> {
@@ -489,7 +480,7 @@ fn subtrees_named(trees: &[Arc<pb::Tree>], name: &str) -> Vec<Bytes> {
 }
 
 /// Looks up an entry by name in a Git-ordered tree.
-pub fn find_entry<'t>(tree: &'t pb::Tree, name: &str) -> Option<&'t pb::TreeEntry> {
+fn find_entry<'t>(tree: &'t pb::Tree, name: &str) -> Option<&'t pb::TreeEntry> {
     if name.contains('/') {
         return None;
     }
@@ -507,7 +498,16 @@ pub fn find_entry<'t>(tree: &'t pb::Tree, name: &str) -> Option<&'t pb::TreeEntr
         .map(|index| &tree.entries[index])
 }
 
-pub fn join_path(dir: &str, name: &str) -> String {
+/// Appends the `terms` that `roots` does not contain yet.
+fn push_unique<'t>(roots: &mut Vec<Bytes>, terms: impl IntoIterator<Item = &'t Bytes>) {
+    for term in terms {
+        if !roots.contains(term) {
+            roots.push(term.clone());
+        }
+    }
+}
+
+fn join_path(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_owned()
     } else {
@@ -521,21 +521,7 @@ mod tests {
 
     use super::*;
     use crate::git;
-
-    const ROOT: [u8; 20] = [0; 20];
-
-    fn format() -> pb::ObjectFormat {
-        pb::ObjectFormat {
-            name: git::FORMAT_NAME.into(),
-            object_id_length: 20,
-            change_id_length: 16,
-            root_commit_id: Bytes::from_static(&ROOT),
-            root_change_id: Bytes::from(vec![0; 16]),
-            empty_tree_id: Bytes::from(
-                hex::decode("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap(),
-            ),
-        }
-    }
+    use crate::git::tests::format;
 
     /// An in-memory Git object store holding raw object bodies.
     #[derive(Default)]
@@ -562,27 +548,21 @@ mod tests {
         }
 
         fn put_tree(&mut self, entries: Vec<(&str, Entry)>) -> Bytes {
-            let mut entries: Vec<(&str, &str, Bytes)> = entries
+            let entries = entries
                 .into_iter()
-                .map(|(name, entry)| match entry {
-                    Entry::File(id) => (name, "100644", id),
-                    Entry::Tree(id) => (name, "40000", id),
-                    Entry::Symlink(id) => (name, "120000", id),
+                .map(|(name, entry)| pb::TreeEntry {
+                    name: name.to_owned(),
+                    value: Some(match entry {
+                        Entry::File(id) => Value::File(pb::File {
+                            id,
+                            executable: false,
+                        }),
+                        Entry::Tree(id) => Value::TreeId(id),
+                        Entry::Symlink(id) => Value::SymlinkId(id),
+                    }),
                 })
                 .collect();
-            entries.sort_by(|a, b| {
-                git_name_cmp(
-                    a.0.as_bytes(),
-                    a.1 == "40000",
-                    b.0.as_bytes(),
-                    b.1 == "40000",
-                )
-            });
-            let mut body = Vec::new();
-            for (name, mode, id) in entries {
-                body.extend_from_slice(format!("{mode} {name}\0").as_bytes());
-                body.extend_from_slice(&id);
-            }
+            let body = git::encode_tree(&pb::Tree { entries }).unwrap();
             self.put(ObjectKind::Tree, body)
         }
 
@@ -616,10 +596,10 @@ mod tests {
             match self.objects.get(id) {
                 Some((ObjectKind::Commit, payload)) => git::decode_commit(id, payload, &format())
                     .map(Arc::new)
-                    .map_err(|message| WalkError::Malformed {
+                    .map_err(|err| WalkError::Malformed {
                         kind: ObjectKind::Commit,
-                        id: to_hex(id),
-                        message,
+                        id: hex::encode(id),
+                        message: err.to_string(),
                     }),
                 _ => Err(WalkError::not_found(ObjectKind::Commit, id)),
             }
@@ -629,10 +609,10 @@ mod tests {
             match self.objects.get(id) {
                 Some((ObjectKind::Tree, payload)) => git::decode_tree(payload, 20)
                     .map(Arc::new)
-                    .map_err(|message| WalkError::Malformed {
+                    .map_err(|err| WalkError::Malformed {
                         kind: ObjectKind::Tree,
-                        id: to_hex(id),
-                        message,
+                        id: hex::encode(id),
+                        message: err.to_string(),
                     }),
                 _ => Err(WalkError::not_found(ObjectKind::Tree, id)),
             }
@@ -730,7 +710,6 @@ mod tests {
         let third = planner.take_items();
         assert_eq!(third.len(), 1);
         assert_eq!(third[0].id, c3);
-        assert_eq!(planner.commit_count(), 3);
     }
 
     #[tokio::test]
@@ -750,7 +729,7 @@ mod tests {
         planner.add_commit(&new).await.unwrap();
         assert_eq!(planner.items().len(), 4); // b.rs, lib, root, commit
 
-        let mut planner = Planner::new(&store, Bytes::from_static(&ROOT), format().empty_tree_id);
+        let mut planner = new_planner(&store);
         planner.add_commit_with_hints(&new, &[old]).await.unwrap();
         assert_eq!(planner.items().len(), 1); // just the commit
     }
@@ -792,7 +771,7 @@ mod tests {
         // The root-tree terms the parent lacks, then the synthesized tree and
         // its README; the parent's tree is never re-sent.
         for expected in [&t_base, &t_side2, &conflict_tree, &readme_id, &commit] {
-            assert!(ids.contains(expected), "{}", to_hex(expected));
+            assert!(ids.contains(expected), "{}", hex::encode(expected));
         }
         assert!(!ids.contains(&t_side1));
         assert_eq!(ids.len(), 7); // base, side2 files + 2 trees + tree, README, commit

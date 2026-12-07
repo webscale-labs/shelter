@@ -13,7 +13,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use shelter_proto::ids::to_hex;
 use shelter_proto::pb;
 
 pub type NodeIndex = u32;
@@ -102,8 +101,8 @@ impl CommitGraph {
             for parent in &commit.parents {
                 if !self.index.contains_key(parent) && !batch.contains_key(parent) {
                     return Err(MissingParent {
-                        commit: to_hex(id),
-                        parent: to_hex(parent),
+                        commit: hex::encode(id),
+                        parent: hex::encode(parent),
                     });
                 }
             }

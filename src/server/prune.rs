@@ -25,7 +25,6 @@ use anyhow::Context as _;
 use anyhow::bail;
 use bytes::Bytes;
 use shelter_proto::ObjectKind;
-use shelter_proto::ids::to_hex;
 use shelter_proto::pack::HEADER_LEN;
 use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
@@ -194,7 +193,7 @@ pub async fn unpin(
         let project = registry.get(key).await?;
         let pinned = project.pinned_commits();
         if let Some(id) = commits.iter().find(|id| !pinned.contains(*id)) {
-            bail!("commit {} is not pinned in {key}", to_hex(id));
+            bail!("commit {} is not pinned in {key}", hex::encode(id));
         }
         let current = project.current_op();
         let seq = current.seq + 1;
@@ -248,14 +247,17 @@ async fn plan_rewrite(project: &Project) -> anyhow::Result<Rewrite> {
         {
             for id in target.terms.iter().filter(|id| !id.is_empty()) {
                 let node = graph.lookup(id).with_context(|| {
-                    format!("ref target {} is not in the commit graph", to_hex(id))
+                    format!("ref target {} is not in the commit graph", hex::encode(id))
                 })?;
                 wants.push(node);
             }
         }
         for id in project.pinned_commits().iter() {
             let node = graph.lookup(id).with_context(|| {
-                format!("pinned commit {} is not in the commit graph", to_hex(id))
+                format!(
+                    "pinned commit {} is not in the commit graph",
+                    hex::encode(id)
+                )
             })?;
             wants.push(node);
         }
@@ -292,7 +294,9 @@ async fn plan_rewrite(project: &Project) -> anyhow::Result<Rewrite> {
         old_size += meta.size;
         let mut pack_copies = Vec::new();
         for entry in &index.entries {
-            let kind = ObjectKind::from_u32(entry.kind)
+            let kind = u8::try_from(entry.kind)
+                .ok()
+                .and_then(|kind| ObjectKind::try_from(kind).ok())
                 .with_context(|| format!("pack {pack_id} has an entry of unknown kind"))?;
             if !stored.insert((entry.kind, entry.id.clone())) {
                 continue;
