@@ -391,7 +391,9 @@ pub(crate) async fn save_issue_type(
         .map_err(treat::Error::from)?;
     let (effective_key, target_id, exists) = resolve_target(&tx, project, form.key.trim()).await?;
 
-    let effective = issues::effective_templates(&tx, &project.id).await?;
+    let effective = issues::effective_templates(&tx, &project.id)
+        .await
+        .map_err(treat::Error::from)?;
     if effective
         .iter()
         .any(|template| template.key != effective_key && template.name.eq_ignore_ascii_case(name))

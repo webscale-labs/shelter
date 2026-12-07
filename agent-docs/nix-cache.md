@@ -18,7 +18,7 @@ rest of the REST API (a session, a bearer token, or an API token as the HTTP Bas
 
 | Path | Body |
 | --- | --- |
-| `nix-cache-info` | `StoreDir: /nix/store`, `WantMassQuery: 1`, `Priority: 40` |
+| `nix-cache-info` (also the bare `nix-cache`) | `StoreDir: /nix/store`, `WantMassQuery: 1`, `Priority: 40` |
 | `{path hash}.narinfo` | the signed metadata of the store path with that hash part |
 | `nar/{nar hash}.nar` | the NAR bytes, `application/x-nix-nar`, cached forever |
 

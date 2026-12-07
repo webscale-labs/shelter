@@ -13,7 +13,7 @@ Status: implemented. A release is a tag of a project with a title, Markdown note
 2. The tag must be absent, or already at that commit (adopted as it is, so tags pushed with `shl` can become releases); otherwise `409 tag_exists`. Server publishes never move or delete a tag.
 3. Build the source archive (`Snapshot::archive`, `src/server/repo/archive.rs`): `{name}-{version}.tar.gz`, every path under `{name}-{version}/`, `name` the last segment of the project path, `version` the tag without a `v` before a digit (`/` becomes `-`). ustar with PAX headers for names over 100 bytes, mode `0644`/`0755`, symlinks kept, submodules left out, mtime the committer time, owner 0: the same commit always gives the same bytes. At most `MAX_ARCHIVE_INPUT` (256 MiB) of files (`409 archive_too_large`, checked from frame headers), within `ARCHIVE_TIMEOUT` (120 s).
 4. One server operation (`publish_server`, `Authority::Server`) creates the tag (`expected: None`, so a racing push loses with `409 stale_state`) and pins the commit, so a later tag move or `prune` keeps the release's commit readable.
-5. Write the row; a unique violation from a racing publish of the same tag is `409 release_exists`.
+5. Write the row; a unique violation from a racing publish of the same tag is `409 release_exists`. The tag and the pin written in step 4 stay; publishing again adopts the tag (step 2).
 
 ### Package downloads
 
@@ -23,7 +23,7 @@ Only maintainers (`projects::can_maintain`) write releases (`403 forbidden`). Ev
 
 ## API
 
-- RPCs: `projectReleases(path)` (`ReleaseList`: published newest first, at most 100, `total`, drafts for maintainers, `canMaintain`), `projectRelease(path, tag)` (`null` when absent), `latestRelease(path)` (the Overview's bar), `releaseBuilds(path, revision)` (a maintainer's choices for the form: the packages a build of `revision` recorded), `saveRelease(path, draft, tag, revision, title, notes, packages, publish)` and `deleteReleaseDraft(path, tag)` (browser).
+- RPCs: `projectReleases(path)` (`ReleaseList`: published newest first, at most 100, `total`, drafts for maintainers, `canMaintain`), `projectRelease(path, tag)` (`null` when absent), `latestRelease(path)` (the Overview's bar), `releaseBuilds(path, revision)` (a maintainer's choices for the form: the packages a build of `revision` recorded), the form action `saveRelease` (`ReleaseForm`: `path`, `draft` tag or `null`, `tag`, `revision`, `title`, `notes`, `packages`, `publish`; refused fields are field issues; it redirects to the release once published, else to the list), and `deleteReleaseDraft(path, tag)` (browser).
 - REST, under `/api/v1/projects/{owner}/{name}/`: `GET releases`, `GET releases/{tag}`, `GET releases/{tag}/{file}` (the source archive, `application/gzip`, or a pinned package's NAR, `application/x-nix-nar`; both immutable, `ETag` the SHA-256), `POST releases` (`ReleaseBody`, `201`), `PATCH releases/{tag}` (`ReleasePatch`, drafts only), `DELETE releases/{tag}` (drafts only, `204`).
 - Each `ReleaseView` has the tagged commit (`CommitSummary`), its verified signer (`compare::signers`), the previous published release with the number of changes of `commit_id(prev)..commit_id(this)` (`Snapshot::count`, at most 1000), its downloads, and (for a draft) its selection with whether each package has a build at the revision.
 

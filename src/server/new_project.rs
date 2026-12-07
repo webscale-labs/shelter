@@ -19,7 +19,6 @@ use shelter_proto::http::is_valid_project_segment;
 use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
 use shelter_proto::pb::ref_update_result::Outcome;
-use treat::FailureStatus;
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
 use treat::schema::issue;
@@ -29,6 +28,7 @@ use crate::server::auth::SignedIn;
 use crate::server::entities::user;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::ingest::ingest_pack;
+use crate::server::project::SERVER_CLIENT;
 use crate::server::projects;
 use crate::server::proposals::merge::signature;
 use crate::server::push::{self, Authority, PushContext};
@@ -36,28 +36,21 @@ use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::storage::ProjectPath;
 
-/// The `client` of the operation that publishes the first commit.
-const CLIENT: &str = "shelter-server";
-
-/// The longest description, as project settings allow.
-const MAX_DESCRIPTION: usize = 2048;
-
-/// The form of the New repository page.
 #[treat::schema]
 pub struct NewProjectForm {
     /// The first path segment; only the viewer's own username for now.
     pub owner: String,
     pub name: String,
+    /// At most what project settings allow.
+    #[check(max_bytes(2048))]
     pub description: String,
     /// Start with a commit on the project's default bookmark.
     pub trunk: bool,
     /// Put a `flake.nix` with a `checks` output in the first commit.
     pub flake: bool,
-    /// Put a `README.md` in the first commit.
     pub readme: bool,
 }
 
-/// Creates the project `owner/name` for the viewer and opens it.
 #[treat::rpc(browser)]
 pub async fn create_project(
     state: &AppState,
@@ -88,12 +81,6 @@ pub async fn create_project(
             .at(treat::field!(NewProjectForm.name)),
         );
     }
-    if description.len() > MAX_DESCRIPTION {
-        issues.push(
-            issue("bad_description", "Keep the description to 2048 bytes")
-                .at(treat::field!(NewProjectForm.description)),
-        );
-    }
     if !form.trunk && (form.flake || form.readme) {
         issues.push(
             issue(
@@ -106,8 +93,9 @@ pub async fn create_project(
     if !issues.is_empty() {
         return Err(issues.into());
     }
-    let path = ProjectPath::parse(&format!("{}/{name}", viewer.username))
-        .ok_or_else(|| bad("Invalid project path"))?;
+    let path = ProjectPath::parse(&format!("{}/{name}", viewer.username)).ok_or_else(|| {
+        ApiError::bad_request("bad_project_path", format!("invalid project path {name:?}"))
+    })?;
 
     let request = pb::CreateProjectRequest {
         object_format: Some(git_format()),
@@ -128,9 +116,7 @@ pub async fn create_project(
     let mut row = projects::from_info(&project.info(), project.config.created_at_millis)
         .ok_or_else(|| treat::Error::internal(format!("project {path} has a bad record")))?;
     row.owner_id = Some(viewer.id.clone());
-    projects::insert(state, row)
-        .await
-        .map_err(treat::Error::from)?;
+    projects::insert(state, row).await.map_err(ApiError::from)?;
 
     if form.trunk {
         let mut files = Vec::new();
@@ -142,7 +128,12 @@ pub async fn create_project(
         }
         first_commit(state, &path, viewer, files).await?;
     }
-    Err(treat::redirect_local(format!("/{path}")).into())
+    let href = treat::href!(
+        "/[owner]/[project]",
+        owner = path.owner(),
+        project = path.name()
+    )?;
+    Err(treat::redirect_local(href).into())
 }
 
 /// The object format of a new jj repository with a SHA-1 Git backend, as `shl project create`
@@ -245,7 +236,7 @@ async fn first_commit(
             )],
             pins: Vec::new(),
             description: format!("create bookmark {bookmark}"),
-            client: CLIENT.to_owned(),
+            client: SERVER_CLIENT.to_owned(),
             context: &PushContext::default(),
             authority: Authority::Server,
         },
@@ -338,10 +329,6 @@ fn nix_string(text: &str) -> String {
     }
     literal.push('"');
     literal
-}
-
-fn bad(message: &str) -> treat::Error {
-    treat::Error::public(message.to_owned()).with_status(FailureStatus::BAD_REQUEST)
 }
 
 #[cfg(test)]

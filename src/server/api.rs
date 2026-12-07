@@ -44,7 +44,7 @@ use treat::axum::response::IntoResponse;
 use treat::axum::response::Response;
 
 use crate::AppState;
-use crate::server::entities::user;
+use crate::server::entities::{project, user};
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::fetch;
@@ -64,7 +64,6 @@ const MIN_BODY_LIMIT: u64 = 64 << 20;
 const DEFAULT_LIST_LIMIT: usize = 100;
 const MAX_LIST_LIMIT: usize = 1000;
 
-/// Protobuf response wrapper.
 pub struct Proto<T>(pub T);
 
 impl<T: Message + Name> IntoResponse for Proto<T> {
@@ -101,6 +100,28 @@ fn decode<T: Message + Default>(body: Bytes) -> ApiResult<T> {
 
 /// The query parameters of a request, in order. `?base=` of a pack upload repeats.
 pub type QueryPairs = Vec<(String, String)>;
+
+/// The first value of the query parameter `name`, for the protocol and the REST API alike.
+pub fn param<'a>(query: &'a QueryPairs, name: &str) -> Option<&'a str> {
+    query
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+/// The `Cache-Control` of a response that never changes, for its authenticated caller only:
+/// every request needs a session or a token, so no shared cache may keep it.
+pub const IMMUTABLE_PRIVATE: &str = "private, max-age=31536000, immutable";
+
+/// The `Content-Disposition` that downloads a file as `name`, with quotes and backslashes
+/// replaced; `None` when the name is no valid header value.
+pub fn attachment(name: &str) -> Option<HeaderValue> {
+    let disposition = format!(
+        "attachment; filename=\"{}\"",
+        name.replace(['"', '\\'], "_")
+    );
+    HeaderValue::from_str(&disposition).ok()
+}
 
 /// The application layer of the protocol: gives every error response under `/api/shelter` the
 /// protobuf `Error` body and the `shelter-error-code` header that the specification requires
@@ -254,13 +275,6 @@ pub fn info(registry: &Registry) -> Proto<pb::ServerInfo> {
     })
 }
 
-fn param<'a>(params: &'a QueryPairs, name: &str) -> Option<&'a str> {
-    params
-        .iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value.as_str())
-}
-
 fn number_param(params: &QueryPairs, name: &str) -> ApiResult<Option<u64>> {
     param(params, name)
         .map(|value| {
@@ -305,13 +319,46 @@ fn split_project_path(rest: &str) -> ApiResult<(ProjectPath, &str)> {
     Ok((key, endpoint))
 }
 
+/// An endpoint of a project: the path after `{owner}/{name}/`.
+#[derive(Clone, Copy)]
+enum Endpoint<'a> {
+    /// The project itself.
+    Project,
+    View,
+    Fetch,
+    Has,
+    Packs,
+    Push,
+    Ops,
+    /// `objects/{rest}`, where `rest` is `{kind}/{id}`.
+    Objects(&'a str),
+    /// `clones/{hash}`.
+    Clones(&'a str),
+}
+
+impl<'a> Endpoint<'a> {
+    fn parse(endpoint: &'a str) -> Option<Self> {
+        Some(match endpoint {
+            "" => Self::Project,
+            "view" => Self::View,
+            "fetch" => Self::Fetch,
+            "has" => Self::Has,
+            "packs" => Self::Packs,
+            "push" => Self::Push,
+            "ops" => Self::Ops,
+            _ => match endpoint.split_once('/')? {
+                ("objects", rest) => Self::Objects(rest),
+                ("clones", hash) => Self::Clones(hash),
+                _ => return None,
+            },
+        })
+    }
+}
+
+/// The error of a request for `endpoint` that `method` does not serve: `405` for a known endpoint,
+/// `404` for another.
 fn no_endpoint(method: &Method, endpoint: &str) -> ApiError {
-    let known = matches!(
-        endpoint,
-        "" | "view" | "fetch" | "has" | "packs" | "push" | "ops"
-    ) || endpoint.starts_with("objects/")
-        || endpoint.starts_with("clones/");
-    if known {
+    if Endpoint::parse(endpoint).is_some() {
         ApiError::new(
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
@@ -335,26 +382,22 @@ pub async fn project_get(
     headers: &HeaderMap,
 ) -> ApiResult<Response> {
     let (key, endpoint) = split_project_path(rest)?;
-    match endpoint {
-        "" => {
+    match Endpoint::parse(endpoint) {
+        Some(Endpoint::Project) => {
             let project = registry.get(&key).await?;
             project.refresh().await?;
             Ok(Proto(project.info()).into_response())
         }
-        "view" => view(registry.get(&key).await?, headers).await,
-        "ops" => ops(registry.get(&key).await?, params).await,
-        _ => {
-            if let Some(hash) = endpoint.strip_prefix("clones/") {
-                return fetch::clone_body(registry.get(&key).await?, hash, headers).await;
-            }
-            if let Some((kind, id)) = endpoint
-                .strip_prefix("objects/")
-                .and_then(|rest| rest.split_once('/'))
-            {
-                return object(registry.get(&key).await?, kind, id, headers).await;
-            }
-            Err(no_endpoint(&Method::GET, endpoint))
+        Some(Endpoint::View) => view(registry.get(&key).await?, headers).await,
+        Some(Endpoint::Ops) => ops(registry.get(&key).await?, params).await,
+        Some(Endpoint::Clones(hash)) => {
+            fetch::clone_body(registry.get(&key).await?, hash, headers).await
         }
+        Some(Endpoint::Objects(rest)) => match rest.split_once('/') {
+            Some((kind, id)) => object(registry.get(&key).await?, kind, id, headers).await,
+            None => Err(no_endpoint(&Method::GET, endpoint)),
+        },
+        _ => Err(no_endpoint(&Method::GET, endpoint)),
     }
 }
 
@@ -374,17 +417,10 @@ pub async fn project_post(
     let (key, endpoint) = split_project_path(rest)?;
     let registry = &state.registry;
     let limits = registry.limits();
-    let body_limit = if endpoint == "packs" {
-        limits.max_pack_size
-    } else {
-        MIN_BODY_LIMIT.max(limits.max_inline_pack_size + (1 << 20))
-    };
-    if !matches!(endpoint, "" | "fetch" | "has" | "packs" | "push") {
-        return Err(no_endpoint(&Method::POST, endpoint));
-    }
-    let body = read_body(body, body_limit).await?;
-    match endpoint {
-        "" => {
+    let inline_limit = MIN_BODY_LIMIT.max(limits.max_inline_pack_size + (1 << 20));
+    match Endpoint::parse(endpoint) {
+        Some(Endpoint::Project) => {
+            let body = read_body(body, inline_limit).await?;
             check_owner(caller, &key)?;
             let request: pb::CreateProjectRequest = decode(body)?;
             let project = registry.create(&key, request).await?;
@@ -393,7 +429,7 @@ pub async fn project_post(
                 state,
                 &project.info(),
                 project.config.created_at_millis,
-                async |state: &AppState, mut row: crate::server::entities::project::Model| {
+                async |state: &AppState, mut row: project::Model| {
                     row.owner_id = Some(caller.id.clone());
                     projects::insert(state, row).await
                 },
@@ -401,16 +437,17 @@ pub async fn project_post(
             .await;
             Ok((StatusCode::CREATED, Proto(project.info())).into_response())
         }
-        "fetch" => {
-            let request: pb::FetchRequest = decode(body)?;
+        Some(Endpoint::Fetch) => {
+            let request: pb::FetchRequest = decode(read_body(body, inline_limit).await?)?;
             fetch::fetch(registry.get(&key).await?, request).await
         }
-        "has" => {
-            let request: pb::HasRequest = decode(body)?;
+        Some(Endpoint::Has) => {
+            let request: pb::HasRequest = decode(read_body(body, inline_limit).await?)?;
             let project = registry.get(&key).await?;
             Ok(Proto(has(&project, request).await?).into_response())
         }
-        "packs" => {
+        Some(Endpoint::Packs) => {
+            let body = read_body(body, limits.max_pack_size).await?;
             let bases: Vec<String> = params
                 .into_iter()
                 .filter(|(name, _)| name == "base")
@@ -420,8 +457,8 @@ pub async fn project_post(
             let ingested = ingest::ingest_pack(&project, body, &bases).await?;
             Ok(Proto(ingested.response).into_response())
         }
-        _ => {
-            let request: pb::PushRequest = decode(body)?;
+        Some(Endpoint::Push) => {
+            let request: pb::PushRequest = decode(read_body(body, inline_limit).await?)?;
             let project = registry.get(&key).await?;
             let response = push(state, project.clone(), request, caller).await?;
             if response.accepted {
@@ -439,22 +476,17 @@ pub async fn project_post(
             }
             Ok(Proto(response).into_response())
         }
+        _ => Err(no_endpoint(&Method::POST, endpoint)),
     }
-}
-
-/// The `403 forbidden` error of a protocol request the caller may not make.
-fn forbidden(message: impl Into<String>) -> ApiError {
-    ApiError::new(StatusCode::FORBIDDEN, "forbidden", message)
 }
 
 /// The create rule (also of a move's destination): the owner segment of `key` must be the
 /// caller's username, unless the caller is a server admin.
 fn check_owner(caller: &user::Model, key: &ProjectPath) -> ApiResult<()> {
-    let owner = key.as_str().split('/').next().unwrap_or_default();
-    if caller.is_admin || owner == caller.username {
+    if caller.is_admin || key.owner() == caller.username {
         return Ok(());
     }
-    Err(forbidden(format!(
+    Err(ApiError::forbidden(format!(
         "{} may only create projects under {}/",
         caller.username, caller.username
     )))
@@ -473,7 +505,7 @@ async fn check_maintainer(
     if maintains {
         Ok(project)
     } else {
-        Err(forbidden(format!(
+        Err(ApiError::forbidden(format!(
             "{} does not maintain project {key}",
             caller.username
         )))
@@ -511,17 +543,16 @@ pub async fn project_patch(
                 projects::project_admin(&state.db, &proposals::rows::project_id(&project), caller)
                     .await?;
             if !admin {
-                return Err(forbidden(format!(
+                return Err(ApiError::forbidden(format!(
                     "only project admins can change the default bookmark of {key}"
                 )));
             }
         }
     }
     if let Some(path) = &request.path {
-        let from_owner = key.as_str().split('/').next().unwrap_or_default();
         let to_owner = path.split('/').next().unwrap_or_default();
-        if to_owner != from_owner && !caller.is_admin && to_owner != caller.username {
-            return Err(forbidden(format!(
+        if to_owner != key.owner() && !caller.is_admin && to_owner != caller.username {
+            return Err(ApiError::forbidden(format!(
                 "{} may only move projects under {}/",
                 caller.username, caller.username
             )));
@@ -554,16 +585,14 @@ pub async fn project_delete(
     // Checked once the project is known to exist (§5.14).
     let guard = match param(params, "project_id") {
         Some(hex)
-            if hex.len() == 32
+            if !hex.is_empty()
                 && hex
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
         {
             hex::decode(hex)
-                .ok()
-                .and_then(|bytes| ProjectId::from_bytes(&bytes))
-                .map(Some)
-                .ok_or_else(bad_project_id)
+                .map_err(|_| bad_project_id())
+                .and_then(|bytes| project_id_guard(&bytes))
         }
         Some(_) => Err(bad_project_id()),
         None => Ok(None),
@@ -602,7 +631,7 @@ async fn mirror<F>(
     state: &AppState,
     info: &pb::ProjectInfo,
     updated_at_millis: i64,
-    write: impl AsyncFnOnce(&AppState, crate::server::entities::project::Model) -> Result<(), F>,
+    write: impl AsyncFnOnce(&AppState, project::Model) -> Result<(), F>,
 ) where
     F: std::fmt::Display,
 {
@@ -614,7 +643,6 @@ async fn mirror<F>(
     }
 }
 
-/// Reads a request body of at most `limit` bytes.
 pub async fn read_body(body: Body, limit: u64) -> ApiResult<Bytes> {
     treat::axum::body::to_bytes(body, usize::try_from(limit).unwrap_or(usize::MAX))
         .await
@@ -634,7 +662,7 @@ async fn view(project: Arc<Project>, headers: &HeaderMap) -> ApiResult<Response>
     project.refresh().await?;
     let view = project.current_view();
     let etag = format!("\"op-{}\"", view.op_seq);
-    let etag_header = HeaderValue::from_str(&etag).unwrap();
+    let etag_header = HeaderValue::from_str(&etag).expect("an op number is a valid header value");
     if if_none_match(headers, &etag) {
         return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag_header)]).into_response());
     }
@@ -680,7 +708,6 @@ async fn push(
         .instrument(span)
         .await?;
     if response.accepted && project.current_op().packs.len() > project.limits().compact_min_packs {
-        // Merge small packs in the background, off the push's latency path.
         tokio::spawn(async move {
             if let Err(err) = project.maybe_compact().await {
                 tracing::warn!(project = %project.key, "compaction failed: {err}");
@@ -695,11 +722,12 @@ async fn ops(project: Arc<Project>, params: &QueryPairs) -> ApiResult<Response> 
     project.refresh().await?;
     let limit = number_param(params, "limit")?.unwrap_or(20).clamp(1, 1000);
     let latest = project.current_op().seq;
-    let Some(start) = (match number_param(params, "before")? {
+    let start = match number_param(params, "before")? {
         Some(0) => None,
         Some(before) => Some((before - 1).min(latest)),
         None => Some(latest),
-    }) else {
+    };
+    let Some(start) = start else {
         return Ok(Proto(pb::OperationLog::default()).into_response());
     };
     let mut operations = Vec::new();
@@ -752,11 +780,11 @@ async fn object(
         ));
     }
     let etag_text = format!("\"{}\"", hex::encode(&id));
-    let etag = HeaderValue::from_str(&etag_text).unwrap();
+    let etag = HeaderValue::from_str(&etag_text).expect("hex is a valid header value");
     let cache_headers = [
         (
             header::CACHE_CONTROL,
-            HeaderValue::from_static("private, max-age=31536000, immutable"),
+            HeaderValue::from_static(IMMUTABLE_PRIVATE),
         ),
         (header::ETAG, etag.clone()),
         (header::VARY, HeaderValue::from_static("Accept-Encoding")),

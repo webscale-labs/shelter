@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { projectHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
+import { PROPOSAL_STATES } from "@/lib/proposal-states";
 
 const absoluteDate = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" });
 const relativeDate = new Intl.RelativeTimeFormat("en", { numeric: "always" });
@@ -52,8 +53,7 @@ const fieldTitles: Record<string, string> = {
 
 export function ProjectIssueDetail({ path, detail }: { path: string; detail: IssueDetail }) {
   const now = Date.now();
-  const { summary: issue, articleKind, canChangeState, answerId } = detail;
-  const kind = articleKind === "bug" || articleKind === "feature" || articleKind === "question" ? articleKind : "other";
+  const { summary: issue, articleKind: kind, canChangeState, answerId } = detail;
   const style = typeStyles[kind];
   const typeName = style.label ?? detail.typeName;
   const author = { username: issue.author, avatarUrl: detail.authorAvatar };
@@ -224,7 +224,7 @@ function IssueSidebar({ path, detail }: { path: string; detail: IssueDetail }) {
               <a href={projectHref(path, "/proposals/[number]", { number: proposal.number })} className="wrap-break-word font-bold hover:underline max-md:text-accent">
                 {proposal.title}<span aria-hidden className="md:hidden"> ›</span>
               </a>
-              <span className={cn("wrap-break-word text-muted-foreground", detail.articleKind === "feature" && "max-md:hidden")}>{proposal.bookmark} · {proposal.state === "merged" ? "Merged" : proposal.state === "draft" ? "Draft" : proposal.state === "closed" ? "Closed" : "Open"}</span>
+              <span className={cn("wrap-break-word text-muted-foreground", detail.articleKind === "feature" && "max-md:hidden")}>{proposal.bookmark} · {PROPOSAL_STATES[proposal.state].label}</span>
             </div>
           )) : <span className="text-muted-foreground">No linked proposals yet.</span>}
         </SidebarBlock>

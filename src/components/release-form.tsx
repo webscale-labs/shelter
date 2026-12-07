@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { FormErrors, useField, useFieldArray, useForm, type ValueFields } from "@treatjs/react";
 import {
   type ReleaseBuild,
   type ReleasePackage,
@@ -8,13 +9,15 @@ import {
   releaseBuilds,
   saveRelease,
 } from "$/releases";
+import { FieldIssues } from "@/components/field-issues";
+import { errorMessage } from "@/components/problem";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { projectHref, releaseHref } from "@/lib/project-route";
+import { projectHref } from "@/lib/project-route";
 
 /** The commit a revision named when the page was rendered. */
 export type RevisionPreview = {
@@ -27,7 +30,7 @@ export type RevisionPreview = {
 
 type Draft = { tag: string; title: string; notes: string; revision: string; packages: ReleasePackage[] };
 
-type Action = "draft" | "publish" | "delete";
+const samePackage = (a: ReleasePackage) => (b: ReleasePackage) => a.attr === b.attr && a.system === b.system;
 
 /**
  * The release form: a tag, the revision it tags, a title, and Markdown notes, saved as a draft or
@@ -45,19 +48,37 @@ export function ReleaseForm({
   lastTag: string | null;
   preview: RevisionPreview | null;
 }) {
-  const [tag, setTag] = React.useState(draft?.tag ?? "");
-  const [revision, setRevision] = React.useState(draft?.revision ?? "trunk()");
-  const [title, setTitle] = React.useState(draft?.title ?? "");
-  const [notes, setNotes] = React.useState(draft?.notes ?? "");
+  const form = useForm(saveRelease, {
+    initial: {
+      path,
+      draft: draft?.tag ?? null,
+      tag: draft?.tag ?? "",
+      revision: draft?.revision ?? "trunk()",
+      title: draft?.title ?? "",
+      notes: draft?.notes ?? "",
+      packages: draft?.packages ?? [],
+      publish: true,
+    },
+  });
+  const pathField = useField(form.fields.path);
+  const draftField = useField(form.fields.draft);
+  const tag = useField(form.fields.tag);
+  const revision = useField(form.fields.revision);
+  const title = useField(form.fields.title);
+  const notes = useField(form.fields.notes);
+  const packages = useFieldArray(form.fields.packages);
+  const publish = useField(form.fields.publish);
+  // The selection as the checkboxes show it, in the order of the package list items.
   const [selected, setSelected] = React.useState<ReleasePackage[]>(draft?.packages ?? []);
   const [available, setAvailable] = React.useState<ReleaseBuild[]>([]);
-  const [pending, setPending] = React.useState<Action | null>(null);
-  const [error, setError] = React.useState<string | null>(null);
-  const lock = React.useRef(false);
+  const [publishing, setPublishing] = React.useState(true);
+  const [deleting, setDeleting] = React.useState(false);
+  const [deleteError, setDeleteError] = React.useState<string | null>(null);
+  const busy = form.pending || deleting;
 
   // The packages a build of the current revision produced. A selected package the list lacks
   // still shows, so a maintainer sees a stale selection rather than losing it silently.
-  const trimmed = revision.trim();
+  const trimmed = revision.value.trim();
   React.useEffect(() => {
     let cancelled = false;
     releaseBuilds(path, trimmed)
@@ -73,102 +94,91 @@ export function ReleaseForm({
   }, [path, trimmed]);
 
   const choices = React.useMemo(() => {
-    const key = (build: { attr: string; system: string }) => `${build.system}/${build.attr}`;
-    const known = new Set(available.map(key));
     const extra = selected
-      .filter((package_) => !known.has(key(package_)))
+      .filter((package_) => !available.some(samePackage(package_)))
       .map((package_) => ({ ...package_, ready: false, size: null, sha256: null }) as ReleaseBuild);
     return [...available, ...extra];
   }, [available, selected]);
 
-  function toggle(build: { attr: string; system: string }, on: boolean) {
-    setSelected((current) =>
-      on
-        ? [...current, { attr: build.attr, system: build.system }]
-        : current.filter((package_) => !(package_.attr === build.attr && package_.system === build.system)),
-    );
+  function toggle(build: ReleasePackage, on: boolean) {
+    const package_ = { attr: build.attr, system: build.system };
+    if (on) {
+      packages.append(package_);
+      setSelected((current) => [...current, package_]);
+      return;
+    }
+    const index = selected.findIndex(samePackage(package_));
+    const item = packages.items[index];
+    if (index < 0 || !item) return;
+    packages.remove(item.key);
+    setSelected((current) => current.filter((_, at) => at !== index));
   }
 
-  async function run(action: Action, body: () => Promise<string>) {
-    if (lock.current) return;
-    lock.current = true;
-    setPending(action);
-    setError(null);
+  function save(publishNow: boolean) {
+    setPublishing(publishNow);
+    publish.set(publishNow);
+    void form.submit();
+  }
+
+  async function discard() {
+    if (!draft || busy) return;
+    setDeleting(true);
+    setDeleteError(null);
     try {
-      window.location.assign(await body());
+      await deleteReleaseDraft(path, draft.tag);
+      window.location.assign(projectHref(path, "/releases"));
     } catch (error) {
-      setError(error instanceof Error ? error.message : String(error));
-      lock.current = false;
-      setPending(null);
+      setDeleteError(errorMessage(error));
+      setDeleting(false);
     }
   }
 
-  function save(publish: boolean) {
-    if (!tag.trim()) return setError("A release needs a tag.");
-    if (!title.trim()) return setError("A release needs a title.");
-    void run(publish ? "publish" : "draft", async () => {
-      const saved = await saveRelease(
-        path,
-        draft?.tag ?? null,
-        tag.trim(),
-        revision.trim(),
-        title.trim(),
-        notes,
-        selected,
-        publish,
-      );
-      return publish ? releaseHref(path, saved.tag) : projectHref(path, "/releases");
-    });
-  }
-
-  function discard() {
-    if (!draft) return;
-    void run("delete", async () => {
-      await deleteReleaseDraft(path, draft.tag);
-      return projectHref(path, "/releases");
-    });
-  }
-
-  const shown = preview && preview.revision === revision.trim() ? preview : null;
+  const shown = preview && preview.revision === trimmed ? preview : null;
   return (
     <form
+      {...form.props}
       onSubmit={(event) => {
-        event.preventDefault();
-        save(true);
+        setPublishing(true);
+        publish.set(true);
+        form.props.onSubmit(event);
       }}
       className="flex min-w-0 flex-col"
     >
+      {form.hidden}
+      <input {...pathField.input({ type: "hidden" })} />
+      <input {...draftField.input({ type: "hidden" })} />
+      <input {...publish.checkbox()} hidden />
+      {packages.items.map((item) => <PackageInputs key={item.key} fields={item.fields} />)}
       <Card className="gap-4 p-[18px]">
         <div className="grid min-w-0 gap-4 md:grid-cols-2">
           <div className="flex min-w-0 flex-col gap-1.5">
             <div className="flex items-center gap-1.5">
-              <Label htmlFor="release-tag">Tag</Label>
+              <Label htmlFor={tag.id}>Tag</Label>
               {lastTag && <span className="ms-auto text-caption text-muted-foreground">last: {lastTag}</span>}
             </div>
             <Input
-              id="release-tag"
-              value={tag}
-              onChange={(event) => setTag(event.target.value)}
-              placeholder="v1.0.0"
-              maxLength={255}
-              autoComplete="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              required
+              {...tag.input({
+                placeholder: "v1.0.0",
+                maxLength: 255,
+                autoComplete: "off",
+                autoCapitalize: "none",
+                spellCheck: false,
+                required: true,
+              })}
               className="font-mono"
             />
+            <FieldIssues field={tag} />
           </div>
           <div className="flex min-w-0 flex-col gap-1.5">
-            <Label htmlFor="release-revision">Release this change</Label>
+            <Label htmlFor={revision.id}>Release this change</Label>
             <Input
-              id="release-revision"
-              value={revision}
-              onChange={(event) => setRevision(event.target.value)}
-              placeholder="trunk()"
-              autoComplete="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              aria-describedby="release-revision-preview"
+              {...revision.input({
+                placeholder: "trunk()",
+                autoComplete: "off",
+                autoCapitalize: "none",
+                spellCheck: false,
+                "aria-describedby": "release-revision-preview",
+              })}
               className="font-mono"
             />
             <p id="release-revision-preview" className="min-w-0 truncate text-caption text-muted-foreground">
@@ -186,31 +196,27 @@ export function ReleaseForm({
         </div>
 
         <div className="flex min-w-0 flex-col gap-1.5">
-          <Label htmlFor="release-title">Title</Label>
+          <Label htmlFor={title.id}>Title</Label>
           <Input
-            id="release-title"
-            value={title}
-            onChange={(event) => setTitle(event.target.value)}
-            placeholder="What this release brings, in a few words"
-            maxLength={200}
-            required
+            {...title.input({
+              placeholder: "What this release brings, in a few words",
+              maxLength: 200,
+              required: true,
+            })}
           />
+          <FieldIssues field={title} />
         </div>
 
         <div className="flex min-w-0 flex-col gap-1.5">
           <div className="flex items-center gap-1.5">
-            <Label htmlFor="release-notes">Notes</Label>
+            <Label htmlFor={notes.id}>Notes</Label>
             <span className="ms-auto text-caption text-muted-foreground">Markdown</span>
           </div>
           <Textarea
-            id="release-notes"
-            value={notes}
-            onChange={(event) => setNotes(event.target.value)}
-            rows={6}
-            maxLength={50_000}
-            placeholder={"## What’s new\n- …"}
+            {...notes.textarea({ rows: 6, maxLength: 50_000, placeholder: "## What’s new\n- …" })}
             className="font-mono"
           />
+          <FieldIssues field={notes} />
         </div>
 
         <div className="flex min-w-0 flex-col gap-2">
@@ -233,9 +239,8 @@ export function ReleaseForm({
                     className="flex min-w-0 items-center gap-2.5 rounded-md border bg-card px-3 py-2 text-caption"
                   >
                     <Checkbox
-                      checked={selected.some(
-                        (package_) => package_.attr === build.attr && package_.system === build.system,
-                      )}
+                      checked={selected.some(samePackage(build))}
+                      disabled={busy}
                       onCheckedChange={(checked) => toggle(build, checked === true)}
                     />
                     <span className="min-w-0 flex-1 truncate font-mono font-bold text-foreground">
@@ -255,9 +260,11 @@ export function ReleaseForm({
           )}
         </div>
 
-        {error && (
+        <FieldIssues field={packages} />
+        <FormErrors form={form} className="text-caption text-destructive" />
+        {deleteError && (
           <p role="alert" className="text-caption text-destructive">
-            {error}
+            {deleteError}
           </p>
         )}
         <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -269,9 +276,9 @@ export function ReleaseForm({
             <Button
               type="button"
               variant="ghost"
-              disabled={pending !== null}
-              status={pending === "delete" ? "loading" : undefined}
-              onClick={discard}
+              disabled={busy}
+              status={deleting ? "loading" : undefined}
+              onClick={() => void discard()}
             >
               Delete draft
             </Button>
@@ -279,17 +286,29 @@ export function ReleaseForm({
           <Button
             type="button"
             variant="secondary"
-            disabled={pending !== null}
-            status={pending === "draft" ? "loading" : undefined}
+            disabled={busy}
+            status={form.pending && !publishing ? "loading" : undefined}
             onClick={() => save(false)}
           >
             Save draft
           </Button>
-          <Button type="submit" disabled={pending !== null} status={pending === "publish" ? "loading" : undefined}>
+          <Button type="button" disabled={busy} status={form.pending && publishing ? "loading" : undefined} onClick={() => save(true)}>
             Publish release
           </Button>
         </div>
       </Card>
-    </form >
+    </form>
+  );
+}
+
+/** The hidden inputs of a selected package, which a submission without JavaScript sends. */
+function PackageInputs({ fields }: { fields: ValueFields<ReleasePackage> }) {
+  const attr = useField(fields.attr);
+  const system = useField(fields.system);
+  return (
+    <>
+      <input {...attr.input({ type: "hidden" })} />
+      <input {...system.input({ type: "hidden" })} />
+    </>
   );
 }

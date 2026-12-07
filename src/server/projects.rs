@@ -5,13 +5,13 @@
 //! and server startup while preserving DB-only fields (`owner_id`, custom `name`, and
 //! `trunk_merge_*`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr,
-    EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, SqliteTransactionMode,
-    TransactionOptions, TransactionTrait,
+    EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    SqliteTransactionMode, TransactionOptions, TransactionTrait,
 };
 use shelter_proto::pb;
 
@@ -21,9 +21,8 @@ use crate::server::entities::{issue, project, project_collaborator, proposal, us
 use crate::server::enums::{IssueState, ProjectRole, ProposalState};
 use crate::server::num::saturating_i64;
 use crate::server::storage::ProjectId as StorageProjectId;
-use crate::server::typeid::ProjectId;
+use crate::server::typeid::{ProjectId, UserId};
 
-/// Project summary sent to the frontend over Treat RPC.
 #[treat::schema]
 pub struct ProjectSummary {
     pub id: String,
@@ -89,17 +88,12 @@ pub async fn project_header(
     Ok(read_project_header(&state.db, signed_in.0.0.user(), &path).await?)
 }
 
-/// The query of [`project_header`] for `viewer`.
 pub async fn read_project_header<C: ConnectionTrait>(
     db: &C,
     viewer: &user::Model,
     path: &str,
 ) -> Result<Option<ProjectHeader>, DbErr> {
-    let Some(row) = project::Entity::find()
-        .filter(project::Column::Path.eq(path))
-        .one(db)
-        .await?
-    else {
+    let Some(row) = find_by_path(db, path).await? else {
         return Ok(None);
     };
     let open_issues = issue::Entity::find()
@@ -123,6 +117,21 @@ pub async fn read_project_header<C: ConnectionTrait>(
     }))
 }
 
+/// The `projects` row of the project at `path`; a missing one is the caller's
+/// [`ApiError::project_not_found`](crate::server::error::ApiError::project_not_found).
+pub async fn find_by_path<C: ConnectionTrait>(
+    db: &C,
+    path: &str,
+) -> Result<Option<project::Model>, DbErr> {
+    project::Entity::find()
+        .filter(project::Column::Path.eq(path))
+        .one(db)
+        .await
+}
+
+/// The collaborator roles that maintain a project.
+const MAINTAINER_ROLES: [ProjectRole; 2] = [ProjectRole::Admin, ProjectRole::Maintainer];
+
 /// Whether `user` maintains the project `project_id`: a server admin, the project's owner, or an
 /// `admin` or `maintainer` collaborator whose invite is accepted. The one role check of RPCs,
 /// REST, and push.
@@ -131,13 +140,36 @@ pub async fn can_maintain<C: ConnectionTrait>(
     project_id: &ProjectId,
     user: &user::Model,
 ) -> Result<bool, DbErr> {
-    holds_role(
-        db,
-        project_id,
-        user,
-        &[ProjectRole::Admin, ProjectRole::Maintainer],
-    )
-    .await
+    holds_role(db, project_id, user, &MAINTAINER_ROLES).await
+}
+
+/// Every user [`can_maintain`] accepts for `project`: the server admins, the owner, and the
+/// `admin` or `maintainer` collaborators whose invite is accepted.
+pub async fn maintainer_ids<C: ConnectionTrait>(
+    db: &C,
+    project: &project::Model,
+) -> Result<HashSet<UserId>, DbErr> {
+    let admins = user::Entity::find()
+        .select_only()
+        .column(user::Column::Id)
+        .filter(user::Column::IsAdmin.eq(true))
+        .into_tuple::<UserId>()
+        .all(db)
+        .await?;
+    let collaborators = project_collaborator::Entity::find()
+        .select_only()
+        .column(project_collaborator::Column::UserId)
+        .filter(project_collaborator::Column::ProjectId.eq(project.id.clone()))
+        .filter(project_collaborator::Column::PendingInvite.eq(false))
+        .filter(project_collaborator::Column::Role.is_in(MAINTAINER_ROLES))
+        .into_tuple::<UserId>()
+        .all(db)
+        .await?;
+    Ok(admins
+        .into_iter()
+        .chain(collaborators)
+        .chain(project.owner_id.clone())
+        .collect())
 }
 
 /// Whether `user` is an admin of the project `project_id`: a server admin, the project's owner,
@@ -180,7 +212,8 @@ async fn holds_role<C: ConnectionTrait>(
     Ok(collaborates > 0)
 }
 
-/// Converts a [`pb::ProjectInfo`] record into a [`project::Model`] with default ERD settings.
+/// The [`project::Model`] of a [`pb::ProjectInfo`] record: no owner, and the default merge policy
+/// (`trunk_merge_*`).
 pub fn from_info(info: &pb::ProjectInfo, updated_at_millis: i64) -> Option<project::Model> {
     let storage_id = StorageProjectId::from_bytes(&info.project_id)?;
     let name = info
@@ -210,30 +243,11 @@ pub fn from_info(info: &pb::ProjectInfo, updated_at_millis: i64) -> Option<proje
     })
 }
 
-fn to_insert_active_model(row: project::Model) -> project::ActiveModel {
-    project::ActiveModel {
-        id: Set(row.id),
-        owner_id: Set(row.owner_id),
-        path: Set(row.path),
-        name: Set(row.name),
-        description: Set(row.description),
-        default_bookmark: Set(row.default_bookmark),
-        trunk_merge_role: Set(row.trunk_merge_role),
-        trunk_merge_approvals_required: Set(row.trunk_merge_approvals_required),
-        trunk_merge_checks_pass: Set(row.trunk_merge_checks_pass),
-        trunk_merge_changes_signed: Set(row.trunk_merge_changes_signed),
-        trunk_merge_no_conflicts: Set(row.trunk_merge_no_conflicts),
-        trunk_moved_by_admin_push: Set(row.trunk_moved_by_admin_push),
-        op_seq: Set(row.op_seq),
-        proposals_op_seq: Set(row.proposals_op_seq),
-        created_at: Set(row.created_at),
-        updated_at: Set(row.updated_at),
-    }
-}
-
-/// Inserts a newly created project row.
 pub async fn insert(state: &AppState, row: project::Model) -> Result<(), DbErr> {
-    to_insert_active_model(row).insert(&state.db).await?;
+    row.into_active_model()
+        .reset_all()
+        .insert(&state.db)
+        .await?;
     Ok(())
 }
 
@@ -250,51 +264,62 @@ async fn write_txn(state: &AppState) -> Result<DatabaseTransaction, DbErr> {
         .await
 }
 
-/// Moves the row of a project forward to `row.op_seq` after a push. Never moves `op_seq` backwards
-/// and ignores missing rows (deleted projects or ones caught up at next startup).
-pub async fn advance(state: &AppState, row: project::Model) -> Result<(), DbErr> {
+/// Writes `merge` of the stored row of `row.id` and `row`, in one write transaction. A missing
+/// row stays missing: a deleted project, or one the next startup catches up.
+async fn update_stored(
+    state: &AppState,
+    row: project::Model,
+    merge: fn(project::Model, project::Model) -> Option<project::ActiveModel>,
+) -> Result<(), DbErr> {
     let txn = write_txn(state).await?;
-    let Some(stored) = project::Entity::find_by_id(row.id).one(&txn).await? else {
-        txn.commit().await?;
-        return Ok(());
-    };
-    if stored.op_seq < row.op_seq {
-        let mut active = stored.into_active_model();
-        active.op_seq = Set(row.op_seq);
-        active.updated_at = Set(row.updated_at);
+    if let Some(stored) = project::Entity::find_by_id(row.id.clone())
+        .one(&txn)
+        .await?
+        && let Some(active) = merge(stored, row)
+    {
         active.update(&txn).await?;
     }
     txn.commit().await
 }
 
-/// Writes the path, description, and default bookmark of an edited or moved project, and advances
-/// `op_seq` monotonically. Updates `name` only when `path` changed or existing `name` is empty,
-/// preserving `owner_id`, custom `name`, and `trunk_merge_*`.
+/// Moves the row of a project forward to `row.op_seq` after a push; never backwards.
+pub async fn advance(state: &AppState, row: project::Model) -> Result<(), DbErr> {
+    update_stored(state, row, |stored, row| {
+        (stored.op_seq < row.op_seq).then(|| {
+            let mut active = stored.into_active_model();
+            active.op_seq = Set(row.op_seq);
+            active.updated_at = Set(row.updated_at);
+            active
+        })
+    })
+    .await
+}
+
+/// Writes the path, description, and default bookmark of an edited or moved project.
 pub async fn edit(state: &AppState, row: project::Model) -> Result<(), DbErr> {
-    let txn = write_txn(state).await?;
-    let Some(stored) = project::Entity::find_by_id(row.id).one(&txn).await? else {
-        txn.commit().await?;
-        return Ok(());
-    };
-    let path_changed = stored.path != row.path;
-    let name_empty = stored.name.is_empty();
-    let advance_op = stored.op_seq < row.op_seq;
+    update_stored(state, row, |stored, row| Some(merged(stored, row))).await
+}
+
+/// `stored` with the storage-owned fields of `row`. It keeps `owner_id`, a custom `name` (unless
+/// the path changed or the name is empty), and `trunk_merge_*`, and advances `op_seq` (with
+/// `updated_at`) only forward.
+fn merged(stored: project::Model, row: project::Model) -> project::ActiveModel {
+    let rename = stored.path != row.path || stored.name.is_empty();
+    let advance = stored.op_seq < row.op_seq;
     let mut active = stored.into_active_model();
     active.path = Set(row.path);
     active.description = Set(row.description);
     active.default_bookmark = Set(row.default_bookmark);
-    if path_changed || name_empty {
+    if rename {
         active.name = Set(row.name);
     }
-    if advance_op {
+    if advance {
         active.op_seq = Set(row.op_seq);
         active.updated_at = Set(row.updated_at);
     }
-    active.update(&txn).await?;
-    txn.commit().await
+    active
 }
 
-/// Deletes a deleted project's row (and cascades to dependent SeaORM tables).
 pub async fn remove(state: &AppState, id: StorageProjectId) -> Result<(), DbErr> {
     project::Entity::delete_by_id(ProjectId::from_uuid(id.uuid()))
         .exec(&state.db)
@@ -334,7 +359,7 @@ pub async fn reconcile(state: &AppState) -> anyhow::Result<()> {
 
     for row in rows {
         let Some(old) = stored.remove(&row.id) else {
-            to_insert_active_model(row).insert(&txn).await?;
+            row.into_active_model().reset_all().insert(&txn).await?;
             continue;
         };
         if old.path != row.path
@@ -344,32 +369,18 @@ pub async fn reconcile(state: &AppState) -> anyhow::Result<()> {
             || old.created_at != row.created_at
             || old.op_seq < row.op_seq
         {
-            let path_changed = old.path != row.path;
-            let name_empty = old.name.is_empty();
-            let advance_op = old.op_seq < row.op_seq;
-            let mut active = old.into_active_model();
-            active.path = Set(row.path);
-            active.description = Set(row.description);
-            active.default_bookmark = Set(row.default_bookmark);
-            active.created_at = Set(row.created_at);
-            if path_changed || name_empty {
-                active.name = Set(row.name);
-            }
-            if advance_op {
-                active.op_seq = Set(row.op_seq);
-                active.updated_at = Set(row.updated_at);
-            }
+            let created_at = row.created_at;
+            let mut active = merged(old, row);
+            active.created_at = Set(created_at);
             active.update(&txn).await?;
         }
     }
 
-    for id in stored.into_keys() {
-        project::Entity::delete(project::ActiveModel {
-            id: Set(id),
-            ..Default::default()
-        })
-        .exec(&txn)
-        .await?;
+    if !stored.is_empty() {
+        project::Entity::delete_many()
+            .filter(project::Column::Id.is_in(stored.into_keys()))
+            .exec(&txn)
+            .await?;
     }
 
     txn.commit().await?;

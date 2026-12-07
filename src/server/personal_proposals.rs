@@ -1,13 +1,13 @@
 //! Proposals authored or reviewed by the signed-in viewer across projects.
 
-use sea_orm::{DbBackend, FromQueryResult, Statement};
+use sea_orm::FromQueryResult;
 use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::enums::ProposalState;
+use crate::server::query::{PAGE_SIZE, Page, statement};
 
-const PAGE_SIZE: i64 = 25;
 const SCOPE: &str = "CASE
     WHEN q.author_id = ?1 AND q.state IN ('draft', 'open') THEN 'mine'
     WHEN q.author_id = ?1 AND q.state = 'merged' THEN 'merged'
@@ -60,8 +60,7 @@ pub async fn personal_proposals(
     offset: i64,
 ) -> treat::Result<PersonalProposals> {
     let viewer = viewer.0.0.user().id.as_str();
-    let counts = ProposalWorklistCounts::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Sqlite,
+    let counts = ProposalWorklistCounts::find_by_statement(statement(
         format!(
             "WITH scoped AS (SELECT {SCOPE} AS tab FROM proposals q)
             SELECT count(CASE WHEN tab = 'mine' THEN 1 END) AS mine,
@@ -73,7 +72,7 @@ pub async fn personal_proposals(
     .one(&state.db)
     .await?
     .ok_or_else(|| treat::Error::internal("Proposal counts unavailable"))?;
-    let offset = offset.clamp(0, i64::from(i32::MAX));
+    let page = Page::at(offset);
     let (name, total) = match tab {
         ProposalWorklistTab::Mine => ("mine", counts.mine),
         ProposalWorklistTab::Reviewing => ("reviewing", counts.reviewing),
@@ -88,28 +87,28 @@ pub async fn personal_proposals(
         JOIN projects p ON p.id = w.project_id JOIN users u ON u.id = q.author_id
         WHERE ({SCOPE}) = ?2 ORDER BY q.updated_at DESC, w.id DESC LIMIT ?3 OFFSET ?4"
     );
-    let list = |tab: &str, limit: i64, offset: i64| {
-        PersonalProposal::find_by_statement(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
+    let list = |scope: &str, limit: i64, at: i64| {
+        PersonalProposal::find_by_statement(statement(
             sql.as_str(),
-            [viewer.into(), tab.into(), limit.into(), offset.into()],
+            [viewer.into(), scope.into(), limit.into(), at.into()],
         ))
     };
-    let rows = if offset < total {
-        list(name, PAGE_SIZE, offset).all(&state.db).await?
+    let rows = if page.offset < total {
+        list(name, PAGE_SIZE, page.offset).all(&state.db).await?
     } else {
         Vec::new()
     };
-    let reviewing_preview = if name == "mine" && offset == 0 && counts.reviewing > 0 {
-        list("reviewing", 5, 0).all(&state.db).await?
-    } else {
-        Vec::new()
-    };
+    let reviewing_preview =
+        if matches!(tab, ProposalWorklistTab::Mine) && page.offset == 0 && counts.reviewing > 0 {
+            list("reviewing", 5, 0).all(&state.db).await?
+        } else {
+            Vec::new()
+        };
     Ok(PersonalProposals {
         rows,
         reviewing_preview,
         counts,
-        previous_offset: (offset > 0).then(|| (offset - PAGE_SIZE).max(0)),
-        next_offset: (offset + PAGE_SIZE < total).then_some(offset + PAGE_SIZE),
+        previous_offset: page.previous(),
+        next_offset: page.next(total),
     })
 }

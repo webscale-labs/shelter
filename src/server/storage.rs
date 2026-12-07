@@ -234,6 +234,14 @@ impl ProjectPath {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub fn owner(&self) -> &str {
+        self.0.split_once('/').map_or(&self.0, |(owner, _)| owner)
+    }
+
+    pub fn name(&self) -> &str {
+        self.0.rsplit_once('/').map_or(&self.0, |(_, name)| name)
+    }
 }
 
 impl std::fmt::Display for ProjectPath {

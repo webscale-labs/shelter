@@ -1,15 +1,15 @@
 //! Project issue lists, guided creation, and discussion.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult,
-    PaginatorTrait, QueryFilter, QueryOrder, Set, Statement, TransactionSession, TransactionTrait,
-    Value,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionSession, TransactionTrait, Value,
 };
-use serde_json::{Map, Value as Json};
-use treat::FailureStatus;
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
+use treat::schema::issue as field_issue;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -17,18 +17,19 @@ use crate::server::auth::SignedIn;
 use crate::server::db::next_work_item_scoped_id;
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
-    label, project, project_collaborator, proposal, proposal_issue, thread_comment, user,
-    work_item, work_item_label,
+    label, project, proposal, proposal_issue, thread_comment, user, work_item, work_item_label,
 };
-use crate::server::enums::{FormFieldType, IssueState, ProjectRole, WorkItemKind};
-use crate::server::projects::{can_maintain, read_project_header};
-use crate::server::typeid::{IssueId, IssueTypeId, ProjectId, ThreadCommentId, UserId, WorkItemId};
+use crate::server::enums::{FormFieldType, IssueState, ProposalState, WorkItemKind};
+use crate::server::error::{ApiError, ApiResult};
+use crate::server::projects::{self, can_maintain, maintainer_ids};
+use crate::server::query::{PAGE_SIZE, Page, statement};
+use crate::server::typeid::{
+    IssueId, IssueTypeId, LabelId, ProjectId, ThreadCommentId, UserId, WorkItemId,
+};
 use crate::server::work_item_search::{SearchSnippet, WorkItemSearch, ranked_ids};
 
-const PAGE_SIZE: usize = 25;
-const BODY_LIMIT: usize = 32_000;
-
 #[treat::schema]
+#[derive(FromQueryResult)]
 pub struct IssueLabel {
     pub name: String,
     pub color: String,
@@ -80,6 +81,17 @@ pub struct IssuePage {
     pub more: bool,
 }
 
+/// The order of an issue list. `Relevance` ranks by the text search, and is `Votes` without one.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssueSort {
+    Relevance,
+    Votes,
+    Newest,
+    Oldest,
+    Replies,
+}
+
 #[treat::schema]
 pub struct IssueQuery {
     pub state: IssueState,
@@ -87,7 +99,7 @@ pub struct IssueQuery {
     /// Labels an issue must all carry.
     pub labels: Vec<String>,
     pub author: String,
-    pub sort: String,
+    pub sort: IssueSort,
     pub offset: i64,
 }
 
@@ -115,6 +127,7 @@ pub struct IssueComment {
 }
 
 #[treat::schema]
+#[derive(FromQueryResult)]
 pub struct IssuePerson {
     pub username: String,
     pub avatar_url: Option<String>,
@@ -123,6 +136,7 @@ pub struct IssuePerson {
 }
 
 #[treat::schema]
+#[derive(FromQueryResult)]
 pub struct IssueDetailLabel {
     pub name: String,
     pub color: String,
@@ -133,13 +147,25 @@ pub struct IssueDetailLabel {
 }
 
 #[treat::schema]
+#[derive(FromQueryResult)]
 pub struct IssueDetailProposal {
     pub number: i32,
     pub title: String,
     pub bookmark: String,
-    pub state: String,
+    pub state: ProposalState,
     pub linked: bool,
     pub linked_at: Option<DateTime<Utc>>,
+}
+
+/// What an issue is about, from its issue type or its labels. It drives the wording of the issue
+/// page, and only a question takes a reply as its answer.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArticleKind {
+    Bug,
+    Feature,
+    Question,
+    Other,
 }
 
 #[treat::schema]
@@ -150,13 +176,11 @@ pub struct IssueDetail {
     pub answers: Vec<IssueAnswer>,
     pub comments: Vec<IssueComment>,
     pub can_change_state: bool,
-    /// `bug`, `feature`, `question`, or `other`, from the issue type or its labels.
-    pub article_kind: String,
+    pub article_kind: ArticleKind,
     /// The project-defined issue type name, when the issue was created from one.
     pub type_name: Option<String>,
     pub author_avatar: Option<String>,
-    /// Project members who can be assigned: the owner, accepted collaborators, and current
-    /// assignees.
+    /// The people [`ASSIGNABLE_IDS`] names.
     pub people: Vec<IssuePerson>,
     pub assignees: Vec<IssuePerson>,
     pub project_labels: Vec<IssueDetailLabel>,
@@ -186,23 +210,6 @@ struct IssueRow {
     hit_position: Option<i64>,
 }
 
-#[derive(FromQueryResult)]
-struct LabelRow {
-    name: String,
-    color: String,
-    count: i64,
-}
-
-impl From<LabelRow> for IssueLabel {
-    fn from(row: LabelRow) -> Self {
-        Self {
-            name: row.name,
-            color: row.color,
-            count: row.count,
-        }
-    }
-}
-
 const ISSUE_COLUMNS: &str = "SELECT w.scoped_id AS number, i.name AS title, u.username AS author,
     i.created_at, (SELECT count(*) FROM issue_upvotes v WHERE v.issue_id = i.id) AS votes,
     EXISTS(SELECT 1 FROM issue_upvotes v WHERE v.issue_id = i.id AND v.user_id = ?) AS voted,
@@ -216,37 +223,82 @@ const ISSUE_SCOPE: &str =
     "JOIN work_items w ON w.id = i.work_item_id JOIN users u ON u.id = i.author_id
      WHERE w.project_id = ?";
 
-fn statement(sql: impl Into<String>, values: impl IntoIterator<Item = Value>) -> Statement {
-    Statement::from_sql_and_values(DbBackend::Sqlite, sql, values)
+/// The people an issue can be assigned to: the project owner, accepted collaborators, whoever is
+/// already assigned, and the viewer when they maintain the project (a server admin may be none
+/// of the others). Its parameters are [`assignable_values`].
+const ASSIGNABLE_IDS: &str = "SELECT owner_id FROM projects WHERE id = ?1
+    UNION SELECT user_id FROM project_collaborators WHERE project_id = ?1 AND pending_invite = 0
+    UNION SELECT user_id FROM issue_assignees WHERE issue_id = ?2
+    UNION SELECT ?3 WHERE ?4";
+
+fn assignable_values(
+    project: &ProjectId,
+    issue: &IssueId,
+    viewer: &UserId,
+    viewer_maintains: bool,
+) -> [Value; 4] {
+    [
+        project.as_str().into(),
+        issue.as_str().into(),
+        viewer.as_str().into(),
+        viewer_maintains.into(),
+    ]
 }
 
-fn bad(message: impl Into<String>) -> treat::Error {
-    treat::Error::public(message.into()).with_status(FailureStatus::BAD_REQUEST)
-}
-
-fn missing(message: &str) -> treat::Error {
-    treat::Error::public(message.to_owned()).with_status(FailureStatus::NOT_FOUND)
-}
-
-async fn find_project(db: &impl ConnectionTrait, path: &str) -> treat::Result<project::Model> {
-    project::Entity::find()
-        .filter(project::Column::Path.eq(path))
-        .one(db)
+async fn find_project(db: &impl ConnectionTrait, path: &str) -> ApiResult<project::Model> {
+    projects::find_by_path(db, path)
         .await?
-        .ok_or_else(|| missing("Project not found"))
+        .ok_or_else(|| ApiError::project_not_found(path))
 }
 
 async fn find_issue(
     db: &impl ConnectionTrait,
     project_id: &ProjectId,
     number: i32,
-) -> treat::Result<Option<issue::Model>> {
-    Ok(issue::Entity::find()
+) -> Result<Option<issue::Model>, DbErr> {
+    issue::Entity::find()
         .inner_join(work_item::Entity)
         .filter(work_item::Column::ProjectId.eq(project_id.clone()))
         .filter(work_item::Column::ScopedId.eq(number))
         .one(db)
-        .await?)
+        .await
+}
+
+fn issue_not_found(number: i32) -> ApiError {
+    ApiError::not_found("issue_not_found", format!("Issue #{number} not found"))
+}
+
+/// The project at `path` and its issue `number`.
+async fn require_issue(
+    db: &impl ConnectionTrait,
+    path: &str,
+    number: i32,
+) -> ApiResult<(project::Model, issue::Model)> {
+    let project = find_project(db, path).await?;
+    let issue = find_issue(db, &project.id, number)
+        .await?
+        .ok_or_else(|| issue_not_found(number))?;
+    Ok((project, issue))
+}
+
+/// The issue list of the project at `path`, or its issue `number`.
+fn issues_href(path: &str, number: Option<i32>) -> treat::Result<String> {
+    let (owner, project) = path
+        .split_once('/')
+        .ok_or_else(|| treat::Error::internal(format!("bad project path {path:?}")))?;
+    match number {
+        Some(number) => treat::href!(
+            "/[owner]/[project]/issues/[number]",
+            owner = owner,
+            project = project,
+            number = number
+        ),
+        None => treat::href!(
+            "/[owner]/[project]/issues",
+            owner = owner,
+            project = project
+        ),
+    }
 }
 
 /// The proposals of the project `project_id` that an issue page offers: those linked to the issue
@@ -255,43 +307,27 @@ async fn issue_proposals(
     db: &impl ConnectionTrait,
     project_id: &ProjectId,
     issue_id: &IssueId,
-) -> treat::Result<Vec<IssueDetailProposal>> {
-    let rows = ProposalRow::find_by_statement(statement(
+) -> Result<Vec<IssueDetailProposal>, DbErr> {
+    IssueDetailProposal::find_by_statement(statement(
         "SELECT w.scoped_id AS number, p.name AS title, p.source_ref AS bookmark, p.state,
          EXISTS(SELECT 1 FROM proposal_issues pi
-             WHERE pi.proposal_id = p.id AND pi.issue_id = ?) AS linked,
+             WHERE pi.proposal_id = p.id AND pi.issue_id = ?1) AS linked,
          (SELECT pi.created_at FROM proposal_issues pi
-             WHERE pi.proposal_id = p.id AND pi.issue_id = ?) AS linked_at
+             WHERE pi.proposal_id = p.id AND pi.issue_id = ?1) AS linked_at
          FROM proposals p JOIN work_items w ON w.id = p.work_item_id
-         WHERE w.project_id = ? AND (p.state IN ('draft', 'open') OR EXISTS(
-             SELECT 1 FROM proposal_issues pi WHERE pi.proposal_id = p.id AND pi.issue_id = ?))
+         WHERE w.project_id = ?2 AND (p.state IN ('draft', 'open') OR EXISTS(
+             SELECT 1 FROM proposal_issues pi WHERE pi.proposal_id = p.id AND pi.issue_id = ?1))
          ORDER BY linked DESC, p.updated_at DESC, w.scoped_id DESC",
-        [
-            issue_id.as_str().into(),
-            issue_id.as_str().into(),
-            project_id.as_str().into(),
-            issue_id.as_str().into(),
-        ],
+        [issue_id.as_str().into(), project_id.as_str().into()],
     ))
     .all(db)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| IssueDetailProposal {
-            number: row.number,
-            title: row.title,
-            bookmark: row.bookmark,
-            state: row.state,
-            linked: row.linked,
-            linked_at: row.linked_at,
-        })
-        .collect())
+    .await
 }
 
 impl IssueRow {
-    fn into_summary(self, snippet: Option<SearchSnippet>) -> treat::Result<IssueSummary> {
+    fn into_summary(self, snippet: Option<SearchSnippet>) -> ApiResult<IssueSummary> {
         let labels = serde_json::from_str::<Vec<(String, String)>>(&self.labels)
-            .map_err(|err| treat::Error::internal(format!("Reading issue labels: {err}")))?
+            .map_err(|err| ApiError::internal(format!("Reading issue labels: {err}")))?
             .into_iter()
             .map(|(name, color)| IssueLabel {
                 name,
@@ -314,9 +350,54 @@ impl IssueRow {
     }
 }
 
-fn issue_filter(sql: &mut String, values: &mut Vec<Value>, clause: &str, value: impl Into<Value>) {
-    sql.push_str(clause);
-    values.push(value.into());
+/// The `AND` clauses of an issue query, with their values.
+#[derive(Default)]
+struct Filters {
+    sql: String,
+    values: Vec<Value>,
+}
+
+impl Filters {
+    fn and(&mut self, clause: &str, value: impl Into<Value>) {
+        self.sql.push_str(" AND ");
+        self.sql.push_str(clause);
+        self.values.push(value.into());
+    }
+
+    fn label(&mut self, name: &str) {
+        self.and(
+            "EXISTS(SELECT 1 FROM work_item_labels wl JOIN labels l ON l.id = wl.label_id
+                 WHERE wl.work_item_id = w.id AND lower(l.name) = lower(?))",
+            name,
+        );
+    }
+
+    fn author(&mut self, name: &str) {
+        self.and("lower(u.username) = lower(?)", name.trim_start_matches('@'));
+    }
+
+    /// Adds the filter that the search term `term` names (`label:`, `author:`, `votes:>N`,
+    /// `#N`), or tells that it is a text term.
+    fn search_term(&mut self, term: &str) -> bool {
+        if let Some(name) = term.strip_prefix("label:").filter(|s| !s.is_empty()) {
+            self.label(name);
+        } else if let Some(name) = term.strip_prefix("author:").filter(|s| !s.is_empty()) {
+            self.author(name);
+        } else if let Some(votes) = term
+            .strip_prefix("votes:>")
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            self.and(
+                "(SELECT count(*) FROM issue_upvotes v WHERE v.issue_id = i.id) > ?",
+                i64::from(votes),
+            );
+        } else if let Some(number) = term.strip_prefix('#').and_then(|s| s.parse::<i32>().ok()) {
+            self.and("w.scoped_id = ?", number);
+        } else {
+            return false;
+        }
+        true
+    }
 }
 
 async fn issue_rows(
@@ -325,17 +406,13 @@ async fn issue_rows(
     viewer: &UserId,
     project: &ProjectId,
     query: &IssueQuery,
-    limit: usize,
-) -> treat::Result<Vec<IssueSummary>> {
-    let mut filters = String::new();
-    let mut filter_values = Vec::new();
+    limit: i64,
+) -> ApiResult<Vec<IssueSummary>> {
+    let mut filters = Filters::default();
     let mut text = String::new();
     let mut in_phrase = false;
     for term in query.search.split_whitespace() {
-        if !in_phrase
-            && !term.contains('"')
-            && issue_search_filter(&mut filters, &mut filter_values, term)
-        {
+        if !in_phrase && !term.contains('"') && filters.search_term(term) {
             continue;
         }
         if !text.is_empty() {
@@ -345,6 +422,12 @@ async fn issue_rows(
         if term.bytes().filter(|&byte| byte == b'"').count() % 2 != 0 {
             in_phrase = !in_phrase;
         }
+    }
+    for label in &query.labels {
+        filters.label(label);
+    }
+    if !query.author.is_empty() {
+        filters.author(&query.author);
     }
 
     let mut values = vec![viewer.as_str().into()];
@@ -359,11 +442,7 @@ async fn issue_rows(
             return Ok(Vec::new());
         }
         // Join authoritative rows and filter before LIMIT/OFFSET.
-        values.push(
-            ranked_ids(&hits)
-                .map_err(|err| treat::Error::internal(err.to_string()))?
-                .into(),
-        );
+        values.push(ranked_ids(&hits).map_err(ApiError::internal)?.into());
         (
             format!(
                 "{ISSUE_COLUMNS}, hit.key AS hit_position
@@ -374,27 +453,17 @@ async fn issue_rows(
     };
     values.extend([project.as_str().into(), query.state.as_str().into()]);
     sql.push_str(" AND i.state = ?");
-    sql.push_str(&filters);
-    values.extend(filter_values);
-    for label in &query.labels {
-        filter_label(&mut sql, &mut values, label);
-    }
-    if !query.author.is_empty() {
-        filter_author(&mut sql, &mut values, &query.author);
-    }
-    sql.push_str(match query.sort.as_str() {
-        "newest" => " ORDER BY i.created_at DESC, w.scoped_id DESC",
-        "oldest" => " ORDER BY i.created_at, w.scoped_id",
-        "replies" => " ORDER BY replies DESC, w.scoped_id DESC",
-        "votes" => " ORDER BY votes DESC, w.scoped_id DESC",
-        _ if !hits.is_empty() => " ORDER BY hit_position",
-        _ => " ORDER BY votes DESC, w.scoped_id DESC",
+    sql.push_str(&filters.sql);
+    values.extend(filters.values);
+    sql.push_str(match query.sort {
+        IssueSort::Newest => " ORDER BY i.created_at DESC, w.scoped_id DESC",
+        IssueSort::Oldest => " ORDER BY i.created_at, w.scoped_id",
+        IssueSort::Replies => " ORDER BY replies DESC, w.scoped_id DESC",
+        IssueSort::Relevance if !hits.is_empty() => " ORDER BY hit_position",
+        IssueSort::Relevance | IssueSort::Votes => " ORDER BY votes DESC, w.scoped_id DESC",
     });
     sql.push_str(" LIMIT ? OFFSET ?");
-    values.extend([
-        (limit as i64).into(),
-        query.offset.clamp(0, i64::from(i32::MAX)).into(),
-    ]);
+    values.extend([limit.into(), Page::at(query.offset).offset.into()]);
     IssueRow::find_by_statement(statement(sql, values))
         .all(db)
         .await?
@@ -408,57 +477,15 @@ async fn issue_rows(
         .collect()
 }
 
-fn issue_search_filter(sql: &mut String, values: &mut Vec<Value>, term: &str) -> bool {
-    if let Some(name) = term.strip_prefix("label:").filter(|s| !s.is_empty()) {
-        filter_label(sql, values, name);
-    } else if let Some(name) = term.strip_prefix("author:").filter(|s| !s.is_empty()) {
-        filter_author(sql, values, name);
-    } else if let Some(votes) = term
-        .strip_prefix("votes:>")
-        .and_then(|s| s.parse::<u32>().ok())
-    {
-        issue_filter(
-            sql,
-            values,
-            " AND (SELECT count(*) FROM issue_upvotes v WHERE v.issue_id = i.id) > ?",
-            i64::from(votes),
-        );
-    } else if let Some(number) = term.strip_prefix('#').and_then(|s| s.parse::<i32>().ok()) {
-        issue_filter(sql, values, " AND w.scoped_id = ?", number);
-    } else {
-        return false;
-    }
-    true
-}
-
-fn filter_label(sql: &mut String, values: &mut Vec<Value>, name: &str) {
-    issue_filter(
-        sql,
-        values,
-        " AND EXISTS(SELECT 1 FROM work_item_labels wl JOIN labels l ON l.id = wl.label_id
-                     WHERE wl.work_item_id = w.id AND lower(l.name) = lower(?))",
-        name,
-    );
-}
-
-fn filter_author(sql: &mut String, values: &mut Vec<Value>, name: &str) {
-    issue_filter(
-        sql,
-        values,
-        " AND lower(u.username) = lower(?)",
-        name.trim_start_matches('@'),
-    );
+#[derive(FromQueryResult)]
+struct IssueAuthor {
+    username: String,
 }
 
 #[derive(FromQueryResult)]
 struct IssueCount {
-    state: String,
+    state: IssueState,
     count: i64,
-}
-
-#[derive(FromQueryResult)]
-struct IssueAuthor {
-    username: String,
 }
 
 #[treat::rpc]
@@ -467,13 +494,16 @@ pub async fn project_issues(
     viewer: Extract<SignedIn>,
     path: String,
     query: IssueQuery,
-) -> treat::Result<IssuePage> {
+) -> ApiResult<IssuePage> {
     if query.search.len() > 512
         || query.labels.len() > 20
         || query.labels.iter().any(|label| label.len() > 256)
         || query.author.len() > 128
     {
-        return Err(bad("Issue search is too long"));
+        return Err(ApiError::bad_request(
+            "bad_search",
+            "Issue search is too long",
+        ));
     }
     let db = &state.db;
     let project = find_project(db, &path).await?;
@@ -486,9 +516,9 @@ pub async fn project_issues(
         PAGE_SIZE + 1,
     )
     .await?;
-    let more = rows.len() > PAGE_SIZE;
-    let issues = rows.into_iter().take(PAGE_SIZE).collect();
-    let labels = LabelRow::find_by_statement(statement(
+    let more = rows.len() > PAGE_SIZE as usize;
+    let issues = rows.into_iter().take(PAGE_SIZE as usize).collect();
+    let labels = IssueLabel::find_by_statement(statement(
         "SELECT l.name, l.color, count(i.id) AS count FROM labels l
          LEFT JOIN work_item_labels wl ON wl.label_id = l.id
          LEFT JOIN issues i ON i.work_item_id = wl.work_item_id AND i.state = ?
@@ -496,10 +526,7 @@ pub async fn project_issues(
         [query.state.as_str().into(), project.id.as_str().into()],
     ))
     .all(db)
-    .await?
-    .into_iter()
-    .map(Into::into)
-    .collect();
+    .await?;
     let authors = IssueAuthor::find_by_statement(statement(
         "SELECT DISTINCT u.username FROM users u JOIN issues i ON i.author_id = u.id
          JOIN work_items w ON w.id = i.work_item_id WHERE w.project_id = ? ORDER BY u.username",
@@ -510,34 +537,32 @@ pub async fn project_issues(
     .into_iter()
     .map(|row| row.username)
     .collect();
-    let mut open = 0;
-    let mut closed = 0;
-    for row in IssueCount::find_by_statement(statement(
+    let counts = IssueCount::find_by_statement(statement(
         "SELECT i.state, count(*) AS count FROM issues i JOIN work_items w ON w.id = i.work_item_id
          WHERE w.project_id = ? GROUP BY i.state",
         [project.id.as_str().into()],
     ))
     .all(db)
-    .await?
-    {
-        match row.state.parse() {
-            Ok(IssueState::Open) => open = row.count,
-            Ok(IssueState::Closed) => closed = row.count,
-            Err(_) => (),
-        }
-    }
+    .await?;
+    let count = |state| {
+        counts
+            .iter()
+            .find(|row| row.state == state)
+            .map_or(0, |row| row.count)
+    };
     Ok(IssuePage {
         issues,
         templates: templates(db, &project.id).await?,
         labels,
         authors,
-        open,
-        closed,
+        open: count(IssueState::Open),
+        closed: count(IssueState::Closed),
         more,
     })
 }
 
-/// Where the label color of a new issue type label comes from.
+/// The default color of a label that issue creation adds: red for `bug`, purple for `feature`,
+/// blue otherwise.
 pub(crate) fn label_color(name: &str) -> &'static str {
     match name.to_ascii_lowercase().as_str() {
         "bug" => "#ba535b",
@@ -637,13 +662,12 @@ fn builtin_template(key: &str) -> EffectiveTemplate {
     }
 }
 
-/// The saved type as guided creation sees it, with its ordered fields and labels.
 async fn effective_from_model(
     db: &impl ConnectionTrait,
     project: &ProjectId,
     model: issue_type::Model,
     builtin_key: Option<&'static str>,
-) -> treat::Result<EffectiveTemplate> {
+) -> Result<EffectiveTemplate, DbErr> {
     let fields = issue_type_form_field::Entity::find()
         .filter(issue_type_form_field::Column::IssueTypeId.eq(model.id.clone()))
         .order_by_asc(issue_type_form_field::Column::Order)
@@ -662,20 +686,21 @@ async fn effective_from_model(
                 .unwrap_or_default(),
         })
         .collect();
-    let mut labels = Vec::new();
-    for link in issue_type_label::Entity::find()
+    let label_ids = issue_type_label::Entity::find()
+        .select_only()
+        .column(issue_type_label::Column::LabelId)
         .filter(issue_type_label::Column::IssueTypeId.eq(model.id.clone()))
+        .into_tuple::<LabelId>()
         .all(db)
-        .await?
-    {
-        if let Some(row) = label::Entity::find_by_id(link.label_id)
-            .filter(label::Column::ProjectId.eq(project.clone()))
-            .one(db)
-            .await?
-        {
-            labels.push(row.name);
-        }
-    }
+        .await?;
+    let mut labels = label::Entity::find()
+        .select_only()
+        .column(label::Column::Name)
+        .filter(label::Column::Id.is_in(label_ids))
+        .filter(label::Column::ProjectId.eq(project.clone()))
+        .into_tuple::<String>()
+        .all(db)
+        .await?;
     labels.sort_by_key(|name| name.to_lowercase());
     let type_id = model.id;
     Ok(EffectiveTemplate {
@@ -697,14 +722,14 @@ async fn effective_from_model(
 pub(crate) async fn effective_templates(
     db: &impl ConnectionTrait,
     project: &ProjectId,
-) -> treat::Result<Vec<EffectiveTemplate>> {
+) -> Result<Vec<EffectiveTemplate>, DbErr> {
     let rows = issue_type::Entity::find()
         .filter(issue_type::Column::ProjectId.eq(project.clone()))
         .order_by_asc(issue_type::Column::CreatedAt)
         .order_by_asc(issue_type::Column::Name)
         .all(db)
         .await?;
-    let mut materialized = std::collections::HashMap::new();
+    let mut materialized = HashMap::new();
     let mut custom = Vec::new();
     for row in rows {
         match builtin_key_for(project, &row.id) {
@@ -728,11 +753,10 @@ pub(crate) async fn effective_templates(
     Ok(result)
 }
 
-/// The issue types of `project` as the issue page shows them.
 pub(crate) async fn templates(
     db: &impl ConnectionTrait,
     project: &ProjectId,
-) -> treat::Result<Vec<IssueTemplate>> {
+) -> Result<Vec<IssueTemplate>, DbErr> {
     Ok(effective_templates(db, project)
         .await?
         .into_iter()
@@ -758,53 +782,38 @@ struct CommentRow {
 }
 
 #[derive(FromQueryResult)]
-struct PersonRow {
-    username: String,
-    avatar_url: Option<String>,
-}
-
-#[derive(FromQueryResult)]
-struct AssigneeRow {
-    username: String,
-    avatar_url: Option<String>,
-    assigned_by: Option<String>,
-}
-
-#[derive(FromQueryResult)]
-struct DetailLabelRow {
-    name: String,
-    color: String,
-    open_count: i64,
-    linked_at: Option<DateTime<Utc>>,
-}
-
-#[derive(FromQueryResult)]
-struct ProposalRow {
-    number: i32,
-    title: String,
-    bookmark: String,
-    state: String,
-    linked: bool,
-    linked_at: Option<DateTime<Utc>>,
-}
-
-#[derive(FromQueryResult)]
 struct CountRow {
     count: i64,
 }
 
-/// The article kind drives the wording of the issue page and whether a reply can be the answer.
-fn article_kind(type_name: Option<&str>, labels: &[IssueLabel]) -> &'static str {
+fn article_kind(type_name: Option<&str>, labels: &[IssueLabel]) -> ArticleKind {
     let classify = |name: &str| match name.to_ascii_lowercase() {
-        name if name.contains("bug") || name.contains("crash") => Some("bug"),
-        name if name.contains("feature") || name.contains("enhancement") => Some("feature"),
-        name if name.contains("question") || name.contains("support") => Some("question"),
+        name if name.contains("bug") || name.contains("crash") => Some(ArticleKind::Bug),
+        name if name.contains("feature") || name.contains("enhancement") => {
+            Some(ArticleKind::Feature)
+        }
+        name if name.contains("question") || name.contains("support") => {
+            Some(ArticleKind::Question)
+        }
         _ => None,
     };
     type_name
         .and_then(classify)
         .or_else(|| labels.iter().find_map(|label| classify(&label.name)))
-        .unwrap_or("other")
+        .unwrap_or(ArticleKind::Other)
+}
+
+async fn issue_type_name(
+    db: &impl ConnectionTrait,
+    issue: &issue::Model,
+) -> Result<Option<String>, DbErr> {
+    let Some(id) = &issue.issue_type_id else {
+        return Ok(None);
+    };
+    Ok(issue_type::Entity::find_by_id(id.clone())
+        .one(db)
+        .await?
+        .map(|model| model.name))
 }
 
 #[treat::rpc]
@@ -813,7 +822,7 @@ pub async fn issue_detail(
     viewer: Extract<SignedIn>,
     path: String,
     number: i32,
-) -> treat::Result<Option<IssueDetail>> {
+) -> ApiResult<Option<IssueDetail>> {
     let db = &state.db;
     let viewer = viewer.0.0.user();
     let project = find_project(db, &path).await?;
@@ -832,25 +841,10 @@ pub async fn issue_detail(
     ))
     .one(db)
     .await?
-    .ok_or_else(|| missing("Issue not found"))?
+    .ok_or_else(|| issue_not_found(number))?
     .into_summary(None)?;
 
-    // Project maintainers are the owner and accepted admin or maintainer collaborators.
-    let mut maintainers = std::collections::HashSet::new();
-    if let Some(owner) = &project.owner_id {
-        maintainers.insert(owner.clone());
-    }
-    for collaborator in project_collaborator::Entity::find()
-        .filter(project_collaborator::Column::ProjectId.eq(project.id.clone()))
-        .filter(project_collaborator::Column::PendingInvite.eq(false))
-        .filter(
-            project_collaborator::Column::Role.is_in([ProjectRole::Admin, ProjectRole::Maintainer]),
-        )
-        .all(db)
-        .await?
-    {
-        maintainers.insert(collaborator.user_id);
-    }
+    let maintainers = maintainer_ids(db, &project).await?;
     let comments = CommentRow::find_by_statement(statement(
         "SELECT c.id, u.username AS author, c.author_id, u.avatar_url, c.content AS body,
          c.created_at FROM thread_comments c JOIN users u ON u.id = c.author_id
@@ -861,42 +855,25 @@ pub async fn issue_detail(
     .await?
     .into_iter()
     .map(|c| IssueComment {
+        is_maintainer: maintainers.contains(&c.author_id),
         id: c.id,
         author: c.author,
         avatar_url: c.avatar_url,
         body: c.body,
         created_at: c.created_at,
-        is_maintainer: maintainers.contains(&c.author_id),
     })
     .collect();
-    // Assignable people: the owner, accepted collaborators, whoever is already assigned, and the
-    // viewer when they maintain the project (a server admin may be none of the others).
-    let viewer_maintains = can_maintain(db, &project.id, viewer).await?;
-    let people = PersonRow::find_by_statement(statement(
-        "SELECT u.username, u.avatar_url FROM users u WHERE u.id IN (
-             SELECT owner_id FROM projects WHERE id = ?
-             UNION SELECT user_id FROM project_collaborators
-                 WHERE project_id = ? AND pending_invite = 0
-             UNION SELECT user_id FROM issue_assignees WHERE issue_id = ?
-         ) OR (u.id = ? AND ?) ORDER BY u.username",
-        [
-            project.id.as_str().into(),
-            project.id.as_str().into(),
-            issue.id.as_str().into(),
-            viewer.id.as_str().into(),
-            viewer_maintains.into(),
-        ],
+    let viewer_maintains = maintainers.contains(&viewer.id);
+    let people = IssuePerson::find_by_statement(statement(
+        format!(
+            "SELECT u.username, u.avatar_url, NULL AS assigned_by FROM users u
+             WHERE u.id IN ({ASSIGNABLE_IDS}) ORDER BY u.username"
+        ),
+        assignable_values(&project.id, &issue.id, &viewer.id, viewer_maintains),
     ))
     .all(db)
-    .await?
-    .into_iter()
-    .map(|row| IssuePerson {
-        username: row.username,
-        avatar_url: row.avatar_url,
-        assigned_by: None,
-    })
-    .collect();
-    let assignees = AssigneeRow::find_by_statement(statement(
+    .await?;
+    let assignees = IssuePerson::find_by_statement(statement(
         "SELECT u.username, u.avatar_url, ab.username AS assigned_by
          FROM issue_assignees a JOIN users u ON u.id = a.user_id
          LEFT JOIN users ab ON ab.id = a.assigned_by
@@ -904,15 +881,8 @@ pub async fn issue_detail(
         [issue.id.as_str().into()],
     ))
     .all(db)
-    .await?
-    .into_iter()
-    .map(|row| IssuePerson {
-        username: row.username,
-        avatar_url: row.avatar_url,
-        assigned_by: row.assigned_by,
-    })
-    .collect();
-    let project_labels = DetailLabelRow::find_by_statement(statement(
+    .await?;
+    let project_labels = IssueDetailLabel::find_by_statement(statement(
         "SELECT l.name, l.color,
          (SELECT count(*) FROM work_item_labels wl2 JOIN issues i2 ON i2.work_item_id = wl2.work_item_id
           WHERE wl2.label_id = l.id AND i2.state = 'open') AS open_count,
@@ -926,15 +896,7 @@ pub async fn issue_detail(
         ],
     ))
     .all(db)
-    .await?
-    .into_iter()
-    .map(|row| IssueDetailLabel {
-        name: row.name,
-        color: row.color,
-        open_count: row.open_count,
-        linked_at: row.linked_at,
-    })
-    .collect();
+    .await?;
     let proposals = issue_proposals(db, &project.id, &issue.id).await?;
     let week_votes = CountRow::find_by_statement(statement(
         "SELECT count(*) AS count FROM issue_upvotes
@@ -968,14 +930,8 @@ pub async fn issue_detail(
     .await?
     .map(|row| row.count)
     .filter(|_| open_count > 0);
-    let type_name = match &issue.issue_type_id {
-        Some(id) => issue_type::Entity::find_by_id(id.clone())
-            .one(db)
-            .await?
-            .map(|model| model.name),
-        None => None,
-    };
-    let can_change_state = can_change_state(db, viewer, &path, &issue).await?;
+    let type_name = issue_type_name(db, &issue).await?;
+    let can_change_state = issue.author_id == viewer.id || viewer_maintains;
     let answers = issue
         .form_values
         .and_then(|v| serde_json::from_value::<Vec<(String, String)>>(v).ok())
@@ -984,9 +940,9 @@ pub async fn issue_detail(
         .map(|(label, value)| IssueAnswer { label, value })
         .collect();
     Ok(Some(IssueDetail {
-        article_kind: article_kind(type_name.as_deref(), &summary.labels).into(),
+        article_kind: article_kind(type_name.as_deref(), &summary.labels),
         type_name,
-        author_avatar: viewer_avatar(db, &issue.author_id).await?,
+        author_avatar: author_avatar(db, &issue.author_id).await?,
         summary,
         state: issue.state,
         body: issue.body,
@@ -1005,23 +961,21 @@ pub async fn issue_detail(
     }))
 }
 
-async fn viewer_avatar(db: &impl ConnectionTrait, id: &UserId) -> treat::Result<Option<String>> {
+async fn author_avatar(db: &impl ConnectionTrait, id: &UserId) -> Result<Option<String>, DbErr> {
     Ok(user::Entity::find_by_id(id.clone())
         .one(db)
         .await?
         .and_then(|user| user.avatar_url))
 }
 
+/// Whether `viewer` may manage `issue` of the project `project_id`: its author, or a maintainer.
 async fn can_change_state(
     db: &impl ConnectionTrait,
     viewer: &user::Model,
-    path: &str,
+    project_id: &ProjectId,
     issue: &issue::Model,
-) -> treat::Result<bool> {
-    Ok(issue.author_id == viewer.id
-        || read_project_header(db, viewer, path)
-            .await?
-            .is_some_and(|p| p.can_maintain))
+) -> Result<bool, DbErr> {
+    Ok(issue.author_id == viewer.id || can_maintain(db, project_id, viewer).await?)
 }
 
 /// The review step suggests a few closed issues with matching title words.
@@ -1031,85 +985,98 @@ pub async fn related_issues(
     _viewer: Extract<SignedIn>,
     path: String,
     title: String,
-) -> treat::Result<Vec<RelatedIssue>> {
+) -> ApiResult<Vec<RelatedIssue>> {
     if title.chars().count() > 160 {
-        return Err(bad("Issue title is too long"));
+        return Err(ApiError::bad_request(
+            "bad_title",
+            "Issue title is too long",
+        ));
     }
-    let project = find_project(&state.db, &path).await?;
-    let mut sql = String::from("SELECT w.scoped_id AS number, i.name AS title FROM issues i
-        JOIN work_items w ON w.id = i.work_item_id WHERE w.project_id = ? AND i.state = 'closed' AND (");
-    let mut values = vec![project.id.as_str().into()];
-    for term in title
+    let terms: Vec<&str> = title
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| s.len() >= 4)
         .take(6)
-    {
-        if values.len() > 1 {
-            sql.push_str(" OR ");
-        }
-        issue_filter(
-            &mut sql,
-            &mut values,
-            "instr(lower(i.name), lower(?)) > 0",
-            term,
-        );
-    }
-    if values.len() == 1 {
+        .collect();
+    if terms.is_empty() {
         return Ok(Vec::new());
     }
-    sql.push_str(") ORDER BY i.updated_at DESC LIMIT 3");
-    Ok(RelatedIssue::find_by_statement(statement(sql, values))
-        .all(&state.db)
-        .await?)
+    let project = find_project(&state.db, &path).await?;
+    let matches = vec!["instr(lower(i.name), lower(?)) > 0"; terms.len()].join(" OR ");
+    let values =
+        std::iter::once(project.id.as_str().into()).chain(terms.into_iter().map(Value::from));
+    Ok(RelatedIssue::find_by_statement(statement(
+        format!(
+            "SELECT w.scoped_id AS number, i.name AS title FROM issues i
+             JOIN work_items w ON w.id = i.work_item_id
+             WHERE w.project_id = ? AND i.state = 'closed' AND ({matches})
+             ORDER BY i.updated_at DESC LIMIT 3"
+        ),
+        values,
+    ))
+    .all(&state.db)
+    .await?)
+}
+
+/// The answer to the field of the order `order` of an issue type's form: `text` for a text or
+/// select field, `checked` for a checkbox.
+#[treat::schema]
+pub struct IssueAnswerInput {
+    pub order: i32,
+    #[check(max_bytes(32000))]
+    pub text: String,
+    pub checked: bool,
 }
 
 #[treat::schema]
 pub struct CreateIssueForm {
     pub path: String,
     pub template: String,
+    #[check(non_empty, max_chars(160))]
     pub title: String,
+    #[check(max_bytes(32000))]
     pub body: String,
-    /// Values keyed by field order, with the server supplying labels and validation.
-    pub answers: String,
+    /// The server supplies the labels and the required fields.
+    #[check(max_items(64))]
+    pub answers: Vec<IssueAnswerInput>,
 }
 
+/// The `(label, value)` pairs of the answers to `template`'s fields, or the message of the first
+/// wrong answer.
 fn validate_answers(
     template: &EffectiveTemplate,
-    answers: &str,
-) -> treat::Result<Vec<(String, String)>> {
-    if answers.len() > BODY_LIMIT {
-        return Err(bad("Form answers are too long"));
+    answers: &[IssueAnswerInput],
+) -> Result<Vec<(String, String)>, String> {
+    let changed = || "Issue fields changed; reopen the form".to_owned();
+    let mut given: HashMap<i32, &IssueAnswerInput> = HashMap::with_capacity(answers.len());
+    for answer in answers {
+        if given.insert(answer.order, answer).is_some() {
+            return Err(changed());
+        }
     }
-    let mut raw: Map<String, Json> =
-        serde_json::from_str(answers).map_err(|_| bad("Invalid form answers"))?;
     let mut result = Vec::new();
     for f in &template.fields {
-        let answer = raw.remove(&f.order.to_string());
-        let value = match (f.kind, answer) {
-            (FormFieldType::Checkbox, Some(Json::Bool(true))) => "Yes".into(),
-            (FormFieldType::Checkbox, Some(Json::Bool(false)) | None) => String::new(),
-            (FormFieldType::Select, Some(Json::String(s)))
-                if !s.is_empty() && !f.options.contains(&s) =>
-            {
-                return Err(bad(format!("Choose an option for {}", f.label)));
-            }
-            (
-                FormFieldType::ShortText | FormFieldType::LongText | FormFieldType::Select,
-                Some(Json::String(s)),
-            ) => s.trim().to_owned(),
+        let value = match (f.kind, given.remove(&f.order)) {
             (_, None) => String::new(),
-            _ => return Err(bad(format!("Invalid answer for {}", f.label))),
+            (FormFieldType::Checkbox, Some(answer)) => {
+                if answer.checked { "Yes" } else { "" }.to_owned()
+            }
+            (FormFieldType::Select, Some(answer))
+                if !answer.text.is_empty() && !f.options.contains(&answer.text) =>
+            {
+                return Err(format!("Choose an option for {}", f.label));
+            }
+            (_, Some(answer)) => answer.text.trim().to_owned(),
         };
         if value.is_empty() {
             if f.required {
-                return Err(bad(format!("{} is required", f.label)));
+                return Err(format!("{} is required", f.label));
             }
         } else {
             result.push((f.label.clone(), value));
         }
     }
-    if !raw.is_empty() {
-        return Err(bad("Issue fields changed; reopen the form"));
+    if !given.is_empty() {
+        return Err(changed());
     }
     Ok(result)
 }
@@ -1122,34 +1089,54 @@ pub async fn create_issue(
 ) -> ActionResult<()> {
     let form = form.into_inner();
     let number = insert_issue(&state.db, &viewer.0.0.user().id, &form).await?;
-    Err(treat::redirect_local(format!("/{}/issues/{number}", form.path)).into())
-}
-
-/// The title and body checks shared by issue creation and editing.
-fn issue_text<'a>(title: &'a str, body: &'a str) -> treat::Result<(&'a str, &'a str)> {
-    let title = title.trim();
-    if title.is_empty() || title.chars().count() > 160 {
-        return Err(bad("Use a title of 1 to 160 characters"));
-    }
-    if body.len() > BODY_LIMIT {
-        return Err(bad("Description is too long"));
-    }
-    Ok((title, body.trim()))
+    Err(treat::redirect_local(issues_href(&form.path, Some(number))?).into())
 }
 
 async fn insert_issue(
     db: &(impl ConnectionTrait + TransactionTrait),
     viewer: &UserId,
     form: &CreateIssueForm,
-) -> treat::Result<i32> {
-    let (title, body) = issue_text(&form.title, &form.body)?;
+) -> ActionResult<i32> {
+    let title = form.title.trim();
+    if title.is_empty() {
+        return Err(field_issue("empty_title", "Enter a title")
+            .at(treat::field!(CreateIssueForm.title))
+            .into());
+    }
     let project = find_project(db, &form.path).await?;
     let template = effective_templates(db, &project.id)
-        .await?
+        .await
+        .map_err(ApiError::from)?
         .into_iter()
         .find(|t| t.key == form.template)
-        .ok_or_else(|| bad("Choose an issue type from this project"))?;
-    let answers = validate_answers(&template, &form.answers)?;
+        .ok_or_else(|| {
+            field_issue("bad_template", "Choose an issue type from this project")
+                .at(treat::field!(CreateIssueForm.template))
+        })?;
+    let answers = validate_answers(&template, &form.answers).map_err(|message| {
+        field_issue("bad_answer", message).at(treat::field!(CreateIssueForm.answers))
+    })?;
+    Ok(write_issue(
+        db,
+        viewer,
+        &project,
+        &template,
+        title,
+        form.body.trim(),
+        answers,
+    )
+    .await?)
+}
+
+async fn write_issue(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    viewer: &UserId,
+    project: &project::Model,
+    template: &EffectiveTemplate,
+    title: &str,
+    body: &str,
+    answers: Vec<(String, String)>,
+) -> ApiResult<i32> {
     let tx = db.begin().await?;
     let work_item_id = WorkItemId::new();
     let now = Utc::now();
@@ -1182,7 +1169,7 @@ async fn insert_issue(
     // created on first use; a customized type supplies its own default labels.
     for name in &template.labels {
         label::Entity::insert(label::ActiveModel {
-            id: Set(crate::server::typeid::LabelId::new()),
+            id: Set(LabelId::new()),
             project_id: Set(project.id.clone()),
             name: Set(name.clone()),
             description: Set(String::new()),
@@ -1197,7 +1184,7 @@ async fn insert_issue(
             .filter(label::Column::Name.eq(name.clone()))
             .one(&tx)
             .await?
-            .ok_or_else(|| treat::Error::internal("Issue label not found"))?;
+            .ok_or_else(|| ApiError::internal("Issue label not found"))?;
         work_item_label::ActiveModel {
             work_item_id: Set(work_item_id.clone()),
             label_id: Set(label.id),
@@ -1222,14 +1209,10 @@ pub async fn vote_on_issue(
     state: &AppState,
     viewer: Extract<SignedIn>,
     form: ValidatedForm<IssueVoteForm>,
-) -> ActionResult<()> {
+) -> ApiResult<()> {
     let form = form.into_inner();
-    let viewer = &viewer.0.0.user().id;
-    let project = find_project(&state.db, &form.path).await?;
-    let issue = find_issue(&state.db, &project.id, form.number)
-        .await?
-        .ok_or_else(|| missing("Issue not found"))?;
-    set_vote(&state.db, viewer, issue.id, form.voted).await?;
+    let (_, issue) = require_issue(&state.db, &form.path, form.number).await?;
+    set_vote(&state.db, &viewer.0.0.user().id, issue.id, form.voted).await?;
     Ok(())
 }
 
@@ -1238,7 +1221,7 @@ async fn set_vote(
     viewer: &UserId,
     issue_id: IssueId,
     voted: bool,
-) -> treat::Result<()> {
+) -> Result<(), DbErr> {
     if voted {
         issue_upvote::Entity::insert(issue_upvote::ActiveModel {
             issue_id: Set(issue_id),
@@ -1260,6 +1243,7 @@ async fn set_vote(
 pub struct IssueCommentForm {
     pub path: String,
     pub number: i32,
+    #[check(non_empty, max_bytes(32000))]
     pub body: String,
 }
 
@@ -1271,13 +1255,12 @@ pub async fn comment_on_issue(
 ) -> ActionResult<()> {
     let form = form.into_inner();
     let body = form.body.trim();
-    if body.is_empty() || body.len() > BODY_LIMIT {
-        return Err(bad("Use a non-empty comment of at most 32 KB").into());
+    if body.is_empty() {
+        return Err(field_issue("empty_comment", "Write a comment")
+            .at(treat::field!(IssueCommentForm.body))
+            .into());
     }
-    let project = find_project(&state.db, &form.path).await?;
-    let issue = find_issue(&state.db, &project.id, form.number)
-        .await?
-        .ok_or_else(|| missing("Issue not found"))?;
+    let (_, issue) = require_issue(&state.db, &form.path, form.number).await?;
     let now = Utc::now();
     thread_comment::ActiveModel {
         id: Set(ThreadCommentId::new()),
@@ -1289,7 +1272,7 @@ pub async fn comment_on_issue(
     }
     .insert(&state.db)
     .await
-    .map_err(treat::Error::from)?;
+    .map_err(ApiError::from)?;
     Ok(())
 }
 
@@ -1305,19 +1288,9 @@ pub async fn change_issue_state(
     state: &AppState,
     viewer: Extract<SignedIn>,
     form: ValidatedForm<IssueStateForm>,
-) -> ActionResult<()> {
+) -> ApiResult<()> {
     let form = form.into_inner();
-    let project = find_project(&state.db, &form.path).await?;
-    let issue = find_issue(&state.db, &project.id, form.number)
-        .await?
-        .ok_or_else(|| missing("Issue not found"))?;
-    if !can_change_state(&state.db, viewer.0.0.user(), &form.path, &issue).await? {
-        return Err(treat::Error::public(
-            "Only the author or a project maintainer can change issue state",
-        )
-        .with_status(FailureStatus::FORBIDDEN)
-        .into());
-    }
+    let issue = manageable_issue(&state.db, viewer.0.0.user(), &form.path, form.number).await?;
     let mut active: issue::ActiveModel = issue.into();
     active.state = Set(if form.closed {
         IssueState::Closed
@@ -1325,7 +1298,7 @@ pub async fn change_issue_state(
         IssueState::Open
     });
     active.updated_at = Set(Utc::now());
-    active.update(&state.db).await.map_err(treat::Error::from)?;
+    active.update(&state.db).await?;
     Ok(())
 }
 
@@ -1333,7 +1306,9 @@ pub async fn change_issue_state(
 pub struct EditIssueForm {
     pub path: String,
     pub number: i32,
+    #[check(non_empty, max_chars(160))]
     pub title: String,
+    #[check(max_bytes(32000))]
     pub body: String,
 }
 
@@ -1343,21 +1318,18 @@ pub struct DeleteIssueForm {
     pub number: i32,
 }
 
+/// The issue `number` of the project at `path`, which `viewer` may manage ([`can_change_state`]).
 async fn manageable_issue(
     db: &impl ConnectionTrait,
     viewer: &user::Model,
     path: &str,
     number: i32,
-) -> treat::Result<issue::Model> {
-    let project = find_project(db, path).await?;
-    let issue = find_issue(db, &project.id, number)
-        .await?
-        .ok_or_else(|| missing("Issue not found"))?;
-    if !can_change_state(db, viewer, path, &issue).await? {
-        return Err(treat::Error::public(
+) -> ApiResult<issue::Model> {
+    let (project, issue) = require_issue(db, path, number).await?;
+    if !can_change_state(db, viewer, &project.id, &issue).await? {
+        return Err(ApiError::forbidden(
             "Only the author or a project maintainer can manage this issue",
-        )
-        .with_status(FailureStatus::FORBIDDEN));
+        ));
     }
     Ok(issue)
 }
@@ -1369,14 +1341,19 @@ pub async fn edit_issue(
     form: ValidatedForm<EditIssueForm>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
+    let title = form.title.trim();
+    if title.is_empty() {
+        return Err(field_issue("empty_title", "Enter a title")
+            .at(treat::field!(EditIssueForm.title))
+            .into());
+    }
     let issue = manageable_issue(&state.db, viewer.0.0.user(), &form.path, form.number).await?;
-    let (title, body) = issue_text(&form.title, &form.body)?;
     let mut active: issue::ActiveModel = issue.into();
     active.name = Set(title.into());
-    active.body = Set(body.into());
+    active.body = Set(form.body.trim().into());
     active.updated_at = Set(Utc::now());
-    active.update(&state.db).await.map_err(treat::Error::from)?;
-    Err(treat::redirect_local(format!("/{}/issues/{}", form.path, form.number)).into())
+    active.update(&state.db).await.map_err(ApiError::from)?;
+    Err(treat::redirect_local(issues_href(&form.path, Some(form.number))?).into())
 }
 
 #[treat::rpc(browser)]
@@ -1391,19 +1368,33 @@ pub async fn delete_issue(
     work_item::Entity::delete_by_id(issue.work_item_id)
         .exec(&state.db)
         .await
-        .map_err(treat::Error::from)?;
-    Err(treat::redirect_local(format!("/{}/issues", form.path)).into())
+        .map_err(ApiError::from)?;
+    Err(treat::redirect_local(issues_href(&form.path, None)?).into())
 }
 
-/// The kind of change the issue detail sidebar or reply menu asks for.
+/// What an issue detail change attaches or detaches; `IssueDetailForm.target` names it.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssueChange {
+    /// A username.
+    Assignee,
+    /// A label name.
+    Label,
+    /// A proposal number.
+    Proposal,
+    /// A reply's comment ID, as the issue's answer.
+    Answer,
+}
+
+/// A change of the issue detail sidebar or reply menu.
 #[treat::schema]
 pub struct IssueDetailForm {
     pub path: String,
     pub number: i32,
-    /// `assignee`, `label`, `proposal`, or `answer`.
-    pub kind: String,
-    /// A username, label name, proposal number, or comment ID, depending on `kind`.
+    pub kind: IssueChange,
+    #[check(max_length(256))]
     pub target: String,
+    /// Attach the target, or detach it.
     pub enabled: bool,
 }
 
@@ -1412,65 +1403,43 @@ pub async fn update_issue_detail(
     state: &AppState,
     viewer: Extract<SignedIn>,
     form: ValidatedForm<IssueDetailForm>,
-) -> ActionResult<()> {
+) -> ApiResult<()> {
     let form = form.into_inner();
-    if form.target.len() > 256 {
-        return Err(bad("Choose a shorter value").into());
-    }
     let db = &state.db;
     let viewer = viewer.0.0.user();
-    let project = find_project(db, &form.path).await?;
-    let issue = find_issue(db, &project.id, form.number)
-        .await?
-        .ok_or_else(|| missing("Issue not found"))?;
-    let maintainer = can_change_state(db, viewer, &form.path, &issue).await?;
-    match form.kind.as_str() {
-        "assignee" => {
-            update_assignee(
-                db,
-                viewer,
-                &project,
-                &issue,
-                &form.target,
-                form.enabled,
-                maintainer,
-            )
-            .await?
-        }
-        "label" => {
-            require_manager(
-                maintainer,
-                "Only the author or a project maintainer can change labels",
-            )?;
-            update_label(db, &project, &issue, &form.target, form.enabled).await?
-        }
-        "proposal" => {
-            require_manager(
-                maintainer,
-                "Only the author or a project maintainer can link proposals",
-            )?;
-            update_proposal_link(db, &project, &issue, &form.target, form.enabled).await?
-        }
-        "answer" => {
-            require_manager(
-                maintainer,
-                "Only the author or a project maintainer can mark the answer",
-            )?;
-            update_answer(db, &issue, &form.target, form.enabled).await?
-        }
-        _ => return Err(bad("Choose a supported issue change").into()),
+    let (project, issue) = require_issue(db, &form.path, form.number).await?;
+    let manager = can_change_state(db, viewer, &project.id, &issue).await?;
+    let managed = match form.kind {
+        IssueChange::Assignee => None,
+        IssueChange::Label => Some("change labels"),
+        IssueChange::Proposal => Some("link proposals"),
+        IssueChange::Answer => Some("mark the answer"),
+    };
+    if let Some(action) = managed
+        && !manager
+    {
+        return Err(ApiError::forbidden(format!(
+            "Only the author or a project maintainer can {action}"
+        )));
     }
-    Ok(())
-}
-
-fn require_manager(allowed: bool, message: &str) -> treat::Result<()> {
-    if allowed {
-        Ok(())
-    } else {
-        Err(treat::Error::public(message.to_owned()).with_status(FailureStatus::FORBIDDEN))
+    let (target, enabled) = (form.target.as_str(), form.enabled);
+    match form.kind {
+        IssueChange::Assignee => {
+            update_assignee(db, viewer, &project, &issue, target, enabled, manager).await
+        }
+        IssueChange::Label => update_label(db, &project, &issue, target, enabled).await,
+        IssueChange::Proposal => update_proposal_link(db, &project, &issue, target, enabled).await,
+        IssueChange::Answer => update_answer(db, &issue, target, enabled).await,
     }
 }
 
+#[derive(FromQueryResult)]
+struct Found {
+    found: bool,
+}
+
+/// Assigns or unassigns `target` as `viewer`. Only a `manager` (the author or a maintainer) may
+/// assign someone other than themselves, and only people [`ASSIGNABLE_IDS`] names.
 async fn update_assignee(
     db: &impl ConnectionTrait,
     viewer: &user::Model,
@@ -1478,35 +1447,34 @@ async fn update_assignee(
     issue: &issue::Model,
     target: &str,
     enabled: bool,
-    maintainer: bool,
-) -> treat::Result<()> {
-    let Some(assignee) = user::Entity::find()
+    manager: bool,
+) -> ApiResult<()> {
+    let assignee = user::Entity::find()
         .filter(user::Column::Username.eq(target.trim_start_matches('@')))
         .one(db)
         .await?
-    else {
-        return Err(missing("No such user"));
-    };
-    if !maintainer && assignee.id != viewer.id {
-        return require_manager(false, "Only a project maintainer can assign other people");
+        .ok_or_else(|| ApiError::not_found("user_not_found", "No such user"))?;
+    if !manager && assignee.id != viewer.id {
+        return Err(ApiError::forbidden(
+            "Only a project maintainer can assign other people",
+        ));
     }
-    // Assignable people are the owner, accepted collaborators, whoever is already assigned, and
-    // a viewer assigning themselves on a project they maintain.
-    let member = project.owner_id.as_ref() == Some(&assignee.id)
-        || project_collaborator::Entity::find()
-            .filter(project_collaborator::Column::ProjectId.eq(project.id.clone()))
-            .filter(project_collaborator::Column::UserId.eq(assignee.id.clone()))
-            .filter(project_collaborator::Column::PendingInvite.eq(false))
-            .count(db)
-            .await?
-            > 0
-        || issue_assignee::Entity::find_by_id((issue.id.clone(), assignee.id.clone()))
-            .one(db)
-            .await?
-            .is_some()
-        || (assignee.id == viewer.id && can_maintain(db, &project.id, viewer).await?);
-    if !member {
-        return Err(bad("Only project contributors can be assigned"));
+    let viewer_maintains = can_maintain(db, &project.id, viewer).await?;
+    let mut values =
+        assignable_values(&project.id, &issue.id, &viewer.id, viewer_maintains).to_vec();
+    values.push(assignee.id.as_str().into());
+    let assignable = Found::find_by_statement(statement(
+        format!("SELECT ?5 IN ({ASSIGNABLE_IDS}) AS found"),
+        values,
+    ))
+    .one(db)
+    .await?
+    .is_some_and(|row| row.found);
+    if !assignable {
+        return Err(ApiError::bad_request(
+            "bad_assignee",
+            "Only project contributors can be assigned",
+        ));
     }
     if enabled {
         issue_assignee::Entity::insert(issue_assignee::ActiveModel {
@@ -1532,15 +1500,13 @@ async fn update_label(
     issue: &issue::Model,
     target: &str,
     enabled: bool,
-) -> treat::Result<()> {
-    let Some(label) = label::Entity::find()
+) -> ApiResult<()> {
+    let label = label::Entity::find()
         .filter(label::Column::ProjectId.eq(project.id.clone()))
         .filter(label::Column::Name.eq(target))
         .one(db)
         .await?
-    else {
-        return Err(missing("No such label in this project"));
-    };
+        .ok_or_else(|| ApiError::not_found("label_not_found", "No such label in this project"))?;
     if enabled {
         work_item_label::Entity::insert(work_item_label::ActiveModel {
             work_item_id: Set(issue.work_item_id.clone()),
@@ -1564,29 +1530,30 @@ async fn update_proposal_link(
     issue: &issue::Model,
     target: &str,
     enabled: bool,
-) -> treat::Result<()> {
+) -> ApiResult<()> {
     let number: i32 = target
         .trim_start_matches('#')
         .parse()
-        .map_err(|_| bad("Choose a proposal of this project"))?;
+        .map_err(|_| ApiError::bad_request("bad_proposal", "Choose a proposal of this project"))?;
     let proposal = proposal::Entity::find()
         .inner_join(work_item::Entity)
         .filter(work_item::Column::ProjectId.eq(project.id.clone()))
         .filter(work_item::Column::ScopedId.eq(number))
         .one(db)
         .await?
-        .ok_or_else(|| missing("No such proposal in this project"))?;
+        .ok_or_else(|| {
+            ApiError::not_found("proposal_not_found", "No such proposal in this project")
+        })?;
     let linked = proposal_issue::Entity::find_by_id((proposal.id.clone(), issue.id.clone()))
         .one(db)
         .await?
         .is_some();
     if enabled {
-        if !matches!(
-            proposal.state,
-            crate::server::enums::ProposalState::Draft | crate::server::enums::ProposalState::Open
-        ) && !linked
-        {
-            return Err(bad("Only open proposals can be linked"));
+        if !matches!(proposal.state, ProposalState::Draft | ProposalState::Open) && !linked {
+            return Err(ApiError::bad_request(
+                "bad_proposal",
+                "Only open proposals can be linked",
+            ));
         }
         proposal_issue::Entity::insert(proposal_issue::ActiveModel {
             proposal_id: Set(proposal.id),
@@ -1609,60 +1576,45 @@ async fn update_answer(
     issue: &issue::Model,
     target: &str,
     enabled: bool,
-) -> treat::Result<()> {
-    let kind = article_kind(
-        match &issue.issue_type_id {
-            Some(id) => issue_type::Entity::find_by_id(id.clone())
-                .one(db)
-                .await?
-                .map(|model| model.name),
-            None => None,
-        }
-        .as_deref(),
-        &labels_of(db, issue).await?,
-    );
-    if kind != "question" {
-        return Err(bad("Only a question can be answered"));
+) -> ApiResult<()> {
+    let type_name = issue_type_name(db, issue).await?;
+    if article_kind(type_name.as_deref(), &labels_of(db, issue).await?) != ArticleKind::Question {
+        return Err(ApiError::bad_request(
+            "not_a_question",
+            "Only a question can be answered",
+        ));
     }
-    let comment_id =
-        ThreadCommentId::parse(target).map_err(|_| bad("Choose a reply of this issue"))?;
+    let comment_id = ThreadCommentId::parse(target)
+        .map_err(|_| ApiError::bad_request("bad_reply", "Choose a reply of this issue"))?;
     let comment = thread_comment::Entity::find_by_id(comment_id)
         .filter(thread_comment::Column::WorkItemId.eq(issue.work_item_id.clone()))
         .one(db)
         .await?
-        .ok_or_else(|| missing("No such reply"))?;
-    let next = if enabled { Some(comment.id) } else { None };
+        .ok_or_else(|| ApiError::not_found("comment_not_found", "No such reply"))?;
     let mut active: issue::ActiveModel = issue.clone().into();
-    active.answer_comment_id = Set(next);
+    active.answer_comment_id = Set(enabled.then_some(comment.id));
     active.updated_at = Set(Utc::now());
-    active.update(db).await.map_err(treat::Error::from)?;
+    active.update(db).await?;
     Ok(())
 }
 
 async fn labels_of(
     db: &impl ConnectionTrait,
     issue: &issue::Model,
-) -> treat::Result<Vec<IssueLabel>> {
-    Ok(LabelRow::find_by_statement(statement(
+) -> Result<Vec<IssueLabel>, DbErr> {
+    IssueLabel::find_by_statement(statement(
         "SELECT l.name, l.color, 0 AS count FROM work_item_labels wl
          JOIN labels l ON l.id = wl.label_id WHERE wl.work_item_id = ? ORDER BY l.name",
         [issue.work_item_id.as_str().into()],
     ))
     .all(db)
-    .await?
-    .into_iter()
-    .map(|row| IssueLabel {
-        name: row.name,
-        color: row.color,
-        count: 0,
-    })
-    .collect())
+    .await
 }
 
-async fn touch_issue(db: &impl ConnectionTrait, issue: &issue::Model) -> treat::Result<()> {
+async fn touch_issue(db: &impl ConnectionTrait, issue: &issue::Model) -> ApiResult<()> {
     let mut active: issue::ActiveModel = issue.clone().into();
     active.updated_at = Set(Utc::now());
-    active.update(db).await.map_err(treat::Error::from)?;
+    active.update(db).await?;
     Ok(())
 }
 
@@ -1672,6 +1624,17 @@ mod tests {
     use crate::server::enums::ProjectRole;
     use crate::server::project::Limits;
     use crate::tests::TestStore;
+
+    fn answers(texts: &[&str]) -> Vec<IssueAnswerInput> {
+        (0..)
+            .zip(texts)
+            .map(|(order, text)| IssueAnswerInput {
+                order,
+                text: (*text).into(),
+                checked: false,
+            })
+            .collect()
+    }
 
     #[tokio::test]
     async fn guided_creation_search_and_votes_stay_in_the_project() {
@@ -1712,10 +1675,10 @@ mod tests {
             template: "bug".into(),
             title: "Clone hangs".into(),
             body: "Fresh repository".into(),
-            answers: "{}".into(),
+            answers: Vec::new(),
         };
         assert!(insert_issue(db, &viewer.id, &bug).await.is_err());
-        bug.answers = r#"{"0":"Run clone","1":"Clone succeeds","2":"Clone hangs"}"#.into();
+        bug.answers = answers(&["Run clone", "Clone succeeds", "Clone hangs"]);
         assert_eq!(insert_issue(db, &viewer.id, &bug).await.unwrap(), 1);
         // This issue predates the index; the next inserts use the installed change queue.
         let search = WorkItemSearch::open(store.storage.pool()).await.unwrap();
@@ -1728,7 +1691,7 @@ mod tests {
                     body: "Fresh cloning".into(),
                     path: bug.path.clone(),
                     template: bug.template.clone(),
-                    answers: bug.answers.clone(),
+                    answers: answers(&["Run clone", "Clone succeeds", "Clone hangs"]),
                 },
             )
             .await
@@ -1760,7 +1723,7 @@ mod tests {
             search: "clon label:bug author:@mira votes:>0".into(),
             labels: Vec::new(),
             author: String::new(),
-            sort: "relevance".into(),
+            sort: IssueSort::Relevance,
             offset: 0,
         };
         let row = issue_rows(db, &search, &viewer.id, &ids[0], &query, PAGE_SIZE)
@@ -1790,7 +1753,7 @@ mod tests {
             search: String::new(),
             labels: labels.iter().map(|label| (*label).into()).collect(),
             author: String::new(),
-            sort: "oldest".into(),
+            sort: IssueSort::Oldest,
             offset: 0,
         };
         let numbers =
@@ -1879,8 +1842,8 @@ mod tests {
                 .map(|hit| (hit.kind, hit.number, hit.title.as_str()))
                 .collect::<Vec<_>>(),
             [
-                (crate::server::enums::WorkItemKind::Issue, 1, "Clone hangs"),
-                (crate::server::enums::WorkItemKind::Issue, 2, "Server hangs"),
+                (WorkItemKind::Issue, 1, "Clone hangs"),
+                (WorkItemKind::Issue, 2, "Server hangs"),
             ],
         );
         assert!(search.palette(&ids[1], "#2").await.unwrap().is_empty());
@@ -1922,7 +1885,7 @@ mod tests {
                     template: "bug".into(),
                     title: "Still hangs after restart".into(),
                     body: String::new(),
-                    answers: r#"{"0":"Run clone","1":"Clone succeeds","2":"Clone hangs"}"#.into(),
+                    answers: answers(&["Run clone", "Clone succeeds", "Clone hangs"]),
                 },
             )
             .await
@@ -1993,7 +1956,7 @@ mod tests {
                 template: "question".into(),
                 title: "Can I? ".into(),
                 body: String::new(),
-                answers: "{}".into(),
+                answers: Vec::new(),
             },
         )
         .await
@@ -2006,7 +1969,7 @@ mod tests {
                 template: "bug".into(),
                 title: "It broke".into(),
                 body: String::new(),
-                answers: r#"{"0":"a","1":"b","2":"c"}"#.into(),
+                answers: answers(&["a", "b", "c"]),
             },
         )
         .await
@@ -2016,7 +1979,7 @@ mod tests {
 
         // A label of another project cannot be attached through the issue's project.
         label::ActiveModel {
-            id: Set(crate::server::typeid::LabelId::new()),
+            id: Set(LabelId::new()),
             project_id: Set(other.id.clone()),
             name: Set("elsewhere".into()),
             description: Set(String::new()),
@@ -2129,7 +2092,7 @@ mod tests {
                     count: 0,
                 }]
             ),
-            "bug"
+            ArticleKind::Bug
         );
 
         // A linked proposal shows on the issue with the ref it was opened from.
@@ -2138,7 +2101,7 @@ mod tests {
             id: Set(proposal_item.clone()),
             project_id: Set(project.id.clone()),
             scoped_id: Set(3),
-            kind: Set(crate::server::enums::WorkItemKind::Proposal),
+            kind: Set(WorkItemKind::Proposal),
             created_at: Set(now),
         }
         .insert(db)
@@ -2150,7 +2113,7 @@ mod tests {
             author_id: Set(owner.id.clone()),
             name: Set("Fix the hang".into()),
             body: Set(String::new()),
-            state: Set(crate::server::enums::ProposalState::Open),
+            state: Set(ProposalState::Open),
             source_kind: Set(crate::server::enums::ProposalSourceKind::Bookmark),
             source_ref: Set("fix/hang".into()),
             to_bookmark: Set("main".into()),

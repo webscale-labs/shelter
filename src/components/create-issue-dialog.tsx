@@ -2,8 +2,8 @@
 
 import { useEffect, useState } from "react";
 import { navigate } from "@treatjs/client";
-import { FormErrors, useField, useForm } from "@treatjs/react";
-import { createIssue, relatedIssues, type IssueField, type IssueTemplate, type RelatedIssue } from "$/issues";
+import { FormErrors, useField, useFieldArray, useForm, type ValueFields } from "@treatjs/react";
+import { createIssue, relatedIssues, type IssueAnswerInput, type IssueField, type IssueTemplate, type RelatedIssue } from "$/issues";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogEyebrow, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -14,20 +14,28 @@ import { projectHref } from "@/lib/project-route";
 
 const selectClass = "h-8 max-w-full rounded-md border border-border bg-background px-2 text-caption text-foreground focus-ring";
 
-type Answers = Record<string, string | boolean>;
+type Answer = string | boolean;
+type Answers = Record<number, Answer>;
+
+/** One empty answer for each field of `template`, in field order. */
+function emptyAnswers(template: IssueTemplate) {
+  return template.fields.map(({ order }) => ({ order, text: "", checked: false }));
+}
 
 export function CreateIssueDialog({ path, templates, initial, back }: { path: string; templates: IssueTemplate[]; initial?: string; back: string }) {
   const selected = templates.find((template) => template.key === initial);
   const [step, setStep] = useState(selected ? 2 : 1);
   const [open, setOpen] = useState(true);
-  const form = useForm(createIssue, { initial: { path, template: (selected ?? templates[0]).key, title: "", body: "", answers: "{}" } });
+  const first = selected ?? templates[0];
+  const form = useForm(createIssue, { initial: { path, template: first.key, title: "", body: "", answers: emptyAnswers(first) } });
   const pathField = useField(form.fields.path);
   const type = useField(form.fields.template);
   const title = useField(form.fields.title);
   const body = useField(form.fields.body);
-  const answers = useField(form.fields.answers);
+  const answers = useFieldArray(form.fields.answers);
+  // The answers as the controls show them; the list items hold them for the submission.
+  const [values, setValues] = useState<Answers>({});
   const template = templates.find((item) => item.key === type.value) ?? templates[0];
-  const values: Answers = JSON.parse(answers.value);
   const canReview = Boolean(title.value.trim()) && template.fields.every(({ order, required }) => {
     const value = values[order];
     return !required || (typeof value === "string" ? value.trim().length > 0 : value === true);
@@ -63,7 +71,7 @@ export function CreateIssueDialog({ path, templates, initial, back }: { path: st
           {form.hidden}
           <input {...pathField.input({ type: "hidden" })} />
           <input {...type.input({ type: "hidden" })} />
-          <input {...answers.input({ type: "hidden" })} />
+          {answers.items.map((item) => <AnswerInputs key={item.key} fields={item.fields} />)}
           {step !== 2 && <input {...title.input({ type: "hidden" })} />}
           <input {...body.input({ type: "hidden" })} />
           <DialogHeader>
@@ -77,9 +85,12 @@ export function CreateIssueDialog({ path, templates, initial, back }: { path: st
           </DialogHeader>
           {step === 1 && (
             <RadioGroup value={type.value} aria-label="Issue type" onValueChange={(value) => {
-              if (value !== type.value) {
+              const next = templates.find((item) => item.key === value);
+              if (next && value !== type.value) {
                 type.set(value);
-                answers.set("{}");
+                for (const item of answers.items) answers.remove(item.key);
+                for (const answer of emptyAnswers(next)) answers.append(answer);
+                setValues({});
               }
             }}>
               {templates.map((item) => <RadioGroupCard key={item.key} value={item.key}
@@ -92,10 +103,11 @@ export function CreateIssueDialog({ path, templates, initial, back }: { path: st
               <label className="flex flex-col gap-1 text-label font-semibold" htmlFor={title.id}>Title
                 <Input {...title.input({ maxLength: 160, required: true })} />
               </label>
-              {template.fields.map((field) => (
-                <CustomField key={field.order} field={field} value={values[field.order]}
-                  onChange={(value) => answers.set(JSON.stringify({ ...values, [field.order]: value }))} />
-              ))}
+              {answers.items.map((item, index) => {
+                const field = template.fields[index];
+                return field && <AnswerControl key={item.key} fields={item.fields} field={field}
+                  onAnswer={(value) => setValues((current) => ({ ...current, [field.order]: value }))} />;
+              })}
               <div className="flex flex-col gap-1">
                 <label htmlFor="issue-description" className="text-label font-semibold">Additional context <span className="font-normal text-muted-foreground">(optional)</span></label>
                 <MarkdownEditor id="issue-description" variant="comment" value={body.value} onChange={body.set} placeholder="Anything else to add?" />
@@ -131,6 +143,35 @@ export function CreateIssueDialog({ path, templates, initial, back }: { path: st
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+type AnswerFields = ValueFields<IssueAnswerInput>;
+
+/** The hidden inputs of an answer, which a submission without JavaScript sends. */
+function AnswerInputs({ fields }: { fields: AnswerFields }) {
+  const order = useField(fields.order);
+  const text = useField(fields.text);
+  const checked = useField(fields.checked);
+  return (
+    <>
+      <input {...order.input({ type: "hidden" })} />
+      <input {...text.input({ type: "hidden" })} />
+      <input {...checked.checkbox()} hidden />
+    </>
+  );
+}
+
+/** The control of the answer to `field`, which reports each change to `onAnswer`. */
+function AnswerControl({ fields, field, onAnswer }: { fields: AnswerFields; field: IssueField; onAnswer: (value: Answer) => void }) {
+  const text = useField(fields.text);
+  const checked = useField(fields.checked);
+  return (
+    <CustomField field={field} value={field.kind === "checkbox" ? checked.value : text.value} onChange={(value) => {
+      if (typeof value === "boolean") checked.set(value);
+      else text.set(value);
+      onAnswer(value);
+    }} />
   );
 }
 

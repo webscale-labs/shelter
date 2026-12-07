@@ -1,24 +1,32 @@
 //! The signed-in viewer's issue assignments across projects.
 
-use sea_orm::{DbBackend, FromQueryResult, Statement};
+use sea_orm::FromQueryResult;
 use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::enums::IssueState;
+use crate::server::query::{PAGE_SIZE, Page, statement};
 
-const PAGE_SIZE: i64 = 25;
 const ASSIGNMENT_SCOPE: &str = "FROM issue_assignees a
     JOIN issues i ON i.id = a.issue_id
     JOIN work_items w ON w.id = i.work_item_id
     JOIN projects p ON p.id = w.project_id
     WHERE a.user_id = ?";
 
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy)]
+pub enum AssignedSort {
+    Votes,
+    Newest,
+    Oldest,
+}
+
 #[treat::schema]
 pub struct AssignedIssueQuery {
     pub state: IssueState,
     pub project: String,
-    pub sort: String,
+    pub sort: AssignedSort,
     pub offset: i64,
 }
 
@@ -59,8 +67,7 @@ pub async fn assigned_issues(
     query: AssignedIssueQuery,
 ) -> treat::Result<AssignedIssuePage> {
     let viewer = signed_in.0.0.user().id.as_str();
-    let projects = ProjectCounts::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Sqlite,
+    let projects = ProjectCounts::find_by_statement(statement(
         format!(
             "SELECT p.path, sum(i.state = 'open') AS open, sum(i.state = 'closed') AS closed
             {ASSIGNMENT_SCOPE} GROUP BY p.path ORDER BY p.path"
@@ -70,36 +77,33 @@ pub async fn assigned_issues(
     .all(&state.db)
     .await?;
 
-    let (mut open, mut closed) = (0, 0);
-    for project in &projects {
-        if query.project.is_empty() || query.project == project.path {
-            open += project.open;
-            closed += project.closed;
-        }
-    }
+    let shown = || {
+        projects
+            .iter()
+            .filter(|project| query.project.is_empty() || query.project == project.path)
+    };
+    let open = shown().map(|project| project.open).sum::<i64>();
+    let closed = shown().map(|project| project.closed).sum::<i64>();
     let projects = projects.into_iter().map(|project| project.path).collect();
-    let offset = query.offset.clamp(0, i64::from(i32::MAX));
+    let page = Page::at(query.offset);
     let total = match query.state {
         IssueState::Open => open,
         IssueState::Closed => closed,
     };
-    let mut issues = Vec::new();
-    if offset < total {
-        let order = match query.sort.as_str() {
-            "newest" => "i.created_at DESC",
-            "oldest" => "i.created_at ASC",
-            _ => "votes DESC, i.created_at DESC",
+    let issues = if page.offset < total {
+        let order = match query.sort {
+            AssignedSort::Newest => "i.created_at DESC",
+            AssignedSort::Oldest => "i.created_at ASC",
+            AssignedSort::Votes => "votes DESC, i.created_at DESC",
         };
         let mut values = vec![viewer.into(), viewer.into(), query.state.as_str().into()];
-        let project = if query.project.is_empty() {
-            ""
-        } else {
+        let mut project = "";
+        if !query.project.is_empty() {
             values.push(query.project.into());
-            " AND p.path = ?"
-        };
-        values.extend([(PAGE_SIZE + 1).into(), offset.into()]);
-        issues = AssignedIssue::find_by_statement(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
+            project = " AND p.path = ?";
+        }
+        values.extend([PAGE_SIZE.into(), page.offset.into()]);
+        AssignedIssue::find_by_statement(statement(
             format!("SELECT p.path, w.scoped_id AS number, i.name AS title,
                 coalesce((SELECT t.name FROM issue_types t WHERE t.id = i.issue_type_id),
                     (SELECT l.name FROM work_item_labels wl JOIN labels l ON l.id = wl.label_id
@@ -115,17 +119,16 @@ pub async fn assigned_issues(
             values,
         ))
         .all(&state.db)
-        .await?;
-    }
-    let next_offset = (issues.len() > PAGE_SIZE as usize).then_some(offset + PAGE_SIZE);
-    issues.truncate(PAGE_SIZE as usize);
-    let previous_offset = (offset > 0).then_some((offset - PAGE_SIZE).max(0));
+        .await?
+    } else {
+        Vec::new()
+    };
     Ok(AssignedIssuePage {
         issues,
         projects,
         open,
         closed,
-        previous_offset,
-        next_offset,
+        previous_offset: page.previous(),
+        next_offset: page.next(total),
     })
 }

@@ -2,16 +2,17 @@
 
 use std::sync::Arc;
 
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use treat::assets::sqlx::{self, AssertSqlSafe, SqlitePool};
 use treat::extract::Extract;
-use treat::search::{Document, Hit, SearchIndex, SearchService, SearchTx, SnippetPart, Weight};
+use treat::search::{
+    Document, Hit, Query, SearchIndex, SearchService, SearchTx, SnippetPart, Weight,
+};
 use treat::sqlite::WriteQueue;
 
 use crate::AppState;
 use crate::server::auth::SignedIn;
-use crate::server::entities::project;
 use crate::server::enums::WorkItemKind;
+use crate::server::projects;
 use crate::server::typeid::ProjectId;
 
 const TITLE: &str = "title";
@@ -38,15 +39,14 @@ pub async fn project_palette_matches(
     if text.len() > 512 || text.chars().take(2).count() < 2 {
         return Ok(Vec::new());
     }
-    let id = project::Entity::find()
-        .select_only()
-        .column(project::Column::Id)
-        .filter(project::Column::Path.eq(path))
-        .into_tuple::<ProjectId>()
-        .one(&state.db)
-        .await?;
-    let Some(id) = id else { return Ok(Vec::new()) };
-    state.work_item_search.palette(&id, text).await
+    let Some(project) = projects::find_by_path(&state.db, &path).await? else {
+        return Ok(Vec::new());
+    };
+    state
+        .work_item_search
+        .palette(&project.id, text)
+        .await
+        .map_err(|err| treat::Error::internal(format!("Searching project palette: {err:#}")))
 }
 
 #[treat::schema]
@@ -89,17 +89,12 @@ struct Projection {
     dequeue: String,
 }
 
-enum Kind {
-    Issue,
-    Proposal,
-}
-
 impl Projection {
-    async fn open(tx: &mut treat::sqlite::WriteTx, kind: Kind) -> anyhow::Result<Self> {
+    async fn open(tx: &mut treat::sqlite::WriteTx, kind: WorkItemKind) -> anyhow::Result<Self> {
         // All interpolated SQL identifiers below come from these fixed names.
         let (table, stem) = match kind {
-            Kind::Issue => ("issues", "issue"),
-            Kind::Proposal => ("proposals", "proposal"),
+            WorkItemKind::Issue => ("issues", "issue"),
+            WorkItemKind::Proposal => ("proposals", "proposal"),
         };
         let index = SearchIndex::builder(&format!("shelter_{table}"))
             .scope::<String>("project_id")
@@ -164,8 +159,8 @@ impl WorkItemSearch {
     pub(crate) async fn open(pool: &SqlitePool) -> anyhow::Result<Self> {
         let writer = WriteQueue::new(pool.clone());
         let mut tx = writer.begin().await?;
-        let issues = Projection::open(&mut tx, Kind::Issue).await?;
-        let proposals = Projection::open(&mut tx, Kind::Proposal).await?;
+        let issues = Projection::open(&mut tx, WorkItemKind::Issue).await?;
+        let proposals = Projection::open(&mut tx, WorkItemKind::Proposal).await?;
         tx.commit().await?;
         let service = SearchService::builder(pool.clone())
             .index(&issues.index)
@@ -184,11 +179,10 @@ impl WorkItemSearch {
         Ok(Self(Arc::new(store)))
     }
 
-    pub(crate) async fn issues(&self, project: &ProjectId, text: &str) -> treat::Result<Vec<Hit>> {
+    pub(crate) async fn issues(&self, project: &ProjectId, text: &str) -> anyhow::Result<Vec<Hit>> {
         self.0
-            .hits(&self.0.issues, project, text)
+            .hits(&self.0.issues, project, text, with_snippets)
             .await
-            .map_err(|err| treat::Error::internal(format!("Searching issues: {err:#}")))
     }
 
     pub(crate) async fn proposals(
@@ -196,19 +190,22 @@ impl WorkItemSearch {
         project: &ProjectId,
         text: &str,
     ) -> anyhow::Result<Vec<Hit>> {
-        self.0.hits(&self.0.proposals, project, text).await
+        self.0
+            .hits(&self.0.proposals, project, text, with_snippets)
+            .await
     }
 
     pub(crate) async fn palette(
         &self,
         project: &ProjectId,
         text: &str,
-    ) -> treat::Result<Vec<PaletteMatch>> {
-        self.0
-            .palette(project, text)
-            .await
-            .map_err(|err| treat::Error::internal(format!("Searching project palette: {err:#}")))
+    ) -> anyhow::Result<Vec<PaletteMatch>> {
+        self.0.palette(project, text).await
     }
+}
+
+fn with_snippets<'a>(query: Query<'a, (String,)>) -> Query<'a, (String,)> {
+    query.snippet(TITLE, 160).snippet(BODY, 160)
 }
 
 impl Store {
@@ -230,8 +227,10 @@ impl Store {
             .await?
         } else {
             let (issues, proposals) = tokio::try_join!(
-                self.palette_hits(&self.issues, project, text),
-                self.palette_hits(&self.proposals, project, text),
+                self.hits(&self.issues, project, text, |query| query
+                    .limit(PALETTE_LIMIT)),
+                self.hits(&self.proposals, project, text, |query| query
+                    .limit(PALETTE_LIMIT)),
             )?;
             if issues.is_empty() && proposals.is_empty() {
                 return Ok(Vec::new());
@@ -266,37 +265,19 @@ impl Store {
             .collect()
     }
 
-    async fn palette_hits(
-        &self,
-        projection: &Projection,
-        project: &ProjectId,
-        text: &str,
-    ) -> anyhow::Result<Vec<Hit>> {
-        self.flush(projection).await?;
-        Ok(self
-            .service
-            .query(&projection.index, text)
-            .scope((project.as_str().to_owned(),))
-            .limit(PALETTE_LIMIT)
-            .hits()
-            .await?)
-    }
-
     async fn hits(
         &self,
         projection: &Projection,
         project: &ProjectId,
         text: &str,
+        shape: impl for<'a> FnOnce(Query<'a, (String,)>) -> Query<'a, (String,)>,
     ) -> anyhow::Result<Vec<Hit>> {
         self.flush(projection).await?;
-        Ok(self
+        let query = self
             .service
             .query(&projection.index, text)
-            .scope((project.as_str().to_owned(),))
-            .snippet(TITLE, 160)
-            .snippet(BODY, 160)
-            .hits()
-            .await?)
+            .scope((project.as_str().to_owned(),));
+        Ok(shape(query).hits().await?)
     }
 
     async fn flush(&self, projection: &Projection) -> anyhow::Result<()> {

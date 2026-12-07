@@ -9,7 +9,8 @@ import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
 import Tick02Icon from "@hugeicons/core-free-icons/Tick02Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { FormErrors, useField, useForm } from "@treatjs/react";
-import { changeIssueState, deleteIssue, updateIssueDetail } from "$/issues";
+import type { ProposalState } from "$/enums";
+import { changeIssueState, deleteIssue, updateIssueDetail, type IssueChange } from "$/issues";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -19,6 +20,7 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { copyWithToast } from "@/components/shell/clone";
 import { projectHref } from "@/lib/project-route";
+import { PROPOSAL_STATES } from "@/lib/proposal-states";
 import { cn } from "@/lib/utils";
 
 export type IssueDetailPickerItem = {
@@ -27,11 +29,11 @@ export type IssueDetailPickerItem = {
   detail?: string;
   avatarUrl?: string | null;
   color?: string;
-  state?: string;
+  state?: ProposalState;
   selected: boolean;
 };
 
-type PickerKind = "assignee" | "label" | "proposal";
+type PickerKind = Exclude<IssueChange, "answer">;
 
 const pickerTitles: Record<PickerKind, string> = {
   assignee: "Assign people",
@@ -43,13 +45,6 @@ const pickerPlaceholders: Record<PickerKind, string> = {
   assignee: "Search contributors",
   label: "Filter labels",
   proposal: "Search proposals",
-};
-
-const proposalStateLabels: Record<string, { label: string; tone: "neutral" | "accent" | "success" | "warning" }> = {
-  draft: { label: "Draft", tone: "warning" },
-  open: { label: "Open", tone: "accent" },
-  merged: { label: "Merged", tone: "success" },
-  closed: { label: "Closed", tone: "neutral" },
 };
 
 /**
@@ -175,7 +170,7 @@ function PickerRow({
   const kindField = useField(form.fields.kind);
   const target = useField(form.fields.target);
   const enabled = useField(form.fields.enabled);
-  const stateBadge = item.state ? proposalStateLabels[item.state] : undefined;
+  const stateBadge = item.state ? PROPOSAL_STATES[item.state] : undefined;
   return (
     <form {...form.props} className="w-full">
       {form.hidden}

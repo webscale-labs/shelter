@@ -144,7 +144,6 @@ impl Default for Limits {
     }
 }
 
-/// A stored pack file.
 #[derive(Debug)]
 pub struct PackMeta {
     pub id: String,
@@ -154,7 +153,6 @@ pub struct PackMeta {
     pub data_offset: u64,
 }
 
-/// Where an object lives.
 #[derive(Clone, Debug)]
 pub struct ObjLoc {
     pub pack: Arc<PackMeta>,
@@ -190,6 +188,10 @@ pub const STORAGE_VERSION: u32 = 2;
 
 /// The start of the description of the operation that records a move, followed by the old path.
 pub const MOVE_PREFIX: &str = "move project from ";
+
+/// The `client` of the operations the server writes on its own (compaction, releases, the
+/// first commit of a new project).
+pub const SERVER_CLIENT: &str = "shelter-server";
 
 pub type ObjKey = (ObjectKind, Bytes);
 
@@ -463,7 +465,6 @@ impl Project {
         Ok(Some(project))
     }
 
-    /// Creates a new, empty project.
     pub async fn create(
         storage: Arc<Storage>,
         key: ProjectPath,
@@ -563,6 +564,10 @@ impl Project {
 
     fn cache_id(&self) -> u64 {
         self.cache_id.load(Ordering::Relaxed)
+    }
+
+    fn payload_key(&self, kind: ObjectKind, id: &[u8]) -> (u64, ObjectKind, Bytes) {
+        (self.cache_id(), kind, Bytes::copy_from_slice(id))
     }
 
     /// Changes when the index and graph are rebuilt from a pack list that dropped packs, which
@@ -822,13 +827,13 @@ impl Project {
             seq,
             timestamp_millis: now_millis(),
             description: format!("compact {} packs", candidates.len()),
-            client: "shelter-server".into(),
+            client: SERVER_CLIENT.into(),
             view: current.view.clone().map(|view| pb::View {
                 op_seq: seq,
                 ..view
             }),
             packs,
-            changes: vec![],
+            changes: Vec::new(),
             added_packs: vec![pack_id.clone()],
             ..Default::default()
         };
@@ -875,7 +880,6 @@ impl Project {
         overlay.add(meta, index)
     }
 
-    /// Adds an already loaded unpublished pack to an overlay.
     pub(crate) fn add_loaded_to_overlay(
         &self,
         overlay: &mut Overlay,
@@ -935,7 +939,6 @@ impl Project {
         }
     }
 
-    /// Reads an object's full (self-contained) frame.
     pub async fn read_frame_bytes(&self, loc: &ObjLoc) -> ApiResult<Bytes> {
         self.read_pack_range(&loc.pack, loc.offset, loc.len).await
     }
@@ -999,7 +1002,7 @@ impl Project {
         if kind == ObjectKind::Tree && id == self.format().empty_tree_id {
             return Ok(Bytes::new());
         }
-        let key = (self.cache_id(), kind, Bytes::copy_from_slice(id));
+        let key = self.payload_key(kind, id);
         if let Some(payload) = self.caches.payloads.get(&key) {
             return Ok(payload);
         }
@@ -1015,7 +1018,7 @@ impl Project {
     /// The decoded size of a published object, from the header of its frame: nothing is
     /// decompressed.
     pub async fn payload_size(&self, kind: ObjectKind, id: &[u8]) -> ApiResult<u64> {
-        let key = (self.cache_id(), kind, Bytes::copy_from_slice(id));
+        let key = self.payload_key(kind, id);
         if let Some(payload) = self.caches.payloads.get(&key) {
             return Ok(payload.len() as u64);
         }
@@ -1038,7 +1041,7 @@ impl Project {
         const FIRST_CHUNK: u64 = 64 << 10;
         const MAX_CHUNK: u64 = 1 << 20;
 
-        let key = (self.cache_id(), kind, Bytes::copy_from_slice(id));
+        let key = self.payload_key(kind, id);
         if let Some(payload) = self.caches.payloads.get(&key) {
             let size = payload.len() as u64;
             return Ok((payload.slice(..payload.len().min(max)), size));
@@ -1238,10 +1241,6 @@ fn object_not_found(kind: ObjectKind, id: &[u8]) -> ApiError {
     )
 }
 
-fn project_not_found(key: &ProjectPath) -> ApiError {
-    ApiError::not_found("project_not_found", format!("project {key} not found"))
-}
-
 /// Applies the pin deltas of `op` to `pins`, as `Storage` applies them to `shelter_pins`.
 fn apply_pins(pins: &mut BTreeSet<Bytes>, op: &pb::StoredOperation) {
     for id in &op.removed_pins {
@@ -1356,7 +1355,7 @@ impl Registry {
             self.caches.clone(),
         )
         .await?
-        .ok_or_else(|| project_not_found(key))?;
+        .ok_or_else(|| ApiError::project_not_found(key))?;
         let project = Arc::new(project);
         projects.insert(key.clone(), project.clone());
         Ok(project)
@@ -1428,7 +1427,8 @@ impl Registry {
         } else {
             "edit project".to_owned()
         };
-        let op = (self.storage)
+        let op = self
+            .storage
             .update_project(id, &target, &config, description)
             .await?;
         projects.remove(key);
@@ -1458,7 +1458,7 @@ impl Registry {
         let mut projects = self.projects.lock().await;
         let (id, _) = self.stored(key, guard).await?;
         if !self.storage.delete_project(id).await? {
-            return Err(project_not_found(key));
+            return Err(ApiError::project_not_found(key));
         }
         projects.remove(key);
         tracing::info!(project = %key, "deleted project");
@@ -1503,7 +1503,7 @@ impl Registry {
             .storage
             .project(key)
             .await?
-            .ok_or_else(|| project_not_found(key))?;
+            .ok_or_else(|| ApiError::project_not_found(key))?;
         let id = ProjectId::from_bytes(&config.project_id)
             .ok_or_else(|| ApiError::internal(format!("project {key} has a bad project_id")))?;
         if guard?.is_some_and(|guard| guard != id) {
@@ -1530,7 +1530,6 @@ impl Registry {
                     return;
                 };
                 registry.projects.lock().await.retain(|key, project| {
-                    // Keep projects that are busy (referenced elsewhere).
                     let keep = Arc::strong_count(project) > 1
                         || project.idle_millis() < idle.as_millis() as i64;
                     if !keep {
@@ -1578,7 +1577,6 @@ impl Registry {
         Ok((infos, next_after))
     }
 
-    /// Number of projects currently loaded in memory.
     pub async fn loaded_count(&self) -> usize {
         self.projects.lock().await.len()
     }

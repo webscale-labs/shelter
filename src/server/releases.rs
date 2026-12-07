@@ -1,8 +1,8 @@
 //! Releases: a tag of a project with a title, Markdown notes, and downloads.
 //!
 //! A maintainer ([`can_maintain`]) writes a release as a draft or publishes it. A draft keeps the
-//! revision as typed (`trunk()`) and nothing else happens. Publishing a release, from the form or
-//! a draft:
+//! revision as typed (`trunk()`) and a selection of packages, and nothing else happens.
+//! Publishing a release, from the form or a draft:
 //!
 //! 1. resolves the revision to one commit: not the root commit (`409 bad_release_commit`), not
 //!    conflicted (`409 release_conflicted`);
@@ -10,30 +10,26 @@
 //!    another commit or conflicted is `409 tag_exists`;
 //! 3. builds the source archive of the commit ([`Snapshot::archive`]: `{name}-{version}.tar.gz`
 //!    with every path under `{name}-{version}/`, where `name` is the project's name and
-//!    `version` the tag without a `v` before a digit) and stores it for as long as the project
-//!    lives ([`Storage::put_archive`](crate::server::storage::Storage::put_archive));
-//! 4. creates the tag at the commit and pins the commit, in one server operation, so neither a
-//!    later tag move nor `prune` takes the release's commit away;
-//! 5. records the release as published, with the commit and the archive's SHA-256 and size.
+//!    `version` the tag without a `v` before a digit);
+//! 4. pins each selected package to the CI build of that exact commit whose NAR is in the
+//!    project's Nix cache (`409 build_not_ready` naming those without one);
+//! 5. stores the archive for as long as the project lives
+//!    ([`Storage::put_archive`](crate::server::storage::Storage::put_archive)), then creates the
+//!    tag at the commit and pins the commit, in one server operation, so neither a later tag move
+//!    nor `prune` takes the release's commit away;
+//! 6. records the release as published, with the commit, the archive's SHA-256 and size, and the
+//!    pinned artifacts.
+//!
+//! Step 6 writes the row after the tag exists. When it fails (a concurrent release took the tag,
+//! `409 release_exists`), the tag and the pin stay without a release; publishing again adopts
+//! the tag (step 2).
 //!
 //! A published release doesn't change any more. Only drafts can be edited or deleted
 //! (`409 release_published`). Tags are unique per project among releases, drafts included
 //! (`409 release_exists`). Every signed-in user and API caller may read published releases and
-//! download their archives; drafts are listed to maintainers only.
-//!
-//! Downloads are the source archive only: Shelter has no CI to build a flake's packages, and no
-//! release key to sign them with.
-//!
-//! The REST API ([`crate::server::rest`]) serves:
-//!
-//! | Request | Answer |
-//! | --- | --- |
-//! | `GET releases` | [`ReleaseList`] |
-//! | `GET releases/{tag}` | [`ReleaseView`]; `404 release_not_found` |
-//! | `GET releases/{tag}/{file}` | the archive's bytes |
-//! | `POST releases` [`ReleaseBody`] | `201`, the new draft or published release |
-//! | `PATCH releases/{tag}` [`ReleasePatch`] | edits, and with `publish`, publishes the draft |
-//! | `DELETE releases/{tag}` | `204`, deletes the draft |
+//! download their files: the source archive, and the NAR of each pinned package (also served by
+//! the project's binary cache, so `nix copy --from` fetches it with its dependencies); drafts
+//! are listed to maintainers only. The REST API ([`crate::server::rest`]) serves releases.
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -41,42 +37,43 @@ use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use sea_orm::{
     ActiveModelTrait as _, ColumnTrait as _, EntityTrait as _, PaginatorTrait as _,
-    QueryFilter as _, QueryOrder as _, QuerySelect as _, Set, SqlErr,
+    QueryFilter as _, QueryOrder as _, QuerySelect as _, Select, Set, SqlErr,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use shelter_proto::http::is_valid_ref_name;
 use shelter_proto::pb;
-use treat::axum::http::{HeaderValue, StatusCode, header};
+use treat::axum::http::{HeaderValue, header};
 use treat::axum::response::{IntoResponse as _, Response};
 use treat::extract::Extract;
+use treat::form::{ActionError, ActionResult, ValidatedForm};
+use treat::schema::issue as field_issue;
 
 use crate::AppState;
+use crate::server::api::{IMMUTABLE_PRIVATE, attachment};
 use crate::server::auth::SignedIn;
 use crate::server::compare;
 use crate::server::entities::{project, release, user};
 use crate::server::enums::ReleaseState;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
-use crate::server::projects::can_maintain;
+use crate::server::projects::{self, can_maintain};
 use crate::server::proposals::service::{publish_server, usernames};
 use crate::server::reads::{CommitSummary, project_path};
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
 use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath};
-use crate::server::typeid::ReleaseId;
+use crate::server::typeid::{ReleaseId, UserId};
 
-/// Most published releases a list holds, newest first.
 pub const MAX_RELEASES: u64 = 100;
 
 /// Most changes counted between two releases.
 pub const MAX_COUNTED_CHANGES: usize = 1000;
 
-/// Longest release title, in characters.
+/// In characters; [`ReleaseForm`] repeats it.
 pub const MAX_TITLE_CHARS: usize = 200;
 
-/// Longest release notes, in characters.
+/// In characters; [`ReleaseForm`] repeats it.
 pub const MAX_NOTES_CHARS: usize = 50_000;
 
-/// A project's releases.
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseList {
@@ -90,7 +87,6 @@ pub struct ReleaseList {
     pub can_maintain: bool,
 }
 
-/// A release, published or a draft.
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseView {
@@ -178,7 +174,6 @@ pub struct ReleaseBuild {
     pub sha256: Option<String>,
 }
 
-/// The body of `POST releases`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseBody {
@@ -211,7 +206,7 @@ pub struct ReleasePatch {
     pub publish: bool,
 }
 
-/// What a draft or a release to publish holds, checked.
+/// What a draft or a release to publish holds; [`Fields::check`] checks it.
 struct Fields {
     tag: String,
     revision: String,
@@ -220,44 +215,83 @@ struct Fields {
     packages: Vec<ReleasePackage>,
 }
 
+/// The field of a release that [`Fields::check`] refused.
+enum Field {
+    Tag,
+    Title,
+    Notes,
+    Packages,
+}
+
+/// A refused field of a release, and why.
+struct Rejected {
+    field: Field,
+    error: ApiError,
+}
+
+impl From<Rejected> for ApiError {
+    fn from(rejected: Rejected) -> Self {
+        rejected.error
+    }
+}
+
+/// The field issue of the [`ReleaseForm`] field.
+impl From<Rejected> for ActionError {
+    fn from(Rejected { field, error }: Rejected) -> Self {
+        let issue = field_issue(error.code, error.message);
+        match field {
+            Field::Tag => issue.at(treat::field!(ReleaseForm.tag)),
+            Field::Title => issue.at(treat::field!(ReleaseForm.title)),
+            Field::Notes => issue.at(treat::field!(ReleaseForm.notes)),
+            Field::Packages => issue.at(treat::field!(ReleaseForm.packages)),
+        }
+        .into()
+    }
+}
+
 impl Fields {
-    fn new(
-        tag: &str,
-        revision: &str,
-        title: &str,
-        notes: &str,
-        packages: Vec<ReleasePackage>,
-    ) -> ApiResult<Self> {
-        let tag = tag.trim();
+    /// The fields trimmed, with `trunk()` for an empty revision, or the first one refused.
+    fn check(self) -> Result<Self, Rejected> {
+        let reject = |field, code, message: String| Rejected {
+            field,
+            error: ApiError::bad_request(code, message),
+        };
+        let tag = self.tag.trim();
         if !is_valid_ref_name(tag) {
-            return Err(ApiError::bad_request(
+            return Err(reject(
+                Field::Tag,
                 "bad_tag",
                 format!("{tag:?} is not a valid tag name"),
             ));
         }
-        let title = title.trim();
+        let title = self.title.trim();
         if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
-            return Err(ApiError::bad_request(
+            return Err(reject(
+                Field::Title,
                 "bad_title",
                 format!("a release title has 1 to {MAX_TITLE_CHARS} characters"),
             ));
         }
-        if notes.chars().count() > MAX_NOTES_CHARS {
-            return Err(ApiError::bad_request(
+        if self.notes.chars().count() > MAX_NOTES_CHARS {
+            return Err(reject(
+                Field::Notes,
                 "bad_notes",
                 format!("release notes have at most {MAX_NOTES_CHARS} characters"),
             ));
         }
-        let revision = match revision.trim() {
+        let revision = match self.revision.trim() {
             "" => "trunk()",
             revision => revision,
         };
-        let packages = check_packages(packages)?;
+        let packages = check_packages(self.packages).map_err(|error| Rejected {
+            field: Field::Packages,
+            error,
+        })?;
         Ok(Self {
             tag: tag.to_owned(),
             revision: revision.to_owned(),
             title: title.to_owned(),
-            notes: notes.trim_end().to_owned(),
+            notes: self.notes.trim_end().to_owned(),
             packages,
         })
     }
@@ -274,26 +308,25 @@ fn check_packages(packages: Vec<ReleasePackage>) -> ApiResult<Vec<ReleasePackage
             format!("a release pins at most {MAX_PACKAGES} packages"),
         ));
     }
-    let mut seen = std::collections::HashSet::new();
-    let mut checked = Vec::with_capacity(packages.len());
-    for package in packages {
-        let attr = package.attr.trim();
-        let system = package.system.trim();
-        if !valid_attr(attr) || !valid_system(system) {
-            return Err(ApiError::bad_request(
-                "bad_package",
-                format!("{attr:?} of {system:?} is not a package attribute and system"),
-            ));
-        }
-        if !seen.insert((attr.to_owned(), system.to_owned())) {
-            continue;
-        }
-        checked.push(ReleasePackage {
-            attr: attr.to_owned(),
-            system: system.to_owned(),
-        });
-    }
+    let mut checked = packages
+        .into_iter()
+        .map(|package| {
+            let attr = package.attr.trim();
+            let system = package.system.trim();
+            if !valid_attr(attr) || !valid_system(system) {
+                return Err(ApiError::bad_request(
+                    "bad_package",
+                    format!("{attr:?} of {system:?} is not a package attribute and system"),
+                ));
+            }
+            Ok(ReleasePackage {
+                attr: attr.to_owned(),
+                system: system.to_owned(),
+            })
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
     checked.sort_by(|a, b| (&a.system, &a.attr).cmp(&(&b.system, &b.attr)));
+    checked.dedup();
     Ok(checked)
 }
 
@@ -322,15 +355,10 @@ fn not_found(tag: &str) -> ApiError {
     ApiError::not_found("release_not_found", format!("no release {tag}"))
 }
 
-/// The `projects` row of `path`.
 async fn project_row(state: &AppState, path: &ProjectPath) -> ApiResult<project::Model> {
-    project::Entity::find()
-        .filter(project::Column::Path.eq(path.as_str()))
-        .one(&state.db)
+    projects::find_by_path(&state.db, path.as_str())
         .await?
-        .ok_or_else(|| {
-            ApiError::not_found("project_not_found", format!("project {path} not found"))
-        })
+        .ok_or_else(|| ApiError::project_not_found(path))
 }
 
 /// The project row of `path`, if `caller` maintains it; else `403 forbidden`.
@@ -341,16 +369,22 @@ async fn maintained(
 ) -> ApiResult<project::Model> {
     let row = project_row(state, path).await?;
     if !can_maintain(&state.db, &row.id, caller).await? {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            format!("only maintainers of {path} write its releases"),
-        ));
+        return Err(ApiError::forbidden(format!(
+            "only maintainers of {path} write its releases"
+        )));
     }
     Ok(row)
 }
 
-/// The release `tag` of the project `row`.
+/// The published releases of the project `row`, newest first.
+fn published(row: &project::Model) -> Select<release::Entity> {
+    release::Entity::find()
+        .filter(release::Column::ProjectId.eq(row.id.clone()))
+        .filter(release::Column::State.eq(ReleaseState::Published))
+        .order_by_desc(release::Column::PublishedAt)
+        .order_by_desc(release::Column::Id)
+}
+
 async fn find(
     state: &AppState,
     row: &project::Model,
@@ -366,7 +400,7 @@ async fn find(
 /// The file name of the source archive of release `tag` of the project at `path`:
 /// `{name}-{version}.tar.gz`.
 pub fn archive_name(path: &ProjectPath, tag: &str) -> String {
-    let name = path.as_str().rsplit('/').next().unwrap_or_default();
+    let name = path.name();
     let version = match tag.strip_prefix('v') {
         Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => rest,
         _ => tag,
@@ -374,7 +408,7 @@ pub fn archive_name(path: &ProjectPath, tag: &str) -> String {
     format!("{name}-{}.tar.gz", version.replace('/', "-"))
 }
 
-/// The releases of the project at `path`, as `caller` may see them.
+/// The releases of the project at `path`: drafts only for a maintainer.
 pub async fn list(
     state: &AppState,
     caller: &user::Model,
@@ -382,14 +416,9 @@ pub async fn list(
 ) -> ApiResult<ReleaseList> {
     let row = project_row(state, path).await?;
     let maintainer = can_maintain(&state.db, &row.id, caller).await?;
-    let published = release::Entity::find()
-        .filter(release::Column::ProjectId.eq(row.id.clone()))
-        .filter(release::Column::State.eq(ReleaseState::Published));
-    let total = published.clone().count(&state.db).await?;
+    let total = published(&row).count(&state.db).await?;
     // One more than shown: the previous release of the last one shown.
-    let rows = published
-        .order_by_desc(release::Column::PublishedAt)
-        .order_by_desc(release::Column::Id)
+    let rows = published(&row)
         .limit(MAX_RELEASES + 1)
         .all(&state.db)
         .await?;
@@ -432,7 +461,6 @@ pub async fn detail(
     view(state, caller, path, &row, found).await
 }
 
-/// The view of the release `found` of the project `row`, for `caller`.
 async fn view(
     state: &AppState,
     caller: &user::Model,
@@ -450,12 +478,8 @@ async fn view(
             .pop()
             .ok_or_else(|| not_found(&tag));
     }
-    let previous = release::Entity::find()
-        .filter(release::Column::ProjectId.eq(row.id.clone()))
-        .filter(release::Column::State.eq(ReleaseState::Published))
+    let previous = published(row)
         .filter(release::Column::PublishedAt.lt(found.published_at))
-        .order_by_desc(release::Column::PublishedAt)
-        .order_by_desc(release::Column::Id)
         .one(&state.db)
         .await?;
     let tag = found.tag.clone();
@@ -486,15 +510,17 @@ async fn published_views(
     }
     let known: Vec<&CommitInfo> = infos.iter().flatten().collect();
     let mut signers = compare::signers(state, snapshot, &known).await?.into_iter();
+    // `signers` has one entry for each known commit, in order.
+    let commits: Vec<Option<(CommitInfo, Option<String>)>> = infos
+        .into_iter()
+        .map(|info| info.map(|info| (info, signers.next().flatten())))
+        .collect();
     let names = usernames(state, rows.iter().filter_map(|row| row.author_id.clone())).await?;
     let path = snapshot.project().key.clone();
-    let mut views = Vec::with_capacity(infos.len());
-    for (at, (row, info)) in rows.iter().zip(infos).enumerate() {
-        let signer = if info.is_some() {
-            signers.next().flatten()
-        } else {
-            None
-        };
+    let mut views = Vec::with_capacity(commits.len());
+    for (at, (row, commit)) in rows.iter().zip(commits).enumerate() {
+        let (info, signer) = commit.unzip();
+        let signer = signer.flatten();
         let previous = match (rows.get(at + 1), commit_id(row)) {
             (Some(older), Some(this)) => {
                 let older_id = older.commit_id.clone().unwrap_or_default();
@@ -523,7 +549,7 @@ async fn published_views(
         downloads.extend(
             artifacts_of(row)
                 .into_iter()
-                .map(|artifact| artifact.download(&row.tag)),
+                .map(|artifact| artifact.download()),
         );
         views.push(ReleaseView {
             commit: info.as_ref().map(CommitSummary::from),
@@ -566,16 +592,15 @@ async fn draft_builds(
     row: &release::Model,
     selection: &[ReleasePackage],
 ) -> Vec<ReleaseBuild> {
-    let commit = match snapshot {
-        Some(snapshot) => snapshot.resolve(&row.revision).await.ok(),
-        None => None,
-    };
-    let builds = match (&commit, project) {
-        (Some(commit), Some(project)) => project
-            .storage
-            .read_builds(project.id, &commit.hex())
-            .await
-            .unwrap_or_default(),
+    let builds = match (snapshot, project) {
+        (Some(snapshot), Some(project)) => match snapshot.resolve(&row.revision).await {
+            Ok(commit) => project
+                .storage
+                .read_builds(project.id, &commit.hex())
+                .await
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        },
         _ => Vec::new(),
     };
     selection
@@ -598,7 +623,7 @@ async fn draft_builds(
 /// The view of `row` without anything from the repository.
 fn base_view(
     row: &release::Model,
-    names: &std::collections::HashMap<crate::server::typeid::UserId, String>,
+    names: &std::collections::HashMap<UserId, String>,
 ) -> ReleaseView {
     ReleaseView {
         id: row.id.clone().into_string(),
@@ -636,8 +661,7 @@ struct PinnedArtifact {
 impl PinnedArtifact {
     /// The download row of this artifact: bytes are the NAR of the output, named
     /// `<attr>-<system>.nar` (sanitized to a safe file name).
-    fn download(&self, tag: &str) -> ReleaseDownload {
-        let _ = tag;
+    fn download(&self) -> ReleaseDownload {
         ReleaseDownload {
             label: self.attr.clone(),
             name: format!("{}.nar", artifact_file(&self.attr, &self.system)),
@@ -682,14 +706,9 @@ fn artifacts_of(row: &release::Model) -> Vec<PinnedArtifact> {
         .unwrap_or_default()
 }
 
-/// The `packages` JSON of a selection; empty selection gives `[]`.
-fn json_packages(packages: &[ReleasePackage]) -> sea_orm::entity::prelude::Json {
-    serde_json::to_value(packages).unwrap_or_else(|_| serde_json::Value::Array(Vec::new()))
-}
-
-/// The `artifacts` JSON of a pinned manifest.
-fn json_artifacts(artifacts: &[PinnedArtifact]) -> sea_orm::entity::prelude::Json {
-    serde_json::to_value(artifacts).unwrap_or_else(|_| serde_json::Value::Array(Vec::new()))
+/// The JSON column value of the `packages` or `artifacts` list `items`.
+fn json_list<T: Serialize>(items: &[T]) -> sea_orm::entity::prelude::Json {
+    serde_json::json!(items)
 }
 
 /// Pins `selection` to builds recorded for the exact `commit`: each selected package must have a
@@ -744,13 +763,14 @@ pub async fn create(
     body: ReleaseBody,
 ) -> ApiResult<ReleaseView> {
     let row = maintained(state, caller, path).await?;
-    let fields = Fields::new(
-        &body.tag,
-        &body.revision,
-        &body.title,
-        &body.notes,
-        body.packages,
-    )?;
+    let fields = Fields {
+        tag: body.tag,
+        revision: body.revision,
+        title: body.title,
+        notes: body.notes,
+        packages: body.packages,
+    }
+    .check()?;
     save(state, caller, path, &row, None, fields, body.publish).await
 }
 
@@ -766,14 +786,14 @@ pub async fn update(
     let draft = find(state, &row, tag)
         .await?
         .ok_or_else(|| not_found(tag))?;
-    let packages = patch.packages.unwrap_or_else(|| parse_packages(&draft));
-    let fields = Fields::new(
-        patch.tag.as_deref().unwrap_or(&draft.tag),
-        patch.revision.as_deref().unwrap_or(&draft.revision),
-        patch.title.as_deref().unwrap_or(&draft.title),
-        patch.notes.as_deref().unwrap_or(&draft.notes),
-        packages,
-    )?;
+    let fields = Fields {
+        packages: patch.packages.unwrap_or_else(|| parse_packages(&draft)),
+        tag: patch.tag.unwrap_or_else(|| draft.tag.clone()),
+        revision: patch.revision.unwrap_or_else(|| draft.revision.clone()),
+        title: patch.title.unwrap_or_else(|| draft.title.clone()),
+        notes: patch.notes.unwrap_or_else(|| draft.notes.clone()),
+    }
+    .check()?;
     save(
         state,
         caller,
@@ -786,7 +806,6 @@ pub async fn update(
     .await
 }
 
-/// Deletes the draft `tag`.
 pub async fn delete(
     state: &AppState,
     caller: &user::Model,
@@ -798,7 +817,7 @@ pub async fn delete(
         .await?
         .ok_or_else(|| not_found(tag))?;
     if draft.state != ReleaseState::Draft {
-        return Err(published(tag));
+        return Err(already_published(tag));
     }
     release::Entity::delete_by_id(draft.id)
         .exec(&state.db)
@@ -806,7 +825,7 @@ pub async fn delete(
     Ok(())
 }
 
-fn published(tag: &str) -> ApiError {
+fn already_published(tag: &str) -> ApiError {
     ApiError::conflict(
         "release_published",
         format!("release {tag} is published already"),
@@ -820,7 +839,8 @@ fn exists(tag: &str) -> ApiError {
     )
 }
 
-/// Writes `fields` as the draft `draft` (a new one for `None`), or publishes them.
+/// Writes `fields` as the draft `draft` (a new one for `None`), or publishes them (see the module
+/// documentation for the order of the writes).
 async fn save(
     state: &AppState,
     caller: &user::Model,
@@ -833,7 +853,7 @@ async fn save(
     if let Some(draft) = &draft
         && draft.state != ReleaseState::Draft
     {
-        return Err(published(&draft.tag));
+        return Err(already_published(&draft.tag));
     }
     if let Some(other) = find(state, row, &fields.tag).await?
         && draft.as_ref().is_none_or(|draft| draft.id != other.id)
@@ -866,7 +886,7 @@ async fn save(
     model.title = Set(fields.title.clone());
     model.notes = Set(fields.notes.clone());
     model.revision = Set(fields.revision.clone());
-    model.packages = Set(Some(json_packages(&fields.packages)));
+    model.packages = Set(Some(json_list(&fields.packages)));
     model.author_id = Set(Some(caller.id.clone()));
     model.updated_at = Set(now);
     if publish {
@@ -876,7 +896,7 @@ async fn save(
         model.change_id = Set(Some(published.change.reverse_hex()));
         model.archive_sha256 = Set(Some(published.archive_sha256));
         model.archive_size = Set(Some(published.archive_size));
-        model.artifacts = Set(Some(json_artifacts(&published.artifacts)));
+        model.artifacts = Set(Some(json_list(&published.artifacts)));
         model.has_flake = Set(published.has_flake);
         model.published_at = Set(Some(now));
     }
@@ -891,7 +911,6 @@ async fn save(
     view(state, caller, path, row, written).await
 }
 
-/// What publishing wrote.
 struct Published {
     commit: CommitId,
     change: jj_lib::backend::ChangeId,
@@ -901,7 +920,7 @@ struct Published {
     has_flake: bool,
 }
 
-/// Steps 1–4 of publishing (see the module documentation).
+/// Steps 1–5 of publishing (see the module documentation).
 async fn publish_tag(
     state: &AppState,
     path: &ProjectPath,
@@ -1009,7 +1028,7 @@ pub async fn download(
     } else {
         let artifact = artifacts_of(&found)
             .into_iter()
-            .find(|artifact| artifact.download(tag).name == file)
+            .find(|artifact| artifact.download().name == file)
             .ok_or_else(missing)?;
         let bytes = project
             .storage
@@ -1031,18 +1050,12 @@ pub async fn download(
     );
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=31536000, immutable"),
+        HeaderValue::from_static(IMMUTABLE_PRIVATE),
     );
-    if let Some(size) = size
-        && let Ok(value) = HeaderValue::from_str(&size.to_string())
-    {
-        headers.insert(header::CONTENT_LENGTH, value);
+    if let Some(size) = size {
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
     }
-    let disposition = format!(
-        "attachment; filename=\"{}\"",
-        file.replace(['"', '\\'], "_")
-    );
-    if let Ok(value) = HeaderValue::from_str(&disposition) {
+    if let Some(value) = attachment(file) {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
     if let Ok(value) = HeaderValue::from_str(&format!("\"{etag}\"")) {
@@ -1051,8 +1064,6 @@ pub async fn download(
     Ok(response)
 }
 
-/// The releases of the project at `path`: the published ones newest first, and the drafts for a
-/// maintainer.
 #[treat::rpc]
 pub async fn project_releases(
     state: &AppState,
@@ -1062,7 +1073,6 @@ pub async fn project_releases(
     list(state, signed_in.0.0.user(), &project_path(&path)?).await
 }
 
-/// The newest published release of the project at `path`, if it has one.
 #[treat::rpc]
 pub async fn latest_release(
     state: &AppState,
@@ -1071,13 +1081,7 @@ pub async fn latest_release(
 ) -> ApiResult<Option<ReleaseView>> {
     let path = project_path(&path)?;
     let row = project_row(state, &path).await?;
-    let newest = release::Entity::find()
-        .filter(release::Column::ProjectId.eq(row.id.clone()))
-        .filter(release::Column::State.eq(ReleaseState::Published))
-        .order_by_desc(release::Column::PublishedAt)
-        .order_by_desc(release::Column::Id)
-        .one(&state.db)
-        .await?;
+    let newest = published(&row).one(&state.db).await?;
     match newest {
         Some(newest) => view(state, signed_in.0.0.user(), &path, &row, newest)
             .await
@@ -1112,14 +1116,7 @@ pub async fn release_builds(
     revision: String,
 ) -> ApiResult<Vec<ReleaseBuild>> {
     let path = project_path(&path)?;
-    let row = project_row(state, &path).await?;
-    if !can_maintain(&state.db, &row.id, signed_in.0.0.user()).await? {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            format!("only maintainers of {path} write its releases"),
-        ));
-    }
+    maintained(state, signed_in.0.0.user(), &path).await?;
     let project = state.registry.get(&path).await?;
     let snapshot = state.registry.snapshot(&path).await?;
     let Ok(commit) = snapshot.resolve(&revision).await else {
@@ -1141,57 +1138,77 @@ pub async fn release_builds(
         .collect())
 }
 
-/// Saves a release of the project at `path`: the draft `draft` (its tag) or a new one, as a draft
-/// or, with `publish`, published.
+/// The release form: a new release or the draft `draft` (its tag), saved as a draft or, with
+/// `publish`, published. The checks repeat [`MAX_TITLE_CHARS`], [`MAX_NOTES_CHARS`], and
+/// [`MAX_PACKAGES`].
+#[treat::schema]
+pub struct ReleaseForm {
+    pub path: String,
+    pub draft: Option<String>,
+    #[check(non_empty, max_length(255))]
+    pub tag: String,
+    pub revision: String,
+    #[check(non_empty, max_chars(200))]
+    pub title: String,
+    #[check(max_chars(50000))]
+    pub notes: String,
+    #[check(max_items(64))]
+    pub packages: Vec<ReleasePackage>,
+    pub publish: bool,
+}
+
+/// Saves the release form, and opens the release once published, else the release list.
 #[treat::rpc(browser)]
 pub async fn save_release(
     state: &AppState,
     signed_in: Extract<SignedIn>,
-    path: String,
-    draft: Option<String>,
-    tag: String,
-    revision: String,
-    title: String,
-    notes: String,
-    packages: Vec<ReleasePackage>,
-    publish: bool,
-) -> ApiResult<ReleaseView> {
+    form: ValidatedForm<ReleaseForm>,
+) -> ActionResult<()> {
     let caller = signed_in.0.0.user();
-    let path = project_path(&path)?;
-    match draft {
-        Some(draft) => {
-            let patch = ReleasePatch {
-                tag: Some(tag),
-                revision: Some(revision),
-                title: Some(title),
-                notes: Some(notes),
-                packages: Some(packages),
-                publish,
-            };
-            update(state, caller, &path, &draft, patch).await
-        }
-        None => {
-            let body = ReleaseBody {
-                tag,
-                revision,
-                title,
-                notes,
-                packages,
-                publish,
-            };
-            create(state, caller, &path, body).await
-        }
+    let form = form.into_inner();
+    let path = project_path(&form.path)?;
+    let row = maintained(state, caller, &path).await?;
+    let draft = match &form.draft {
+        Some(tag) => Some(
+            find(state, &row, tag)
+                .await?
+                .ok_or_else(|| not_found(tag))?,
+        ),
+        None => None,
+    };
+    let fields = Fields {
+        tag: form.tag,
+        revision: form.revision,
+        title: form.title,
+        notes: form.notes,
+        packages: form.packages,
     }
+    .check()?;
+    let saved = save(state, caller, &path, &row, draft, fields, form.publish).await?;
+    let (owner, project) = (path.owner(), path.name());
+    let href = if form.publish {
+        treat::href!(
+            "/[owner]/[project]/releases/[...tag]",
+            owner = owner,
+            project = project,
+            tag = saved.tag.split('/')
+        )
+    } else {
+        treat::href!(
+            "/[owner]/[project]/releases",
+            owner = owner,
+            project = project
+        )
+    }?;
+    Err(treat::redirect_local(href).into())
 }
 
-/// Deletes the draft release `tag` of the project at `path`.
 #[treat::rpc(browser)]
 pub async fn delete_release_draft(
     state: &AppState,
     signed_in: Extract<SignedIn>,
     path: String,
     tag: String,
-) -> ApiResult<bool> {
-    delete(state, signed_in.0.0.user(), &project_path(&path)?, &tag).await?;
-    Ok(true)
+) -> ApiResult<()> {
+    delete(state, signed_in.0.0.user(), &project_path(&path)?, &tag).await
 }

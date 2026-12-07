@@ -29,10 +29,15 @@
 //! | `proposals/{n}/progress` | the caller's [`ProposalReviewProgress`](crate::server::proposals::reviews::ProposalReviewProgress): files viewed and changes reviewed that are still valid |
 //! | `proposals/{n}/timeline` | [`ProposalTimelineItem`](crate::server::proposals::reviews::ProposalTimelineItem)s: comments, reviews, events, and revisions, oldest first |
 //! | `proposals/{n}/evolution` | [`ProposalEvolution`](crate::server::proposals::evolution::ProposalEvolution): each change across the revisions |
-//! | `proposals/{n}/interdiff?from=V&to=V&hide_rebase_only=true` | [`ProposalInterdiff`](crate::server::proposals::evolution::ProposalInterdiff) (`to` defaults to the latest revision, `from` to the one before; `revision_not_found`, 404) |
+//! | `proposals/{n}/interdiff?from=V&to=V&hide_rebase_only=true\|false` | [`ProposalInterdiff`](crate::server::proposals::evolution::ProposalInterdiff) (`to` defaults to the latest revision, `from` to the one before; `revision_not_found`, 404) |
 //! | `releases` | [`ReleaseList`](crate::server::releases::ReleaseList): published releases newest first, and drafts for a maintainer |
 //! | `releases/{tag}` | [`ReleaseView`](crate::server::releases::ReleaseView) (`release_not_found`, 404) |
-//! | `releases/{tag}/{file}` | the bytes of a published release's file (its source archive) |
+//! | `releases/{tag}/{file}` | the bytes of a published release's file: its source archive, or the NAR of a pinned package |
+//! | `nix-cache`, `nix-cache/nix-cache-info` | the `nix-cache-info` of the project's Nix binary cache ([`nix_cache`](crate::server::nix_cache)) |
+//! | `nix-cache/{hash}.narinfo` | the `.narinfo` of a NAR the cache holds (`narinfo_not_found`, 404) |
+//! | `nix-cache/nar/{hash}.nar` | the NAR's bytes (`nar_not_found`, 404) |
+//!
+//! A repeated query parameter takes its first value ([`api::param`]).
 //!
 //! Every request needs a caller ([`ApiCaller`](crate::server::auth::ApiCaller): a browser
 //! session or a bearer token; reads also take an API token as the HTTP Basic password,
@@ -41,8 +46,7 @@
 //!
 //! Writes (`POST`, `PATCH`, `PUT`, `DELETE`) route like the reads. A `POST`, `PATCH`, or `PUT`
 //! body is JSON of at most [`MAX_JSON_BODY`] bytes (`413 too_large`, else `400 bad_json`); an
-//! empty body reads as `null`, which a body of optional fields takes as `{}`. The project must
-//! exist (`404 project_not_found`). The proposal lifecycle
+//! empty body reads as `{}`. The project must exist (`404 project_not_found`). The proposal lifecycle
 //! ([`service`](crate::server::proposals::service)) answers each with a
 //! [`ProposalDetail`](crate::server::proposals::dto::ProposalDetail):
 //!
@@ -95,14 +99,11 @@
 //! `details` when the error has structured data (a merge's gate report or conflicted paths).
 
 use jj_lib::object_id::ObjectId as _;
-use sea_orm::ColumnTrait as _;
-use sea_orm::EntityTrait as _;
-use sea_orm::QueryFilter as _;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use treat::axum::Json;
-use treat::axum::body::Body;
+use treat::axum::body::{Body, Bytes};
 use treat::axum::http::HeaderValue;
 use treat::axum::http::Method;
 use treat::axum::http::StatusCode;
@@ -112,14 +113,14 @@ use treat::axum::response::Response;
 
 use crate::AppState;
 use crate::server::api;
-use crate::server::api::QueryPairs;
+use crate::server::api::{IMMUTABLE_PRIVATE, QueryPairs, attachment, param};
 use crate::server::compare;
-use crate::server::entities::project;
 use crate::server::entities::user;
 use crate::server::enums::ProposalState;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::nix_cache;
+use crate::server::projects;
 use crate::server::proposals::evolution;
 use crate::server::proposals::merge;
 use crate::server::proposals::merge::MergeRequest;
@@ -135,7 +136,6 @@ use crate::server::releases;
 use crate::server::releases::{ReleaseBody, ReleasePatch};
 use crate::server::repo::files;
 
-/// Largest JSON body of a REST write.
 pub const MAX_JSON_BODY: u64 = 1 << 20;
 
 /// The JSON body of every REST error; `details` only when the error has them.
@@ -147,7 +147,6 @@ struct ErrorBody<'a> {
     details: Option<&'a serde_json::Value>,
 }
 
-/// The response of a REST error.
 pub fn error_response(err: ApiError) -> Response {
     if err.status.is_server_error() {
         tracing::error!(code = err.code, "{}", err.message);
@@ -195,8 +194,9 @@ async fn resource(
 ) -> ApiResult<Response> {
     let (path, resource) = split_resource(segments);
     let path = reads::project_path(&path.join("/"))?;
-    match resource {
-        [name] if name == "proposals" => {
+    let parts: Vec<&str> = resource.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        ["proposals"] => {
             let filter = ProposalFilter {
                 state: param(query, "state").map(proposal_state).transpose()?,
                 author: param(query, "author").map(|author| match author {
@@ -204,77 +204,74 @@ async fn resource(
                     author => author.to_owned(),
                 }),
                 source_ref: param(query, "source_ref").map(str::to_owned),
-                search: None,
                 sort: ProposalSort::Recent,
-                ready_only: false,
                 offset: number(query, "offset")?.map_or(0, |offset| offset as u64),
                 limit: number(query, "limit")?.map(|limit| limit as u64),
+                ..ProposalFilter::default()
             };
             Ok(json(&service::list(state, caller, &path, filter).await?))
         }
-        [name, n] if name == "proposals" => {
+        ["proposals", n] => {
             let number = proposal_number(n)?;
             Ok(json(&service::detail(state, caller, &path, number).await?))
         }
-        [name, n, sub] if name == "proposals" && sub == "threads" => {
+        ["proposals", n, "threads"] => {
             let revision = number(query, "revision")?.map(|version| version as i64);
             let number = proposal_number(n)?;
             Ok(json(
                 &threads::list(state, caller, &path, number, revision).await?,
             ))
         }
-        [name, n, sub] if name == "proposals" && sub == "reviews" => {
+        ["proposals", n, "reviews"] => {
             let number = proposal_number(n)?;
             Ok(json(&reviews::list(state, &path, number).await?))
         }
-        [name, n, sub] if name == "proposals" && sub == "progress" => {
+        ["proposals", n, "progress"] => {
             let number = proposal_number(n)?;
             Ok(json(
                 &reviews::progress(state, caller, &path, number).await?,
             ))
         }
-        [name, n, sub] if name == "proposals" && sub == "timeline" => {
+        ["proposals", n, "timeline"] => {
             let number = proposal_number(n)?;
             Ok(json(&reviews::timeline(state, &path, number).await?))
         }
-        [name, n, sub] if name == "proposals" && sub == "evolution" => {
+        ["proposals", n, "evolution"] => {
             let number = proposal_number(n)?;
             Ok(json(
                 &evolution::evolution(state, caller, &path, number).await?,
             ))
         }
-        [name, n, sub] if name == "proposals" && sub == "interdiff" => {
+        ["proposals", n, "interdiff"] => {
             let number = proposal_number(n)?;
             let version = |name| -> ApiResult<Option<i32>> {
                 Ok(self::number(query, name)?.map(|v| i32::try_from(v).unwrap_or(i32::MAX)))
             };
-            let hide = param(query, "hide_rebase_only").is_some_and(|value| value == "true");
+            let hide = flag(query, "hide_rebase_only")?;
             let (from, to) = (version("from")?, version("to")?);
             let interdiff = evolution::interdiff(state, &path, number, from, to, hide).await?;
             Ok(json(&interdiff))
         }
-        [name] if name == "releases" => Ok(json(&releases::list(state, caller, &path).await?)),
-        [name] if name == "nix-cache" => Ok(plain(nix_cache::info(state, path.as_str()).await?)),
-        [name, file] if name == "nix-cache" => {
+        ["releases"] => Ok(json(&releases::list(state, caller, &path).await?)),
+        ["nix-cache"] | ["nix-cache", "nix-cache-info"] => {
+            Ok(plain(nix_cache::info(state, path.as_str()).await?))
+        }
+        ["nix-cache", file] => {
             let hash = file.strip_suffix(".narinfo").ok_or_else(|| {
                 ApiError::not_found("narinfo_not_found", "no such NAR in this cache")
             })?;
             Ok(plain(nix_cache::narinfo(state, path.as_str(), hash).await?))
         }
-        [name, dir, file] if name == "nix-cache" && dir == "nar" => {
+        ["nix-cache", "nar", file] => {
             let hash = file
                 .strip_suffix(".nar")
                 .ok_or_else(|| ApiError::not_found("nar_not_found", "no such NAR in this cache"))?;
             Ok(nix_cache::nar_response(state, path.as_str(), hash).await?)
         }
-        [name, tag] if name == "releases" => {
-            Ok(json(&releases::detail(state, caller, &path, tag).await?))
-        }
-        [name, tag, file] if name == "releases" => {
-            releases::download(state, &path, tag, file).await
-        }
-        [name] if name == "refs" => Ok(json(&reads::refs(state, &path).await?)),
-        [name] if name == "log" => {
+        ["releases", tag] => Ok(json(&releases::detail(state, caller, &path, tag).await?)),
+        ["releases", tag, file] => releases::download(state, &path, tag, file).await,
+        ["refs"] => Ok(json(&reads::refs(state, &path).await?)),
+        ["log"] => {
             let revset = param(query, "revset");
             let offset = number(query, "offset")?.unwrap_or(0);
             let limit = number(query, "limit")?;
@@ -282,36 +279,34 @@ async fn resource(
                 &reads::log(state, &path, revset, offset, limit).await?,
             ))
         }
-        [name, rev @ ..] if name == "revisions" && !rev.is_empty() => {
+        ["revisions", rev @ ..] if !rev.is_empty() => {
             Ok(json(&reads::resolve(state, &path, &rev.join("/")).await?))
         }
-        [name, id] if name == "commits" => Ok(json(&reads::commit(state, &path, id).await?)),
-        [name, rev @ ..] if name == "diff" && !rev.is_empty() => {
+        ["commits", id] => Ok(json(&reads::commit(state, &path, id).await?)),
+        ["diff", rev @ ..] if !rev.is_empty() => {
             Ok(json(&reads::diff(state, &path, &rev.join("/")).await?))
         }
-        [name, rev] if name == "conflicts" => Ok(json(&reads::conflicts(state, &path, rev).await?)),
-        [name, rev, file @ ..] if name == "conflicts" => {
+        ["conflicts", rev] => Ok(json(&reads::conflicts(state, &path, rev).await?)),
+        ["conflicts", rev, file @ ..] => {
             let detail = reads::conflict(state, &path, rev, &file.join("/")).await?;
             Ok(json(&detail))
         }
-        [name, from, to] if name == "compare" => {
-            Ok(json(&reads::compare(state, &path, from, to).await?))
-        }
-        [name, from, to, tail] if name == "compare" && tail == "changes" => {
+        ["compare", from, to] => Ok(json(&reads::compare(state, &path, from, to).await?)),
+        ["compare", from, to, "changes"] => {
             Ok(json(&compare::changes(state, &path, from, to).await?))
         }
-        [name, rev] if name == "flake" => match reads::flake(state, &path, Some(rev)).await? {
+        ["flake", rev] => match reads::flake(state, &path, Some(*rev)).await? {
             Some(view) => Ok(json(&view)),
             None => Err(ApiError::not_found(
                 "no_flake",
                 format!("{rev} has neither flake.nix nor flake.lock"),
             )),
         },
-        [name, rev, file @ ..] if name == "files" => {
+        ["files", rev, file @ ..] => {
             let view = reads::browse(state, &path, Some(rev), &file.join("/")).await?;
             Ok(json(&view))
         }
-        [name, rev, file @ ..] if name == "raw" && !file.is_empty() => {
+        ["raw", rev, file @ ..] if !file.is_empty() => {
             let file_path = file.join("/");
             let raw = reads::raw(state, &path, rev, &file_path).await?;
             Ok(raw_response(rev, &file_path, raw))
@@ -320,7 +315,8 @@ async fn resource(
     }
 }
 
-/// `POST /api/v1/projects/{segments…}?{query}` by `caller`, with a JSON body.
+/// The REST writes (`POST`, `PATCH`, `PUT`, `DELETE`) by `caller`, which the method files of
+/// `src/routes/api/v1/projects/[...rest]` call; only a `POST` takes query parameters.
 pub async fn project_post(
     state: &AppState,
     caller: &user::Model,
@@ -333,7 +329,6 @@ pub async fn project_post(
         .unwrap_or_else(error_response)
 }
 
-/// `PATCH /api/v1/projects/{segments…}` by `caller`, with a JSON body.
 pub async fn project_patch(
     state: &AppState,
     caller: &user::Model,
@@ -352,7 +347,6 @@ pub async fn project_patch(
     .unwrap_or_else(error_response)
 }
 
-/// `PUT /api/v1/projects/{segments…}` by `caller`, with a JSON body.
 pub async fn project_put(
     state: &AppState,
     caller: &user::Model,
@@ -371,7 +365,6 @@ pub async fn project_put(
     .unwrap_or_else(error_response)
 }
 
-/// `DELETE /api/v1/projects/{segments…}` by `caller`.
 pub async fn project_delete(
     state: &AppState,
     caller: &user::Model,
@@ -390,8 +383,8 @@ pub async fn project_delete(
 }
 
 /// A write by `caller` to the project resource that `segments` name. It checks the project path,
-/// reads the JSON body (none for `DELETE`), and finds the project before it dispatches on the
-/// resource.
+/// reads the body (none for `DELETE`), and finds the project before it dispatches on the
+/// resource, which decodes the body.
 async fn write(
     state: &AppState,
     caller: &user::Model,
@@ -402,18 +395,19 @@ async fn write(
 ) -> ApiResult<Response> {
     let (path, resource) = split_resource(segments);
     let path = reads::project_path(&path.join("/"))?;
-    let value = match body {
-        Some(body) => read_json(body).await?,
-        None => serde_json::Value::Null,
+    let body = match body {
+        Some(body) => api::read_body(body, MAX_JSON_BODY).await?,
+        None => Bytes::new(),
     };
-    let project = project::Entity::find()
-        .filter(project::Column::Path.eq(path.as_str()))
-        .one(&state.db)
-        .await
-        .map_err(ApiError::internal)?
-        .ok_or_else(|| {
-            ApiError::not_found("project_not_found", format!("project {path} not found"))
+    // Malformed JSON is `bad_json` whatever the resource; each resource decodes its own type.
+    if !body.is_empty() {
+        serde_json::from_slice::<serde::de::IgnoredAny>(&body).map_err(|err| {
+            ApiError::bad_request("bad_json", format!("invalid JSON body: {err}"))
         })?;
+    }
+    let project = projects::find_by_path(&state.db, path.as_str())
+        .await?
+        .ok_or_else(|| ApiError::project_not_found(&path))?;
     tracing::info!(
         user = %caller.id,
         project = %project.id,
@@ -421,106 +415,96 @@ async fn write(
         resource = resource.join("/"),
         "REST write"
     );
-    match (&method, resource) {
-        (&Method::POST, [name]) if name == "releases" => {
-            let body: ReleaseBody = from_json(value)?;
+    let parts: Vec<&str> = resource.iter().map(String::as_str).collect();
+    match (&method, parts.as_slice()) {
+        (&Method::POST, ["releases"]) => {
+            let body: ReleaseBody = from_json(&body)?;
             let view = releases::create(state, caller, &path, body).await?;
             Ok((StatusCode::CREATED, Json(view)).into_response())
         }
-        (&Method::PATCH, [name, tag]) if name == "releases" => {
-            let patch: ReleasePatch = from_json(value)?;
+        (&Method::PATCH, ["releases", tag]) => {
+            let patch: ReleasePatch = from_json(&body)?;
             Ok(json(
                 &releases::update(state, caller, &path, tag, patch).await?,
             ))
         }
-        (&Method::DELETE, [name, tag]) if name == "releases" => {
+        (&Method::DELETE, ["releases", tag]) => {
             releases::delete(state, caller, &path, tag).await?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
-        (&Method::POST, [name]) if name == "proposals" => {
-            let input: CreateProposal = from_json(value)?;
+        (&Method::POST, ["proposals"]) => {
+            let input: CreateProposal = from_json(&body)?;
             let detail = service::create(state, caller, &path, input).await?;
             Ok((StatusCode::CREATED, Json(detail)).into_response())
         }
-        (&Method::PATCH, [name, n]) if name == "proposals" => {
-            let patch: ProposalPatch = from_json(value)?;
+        (&Method::PATCH, ["proposals", n]) => {
+            let patch: ProposalPatch = from_json(&body)?;
             let number = proposal_number(n)?;
             Ok(json(
                 &service::update(state, caller, &path, number, patch).await?,
             ))
         }
-        (&Method::PUT, [name, n, cuts, change]) if name == "proposals" && cuts == "cuts" => {
-            let body: CutBody = from_json(value)?;
+        (&Method::PUT, ["proposals", n, "cuts", change]) => {
+            let body: CutBody = from_json(&body)?;
             let number = proposal_number(n)?;
             let replaces = body.replaces.as_deref();
             let detail = service::set_cut(state, caller, &path, number, change, replaces).await?;
             Ok(json(&detail))
         }
-        (&Method::DELETE, [name, n, cuts, change]) if name == "proposals" && cuts == "cuts" => {
+        (&Method::DELETE, ["proposals", n, "cuts", change]) => {
             let number = proposal_number(n)?;
             Ok(json(
                 &service::remove_cut(state, caller, &path, number, change).await?,
             ))
         }
-        (&Method::POST, [name, n, action]) if name == "proposals" && action == "merge" => {
-            let request: MergeRequest = from_json(value)?;
+        (&Method::POST, ["proposals", n, "merge"]) => {
+            let request: MergeRequest = from_json(&body)?;
             let number = proposal_number(n)?;
             let dry_run = flag(query, "dry_run")?;
             let result = merge::merge(state, caller, &path, number, request, dry_run).await?;
             Ok(json(&result))
         }
-        (&Method::POST, [name, n, sub]) if name == "proposals" && sub == "threads" => {
-            let input: threads::NewThread = from_json(value)?;
+        (&Method::POST, ["proposals", n, "threads"]) => {
+            let input: threads::NewThread = from_json(&body)?;
             let number = proposal_number(n)?;
             let thread = threads::create(state, caller, &path, number, input).await?;
             Ok((StatusCode::CREATED, Json(thread)).into_response())
         }
-        (&Method::POST, [name, n, sub, thread, comments])
-            if name == "proposals" && sub == "threads" && comments == "comments" =>
-        {
-            let input: threads::NewComment = from_json(value)?;
+        (&Method::POST, ["proposals", n, "threads", thread, "comments"]) => {
+            let input: threads::NewComment = from_json(&body)?;
             let number = proposal_number(n)?;
             let comment = threads::reply(state, caller, &path, number, thread, input).await?;
             Ok((StatusCode::CREATED, Json(comment)).into_response())
         }
-        (&Method::PATCH, [name, n, sub, thread, comments, comment])
-            if name == "proposals" && sub == "threads" && comments == "comments" =>
-        {
-            let input: threads::CommentEdit = from_json(value)?;
+        (&Method::PATCH, ["proposals", n, "threads", thread, "comments", comment]) => {
+            let input: threads::CommentEdit = from_json(&body)?;
             let number = proposal_number(n)?;
             Ok(json(
                 &threads::edit_comment(state, caller, &path, number, thread, comment, input)
                     .await?,
             ))
         }
-        (&Method::DELETE, [name, n, sub, thread, comments, comment])
-            if name == "proposals" && sub == "threads" && comments == "comments" =>
-        {
+        (&Method::DELETE, ["proposals", n, "threads", thread, "comments", comment]) => {
             let number = proposal_number(n)?;
             Ok(json(
                 &threads::delete_comment(state, caller, &path, number, thread, comment).await?,
             ))
         }
-        (&Method::PUT | &Method::DELETE, [name, n, sub, thread, resolved])
-            if name == "proposals" && sub == "threads" && resolved == "resolved" =>
-        {
+        (&Method::PUT | &Method::DELETE, ["proposals", n, "threads", thread, "resolved"]) => {
             let number = proposal_number(n)?;
             let resolved = method == Method::PUT;
             Ok(json(
                 &threads::set_resolved(state, caller, &path, number, thread, resolved).await?,
             ))
         }
-        (&Method::POST, [name, n, sub]) if name == "proposals" && sub == "reviews" => {
-            let input: SubmitReview = from_json(value)?;
+        (&Method::POST, ["proposals", n, "reviews"]) => {
+            let input: SubmitReview = from_json(&body)?;
             let number = proposal_number(n)?;
             let review = reviews::submit(state, caller, &path, number, input).await?;
             Ok((StatusCode::CREATED, Json(review)).into_response())
         }
-        (&Method::PUT | &Method::DELETE, [name, n, files, viewed, file @ ..])
-            if name == "proposals"
-                && files == "files"
-                && viewed == "viewed"
-                && !file.is_empty() =>
+        (&Method::PUT | &Method::DELETE, ["proposals", n, "files", "viewed", file @ ..])
+            if !file.is_empty() =>
         {
             let number = proposal_number(n)?;
             let mark = method == Method::PUT;
@@ -529,9 +513,7 @@ async fn write(
                 reviews::set_file_viewed(state, caller, &path, number, &file, mark).await?;
             Ok(json(&progress))
         }
-        (&Method::PUT | &Method::DELETE, [name, n, changes, change, reviewed])
-            if name == "proposals" && changes == "changes" && reviewed == "reviewed" =>
-        {
+        (&Method::PUT | &Method::DELETE, ["proposals", n, "changes", change, "reviewed"]) => {
             let number = proposal_number(n)?;
             let mark = method == Method::PUT;
             let progress =
@@ -562,14 +544,10 @@ fn flag(query: &QueryPairs, name: &str) -> ApiResult<bool> {
     }
 }
 
-/// Decodes a JSON body; `null` (an empty body) reads as `{}`.
-fn from_json<T: DeserializeOwned>(value: serde_json::Value) -> ApiResult<T> {
-    let value = if value.is_null() {
-        serde_json::Value::Object(serde_json::Map::new())
-    } else {
-        value
-    };
-    serde_json::from_value(value)
+/// Decodes a JSON body; an empty body reads as `{}`.
+fn from_json<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
+    let body = if body.is_empty() { b"{}" } else { body };
+    serde_json::from_slice(body)
         .map_err(|err| ApiError::bad_request("bad_json", format!("invalid request body: {err}")))
 }
 
@@ -581,7 +559,6 @@ fn proposal_number(text: &str) -> ApiResult<i32> {
         .ok_or_else(|| ApiError::not_found("proposal_not_found", format!("no proposal #{text}")))
 }
 
-/// A proposal state in a query.
 fn proposal_state(text: &str) -> ApiResult<ProposalState> {
     text.parse().map_err(|_| {
         ApiError::bad_request(
@@ -591,17 +568,7 @@ fn proposal_state(text: &str) -> ApiResult<ProposalState> {
     })
 }
 
-/// Reads a JSON body of at most [`MAX_JSON_BODY`] bytes; an empty body is `null`.
-async fn read_json(body: Body) -> ApiResult<serde_json::Value> {
-    let bytes = api::read_body(body, MAX_JSON_BODY).await?;
-    if bytes.is_empty() {
-        return Ok(serde_json::Value::Null);
-    }
-    serde_json::from_slice(&bytes)
-        .map_err(|err| ApiError::bad_request("bad_json", format!("invalid JSON body: {err}")))
-}
-
-/// Splits the path segments into the project path (the first two) and the resource.
+/// The project path (the first two segments) and the resource.
 fn split_resource(segments: &[String]) -> (&[String], &[String]) {
     segments.split_at(segments.len().min(2))
 }
@@ -641,19 +608,15 @@ fn raw_response(rev: &str, file_path: &str, raw: reads::RawFile) -> Response {
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(if immutable {
-            "private, max-age=31536000, immutable"
+            IMMUTABLE_PRIVATE
         } else {
             "private, no-cache"
         }),
     );
-    if content_type == "application/octet-stream" {
-        let disposition = format!(
-            "attachment; filename=\"{}\"",
-            name.replace(['"', '\\'], "_")
-        );
-        if let Ok(value) = HeaderValue::from_str(&disposition) {
-            headers.insert(header::CONTENT_DISPOSITION, value);
-        }
+    if content_type == "application/octet-stream"
+        && let Some(value) = attachment(name)
+    {
+        headers.insert(header::CONTENT_DISPOSITION, value);
     }
     response
 }
@@ -674,15 +637,6 @@ fn raw_content_type(name: &str, bytes: &[u8]) -> &'static str {
         _ if files::text(bytes).is_some() => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
-}
-
-/// The last value of the query parameter `name`.
-fn param<'a>(query: &'a QueryPairs, name: &str) -> Option<&'a str> {
-    query
-        .iter()
-        .rev()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value.as_str())
 }
 
 /// The query parameter `name` as a non-negative number.
