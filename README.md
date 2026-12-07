@@ -2,6 +2,8 @@
 
 Shelter is a self-hosted code forge (similar in spirit to GitHub or GitLab) built around [Jujutsu (`jj`)](https://jj-vcs.dev) instead of Git.
 
+A live instance is running at https://shelter.webscale.now/.
+
 Unlike Git forges that only accept `jj` through Git compatibility, Shelter speaks its own Jujutsu-native sync protocol. It tracks change IDs across rewrites, stores conflicted commits and bookmarks as ordinary data, and applies fetches with `jj` semantics. For CI, package managers, and plain `git` users, every project is still available over read-only Git Smart HTTP.
 
 ## Key terms and why we chose this stack
