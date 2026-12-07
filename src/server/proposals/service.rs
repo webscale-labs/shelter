@@ -874,15 +874,7 @@ async fn insert(
             {
                 group_row(&proposal_id, boundary, now).insert(&txn).await?;
             }
-            for issue_id in &rows.issues {
-                proposal_issue::ActiveModel {
-                    proposal_id: Set(proposal_id.clone()),
-                    issue_id: Set(issue_id.clone()),
-                    created_at: Set(now),
-                }
-                .insert(&txn)
-                .await?;
-            }
+            rows::link_issues(&txn, &proposal_id, &rows.issues, now).await?;
             txn.commit().await?;
             Ok((proposal, number))
         }

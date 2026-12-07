@@ -2,10 +2,11 @@
 
 import * as React from "react";
 import { navigate } from "@treatjs/client";
-import { FormErrors, type ListItem, useField, useFieldArray, useForm } from "@treatjs/react";
+import { FormErrors, useField, useFieldArray, useForm } from "@treatjs/react";
 import { createProposal } from "$/proposals/rpc";
 import type { ProposalPreview } from "$/proposals/web_index";
 import { FieldIssues } from "@/components/field-issues";
+import { HiddenFields } from "@/components/hidden-fields";
 import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -47,8 +48,6 @@ export function NewProposalForm({ path, bookmark, target, targets, preview, prev
       closes: [],
     },
   });
-  const pathField = useField(form.fields.path);
-  const bookmarkField = useField(form.fields.bookmark);
   const toBookmark = useField(form.fields.toBookmark);
   const title = useField(form.fields.title);
   const body = useField(form.fields.body);
@@ -101,11 +100,10 @@ export function NewProposalForm({ path, bookmark, target, targets, preview, prev
   return (
     <form {...form.props} className="flex min-w-0 flex-col">
       {form.hidden}
-      <input {...pathField.input({ type: "hidden" })} />
-      <input {...bookmarkField.input({ type: "hidden" })} />
-      <input {...toBookmark.input({ type: "hidden" })} />
-      <input {...draft.checkbox()} hidden />
-      {cutList.items.map((item) => <HiddenCut key={item.key} item={item} />)}
+      <HiddenFields
+        fields={[form.fields.path, form.fields.bookmark, form.fields.toBookmark, ...cutList.items.map((item) => item.fields)]}
+        checks={[form.fields.draft]}
+      />
       <Card size="sm" className="gap-4 p-[18px]">
         <div className="flex flex-wrap items-baseline gap-2.5 text-caption">
           <div className="flex min-w-0 flex-wrap items-baseline gap-2">
@@ -200,9 +198,4 @@ export function NewProposalForm({ path, bookmark, target, targets, preview, prev
       </Card>
     </form>
   );
-}
-
-function HiddenCut({ item }: { item: ListItem<string> }) {
-  const field = useField(item.fields);
-  return <input {...field.input({ type: "hidden" })} />;
 }

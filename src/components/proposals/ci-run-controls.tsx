@@ -10,16 +10,8 @@ import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { withSearch } from "@/lib/project-route";
+import { SANDBOX_STATUS } from "@/lib/sandbox-status";
 
-const statusLabels = {
-  queued: "Queued",
-  running: "Running",
-  passed: "Passed",
-  failed: "Failed",
-  timed_out: "Timed out",
-  error: "Error",
-} as const;
-const statusTones = { queued: "neutral", running: "warning", passed: "success", failed: "danger", timed_out: "danger", error: "danger" } as const;
 const caption = "text-caption text-muted-foreground";
 
 function elapsed(value: number | null) {
@@ -65,7 +57,7 @@ export function CiRunControls({ path, number, commit, group, scope, enabled, can
     <Card className="min-w-0 p-4">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="font-semibold">Sandbox check</h2>
-        {run && <Badge size="sm" tone={statusTones[run.status]}>{running && <BadgeDot pulse />}{statusLabels[run.status]}</Badge>}
+        {run && <Badge size="sm" tone={SANDBOX_STATUS[run.status].tone}>{running && <BadgeDot pulse />}{SANDBOX_STATUS[run.status].label}</Badge>}
         {scope && <span className={caption}>{scope}</span>}
         {run && duration && !running && <span className={caption}>· {duration}</span>}
         {enabled && <Button type="button" size="sm" variant="ghost" className="ms-auto" onClick={() => { refresh().catch(() => window.location.reload()); }}>Refresh</Button>}

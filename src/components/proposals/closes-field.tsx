@@ -3,8 +3,9 @@
 import * as React from "react";
 import XIcon from "@hugeicons/core-free-icons/Cancel01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { type ListItem, type ListView, useField } from "@treatjs/react";
+import type { ListView } from "@treatjs/react";
 import { FieldIssues } from "@/components/field-issues";
+import { HiddenFields } from "@/components/hidden-fields";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -40,7 +41,7 @@ export function ClosesField({ list, initial = [] }: { list: ListView<number, num
 
   return (
     <div className="flex flex-col gap-1.5">
-      {list.items.map((item) => <HiddenIssue key={item.key} item={item} />)}
+      <HiddenFields fields={list.items.map((item) => item.fields)} />
       <Label htmlFor={inputId}>Closes</Label>
       <div className="flex flex-wrap items-center gap-1.5">
         {closes.map((number) => (
@@ -71,9 +72,4 @@ export function ClosesField({ list, initial = [] }: { list: ListView<number, num
       <p className="text-caption text-muted-foreground">The issues close when the proposal's final group merges.</p>
     </div>
   );
-}
-
-function HiddenIssue({ item }: { item: ListItem<number, number> }) {
-  const field = useField(item.fields);
-  return <input {...field.input({ type: "hidden" })} />;
 }

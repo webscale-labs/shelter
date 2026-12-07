@@ -7,29 +7,11 @@ import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { plural } from "@/lib/format";
+import { SANDBOX_STATUS } from "@/lib/sandbox-status";
 
 /** How often a queued or running evaluation is asked for its result again. */
 const POLL_INTERVAL_MS = 3_000;
-
-const statusLabels = {
-  disabled: "Not enabled",
-  queued: "Queued",
-  running: "Running",
-  passed: "Passed",
-  failed: "Failed",
-  timed_out: "Timed out",
-  error: "Error",
-} as const;
-
-const statusTones = {
-  disabled: "neutral",
-  queued: "warning",
-  running: "warning",
-  passed: "success",
-  failed: "danger",
-  timed_out: "danger",
-  error: "danger",
-} as const;
 
 const changeTones = { added: "success", modified: "warning", removed: "danger" } as const;
 
@@ -114,9 +96,7 @@ function Count({ row, system }: { row: Row; system: string }) {
 
 /** How many checks the manifest lists across every system. */
 function checkCount(row: Row): number {
-  let count = 0;
-  for (const outputs of row.bySystem.values()) count += outputs.length;
-  return count;
+  return [...row.bySystem.values()].reduce((count, outputs) => count + outputs.length, 0);
 }
 
 /**
@@ -183,9 +163,9 @@ export function FlakeOutputs({
       <div className="flex min-w-0 flex-wrap items-center gap-2 px-3.5 py-2.5">
         <h2 className="text-label font-bold text-foreground">Outputs</h2>
         {status && (
-          <Badge tone={statusTones[status]} size="sm">
+          <Badge tone={SANDBOX_STATUS[status].tone} size="sm">
             {pending && <BadgeDot pulse />}
-            {statusLabels[status]}
+            {SANDBOX_STATUS[status].label}
           </Badge>
         )}
         <span className={caption}>offline · x86_64-linux built</span>
@@ -247,15 +227,14 @@ export function FlakeOutputs({
                       )}
                       {row.counted && (
                         <span className="font-sans font-normal text-caption text-muted-foreground">
-                          {checkCount(row)} checks
+                          {checkCount(row)} {plural(checkCount(row), "check")}
                         </span>
                       )}
                     </span>
                     {/* A phone has no system columns; each cell names its system instead. */}
                     <span className="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 font-mono text-caption text-muted-foreground sm:hidden">
                       {systems.map((system) => {
-                        const outputs = row.bySystem.get(system);
-                        if (!outputs) return null;
+                        if (!row.bySystem.has(system)) return null;
                         return (
                           <span key={system}>
                             <span className="text-success">✓</span> {system}
@@ -282,7 +261,7 @@ export function FlakeOutputs({
           </Table>
         )}
 
-        {evaluation?.changes !== null && evaluation?.changes !== undefined && (
+        {evaluation && evaluation.changes !== null && (
           <details className="text-caption">
             <summary className="cursor-pointer text-muted-foreground">
               Changed outputs{evaluation.changes.length > 0 ? ` (${evaluation.changes.length})` : ""}

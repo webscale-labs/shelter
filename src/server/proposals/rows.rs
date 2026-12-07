@@ -221,41 +221,43 @@ pub fn source_kind(proposal: &proposal::Model) -> pb::RefKind {
     ref_kind(proposal.source_kind)
 }
 
-/// Replaces the issues proposal `proposal_id` closes with `issues`: links to issues it no longer
-/// closes are removed and missing ones are inserted, in the caller's transaction.
-pub async fn set_linked_issues<C: ConnectionTrait>(
+/// Links proposal `proposal_id` to `issues`, keeping the links it already has.
+pub async fn link_issues<C: ConnectionTrait>(
     db: &C,
     proposal_id: &ProposalId,
     issues: &[IssueId],
-    now: chrono::DateTime<Utc>,
+    now: DateTime<Utc>,
 ) -> Result<(), DbErr> {
-    let wanted: std::collections::BTreeSet<&IssueId> = issues.iter().collect();
-    let current = proposal_issue::Entity::find()
-        .filter(proposal_issue::Column::ProposalId.eq(proposal_id.clone()))
-        .all(db)
-        .await?;
-    for link in &current {
-        if !wanted.contains(&link.issue_id) {
-            proposal_issue::Entity::delete_by_id((proposal_id.clone(), link.issue_id.clone()))
-                .exec(db)
-                .await?;
-        }
+    if issues.is_empty() {
+        return Ok(());
     }
-    let existing: std::collections::BTreeSet<&IssueId> =
-        current.iter().map(|link| &link.issue_id).collect();
-    for issue_id in issues {
-        if existing.contains(issue_id) {
-            continue;
-        }
+    proposal_issue::Entity::insert_many(issues.iter().map(|issue_id| {
         proposal_issue::ActiveModel {
             proposal_id: Set(proposal_id.clone()),
             issue_id: Set(issue_id.clone()),
             created_at: Set(now),
         }
-        .insert(db)
-        .await?;
-    }
+    }))
+    .on_conflict_do_nothing()
+    .exec(db)
+    .await?;
     Ok(())
+}
+
+/// Replaces the issues proposal `proposal_id` closes with `issues`; a link it keeps keeps its
+/// `created_at`.
+pub async fn set_linked_issues<C: ConnectionTrait>(
+    db: &C,
+    proposal_id: &ProposalId,
+    issues: &[IssueId],
+    now: DateTime<Utc>,
+) -> Result<(), DbErr> {
+    proposal_issue::Entity::delete_many()
+        .filter(proposal_issue::Column::ProposalId.eq(proposal_id.clone()))
+        .filter(proposal_issue::Column::IssueId.is_not_in(issues.iter().cloned()))
+        .exec(db)
+        .await?;
+    link_issues(db, proposal_id, issues, now).await
 }
 
 /// Appends an event to a proposal's activity timeline.

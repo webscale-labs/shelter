@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { type FlakeInput, flakeInputs, refLabel } from "@/lib/flake";
+import { shortId } from "@/lib/format";
 import { codeHref } from "@/lib/project-route";
 
 /**
@@ -53,7 +54,7 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
             <span className="font-mono">{trunkLabel(view.rev)}</span>
             <span className="font-mono">{view.commit.changeId.slice(0, Math.max(7, view.commit.changePrefixLen))}</span>
             <span>·</span>
-            <span className="font-mono">{view.commit.commitId.slice(0, 7)}</span>
+            <span className="font-mono">{shortId(view.commit.commitId)}</span>
             <span>·</span>
             <Time value={view.commit.committer.timestamp} prefix="last changed" />
             {lockedAt !== null && (
@@ -145,8 +146,7 @@ function latestInputDate(lock: FlakeLock | null): Date | null {
     const value = node.locked?.lastModified ?? null;
     if (value !== null && (latest === null || value > latest)) latest = value;
   }
-  const date = latest === null ? null : modifiedDate(latest);
-  return date;
+  return latest === null ? null : modifiedDate(latest);
 }
 
 /** The flake's inputs as the sidebar lists them: where each comes from and when it was locked. */

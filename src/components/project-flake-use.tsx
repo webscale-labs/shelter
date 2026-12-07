@@ -4,6 +4,7 @@ import { useOrigin } from "@/components/shell/clone";
 import { Card } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { shortId } from "@/lib/format";
 import { projectCacheHref, projectHref } from "@/lib/project-route";
 
 /** The flake URL of the project at `path`, pinned to `commit`: `git+https://host/owner/name.git?rev=…`. */
@@ -42,7 +43,7 @@ export function UseFlake({ path, commit }: { path: string; commit: string }) {
         </TabsContent>
       </Tabs>
       <p className="text-caption text-muted-foreground">
-        The URL pins commit <span className="font-mono">{commit.slice(0, 8)}</span>, so flake.lock
+        The URL pins commit <span className="font-mono">{shortId(commit)}</span>, so flake.lock
         records the exact revision.
         {host !== null && (
           <>
