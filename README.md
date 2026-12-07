@@ -29,6 +29,22 @@ npm run dev -- --address 127.0.0.1:3100
 
 Do not run `npm install` or `bun install` before setup on a new computer: the manifest references local tarballs that setup creates. Setup needs network access for Nix, Cargo, and non-Treat npm dependencies. The first embedded Bun build needs substantial disk space and can take a long time.
 
+## Flake
+
+The checkout is a flake. Its dev shell is Treat's shell with the Treat revision of `flake.lock`
+(the same commit the setup links), so `nix develop` gives you `rustc`, the pinned Bun, and the
+test servers without exporting variables by hand:
+
+```sh
+nix develop         # enter the dev shell, then npm run dev, cargo test, ...
+nix build .#ci-guest.vmm .#ci-guest.image   # the sandboxed CI runner (agent-docs/proposals.md)
+nix flake update treat                      # update the pinned Treat revision
+```
+
+`nix flake update treat` changes the revision only in `flake.lock`; the setup still links the
+local checkout, and the exact `=version` pins of `Cargo.toml` stay its source of truth. The
+Sandboxed CI guest follows the Playpen revision pinned in `Cargo.toml`.
+
 ## What setup owns
 
 - Enters the selected checkout's pinned `nix develop` environment automatically. The other npm commands use that same environment; no manually exported variables or global `treat` installation are needed.

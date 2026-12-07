@@ -49,6 +49,7 @@
     "vite": "8.1.3",
     "@treatjs/client": "file:.treat-local/packages/treatjs-client-0.1.0-972c411428a53df27b0a8251645c7ab28b2d87863fde13c8a75683ad06368c5b.tgz",
     "@treatjs/react": "file:.treat-local/packages/treatjs-react-0.1.0-70905883d2ca8e6e6318a04092c3b70c9d1e1f8c227cd71d4523e39c779aa917.tgz",
+    "@treatjs/stream": "file:.treat-local/packages/treatjs-stream-0.1.0-9c0463655045f848e9033bd416e878043144689a7d07995d723cca7121e42592.tgz",
     "@treatjs/fonts": "file:.treat-local/packages/treatjs-fonts-0.1.0-a625e1e4c0fad68b773baff9f6e31599d2fcc9647b839864ef203ae72a19991f.tgz"
   },
   "devDependencies": {
@@ -69,6 +70,7 @@
     "@treatjs/vite": "file:.treat-local/packages/treatjs-vite-0.1.0-02f98c280fa69c47ff54eb1d9c81dd165dfec4d8e80227d4540058a3cf1b2a52.tgz",
     "@treatjs/client": "file:.treat-local/packages/treatjs-client-0.1.0-972c411428a53df27b0a8251645c7ab28b2d87863fde13c8a75683ad06368c5b.tgz",
     "@treatjs/react": "file:.treat-local/packages/treatjs-react-0.1.0-70905883d2ca8e6e6318a04092c3b70c9d1e1f8c227cd71d4523e39c779aa917.tgz",
+    "@treatjs/stream": "file:.treat-local/packages/treatjs-stream-0.1.0-9c0463655045f848e9033bd416e878043144689a7d07995d723cca7121e42592.tgz",
     "@treatjs/fonts": "file:.treat-local/packages/treatjs-fonts-0.1.0-a625e1e4c0fad68b773baff9f6e31599d2fcc9647b839864ef203ae72a19991f.tgz"
   }
 }

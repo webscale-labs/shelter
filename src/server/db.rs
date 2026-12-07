@@ -56,6 +56,7 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         .register(proposal_event::Entity)
         .sync(db)
         .await?;
+    crate::server::ci::sync_schema(db).await?;
     // `#[sea_orm::model]` only declares single-column indexes; sync leaves non-unique indexes it
     // does not know about in place.
     db.execute(

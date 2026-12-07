@@ -1,0 +1,33 @@
+{
+  description = "Shelter: jj hosting on Treat, with its sandboxed CI guest";
+
+  inputs = {
+    # The checkout that setup links into Cargo (README "Set up a computer"). Update with
+    # `nix flake update treat`, then run the setup diagnostic's exact `=version` pins.
+    treat.url = "git+ssh://git@github.com/nasnasnasnas/treat-rewrite?ref=refs/heads/main&rev=cb8132240502e1a2e77a4c05fe2a596180d81d72";
+    # The runner the server embeds; its revision is also the one in `Cargo.toml`.
+    playpen.url = "git+ssh://git@github.com/webscale-labs/playpen.git?ref=refs/heads/master&rev=aa6fe59cbaaab3cbbe37e54f5c3f865d9869d7cd";
+    nixpkgs.follows = "treat/nixpkgs";
+  };
+
+  outputs = { self, nixpkgs, treat, playpen, ... }:
+    let
+      system = "x86_64-linux";
+      pkgs = nixpkgs.legacyPackages.${system};
+    in {
+      # The setup-linked environment, with the package root of the linked checkout on
+      # the path of its script. Enter it once, then use the commands of the README:
+      #   nix develop
+      devShells.${system}.default = treat.devShells.${system}.default;
+
+      checks.${system}.flake = pkgs.runCommand "shelter-flake" { }
+        ''
+          test -s ${./flake.nix} && test -s ${self + /nix/ci-guest.nix}
+          touch "$out"
+        '';
+
+      # The sandboxed CI of `nix/ci-guest.nix`, at the pinned Playpen:
+      #   nix build .#ci-guest.vmm .#ci-guest.image
+      ci-guest = import (self + /nix/ci-guest.nix) { playpenSource = playpen; };
+    };
+}

@@ -42,16 +42,16 @@ use treat::axum::extract::Path;
 use treat::axum::extract::Query;
 use treat::axum::extract::Request;
 use treat::axum::extract::State;
+use treat::axum::http::HeaderValue;
 use treat::axum::http::StatusCode;
+use treat::axum::http::header;
 use treat::axum::http::request::Parts;
+use treat::axum::middleware::Next;
+use treat::axum::response::IntoResponse;
 use treat::axum::response::Response;
 use treat::axum::routing::get;
 use treat::axum::routing::post;
 use treat::extract::FromTreatRequest;
-use treat::axum::http::HeaderValue;
-use treat::axum::http::header;
-use treat::axum::middleware::Next;
-use treat::axum::response::IntoResponse;
 
 use crate::AppState;
 use crate::server::api::QueryPairs;
@@ -65,7 +65,6 @@ use crate::server::api::protobuf_errors;
 use crate::server::auth::ApiCaller;
 use crate::server::auth::ProtocolCaller;
 use crate::server::entities::user;
-use crate::server::typeid::UserId;
 use crate::server::git_http::middleware as git_http_middleware;
 use crate::server::project::Limits;
 use crate::server::project::Registry;
@@ -75,6 +74,7 @@ use crate::server::storage::Blobs;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
 use crate::server::storage::Storage;
+use crate::server::typeid::UserId;
 
 /// A temporary store. Every app built on it shares it, like server processes sharing a database
 /// and a bucket.
@@ -123,9 +123,10 @@ impl TestStore {
     ) -> AppState {
         let db = crate::server::db::connect_sqlite(self.storage.pool().clone());
         crate::server::db::sync_schema(&db).await.unwrap();
-        let work_item_search = crate::server::work_item_search::WorkItemSearch::open(self.storage.pool())
-            .await
-            .unwrap();
+        let work_item_search =
+            crate::server::work_item_search::WorkItemSearch::open(self.storage.pool())
+                .await
+                .unwrap();
         treat_auth::Auth::<crate::server::auth::ShelterUsers>::migrate(self.storage.pool())
             .await
             .unwrap();
@@ -136,6 +137,7 @@ impl TestStore {
             registry: Arc::new(Registry::new(self.storage.clone(), limits)),
             db,
             work_item_search,
+            ci: None,
             auth,
             auth_runtime,
         };
@@ -276,7 +278,11 @@ pub(crate) fn base64(text: &str) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in text.as_bytes().chunks(3) {
-        let bytes = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let bytes = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
         for i in 0..4 {
             if i <= chunk.len() {
@@ -292,8 +298,8 @@ pub(crate) fn base64(text: &str) -> String {
 /// The user `username` (`is_admin`: a server admin), created with a `treat-auth` account unless
 /// it exists, with a new API token.
 pub(crate) async fn user_with_token(state: &AppState, username: &str, is_admin: bool) -> TestUser {
-    use sea_orm::{ActiveModelTrait as _, ActiveValue::Set, ColumnTrait as _, EntityTrait as _};
     use sea_orm::QueryFilter as _;
+    use sea_orm::{ActiveModelTrait as _, ActiveValue::Set, ColumnTrait as _, EntityTrait as _};
     use treat_auth::AuthStore as _;
 
     let store = &state.auth_runtime.tokens;
@@ -319,7 +325,12 @@ pub(crate) async fn user_with_token(state: &AppState, username: &str, is_admin: 
         .await
         .unwrap(),
     };
-    if store.session_version(user.id.as_ref()).await.unwrap().is_none() {
+    if store
+        .session_version(user.id.as_ref())
+        .await
+        .unwrap()
+        .is_none()
+    {
         let email = treat_auth::NormalEmail::new(&user.email);
         let added = store
             .add_account(treat_auth::NewAccount {
@@ -355,11 +366,11 @@ pub(crate) struct TrunkRules {
 /// Sets the Trunk rules of the project at `path` (`trunk_moved_by_admin_push`,
 /// `trunk_merge_changes_signed`, `trunk_merge_no_conflicts`).
 pub(crate) async fn set_trunk_rules(state: &AppState, path: &str, rules: TrunkRules) {
+    use crate::server::entities::project;
     use sea_orm::{
         ActiveModelTrait as _, ActiveValue::Set, ColumnTrait as _, EntityTrait as _,
         IntoActiveModel as _, QueryFilter as _,
     };
-    use crate::server::entities::project;
 
     let mut row = project::Entity::find()
         .filter(project::Column::Path.eq(path))
@@ -384,12 +395,13 @@ pub(crate) async fn set_owner(state: &AppState, path: &str, owner: &user::Model)
         .await
         .unwrap();
     let id = crate::server::proposals::rows::project_id(&project);
-    let mut row = <crate::server::entities::project::Entity as sea_orm::EntityTrait>::find_by_id(id)
-        .one(&state.db)
-        .await
-        .unwrap()
-        .expect("the project has its row")
-        .into_active_model();
+    let mut row =
+        <crate::server::entities::project::Entity as sea_orm::EntityTrait>::find_by_id(id)
+            .one(&state.db)
+            .await
+            .unwrap()
+            .expect("the project has its row")
+            .into_active_model();
     row.owner_id = Set(Some(owner.id.clone()));
     row.update(&state.db).await.unwrap();
 }
@@ -414,10 +426,7 @@ async fn default_caller(
     let path = request.uri().path();
     let protocol_or_git = path.starts_with("/api/shelter/") || !path.starts_with("/api/");
     let anonymous = request.headers_mut().remove(ANONYMOUS).is_some();
-    if protocol_or_git
-        && !anonymous
-        && !request.headers().contains_key(header::AUTHORIZATION)
-    {
+    if protocol_or_git && !anonymous && !request.headers().contains_key(header::AUTHORIZATION) {
         let token = token
             .get_or_init(|| async { user_with_token(&state, DEFAULT_CALLER, true).await.token })
             .await;

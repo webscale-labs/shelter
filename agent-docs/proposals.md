@@ -15,7 +15,7 @@ Status: Design spec (not yet implemented). The backend (server, protocol, schema
 | Stack direction | **Oldest-at-top** (`trunk()` / merged groups at the top, next-to-merge below, remaining groups downward to proposal head), consistent across Proposal creation, Conversation, Changes, Evolution, and Conflict views. |
 | Who edits cut points | Both the **proposal author** and **project maintainers** (admins/maintainers). |
 | Partial merge & rebase | Server **auto-rebases** remaining unmerged groups onto the updated `to_bookmark` in the same atomic VCS operation via `jj-lib`. |
-| Approvals after auto-rebase | **Preserved** when the server auto-rebase is conflict-free (remapped to the new commit IDs). Checks will re-run on the new boundary commit IDs once a CI system exists; until then the checks gate reports `not_configured`. |
+| Approvals after auto-rebase | **Preserved** when the server auto-rebase is conflict-free (remapped to the new commit IDs). Sandbox check results are not reused on a different boundary commit. Checks are advisory and do not run automatically. |
 | Review features (Figma parity) | Includes **inline diff comments** anchored to `(change_id, file_path, line)` (carried across rewrites and ported as `Addressed in rev N` in Evolution), **per-file `Viewed` checkboxes**, and **per-change `Mark change reviewed`** progress tracking. |
 | Signing on server merges | Open decision (Open Question 1). Signatures are verified: the signature gate needs every change to carry an SSH signature by a key registered to an active Shelter user (`src/server/signing.rs`). |
 | CLI ergonomics | Single smart create-or-update command (`shl proposal` / `shl pr`), with locally tracked anonymous proposals visible in the user's own `jj log` as `pr-42@origin` (invisible to other users unless they opt in). |
@@ -133,7 +133,7 @@ Given the current `Snapshot` (merged and closed proposals read their pinned comm
 3. Sort active DB cut points (`boundary_change_id = Some(cid)`) by their topological order in `P` (`base → head`) to partition `P` into ordered unmerged groups `G_1, …, G_k` (with the tail row taking whatever remains up to `head`).
 4. **Reconciliation on push:** If a push squashes/abandons a boundary Change ID or moves it inside a non-linear fork, walk its ancestor(s) in the previous revision's stack (`base_commit_id..head_commit_id`) to snap to the nearest surviving valid choke point (or drop the boundary if empty) and log a `cut_reconciled` event. As implemented, a boundary that became the stack's head (its group lost every change above it) also snaps to the choke point below it rather than being dropped, so `[a, b | c]` with `c` abandoned becomes `[a | b]` (a deliberate, tested reading; `stack.rs`).
 5. **Approval evaluation per group `G_i`:** User `U` approves `G_i` iff for every `(change_id, commit_id)` in `G_i`, `U`'s latest non-comment review covering `change_id` has `state == Approved` and matching `commit_id`. Moving a cut point can shrink an approved group without losing approval, and growing a group never sneaks unreviewed changes past the gate. Anyone signed in may approve, but only approvals by project maintainers (`projects::can_maintain`: a server admin, the owner, or an accepted `admin`/`maintainer` collaborator) count toward `approvals_required`; the author's never do. The gate reports both (`approvals.count` counted, `approvals.total` all, author excluded), and `approved_by` lists every approver.
-6. **Merge gates per group `G_i`:** Evaluated against `projects.trunk_merge_*` (`approvals_required`, `checks_pass` on `G_i`'s tip commit (reports `not_configured` and does not block until a CI system exists), `no_conflicts` via `Snapshot::conflicted_commits`, `changes_signed`, and `is_next` / not blocked by a `Draft` group above it). Group-level `Draft` (and group titles) cannot be set yet: no API writes them, so only a draft proposal blocks its groups today.
+6. **Merge gates per group `G_i`:** Evaluated against `projects.trunk_merge_*` (`approvals_required`, `checks_pass`, `no_conflicts` via `Snapshot::conflicted_commits`, `changes_signed`, and `is_next` / not blocked by a `Draft` group above it). Advisory sandbox runs do not change the `checks_pass` gate: it reports `not_configured` and does not block. Group-level `Draft` and titles cannot be set yet.
    - **Signature gate:** with `trunk_merge_changes_signed`, every commit of `G_i` needs a **verified** signature: an SSH signature (`gpgsig` header armored `-----BEGIN SSH SIGNATURE-----`, sshsig namespace `git`, as jj's `ssh` backend and `git -c gpg.format=ssh` write it) that verifies over the commit and whose key is in `signing_keys` for a user without treat-auth's ban mark (`signing::KeyRing`, loaded once per request; `Stack::verify_signatures` sets each `StackCommit.verified_signer`). OpenPGP/X.509, malformed, other-namespace, and unregistered-key signatures count as unverified; the committer's email plays no part. `SignatureGate.unverified_change_ids` lists the failing changes, and each `ProposalCommit` carries `signed` and `verified_signer` (the signer's username).
 
 ### Merge + auto-rebase execution (write path)
@@ -172,9 +172,8 @@ flowchart LR
 
 Routes: `/{owner}/{name}/proposals`, `/{owner}/{name}/proposals/new?bookmark=<name>`, and `/{owner}/{name}/proposals/{scoped_id}`.
 
-The project UI uses the existing proposal, merge, and review APIs. The Checks tab shows the actual
-configuration and group boundary; the runner, logs, re-runs, and reviewer assignments shown in the
-prototype are not available. The Reviewers card shows submitted reviews.
+The Checks tab shows the selected merge group's boundary commit and, when enabled, its latest
+manual sandbox run and log. Reviewers are not assigned; the Reviewers card shows submitted reviews.
 
 Figma reference (`Toddframes`, page `306:7310`):
 - **Proposals page** (`306:9074`): `Proposals page` (`306:9077`), `Propose a bookmark` (`306:9196`).
@@ -226,6 +225,38 @@ Figma reference (`Toddframes`, page `306:7310`):
 - **Group boundary bar** *(shown only when >1 group exists)*: switches between each group's boundary commit (`✓ Group 1 (merged) · 8/8`, `✓ Group 2 (bvnqrplm) · 8/8`, `✕ Group 3 (zxcyvbnm) · 6/8`), noting that CI re-runs on each group boundary after auto-rebase.
 - **Matrix & logs:** Nix flake check matrix across target systems (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`), `Re-run` button, expandable inline CubeSandbox microVM log viewer (`Raw log · Download`), right-hand `Sandbox` metadata card (runner, network egress, Nix cache hits, signing key), and `Earlier revisions` history below.
 
+##### Running sandbox checks
+
+Sandbox checks are opt-in on an x86-64 Linux Shelter server with access to `/dev/kvm` and
+unprivileged user namespaces. The server embeds [Playpen](https://github.com/webscale-labs/playpen);
+only Playpen's jailed VMM runs as a child process.
+
+Build the VMM and the guest image from the Playpen revision pinned in `Cargo.toml`:
+
+```sh
+export SHELTER_CI_VMM="$(nix build .#ci-guest.vmm --no-link --print-out-paths)/bin/playpen-vmm"
+export SHELTER_CI_IMAGE="$(nix build .#ci-guest.image --no-link --print-out-paths)"
+```
+
+Unset `SHELTER_CI_LIBKRUN` from the old configuration. `SHELTER_CI_IMAGE` now points to a Playpen
+image directory, not an ext4 file. Leave both new settings unset to disable runs.
+
+Opening or pushing a new revision of an open or draft proposal automatically queues `nix flake
+check` for its exact tip. The **Checks** tab opens on that tip; maintainers can also manually
+rerun checks or select a different merge-group boundary. Results do not transfer to a new commit.
+
+A push or merge that moves the default bookmark queues a separate job: Nix evaluates the old and
+new trees, builds added or changed `x86_64-linux` package derivations, and runs flake checks.
+See the evaluated outputs, change list and build log on the [Flake page](flake-page.md).
+
+[ROM](https://github.com/manic-systems/rom) monitors Nix in the jailed workload VM. Evaluation
+and builds have no network or host credentials. Separate fetch VMs never mount the checkout or
+run a proposal's builders. They fetch public GitHub inputs from `flake.lock` and stage the
+required build outputs from `cache.nixos.org`. On a cache miss, a supported fixed-output source
+can be downloaded from an allowlisted public endpoint only if it matches the declared hash
+and exact Nix store path. Repository `nixConfig`, other hosts, and arbitrary build-time network
+requests do not grant egress. Jobs have bounded fetch, build and log sizes; checks stay advisory.
+
 #### 6. Review Popover, Merge Dialog & Conflict View
 - **Review popover (`306:10934`, `412:3389`):** Shows revision & reviewed-change count, optional **Scope** radio box when >1 group exists (`Group N` vs `All unmerged`), verdict radios (`Comment`, `Approve`, `Request changes`), optional summary textarea, pending inline comment count, and `Submit review`.
 - **Merge dialog (`306:10628`, `412:3420`):** Offers `Keep all N changes (rebase)` vs `Squash into one change` with a dry-run VCS preview (`trunk() old → new`, remaining groups auto-rebased onto new trunk on partial merge, source ref & issue disposition). For bookmark final merges, includes checkboxes to delete the bookmark and close linked issues; for anonymous or partial merges, clearly states that `pr-<N>` auto-deletes and linked issues close only when the final group merges.
@@ -242,7 +273,7 @@ Scope: everything except Section 5's React UI. The Treat RPCs and REST endpoints
 | Topic | Decision |
 | --- | --- |
 | D1: Push authentication | Every protocol request needs an authenticated caller (`ProtocolCaller`: Bearer API token, or HTTP Basic with the token as password; else `401 unauthorized`), and so do the Git Smart HTTP routes. Proposal ref updates require a caller who is the proposal's author or a project maintainer; other bookmark and tag pushes are open to any caller, except the target's default bookmark: a direct push that creates, moves, or deletes it needs `trunk_moved_by_admin_push` and a project admin (`403 forbidden`), and the commits a move lands must have verified SSH signatures with `trunk_merge_changes_signed` and no conflicts with `trunk_merge_no_conflicts` (`409 trunk_rule`). Server merges (`Authority::Server`) are exempt; they pass the merge gates instead. See [authentication.md](authentication.md). |
-| D2: Checks gate | `trunk_merge_checks_pass` reports `not_configured` and never blocks until a CI system exists. Nothing queues CI. |
+| D2: Checks gate | `trunk_merge_checks_pass` reports `not_configured` and never blocks. Maintainers can run an advisory sandbox check manually; pushes do not queue CI. |
 | D3: Proposal tables | Dropped and recreated. A one-time step in `db::sync_schema` dropped the first proposal schema's tables (`proposals.from_bookmark`) and their work items; it was removed once the deployed databases had run it, so the code knows only the current schema. |
 | D4: Retained history | Proposal history is pinned forever, like GitHub's `refs/pull/*`: every proposal head and every source or target bookmark position of an open proposal that a push deletes or replaces by a non-descendant is pinned, also after the proposal merged or closed. Fast-forwards pin nothing (the old head stays reachable). Reviewed commits and squash-merged originals are ancestors of pinned heads. Only an operator's `shelter-server unpin` removes a pin. |
 

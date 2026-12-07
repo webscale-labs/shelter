@@ -95,7 +95,7 @@ function setup(source) {
 
   const packages = join(local, "packages");
   mkdirSync(packages, { recursive: true });
-  for (const name of ["schema", "client", "react", "vite", "fonts"]) {
+  for (const name of ["schema", "client", "react", "stream", "vite", "fonts"]) {
     const directory = join(source, "packages", name);
     const packageFile = json(join(directory, "package.json"));
     if (packageFile.version !== version) throw new Error(`${packageFile.name} is not ${version}`);

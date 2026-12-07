@@ -64,8 +64,8 @@ publish.workspace = true
 [dependencies]
 # Treat Assets keep the pack files and clone snapshots, in a directory or an S3 bucket, with their
 # rows in the SQLite database of the server. Shelter's SeaORM entities share that database.
-treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0", features = ["assets-s3", "assets-sqlite", "chrono", "search-sqlite"] }
-treat-auth = { path = ".treat-local/source/crates/treat-auth", version = "=0.1.0", features = ["device", "oidc", "sqlite", "token"] }
+treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0", features = ["assets-s3", "assets-sqlite", "chrono", "search-sqlite", "stream"] }
+treat-auth = { path = ".treat-local/source/crates/treat-auth", version = "=0.1.0", features = ["device", "identity", "oidc", "sqlite", "token"] }
 shelter-proto.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
@@ -106,6 +106,7 @@ sha2 = "0.11"
 # Verifies the SSH signatures of commits (`gpgsig` headers, sshsig namespace `git`) and parses the
 # public keys users register (`src/server/signing.rs`). No `getrandom`: the server never makes keys.
 ssh-key = { version = "0.6.7", default-features = false, features = ["std", "ed25519", "p256", "p384", "rsa"] }
+tempfile = "3"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
@@ -116,11 +117,13 @@ zstd.workspace = true
 tower-http = { version = "0.6", features = ["trace"] }
 uuid = { version = "1", default-features = false, features = ["v7"] }
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "aa6fe59cbaaab3cbbe37e54f5c3f865d9869d7cd" }
+
 [dev-dependencies]
 # Tests compare `ShelterBackend` with jj's Git backend on the same objects.
 gix.workspace = true
 jj-lib = { workspace = true, features = ["git"] }
-tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0", features = ["test-util"] }
 

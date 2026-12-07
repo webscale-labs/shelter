@@ -1,5 +1,6 @@
 import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
 import type { ProposalReviewProgress, ProposalTimelineItem } from "$/proposals/reviews";
+import { proposalCheck } from "$/ci";
 import { proposalDetail, proposalReviewProgress, proposalTimeline } from "$/proposals/rpc";
 import { proposalThreads } from "$/proposals/threads";
 import { Markdown } from "@/components/markdown";
@@ -11,6 +12,7 @@ import { Snippet } from "@/components/ui/snippet";
 import { changeHref, codeHref, commitRev, projectHref, rawHref, resolveRepoPath, scopedNumber } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
+import { CiRunControls } from "./ci-run-controls";
 import { CutPoint, GroupReadiness, MergeProposalControls, ProposalCheckout, ProposalComposer, ProposalMenu } from "./conversation-controls";
 import { ProposalSearch } from "./index-page";
 import { ProposalChanges, ProposalEvolution, ProposalFiles } from "./review-tabs";
@@ -96,7 +98,7 @@ export async function ProjectProposal({ path, number: id, tab: active, searchPar
       {active === "files" ? <ProposalFiles {...props} />
         : active === "changes" ? <ProposalChanges {...props} />
           : active === "evolution" ? <ProposalEvolution {...props} />
-            : active === "checks" ? <Checks detail={detail} base={base} next={next} groupId={searchParams.get("group")} />
+            : active === "checks" ? <Checks path={path} number={item.number} detail={detail} base={base} groupId={searchParams.get("group")} />
               : <Conversation path={path} detail={detail} progress={progress} base={base} next={next} />}
     </section>
   );
@@ -316,10 +318,19 @@ function Gate({ pass, children }: { pass: boolean; children: React.ReactNode }) 
   return <li className="flex items-baseline gap-1.5"><span aria-hidden className={pass ? "text-success" : "text-warning"}>{pass ? "✓" : "–"}</span>{children}</li>;
 }
 
-function Checks({ detail, base, next, groupId }: { detail: ProposalDetail; base: string; next?: ProposalGroup; groupId: string | null }) {
-  const group = detail.groups.find((group) => group.id === groupId) ?? next ?? detail.groups.at(-1);
-  const tip = group?.tip_commit_id;
+async function Checks({ path, number, detail, base, groupId }: {
+  path: string; number: number; detail: ProposalDetail; base: string; groupId: string | null;
+}) {
+  const head = detail.proposal.head_commit_id;
+  const group = detail.groups.find((entry) => entry.id === groupId)
+    ?? detail.groups.find((entry) => entry.tip_commit_id === head);
+  const groupNumber = group ? detail.groups.indexOf(group) + 1 : null;
+  const tip = group?.tip_commit_id ?? head;
   const configured = group?.gates?.checks.status;
+  const unreadable = detail.proposal.gate_error !== null;
+  const active = detail.proposal.state === "open" || detail.proposal.state === "draft";
+  const eligible = active && !unreadable && Boolean(group?.id) && group?.state !== "merged" && Boolean(group?.gates) && tip !== null;
+  const check = tip ? await proposalCheck(path, number, tip) : null;
   return (
     <section aria-label="Checks" className="grid min-w-0 gap-4">
       {detail.groups.length > 1 && <nav aria-label="Check scope" className="flex flex-wrap gap-2">
@@ -328,13 +339,19 @@ function Checks({ detail, base, next, groupId }: { detail: ProposalDetail; base:
           href={`${base}/checks?${new URLSearchParams({ group: entry.id })}`}>Group {index + 1}{entry.state === "merged" ? " · Merged" : entry.gates?.is_next ? " · Next to merge" : entry.state === "draft" ? " · Draft" : ""}</a>)}
       </nav>}
       <div className={sideLayout}>
-        <Card className="p-4">
-          <h2 className="font-semibold">{configured === "not_required" ? "Checks are not required" : "Checks are not configured"}</h2>
-          <p className={caption}>Shelter has no CI runner for this project. There are no runs or logs for this revision.</p>
-        </Card>
+        {tip && check ? <CiRunControls key={tip} path={path} number={number} commit={tip} group={group?.id ?? ""} scope={groupNumber ? `Group ${groupNumber}` : "Proposal tip"}
+          enabled={check.enabled} canRun={check.canRun} eligible={eligible} run={check.run} />
+          : <Card className="p-4">
+            <h2 className="font-semibold">Sandbox check</h2>
+            <p className={caption}>No check target: this group has no boundary commit.</p>
+            <p className={caption}>Sandbox checks are advisory and do not block merging; the project’s merge gates are unchanged.</p>
+          </Card>}
         <Card className={sidebar}>
           <h2 className="font-semibold">Check target</h2>
-          {tip ? <code className={caption}>{tip.slice(0, 8)}</code> : <p className={caption}>No boundary commit available.</p>}
+          {tip ? <>
+            <a className="font-mono text-caption break-all hover:underline" href={changeHref(path, tip)}>{tip}</a>
+            <p className={caption}>{!group ? "Automatic checks target the exact proposal tip." : unreadable ? "The stack cannot be read, so this target may be stale." : configured === "not_required" ? "Checks are not required by this project." : "Checks are not configured as a merge gate."}</p>
+          </> : <p className={caption}>No boundary commit available.</p>}
         </Card>
       </div>
     </section>

@@ -7,3 +7,4 @@
 /shelter-data/
 /.env
 /.env.*
+/.direnv/

@@ -1,6 +1,7 @@
 import type { FlakeLock, LockNode, LockRef, NixAttr, NixInput, NixOutputs, NixValue } from "$/flake";
-import { type FlakeView, flakeInfo } from "$/reads";
+import { type FlakeView, flakeInfo, resolveRevision } from "$/reads";
 import { CommitLine } from "@/components/project-files";
+import { FlakeEvaluationPanel } from "@/components/project-flake-evaluation";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
@@ -11,7 +12,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
  * The Flake section: `/{owner}/{project}/flake[/{rev}]`, what `flake.nix` and `flake.lock` in the root
  * directory of the revision `rev` (the default bookmark when absent) say, read without evaluating
  * anything: the description, the inputs with their locked revisions, `nixConfig`, and the names
- * of the `outputs` function's arguments.
+ * of the `outputs` function's arguments. The evaluated outputs of the exact commit come last, from
+ * an offline sandbox, rendered by their own panel so that they never hold up the static read.
  */
 export async function ProjectFlake({ path, rev }: { path: string; rev: string | null }) {
   let view: FlakeView | null;
@@ -28,16 +30,21 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
     );
   }
   if (view === null) {
+    // A trunk push that removes flake.nix still has an output diff.
+    const commit = await resolveRevision(path, rev || "trunk()").catch(() => null);
     return (
-      <Empty className="border border-dashed border-border bg-card">
-        <EmptyHeader>
-          <EmptyTitle>No flake</EmptyTitle>
-          <EmptyDescription>
-            {rev === null ? "The default bookmark" : <span className="font-mono">{rev}</span>} has no flake.nix or
-            flake.lock in its root directory.
-          </EmptyDescription>
-        </EmptyHeader>
-      </Empty>
+      <div className="flex min-w-0 flex-col gap-3">
+        <Empty className="border border-dashed border-border bg-card">
+          <EmptyHeader>
+            <EmptyTitle>No flake</EmptyTitle>
+            <EmptyDescription>
+              {rev === null ? "The default bookmark" : <span className="font-mono">{rev}</span>} has no flake.nix or
+              flake.lock in its root directory.
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+        {commit && <FlakeEvaluationPanel key={commit.commit.commitId} path={path} commit={commit.commit.commitId} evaluate={false} descriptionKnown={false} />}
+      </div>
     );
   }
   const nix = view.nix;
@@ -82,6 +89,13 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
       {nix && nix.nixConfig.length > 0 && <Attrs title="nixConfig" attrs={nix.nixConfig} />}
       {nix?.outputs && <Outputs outputs={nix.outputs} />}
       {nix && nix.attrs.length > 0 && <Attrs title="Other attributes" attrs={nix.attrs} />}
+      <FlakeEvaluationPanel
+        key={view.commit.commitId}
+        path={path}
+        commit={view.commit.commitId}
+        evaluate={nix !== null}
+        descriptionKnown={nix?.description?.string != null}
+      />
     </div>
   );
 }

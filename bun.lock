@@ -28,6 +28,7 @@
         "@treatjs/fonts": "file:.treat-local/packages/treatjs-fonts-0.1.0-a625e1e4c0fad68b773baff9f6e31599d2fcc9647b839864ef203ae72a19991f.tgz",
         "@treatjs/react": "file:.treat-local/packages/treatjs-react-0.1.0-70905883d2ca8e6e6318a04092c3b70c9d1e1f8c227cd71d4523e39c779aa917.tgz",
         "@treatjs/schema": "file:.treat-local/packages/treatjs-schema-0.1.0-63425c6e40e860a45eed6afc774821b9186a8e870fafb564e1c5d40fe923b352.tgz",
+        "@treatjs/stream": "file:.treat-local/packages/treatjs-stream-0.1.0-9c0463655045f848e9033bd416e878043144689a7d07995d723cca7121e42592.tgz",
         "@treatjs/vite": "file:.treat-local/packages/treatjs-vite-0.1.0-02f98c280fa69c47ff54eb1d9c81dd165dfec4d8e80227d4540058a3cf1b2a52.tgz",
         "class-variance-authority": "^0.7.1",
         "cmdk": "^1.1.1",
@@ -59,6 +60,7 @@
     "@treatjs/fonts": "file:.treat-local/packages/treatjs-fonts-0.1.0-a625e1e4c0fad68b773baff9f6e31599d2fcc9647b839864ef203ae72a19991f.tgz",
     "@treatjs/react": "file:.treat-local/packages/treatjs-react-0.1.0-70905883d2ca8e6e6318a04092c3b70c9d1e1f8c227cd71d4523e39c779aa917.tgz",
     "@treatjs/schema": "file:.treat-local/packages/treatjs-schema-0.1.0-63425c6e40e860a45eed6afc774821b9186a8e870fafb564e1c5d40fe923b352.tgz",
+    "@treatjs/stream": "file:.treat-local/packages/treatjs-stream-0.1.0-9c0463655045f848e9033bd416e878043144689a7d07995d723cca7121e42592.tgz",
     "@treatjs/vite": "file:.treat-local/packages/treatjs-vite-0.1.0-02f98c280fa69c47ff54eb1d9c81dd165dfec4d8e80227d4540058a3cf1b2a52.tgz",
     "react": "19.2.8",
     "react-dom": "19.2.8",
@@ -345,6 +347,8 @@
     "@treatjs/react": ["@treatjs/react@.treat-local/packages/treatjs-react-0.1.0-70905883d2ca8e6e6318a04092c3b70c9d1e1f8c227cd71d4523e39c779aa917.tgz", { "dependencies": { "@treatjs/client": "0.1.0", "@treatjs/schema": "0.1.0" }, "peerDependencies": { "react": "19.2.8" } }, "sha512-3WT2bhIStWIrV4vWZE0LlxnQo6VUfwMCrzpmBHr2CE14ErL2XwV68gYVeytSGAcMj2wpu+FE0cpEPxBpgqhwdg=="],
 
     "@treatjs/schema": ["@treatjs/schema@.treat-local/packages/treatjs-schema-0.1.0-63425c6e40e860a45eed6afc774821b9186a8e870fafb564e1c5d40fe923b352.tgz", {}, "sha512-eIBlrZv5xMM8jeMB5Hz0FosYxcogR9KFCi2KEaX6E1tg/OpWpH2DhvSl1mLkQz/kb9Q0O3Tak+ZzqGloY1R+QA=="],
+
+    "@treatjs/stream": ["@treatjs/stream@.treat-local/packages/treatjs-stream-0.1.0-9c0463655045f848e9033bd416e878043144689a7d07995d723cca7121e42592.tgz", { "peerDependencies": { "@treatjs/client": "0.1.0", "@treatjs/schema": "0.1.0", "react": "19.2.8" } }, "sha512-6rKk+J/r3jfN8nW5UnJ7aekxX6iO14+BfpFu5mdOu9qXGna9Or6wIp849X20wDv/BNsnvNiVp+HOSmkcUH5dxQ=="],
 
     "@treatjs/vite": ["@treatjs/vite@.treat-local/packages/treatjs-vite-0.1.0-02f98c280fa69c47ff54eb1d9c81dd165dfec4d8e80227d4540058a3cf1b2a52.tgz", { "dependencies": { "@treatjs/client": "0.1.0", "@treatjs/react": "0.1.0", "@treatjs/schema": "0.1.0", "@vitejs/plugin-react": "6.1.1", "@vitejs/plugin-rsc": "0.5.35", "magic-string": "1.4.2" }, "peerDependencies": { "react": "19.2.8", "react-dom": "19.2.8", "react-server-dom-webpack": "19.2.8", "vite": "8.1.3" } }, "sha512-GH5347FuYPiiibDjqYj5Aqrqw8xfwOT/PZpniCz060NMkKK8QbN/wPES+6ZeiULvE5Q8jzLX9hGOgeMGv7iR/w=="],
 

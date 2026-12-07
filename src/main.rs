@@ -35,6 +35,7 @@ pub struct AppState {
     pub registry: Arc<Registry>,
     pub db: DatabaseConnection,
     pub(crate) work_item_search: server::work_item_search::WorkItemSearch,
+    pub(crate) ci: Option<Arc<server::ci::Runner>>,
     pub auth: treat_auth::Auth<ShelterUsers>,
     pub auth_runtime: AuthRuntime,
 }
@@ -180,6 +181,14 @@ struct ServeArgs {
     #[arg(long, env = "SHELTER_CACHE_MIB", default_value_t = 512)]
     cache_mib: usize,
 
+    /// Absolute path to the trusted playpen-vmm executable.
+    #[arg(long, env = "SHELTER_CI_VMM", requires = "ci_image")]
+    ci_vmm: Option<PathBuf>,
+
+    /// Playpen image directory containing Nix and ROM.
+    #[arg(long, env = "SHELTER_CI_IMAGE", requires = "ci_vmm")]
+    ci_image: Option<PathBuf>,
+
     #[command(flatten)]
     auth: AuthArgs,
 }
@@ -287,6 +296,13 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     let db = db::connect_sqlite(storage.pool().clone());
     db::sync_schema(&db).await?;
     let work_item_search = server::work_item_search::WorkItemSearch::open(storage.pool()).await?;
+    let ci = args
+        .ci_vmm
+        .as_deref()
+        .zip(args.ci_image.as_deref())
+        .map(|(vmm, image)| server::ci::Runner::open(vmm, image, &data_dir.join("playpen")))
+        .transpose()?;
+    server::ci::mark_interrupted(&db).await?;
     treat_auth::Auth::<ShelterUsers>::migrate(storage.pool()).await?;
 
     let auth_key = load_or_create_auth_key(data_dir, args.auth.auth_key.as_deref())?;
@@ -309,11 +325,13 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         registry,
         db,
         work_item_search,
+        ci,
         auth: auth_service,
         auth_runtime,
     };
     projects::reconcile(&state).await?;
     server::proposals::indexer::reconcile(&state).await?;
+    server::ci_automation::spawn(&state);
     server::settings_deletion::spawn_due_janitor(state.clone());
 
     // Before Treat's release packaging, the local launcher supplies the verified artifact.
@@ -326,8 +344,10 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     let artifact = unsafe { treat::Artifact::load(Path::new(&path), fingerprint) }?;
     let git_state = state.clone();
     let auth_layer_service = state.auth.clone();
+    let tracker = treat::Tracker::new(auth_layer_service.clone());
     let (router, app) = App::builder(state)
         .artifact(artifact)
+        .tracker(&tracker)
         .workers(NonZeroUsize::MIN)
         .assets(storage.assets())
         .start()

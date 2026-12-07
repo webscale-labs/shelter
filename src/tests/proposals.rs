@@ -17,6 +17,7 @@ use shelter_proto::git;
 use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
 use shelter_proto::pb::ref_update_result::Outcome;
+use treat::assets::sqlx;
 use treat::axum::Router;
 use treat::axum::body::Body;
 use treat::axum::http::StatusCode;
@@ -558,56 +559,126 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
         (StatusCode::NOT_FOUND, "proposal_not_found")
     );
 
-    let (status, updated) = f.rest(
-        &f.alice,
-        "PATCH",
-        "proposals/2",
-        Some(json!({"title": "Anonymous proposal", "body": "The feature rollout"})),
-    ).await;
+    let (status, updated) = f
+        .rest(
+            &f.alice,
+            "PATCH",
+            "proposals/2",
+            Some(json!({"title": "Anonymous proposal", "body": "The feature rollout"})),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
 
     let path = ProjectPath::parse(PATH).unwrap();
     let project = f.project().await;
     let project_id = rows::project_id(&project);
-    let matches = f.state.work_item_search.palette(&project_id, "feat").await.unwrap();
+    let matches = f
+        .state
+        .work_item_search
+        .palette(&project_id, "feat")
+        .await
+        .unwrap();
     assert_eq!(
-        matches.iter().map(|hit| (hit.kind, hit.number)).collect::<Vec<_>>(),
+        matches
+            .iter()
+            .map(|hit| (hit.kind, hit.number))
+            .collect::<Vec<_>>(),
         [(WorkItemKind::Proposal, 1), (WorkItemKind::Proposal, 2)],
     );
-    let search = ProposalFilter { search: Some("feat".into()), limit: Some(1), ..Default::default() };
-    let page = service::list(&f.state, &f.bob, &path, search.clone()).await.unwrap();
+    let search = ProposalFilter {
+        search: Some("feat".into()),
+        limit: Some(1),
+        ..Default::default()
+    };
+    let page = service::list(&f.state, &f.bob, &path, search.clone())
+        .await
+        .unwrap();
     assert_eq!(page.proposals[0].number, 1);
     assert!(page.more);
-    assert!(page.proposals[0].snippet.as_ref().unwrap().title.iter().any(|part| part.matched && part.text == "Feature"));
-    let page = service::list(&f.state, &f.bob, &path, ProposalFilter { offset: 1, ..search.clone() }).await.unwrap();
+    assert!(
+        page.proposals[0]
+            .snippet
+            .as_ref()
+            .unwrap()
+            .title
+            .iter()
+            .any(|part| part.matched && part.text == "Feature")
+    );
+    let page = service::list(
+        &f.state,
+        &f.bob,
+        &path,
+        ProposalFilter {
+            offset: 1,
+            ..search.clone()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(page.proposals[0].number, 2);
     assert!(!page.more);
-    assert!(page.proposals[0].snippet.as_ref().unwrap().body.iter().any(|part| part.matched && part.text == "feature"));
+    assert!(
+        page.proposals[0]
+            .snippet
+            .as_ref()
+            .unwrap()
+            .body
+            .iter()
+            .any(|part| part.matched && part.text == "feature")
+    );
 
-    let page = service::list(&f.state, &f.bob, &path, ProposalFilter {
-        search: Some("\"feature rollout\"".into()),
-        state: Some(ProposalState::Open),
-        source_ref: Some("pr-2".into()),
-        author: Some("alice".into()),
-        ..search.clone()
-    }).await.unwrap();
+    let page = service::list(
+        &f.state,
+        &f.bob,
+        &path,
+        ProposalFilter {
+            search: Some("\"feature rollout\"".into()),
+            state: Some(ProposalState::Open),
+            source_ref: Some("pr-2".into()),
+            author: Some("alice".into()),
+            ..search.clone()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(page.proposals[0].number, 2);
     assert!(!page.more);
-    let page = service::list(&f.state, &f.bob, &path, ProposalFilter {
-        state: Some(ProposalState::Open),
-        ..search.clone()
-    }).await.unwrap();
+    let page = service::list(
+        &f.state,
+        &f.bob,
+        &path,
+        ProposalFilter {
+            state: Some(ProposalState::Open),
+            ..search.clone()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(page.proposals[0].number, 2);
-    let page = service::list(&f.state, &f.bob, &path, ProposalFilter {
-        search: Some("#2".into()),
-        ..search.clone()
-    }).await.unwrap();
+    let page = service::list(
+        &f.state,
+        &f.bob,
+        &path,
+        ProposalFilter {
+            search: Some("#2".into()),
+            ..search.clone()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(page.proposals[0].number, 2);
     assert!(page.proposals[0].snippet.is_none());
-    let page = service::list(&f.state, &f.bob, &path, ProposalFilter {
-        ready_only: true,
-        ..search
-    }).await.unwrap();
+    let page = service::list(
+        &f.state,
+        &f.bob,
+        &path,
+        ProposalFilter {
+            ready_only: true,
+            ..search
+        },
+    )
+    .await
+    .unwrap();
     assert!(page.proposals.is_empty());
     assert!(!page.more);
 }
@@ -1032,6 +1103,204 @@ async fn the_indexer_is_idempotent_and_recovers_crashed_creates() {
         crate::server::enums::ProposalRevisionTrigger::Opened
     );
     assert_eq!(ids(f.revisions(1).await), before);
+}
+
+/// The sandbox jobs of the store, oldest first, as
+/// `kind|job_key|commit|before|proposal_number`.
+async fn sandbox_jobs(f: &Fixture) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT kind || '|' || job_key || '|' || commit_id || '|' ||
+                coalesce(before_commit, '') || '|' || coalesce(proposal_number, '')
+         FROM sandbox_jobs ORDER BY id",
+    )
+    .fetch_all(f._store.storage.pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_indexer_queues_sandbox_jobs_for_accepted_moves() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit(1, &[], "trunk");
+    let c = objects.commit(10, &[&t1], "c");
+    f.push_bookmarks(
+        objects,
+        vec![
+            update("main", None, Some(&t1)),
+            update("feature", None, Some(&c)),
+        ],
+    )
+    .await;
+    let project = f.project().await;
+    let t1_hex = hex::encode(&t1);
+
+    // A project without proposals still walks its backlog when sandbox CI is configured, so the
+    // default bookmark's move queues one trunk job with the exact old (none: created) and new
+    // commit IDs.
+    project::Entity::update_many()
+        .col_expr(project::Column::ProposalsOpSeq, Expr::value(0))
+        .exec(&f.state.db)
+        .await
+        .unwrap();
+    indexer::index_project_with_automation(&f.state, &project, None, true)
+        .await
+        .unwrap();
+    assert_eq!(sandbox_jobs(&f).await, [format!("trunk|1|{t1_hex}||")]);
+
+    // An anonymous proposal's first indexed revision is `opened`, so it queues a proposal job
+    // keyed by its version.
+    let proposal = insert_anonymous(&f, 2).await;
+    let pid = proposal.id.as_str().to_owned();
+    let mut objects = Objects::new();
+    let e = objects.commit(20, &[&t1], "e");
+    let opened = push::publish(
+        &project,
+        push::Publish {
+            packs: Vec::new(),
+            pack: objects.finish(),
+            updates: vec![(pb::RefKind::Proposal, update("pr-2", None, Some(&e)))],
+            pins: Vec::new(),
+            description: "open proposal #2".into(),
+            client: "test".into(),
+            context: &push::PushContext::default(),
+            authority: push::Authority::Server,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(opened.accepted, "{opened:?}");
+    indexer::index_project_with_automation(&f.state, &project, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        sandbox_jobs(&f).await,
+        [
+            format!("trunk|1|{t1_hex}||"),
+            format!("proposal|{pid}:1|{}||2", hex::encode(&e)),
+        ]
+    );
+
+    // A pushed head queues the next version; a head that returns to an earlier commit (A→B→A)
+    // still queues a fresh job, because the key is the revision version, not the commit.
+    async fn push_proposal(
+        project: &Project,
+        objects: Objects,
+        from: &Bytes,
+        to: &Bytes,
+    ) -> pb::PushResponse {
+        push::publish(
+            project,
+            push::Publish {
+                packs: Vec::new(),
+                pack: objects.finish(),
+                updates: vec![(pb::RefKind::Proposal, update("pr-2", Some(from), Some(to)))],
+                pins: Vec::new(),
+                description: String::new(),
+                client: "test".into(),
+                context: &push::PushContext::default(),
+                authority: push::Authority::Server,
+            },
+        )
+        .await
+        .unwrap()
+    }
+    let mut objects = Objects::new();
+    let g = objects.commit(31, &[&e], "g");
+    assert!(push_proposal(&project, objects, &e, &g).await.accepted);
+    indexer::index_project_with_automation(&f.state, &project, None, true)
+        .await
+        .unwrap();
+    assert!(
+        push_proposal(&project, Objects::new(), &g, &e)
+            .await
+            .accepted
+    );
+    indexer::index_project_with_automation(&f.state, &project, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        sandbox_jobs(&f).await,
+        [
+            format!("trunk|1|{t1_hex}||"),
+            format!("proposal|{pid}:1|{}||2", hex::encode(&e)),
+            format!("proposal|{pid}:2|{}||2", hex::encode(&g)),
+            format!("proposal|{pid}:3|{}||2", hex::encode(&e)),
+        ]
+    );
+
+    // A rejected push writes no operation; an unchanged one writes none either, so neither
+    // queues a job.
+    let rejected = f
+        .push(
+            &f.alice,
+            pb::PushRequest {
+                bookmarks: vec![update("main", Some(&c), Some(&g))],
+                client: "test".into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(!rejected.accepted, "{rejected:?}");
+    let unchanged = f
+        .push(
+            &f.alice,
+            pb::PushRequest {
+                bookmarks: vec![update("main", Some(&t1), Some(&t1))],
+                client: "test".into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(unchanged.accepted, "{unchanged:?}");
+    indexer::index_project_with_automation(&f.state, &project, None, true)
+        .await
+        .unwrap();
+    assert_eq!(sandbox_jobs(&f).await.len(), 4);
+
+    // A later trunk move queues the exact old and new commit IDs.
+    let mut objects = Objects::new();
+    let t2 = objects.commit(30, &[&t1], "trunk 2");
+    let moved = push::publish(
+        &project,
+        push::Publish {
+            packs: Vec::new(),
+            pack: objects.finish(),
+            updates: vec![(pb::RefKind::Bookmark, update("main", Some(&t1), Some(&t2)))],
+            pins: Vec::new(),
+            description: String::new(),
+            client: "test".into(),
+            context: &push::PushContext::default(),
+            authority: push::Authority::Server,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(moved.accepted, "{moved:?}");
+    indexer::index_project_with_automation(&f.state, &project, None, true)
+        .await
+        .unwrap();
+    let mut jobs = sandbox_jobs(&f).await;
+    assert_eq!(
+        jobs.pop(),
+        Some(format!(
+            "trunk|{}|{}|{t1_hex}|",
+            moved.op_seq,
+            hex::encode(&t2)
+        ))
+    );
+    assert_eq!(jobs.len(), 4);
+
+    // Without sandbox CI (the test harness default) no job is queued, though the revision is
+    // still recorded.
+    let mut objects = Objects::new();
+    let h = objects.commit(32, &[&e], "h");
+    assert!(push_proposal(&project, objects, &e, &h).await.accepted);
+    indexer::index_project(&f.state, &project, None)
+        .await
+        .unwrap();
+    assert_eq!(f.revisions(2).await.last().unwrap().version, 4);
+    assert_eq!(sandbox_jobs(&f).await.len(), 5);
 }
 
 /// Whether the project pins `id`.

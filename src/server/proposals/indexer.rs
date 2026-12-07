@@ -35,6 +35,15 @@
 //! whose rows never committed, or a reopen whose ref never published). A proposal the indexer
 //! closes has its latest head and base pinned ([`service::pin_latest`]).
 //!
+//! When sandbox CI is configured, the same transaction also queues its jobs: a `trunk` job for
+//! every operation that moved the default bookmark to a resolved commit (server merges included),
+//! keyed by the operation and carrying the exact old and new commit IDs, and a `proposal` job for
+//! every `opened` or `pushed` revision recorded, keyed by the proposal and its version (a head
+//! that moves back still gets a fresh job). Rejected and unchanged pushes never appear in the
+//! operation log, so they queue nothing, and `group_merged` revisions run no proposal check. This
+//! walks projects without proposals too, so a trunk move is evaluated even when nobody opened a
+//! proposal on the project.
+//!
 //! [`reconcile`] runs at startup: it deletes the `pr-N` refs no proposal owns, and the anonymous
 //! proposals whose create crashed between the database rows and the `pr-N` publish (no
 //! revision, `pr-N` absent), then indexes each project.
@@ -66,6 +75,7 @@ use super::service;
 use super::stack;
 use super::stack::Stack;
 use crate::AppState;
+use crate::server::ci;
 use crate::server::entities::{project, proposal, proposal_merge_group, proposal_revision};
 use crate::server::enums::{
     ProposalEventKind, ProposalRevisionTrigger, ProposalSourceKind, ProposalState,
@@ -96,9 +106,20 @@ pub async fn index_project(
     project: &Arc<Project>,
     actor: Option<(u64, UserId)>,
 ) -> ApiResult<()> {
+    index_project_with_automation(state, project, actor, state.ci.is_some()).await
+}
+
+/// [`index_project`] with sandbox-CI job enqueueing forced on or off, so a test can cover the
+/// enqueueing without a Playpen runner. Production calls pass [`AppState::ci`]'s presence.
+pub(crate) async fn index_project_with_automation(
+    state: &AppState,
+    project: &Arc<Project>,
+    actor: Option<(u64, UserId)>,
+    automation: bool,
+) -> ApiResult<()> {
     let project_id = rows::project_id(project);
     let _guard = lock(&project_id).await;
-    index_locked(state, project, &project_id, actor.as_ref()).await
+    index_locked_with(state, project, &project_id, actor.as_ref(), automation).await
 }
 
 /// [`index_project`] for a caller that holds the project's [`lock`].
@@ -107,6 +128,16 @@ pub(super) async fn index_locked(
     project: &Project,
     project_id: &ProjectId,
     actor: Option<&(u64, UserId)>,
+) -> ApiResult<()> {
+    index_locked_with(state, project, project_id, actor, state.ci.is_some()).await
+}
+
+async fn index_locked_with(
+    state: &AppState,
+    project: &Project,
+    project_id: &ProjectId,
+    actor: Option<&(u64, UserId)>,
+    automation: bool,
 ) -> ApiResult<()> {
     project.refresh().await?;
     merge::recover(state, project, project_id).await?;
@@ -123,17 +154,21 @@ pub(super) async fn index_locked(
     let mut finished = rows::merged_after(&state.db, project_id, row.proposals_op_seq)
         .await
         .map_err(db_err)?;
+    let default_bookmark = project.config.default_bookmark.clone();
+
     let mut run = Run {
         state,
         project,
         actor,
+        automation,
         active,
         latest: HashMap::new(),
         snapshot: None,
         merges: HashMap::new(),
     };
     for seq in cursor.saturating_add(1)..=current.seq {
-        if run.active.is_empty() && finished.is_empty() {
+        // Without jobs to queue, a project with no proposal has nothing to index.
+        if !run.automation && run.active.is_empty() && finished.is_empty() {
             break;
         }
         let op = if seq == current.seq {
@@ -165,7 +200,9 @@ pub(super) async fn index_locked(
             }
             let source = &row.proposal.source_ref;
             if let Some(target) = rows::view_target(&view, rows::source_kind(&row.proposal), source)
-                && let Some(step) = run.plan_revision(&row.proposal, seq, &view, target).await?
+                && let Some(step) = run
+                    .plan_revision(&row.proposal, row.number, seq, &view, target)
+                    .await?
             {
                 steps.push(step);
             }
@@ -173,12 +210,20 @@ pub(super) async fn index_locked(
         // A final merge records the proposal's last revision at its operation.
         let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
         for row in finished.extract_if(.., |row| row.proposal.last_op_seq == Some(seq_i64)) {
-            if let Some(step) = run.plan_final(&row.proposal, seq, &view).await? {
+            if let Some(step) = run
+                .plan_final(&row.proposal, row.number, seq, &view)
+                .await?
+            {
                 steps.push(step);
             }
         }
-        if !steps.is_empty() {
-            run.write(project_id, seq, steps).await?;
+        // A trunk move of an accepted operation queues one job with its exact commit IDs.
+        let trunk = run
+            .automation
+            .then(|| trunk_move(&default_bookmark, &op))
+            .flatten();
+        if !steps.is_empty() || trunk.is_some() {
+            run.write(project_id, seq, steps, trunk).await?;
         }
     }
     let view = current.view.clone().unwrap_or_default();
@@ -189,7 +234,7 @@ pub(super) async fn index_locked(
         }
     }
     if !steps.is_empty() || cursor < current.seq {
-        run.write(project_id, current.seq, steps).await?;
+        run.write(project_id, current.seq, steps, None).await?;
     }
     Ok(())
 }
@@ -235,8 +280,10 @@ struct CutFix {
 enum Step {
     Record {
         proposal_id: ProposalId,
+        number: i32,
         latest: Latest,
         revision: proposal_revision::ActiveModel,
+        trigger: ProposalRevisionTrigger,
         actor: Option<UserId>,
         cuts: Vec<CutFix>,
     },
@@ -265,6 +312,9 @@ struct Run<'a> {
     state: &'a AppState,
     project: &'a Project,
     actor: Option<&'a (u64, UserId)>,
+    /// Whether the run queues sandbox-CI jobs for the operations it walks (in production:
+    /// sandbox CI is configured).
+    automation: bool,
     /// The draft and open proposals, updated as the run closes them.
     active: Vec<Row>,
     /// Latest revisions, loaded on first use and updated as the run records them.
@@ -327,7 +377,10 @@ impl Run<'_> {
             // A deleted `pr-N` is the server's own close or merge; a crashed one is caught up
             // by `plan_current`.
             None => Ok(None),
-            Some(target) => self.plan_revision(&proposal, op.seq, view, target).await,
+            Some(target) => {
+                self.plan_revision(&proposal, number, op.seq, view, target)
+                    .await
+            }
         }
     }
 
@@ -362,7 +415,8 @@ impl Run<'_> {
                 actor: self.actor_at(seq),
             }));
         };
-        self.plan_revision(proposal, seq, view, target).await
+        self.plan_revision(proposal, row.number, seq, view, target)
+            .await
     }
 
     /// The revision of `proposal` whose source ref is at `target` in operation `seq`, if its head
@@ -370,6 +424,7 @@ impl Run<'_> {
     async fn plan_revision(
         &mut self,
         proposal: &proposal::Model,
+        number: i32,
         seq: u64,
         view: &pb::View,
         target: &pb::RefTarget,
@@ -422,7 +477,9 @@ impl Run<'_> {
             None => Vec::new(),
         };
         let trigger = revision_trigger(previous.is_none(), merged);
-        Ok(Some(self.record(proposal, seq, next, trigger, cuts)))
+        Ok(Some(
+            self.record(proposal, number, seq, next, trigger, cuts),
+        ))
     }
 
     /// The last revision of `proposal`, which operation `seq` merged for good: its head and base
@@ -430,6 +487,7 @@ impl Run<'_> {
     async fn plan_final(
         &mut self,
         proposal: &proposal::Model,
+        number: i32,
         seq: u64,
         view: &pb::View,
     ) -> ApiResult<Option<Step>> {
@@ -458,13 +516,21 @@ impl Run<'_> {
             base: target,
         };
         let trigger = ProposalRevisionTrigger::GroupMerged;
-        Ok(Some(self.record(proposal, seq, next, trigger, Vec::new())))
+        Ok(Some(self.record(
+            proposal,
+            number,
+            seq,
+            next,
+            trigger,
+            Vec::new(),
+        )))
     }
 
-    /// The step that records revision `next` of `proposal` at operation `seq`.
+    /// The step that records revision `next` of proposal `#number` at operation `seq`.
     fn record(
         &self,
         proposal: &proposal::Model,
+        number: i32,
         seq: u64,
         next: Latest,
         trigger: ProposalRevisionTrigger,
@@ -484,8 +550,10 @@ impl Run<'_> {
         };
         Step::Record {
             proposal_id: proposal.id.clone(),
+            number,
             latest: next,
             revision,
+            trigger,
             actor,
             cuts,
         }
@@ -575,19 +643,49 @@ impl Run<'_> {
         }
     }
 
-    /// Writes `steps` and moves the cursor to `seq` in one transaction.
-    async fn write(&mut self, project_id: &ProjectId, seq: u64, steps: Vec<Step>) -> ApiResult<()> {
+    /// Writes `steps`, queues the sandbox jobs of this operation (`trunk`: the default bookmark's
+    /// move, if any) and of the revisions that run checks, and moves the cursor to `seq`, all in
+    /// one transaction.
+    async fn write(
+        &mut self,
+        project_id: &ProjectId,
+        seq: u64,
+        steps: Vec<Step>,
+        trunk: Option<(Option<String>, String)>,
+    ) -> ApiResult<()> {
         let now = Utc::now();
         let txn = self.state.db.begin().await.map_err(db_err)?;
         for step in &steps {
             match step {
                 Step::Record {
                     proposal_id,
+                    number,
                     latest,
                     revision,
+                    trigger,
                     actor,
                     cuts,
                 } => {
+                    // Only revisions that run a proposal check queue a job; `group_merged`
+                    // revisions never do, and the version keys a head that returns to an earlier
+                    // commit as a fresh check.
+                    if self.automation
+                        && matches!(
+                            trigger,
+                            ProposalRevisionTrigger::Opened | ProposalRevisionTrigger::Pushed
+                        )
+                    {
+                        ci::queue_proposal(
+                            &txn,
+                            project_id,
+                            proposal_id,
+                            *number,
+                            &latest.head,
+                            latest.version,
+                        )
+                        .await
+                        .map_err(db_err)?;
+                    }
                     revision.clone().insert(&txn).await.map_err(db_err)?;
                     for fix in cuts {
                         match &fix.new {
@@ -670,6 +768,11 @@ impl Run<'_> {
                 }
             }
         }
+        if let Some((before, after)) = &trunk {
+            ci::queue_trunk(&txn, project_id, seq, before.as_deref(), after)
+                .await
+                .map_err(db_err)?;
+        }
         advance_cursor(&txn, project_id, seq).await?;
         txn.commit().await.map_err(db_err)?;
         for step in steps {
@@ -695,6 +798,26 @@ impl Run<'_> {
         }
         Ok(())
     }
+}
+
+/// The default bookmark's move in `op`, as its exact old and new commit IDs, when the operation
+/// changed the bookmark to a resolved commit. A deletion, an unresolved target, or a change of
+/// another ref yields `None`, so only a real move is queued.
+fn trunk_move(bookmark: &str, op: &pb::StoredOperation) -> Option<(Option<String>, String)> {
+    let change = op
+        .changes
+        .iter()
+        .find(|change| change.kind() == pb::RefKind::Bookmark && change.name == bookmark)?;
+    let after = to_hex(change.new_target.as_ref()?.as_normal()?);
+    let before = change
+        .old_target
+        .as_ref()
+        .and_then(pb::RefTarget::as_normal)
+        .map(|id| to_hex(id));
+    if before.as_deref() == Some(after.as_str()) {
+        return None;
+    }
+    Some((before, after))
 }
 
 /// Moves the cursor of a project forward to `seq`, never backwards.
@@ -776,7 +899,12 @@ async fn reconcile_project(
     let stored = state.registry.storage().latest_op(storage_id).await?;
     let stored_view = stored.and_then(|op| op.view).unwrap_or_default();
     let unowned = !orphans(&stored_view, &owned_refs(&active, &pending)).is_empty();
-    if active.is_empty() && pending.is_empty() && finished.is_empty() && !unowned {
+    // With sandbox CI, a backlog may hold trunk moves (a crash after publishing, before
+    // indexing), so walk it even when no proposal needs catching up.
+    let backlog = state.ci.is_some()
+        && u64::try_from(row.op_seq).unwrap_or(0)
+            > u64::try_from(row.proposals_op_seq).unwrap_or(0);
+    if active.is_empty() && pending.is_empty() && finished.is_empty() && !unowned && !backlog {
         advance_cursor(
             &state.db,
             project_id,

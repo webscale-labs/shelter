@@ -18,6 +18,8 @@ const SERVER_OPTIONS = {
   "--project-idle-secs": "SHELTER_PROJECT_IDLE_SECS",
   "--compact-min-packs": "SHELTER_COMPACT_MIN_PACKS",
   "--cache-mib": "SHELTER_CACHE_MIB",
+  "--ci-vmm": "SHELTER_CI_VMM",
+  "--ci-image": "SHELTER_CI_IMAGE",
   "--origin": "SHELTER_ORIGIN",
   "--auth-key": "SHELTER_AUTH_KEY",
   "--github-client-id": "GITHUB_CLIENT_ID",

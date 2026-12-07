@@ -1,0 +1,140 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1790769526,
+        "narHash": "sha256-5AIVFLRcx8YAwbFTVPTs7YhwJH7JyHfAQsvXmpovcXI=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "c9fe7d12cd78d1adcd12dd15e24432dde5b155a0",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs-kache": {
+      "locked": {
+        "lastModified": 1794042290,
+        "narHash": "sha256-ziZn2PvCJE5JEEpqTdxXwJpPB+L3YqoCpTAMCzyaP3U=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "f4a03c008967841f2a0b3cb7c436fc6fc31671f6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1787394516,
+        "narHash": "sha256-pRGOQSClnXNI2iLUG6DYpsGvYcuw0drOutVZFTJNw90=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "c8f90650c15282fa8656a041bfbbd2403997a9a7",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_3": {
+      "locked": {
+        "lastModified": 1744536153,
+        "narHash": "sha256-awS2zRgF4uTwrOKwwiJcByDzDOdo3Q1rPZbiHQg/N38=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "18dd725c29603f582cf1900e0d25f9f1063dbf11",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "playpen": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1796193380,
+        "narHash": "sha256-EZ+y4kX+6c8ttstqc+TC9WB0j6L3HOA5u56Dz070HQQ=",
+        "ref": "refs/heads/master",
+        "rev": "aa6fe59cbaaab3cbbe37e54f5c3f865d9869d7cd",
+        "revCount": 12,
+        "type": "git",
+        "url": "ssh://git@github.com/webscale-labs/playpen.git"
+      },
+      "original": {
+        "ref": "refs/heads/master",
+        "rev": "aa6fe59cbaaab3cbbe37e54f5c3f865d9869d7cd",
+        "type": "git",
+        "url": "ssh://git@github.com/webscale-labs/playpen.git"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": [
+          "treat",
+          "nixpkgs"
+        ],
+        "playpen": "playpen",
+        "treat": "treat"
+      }
+    },
+    "rust-overlay": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_3"
+      },
+      "locked": {
+        "lastModified": 1794733384,
+        "narHash": "sha256-VaXNWDU+9dXckN4BlZbrcYTTd9pIscLeiknbhHX4+lk=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "treat": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_2",
+        "nixpkgs-kache": "nixpkgs-kache",
+        "rust-overlay": "rust-overlay"
+      },
+      "locked": {
+        "lastModified": 1796485551,
+        "narHash": "sha256-kSKfLrCaqMG9YBBMneMZokU/nskV33cdulsV0pp0yG0=",
+        "ref": "refs/heads/main",
+        "rev": "cb8132240502e1a2e77a4c05fe2a596180d81d72",
+        "revCount": 189,
+        "type": "git",
+        "url": "ssh://git@github.com/nasnasnasnas/treat-rewrite"
+      },
+      "original": {
+        "ref": "refs/heads/main",
+        "rev": "cb8132240502e1a2e77a4c05fe2a596180d81d72",
+        "type": "git",
+        "url": "ssh://git@github.com/nasnasnasnas/treat-rewrite"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
