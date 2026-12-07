@@ -14,12 +14,13 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::server::auth::SignedIn;
+use crate::server::db::next_work_item_scoped_id;
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
     label, project, project_collaborator, proposal, proposal_issue, thread_comment, user,
     work_item, work_item_label,
 };
-use crate::server::enums::{FormFieldType, IssueState, ProjectRole};
+use crate::server::enums::{FormFieldType, IssueState, ProjectRole, WorkItemKind};
 use crate::server::projects::read_project_header;
 use crate::server::typeid::{IssueId, IssueTypeId, ProjectId, ThreadCommentId, UserId, WorkItemId};
 use crate::server::work_item_search::{SearchSnippet, WorkItemSearch, ranked_ids};
@@ -1114,18 +1115,24 @@ pub async fn create_issue(
     Err(treat::redirect_local(format!("/{}/issues/{number}", form.path)).into())
 }
 
+/// The title and body checks shared by issue creation and editing.
+fn issue_text<'a>(title: &'a str, body: &'a str) -> treat::Result<(&'a str, &'a str)> {
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 160 {
+        return Err(bad("Use a title of 1 to 160 characters"));
+    }
+    if body.len() > BODY_LIMIT {
+        return Err(bad("Description is too long"));
+    }
+    Ok((title, body.trim()))
+}
+
 async fn insert_issue(
     db: &(impl ConnectionTrait + TransactionTrait),
     viewer: &UserId,
     form: &CreateIssueForm,
 ) -> treat::Result<i32> {
-    let title = form.title.trim();
-    if title.is_empty() || title.chars().count() > 160 {
-        return Err(bad("Use a title of 1 to 160 characters"));
-    }
-    if form.body.len() > BODY_LIMIT {
-        return Err(bad("Description is too long"));
-    }
+    let (title, body) = issue_text(&form.title, &form.body)?;
     let project = find_project(db, &form.path).await?;
     let template = effective_templates(db, &project.id)
         .await?
@@ -1136,25 +1143,23 @@ async fn insert_issue(
     let tx = db.begin().await?;
     let work_item_id = WorkItemId::new();
     let now = Utc::now();
-    // Allocate and insert in the first write of the transaction, so two contributors cannot
-    // both reserve the same project-local number or upgrade a stale SQLite read transaction.
-    #[derive(FromQueryResult)]
-    struct Number {
-        scoped_id: i32,
+    let number = next_work_item_scoped_id(&tx, &project.id).await?;
+    work_item::ActiveModel {
+        id: Set(work_item_id.clone()),
+        project_id: Set(project.id.clone()),
+        scoped_id: Set(number),
+        kind: Set(WorkItemKind::Issue),
+        created_at: Set(now),
     }
-    let number = Number::find_by_statement(statement(
-        "INSERT INTO work_items (id, project_id, scoped_id, kind, created_at)
-         SELECT ?, ?, coalesce(max(scoped_id), 0) + 1, 'issue', ? FROM work_items WHERE project_id = ?
-         RETURNING scoped_id",
-        [work_item_id.as_str().into(), project.id.as_str().into(), now.into(), project.id.as_str().into()],
-    )).one(&tx).await?.ok_or_else(|| treat::Error::internal("Issue number not allocated"))?.scoped_id;
+    .insert(&tx)
+    .await?;
     issue::ActiveModel {
         id: Set(IssueId::new()),
         work_item_id: Set(work_item_id.clone()),
         author_id: Set(viewer.clone()),
         issue_type_id: Set(template.type_id.clone()),
         name: Set(title.into()),
-        body: Set(form.body.trim().into()),
+        body: Set(body.into()),
         form_values: Set(Some(serde_json::json!(answers))),
         answer_comment_id: Set(None),
         state: Set(IssueState::Open),
@@ -1312,6 +1317,72 @@ pub async fn change_issue_state(
     active.updated_at = Set(Utc::now());
     active.update(&state.db).await.map_err(treat::Error::from)?;
     Ok(())
+}
+
+#[treat::schema]
+pub struct EditIssueForm {
+    pub path: String,
+    pub number: i32,
+    pub title: String,
+    pub body: String,
+}
+
+#[treat::schema]
+pub struct DeleteIssueForm {
+    pub path: String,
+    pub number: i32,
+}
+
+async fn manageable_issue(
+    db: &impl ConnectionTrait,
+    viewer: &user::Model,
+    path: &str,
+    number: i32,
+) -> treat::Result<issue::Model> {
+    let project = find_project(db, path).await?;
+    let issue = find_issue(db, &project.id, number)
+        .await?
+        .ok_or_else(|| missing("Issue not found"))?;
+    if !can_change_state(db, viewer, path, &issue).await? {
+        return Err(treat::Error::public(
+            "Only the author or a project maintainer can manage this issue",
+        )
+        .with_status(FailureStatus::FORBIDDEN));
+    }
+    Ok(issue)
+}
+
+#[treat::rpc(browser)]
+pub async fn edit_issue(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    form: ValidatedForm<EditIssueForm>,
+) -> ActionResult<()> {
+    let form = form.into_inner();
+    let issue = manageable_issue(&state.db, viewer.0.0.user(), &form.path, form.number).await?;
+    let (title, body) = issue_text(&form.title, &form.body)?;
+    let mut active: issue::ActiveModel = issue.into();
+    active.name = Set(title.into());
+    active.body = Set(body.into());
+    active.updated_at = Set(Utc::now());
+    active.update(&state.db).await.map_err(treat::Error::from)?;
+    Err(treat::redirect_local(format!("/{}/issues/{}", form.path, form.number)).into())
+}
+
+#[treat::rpc(browser)]
+pub async fn delete_issue(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    form: ValidatedForm<DeleteIssueForm>,
+) -> ActionResult<()> {
+    let form = form.into_inner();
+    let issue = manageable_issue(&state.db, viewer.0.0.user(), &form.path, form.number).await?;
+    // The work item owns the issue, labels, and discussion; deleting it cascades to them.
+    work_item::Entity::delete_by_id(issue.work_item_id)
+        .exec(&state.db)
+        .await
+        .map_err(treat::Error::from)?;
+    Err(treat::redirect_local(format!("/{}/issues", form.path)).into())
 }
 
 /// The kind of change the issue detail sidebar or reply menu asks for.
@@ -1786,6 +1857,27 @@ mod tests {
             .await
             .unwrap();
         assert!(search.issues(&ids[0], "fetch").await.unwrap().is_empty());
+        let latest = find_issue(db, &ids[0], 2).await.unwrap().unwrap();
+        work_item::Entity::delete_by_id(latest.work_item_id)
+            .exec(db)
+            .await
+            .unwrap();
+        assert_eq!(
+            insert_issue(
+                db,
+                &viewer.id,
+                &CreateIssueForm {
+                    path: "mira/first".into(),
+                    template: "bug".into(),
+                    title: "Still hangs after restart".into(),
+                    body: String::new(),
+                    answers: r#"{"0":"Run clone","1":"Clone succeeds","2":"Clone hangs"}"#.into(),
+                },
+            )
+            .await
+            .unwrap(),
+            3
+        );
     }
 
     #[tokio::test]

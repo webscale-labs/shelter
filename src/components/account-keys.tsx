@@ -239,45 +239,45 @@ export function SigningKeysCard({
       {!fresh ? (
         <ReauthNotice action="add a signing key" />
       ) : (
-      <form
-        {...form.props}
-        className="flex flex-col gap-2.5"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void form.submit().then((outcome) => {
-            if (outcome.type === "success") form.reset({ title: "", publicKey: "" });
-          });
-        }}
-      >
-        {form.hidden}
-        <h3 className="text-label font-semibold">Add a key</h3>
-        <Field>
-          <label htmlFor={title.id} className="text-caption font-semibold">
-            Title
-          </label>
-          <Input {...title.input({ placeholder: "e.g. laptop", maxLength: 100 })} />
-          <FieldError>{title.issues.length > 0 && <FieldErrors field={title} />}</FieldError>
-        </Field>
-        <Field>
-          <label htmlFor={publicKey.id} className="text-caption font-semibold">
-            Public key
-          </label>
-          <Textarea
-            {...publicKey.textarea({
-              placeholder: "ssh-ed25519 AAAA… you@example.com",
-              rows: 3,
-              spellCheck: false,
-              autoComplete: "off",
-            })}
-            className="font-mono text-caption"
-          />
-          <FieldError>{publicKey.issues.length > 0 && <FieldErrors field={publicKey} />}</FieldError>
-        </Field>
-        <FormErrors form={form} />
-        <Button type="submit" className="self-end" disabled={form.pending}>
-          Add key
-        </Button>
-      </form>
+        <form
+          {...form.props}
+          className="flex flex-col gap-2.5"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void form.submit().then((outcome) => {
+              if (outcome.type === "success") form.reset({ title: "", publicKey: "" });
+            });
+          }}
+        >
+          {form.hidden}
+          <h3 className="text-label font-semibold">Add a key</h3>
+          <Field>
+            <label htmlFor={title.id} className="text-caption font-semibold">
+              Title
+            </label>
+            <Input {...title.input({ placeholder: "e.g. laptop", maxLength: 100 })} />
+            <FieldError>{title.issues.length > 0 && <FieldErrors field={title} />}</FieldError>
+          </Field>
+          <Field>
+            <label htmlFor={publicKey.id} className="text-caption font-semibold">
+              Public key
+            </label>
+            <Textarea
+              {...publicKey.textarea({
+                placeholder: "ssh-ed25519 AAAA… you@example.com",
+                rows: 3,
+                spellCheck: false,
+                autoComplete: "off",
+              })}
+              className="font-mono text-caption"
+            />
+            <FieldError>{publicKey.issues.length > 0 && <FieldErrors field={publicKey} />}</FieldError>
+          </Field>
+          <FormErrors form={form} />
+          <Button type="submit" className="self-end" disabled={form.pending}>
+            Add key
+          </Button>
+        </form>
       )}
 
       <div className="flex flex-col gap-2 rounded-md border border-border bg-card-muted px-3 py-2.5">

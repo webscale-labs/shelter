@@ -2,8 +2,8 @@
 
 use sea_orm::sea_query::Index;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    SqlxSqliteConnector,
+    ConnectionTrait, DatabaseConnection, DbBackend, DbErr, FromQueryResult, SqlxSqliteConnector,
+    Statement,
 };
 use treat::assets::sqlx::SqlitePool;
 
@@ -68,10 +68,33 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
             .if_not_exists(),
     )
     .await?;
+    // Project-local work item numbers come from a persistent sequence, so a deleted issue or
+    // proposal never frees its number for reuse. See [`next_work_item_scoped_id`].
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "CREATE TABLE IF NOT EXISTS work_item_numbers (
+             project_id TEXT PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
+             last_id INTEGER NOT NULL
+         ) WITHOUT ROWID",
+    ))
+    .await?;
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "INSERT INTO work_item_numbers (project_id, last_id)
+         SELECT project_id, max(scoped_id) FROM work_items GROUP BY project_id
+         ON CONFLICT(project_id) DO UPDATE SET last_id = max(last_id, excluded.last_id)",
+    ))
+    .await?;
     Ok(())
 }
 
 /// Allocates the next project-local `scoped_id` (`#1`, `#2`, ...) for `project_id`.
+///
+/// The number is the larger of the project's highest existing number and its persistent
+/// sequence, plus one, and the sequence is then advanced to it. Inserting the sequence row
+/// first also takes SQLite's write lock, so two contributors cannot reserve the same number.
+/// A deleted work item keeps its number out of circulation, and projects predating the
+/// sequence adopt their highest existing number on the next allocation.
 ///
 /// Call inside a database transaction when inserting a new [`work_item::Model`] alongside its
 /// [`issue::Model`] or [`proposal::Model`].
@@ -79,16 +102,28 @@ pub async fn next_work_item_scoped_id<C: ConnectionTrait>(
     db: &C,
     project_id: &ProjectId,
 ) -> Result<i32, DbErr> {
-    let latest = work_item::Entity::find()
-        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
-        .order_by_desc(work_item::Column::ScopedId)
-        .one(db)
-        .await?;
-    match latest {
-        Some(item) => item
-            .scoped_id
-            .checked_add(1)
-            .ok_or_else(|| DbErr::Custom("work item scoped_id overflow".to_owned())),
-        None => Ok(1),
+    #[derive(FromQueryResult)]
+    struct Number {
+        last_id: i64,
     }
+    Number::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO work_item_numbers (project_id, last_id)
+         SELECT ?, coalesce(max(scoped_id), 0) + 1 FROM work_items WHERE project_id = ?
+         ON CONFLICT(project_id) DO UPDATE SET last_id = max(last_id, (
+             SELECT coalesce(max(scoped_id), 0) FROM work_items WHERE project_id = ?)) + 1
+         RETURNING last_id",
+        [
+            project_id.as_str().into(),
+            project_id.as_str().into(),
+            project_id.as_str().into(),
+        ],
+    ))
+    .one(db)
+    .await?
+    .ok_or_else(|| DbErr::Custom("work item scoped_id not allocated".to_owned()))
+    .and_then(|row| {
+        i32::try_from(row.last_id)
+            .map_err(|_| DbErr::Custom("work item scoped_id overflow".to_owned()))
+    })
 }

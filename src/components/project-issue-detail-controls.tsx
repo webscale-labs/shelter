@@ -8,12 +8,13 @@ import MoreHorizontalIcon from "@hugeicons/core-free-icons/MoreHorizontalIcon";
 import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
 import Tick02Icon from "@hugeicons/core-free-icons/Tick02Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { useField, useForm } from "@treatjs/react";
-import { changeIssueState, updateIssueDetail } from "$/issues";
+import { FormErrors, useField, useForm } from "@treatjs/react";
+import { changeIssueState, deleteIssue, updateIssueDetail } from "$/issues";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLinkItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -255,7 +256,7 @@ function PickerCheck({ checked, glyph = false, className }: { checked: boolean; 
   );
 }
 
-/** The ••• menu of an issue: copy its link, and close or reopen it for someone who may. */
+/** Issue actions shown on both desktop and mobile. */
 export function IssueDetailActions({
   path,
   number,
@@ -270,6 +271,7 @@ export function IssueDetailActions({
   mobile?: boolean;
 }) {
   const uid = React.useId();
+  const [confirmDelete, setConfirmDelete] = React.useState(false);
   const form = useForm(changeIssueState, {
     key: `issue-actions#${path}#${number}#${uid}#${closed ? "closed" : "open"}`,
     initial: { path, number, closed: !closed },
@@ -277,6 +279,12 @@ export function IssueDetailActions({
   const pathField = useField(form.fields.path);
   const numberField = useField(form.fields.number);
   const closedField = useField(form.fields.closed);
+  const deletion = useForm(deleteIssue, {
+    key: `issue-delete#${path}#${number}#${uid}`,
+    initial: { path, number },
+  });
+  const deletePath = useField(deletion.fields.path);
+  const deleteNumber = useField(deletion.fields.number);
   return (
     <>
       <form {...form.props} hidden>
@@ -297,14 +305,36 @@ export function IssueDetailActions({
           {canChangeState && (
             <>
               <DropdownMenuSeparator />
+              <DropdownMenuLinkItem href={projectHref(path, "/issues/[number]/edit", { number })}>Edit issue</DropdownMenuLinkItem>
               <DropdownMenuItem disabled={form.pending} onClick={() => { void form.submit(); }}>
                 <HugeiconsIcon icon={CheckmarkBadge01Icon} strokeWidth={2} />
                 {closed ? "Reopen issue" : "Close issue"}
               </DropdownMenuItem>
+              <DropdownMenuItem className="text-destructive" onClick={() => setConfirmDelete(true)}>Delete issue…</DropdownMenuItem>
             </>
           )}
         </DropdownMenuContent>
       </DropdownMenu>
+      {canChangeState && (
+        <AlertDialog open={confirmDelete} onOpenChange={(open) => { if (!deletion.pending) setConfirmDelete(open); }}>
+          <AlertDialogContent>
+            <form {...deletion.props} className="flex flex-col gap-3.5">
+              {deletion.hidden}
+              <input {...deletePath.input({ type: "hidden" })} />
+              <input {...deleteNumber.input({ type: "hidden" })} />
+              <AlertDialogHeader>
+                <AlertDialogTitle>Delete issue #{number}?</AlertDialogTitle>
+                <AlertDialogDescription>This permanently removes the issue and its discussion. This cannot be undone.</AlertDialogDescription>
+              </AlertDialogHeader>
+              <FormErrors form={deletion} />
+              <AlertDialogFooter>
+                <AlertDialogCancel disabled={deletion.pending}>Cancel</AlertDialogCancel>
+                <AlertDialogAction type="submit" disabled={deletion.pending}>Delete issue</AlertDialogAction>
+              </AlertDialogFooter>
+            </form>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
     </>
   );
 }

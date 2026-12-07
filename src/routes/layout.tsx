@@ -37,6 +37,8 @@ const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem("dogwoman-
 /** The site section of each route of the site shell that has one. */
 const SITE_SECTIONS: Partial<Record<string, SiteSection>> = {
   "/": "projects",
+  "/proposals": "proposals",
+  "/issues": "issues",
 };
 
 /**

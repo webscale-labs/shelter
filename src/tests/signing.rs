@@ -243,7 +243,12 @@ async fn rest_adds_lists_and_deletes_signing_keys() {
     assert_eq!(json_body(response).await["code"], "bad_title");
 
     // Without a comment or a title, the title is the algorithm.
-    let response = rest_add(&state, &bob, json!({ "public_key": public_line(&key(5, "")) })).await;
+    let response = rest_add(
+        &state,
+        &bob,
+        json!({ "public_key": public_line(&key(5, "")) }),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::CREATED);
     assert_eq!(json_body(response).await["title"], "ssh-ed25519");
 

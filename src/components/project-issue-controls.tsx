@@ -52,7 +52,7 @@ export function IssueVote({
   formKey,
 }: {
   path: string;
-  item: IssueSummary;
+  item: Pick<IssueSummary, "number" | "votes" | "voted">;
   size?: "sm" | "default";
   className?: string;
   formKey?: string;
