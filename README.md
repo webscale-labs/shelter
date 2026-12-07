@@ -1,18 +1,65 @@
 # Shelter
 
-Shelter is a self-hosted Jujutsu-native code forge for hosting, collaborating on, and building software.
+Shelter is a self-hosted code forge (similar in spirit to GitHub or GitLab) built around [Jujutsu (`jj`)](https://jj-vcs.dev) instead of Git.
 
-Unlike Git forges that treat [Jujutsu (`jj`)](https://jj-vcs.dev) as a Git client, Shelter speaks its own Jujutsu-native sync protocol: it indexes change IDs across rewrites, stores conflicted commits and bookmarks as ordinary data, and applies fetches with `jj` semantics — while still exposing read-only Git Smart HTTP for CI, package managers, and plain `git` users.
+Unlike Git forges that only accept `jj` through Git compatibility, Shelter speaks its own Jujutsu-native sync protocol. It tracks change IDs across rewrites, stores conflicted commits and bookmarks as ordinary data, and applies fetches with `jj` semantics. For CI, package managers, and plain `git` users, every project is still available over read-only Git Smart HTTP.
+
+## Key terms and why we chose this stack
+
+Shelter builds on a few newer tools outside the usual Git and Node.js stack. Here is a quick guide to the terms that come up throughout this repo and why we went with them.
+
+- **Jujutsu (`jj`):** A newer version control system that works alongside or instead of Git. Whereas Git centers on immutable commits, Jujutsu centers on *changes*: when you edit a change, `jj` creates a new underlying commit while keeping the same **change ID** and automatically rebasing any child changes on top. Branches are just **bookmarks** pointing at changes, merge conflicts can be recorded directly inside commits rather than blocking your work, and **revsets** are a small query language for selecting sets of changes (for example, everything between two revisions).
+- **Why Jujutsu instead of Git?** Hosting the Git protocol directly is expensive on the server and notoriously hard to protect from AI scrapers hammering dynamic repository URLs. Designing around Jujutsu and our own sync protocol (`shelter.v1`) makes hosting simpler, lets code review follow changes cleanly across rewrites and conflicts, and gives us a better foundation for future developer tooling. We still expose read-only Git access so standard `git` clients can clone any project.
+- **Proposals and merge groups:** Proposals are Shelter's equivalent of pull requests. Because Jujutsu makes it natural to stack several small changes on top of one another, a single proposal can be split with **cut points** into **merge groups**. Maintainers can merge the bottom group while the server automatically rebases the remaining changes onto trunk.
+- **Nix, flakes, and binary caches:** Nix is a reproducible package manager and build system. Instead of writing ad-hoc CI scripts in YAML, a project declares its dependencies, packages, and checks in `flake.nix` (with exact versions pinned in `flake.lock`). When Shelter runs CI on trunk, it saves the compiled outputs (packaged as `.nar` archives) into a **Nix binary cache** so contributors can download pre-built binaries instead of compiling from scratch.
+- **Playpen:** A lightweight VM sandbox that runs Nix evaluation and CI checks inside disposable Linux virtual machines, filling the same role as an isolated GitHub Actions runner.
+- **Treat:** Nea's custom full-stack framework for Rust and React. Conceptually it works much like Next.js (file-based routing, server rendering, and server functions called from React), except the backend is written in Rust and automatically generates typed TypeScript bindings for the frontend.
+
+## Responsibility split
+
+In our original proposal ([src/proposal.typ](src/proposal.typ)), we divided the project along backend/VCS vs. forge/CI lines:
+
+- Nea was set to own the version-control and storage backend, the Shelter CLI and remote protocol, repository creation/import/deletion, file/diff/history/op-log browsing, the repository homepage and core navigation, and remaining design-system integration.
+- Leah was set to own the full CI subsystem (sandbox lifecycle, evaluation/builds, logs/status, artifacts, cache reads/writes, and CI UI), flake/output visualization, authentication/accounts/profiles, issues, proposals, releases, project settings, secret management, and wiki management/rendering.
+
+As the project came together, some of that shifted in practice, especially around shared backend infrastructure and CI. Pulling from our commit history across Shelter and its companion repos:
+
+- Nea built the `shelter-server` VCS/storage engine, `shelter-proto`, the `shl` CLI, the conformance suite, read-only Git Smart HTTP, and the `jj-lib` project read layer (`Snapshot`, Treat RPCs, and the `/api/v1` REST API). Beyond the initial split, Nea also built the Treat framework (`treat-rewrite`) and the Dogwoman design system (`dogwoman-design-system`), the app shell and command palette (`⌘K` / `Ctrl+K`) with work-item search, the Code page (file tree, symbols, and history rail) and revset Compare page, the initial Flake page (`flake.nix`/`flake.lock` static parser and UI), the proposals backend and `shl pr` CLI (anonymous proposal refs, merge groups, auto-rebase, reviews, and inline threads), the initial releases backend and UI (drafts, publishing, and deterministic `.tar.gz` archives), sandboxed Playpen CI execution (proposal checks, trunk builds, and offline flake evaluation), API tokens, trunk protection, SSH commit signature verification, issue editing/deletion and worklists, project creation, and server error-handling cleanup.
+- Leah initialized the repository and local Treat setup, migrated all 28 database schemas to SeaORM 2.0 (TypeIDs, enums, and startup schema sync) along with `.env` loading, and built GitHub OAuth2 authentication, server sessions, and the admin invite directory. Leah also built contributor profiles and independent browser/CLI session management, the project settings UI (trunk rules, custom issue types, and Danger Zone scheduled deletion), the issues web UI (lists, detail views, templates, assignees, and upvotes), the project proposals web UI (proposals index, filters, new bookmark proposal form, merge-group cut points, reviews, and inline diff threads), the signed per-project Nix binary cache (`nix_cache.rs`, NAR export/serving, and `shelter_builds`) with pinned release package downloads, and the initial README draft.
+
+## Differences from the MVP
+
+Here is how the finished app compares to the End of Semester MVP and tech stack outlined in [src/proposal.typ](src/proposal.typ).
+
+### Stack and architecture
+
+- SQLite instead of PostgreSQL. Shelter runs on SQLite through SeaORM 2.0, sharing one connection pool with Treat Assets and VCS metadata. Object storage supports both local disk and S3-compatible buckets.
+- Playpen instead of CubeSandbox, all in one binary. Sandboxed Nix evaluation and CI checks run in disposable [Playpen](https://github.com/webscale-labs/playpen) VMs (`x86_64-linux`) managed directly by `shelter-server`, rather than split across three separate backend services. Treat was ready in time, so we never needed the Next.js fallback.
+
+### Built beyond the MVP
+
+- Full `shl` CLI instead of basic push/pull. The MVP scoped the CLI down to pushing and pulling with no proposal commands. In practice, `shl` ships as a full `jj` 0.44 binary extended with `shl pr` (create, update, list, checkout, and merge groups), `shl project`, `shl remote`, `shl server`, `shl auth` (device flow), and `shl key`, while staying compatible with stock `jj` 0.44.
+- Read-only Git Smart HTTP. Not part of the MVP, but every project can now be cloned and fetched with plain `git` (protocol v1 and v2, including shallow `--depth` clones).
+- Advanced code review, stacked proposals, and web proposal creation. The MVP left out advanced code review and creating proposals from the web. Shelter includes inline diff comment threads tracked across rewrites, per-file `Viewed` checkboxes, per-change review progress, stacked merge groups with cut points and server-side auto-rebase, anonymous proposal refs (`pr-N`), and a web form for opening bookmark proposals.
+- Historical code browsing, symbols, and file history. The MVP limited file browsing to the current state with no history views. The Code page lets you browse any revision or revset via the Changes rail, inspect individual changes, view per-file commit history, and jump to parsed symbols, alongside the revset Compare page.
+- Signed per-project Nix binary cache and richer releases. Releases generate deterministic `.tar.gz` source archives, pin exact-commit Nix package NARs from passing trunk builds, and serve a signed per-project Nix binary cache (`nix-cache-info`, `.narinfo`, and NAR endpoints) with copyable `nix copy` and `nix profile install` commands.
+- REST API and protocol spec. The MVP scoped out a documented API; Shelter ships a JSON REST API under `/api/v1` plus a normative `shelter.v1` protocol specification with conformance vectors.
+- Worklists, command palette, and account administration. Global `/issues` and `/proposals` worklists, `⌘K` / `Ctrl+K` quick search and list filtering, contributor profiles, an admin invite directory, separate browser and CLI session management, and 7-day scheduled project deletion instead of immediate deletion.
+
+### Still out of scope
+
+- Intentional MVP exclusions that remain unbuilt: no wiki repositories or pages, no web file or README editing, no user or email notifications, no multi-tenancy, no homepage inbox or feedback form, no secret management, pipelines, or pushing to external Nix caches. The whole site remains invite-only behind GitHub OAuth sign-in.
+- CI test formatting and release signing: sandboxed CI runs Nix flake evaluation, builds, and checks with captured logs and pass/fail status rather than parsing a custom structured unit-test JSON format. Release downloads don't yet have a separate release-signing key or `shelter verify` tool.
 
 ## Features
 
-- **Jujutsu-native hosting & sync** — Custom HTTP/protobuf sync protocol (`shelter.v1`) with content-addressed pack storage (local disk or S3), linearizable atomic pushes, and cached full clones.
-- **`shl` CLI** — A complete `jj` 0.44 binary extended with Shelter commands (`shl clone`, `shl fetch`, `shl push`, `shl pr`, `shl project`, `shl remote`, `shl server`, `shl auth`, `shl key`), compatible with stock `jj` 0.44 in the same workspace.
-- **Proposals & merge groups** — Review named bookmarks or anonymous proposal-owned refs (`pr-N`), split stacks into merge groups with cut points, track inline diff comments across rewrites, and let the server auto-rebase remaining groups on partial merges.
-- **Code, changes, issues & releases** — Browse files, symbols, diffs, and conflict regions; track issues with full-text search and `⌘K` / `Ctrl+K` navigation; publish immutable releases with deterministic `.tar.gz` source archives and pinned Nix package downloads.
-- **Nix flakes, sandboxed CI & binary cache** — Inspect `flake.nix` and `flake.lock`, run sandboxed Nix CI checks inside [Playpen](https://github.com/webscale-labs/playpen) VMs on proposals and trunk pushes, and serve a signed per-project Nix binary cache from passing trunk builds.
-- **Access control & signing** — Invite-only GitHub OAuth2 web sign-in, device-flow API tokens for CLI and Git access, SSH commit signature verification, and configurable trunk protection rules.
-- **Read-only Git Smart HTTP** — Clone and fetch any project with plain `git` (protocol v1 and v2, including `--depth` shallow clones).
+- Jujutsu-native hosting and sync over a custom HTTP/protobuf protocol (`shelter.v1`), backed by content-addressed pack storage (local disk or S3), linearizable atomic pushes, and cached full clones.
+- The `shl` CLI: a full `jj` 0.44 binary with Shelter commands (`shl clone`, `shl fetch`, `shl push`, `shl pr`, `shl project`, `shl remote`, `shl server`, `shl auth`, `shl key`) that works alongside stock `jj` 0.44 in the same workspace.
+- Proposals and merge groups for both named bookmarks and anonymous proposal-owned refs (`pr-N`), with cut points for stacked merges, inline diff comments that survive rewrites, and server-side auto-rebasing after partial merges.
+- Code, changes, issues, and releases: browse files, symbols, diffs, and conflict regions; search and filter issues and proposals from the `⌘K` / `Ctrl+K` palette; publish immutable releases with deterministic `.tar.gz` source archives and pinned Nix package downloads.
+- Nix flakes, sandboxed CI, and binary cache: inspect `flake.nix` and `flake.lock`, run sandboxed Nix CI checks inside [Playpen](https://github.com/webscale-labs/playpen) VMs on proposals and trunk pushes, and serve a signed per-project Nix binary cache populated by passing trunk builds.
+- Access control and signing: invite-only GitHub OAuth2 sign-in, device-flow API tokens for CLI and Git access, SSH commit signature verification, and configurable trunk protection rules.
+- Read-only Git Smart HTTP (protocol v1 and v2, including `--depth` shallow clones) so plain `git` clients can clone and fetch any project.
 
 ## Workspace layout
 
@@ -27,21 +74,21 @@ Unlike Git forges that treat [Jujutsu (`jj`)](https://jj-vcs.dev) as a Git clien
 ### Prerequisites
 
 - [Nix](https://nixos.org/) with flakes enabled
-- Node.js / `npm`
+- Node.js and `npm`
 - Local checkouts of both `shelter` and `treat-rewrite`
 
-### Setup & local development
+### Setup and local development
 
-Do not run `npm install` or `bun install` before `npm run setup` — setup builds and packs local Treat tarballs into `.treat-local/`.
+Skip `npm install` and `bun install` at first and run `npm run setup` instead. Setup builds and packs the local Treat tarballs into `.treat-local/` before installing dependencies.
 
 ```sh
 npm run setup -- /absolute/path/to/treat-rewrite
 npm run dev
 ```
 
-Open `http://127.0.0.1:3000`. The Shelter sync protocol is served under `/api/shelter/v1` and the JSON REST API under `/api/v1`.
+Once it's up, open `http://127.0.0.1:3000`. The sync protocol lives at `/api/shelter/v1` and the JSON REST API at `/api/v1`.
 
-To enable web sign-in locally, create a GitHub OAuth App with callback URL `http://127.0.0.1:3000/sign-in/github/callback` and export:
+For local web sign-in, create a GitHub OAuth App with `http://127.0.0.1:3000/sign-in/github/callback` as the callback URL and export:
 
 ```sh
 export SHELTER_ORIGIN=http://127.0.0.1:3000
@@ -50,24 +97,24 @@ export GITHUB_CLIENT_SECRET=<your-client-secret>
 export SHELTER_ADMIN_GITHUB_LOGINS=<your-github-username>
 ```
 
-You can pass a custom address or server flags to `npm run dev`:
+You can also pass a custom listen address or server flags straight to `npm run dev`:
 
 ```sh
 npm run dev -- --address 127.0.0.1:3100 --data /tmp/shelter-data
 ```
 
-### Nix dev shell & sandboxed CI guest
+### Nix dev shell and sandboxed CI guest
 
-The repository is a Nix flake providing Treat's development shell and the Playpen CI guest:
+The repo includes a Nix flake with Treat's dev shell and the Playpen CI guest:
 
 ```sh
 nix develop                                 # enter the dev shell (rustc, pinned Bun, tools)
 nix build .#ci-guest.vmm .#ci-guest.image   # build the sandboxed CI runner and image
 ```
 
-To enable sandboxed CI in the server, pass the built paths via `--ci-vmm` / `SHELTER_CI_VMM` and `--ci-image` / `SHELTER_CI_IMAGE`.
+Pass the built paths via `--ci-vmm` / `SHELTER_CI_VMM` and `--ci-image` / `SHELTER_CI_IMAGE` to turn on sandboxed CI in the server.
 
-### Common development commands
+### Common commands
 
 ```sh
 npm run gen              # regenerate Treat TypeScript bindings
@@ -80,14 +127,14 @@ scripts/e2e.sh           # end-to-end test with shl, stock jj, and git
 
 ## Using the CLI
 
-Build `shl` and add it to your `PATH`:
+Build `shl` and put it on your `PATH`:
 
 ```sh
 cargo build -p shelter-cli
 export PATH="$PWD/target/debug:$PATH"
 ```
 
-Register a server, sign in, create a project, and push:
+Add a server, sign in, create a project, and push:
 
 ```sh
 shl server add local http://127.0.0.1:3000   # first server becomes the default
@@ -111,11 +158,11 @@ shl pr list
 shl pr checkout 1
 ```
 
-Wherever a command takes a project reference, it accepts a full URL (`https://shelter.example.com/alice/demo`), `ALIAS:PATH` (`local:alice/demo`), or a bare `owner/name` on the default server.
+Anywhere a command expects a project reference, you can pass a full URL (`https://shelter.example.com/alice/demo`), `ALIAS:PATH` (`local:alice/demo`), or a bare `owner/name` on your default server.
 
 ### Using Shelter from stock `jj`
 
-Because `shl` uses jj's Git backend and matches `jj` 0.44's repository format, you can keep using stock `jj` 0.44 locally and invoke Shelter commands as `jj shl …` by adding these aliases to your `jj` user config (`jj config edit --user`):
+Since `shl` uses jj's Git backend and matches `jj` 0.44's repository format, you can keep using stock `jj` 0.44 day to day and call Shelter as `jj shl …`. Add these aliases in `jj config edit --user`:
 
 ```toml
 [aliases]
@@ -123,33 +170,33 @@ shl = ["util", "exec", "--", "sh", "-c", 'if [ -n "$JJ_WORKSPACE_ROOT" ]; then e
 shelter = ["shl"]
 ```
 
-See [docs/cli.md](docs/cli.md) for the full command reference.
+Check [docs/cli.md](docs/cli.md) for the full command reference.
 
 ## Read-only Git access
 
-Every project is also served as a read-only Git repository over Smart HTTP (v1 and v2). Bookmarks map to branches, tags to tags, and the default bookmark to `HEAD` (conflicted refs are omitted):
+Every project is also served over read-only Git Smart HTTP (v1 and v2). Bookmarks show up as branches, tags as tags, and the default bookmark as `HEAD` (conflicted refs are skipped):
 
 ```sh
 git clone https://shelter.example.com/alice/demo.git
 git clone --depth 1 https://shelter.example.com/alice/demo.git
 ```
 
-Authenticate with any username and a Shelter API token as the password. `git push` is disabled — push with `shl push`.
+When prompted for credentials, use any username with a Shelter API token as the password. `git push` is disabled; use `shl push` instead.
 
 ## Project Nix binary cache
 
-Each project serves a signed Nix binary cache populated by passing trunk CI builds. Add it to your Nix configuration using the public key logged by `shelter-server` at startup (`nix-cache.key` in `--data`):
+Passing trunk CI builds automatically populate a signed per-project Nix binary cache. Add a project's cache to your Nix config using the public key `shelter-server` logs on startup (stored at `nix-cache.key` inside `--data`):
 
 ```nix
 nix.settings.substituters = [ "https://<host>/api/v1/projects/<owner>/<name>/nix-cache" ];
 nix.settings.trusted-public-keys = [ "shelter-cache:<public-key>" ];
 ```
 
-Private caches authenticate with a Shelter API token via Nix's `netrc-file` (`machine <host> password <token>`).
+For private caches, authenticate with a Shelter API token through Nix's `netrc-file` (`machine <host> password <token>`).
 
-## Server configuration & operations
+## Server configuration and operations
 
-`shelter-server` accepts CLI flags or matching environment variables:
+`shelter-server` reads configuration from CLI flags or matching environment variables:
 
 | Flag | Environment variable | Default | Description |
 | --- | --- | --- | --- |
@@ -168,7 +215,7 @@ Private caches authenticate with a Shelter API token via Nix's `netrc-file` (`ma
 
 ### Maintenance subcommands
 
-`shelter-server` also ships subcommands for storage maintenance and token management:
+`shelter-server` includes a few admin subcommands for storage cleanup and API tokens:
 
 ```sh
 shelter-server prune <owner/name>                       # remove unreachable objects
@@ -180,9 +227,9 @@ shelter-server token revoke --user <github-login> <key>
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md) — System architecture and key design decisions
-- [docs/cli.md](docs/cli.md) — Complete `shl` CLI guide
-- [docs/storage.md](docs/storage.md) — Pack storage, operation log, caches, compaction, and pruning
-- [docs/operations.md](docs/operations.md) — Running Shelter in production, access control, tokens, and upgrades
-- [docs/protocol/specification.md](docs/protocol/specification.md) — Normative Shelter protocol specification ([conformance vectors](conformance/README.md))
-- [agent-docs/README.md](agent-docs/README.md) — Internal contributor & agent documentation (database schema, auth, proposals, releases, Nix cache)
+- [docs/architecture.md](docs/architecture.md): system architecture and key design decisions
+- [docs/cli.md](docs/cli.md): complete `shl` CLI guide
+- [docs/storage.md](docs/storage.md): pack storage, operation log, caches, compaction, and pruning
+- [docs/operations.md](docs/operations.md): running Shelter in production, access control, tokens, and upgrades
+- [docs/protocol/specification.md](docs/protocol/specification.md): normative Shelter protocol specification ([conformance vectors](conformance/README.md))
+- [agent-docs/README.md](agent-docs/README.md): internal contributor and agent docs (database schema, auth, proposals, releases, Nix cache)
