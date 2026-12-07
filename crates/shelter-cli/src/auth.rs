@@ -1,5 +1,3 @@
-//! `shl auth`: credentials for Shelter servers.
-
 use std::io::BufRead as _;
 use std::io::IsTerminal as _;
 use std::io::Write as _;
@@ -8,21 +6,20 @@ use std::process::Stdio;
 use jj_cli::command_error::CommandError;
 use jj_cli::command_error::user_error;
 use jj_cli::ui::Ui;
+use shelter_proto::http::DEVICE_CLIENT_ID;
+use shelter_proto::http::DEVICE_CODE_PATH;
+use shelter_proto::http::DEVICE_SCOPE;
+use shelter_proto::http::DEVICE_TOKEN_PATH;
+use shelter_proto::rest::strip_controls;
 use treat_auth::device::Login;
 use treat_auth::device::LoginError;
 
 use crate::client;
 use crate::client::Client;
-use crate::client::strip_controls;
 use crate::credentials;
 use crate::credentials::Credential;
 use crate::runtime::net;
-use crate::servers::ServersFile;
-use crate::user_err;
-
-/// The device client of `shl` on Shelter servers, and its one scope.
-const DEVICE_CLIENT_ID: &str = "shl";
-const DEVICE_SCOPE: &str = "api";
+use crate::servers;
 
 #[derive(clap::Subcommand, Clone, Debug)]
 pub enum AuthCommand {
@@ -86,9 +83,7 @@ fn read_secret(ui: &Ui, prompt: &str) -> Result<String, CommandError> {
 }
 
 fn server_url(server: Option<&str>) -> Result<String, CommandError> {
-    ServersFile::load()
-        .and_then(|servers| servers.server_url(server))
-        .map_err(user_err)
+    servers::server_url(server).map_err(user_error)
 }
 
 fn login_error(server_url: &str, err: LoginError) -> CommandError {
@@ -104,16 +99,14 @@ fn login_error(server_url: &str, err: LoginError) -> CommandError {
     user_error(format!("Signing in to {server_url} failed: {err}")).hinted(hint)
 }
 
-/// Signs in to `server_url` with the device authorization grant and returns
-/// the API token.
 async fn device_login(ui: &Ui, server_url: &str, open: bool) -> Result<String, CommandError> {
     let mut login = Login::new(
-        &format!("{server_url}/api/device/code"),
-        &format!("{server_url}/api/device/token"),
+        &format!("{server_url}{DEVICE_CODE_PATH}"),
+        &format!("{server_url}{DEVICE_TOKEN_PATH}"),
         DEVICE_CLIENT_ID,
     )
     .map_err(|err| login_error(server_url, err))?
-    .http_client(client::http_client().map_err(user_err)?);
+    .http_client(client::http_client().map_err(user_error)?);
     let verification = net(login.start([DEVICE_SCOPE]))
         .await
         .map_err(|err| login_error(server_url, err))?;
@@ -182,10 +175,14 @@ pub async fn cmd_auth(ui: &mut Ui, subcommand: AuthCommand) -> Result<(), Comman
                     password: read_secret(ui, "Password")?,
                     username,
                 },
-                None if with_token => Credential::Bearer(read_secret(ui, "Token")?),
-                None => Credential::Bearer(device_login(ui, &server_url, !no_browser).await?),
+                None if with_token => Credential::Bearer {
+                    token: read_secret(ui, "Token")?,
+                },
+                None => Credential::Bearer {
+                    token: device_login(ui, &server_url, !no_browser).await?,
+                },
             };
-            credentials::store(&server_url, credential).map_err(user_err)?;
+            credentials::store(&server_url, credential).map_err(user_error)?;
             writeln!(ui.status(), "Stored credentials for {server_url}")?;
             if credentials::env_token_set() {
                 writeln!(
@@ -196,7 +193,7 @@ pub async fn cmd_auth(ui: &mut Ui, subcommand: AuthCommand) -> Result<(), Comman
         }
         AuthCommand::Status { server } => {
             let server_url = server_url(server.as_deref())?;
-            let client = Client::for_server(&server_url).map_err(user_err)?;
+            let client = Client::for_server(&server_url).map_err(user_error)?;
             let source = if credentials::env_token_set() {
                 "$SHELTER_TOKEN"
             } else {
@@ -206,7 +203,7 @@ pub async fn cmd_auth(ui: &mut Ui, subcommand: AuthCommand) -> Result<(), Comman
                 return Err(user_error(format!("Not signed in to {server_url}"))
                     .hinted(format!("Sign in with `shl auth login {server_url}`.")));
             }
-            if net(client.check_auth()).await.map_err(user_err)? {
+            if net(client.check_auth()).await.map_err(user_error)? {
                 writeln!(
                     ui.stdout(),
                     "{server_url}: signed in ({source} is accepted)"
@@ -220,7 +217,7 @@ pub async fn cmd_auth(ui: &mut Ui, subcommand: AuthCommand) -> Result<(), Comman
         }
         AuthCommand::Logout { server } => {
             let server_url = server_url(server.as_deref())?;
-            if credentials::remove(&server_url).map_err(user_err)? {
+            if credentials::remove(&server_url).map_err(user_error)? {
                 writeln!(ui.status(), "Removed credentials for {server_url}")?;
             } else {
                 return Err(user_error(format!(
@@ -230,7 +227,7 @@ pub async fn cmd_auth(ui: &mut Ui, subcommand: AuthCommand) -> Result<(), Comman
         }
         AuthCommand::List => {
             let mut stdout = ui.stdout();
-            for server in credentials::list().map_err(user_err)? {
+            for server in credentials::list().map_err(user_error)? {
                 writeln!(stdout, "{server}")?;
             }
         }

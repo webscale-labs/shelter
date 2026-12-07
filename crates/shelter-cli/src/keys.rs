@@ -16,18 +16,18 @@ use jj_cli::cli_util::CommandHelper;
 use jj_cli::command_error::CommandError;
 use jj_cli::command_error::user_error;
 use jj_cli::ui::Ui;
+use itertools::Itertools as _;
 use jj_lib::config::ConfigGetResultExt as _;
+use shelter_proto::http::error_code;
+use shelter_proto::rest::SigningKey;
 
 use crate::client::Client;
-use crate::client::SigningKey;
 use crate::client::is_server_error;
 use crate::project::has_workspace;
 use crate::remotes::RemotesFile;
 use crate::runtime::net;
-use crate::servers::ServersFile;
-use crate::user_err;
+use crate::servers;
 
-/// Which server a key command talks to.
 #[derive(clap::Args, Clone, Debug)]
 pub struct ServerArgs {
     /// The Shelter remote whose server to use (default: the workspace's
@@ -120,7 +120,6 @@ fn public_key_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| is_public_key(line))
 }
 
-/// `<path>.pub`.
 fn pub_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".pub");
@@ -163,7 +162,7 @@ fn load_key(spec: KeySpec) -> anyhow::Result<String> {
 fn default_title(public_key: &str) -> String {
     let mut parts = public_key.split_whitespace();
     let kind = parts.next().unwrap_or_default();
-    let comment = parts.skip(1).collect::<Vec<_>>().join(" ");
+    let comment = parts.skip(1).join(" ");
     if comment.is_empty() {
         kind.to_owned()
     } else {
@@ -171,39 +170,34 @@ fn default_title(public_key: &str) -> String {
     }
 }
 
-/// The client for the server of `args`.
 async fn key_client(
     ui: &Ui,
     command: &CommandHelper,
     args: &ServerArgs,
 ) -> Result<Client, CommandError> {
     let server_url = match (&args.remote, &args.server) {
-        (_, Some(server)) => ServersFile::load()
-            .and_then(|servers| servers.server_url(Some(server)))
-            .map_err(user_err)?,
+        (_, Some(server)) => servers::server_url(Some(server)).map_err(user_error)?,
         (Some(remote), None) => {
             let workspace_command = command.workspace_helper_no_snapshot(ui).await?;
-            let remotes = RemotesFile::load(workspace_command.repo_path()).map_err(user_err)?;
-            remotes.resolve(Some(remote)).map_err(user_err)?.1.server
+            let remotes = RemotesFile::for_workspace(&workspace_command)?;
+            remotes.resolve(Some(remote)).map_err(user_error)?.1.server
         }
         (None, None) => {
             let mut from_remote = None;
             if has_workspace(command) {
                 let workspace_command = command.workspace_helper_no_snapshot(ui).await?;
-                let remotes = RemotesFile::load(workspace_command.repo_path()).map_err(user_err)?;
+                let remotes = RemotesFile::for_workspace(&workspace_command)?;
                 if !remotes.remotes.is_empty() {
-                    from_remote = Some(remotes.resolve(None).map_err(user_err)?.1.server);
+                    from_remote = Some(remotes.resolve(None).map_err(user_error)?.1.server);
                 }
             }
             match from_remote {
                 Some(server) => server,
-                None => ServersFile::load()
-                    .and_then(|servers| servers.server_url(None))
-                    .map_err(user_err)?,
+                None => servers::server_url(None).map_err(user_error)?,
             }
         }
     };
-    Client::for_server(&server_url).map_err(user_err)
+    Client::for_server(&server_url).map_err(user_error)
 }
 
 /// The date of an RFC 3339 time, or the time as given.
@@ -218,9 +212,9 @@ fn print_keys(ui: &Ui, keys: &[SigningKey]) -> std::io::Result<()> {
         .iter()
         .map(|key| {
             [
-                key.fingerprint.clone(),
-                key.key_type.clone(),
-                key.title.clone(),
+                key.fingerprint.to_string(),
+                key.key_type.to_string(),
+                key.title.to_string(),
                 added_date(&key.created_at),
             ]
         })
@@ -238,7 +232,6 @@ fn print_keys(ui: &Ui, keys: &[SigningKey]) -> std::io::Result<()> {
             .iter()
             .zip(widths)
             .map(|(cell, width)| format!("{cell:width$}"))
-            .collect::<Vec<_>>()
             .join("  ");
         writeln!(stdout, "{}", line.trim_end())?;
     }
@@ -262,20 +255,20 @@ pub async fn cmd_key(
                     let settings = command.settings();
                     let backend = settings.get_string("signing.backend").optional()?;
                     let key = settings.get_string("signing.key").optional()?;
-                    configured_key(backend.as_deref(), key.as_deref()).map_err(user_err)?
+                    configured_key(backend.as_deref(), key.as_deref()).map_err(user_error)?
                 }
             };
-            let public_key = load_key(spec).map_err(user_err)?;
+            let public_key = load_key(spec).map_err(user_error)?;
             let title = title.unwrap_or_else(|| default_title(&public_key));
             let client = key_client(ui, command, &server).await?;
             let key = match net(client.add_signing_key(&title, &public_key)).await {
                 Ok(key) => key,
-                Err(err) if is_server_error(&err, "key_exists") => {
-                    return Err(user_err(err).hinted(
+                Err(err) if is_server_error(&err, error_code::KEY_EXISTS) => {
+                    return Err(user_error(err).hinted(
                         "A key is registered to one account only. List yours with `shl key list`.",
                     ));
                 }
-                Err(err) => return Err(user_err(err)),
+                Err(err) => return Err(user_error(err)),
             };
             writeln!(
                 ui.status(),
@@ -288,7 +281,7 @@ pub async fn cmd_key(
         }
         KeyCommand::List { server } => {
             let client = key_client(ui, command, &server).await?;
-            let keys = net(client.signing_keys()).await.map_err(user_err)?;
+            let keys = net(client.signing_keys()).await.map_err(user_error)?;
             if keys.is_empty() {
                 writeln!(ui.status(), "No signing keys on {}", client.server())?;
                 writeln!(
@@ -301,10 +294,10 @@ pub async fn cmd_key(
         }
         KeyCommand::Remove { key, server } => {
             let client = key_client(ui, command, &server).await?;
-            let keys = net(client.signing_keys()).await.map_err(user_err)?;
+            let keys = net(client.signing_keys()).await.map_err(user_error)?;
             let Some(found) = keys
                 .iter()
-                .find(|candidate| candidate.id == key || candidate.fingerprint == key)
+                .find(|candidate| *candidate.id == *key || *candidate.fingerprint == *key)
             else {
                 return Err(user_error(format!(
                     "No signing key {key:?} on {}",
@@ -314,7 +307,7 @@ pub async fn cmd_key(
             };
             net(client.remove_signing_key(&found.id))
                 .await
-                .map_err(user_err)?;
+                .map_err(user_error)?;
             writeln!(
                 ui.status(),
                 "Removed signing key {} \"{}\"",
@@ -387,7 +380,6 @@ mod tests {
         fs::write(&public, format!("{KEY}\n")).unwrap();
         assert_eq!(read_public_key(&public).unwrap(), KEY);
 
-        // A private key path reads `<path>.pub`.
         let private = dir.join("id_ed25519");
         fs::write(
             &private,
@@ -397,7 +389,6 @@ mod tests {
         assert_eq!(read_public_key(&private).unwrap(), KEY);
         assert_eq!(load_key(KeySpec::File(private)).unwrap(), KEY);
 
-        // A private key without its public key fails.
         let lonely = dir.join("id_lonely");
         fs::write(&lonely, "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
         let err = read_public_key(&lonely).unwrap_err().to_string();

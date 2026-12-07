@@ -1,5 +1,3 @@
-//! `shl clone`.
-
 use std::io::Write as _;
 
 use jj_cli::cli_util::CommandHelper;
@@ -16,12 +14,12 @@ use jj_lib::ref_name::RemoteName;
 use jj_lib::repo::Repo as _;
 use jj_lib::workspace::Workspace;
 
+use crate::ColocateArgs;
 use crate::fetch;
 use crate::fetch::FetchScope;
 use crate::remotes;
 use crate::remotes::RemoteEntry;
 use crate::remotes::RemotesFile;
-use crate::user_err;
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct CloneArgs {
@@ -35,20 +33,8 @@ pub struct CloneArgs {
     /// Name of the Shelter remote
     #[arg(long = "remote", default_value = "origin")]
     remote_name: String,
-    /// Colocate the Jujutsu repo with the Git repo
-    ///
-    /// Places `.git` in the workspace root so Git-aware tools (editors, Nix,
-    /// Cargo) can inspect the repository. Shelter remotes stay in
-    /// `.jj/repo/shelter/remotes.toml` and are not written to `.git/config`.
-    ///
-    /// Follows jj's `git.colocate` setting when neither flag is passed.
-    #[arg(long)]
-    colocate: bool,
-    /// Disable colocation of the Jujutsu repo with the Git repo
-    ///
-    /// Keeps the backing Git repository inside `.jj/repo/store/git`.
-    #[arg(long, conflicts_with = "colocate")]
-    no_colocate: bool,
+    #[command(flatten)]
+    colocate: ColocateArgs,
 }
 
 pub async fn cmd_clone(
@@ -59,22 +45,17 @@ pub async fn cmd_clone(
     if command.global_args().at_operation.is_some() {
         return Err(cli_error("--at-op is not respected"));
     }
-    if !remotes::is_valid_remote_name(&args.remote_name) {
-        return Err(user_error(format!(
-            "Invalid remote name {:?}",
-            args.remote_name
-        )));
-    }
-    let colocate = crate::resolve_colocate(command, args.colocate, args.no_colocate)?;
+    remotes::check_remote_name(&args.remote_name).map_err(user_error)?;
+    let colocate = args.colocate.resolve(command)?;
     let (_, entry) = remotes::discover_project(&args.project)
         .await
-        .map_err(user_err)?;
+        .map_err(user_error)?;
     // New repositories use the default format; refuse before touching disk.
     remotes::check_format_matches(
         &remotes::default_git_format(),
-        &entry.object_format.to_pb().map_err(user_err)?,
+        &entry.object_format.to_pb().map_err(user_error)?,
     )
-    .map_err(user_err)?;
+    .map_err(user_error)?;
 
     let destination = match &args.destination {
         Some(destination) => destination.as_str(),
@@ -87,9 +68,8 @@ pub async fn cmd_clone(
             "Destination path exists and is not an empty directory",
         ));
     }
-    std::fs::create_dir_all(&wc_path)
-        .map_err(|err| user_error_with_message(format!("Failed to create {destination}"), err))?;
-    let canonical_wc_path = dunce::canonicalize(&wc_path)
+    let canonical_wc_path = std::fs::create_dir_all(&wc_path)
+        .and_then(|()| dunce::canonicalize(&wc_path))
         .map_err(|err| user_error_with_message(format!("Failed to create {destination}"), err))?;
 
     let result = clone_into(
@@ -176,14 +156,14 @@ async fn clone_into(
     };
     let mut workspace_command = command.for_workable_repo(ui, workspace, repo)?;
     crate::maybe_add_gitignore(&workspace_command)?;
-    remotes::check_object_format(workspace_command.repo().store(), entry).map_err(user_err)?;
+    remotes::check_object_format(workspace_command.repo().store(), entry).map_err(user_error)?;
     let mut remotes_file = RemotesFile::default();
     remotes_file
         .remotes
         .insert(remote_name.to_owned(), entry.clone());
     remotes_file
         .save(workspace_command.repo_path())
-        .map_err(user_err)?;
+        .map_err(user_error)?;
 
     writeln!(
         ui.status(),

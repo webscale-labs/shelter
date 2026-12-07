@@ -264,7 +264,7 @@ shl key add                                  # registers jj's signing.key
 ```
 
 When a push to trunk is refused because its commits aren't signed with a
-verified key (`trunk_rule`), `shl push` prints the server's message (it
+verified key (`unsigned_commits`), `shl push` prints the server's message (it
 names the commits) and these steps as a hint. Re-sign the commits
 (`jj sign -r <revset>`) and push again.
 
@@ -398,8 +398,8 @@ anything.
 | `git.sign-on-push` is set | Your unsigned commits are signed before planning (not on `--dry-run`) | Same |
 | `-c`/`--named` and the push fails or is a dry run | No bookmark is created | Bookmarks may be kept |
 | A bookmark name is reserved for proposal refs (`pr-N` or `pr-N/...`) | Refused with `-b`, `-c` and `--named`; skipped with a warning otherwise (`pr-N@<remote>` refs are skipped silently) | n/a |
-| The push creates, moves or deletes the default bookmark, and the project disallows direct pushes to it or you are not a project admin | Server refuses (`403 forbidden`); the message is shown with a hint to use `shl proposal` | n/a |
-| A commit landing on the default bookmark is not signed with a verified key, or is conflicted, under the project's trunk rules | Server refuses (`409 trunk_rule`, naming the commits); for signatures, a hint shows the jj signing setup and `shl key add` ([Signing](#signing)) | n/a |
+| The push creates, moves or deletes the default bookmark, and the project disallows direct pushes to it or you are not a project admin | Server refuses (`403 trunk_push_forbidden`); the message is shown with a hint to use `shl proposal` | n/a |
+| A commit landing on the default bookmark is not signed with a verified key, or is conflicted, under the project's trunk rules | Server refuses (`409 unsigned_commits` when a commit isn't signed with a verified key, else `409 trunk_rule`; the message names the commits); for signatures, a hint shows the jj signing setup and `shl key add` ([Signing](#signing)) | n/a |
 
 Rewriting a pushed commit and pushing again is allowed, because the lease
 still matches. This is the normal jj workflow.

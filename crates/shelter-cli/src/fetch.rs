@@ -73,28 +73,27 @@ use shelter_proto::http::is_valid_ref_name;
 use shelter_proto::pb;
 use shelter_proto::refs::is_proposal_ref_name;
 use shelter_proto::refs::is_reserved_bookmark_name;
+use shelter_proto::refs::proposal_number;
 use shelter_proto::refs::proposal_ref_name;
 
+use crate::RemoteArg;
 use crate::client::Client;
 use crate::convert;
+use crate::display::human_bytes;
 use crate::load_remote;
 use crate::objects::FetchOutcome;
 use crate::objects::GitObjects;
 use crate::objects::fetch_and_import;
 use crate::proposals_file::ProposalsFile;
 use crate::proposals_file::TrackedProposal;
-use crate::proposals_file::proposal_number;
 use crate::remotes;
 use crate::remotes::RemoteEntry;
 use crate::runtime::net;
-use crate::user_err;
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct FetchArgs {
-    /// The Shelter remote to fetch from (default: the only remote, or
-    /// `origin`)
-    #[arg(long)]
-    remote: Option<String>,
+    #[command(flatten)]
+    remote: RemoteArg,
     /// Fetch only this bookmark (exact name, can be repeated)
     #[arg(short = 'b', long = "bookmark", value_name = "NAME")]
     bookmarks: Vec<String>,
@@ -130,10 +129,10 @@ pub async fn cmd_fetch(
     args: &FetchArgs,
 ) -> Result<(), CommandError> {
     let mut workspace_command = command.workspace_helper(ui).await?;
-    let (name, entry) = load_remote(&workspace_command, args.remote.as_deref())?;
+    let (name, entry) = load_remote(&workspace_command, args.remote.name())?;
     let options = import_options(ui, &workspace_command)?;
     let repo_path = workspace_command.repo_path().to_owned();
-    let tracked = ProposalsFile::load(&repo_path).map_err(user_err)?;
+    let tracked = ProposalsFile::load(&repo_path).map_err(user_error)?;
     let mut proposals: Vec<String> = tracked
         .tracked(&name)
         .iter()
@@ -142,9 +141,9 @@ pub async fn cmd_fetch(
     // A server without proposals would omit every requested `pr-N`, which
     // reads as "merged or closed": don't ask it, and keep them tracked.
     if !proposals.is_empty()
-        && !net(entry.client().map_err(user_err)?.supports_proposals())
+        && !net(entry.client().map_err(user_error)?.supports_proposals())
             .await
-            .map_err(user_err)?
+            .map_err(user_error)?
     {
         writeln!(
             ui.warning_default(),
@@ -194,7 +193,7 @@ pub fn record_tracked_proposals(
     if proposals.is_empty() {
         return Ok(());
     }
-    let mut file = ProposalsFile::load(repo_path).map_err(user_err)?;
+    let mut file = ProposalsFile::load(repo_path).map_err(user_error)?;
     for (name, target) in proposals {
         let Some(number) = proposal_number(name) else {
             continue;
@@ -212,7 +211,7 @@ pub fn record_tracked_proposals(
             }
         }
     }
-    file.save(repo_path).map_err(user_err)
+    file.save(repo_path).map_err(user_error)
 }
 
 /// Import options from the user's settings, like `jj git fetch`.
@@ -239,19 +238,8 @@ pub fn print_transfer(ui: &Ui, outcome: &FetchOutcome) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
+pub fn visible_heads(view: &View) -> Vec<CommitId> {
+    view.heads().iter().cloned().collect()
 }
 
 /// Commits the client can claim to have: everything the view's refs point
@@ -380,20 +368,20 @@ fn write_bookmark_refs(
     let full_name = |name: &str| -> anyhow::Result<gix::refs::FullName> {
         Ok(format!("{prefix}{name}").try_into()?)
     };
-    let mut deletions = Vec::new();
-    for name in current
+    let deletions = current
         .keys()
         .filter(|name| !bookmarks.contains_key(name.as_str()))
-    {
-        deletions.push(RefEdit {
-            change: Change::Delete {
-                expected: PreviousValue::Any,
-                log: RefLog::AndReference,
-            },
-            name: full_name(name)?,
-            deref: false,
-        });
-    }
+        .map(|name| {
+            Ok(RefEdit {
+                change: Change::Delete {
+                    expected: PreviousValue::Any,
+                    log: RefLog::AndReference,
+                },
+                name: full_name(name)?,
+                deref: false,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     let mut updates = Vec::new();
     for (&name, id) in bookmarks {
         let oid = gix::ObjectId::try_from(id.as_bytes())?;
@@ -424,7 +412,6 @@ fn write_bookmark_refs(
     Ok(())
 }
 
-/// The result of [`fetch_into`].
 pub struct Fetched {
     pub stats: GitImportStats,
     pub outcome: FetchOutcome,
@@ -448,8 +435,8 @@ pub async fn fetch_into(
     scope: &FetchScope,
     options: &GitImportOptions,
 ) -> Result<Fetched, CommandError> {
-    let client: Client = entry.client().map_err(user_err)?;
-    let objects = GitObjects::new(mut_repo.store()).map_err(user_err)?;
+    let client: Client = entry.client().map_err(user_error)?;
+    let objects = GitObjects::new(mut_repo.store()).map_err(user_error)?;
     let request = pb::FetchRequest {
         haves: haves(mut_repo)?,
         bookmarks: match &scope.bookmarks {
@@ -464,12 +451,12 @@ pub async fn fetch_into(
         capabilities: vec![CAPABILITY_ABORT_RECORD.to_owned()],
         proposals: scope.proposals.clone(),
     };
-    let outcome = net(fetch_and_import(&client, &objects, request))
+    let mut outcome = net(fetch_and_import(&client, &objects, request))
         .await
-        .map_err(user_err)?;
+        .map_err(user_error)?;
 
     let id_len = mut_repo.store().commit_id_length();
-    let view = outcome.header.view.clone().unwrap_or_default();
+    let view = outcome.header.view.take().unwrap_or_default();
     let requested: Option<HashSet<&str>> = match &scope.bookmarks {
         BookmarkScope::All => None,
         BookmarkScope::Named(names) => outcome
@@ -480,7 +467,7 @@ pub async fn fetch_into(
     };
     let mut reserved = vec![];
     let bookmarks = server_bookmarks(&view.bookmarks, requested.as_ref(), id_len, &mut reserved)
-        .map_err(user_err)?;
+        .map_err(user_error)?;
     for name in reserved {
         writeln!(
             ui.warning_default(),
@@ -489,7 +476,7 @@ pub async fn fetch_into(
         )?;
     }
     let proposals =
-        server_proposals(&view.proposals, &scope.proposals, id_len).map_err(user_err)?;
+        server_proposals(&view.proposals, &scope.proposals, id_len).map_err(user_error)?;
     let git_repo = git::get_git_repo(mut_repo.store())?;
     let sent = itertools::chain(
         bookmarks.iter().map(|(&name, id)| (name, id)),
@@ -500,7 +487,7 @@ pub async fn fetch_into(
     for (name, id) in sent {
         let is_commit = git_repo
             .find_header(
-                gix::ObjectId::try_from(id.as_bytes()).map_err(|err| user_err(err.into()))?,
+                gix::ObjectId::try_from(id.as_bytes()).map_err(user_error)?,
             )
             .is_ok_and(|header| header.kind() == gix::object::Kind::Commit);
         if !is_commit {
@@ -514,8 +501,8 @@ pub async fn fetch_into(
 
     let lock = remotes::lock_refs(repo_path)?;
     mut_repo.ensure_remote(remote);
-    let old_visible_heads: Vec<CommitId> = mut_repo.view().heads().iter().cloned().collect();
-    write_bookmark_refs(&git_repo, remote, &bookmarks, requested.as_ref()).map_err(user_err)?;
+    let old_visible_heads = visible_heads(mut_repo.view());
+    write_bookmark_refs(&git_repo, remote, &bookmarks, requested.as_ref()).map_err(user_error)?;
     // Bookmarks first: their abandonment then still pins the old proposal and
     // tag targets, which the imports below abandon themselves.
     let mut stats = git::import_some_refs(mut_repo, options, |kind, symbol| {
@@ -545,8 +532,8 @@ pub async fn fetch_into(
     merge_import_stats(&mut stats, proposal_stats);
     if !scope.skip_tags {
         let changed_tags =
-            diff_tags(remote, mut_repo.view(), &view.tags, id_len).map_err(user_err)?;
-        let old_visible_heads: Vec<CommitId> = mut_repo.view().heads().iter().cloned().collect();
+            diff_tags(remote, mut_repo.view(), &view.tags, id_len).map_err(user_error)?;
+        let old_visible_heads = visible_heads(mut_repo.view());
         let (abandoned, rewritten) = import_remote_refs(
             mut_repo,
             &changed_tags,
@@ -569,7 +556,6 @@ pub async fn fetch_into(
     })
 }
 
-/// Adds the changes of a proposal import to `stats`.
 pub fn merge_import_stats(stats: &mut GitImportStats, proposals: GitImportStats) {
     stats.abandoned_commits.extend(proposals.abandoned_commits);
     stats
@@ -647,7 +633,6 @@ pub async fn import_proposals(
     })
 }
 
-/// Remote-tracking tag changes between the view and the server's tags.
 fn diff_tags(
     remote: &RemoteName,
     view: &View,

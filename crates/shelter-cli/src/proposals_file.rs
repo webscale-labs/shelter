@@ -22,10 +22,9 @@ use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use serde::Deserialize;
 use serde::Serialize;
-use shelter_proto::refs::is_proposal_ref_name;
 use shelter_proto::refs::proposal_ref_name;
 
-use crate::remotes::write_atomic;
+use crate::fsutil;
 
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -52,7 +51,6 @@ pub struct TrackedProposal {
 }
 
 impl TrackedProposal {
-    /// `pr-N`.
     pub fn ref_name(&self) -> String {
         proposal_ref_name(self.number)
     }
@@ -67,46 +65,26 @@ impl TrackedProposal {
     }
 }
 
-/// The number of the proposal ref `name` (`pr-N` → `N`).
-pub fn proposal_number(name: &str) -> Option<u64> {
-    if !is_proposal_ref_name(name) {
-        return None;
-    }
-    name.strip_prefix("pr-")?.parse().ok()
-}
-
 fn proposals_path(repo_path: &Path) -> PathBuf {
     repo_path.join("shelter").join("proposals.toml")
 }
 
 impl ProposalsFile {
     pub fn load(repo_path: &Path) -> anyhow::Result<Self> {
-        let path = proposals_path(repo_path);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
-        }
+        fsutil::read_toml_or_default(&proposals_path(repo_path))
     }
 
     /// Writes the file, or removes it when nothing is tracked.
     pub fn save(&self, repo_path: &Path) -> anyhow::Result<()> {
         let path = proposals_path(repo_path);
         if self.remotes.is_empty() {
-            return match std::fs::remove_file(&path) {
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                    Err(err).with_context(|| format!("failed to remove {}", path.display()))
-                }
-                _ => Ok(()),
-            };
+            return fsutil::remove_if_exists(&path);
         }
         let text = toml::to_string_pretty(self)?;
-        write_atomic(&path, text.as_bytes())
+        fsutil::write_atomic(&path, text.as_bytes())
     }
 
-    /// The proposals tracked on `remote`, sorted by number.
+    /// Sorted by number.
     pub fn tracked(&self, remote: &str) -> &[TrackedProposal] {
         self.remotes
             .get(remote)
@@ -119,7 +97,6 @@ impl ProposalsFile {
             .find(|proposal| proposal.number == number)
     }
 
-    /// Tracks proposal `number` on `remote`, last seen at `last_seen_commit`.
     pub fn track(&mut self, remote: &str, number: u64, last_seen_commit: &CommitId) {
         let proposals = &mut self.remotes.entry(remote.to_owned()).or_default().proposals;
         let tracked = TrackedProposal {
@@ -147,7 +124,6 @@ impl ProposalsFile {
         removed
     }
 
-    /// Forgets every proposal tracked on `remote`.
     pub fn remove_remote(&mut self, remote: &str) {
         self.remotes.remove(remote);
     }
@@ -193,13 +169,5 @@ mod tests {
         assert!(!proposals_path(&dir).exists());
         assert_eq!(ProposalsFile::load(&dir).unwrap(), ProposalsFile::default());
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn numbers_of_proposal_refs() {
-        assert_eq!(proposal_number("pr-42"), Some(42));
-        assert_eq!(proposal_number("pr-0"), None);
-        assert_eq!(proposal_number("pr-x"), None);
-        assert_eq!(proposal_number("main"), None);
     }
 }

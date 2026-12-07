@@ -11,6 +11,7 @@
 //! * [`walk`]: the object planner that decides which objects a sender has to
 //!   transmit for a set of commits, and which delta base to use for each.
 //! * [`refs`] and [`http`]: small helpers and constants.
+//! * [`rest`]: the request and response types of the JSON REST API that clients use.
 //!
 //! It does not depend on jj-lib: the protocol is defined by its own messages and
 //! object formats, not by jj's (unstable) library API. The server uses jj-lib
@@ -21,6 +22,7 @@ pub mod http;
 pub mod ids;
 pub mod pack;
 pub mod refs;
+pub mod rest;
 pub mod varint;
 pub mod walk;
 

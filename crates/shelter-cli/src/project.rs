@@ -1,5 +1,3 @@
-//! `shl project`: projects on a Shelter server.
-
 use std::io::Write as _;
 use std::path::PathBuf;
 
@@ -11,9 +9,12 @@ use jj_cli::command_error::CommandError;
 use jj_cli::command_error::user_error;
 use jj_cli::command_error::user_error_with_message;
 use jj_cli::ui::Ui;
+use itertools::Itertools as _;
 use jj_lib::repo::Repo as _;
+use shelter_proto::http::error_code;
 use shelter_proto::http::is_valid_project_path;
 use shelter_proto::http::is_valid_ref_name;
+use shelter_proto::ids::short_hex;
 use shelter_proto::pb;
 
 use crate::client::Client;
@@ -26,7 +27,6 @@ use crate::runtime::net;
 use crate::servers;
 use crate::servers::ListScope;
 use crate::servers::ServersFile;
-use crate::user_err;
 
 /// Number of projects requested per page by `project list`.
 const LIST_PAGE_SIZE: u32 = 100;
@@ -117,7 +117,6 @@ pub(crate) fn has_workspace(command: &CommandHelper) -> bool {
         || find_workspace_dir(command.cwd()).join(".jj").is_dir()
 }
 
-/// The project a command acts on.
 struct Target {
     client: Client,
     /// The Shelter remote TARGET named: its name and entry.
@@ -135,8 +134,8 @@ async fn resolve_target(
 ) -> Result<Target, CommandError> {
     match target {
         Some(reference) if reference.contains(['/', ':']) => {
-            let url = servers::project_url(reference).map_err(user_err)?;
-            let (client, _) = net(Client::discover(&url)).await.map_err(user_err)?;
+            let url = servers::project_url(reference).map_err(user_error)?;
+            let (client, _) = net(Client::discover(&url)).await.map_err(user_error)?;
             Ok(Target {
                 client,
                 remote: None,
@@ -146,10 +145,10 @@ async fn resolve_target(
         remote => {
             let workspace_command = command.workspace_helper_no_snapshot(ui).await?;
             let repo_path = workspace_command.repo_path().to_owned();
-            let remotes = RemotesFile::load(&repo_path).map_err(user_err)?;
-            let (name, entry) = remotes.resolve(remote).map_err(user_err)?;
+            let remotes = RemotesFile::for_workspace(&workspace_command)?;
+            let (name, entry) = remotes.resolve(remote).map_err(user_error)?;
             Ok(Target {
-                client: entry.client().map_err(user_err)?,
+                client: entry.client().map_err(user_error)?,
                 remote: Some((name, entry)),
                 repo_path: Some(repo_path),
             })
@@ -174,11 +173,10 @@ async fn workspace_repo_path(
 async fn fetch_info(client: &Client) -> Result<pb::ProjectInfo, CommandError> {
     net(client.project_info())
         .await
-        .map_err(user_err)?
+        .map_err(user_error)?
         .ok_or_else(|| user_error(format!("Project {} does not exist", client.url())))
 }
 
-/// The project ID stored for a Shelter remote.
 fn remote_project_id(name: &str, entry: &RemoteEntry) -> Result<Bytes, CommandError> {
     hex::decode(&entry.project_id)
         .map(Bytes::from)
@@ -190,7 +188,6 @@ fn remote_project_id(name: &str, entry: &RemoteEntry) -> Result<Bytes, CommandEr
         })
 }
 
-/// The error for a guarded change whose project ID no longer matches.
 fn mismatch_error(target: &Target) -> CommandError {
     let url = target.client.url();
     match &target.remote {
@@ -212,9 +209,9 @@ fn mismatch_error(target: &Target) -> CommandError {
 /// Explains the server errors of a guarded change to TARGET.
 fn change_error(err: anyhow::Error, target: &Target, new_path: Option<&str>) -> CommandError {
     let client = &target.client;
-    if is_server_error(&err, "project_id_mismatch") {
+    if is_server_error(&err, error_code::PROJECT_ID_MISMATCH) {
         mismatch_error(target)
-    } else if is_server_error(&err, "project_exists") {
+    } else if is_server_error(&err, error_code::PROJECT_EXISTS) {
         user_error_with_message(
             format!(
                 "Project path {} is already taken on {}",
@@ -223,10 +220,10 @@ fn change_error(err: anyhow::Error, target: &Target, new_path: Option<&str>) -> 
             ),
             err,
         )
-    } else if is_server_error(&err, "project_not_found") {
+    } else if is_server_error(&err, error_code::PROJECT_NOT_FOUND) {
         user_error(format!("Project {} does not exist", client.url()))
     } else {
-        user_err(err)
+        user_error(err)
     }
 }
 
@@ -272,7 +269,6 @@ fn repoint_remotes(remotes: &mut RemotesFile, info: &pb::ProjectInfo) -> Vec<(St
     changed
 }
 
-/// Names of the remotes pointing at project `project_id`.
 fn remotes_of(remotes: &RemotesFile, project_id: &[u8]) -> Vec<String> {
     let project_id = hex::encode(project_id);
     remotes
@@ -289,13 +285,13 @@ async fn resolve_list_scope(
     command: &CommandHelper,
     scope: Option<&str>,
 ) -> Result<(Client, String), CommandError> {
-    let servers = ServersFile::load().map_err(user_err)?;
+    let servers = ServersFile::load().map_err(user_error)?;
     let (server, owner) = match scope {
-        Some(scope) => match servers.list_scope(scope).map_err(user_err)? {
+        Some(scope) => match servers.list_scope(scope).map_err(user_error)? {
             ListScope::Server { server, owner } => (server, owner),
             ListScope::Url(url) => {
-                let (client, _) = net(Client::discover_server(&url)).await.map_err(user_err)?;
-                let url = normalize_server_url(&url).map_err(user_err)?;
+                let (client, _) = net(Client::discover_server(&url)).await.map_err(user_error)?;
+                let url = normalize_server_url(&url).map_err(user_error)?;
                 let owner = url
                     .strip_prefix(client.server())
                     .unwrap_or_default()
@@ -310,12 +306,12 @@ async fn resolve_list_scope(
                 return Ok((client, owner));
             }
         },
-        None => match servers.default_url().map_err(user_err)? {
+        None => match servers.default_url().map_err(user_error)? {
             Some(server) => (server.to_owned(), String::new()),
             None if has_workspace(command) => {
                 let workspace_command = command.workspace_helper_no_snapshot(ui).await?;
-                let remotes = RemotesFile::load(workspace_command.repo_path()).map_err(user_err)?;
-                let (_, entry) = remotes.resolve(None).map_err(user_err)?;
+                let remotes = RemotesFile::for_workspace(&workspace_command)?;
+                let (_, entry) = remotes.resolve(None).map_err(user_error)?;
                 (entry.server, String::new())
             }
             None => {
@@ -326,7 +322,7 @@ async fn resolve_list_scope(
             }
         },
     };
-    Ok((Client::for_server(&server).map_err(user_err)?, owner))
+    Ok((Client::for_server(&server).map_err(user_error)?, owner))
 }
 
 fn format_time(millis: i64) -> String {
@@ -346,11 +342,7 @@ fn show_target(target: Option<&pb::RefTarget>) -> String {
             Some(id) => hex::encode(id),
             None => format!(
                 "(conflicted: {})",
-                target
-                    .added_ids()
-                    .map(hex::encode)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                target.added_ids().map(hex::encode).join(", ")
             ),
         },
     }
@@ -360,7 +352,7 @@ fn short_target(target: Option<&pb::RefTarget>) -> String {
     match target {
         None => "-".to_owned(),
         Some(target) => match target.as_normal() {
-            Some(id) => hex::encode(&id[..id.len().min(6)]),
+            Some(id) => short_hex(id),
             None => "(conflicted)".to_owned(),
         },
     }
@@ -378,7 +370,7 @@ pub async fn cmd_project(
             default_bookmark,
             description,
         } => {
-            let url = servers::project_url(&project).map_err(user_err)?;
+            let url = servers::project_url(&project).map_err(user_error)?;
             let mut workspace_command = if has_workspace(command) {
                 Some(command.workspace_helper_no_snapshot(ui).await?)
             } else if remote.is_some() {
@@ -392,33 +384,25 @@ pub async fn cmd_project(
             let remote = remote.unwrap_or_else(|| "origin".to_owned());
             let format = match &workspace_command {
                 Some(workspace_command) => {
+                    let remotes_file = RemotesFile::for_workspace(workspace_command)?;
+                    let store = workspace_command.repo().store();
                     // Refuse a remote name that can't be added before
                     // creating anything.
-                    if !remotes::is_valid_remote_name(&remote) {
-                        return Err(user_error(format!("Invalid remote name {remote:?}")));
-                    }
-                    let remotes_file =
-                        RemotesFile::load(workspace_command.repo_path()).map_err(user_err)?;
-                    if remotes_file.remotes.contains_key(&remote) {
-                        return Err(user_error(format!(
-                            "Shelter remote {remote} already exists; pick another name with \
-                             --remote"
-                        )));
-                    }
-                    let store = workspace_command.repo().store();
-                    remotes::ensure_no_git_remote(store, &remote).map_err(user_err)?;
+                    remotes::check_new_remote_name(store, &remotes_file, &remote).map_err(
+                        |err| user_error(err).hinted("Pick another name with --remote."),
+                    )?;
                     remotes::local_format(store)
                 }
                 None => remotes::default_git_format(),
             };
-            let (client, server_info) = net(Client::discover(&url)).await.map_err(user_err)?;
+            let (client, server_info) = net(Client::discover(&url)).await.map_err(user_error)?;
             let info = net(client.create_project(&pb::CreateProjectRequest {
                 object_format: Some(format),
                 default_bookmark,
                 description,
             }))
             .await
-            .map_err(user_err)?;
+            .map_err(user_error)?;
             writeln!(
                 ui.status(),
                 "Created project {} at {}",
@@ -427,11 +411,12 @@ pub async fn cmd_project(
             )?;
             if let Some(workspace_command) = &mut workspace_command {
                 let repo_path = workspace_command.repo_path().to_owned();
-                let mut remotes_file = RemotesFile::load(&repo_path).map_err(user_err)?;
-                let entry = RemoteEntry::new(&client, &server_info, &info);
+                let mut remotes_file = RemotesFile::load(&repo_path).map_err(user_error)?;
+                let entry =
+                    RemoteEntry::new(&client, &server_info, &info).map_err(user_error)?;
                 remotes::register_in_view(ui, workspace_command, &remote).await?;
                 remotes_file.remotes.insert(remote.clone(), entry);
-                remotes_file.save(&repo_path).map_err(user_err)?;
+                remotes_file.save(&repo_path).map_err(user_error)?;
                 writeln!(
                     ui.status(),
                     "Added Shelter remote {remote} -> {}",
@@ -442,8 +427,10 @@ pub async fn cmd_project(
         ProjectCommand::Info { target } => {
             let client = &resolve_target(ui, command, target.as_deref()).await?.client;
             let info = fetch_info(client).await?;
-            let view = net(client.view()).await.map_err(user_err)?;
-            let format = info.object_format.unwrap_or_default();
+            let view = net(client.view()).await.map_err(user_error)?;
+            let format = info
+                .object_format
+                .ok_or_else(|| user_error("The server sent no object format for the project"))?;
             let mut out = ui.stdout();
             writeln!(out, "Project:          {}", info.path)?;
             writeln!(out, "URL:              {}", client.url())?;
@@ -485,7 +472,7 @@ pub async fn cmd_project(
             loop {
                 let page = net(client.list_projects(&prefix, &after, LIST_PAGE_SIZE))
                     .await
-                    .map_err(user_err)?;
+                    .map_err(user_error)?;
                 let mut out = ui.stdout();
                 for project in &page.projects {
                     if project.description.is_empty() {
@@ -502,7 +489,7 @@ pub async fn cmd_project(
         }
         ProjectCommand::Log { target, limit } => {
             let client = resolve_target(ui, command, target.as_deref()).await?.client;
-            let log = net(client.ops(limit, None)).await.map_err(user_err)?;
+            let log = net(client.ops(limit, None)).await.map_err(user_error)?;
             let mut out = ui.stdout();
             for op in log.operations {
                 writeln!(
@@ -542,7 +529,7 @@ pub async fn cmd_project(
                 .as_deref()
                 .map(parse_new_path)
                 .transpose()
-                .map_err(user_err)?;
+                .map_err(user_error)?;
             if let Some(bookmark) = &default_bookmark
                 && !is_valid_ref_name(bookmark)
             {
@@ -554,11 +541,13 @@ pub async fn cmd_project(
                 Some((name, entry)) => remote_project_id(name, entry)?,
                 None => fetch_info(client).await?.project_id,
             };
+            let (description_changed, default_bookmark_changed) =
+                (description.is_some(), default_bookmark.is_some());
             let info = net(client.update_project(&pb::UpdateProjectRequest {
                 project_id,
                 path: new_path.clone(),
-                default_bookmark: default_bookmark.clone(),
-                description: description.clone(),
+                default_bookmark,
+                description,
             }))
             .await
             .map_err(|err| change_error(err, &target, new_path.as_deref()))?;
@@ -574,18 +563,18 @@ pub async fn cmd_project(
                     )?;
                     writeln!(out, "  URL:              {}/{}", client.server(), info.path)?;
                 }
-                if description.is_some() {
+                if description_changed {
                     writeln!(out, "  Description:      {}", info.description)?;
                 }
-                if default_bookmark.is_some() {
+                if default_bookmark_changed {
                     writeln!(out, "  Default bookmark: {}", info.default_bookmark)?;
                 }
             }
             if let Some(repo_path) = workspace_repo_path(ui, command, target.repo_path).await? {
-                let mut remotes_file = RemotesFile::load(&repo_path).map_err(user_err)?;
+                let mut remotes_file = RemotesFile::load(&repo_path).map_err(user_error)?;
                 let changed = repoint_remotes(&mut remotes_file, &info);
                 if !changed.is_empty() {
-                    remotes_file.save(&repo_path).map_err(user_err)?;
+                    remotes_file.save(&repo_path).map_err(user_error)?;
                 }
                 for (name, moved) in changed {
                     if moved {
@@ -614,7 +603,7 @@ pub async fn cmd_project(
                         info.path
                     )));
                 }
-                let view = net(client.view()).await.map_err(user_err)?;
+                let view = net(client.view()).await.map_err(user_error)?;
                 writeln!(
                     ui.warning_default(),
                     "This permanently deletes project {} and all its history:",
@@ -637,7 +626,7 @@ pub async fn cmd_project(
                 .map_err(|err| change_error(err, &target, None))?;
             writeln!(ui.status(), "Deleted project {}", info.path)?;
             if let Some(repo_path) = workspace_repo_path(ui, command, target.repo_path).await? {
-                let remotes_file = RemotesFile::load(&repo_path).map_err(user_err)?;
+                let remotes_file = RemotesFile::load(&repo_path).map_err(user_error)?;
                 for name in remotes_of(&remotes_file, &info.project_id) {
                     writeln!(
                         ui.hint_default(),

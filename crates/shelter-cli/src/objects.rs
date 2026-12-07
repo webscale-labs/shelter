@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::fmt::Write as _;
 use std::io::IsTerminal as _;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -44,6 +46,9 @@ use shelter_proto::walk::WalkError;
 
 use crate::client::Client;
 use crate::client::FetchBody;
+use crate::convert::id_bytes;
+use crate::display::human_bytes;
+use crate::remotes::local_format;
 
 /// Largest object accepted from a remote.
 const MAX_OBJECT_SIZE: u64 = 1 << 30;
@@ -74,7 +79,6 @@ fn git_backend(store: &Store) -> anyhow::Result<&GitBackend> {
     })
 }
 
-/// Raw object access to a jj repository's Git object database.
 pub struct GitObjects {
     store: Arc<Store>,
     repo: Mutex<gix::Repository>,
@@ -87,18 +91,10 @@ impl GitObjects {
         let backend = git_backend(store)?;
         let mut repo = backend.git_repo();
         repo.object_cache_size_if_unset(16 << 20);
-        let format = pb::ObjectFormat {
-            name: store.backend().name().to_owned(),
-            object_id_length: store.commit_id_length() as u32,
-            change_id_length: store.change_id_length() as u32,
-            root_commit_id: store.root_commit_id().to_bytes().into(),
-            root_change_id: store.root_change_id().to_bytes().into(),
-            empty_tree_id: store.empty_tree_id().to_bytes().into(),
-        };
         Ok(Self {
             store: store.clone(),
             repo: Mutex::new(repo),
-            format,
+            format: local_format(store),
             trees: Mutex::new(LruCache::new(NonZeroUsize::new(10_000).unwrap())),
         })
     }
@@ -111,7 +107,6 @@ impl GitObjects {
         })
     }
 
-    /// Reads the raw Git object body of an object.
     fn read_raw(&self, kind: ObjectKind, id: &[u8]) -> Result<Vec<u8>, WalkError> {
         let oid = self.object_id(kind, id)?;
         let repo = self.repo.lock();
@@ -270,13 +265,12 @@ fn check_commit(
     raw: &[u8],
     shallow: bool,
 ) -> Option<Unreproducible> {
-    let same_ids = |left: &mut dyn Iterator<Item = &[u8]>, right: &[Bytes]| {
-        left.eq(right.iter().map(|id| &id[..]))
-    };
-    if !same_ids(
-        &mut jj.parents.iter().map(|id| id.as_bytes()),
-        &derived.parents,
-    ) {
+    if !jj
+        .parents
+        .iter()
+        .map(|id| id.as_bytes())
+        .eq(derived.parents.iter().map(|id| &id[..]))
+    {
         return Some(if shallow {
             Unreproducible::Shallow
         } else {
@@ -284,10 +278,12 @@ fn check_commit(
         });
     }
     let legacy_conflict = !jj.root_tree.is_resolved() && !has_header(raw, "jj:trees");
-    if !same_ids(
-        &mut jj.root_tree.iter().map(|id| id.as_bytes()),
-        &derived.root_tree,
-    ) {
+    if !jj
+        .root_tree
+        .iter()
+        .map(|id| id.as_bytes())
+        .eq(derived.root_tree.iter().map(|id| &id[..]))
+    {
         return Some(if legacy_conflict {
             Unreproducible::LegacyConflict
         } else {
@@ -344,14 +340,15 @@ pub async fn check_reproducible(
         failures.len()
     );
     for (id, problem) in failures.iter().take(SHOWN) {
-        message.push_str(&format!(
+        write!(
+            message,
             "\n  {}: {}",
             short_hex(id.as_bytes()),
             problem.reason()
-        ));
+        )?;
     }
     if failures.len() > SHOWN {
-        message.push_str(&format!("\n  … and {} more", failures.len() - SHOWN));
+        write!(message, "\n  … and {} more", failures.len() - SHOWN)?;
     }
     let mut hints: Vec<&str> = failures.iter().map(|(_, problem)| problem.hint()).collect();
     hints.sort_unstable();
@@ -372,7 +369,6 @@ pub struct BuiltPack {
     pub commits: Vec<CommitId>,
 }
 
-/// Size of a pack holding `objects` frames of `frames_len` bytes in total.
 fn packed_len(frames_len: usize, objects: usize) -> u64 {
     (pack::HEADER_LEN + frames_len + 1 + varint::encoded_len(objects as u64) + pack::CHECKSUM_LEN)
         as u64
@@ -495,10 +491,11 @@ pub async fn build_packs(
     let mut splitter = PackSplitter::new(max_pack_size);
     for item in items {
         let payload = objects.read_raw(item.kind, &item.id)?;
-        let base_payload = match &item.base {
-            Some(base) => Some(objects.read_raw(item.kind, base)?),
-            None => None,
-        };
+        let base_payload = item
+            .base
+            .as_ref()
+            .map(|base| objects.read_raw(item.kind, base))
+            .transpose()?;
         let encoded = pack::encode_payload(
             &payload,
             item.base.as_deref().zip(base_payload.as_deref()),
@@ -589,10 +586,7 @@ impl Progress {
         }
         self.last = Instant::now();
         self.shown = true;
-        eprint!(
-            "\rReceiving objects: {objects} ({:.1} MiB)\x1b[K",
-            bytes as f64 / (1024.0 * 1024.0)
-        );
+        eprint!("\rReceiving objects: {objects} ({})\x1b[K", human_bytes(bytes));
     }
 
     fn finish(&mut self, objects: usize, bytes: u64) {
@@ -646,10 +640,11 @@ impl<'a> Importer<'a> {
 
     fn import(&mut self, frame: OwnedFrame) -> anyhow::Result<()> {
         let kind = frame.kind;
-        let base = match &frame.base {
-            Some(base) => Some(self.base_payload(kind, base)?),
-            None => None,
-        };
+        let base = frame
+            .base
+            .as_ref()
+            .map(|base| self.base_payload(kind, base))
+            .transpose()?;
         let payload = frame
             .decode(base.as_deref(), MAX_OBJECT_SIZE)
             .context("the server sent a corrupt pack")?;
@@ -660,31 +655,31 @@ impl<'a> Importer<'a> {
                 hex::encode(&id)
             )
         };
-        match kind {
+        let parents = match kind {
             ObjectKind::Tree => {
                 git::decode_tree(&payload, self.objects.format.object_id_length as usize)
                     .map_err(|err| malformed(err.to_string()))?;
+                None
             }
             ObjectKind::Commit => {
-                let commit =
-                    git::decode_commit(&id, &payload, &self.objects.format)
-                        .map_err(|err| malformed(err.to_string()))?;
+                let commit = git::decode_commit(&id, &payload, &self.objects.format)
+                    .map_err(|err| malformed(err.to_string()))?;
                 if !self.wrote_empty_tree {
                     let empty = self.objects.format.empty_tree_id.clone();
                     self.objects.write_raw(ObjectKind::Tree, &empty, b"")?;
                     self.wrote_empty_tree = true;
                 }
-                self.objects.write_raw(kind, &id, &payload)?;
-                if !self.parents.contains_key(&id) {
-                    self.commits.push(CommitId::from_bytes(&id));
-                    self.parents.insert(id.clone(), commit.parents);
-                }
-                self.finish_object(kind, id, payload);
-                return Ok(());
+                Some(commit.parents)
             }
-            ObjectKind::File | ObjectKind::Symlink => {}
-        }
+            ObjectKind::File | ObjectKind::Symlink => None,
+        };
         self.objects.write_raw(kind, &id, &payload)?;
+        if let Some(parents) = parents
+            && let Entry::Vacant(entry) = self.parents.entry(id.clone())
+        {
+            self.commits.push(CommitId::from_bytes(entry.key()));
+            entry.insert(parents);
+        }
         self.finish_object(kind, id, payload);
         Ok(())
     }
@@ -763,7 +758,7 @@ fn decode_header(buf: &[u8]) -> anyhow::Result<Option<(pb::FetchResponseHeader, 
     let mut cursor = buf;
     let len = match prost::decode_length_delimiter(&mut cursor) {
         Ok(len) => len,
-        Err(_) if buf.len() < 10 => return Ok(None),
+        Err(_) if buf.len() < varint::MAX_LEN => return Ok(None),
         Err(err) => bail!("malformed fetch response: {err}"),
     };
     if len > MAX_HEADER_SIZE {
@@ -777,12 +772,10 @@ fn decode_header(buf: &[u8]) -> anyhow::Result<Option<(pb::FetchResponseHeader, 
     Ok(Some((header, buf.len() - cursor.len() + len)))
 }
 
-/// POSTs the fetch, decodes the stream with [`PackDecoder`], writes each
-/// object raw into the odb as it arrives (verifying its ID), writes the empty
-/// tree once, registers commits with `import_head_commits`, and reports
-/// progress on stderr. On a transport/truncation failure it retries (max 3)
-/// with `haves` += heads of the commits fully imported so far. The header of
-/// the last attempt wins.
+/// Fetches into the object database, resuming an interrupted fetch (up to
+/// [`MAX_FETCH_RETRIES`] times) with the heads of the commits received so far
+/// as `haves`. The header of the last attempt wins; commits received before a
+/// failure are imported either way.
 pub async fn fetch_and_import(
     client: &Client,
     objects: &GitObjects,
@@ -800,7 +793,7 @@ pub async fn fetch_and_import(
                     importer
                         .heads()
                         .into_iter()
-                        .map(|id| Bytes::from(id.to_bytes()))
+                        .map(id_bytes)
                         .filter(|id| !known.contains(id)),
                 );
                 importer

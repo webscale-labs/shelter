@@ -36,6 +36,39 @@ pub const CAPABILITY_PROPOSALS: &str = "proposals";
 /// Most commit IDs in one `has` request.
 pub const MAX_HAS_IDS: usize = 50_000;
 
+/// The OAuth client ID of `shl` in the device authorization grant (RFC 8628).
+pub const DEVICE_CLIENT_ID: &str = "shl";
+
+/// The one scope `shl` asks for. Tokens are not limited by scope: it only names the access.
+pub const DEVICE_SCOPE: &str = "api";
+
+/// The device authorization endpoint, relative to the server root.
+pub const DEVICE_CODE_PATH: &str = "/api/device/code";
+
+/// The device token endpoint, relative to the server root.
+pub const DEVICE_TOKEN_PATH: &str = "/api/device/token";
+
+/// Error codes (`Error.code`, [`ERROR_CODE_HEADER`]) that clients act on; see the protocol
+/// specification's error table for when each is raised.
+pub mod error_code {
+    pub const CLONE_EXPIRED: &str = "clone_expired";
+    pub const FORBIDDEN: &str = "forbidden";
+    pub const KEY_EXISTS: &str = "key_exists";
+    pub const MISSING_OBJECT: &str = "missing_object";
+    pub const PROJECT_EXISTS: &str = "project_exists";
+    pub const PROJECT_ID_MISMATCH: &str = "project_id_mismatch";
+    pub const PROJECT_NOT_FOUND: &str = "project_not_found";
+    pub const TOO_LARGE: &str = "too_large";
+    /// A push lands conflicted commits on the default bookmark against its rules.
+    pub const TRUNK_RULE: &str = "trunk_rule";
+    /// A push creates, moves or deletes the default bookmark without the right to.
+    pub const TRUNK_PUSH_FORBIDDEN: &str = "trunk_push_forbidden";
+    pub const UNKNOWN_PACK: &str = "unknown_pack";
+    /// A push lands commits without a verified signature on a default bookmark that requires
+    /// them.
+    pub const UNSIGNED_COMMITS: &str = "unsigned_commits";
+}
+
 /// Validates one segment of a project path.
 ///
 /// Segments are 1-100 characters from `[A-Za-z0-9._-]`, do not start with a

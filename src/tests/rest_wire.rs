@@ -1,0 +1,153 @@
+//! The JSON REST types of `shelter_proto::rest`, which `shl` uses, agree with the server's.
+
+use chrono::Utc;
+use sea_orm::Iterable as _;
+use serde_json::json;
+use shelter_proto::rest;
+
+use crate::server::enums::{ProposalGroupState, ProposalSourceKind, ProposalState};
+use crate::server::proposals::dto::{
+    GateError, ProposalCommit, ProposalDetail, ProposalGroup, ProposalPage, ProposalSummary,
+};
+use crate::server::proposals::service::{self, ProposalSource};
+
+/// `value` as JSON read back as `T`.
+fn reread<T: serde::de::DeserializeOwned>(value: &impl serde::Serialize) -> T {
+    serde_json::from_value(serde_json::to_value(value).unwrap()).unwrap()
+}
+
+#[test]
+fn enums_match() {
+    for state in ProposalState::iter() {
+        assert_eq!(reread::<rest::ProposalState>(&state).as_str(), state.as_str());
+        assert_eq!(reread::<ProposalState>(&reread::<rest::ProposalState>(&state)), state);
+    }
+    for kind in ProposalSourceKind::iter() {
+        assert_eq!(reread::<rest::ProposalSourceKind>(&kind).as_str(), kind.as_str());
+    }
+    for state in ProposalGroupState::iter() {
+        assert_eq!(reread::<rest::ProposalGroupState>(&state).as_str(), state.as_str());
+    }
+    for error in [
+        GateError::TargetMissing,
+        GateError::SourceMissing,
+        GateError::StackUnavailable,
+    ] {
+        reread::<rest::GateError>(&error);
+    }
+}
+
+fn summary() -> ProposalSummary {
+    ProposalSummary {
+        id: "proposal_01".into(),
+        number: 7,
+        title: "Title".into(),
+        state: ProposalState::Open,
+        source_kind: ProposalSourceKind::Anonymous,
+        source_ref: "pr-7".into(),
+        to_bookmark: "main".into(),
+        author: "alice".into(),
+        head_commit_id: Some("ab".repeat(20)),
+        head_change_id: None,
+        base_commit_id: None,
+        revision: Some(2),
+        change_count: Some(1),
+        group_count: 1,
+        merged_groups: 0,
+        next_group_mergeable: true,
+        gate_error: Some(GateError::StackUnavailable),
+        closes: vec![],
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        merged_at: None,
+        closed_at: None,
+        snippet: None,
+    }
+}
+
+#[test]
+fn responses_read_as_the_client_types() {
+    let page: rest::ProposalPage = reread(&ProposalPage {
+        proposals: vec![summary()],
+        more: true,
+    });
+    assert!(page.more);
+    let read = &page.proposals[0];
+    assert_eq!(read.number, 7);
+    assert_eq!(read.state, rest::ProposalState::Open);
+    assert_eq!(read.source_kind, rest::ProposalSourceKind::Anonymous);
+    assert_eq!(read.gate_error, Some(rest::GateError::StackUnavailable));
+    assert_eq!(read.revision, Some(2));
+
+    let detail: rest::ProposalDetail = reread(&ProposalDetail {
+        proposal: summary(),
+        body: "Body".into(),
+        issues: vec![],
+        latest_revision: None,
+        commits: vec![ProposalCommit {
+            commit_id: "ab".repeat(20),
+            change_id: "z".repeat(32),
+            change_id_hex: "0".repeat(32),
+            description: "First line".into(),
+            conflicted: false,
+            signed: false,
+            verified_signer: None,
+        }],
+        groups: vec![ProposalGroup {
+            id: "group_01".into(),
+            title: Some("Group".into()),
+            state: ProposalGroupState::Open,
+            boundary_change_id: None,
+            change_ids: vec!["z".repeat(32)],
+            tip_commit_id: Some("ab".repeat(20)),
+            approved_by: vec!["bob".into()],
+            gates: None,
+            merge_order: None,
+            merge_strategy: None,
+            merged_by: None,
+            merged_base_commit_id: None,
+            merged_head_commit_id: None,
+            merged_at: None,
+        }],
+        cut_issues: vec![],
+        valid_cuts: vec![],
+        can_edit: true,
+        viewer_is_author: false,
+    });
+    assert_eq!(&*detail.body, "Body");
+    assert_eq!(&*detail.commits[0].description, "First line");
+    assert_eq!(detail.groups[0].state, rest::ProposalGroupState::Open);
+    assert_eq!(&*detail.groups[0].approved_by[0], "bob");
+}
+
+#[test]
+fn requests_read_as_the_server_types() {
+    let create: service::CreateProposal = reread(&rest::CreateProposal {
+        title: "Title".into(),
+        body: String::new(),
+        to_bookmark: None,
+        draft: true,
+        cuts: vec!["z".repeat(32)],
+        source: rest::ProposalSource::Anonymous {
+            head_commit_id: "ab".repeat(20),
+            packs: vec!["p".into()],
+        },
+    });
+    assert!(create.draft);
+    assert!(matches!(
+        create.source,
+        ProposalSource::Anonymous(source) if source.packs == ["p"]
+    ));
+    let bookmark: service::CreateProposal = reread(&json!({
+        "title": "Title",
+        "source": serde_json::to_value(rest::ProposalSource::Bookmark("feature".into())).unwrap(),
+    }));
+    assert!(matches!(bookmark.source, ProposalSource::Bookmark(name) if name == "feature"));
+
+    let patch: service::ProposalPatch = reread(&rest::ProposalPatch {
+        state: Some(rest::ProposalState::Draft),
+        ..rest::ProposalPatch::default()
+    });
+    assert_eq!(patch.state, Some(ProposalState::Draft));
+    assert_eq!(patch.title, None);
+}

@@ -12,7 +12,9 @@ mod client;
 mod clone;
 mod convert;
 mod credentials;
+mod display;
 mod fetch;
+mod fsutil;
 mod keys;
 mod objects;
 mod pending;
@@ -54,17 +56,13 @@ use jj_lib::workspace::Workspace;
 use crate::remotes::RemoteEntry;
 use crate::remotes::RemotesFile;
 
-/// jj-cli version this binary is built on.
+/// jj-cli version this binary is built on; a test checks it against
+/// `Cargo.lock`.
 const JJ_VERSION: &str = "0.44.0";
 
 /// Value of the `client` field of pushes (informational, unauthenticated).
 fn client_id() -> String {
     format!("shelter-cli/{} jj/{JJ_VERSION}", env!("CARGO_PKG_VERSION"))
-}
-
-/// Converts an error from Shelter's own code into a user-facing jj error.
-fn user_err(err: anyhow::Error) -> CommandError {
-    user_error(err)
 }
 
 #[derive(clap::Subcommand, Clone, Debug)]
@@ -105,6 +103,12 @@ struct InitArgs {
     /// The destination directory
     #[arg(default_value = ".", value_hint = clap::ValueHint::DirPath)]
     destination: PathBuf,
+    #[command(flatten)]
+    colocate: ColocateArgs,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct ColocateArgs {
     /// Colocate the Jujutsu repo with the Git repo
     ///
     /// Places `.git` in the workspace root so Git-aware tools (editors, Nix,
@@ -121,17 +125,29 @@ struct InitArgs {
     no_colocate: bool,
 }
 
-/// Resolves whether a new repository should be colocated with Git, honoring
-/// jj's `git.colocate` setting and `--colocate` / `--no-colocate`.
-pub(crate) fn resolve_colocate(
-    command: &CommandHelper,
-    colocate: bool,
-    no_colocate: bool,
-) -> Result<bool, CommandError> {
-    if command.settings().get_bool("git.colocate")? {
-        Ok(!no_colocate)
-    } else {
-        Ok(colocate)
+impl ColocateArgs {
+    /// Whether a new repository should be colocated with Git, honoring jj's
+    /// `git.colocate` setting.
+    pub(crate) fn resolve(&self, command: &CommandHelper) -> Result<bool, CommandError> {
+        if command.settings().get_bool("git.colocate")? {
+            Ok(!self.no_colocate)
+        } else {
+            Ok(self.colocate)
+        }
+    }
+}
+
+/// `--remote`, the Shelter remote a command acts on.
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct RemoteArg {
+    /// The Shelter remote (default: the only remote, or `origin`)
+    #[arg(long = "remote", value_name = "REMOTE")]
+    remote: Option<String>,
+}
+
+impl RemoteArg {
+    pub(crate) fn name(&self) -> Option<&str> {
+        self.remote.as_deref()
     }
 }
 
@@ -154,7 +170,6 @@ pub(crate) fn maybe_add_gitignore(
     }
 }
 
-/// Returns `true` if `workspace_root` is a linked Git worktree.
 fn is_linked_git_worktree(workspace_root: &Path) -> bool {
     let Ok(repo) = gix::open(workspace_root) else {
         return false;
@@ -162,7 +177,6 @@ fn is_linked_git_worktree(workspace_root: &Path) -> bool {
     repo.git_dir() != repo.common_dir()
 }
 
-/// Imports branches and tags from an existing colocated Git repository.
 async fn init_git_refs(
     ui: &mut Ui,
     repo: Arc<ReadonlyRepo>,
@@ -233,7 +247,7 @@ async fn cmd_init(
     let wc_path = jj_lib::file_util::create_or_reuse_dir(&wc_path)
         .and_then(|()| dunce::canonicalize(&wc_path))
         .map_err(|err| user_error_with_message("Failed to create workspace", err))?;
-    let colocate = resolve_colocate(command, args.colocate, args.no_colocate)?;
+    let colocate = args.colocate.resolve(command)?;
     let colocated_git_repo_path = wc_path.join(".git");
     let (settings, _) = command.settings_for_new_workspace(ui, &wc_path)?;
     if colocate {
@@ -291,11 +305,11 @@ fn load_remote(
     workspace_command: &WorkspaceCommandHelper,
     name: Option<&str>,
 ) -> Result<(String, RemoteEntry), CommandError> {
-    let remotes = RemotesFile::load(workspace_command.repo_path()).map_err(user_err)?;
-    let (name, entry) = remotes.resolve(name).map_err(user_err)?;
+    let remotes = RemotesFile::for_workspace(workspace_command)?;
+    let (name, entry) = remotes.resolve(name).map_err(user_error)?;
     let store = workspace_command.repo().store();
-    remotes::ensure_no_git_remote(store, &name).map_err(user_err)?;
-    remotes::check_object_format(store, &entry).map_err(user_err)?;
+    remotes::ensure_no_git_remote(store, &name).map_err(user_error)?;
+    remotes::check_object_format(store, &entry).map_err(user_error)?;
     Ok((name, entry))
 }
 
@@ -320,4 +334,18 @@ fn main() -> std::process::ExitCode {
         .add_subcommand(run_shelter_command)
         .run()
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn jj_version_matches_the_locked_jj_cli() {
+        let lock = include_str!("../../../Cargo.lock");
+        let locked = lock
+            .split("[[package]]")
+            .find(|package| package.contains("\nname = \"jj-cli\"\n"))
+            .and_then(|package| package.split("\nversion = \"").nth(1))
+            .and_then(|rest| rest.split('"').next());
+        assert_eq!(locked, Some(super::JJ_VERSION));
+    }
 }

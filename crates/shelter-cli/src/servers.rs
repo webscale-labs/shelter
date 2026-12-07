@@ -22,6 +22,7 @@ use std::path::Path;
 use anyhow::Context as _;
 use anyhow::bail;
 use jj_cli::command_error::CommandError;
+use jj_cli::command_error::user_error;
 use jj_cli::ui::Ui;
 use serde::Deserialize;
 use serde::Serialize;
@@ -30,9 +31,7 @@ use shelter_proto::http::is_valid_project_segment;
 
 use crate::client::normalize_server_url;
 use crate::credentials::config_path;
-use crate::remotes::is_valid_remote_name;
-use crate::remotes::write_atomic;
-use crate::user_err;
+use crate::fsutil;
 
 const FILE_ENV: &str = "SHELTER_SERVERS";
 
@@ -63,23 +62,23 @@ pub enum ListScope {
     Url(String),
 }
 
+/// A server alias: like a project path segment, `[A-Za-z0-9._-]` and not
+/// starting with `-` (or `.`), so it can't be mistaken for a URL, a flag, or
+/// an `ALIAS:PATH` reference.
+fn is_valid_server_name(name: &str) -> bool {
+    !name.starts_with('-') && is_valid_project_segment(name)
+}
+
 impl ServersFile {
     pub fn load_from(path: &Path) -> anyhow::Result<Self> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
-        }
+        fsutil::read_toml_or_default(path)
     }
 
     pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
         let text = toml::to_string_pretty(self)?;
-        write_atomic(path, text.as_bytes())
+        fsutil::write_atomic(path, text.as_bytes())
     }
 
-    /// Loads the user's servers file.
     pub fn load() -> anyhow::Result<Self> {
         Self::load_from(&config_path(FILE_ENV, "servers.toml")?)
     }
@@ -88,10 +87,14 @@ impl ServersFile {
         self.save_to(&config_path(FILE_ENV, "servers.toml")?)
     }
 
+    fn is_default(&self, name: &str) -> bool {
+        self.default.as_deref() == Some(name)
+    }
+
     /// Adds the alias `name` for the server root `url`. The first server
     /// becomes the default. Returns the normalized URL.
     pub fn add(&mut self, name: &str, url: &str, make_default: bool) -> anyhow::Result<String> {
-        if !is_valid_remote_name(name) {
+        if !is_valid_server_name(name) {
             bail!("invalid server name {name:?}");
         }
         if self.servers.contains_key(name) {
@@ -111,7 +114,7 @@ impl ServersFile {
         if self.servers.remove(name).is_none() {
             bail!("no server named {name:?}");
         }
-        if self.default.as_deref() == Some(name) {
+        if self.is_default(name) {
             self.default = None;
         }
         Ok(())
@@ -125,7 +128,6 @@ impl ServersFile {
         Ok(())
     }
 
-    /// The URL of the server alias `name`.
     pub fn url(&self, name: &str) -> anyhow::Result<&str> {
         match self.servers.get(name) {
             Some(entry) => Ok(&entry.url),
@@ -133,7 +135,6 @@ impl ServersFile {
         }
     }
 
-    /// The URL of the default server, if there is one.
     pub fn default_url(&self) -> anyhow::Result<Option<&str>> {
         self.default
             .as_deref()
@@ -203,9 +204,13 @@ impl ServersFile {
     }
 }
 
-/// Resolves a project reference using the user's servers file.
 pub fn project_url(reference: &str) -> anyhow::Result<String> {
     ServersFile::load()?.project_url(reference)
+}
+
+/// [`ServersFile::server_url`] of the user's servers file.
+pub fn server_url(server: Option<&str>) -> anyhow::Result<String> {
+    ServersFile::load()?.server_url(server)
 }
 
 #[derive(clap::Subcommand, Clone, Debug)]
@@ -233,13 +238,13 @@ pub enum ServerCommand {
 }
 
 pub fn cmd_server(ui: &mut Ui, subcommand: ServerCommand) -> Result<(), CommandError> {
-    let mut servers = ServersFile::load().map_err(user_err)?;
+    let mut servers = ServersFile::load().map_err(user_error)?;
     match subcommand {
         ServerCommand::Add { name, url, default } => {
-            let url = servers.add(&name, &url, default).map_err(user_err)?;
-            servers.save().map_err(user_err)?;
+            let url = servers.add(&name, &url, default).map_err(user_error)?;
+            servers.save().map_err(user_error)?;
             writeln!(ui.status(), "Added server {name} -> {url}")?;
-            if servers.default.as_deref() == Some(name.as_str()) {
+            if servers.is_default(&name) {
                 writeln!(ui.status(), "{name} is the default server")?;
             }
             writeln!(
@@ -248,14 +253,14 @@ pub fn cmd_server(ui: &mut Ui, subcommand: ServerCommand) -> Result<(), CommandE
             )?;
         }
         ServerCommand::Remove { name } => {
-            servers.remove(&name).map_err(user_err)?;
-            servers.save().map_err(user_err)?;
+            servers.remove(&name).map_err(user_error)?;
+            servers.save().map_err(user_error)?;
             writeln!(ui.status(), "Removed server {name}")?;
         }
         ServerCommand::List => {
             let mut stdout = ui.stdout();
             for (name, entry) in &servers.servers {
-                let mark = if servers.default.as_deref() == Some(name.as_str()) {
+                let mark = if servers.is_default(name) {
                     '*'
                 } else {
                     ' '
@@ -264,8 +269,8 @@ pub fn cmd_server(ui: &mut Ui, subcommand: ServerCommand) -> Result<(), CommandE
             }
         }
         ServerCommand::Default { name } => {
-            servers.set_default(&name).map_err(user_err)?;
-            servers.save().map_err(user_err)?;
+            servers.set_default(&name).map_err(user_error)?;
+            servers.save().map_err(user_error)?;
             writeln!(ui.status(), "{name} is now the default server")?;
         }
     }

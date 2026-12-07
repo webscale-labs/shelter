@@ -28,6 +28,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use futures::TryStreamExt as _;
+use itertools::Itertools as _;
 use jj_cli::cli_util::CommandHelper;
 use jj_cli::cli_util::RevisionArg;
 use jj_cli::cli_util::WorkspaceCommandHelper;
@@ -44,22 +45,27 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::ref_name::RefName;
 use jj_lib::ref_name::RefNameBuf;
 use jj_lib::ref_name::RemoteName;
-use jj_lib::repo::Repo as _;
+use jj_lib::repo::Repo;
 use jj_lib::revset::RevsetExpression;
 use jj_lib::revset::RevsetStreamExt as _;
 use shelter_proto::pb;
 use shelter_proto::refs::proposal_ref_name;
+use shelter_proto::rest::AUTHOR_CALLER;
+use shelter_proto::rest::CreateProposal;
+use shelter_proto::rest::ProposalDetail;
+use shelter_proto::rest::ProposalGroup;
+use shelter_proto::rest::ProposalGroupState;
+use shelter_proto::rest::ProposalPatch;
+use shelter_proto::rest::ProposalSource;
+use shelter_proto::rest::ProposalSourceKind;
+use shelter_proto::rest::ProposalState;
+use shelter_proto::rest::ProposalSummary;
 
+use crate::RemoteArg;
 use crate::client::Client;
-use crate::client::CreateProposal;
-use crate::client::ProposalDetail;
-use crate::client::ProposalGroup;
-use crate::client::ProposalPatch;
 use crate::client::ProposalQuery;
-use crate::client::ProposalSource;
-use crate::client::ProposalSummary;
 use crate::client::ServerError;
-use crate::client::is_server_error;
+use crate::client::is_lost_pack_error;
 use crate::fetch;
 use crate::fetch::BookmarkScope;
 use crate::fetch::FetchScope;
@@ -72,7 +78,17 @@ use crate::push::RefUpdate;
 use crate::remotes;
 use crate::remotes::RemoteEntry;
 use crate::runtime::net;
-use crate::user_err;
+
+/// The parser of a proposal or merge group number: 1 or more.
+fn positive() -> clap::builder::RangedU64ValueParser<u64> {
+    clap::value_parser!(u64).range(1..)
+}
+
+fn proposal_state() -> impl clap::builder::TypedValueParser<Value = ProposalState> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::PossibleValuesParser::new(ProposalState::ALL.iter().map(|state| state.as_str()))
+        .try_map(|state| state.parse::<ProposalState>())
+}
 
 /// Work with proposals (Shelter's pull requests)
 ///
@@ -108,10 +124,7 @@ pub struct ProposalArgs {
 #[derive(clap::Args, Clone, Debug)]
 struct ProposeArgs {
     /// Update proposal `#NUMBER` (tracked) instead of finding it
-    #[arg(
-        value_parser = clap::value_parser!(u64).range(1..),
-        conflicts_with_all = ["bookmark", "new"]
-    )]
+    #[arg(value_parser = positive(), conflicts_with_all = ["bookmark", "new"])]
     number: Option<u64>,
     /// The head of the stack (default: `@` if it has changes, else `@-`)
     #[arg(long, short, value_name = "REVSET", conflicts_with = "bookmark")]
@@ -145,9 +158,8 @@ struct ProposeArgs {
     /// Print the proposal's web page URL
     #[arg(long)]
     web: bool,
-    /// The Shelter remote (default: the only remote, or `origin`)
-    #[arg(long)]
-    remote: Option<String>,
+    #[command(flatten)]
+    remote: RemoteArg,
 }
 
 #[derive(clap::Subcommand, Clone, Debug)]
@@ -179,11 +191,10 @@ enum ProposalCommand {
 #[derive(clap::Args, Clone, Debug)]
 struct TrackArgs {
     /// The proposal's number (`#N`)
-    #[arg(value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(value_parser = positive())]
     number: u64,
-    /// The Shelter remote (default: the only remote, or `origin`)
-    #[arg(long)]
-    remote: Option<String>,
+    #[command(flatten)]
+    remote: RemoteArg,
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -192,38 +203,35 @@ struct ListArgs {
     #[arg(long)]
     mine: bool,
     /// Only proposals in this state
-    #[arg(long, value_parser = ["open", "draft", "merged", "closed"])]
-    state: Option<String>,
-    /// The Shelter remote (default: the only remote, or `origin`)
-    #[arg(long)]
-    remote: Option<String>,
+    #[arg(long, value_parser = proposal_state())]
+    state: Option<ProposalState>,
+    #[command(flatten)]
+    remote: RemoteArg,
 }
 
 #[derive(clap::Args, Clone, Debug)]
 struct ViewArgs {
     /// The proposal's number (default: the tracked proposal of `@`'s stack)
-    #[arg(value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(value_parser = positive())]
     number: Option<u64>,
     /// Print the proposal's web page URL instead
     #[arg(long)]
     web: bool,
-    /// The Shelter remote (default: the only remote, or `origin`)
-    #[arg(long)]
-    remote: Option<String>,
+    #[command(flatten)]
+    remote: RemoteArg,
 }
 
 #[derive(clap::Args, Clone, Debug)]
 struct CheckoutArgs {
     /// The proposal's number (`#N`)
-    #[arg(value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(value_parser = positive())]
     number: u64,
     /// Check out the tip of this unmerged merge group (1 = the next to
     /// merge) instead of the proposal's head
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, value_parser = positive())]
     group: Option<u64>,
-    /// The Shelter remote (default: the only remote, or `origin`)
-    #[arg(long)]
-    remote: Option<String>,
+    #[command(flatten)]
+    remote: RemoteArg,
 }
 
 pub async fn cmd_proposal(
@@ -245,7 +253,7 @@ pub async fn cmd_proposal(
 /// `proposals` capability): it would ignore proposal refs and has no
 /// proposals API.
 async fn require_proposals(client: &Client, remote_name: &str) -> Result<(), CommandError> {
-    if net(client.supports_proposals()).await.map_err(user_err)? {
+    if net(client.supports_proposals()).await.map_err(user_error)? {
         return Ok(());
     }
     Err(user_error(format!(
@@ -254,15 +262,14 @@ async fn require_proposals(client: &Client, remote_name: &str) -> Result<(), Com
     .hinted("Proposals need a Shelter server that advertises the `proposals` capability."))
 }
 
-/// `shl proposal fetch`.
 async fn cmd_fetch_proposal(
     ui: &mut Ui,
     command: &CommandHelper,
     args: &TrackArgs,
 ) -> Result<(), CommandError> {
     let mut workspace_command = command.workspace_helper(ui).await?;
-    let (remote_name, entry) = load_remote(&workspace_command, args.remote.as_deref())?;
-    require_proposals(&entry.client().map_err(user_err)?, &remote_name).await?;
+    let (remote_name, entry) = load_remote(&workspace_command, args.remote.name())?;
+    require_proposals(&entry.client().map_err(user_error)?, &remote_name).await?;
     track_proposal(
         ui,
         &mut workspace_command,
@@ -284,7 +291,7 @@ async fn track_proposal(
     let options = fetch::import_options(ui, workspace_command)?;
     let repo_path = workspace_command.repo_path().to_owned();
     let was_tracked = ProposalsFile::load(&repo_path)
-        .map_err(user_err)?
+        .map_err(user_error)?
         .get(remote_name, number)
         .is_some();
     let name = proposal_ref_name(number);
@@ -345,14 +352,14 @@ async fn cmd_untrack(
 ) -> Result<(), CommandError> {
     let number = args.number;
     let mut workspace_command = command.workspace_helper(ui).await?;
-    let (remote_name, _) = load_remote(&workspace_command, args.remote.as_deref())?;
+    let (remote_name, _) = load_remote(&workspace_command, args.remote.name())?;
     let options = fetch::import_options(ui, &workspace_command)?;
     let repo_path = workspace_command.repo_path().to_owned();
     let name = proposal_ref_name(number);
     let remote = RemoteName::new(&remote_name);
     let symbol = RefName::new(&name).to_remote_symbol(remote);
     let lock = remotes::lock_refs(&repo_path)?;
-    let mut file = ProposalsFile::load(&repo_path).map_err(user_err)?;
+    let mut file = ProposalsFile::load(&repo_path).map_err(user_error)?;
     let old_target = workspace_command
         .repo()
         .view()
@@ -366,7 +373,7 @@ async fn cmd_untrack(
     }
     if old_target.is_present() {
         let mut tx = workspace_command.start_transaction();
-        let heads: Vec<CommitId> = tx.repo().view().heads().iter().cloned().collect();
+        let heads = fetch::visible_heads(tx.repo().view());
         // Unlike a deletion on the server, untracking is a local choice:
         // whatever other visible heads (e.g. your work on top of the
         // proposal) reach stays.
@@ -393,7 +400,7 @@ async fn cmd_untrack(
         .await?;
     }
     file.untrack(&remote_name, number);
-    file.save(&repo_path).map_err(user_err)?;
+    file.save(&repo_path).map_err(user_error)?;
     drop(lock);
     writeln!(ui.status(), "Stopped tracking proposal #{number}.")?;
     Ok(())
@@ -416,7 +423,7 @@ pub async fn update_proposal(
 ) -> Result<Option<CommitId>, CommandError> {
     let repo_path = workspace_command.repo_path().to_owned();
     let before = ProposalsFile::load(&repo_path)
-        .map_err(user_err)?
+        .map_err(user_error)?
         .get(remote_name, number)
         .ok_or_else(|| {
             user_error(format!(
@@ -425,7 +432,7 @@ pub async fn update_proposal(
             .hinted(format!("Run `shl proposal fetch {number}` first."))
         })?
         .last_seen_commit_id()
-        .map_err(user_err)?;
+        .map_err(user_error)?;
     if before == head {
         writeln!(ui.status(), "Nothing changed.")?;
         return Ok(None);
@@ -457,14 +464,13 @@ pub async fn update_proposal(
         return Ok(None);
     };
     let lock = remotes::lock_refs(&repo_path)?;
-    let mut file = ProposalsFile::load(&repo_path).map_err(user_err)?;
+    let mut file = ProposalsFile::load(&repo_path).map_err(user_error)?;
     file.track(remote_name, number, &head);
-    file.save(&repo_path).map_err(user_err)?;
+    file.save(&repo_path).map_err(user_error)?;
     drop(lock);
     Ok(Some(head))
 }
 
-/// Creates or updates a proposal: `shl pr` without a subcommand.
 async fn cmd_propose(
     ui: &mut Ui,
     command: &CommandHelper,
@@ -476,8 +482,8 @@ async fn cmd_propose(
         ));
     }
     let mut workspace_command = command.workspace_helper(ui).await?;
-    let (remote_name, mut entry) = load_remote(&workspace_command, args.remote.as_deref())?;
-    let client = entry.client().map_err(user_err)?;
+    let (remote_name, mut entry) = load_remote(&workspace_command, args.remote.name())?;
+    let client = entry.client().map_err(user_error)?;
     require_proposals(&client, &remote_name).await?;
     let options = PushOptions {
         dry_run: args.dry_run,
@@ -528,7 +534,6 @@ async fn cmd_propose(
     }
 }
 
-/// The shared state of one `shl pr` create or update.
 struct Proposer<'a> {
     ui: &'a Ui,
     remote_name: &'a str,
@@ -541,7 +546,6 @@ struct Proposer<'a> {
 }
 
 impl Proposer<'_> {
-    /// The target bookmark: `--to`, else the project's default bookmark.
     fn to_bookmark(&self) -> &str {
         self.args
             .to
@@ -671,7 +675,7 @@ impl Proposer<'_> {
             )?;
             return Ok(());
         };
-        let mut request = CreateProposal {
+        let request = CreateProposal {
             title,
             body,
             to_bookmark: self.args.to.clone(),
@@ -682,67 +686,71 @@ impl Proposer<'_> {
                 packs,
             },
         };
-        let mut resent = false;
-        let detail = loop {
-            let err = match net(self.client.create_proposal(&request)).await {
-                Ok(detail) => break detail,
-                Err(err) => err,
-            };
-            let ProposalSource::Anonymous { packs, .. } = &mut request.source else {
-                unreachable!("an anonymous create");
-            };
-            if !resent
-                && !packs.is_empty()
-                && (is_server_error(&err, "unknown_pack")
-                    || is_server_error(&err, "missing_object"))
-            {
-                // Like `shl push`: the server lost (or never had) packs an
-                // earlier upload left pending; send them again, once.
-                resent = true;
-                PendingPacks::load(&repo_path, self.remote_name)
-                    .and_then(|mut pending| pending.forget_packs(packs))
-                    .map_err(user_err)?;
+        let err = match self
+            .create_with_resend(tx.repo(), &repo_path, &head, request)
+            .await?
+        {
+            Ok(detail) => {
+                let number = detail.proposal.number;
                 writeln!(
-                    self.ui.warning_default(),
-                    "The server no longer has packs uploaded earlier; sending them again."
-                )?;
-                *packs = push::upload_head(
-                    self.ui,
-                    tx.repo(),
-                    &repo_path,
-                    self.remote_name,
-                    self.entry,
-                    &head,
-                    false,
-                )
-                .await?
-                .expect("not a dry run");
-                continue;
-            }
-            if err.downcast_ref::<ServerError>().is_some() {
-                return Err(user_err(err));
-            }
-            // No answer (a timeout, a dropped connection, a garbled
-            // response): the server may have opened the proposal anyway.
-            if let Ok(Some(number)) = self.find_created(&repo_path, &head).await {
-                writeln!(
-                    self.ui.warning_default(),
-                    "The server's answer was lost, but it opened proposal #{number}."
+                    self.ui.status(),
+                    "Created proposal #{number}: {}.",
+                    detail.proposal.title
                 )?;
                 return self.track_created(tx, &repo_path, number, &head).await;
             }
-            return Err(user_err(err).hinted(
-                "The server may still open the proposal. Run `shl pr` again: it tracks a \
-                 proposal of yours that has this head instead of opening another one.",
-            ));
+            Err(err) => err,
         };
-        let number = detail.proposal.number;
-        writeln!(
-            self.ui.status(),
-            "Created proposal #{number}: {}.",
-            detail.proposal.title
-        )?;
-        self.track_created(tx, &repo_path, number, &head).await
+        if err.downcast_ref::<ServerError>().is_some() {
+            return Err(user_error(err));
+        }
+        // No answer (a timeout, a dropped connection, a garbled response): the
+        // server may have opened the proposal anyway.
+        if let Ok(Some(number)) = self.find_created(&repo_path, &head).await {
+            writeln!(
+                self.ui.warning_default(),
+                "The server's answer was lost, but it opened proposal #{number}."
+            )?;
+            return self.track_created(tx, &repo_path, number, &head).await;
+        }
+        Err(user_error(err).hinted(
+            "The server may still open the proposal. Run `shl pr` again: it tracks a proposal of \
+             yours that has this head instead of opening another one.",
+        ))
+    }
+
+    /// Sends `request`. Like `shl push`, when the server lost (or never had)
+    /// packs an earlier upload left pending, uploads them again and resends
+    /// it, once. The inner result is the server's answer.
+    async fn create_with_resend(
+        &mut self,
+        repo: &dyn Repo,
+        repo_path: &Path,
+        head: &CommitId,
+        mut request: CreateProposal,
+    ) -> Result<anyhow::Result<ProposalDetail>, CommandError> {
+        let err = match net(self.client.create_proposal(&request)).await {
+            Ok(detail) => return Ok(Ok(detail)),
+            Err(err) => err,
+        };
+        match &mut request.source {
+            ProposalSource::Anonymous { packs, .. }
+                if !packs.is_empty() && is_lost_pack_error(&err) =>
+            {
+                *packs = push::reupload_head(
+                    self.ui,
+                    repo,
+                    repo_path,
+                    self.remote_name,
+                    self.entry,
+                    head,
+                    packs,
+                )
+                .await?;
+                Ok(net(self.client.create_proposal(&request)).await)
+            }
+            _ => Ok(Err(err)),
+        }
     }
 
     /// The number of an open or draft anonymous proposal of the caller into
@@ -752,29 +760,25 @@ impl Proposer<'_> {
         repo_path: &Path,
         head: &CommitId,
     ) -> Result<Option<u64>, CommandError> {
-        let tracked = ProposalsFile::load(repo_path).map_err(user_err)?;
+        let tracked = ProposalsFile::load(repo_path).map_err(user_error)?;
         let head = head.hex();
-        for state in ["open", "draft"] {
-            let mut query = ProposalQuery {
-                state: Some(state.to_owned()),
-                author: Some("@me".to_owned()),
+        for state in [ProposalState::Open, ProposalState::Draft] {
+            let query = ProposalQuery {
+                state: Some(state),
+                author: Some(AUTHOR_CALLER.to_owned()),
                 ..ProposalQuery::default()
             };
-            loop {
-                let page = net(self.client.proposals(&query)).await.map_err(user_err)?;
-                let found = page.proposals.iter().find(|proposal| {
-                    proposal.source_kind == "anonymous"
-                        && proposal.head_commit_id.as_deref() == Some(head.as_str())
-                        && proposal.to_bookmark == self.to_bookmark()
-                        && tracked.get(self.remote_name, proposal.number).is_none()
-                });
-                if let Some(proposal) = found {
-                    return Ok(Some(proposal.number));
-                }
-                if !page.more || page.proposals.is_empty() {
-                    break;
-                }
-                query.offset += page.proposals.len() as u64;
+            let proposals = net(self.client.proposals(&query))
+                .await
+                .map_err(user_error)?;
+            let found = proposals.iter().find(|proposal| {
+                proposal.source_kind == ProposalSourceKind::Anonymous
+                    && proposal.head_commit_id.as_deref() == Some(head.as_str())
+                    && *proposal.to_bookmark == *self.to_bookmark()
+                    && tracked.get(self.remote_name, proposal.number).is_none()
+            });
+            if let Some(proposal) = found {
+                return Ok(Some(proposal.number));
             }
         }
         Ok(None)
@@ -786,6 +790,33 @@ impl Proposer<'_> {
     /// proposal exists and how to track it.
     async fn track_created(
         &self,
+        tx: WorkspaceCommandTransaction<'_>,
+        repo_path: &Path,
+        number: u64,
+        head: &CommitId,
+    ) -> Result<(), CommandError> {
+        self.record_created(tx, repo_path, number, head)
+            .await
+            .map_err(|err| {
+                err.hinted(format!(
+                    "Proposal #{number} exists on the server, but isn't tracked here. Run `shl \
+                     pr fetch {number}` to track it."
+                ))
+            })?;
+        writeln!(
+            self.ui.status(),
+            "Tracking proposal #{number} as {}.",
+            RefName::new(&proposal_ref_name(number))
+                .to_remote_symbol(RemoteName::new(self.remote_name))
+        )?;
+        self.print_link(number)
+    }
+
+    /// The local steps of [`Self::track_created`]: `pr-N@<remote>` and its
+    /// Git ref, the tracking file, and the pending packs, which the server
+    /// published with `pr-N`.
+    async fn record_created(
+        &self,
         mut tx: WorkspaceCommandTransaction<'_>,
         repo_path: &Path,
         number: u64,
@@ -793,51 +824,35 @@ impl Proposer<'_> {
     ) -> Result<(), CommandError> {
         let name = proposal_ref_name(number);
         let remote = RemoteName::new(self.remote_name);
-        let tracked: Result<(), CommandError> = async {
-            let lock = remotes::lock_refs(repo_path)?;
-            push::record_remote_refs(
-                tx.repo_mut(),
-                remote,
-                &[RefUpdate {
-                    kind: pb::RefKind::Proposal,
-                    name: RefNameBuf::from(name.as_str()),
-                    before: None,
-                    after: Some(head.clone()),
-                }],
-            );
-            remotes::export_remote_bookmarks(tx.repo_mut(), remote, |ref_name| {
-                ref_name.as_str() == name
-            })?;
-            tx.finish(
-                self.ui,
-                format!(
-                    "track proposal #{number} of shelter remote {}",
-                    self.remote_name
-                ),
-            )
-            .await?;
-            let mut file = ProposalsFile::load(repo_path).map_err(user_err)?;
-            file.track(self.remote_name, number, head);
-            file.save(repo_path).map_err(user_err)?;
-            drop(lock);
-            // The server published the uploaded packs with `pr-N`.
-            PendingPacks::load(repo_path, self.remote_name)
-                .and_then(|mut pending| pending.clear())
-                .map_err(user_err)
-        }
-        .await;
-        tracked.map_err(|err| {
-            err.hinted(format!(
-                "Proposal #{number} exists on the server, but isn't tracked here. Run `shl pr \
-                 fetch {number}` to track it."
-            ))
+        let lock = remotes::lock_refs(repo_path)?;
+        push::record_remote_refs(
+            tx.repo_mut(),
+            remote,
+            &[RefUpdate {
+                kind: pb::RefKind::Proposal,
+                name: RefNameBuf::from(name.as_str()),
+                before: None,
+                after: Some(head.clone()),
+            }],
+        );
+        remotes::export_remote_bookmarks(tx.repo_mut(), remote, |ref_name| {
+            ref_name.as_str() == name
         })?;
-        writeln!(
-            self.ui.status(),
-            "Tracking proposal #{number} as {}.",
-            RefName::new(&name).to_remote_symbol(remote)
-        )?;
-        self.print_link(number)
+        tx.finish(
+            self.ui,
+            format!(
+                "track proposal #{number} of shelter remote {}",
+                self.remote_name
+            ),
+        )
+        .await?;
+        let mut file = ProposalsFile::load(repo_path).map_err(user_error)?;
+        file.track(self.remote_name, number, head);
+        file.save(repo_path).map_err(user_error)?;
+        drop(lock);
+        PendingPacks::load(repo_path, self.remote_name)
+            .and_then(|mut pending| pending.clear())
+            .map_err(user_error)
     }
 
     /// Moves tracked proposal `#number` to `head`, then applies `-t`, `-m`,
@@ -874,7 +889,7 @@ impl Proposer<'_> {
         let patch = ProposalPatch {
             title: self.args.title.clone(),
             body: self.args.body.clone(),
-            state: self.args.draft.then(|| "draft".to_owned()),
+            state: self.args.draft.then_some(ProposalState::Draft),
         };
         if self.options.dry_run {
             if !patch.is_empty() {
@@ -889,15 +904,15 @@ impl Proposer<'_> {
         if !patch.is_empty() {
             net(self.client.patch_proposal(number, &patch))
                 .await
-                .map_err(user_err)?;
+                .map_err(user_error)?;
         }
         for cut in &self.cuts {
             net(self.client.set_proposal_cut(number, cut))
                 .await
-                .map_err(user_err)?;
+                .map_err(user_error)?;
         }
         if pushed || edited {
-            let detail = net(self.client.proposal(number)).await.map_err(user_err)?;
+            let detail = net(self.client.proposal(number)).await.map_err(user_error)?;
             writeln!(
                 self.ui.status(),
                 "Updated proposal #{number}: {} ({}).",
@@ -944,12 +959,10 @@ impl Proposer<'_> {
         };
         let existing = net(self.client.proposals(&query))
             .await
-            .map_err(user_err)?
-            .proposals
+            .map_err(user_error)?
             .into_iter()
             .find(|proposal| {
-                proposal.source_kind == "bookmark"
-                    && matches!(proposal.state.as_str(), "open" | "draft")
+                proposal.source_kind == ProposalSourceKind::Bookmark && proposal.state.is_active()
             });
         if let (Some(_), Some(to)) = (&existing, &self.args.to) {
             return Err(user_error(format!(
@@ -958,10 +971,10 @@ impl Proposer<'_> {
             )));
         }
         let new_proposal = match &existing {
-            Some(_) => None,
+            Some(existing) => Err(existing.number),
             None => {
                 let stack = self.stack(workspace_command, &local).await?;
-                Some((self.title_and_body(&stack)?, stack.len()))
+                Ok((self.title_and_body(&stack)?, stack.len()))
             }
         };
 
@@ -1000,14 +1013,16 @@ impl Proposer<'_> {
             .is_some();
         }
 
-        let Some(((title, body), changes)) = new_proposal else {
-            let number = existing.expect("an open proposal of the bookmark").number;
-            writeln!(
-                self.ui.status(),
-                "Bookmark {} is proposal #{number}.",
-                name.as_symbol()
-            )?;
-            return self.finish_update(number, pushed).await;
+        let ((title, body), changes) = match new_proposal {
+            Ok(new_proposal) => new_proposal,
+            Err(number) => {
+                writeln!(
+                    self.ui.status(),
+                    "Bookmark {} is proposal #{number}.",
+                    name.as_symbol()
+                )?;
+                return self.finish_update(number, pushed).await;
+            }
         };
         if self.options.dry_run {
             writeln!(
@@ -1028,7 +1043,7 @@ impl Proposer<'_> {
         };
         let detail = net(self.client.create_proposal(&request))
             .await
-            .map_err(user_err)?;
+            .map_err(user_error)?;
         let number = detail.proposal.number;
         writeln!(
             self.ui.status(),
@@ -1039,7 +1054,6 @@ impl Proposer<'_> {
         self.print_link(number)
     }
 
-    /// Prints the proposal's web page URL with `--web`.
     fn print_link(&self, number: u64) -> Result<(), CommandError> {
         if self.args.web {
             writeln!(self.ui.stdout(), "{}", web_url(self.entry, number))?;
@@ -1048,12 +1062,10 @@ impl Proposer<'_> {
     }
 }
 
-/// The web page of proposal `#number`.
 fn web_url(entry: &RemoteEntry, number: u64) -> String {
     format!("{}/{}/proposals/{number}", entry.server, entry.path)
 }
 
-/// `revision N`, or `no revision yet`.
 fn revision_label(proposal: &ProposalSummary) -> String {
     match proposal.revision {
         Some(revision) => format!("revision {revision}"),
@@ -1061,7 +1073,6 @@ fn revision_label(proposal: &ProposalSummary) -> String {
     }
 }
 
-/// The revision `-r` names, else `@` if it has changes, else `@-`.
 async fn target_commit(
     ui: &Ui,
     workspace_command: &WorkspaceCommandHelper,
@@ -1111,7 +1122,6 @@ fn stack_base(
     Ok(base)
 }
 
-/// The commits of `base..head`, newest first.
 async fn stack_commits(
     workspace_command: &WorkspaceCommandHelper,
     base: &[CommitId],
@@ -1128,12 +1138,12 @@ async fn stack_commits(
         .await?)
 }
 
-/// The change IDs (reverse hex) of the commits `revsets` name.
 async fn cut_change_ids(
     ui: &Ui,
     workspace_command: &WorkspaceCommandHelper,
     revsets: &[RevisionArg],
 ) -> Result<Vec<String>, CommandError> {
+    // `resolve_some_revsets` refuses an empty set.
     if revsets.is_empty() {
         return Ok(vec![]);
     }
@@ -1146,14 +1156,13 @@ async fn cut_change_ids(
     Ok(change_ids)
 }
 
-/// The heads of the proposals tracked on `remote_name` (`pr-N@<remote>`).
 async fn tracked_heads(
     workspace_command: &WorkspaceCommandHelper,
     remote_name: &str,
 ) -> Result<Vec<(u64, Commit)>, CommandError> {
     let repo = workspace_command.repo();
     let remote = RemoteName::new(remote_name);
-    let file = ProposalsFile::load(workspace_command.repo_path()).map_err(user_err)?;
+    let file = ProposalsFile::load(workspace_command.repo_path()).map_err(user_error)?;
     let mut heads = vec![];
     for tracked in file.tracked(remote_name) {
         let name = tracked.ref_name();
@@ -1215,11 +1224,10 @@ async fn resolve_tracked(
         match found.as_slice() {
             [] => {}
             [single] => return Ok(Some(single.clone())),
-            ref several => {
+            several => {
                 let list = several
                     .iter()
                     .map(|(number, _)| format!("#{number}"))
-                    .collect::<Vec<_>>()
                     .join(", ");
                 return Err(user_error(format!(
                     "Several tracked proposals are in the stack of {}: {list}",
@@ -1241,37 +1249,30 @@ async fn cmd_list(
     args: &ListArgs,
 ) -> Result<(), CommandError> {
     let workspace_command = command.workspace_helper(ui).await?;
-    let (remote_name, entry) = load_remote(&workspace_command, args.remote.as_deref())?;
-    let client = entry.client().map_err(user_err)?;
+    let (remote_name, entry) = load_remote(&workspace_command, args.remote.name())?;
+    let client = entry.client().map_err(user_error)?;
     require_proposals(&client, &remote_name).await?;
-    let mut query = ProposalQuery {
-        state: args.state.clone(),
-        author: args.mine.then(|| "@me".to_owned()),
+    let query = ProposalQuery {
+        state: args.state,
+        author: args.mine.then(|| AUTHOR_CALLER.to_owned()),
         ..ProposalQuery::default()
     };
-    let mut any = false;
-    loop {
-        let page = net(client.proposals(&query)).await.map_err(user_err)?;
-        let mut out = ui.stdout();
-        for proposal in &page.proposals {
-            any = true;
-            writeln!(
-                out,
-                "#{:<5} {:<7} {}  ({} → {}, by {})",
-                proposal.number,
-                proposal.state,
-                proposal.title,
-                proposal.source_ref,
-                proposal.to_bookmark,
-                proposal.author
-            )?;
-        }
-        if !page.more || page.proposals.is_empty() {
-            break;
-        }
-        query.offset += page.proposals.len() as u64;
+    let proposals = net(client.proposals(&query)).await.map_err(user_error)?;
+    let mut out = ui.stdout();
+    for proposal in &proposals {
+        writeln!(
+            out,
+            "#{:<5} {:<7} {}  ({} → {}, by {})",
+            proposal.number,
+            proposal.state,
+            proposal.title,
+            proposal.source_ref,
+            proposal.to_bookmark,
+            proposal.author
+        )?;
     }
-    if !any {
+    drop(out);
+    if proposals.is_empty() {
         writeln!(ui.status(), "No proposals.")?;
     }
     Ok(())
@@ -1283,8 +1284,8 @@ async fn cmd_view(
     args: &ViewArgs,
 ) -> Result<(), CommandError> {
     let workspace_command = command.workspace_helper(ui).await?;
-    let (remote_name, entry) = load_remote(&workspace_command, args.remote.as_deref())?;
-    let client = entry.client().map_err(user_err)?;
+    let (remote_name, entry) = load_remote(&workspace_command, args.remote.name())?;
+    let client = entry.client().map_err(user_error)?;
     require_proposals(&client, &remote_name).await?;
     let number = match args.number {
         Some(number) => number,
@@ -1306,7 +1307,7 @@ async fn cmd_view(
         writeln!(ui.stdout(), "{url}")?;
         return Ok(());
     }
-    let detail = net(client.proposal(number)).await.map_err(user_err)?;
+    let detail = net(client.proposal(number)).await.map_err(user_error)?;
     write_detail(&mut ui.stdout(), &detail, &url)?;
     Ok(())
 }
@@ -1314,11 +1315,14 @@ async fn cmd_view(
 /// The merge groups that aren't merged yet, in merge order: `--group N` and
 /// `view` number them from 1, the next to merge.
 fn unmerged_groups(detail: &ProposalDetail) -> impl Iterator<Item = &ProposalGroup> {
-    detail.groups.iter().filter(|group| group.state != "merged")
+    detail
+        .groups
+        .iter()
+        .filter(|group| group.state != ProposalGroupState::Merged)
 }
 
 /// Renders `shl pr view`. Every string from the server has been stripped of
-/// control characters (see `client::strip_controls`).
+/// control characters (see [`shelter_proto::rest::Text`]).
 fn write_detail(
     out: &mut dyn std::io::Write,
     detail: &ProposalDetail,
@@ -1371,7 +1375,7 @@ fn write_detail(
         for group in &detail.groups {
             // Merged groups get no number: `checkout --group N` counts the
             // unmerged ones.
-            let label = if group.state == "merged" {
+            let label = if group.state == ProposalGroupState::Merged {
                 "-".to_owned()
             } else {
                 unmerged += 1;
@@ -1394,7 +1398,7 @@ fn write_detail(
                 write!(out, ", tip {tip:.12}")?;
             }
             if !group.approved_by.is_empty() {
-                write!(out, ", approved by {}", group.approved_by.join(", "))?;
+                write!(out, ", approved by {}", group.approved_by.iter().join(", "))?;
             }
             writeln!(out)?;
         }
@@ -1412,10 +1416,10 @@ async fn cmd_checkout(
 ) -> Result<(), CommandError> {
     let number = args.number;
     let mut workspace_command = command.workspace_helper(ui).await?;
-    let (remote_name, entry) = load_remote(&workspace_command, args.remote.as_deref())?;
-    let client = entry.client().map_err(user_err)?;
+    let (remote_name, entry) = load_remote(&workspace_command, args.remote.name())?;
+    let client = entry.client().map_err(user_error)?;
     require_proposals(&client, &remote_name).await?;
-    let detail = net(client.proposal(number)).await.map_err(user_err)?;
+    let detail = net(client.proposal(number)).await.map_err(user_error)?;
     let (head, label) = match args.group {
         Some(group_number) => {
             let group = usize::try_from(group_number - 1)
@@ -1440,10 +1444,10 @@ async fn cmd_checkout(
     let head = head.ok_or_else(|| user_error(format!("The server has no commit for {label}")))?;
     let id = CommitId::try_from_hex(&head)
         .ok_or_else(|| user_error(format!("The server sent a malformed commit ID {head:?}")))?;
-    let anonymous_open = detail.proposal.source_kind == "anonymous"
-        && matches!(detail.proposal.state.as_str(), "open" | "draft");
+    let anonymous_open = detail.proposal.source_kind == ProposalSourceKind::Anonymous
+        && detail.proposal.state.is_active();
     let tracked = ProposalsFile::load(workspace_command.repo_path())
-        .map_err(user_err)?
+        .map_err(user_error)?
         .get(&remote_name, number)
         .is_some();
     let present = workspace_command.repo().index().has_id(&id)?;

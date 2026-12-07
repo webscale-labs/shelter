@@ -18,11 +18,10 @@ use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use anyhow::Context as _;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::remotes::write_atomic;
+use crate::fsutil;
 
 /// Uploads older than this are not reused (the server may have collected
 /// unpublished packs by then).
@@ -46,10 +45,9 @@ pub struct PendingUpload {
     pub uploaded_at: u64,
 }
 
-/// The pending uploads of one remote.
 pub struct PendingPacks {
     path: PathBuf,
-    pub uploads: Vec<PendingUpload>,
+    file: PendingFile,
 }
 
 fn now() -> u64 {
@@ -61,45 +59,35 @@ fn now() -> u64 {
 
 impl PendingPacks {
     /// Loads the uploads recorded for `remote`, dropping expired ones.
+    ///
+    /// The file only saves re-uploading packs, so one that doesn't parse is
+    /// dropped (the next save replaces it) rather than blocking pushes.
     pub fn load(repo_path: &Path, remote: &str) -> anyhow::Result<Self> {
         let path = repo_path
             .join("shelter")
             .join("pending")
             .join(format!("{remote}.toml"));
-        let file: PendingFile = match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_default(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => PendingFile::default(),
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to read {}", path.display()));
-            }
-        };
+        let mut file: PendingFile = fsutil::read_if_exists(&path)?
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default();
         let cutoff = now().saturating_sub(MAX_AGE.as_secs());
-        let uploads = file
-            .uploads
-            .into_iter()
-            .filter(|upload| upload.uploaded_at >= cutoff)
-            .collect();
-        Ok(Self { path, uploads })
+        file.uploads.retain(|upload| upload.uploaded_at >= cutoff);
+        Ok(Self { path, file })
+    }
+
+    pub fn uploads(&self) -> &[PendingUpload] {
+        &self.file.uploads
     }
 
     fn save(&self) -> anyhow::Result<()> {
-        if self.uploads.is_empty() {
-            return match std::fs::remove_file(&self.path) {
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                    Err(err).with_context(|| format!("failed to remove {}", self.path.display()))
-                }
-                _ => Ok(()),
-            };
+        if self.file.uploads.is_empty() {
+            return fsutil::remove_if_exists(&self.path);
         }
-        let file = PendingFile {
-            uploads: self.uploads.clone(),
-        };
-        write_atomic(&self.path, toml::to_string(&file)?.as_bytes())
+        fsutil::write_atomic(&self.path, toml::to_string(&self.file)?.as_bytes())
     }
 
-    /// Records packs that were uploaded but not yet published.
     pub fn record(&mut self, packs: Vec<String>, commits: Vec<String>) -> anyhow::Result<()> {
-        self.uploads.push(PendingUpload {
+        self.file.uploads.push(PendingUpload {
             packs,
             commits,
             uploaded_at: now(),
@@ -107,28 +95,28 @@ impl PendingPacks {
         self.save()
     }
 
-    /// Forgets the uploads at `indices`.
     pub fn remove(&mut self, indices: &[usize]) -> anyhow::Result<()> {
-        let mut index = 0;
-        self.uploads.retain(|_| {
-            let keep = !indices.contains(&index);
-            index += 1;
-            keep
-        });
+        self.file.uploads = std::mem::take(&mut self.file.uploads)
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| !indices.contains(index))
+            .map(|(_, upload)| upload)
+            .collect();
         self.save()
     }
 
     /// Forgets the uploads that hold any of the packs `pack_ids` (after the
     /// server reported one of them unknown).
     pub fn forget_packs(&mut self, pack_ids: &[String]) -> anyhow::Result<()> {
-        self.uploads
+        self.file
+            .uploads
             .retain(|upload| !upload.packs.iter().any(|pack| pack_ids.contains(pack)));
         self.save()
     }
 
     /// Forgets every upload (after an accepted push published them).
     pub fn clear(&mut self) -> anyhow::Result<()> {
-        self.uploads.clear();
+        self.file.uploads.clear();
         self.save()
     }
 }
@@ -141,19 +129,19 @@ mod tests {
     fn round_trip_and_expiry() {
         let dir = std::env::temp_dir().join(format!("shelter-pending-test-{}", std::process::id()));
         let mut pending = PendingPacks::load(&dir, "origin").unwrap();
-        assert!(pending.uploads.is_empty());
+        assert!(pending.uploads().is_empty());
         pending
             .record(vec!["p1".into()], vec!["c1".into()])
             .unwrap();
-        pending.uploads.push(PendingUpload {
+        pending.file.uploads.push(PendingUpload {
             packs: vec!["old".into()],
             commits: vec![],
             uploaded_at: 0,
         });
         pending.save().unwrap();
         let mut loaded = PendingPacks::load(&dir, "origin").unwrap();
-        assert_eq!(loaded.uploads.len(), 1);
-        assert_eq!(loaded.uploads[0].packs, vec!["p1".to_owned()]);
+        assert_eq!(loaded.uploads().len(), 1);
+        assert_eq!(loaded.uploads()[0].packs, vec!["p1".to_owned()]);
         loaded.remove(&[0]).unwrap();
         assert!(!loaded.path.exists());
         std::fs::remove_dir_all(&dir).ok();

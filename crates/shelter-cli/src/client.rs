@@ -1,5 +1,3 @@
-//! HTTP client for the Shelter API.
-
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -20,9 +18,20 @@ use shelter_proto::http::CONTENT_TYPE_PACK;
 use shelter_proto::http::CONTENT_TYPE_PROTOBUF;
 use shelter_proto::http::ERROR_CODE_HEADER;
 use shelter_proto::http::MAX_HAS_IDS;
+use shelter_proto::http::error_code;
 use shelter_proto::http::is_valid_project_path;
 use shelter_proto::http::project_api_url;
 use shelter_proto::pb;
+use shelter_proto::rest;
+use shelter_proto::rest::AddSigningKey;
+use shelter_proto::rest::CreateProposal;
+use shelter_proto::rest::ProposalDetail;
+use shelter_proto::rest::ProposalPatch;
+use shelter_proto::rest::ProposalState;
+use shelter_proto::rest::ProposalSummary;
+use shelter_proto::rest::RestError;
+use shelter_proto::rest::SigningKey;
+use shelter_proto::rest::strip_controls;
 
 use crate::credentials;
 use crate::credentials::Credential;
@@ -30,8 +39,6 @@ use crate::credentials::Credential;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest time a request may go without receiving any data.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
-/// Prefix of the JSON REST API, relative to the server root.
-const REST_PREFIX: &str = "/api/v1";
 /// Most redirects one request follows.
 const MAX_REDIRECTS: usize = 10;
 
@@ -122,12 +129,17 @@ fn redirect_request(request: &mut reqwest::Request, status: StatusCode, target: 
     *request.url_mut() = target;
 }
 
-/// Turns a non-success response into a [`ServerError`].
 async fn check(response: reqwest::Response) -> anyhow::Result<reqwest::Response> {
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
+    if response.status().is_success() {
+        Ok(response)
+    } else {
+        Err(server_error(response).await.into())
     }
+}
+
+/// The [`ServerError`] of a non-success response.
+async fn server_error(response: reqwest::Response) -> ServerError {
+    let status = response.status();
     let header_code = response
         .headers()
         .get(ERROR_CODE_HEADER)
@@ -142,7 +154,7 @@ async fn check(response: reqwest::Response) -> anyhow::Result<reqwest::Response>
     let is_json = content_type.starts_with(b"application/json");
     let body = response.bytes().await.unwrap_or_default();
     let decoded = if is_protobuf {
-        pb::Error::decode(body.clone())
+        pb::Error::decode(&body[..])
             .ok()
             .map(|error| (error.code, error.message))
     } else if is_json {
@@ -172,34 +184,32 @@ async fn check(response: reqwest::Response) -> anyhow::Result<reqwest::Response>
         .filter(|code| !code.is_empty())
         .or(header_code)
         .unwrap_or_else(|| "unknown".to_owned());
-    Err(ServerError {
+    ServerError {
         status,
         code: strip_controls(&code),
         message: strip_controls(&message),
     }
-    .into())
 }
 
-/// `text` from the server without control characters (C0, DEL and C1)
-/// other than newline and tab, so that printing it can't inject terminal
-/// escape sequences.
-pub fn strip_controls(text: &str) -> String {
-    text.chars()
-        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
-        .collect()
-}
-
-/// The body of a REST error.
-#[derive(serde::Deserialize)]
-struct RestError {
-    code: String,
-    message: String,
-}
-
-/// Returns whether `err` is a [`ServerError`] with the given code.
 pub fn is_server_error(err: &anyhow::Error, code: &str) -> bool {
     err.downcast_ref::<ServerError>()
         .is_some_and(|server| server.code == code)
+}
+
+/// Whether a server refused a push or proposal for an uploaded pack it no
+/// longer has (collected, or never uploaded): the packs must be sent again.
+pub fn is_lost_pack_error(err: &anyhow::Error) -> bool {
+    is_server_error(err, error_code::UNKNOWN_PACK)
+        || is_server_error(err, error_code::MISSING_OBJECT)
+}
+
+/// `url` with the query parameters `query` appended.
+fn with_query(url: &str, query: &[(&str, String)]) -> anyhow::Result<String> {
+    let mut url = Url::parse(url)?;
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query);
+    }
+    Ok(url.into())
 }
 
 fn origin(url: &Url) -> anyhow::Result<String> {
@@ -274,7 +284,7 @@ pub fn server_candidates(url: &str) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-/// Probes a server root.
+/// What probing a server root found.
 enum Probe {
     Found(pb::ServerInfo),
     /// A Shelter server that doesn't speak this protocol version.
@@ -282,13 +292,12 @@ enum Probe {
     Absent,
 }
 
-/// The body of a fetch response, read incrementally.
+/// A fetch response body, read incrementally.
 pub struct FetchBody {
     response: reqwest::Response,
 }
 
 impl FetchBody {
-    /// Returns the next chunk of the body, or `None` at its end.
     pub async fn chunk(&mut self) -> anyhow::Result<Option<Bytes>> {
         self.response
             .chunk()
@@ -330,7 +339,6 @@ impl Client {
         &self.project_path
     }
 
-    /// The user-facing project URL.
     pub fn url(&self) -> String {
         format!("{}/{}", self.server, self.project_path)
     }
@@ -363,14 +371,14 @@ impl Client {
     }
 
     async fn probe(&self) -> anyhow::Result<Probe> {
-        let url = format!("{}{API_PREFIX}/info", self.server);
+        let url = self.api_url("/info", &[])?;
         let response = self.execute(self.request(Method::GET, &url), &url).await?;
         let is_protobuf = response
             .headers()
             .get(header::CONTENT_TYPE)
             .is_some_and(|v| v.as_bytes() == CONTENT_TYPE_PROTOBUF.as_bytes());
         if response.status() == StatusCode::UNAUTHORIZED {
-            return Err(self.auth_hint(check(response).await.unwrap_err()));
+            return Err(self.auth_hint(server_error(response).await.into()));
         }
         if !response.status().is_success() || !is_protobuf {
             return Ok(Probe::Absent);
@@ -391,7 +399,7 @@ impl Client {
         let request = self.http.request(method, url);
         match &self.credential {
             None => request,
-            Some(Credential::Bearer(token)) => request.bearer_auth(token),
+            Some(Credential::Bearer { token }) => request.bearer_auth(token),
             Some(Credential::Basic { username, password }) => {
                 request.basic_auth(username, Some(password))
             }
@@ -481,11 +489,7 @@ impl Client {
     }
 
     fn api_url(&self, suffix: &str, query: &[(&str, String)]) -> anyhow::Result<String> {
-        let mut url = Url::parse(&format!("{}{API_PREFIX}{suffix}", self.server))?;
-        if !query.is_empty() {
-            url.query_pairs_mut().extend_pairs(query);
-        }
-        Ok(url.into())
+        with_query(&format!("{}{API_PREFIX}{suffix}", self.server), query)
     }
 
     fn project_url_with_query(
@@ -493,11 +497,7 @@ impl Client {
         endpoint: &str,
         query: &[(&str, String)],
     ) -> anyhow::Result<String> {
-        let mut url = Url::parse(&self.project_url(endpoint))?;
-        if !query.is_empty() {
-            url.query_pairs_mut().extend_pairs(query);
-        }
-        Ok(url.into())
+        with_query(&self.project_url(endpoint), query)
     }
 
     pub async fn server_info(&self) -> anyhow::Result<pb::ServerInfo> {
@@ -518,7 +518,7 @@ impl Client {
     pub async fn project_info(&self) -> anyhow::Result<Option<pb::ProjectInfo>> {
         match self.get(&self.project_url("")).await {
             Ok(info) => Ok(Some(info)),
-            Err(err) if is_server_error(&err, "project_not_found") => Ok(None),
+            Err(err) if is_server_error(&err, error_code::PROJECT_NOT_FOUND) => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -530,7 +530,6 @@ impl Client {
         self.post(&self.project_url(""), request).await
     }
 
-    /// Updates the project; returns its updated info.
     pub async fn update_project(
         &self,
         request: &pb::UpdateProjectRequest,
@@ -639,7 +638,7 @@ impl Client {
             .post_raw(&url, CONTENT_TYPE_PROTOBUF, body.clone())
             .await
         {
-            Err(err) if is_server_error(&err, "clone_expired") => {
+            Err(err) if is_server_error(&err, error_code::CLONE_EXPIRED) => {
                 self.post_raw(&url, CONTENT_TYPE_PROTOBUF, body).await?
             }
             result => result?,
@@ -647,33 +646,33 @@ impl Client {
         Ok(FetchBody { response })
     }
 
-    /// The URL of a REST resource of the project:
     /// `{server}/api/v1/projects/{owner}/{name}/{resource}`.
-    fn rest_url(&self, resource: &str, query: &[(&str, String)]) -> anyhow::Result<String> {
-        let mut url = Url::parse(&format!(
-            "{}{REST_PREFIX}/projects/{}/{resource}",
-            self.server, self.project_path
-        ))?;
-        if !query.is_empty() {
-            url.query_pairs_mut().extend_pairs(query);
-        }
-        Ok(url.into())
+    fn rest_url(&self, resource: &str) -> String {
+        rest::rest_url(
+            &self.server,
+            &format!("projects/{}/{resource}", self.project_path),
+        )
     }
 
-    async fn rest<T: DeserializeOwned>(
+    fn json_request(
         &self,
         method: Method,
         url: &str,
-        body: Option<&impl Serialize>,
-    ) -> anyhow::Result<T> {
-        let mut request = self
+        body: &impl Serialize,
+    ) -> anyhow::Result<RequestBuilder> {
+        Ok(self
             .request(method, url)
-            .header(header::ACCEPT, "application/json");
-        if let Some(body) = body {
-            request = request
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(serde_json::to_vec(body)?);
-        }
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(body)?))
+    }
+
+    /// Sends a REST request and decodes its JSON response.
+    async fn rest<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+        url: &str,
+    ) -> anyhow::Result<T> {
+        let request = request.header(header::ACCEPT, "application/json");
         let response = self.send(request, url).await?;
         let bytes = response
             .bytes()
@@ -682,43 +681,45 @@ impl Client {
         serde_json::from_slice(&bytes).with_context(|| format!("malformed response from {url}"))
     }
 
-    /// One page of the project's proposals, most recently updated first.
-    pub async fn proposals(&self, query: &ProposalQuery) -> anyhow::Result<ProposalPage> {
-        let mut pairs = vec![("offset", query.offset.to_string())];
-        if let Some(state) = &query.state {
-            pairs.push(("state", state.clone()));
+    /// Every proposal `query` matches, most recently updated first.
+    pub async fn proposals(&self, query: &ProposalQuery) -> anyhow::Result<Vec<ProposalSummary>> {
+        let url = self.rest_url("proposals");
+        let mut query = query.clone();
+        let mut proposals = Vec::new();
+        loop {
+            let request = self.request(Method::GET, &url).query(&query);
+            let page: rest::ProposalPage = self.rest(request, &url).await?;
+            let more = page.more && !page.proposals.is_empty();
+            query.offset += page.proposals.len() as u64;
+            proposals.extend(page.proposals);
+            if !more {
+                return Ok(proposals);
+            }
         }
-        if let Some(author) = &query.author {
-            pairs.push(("author", author.clone()));
-        }
-        if let Some(source_ref) = &query.source_ref {
-            pairs.push(("source_ref", source_ref.clone()));
-        }
-        let url = self.rest_url("proposals", &pairs)?;
-        self.rest(Method::GET, &url, None::<&()>).await
     }
 
     pub async fn proposal(&self, number: u64) -> anyhow::Result<ProposalDetail> {
-        let url = self.rest_url(&format!("proposals/{number}"), &[])?;
-        self.rest(Method::GET, &url, None::<&()>).await
+        let url = self.rest_url(&format!("proposals/{number}"));
+        self.rest(self.request(Method::GET, &url), &url).await
     }
 
     pub async fn create_proposal(
         &self,
         request: &CreateProposal,
     ) -> anyhow::Result<ProposalDetail> {
-        let url = self.rest_url("proposals", &[])?;
-        self.rest(Method::POST, &url, Some(request)).await
+        let url = self.rest_url("proposals");
+        self.rest(self.json_request(Method::POST, &url, request)?, &url)
+            .await
     }
 
-    /// Edits the title, body, or state of proposal `#number`.
     pub async fn patch_proposal(
         &self,
         number: u64,
         patch: &ProposalPatch,
     ) -> anyhow::Result<ProposalDetail> {
-        let url = self.rest_url(&format!("proposals/{number}"), &[])?;
-        self.rest(Method::PATCH, &url, Some(patch)).await
+        let url = self.rest_url(&format!("proposals/{number}"));
+        self.rest(self.json_request(Method::PATCH, &url, patch)?, &url)
+            .await
     }
 
     /// Adds a cut point at `change_id` (reverse hex) to proposal `#number`.
@@ -727,9 +728,9 @@ impl Client {
         number: u64,
         change_id: &str,
     ) -> anyhow::Result<ProposalDetail> {
-        let url = self.rest_url(&format!("proposals/{number}/cuts/{change_id}"), &[])?;
-        self.rest(Method::PUT, &url, Some(&serde_json::json!({})))
-            .await
+        let url = self.rest_url(&format!("proposals/{number}/cuts/{change_id}"));
+        let request = self.json_request(Method::PUT, &url, &serde_json::json!({}))?;
+        self.rest(request, &url).await
     }
 
     /// Checks the credential for the server: `GET …/info`, which needs an
@@ -744,36 +745,36 @@ impl Client {
         Ok(true)
     }
 
-    /// Whether this client sends a credential.
     pub fn has_credential(&self) -> bool {
         self.credential.is_some()
     }
 
-    /// The URL of a REST resource of the caller:
     /// `{server}/api/v1/user/{segments…}`.
     fn user_url(&self, segments: &[&str]) -> anyhow::Result<String> {
-        let mut url = Url::parse(&format!("{}{REST_PREFIX}/user", self.server))?;
+        let mut url = Url::parse(&rest::rest_url(&self.server, "user"))?;
         url.path_segments_mut()
             .map_err(|()| anyhow::anyhow!("invalid server URL {}", self.server))?
             .extend(segments);
         Ok(url.into())
     }
 
-    /// The caller's SSH signing keys.
     pub async fn signing_keys(&self) -> anyhow::Result<Vec<SigningKey>> {
         let url = self.user_url(&["signing-keys"])?;
-        self.rest(Method::GET, &url, None::<&()>).await
+        self.rest(self.request(Method::GET, &url), &url).await
     }
 
     /// Registers an OpenSSH public key (`ssh-ed25519 AAAA… comment`) as a
     /// signing key of the caller.
     pub async fn add_signing_key(&self, title: &str, public_key: &str) -> anyhow::Result<SigningKey> {
         let url = self.user_url(&["signing-keys"])?;
-        let body = serde_json::json!({ "title": title, "public_key": public_key });
-        self.rest(Method::POST, &url, Some(&body)).await
+        let body = AddSigningKey {
+            title: title.to_owned(),
+            public_key: public_key.to_owned(),
+        };
+        self.rest(self.json_request(Method::POST, &url, &body)?, &url)
+            .await
     }
 
-    /// Removes the caller's signing key `id`.
     pub async fn remove_signing_key(&self, id: &str) -> anyhow::Result<()> {
         let url = self.user_url(&["signing-keys", id])?;
         let request = self
@@ -782,24 +783,6 @@ impl Client {
         self.send(request, &url).await?;
         Ok(())
     }
-}
-
-/// A signing key of the caller (`GET /api/v1/user/signing-keys`).
-#[derive(Clone, Debug, serde::Deserialize)]
-pub struct SigningKey {
-    #[serde(deserialize_with = "clean")]
-    pub id: String,
-    #[serde(deserialize_with = "clean")]
-    pub title: String,
-    /// E.g. `ssh-ed25519`.
-    #[serde(deserialize_with = "clean")]
-    pub key_type: String,
-    /// `SHA256:…`.
-    #[serde(deserialize_with = "clean")]
-    pub fingerprint: String,
-    /// RFC 3339.
-    #[serde(deserialize_with = "clean")]
-    pub created_at: String,
 }
 
 async fn decode<T: Message + Default>(response: reqwest::Response, url: &str) -> anyhow::Result<T> {
@@ -811,143 +794,16 @@ async fn decode<T: Message + Default>(response: reqwest::Response, url: &str) ->
 }
 
 /// The query of a proposal list (`GET …/proposals`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ProposalQuery {
-    /// `open`, `draft`, `merged`, or `closed`.
-    pub state: Option<String>,
-    /// A username, or `@me` for the caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<ProposalState>,
+    /// A username, or [`rest::AUTHOR_CALLER`].
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source_ref: Option<String>,
     pub offset: u64,
-}
-
-/// The body of `POST …/proposals`.
-#[derive(Clone, Debug, Serialize)]
-pub struct CreateProposal {
-    pub title: String,
-    pub body: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub to_bookmark: Option<String>,
-    pub draft: bool,
-    /// Change IDs (reverse hex) of the cut points.
-    pub cuts: Vec<String>,
-    pub source: ProposalSource,
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProposalSource {
-    Bookmark(String),
-    Anonymous {
-        head_commit_id: String,
-        packs: Vec<String>,
-    },
-}
-
-/// The body of `PATCH …/proposals/{n}`; absent fields stay unchanged.
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct ProposalPatch {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub body: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub state: Option<String>,
-}
-
-impl ProposalPatch {
-    pub fn is_empty(&self) -> bool {
-        self.title.is_none() && self.body.is_none() && self.state.is_none()
-    }
-}
-
-/// Deserializes a server-supplied string through [`strip_controls`].
-fn clean<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    let text = <String as serde::Deserialize>::deserialize(deserializer)?;
-    Ok(strip_controls(&text))
-}
-
-/// [`clean`] for an optional string.
-fn clean_option<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    let text = <Option<String> as serde::Deserialize>::deserialize(deserializer)?;
-    Ok(text.map(|text| strip_controls(&text)))
-}
-
-/// [`clean`] for a list of strings.
-fn clean_vec<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
-    let texts = <Vec<String> as serde::Deserialize>::deserialize(deserializer)?;
-    Ok(texts.iter().map(|text| strip_controls(text)).collect())
-}
-
-/// The fields of a proposal list entry (and a detail's head) the CLI uses.
-/// Every string the CLI may print is stripped of control characters.
-#[derive(Clone, Debug, serde::Deserialize)]
-pub struct ProposalSummary {
-    pub number: u64,
-    #[serde(deserialize_with = "clean")]
-    pub title: String,
-    #[serde(deserialize_with = "clean")]
-    pub state: String,
-    /// `bookmark` or `anonymous`.
-    #[serde(deserialize_with = "clean")]
-    pub source_kind: String,
-    #[serde(deserialize_with = "clean")]
-    pub source_ref: String,
-    #[serde(deserialize_with = "clean")]
-    pub to_bookmark: String,
-    #[serde(deserialize_with = "clean")]
-    pub author: String,
-    pub head_commit_id: Option<String>,
-    pub revision: Option<i64>,
-    pub group_count: i64,
-    pub merged_groups: i64,
-    pub next_group_mergeable: bool,
-    #[serde(default, deserialize_with = "clean_option")]
-    pub gate_error: Option<String>,
-}
-
-#[derive(Clone, Debug, serde::Deserialize)]
-pub struct ProposalPage {
-    pub proposals: Vec<ProposalSummary>,
-    pub more: bool,
-}
-
-#[derive(Clone, Debug, serde::Deserialize)]
-pub struct ProposalDetail {
-    pub proposal: ProposalSummary,
-    #[serde(deserialize_with = "clean")]
-    pub body: String,
-    pub commits: Vec<ProposalCommit>,
-    pub groups: Vec<ProposalGroup>,
-}
-
-#[derive(Clone, Debug, serde::Deserialize)]
-pub struct ProposalCommit {
-    #[serde(deserialize_with = "clean")]
-    pub commit_id: String,
-    /// Reverse hex.
-    #[serde(deserialize_with = "clean")]
-    pub change_id: String,
-    /// The first line of the description.
-    #[serde(deserialize_with = "clean")]
-    pub description: String,
-    pub conflicted: bool,
-}
-
-#[derive(Clone, Debug, serde::Deserialize)]
-pub struct ProposalGroup {
-    #[serde(default, deserialize_with = "clean_option")]
-    pub title: Option<String>,
-    /// `open`, `draft`, or `merged`.
-    #[serde(deserialize_with = "clean")]
-    pub state: String,
-    pub change_ids: Vec<String>,
-    pub tip_commit_id: Option<String>,
-    #[serde(deserialize_with = "clean_vec")]
-    pub approved_by: Vec<String>,
-    pub merged_head_commit_id: Option<String>,
 }
 
 fn not_found_error(url: &str, unsupported: Option<(String, Vec<u32>)>) -> anyhow::Error {
@@ -1008,25 +864,6 @@ mod tests {
             server_candidates("https://host/").unwrap(),
             ["https://host"]
         );
-    }
-
-    #[test]
-    fn strips_control_characters() {
-        assert_eq!(
-            strip_controls("a\u{1b}[31mb\u{7}\u{7f}\u{9b}c\n\td\r"),
-            "a[31mbc\n\td"
-        );
-        let summary: ProposalSummary = serde_json::from_value(serde_json::json!({
-            "number": 1, "title": "x\u{1b}]52;c;y\u{7}", "state": "open",
-            "source_kind": "anonymous", "source_ref": "pr-1", "to_bookmark": "main",
-            "author": "a\u{85}b", "head_commit_id": null, "revision": null,
-            "group_count": 0, "merged_groups": 0, "next_group_mergeable": false,
-        }))
-        .unwrap();
-        assert_eq!(summary.title, "x]52;c;y");
-        assert_eq!(summary.author, "ab");
-        assert_eq!(summary.revision, None);
-        assert_eq!(summary.gate_error, None);
     }
 
     #[test]
@@ -1096,7 +933,6 @@ mod tests {
         assert!(request.headers().get(header::AUTHORIZATION).is_none());
         assert_eq!(request.url().as_str(), "https://cdn.example/clones/abc");
 
-        // A 307 repeats the method and body, still without credentials.
         let mut request = authorized_post("https://host/api/shelter/v1/info");
         let target = Url::parse("http://host/api/shelter/v1/info").unwrap();
         redirect_request(

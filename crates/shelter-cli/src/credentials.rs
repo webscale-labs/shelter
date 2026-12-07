@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write as _;
+use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::Context as _;
@@ -27,19 +27,26 @@ use anyhow::bail;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::fsutil;
+
 const FILE_ENV: &str = "SHELTER_CREDENTIALS";
 const TOKEN_ENV: &str = "SHELTER_TOKEN";
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "either `token` or both `username` and `password`"
+)]
 pub enum Credential {
-    Bearer(String),
+    Bearer { token: String },
     Basic { username: String, password: String },
 }
 
 impl std::fmt::Debug for Credential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Bearer(_) => f.write_str("Bearer(<redacted>)"),
+            Self::Bearer { .. } => f.write_str("Bearer(<redacted>)"),
             Self::Basic { username, .. } => write!(f, "Basic({username}, <redacted>)"),
         }
     }
@@ -48,51 +55,20 @@ impl std::fmt::Debug for Credential {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct CredentialsFile {
+    /// Keyed by server root URL without a trailing slash.
     #[serde(default)]
-    servers: BTreeMap<String, Entry>,
+    servers: BTreeMap<String, Credential>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Entry {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    username: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    password: Option<String>,
-}
-
-impl Entry {
-    fn credential(&self, server: &str) -> anyhow::Result<Credential> {
-        match (&self.token, &self.username, &self.password) {
-            (Some(token), None, None) => Ok(Credential::Bearer(token.clone())),
-            (None, Some(username), Some(password)) => Ok(Credential::Basic {
-                username: username.clone(),
-                password: password.clone(),
-            }),
-            _ => bail!(
-                "credentials for {server} must have either `token` or both `username` and \
-                 `password`"
-            ),
-        }
-    }
-}
-
-impl From<Credential> for Entry {
-    fn from(credential: Credential) -> Self {
-        match credential {
-            Credential::Bearer(token) => Self {
-                token: Some(token),
-                username: None,
-                password: None,
-            },
-            Credential::Basic { username, password } => Self {
-                token: None,
-                username: Some(username),
-                password: Some(password),
-            },
-        }
+impl CredentialsFile {
+    fn parse(path: &Path, text: &str) -> anyhow::Result<Self> {
+        let file: Self = fsutil::parse_toml(path, text)?;
+        let servers = file
+            .servers
+            .into_iter()
+            .map(|(server, credential)| (normalize_server(&server), credential))
+            .collect();
+        Ok(Self { servers })
     }
 }
 
@@ -116,19 +92,15 @@ fn normalize_server(server: &str) -> String {
 
 fn read_file() -> anyhow::Result<CredentialsFile> {
     let path = path()?;
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(CredentialsFile::default());
-        }
-        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    let Some(text) = fsutil::read_if_exists(&path)? else {
+        return Ok(CredentialsFile::default());
     };
     check_permissions(&path)?;
-    toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
+    CredentialsFile::parse(&path, &text)
 }
 
 #[cfg(unix)]
-fn check_permissions(path: &std::path::Path) -> anyhow::Result<()> {
+fn check_permissions(path: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     let mode = fs::metadata(path)
         .with_context(|| format!("failed to stat {}", path.display()))?
@@ -146,7 +118,7 @@ fn check_permissions(path: &std::path::Path) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn check_permissions(_path: &std::path::Path) -> anyhow::Result<()> {
+fn check_permissions(_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -155,29 +127,14 @@ fn write_file(file: &CredentialsFile) -> anyhow::Result<()> {
     let dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
+        .unwrap_or(Path::new("."));
     create_private_dir(dir)?;
     let text = toml::to_string(file)?;
-    let tmp = dir.join(format!(
-        ".{}.tmp{}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    let result = (|| -> anyhow::Result<()> {
-        let mut out = private_file_options().open(&tmp)?;
-        out.write_all(text.as_bytes())?;
-        out.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        fs::remove_file(&tmp).ok();
-    }
-    result.with_context(|| format!("failed to write {}", path.display()))
+    fsutil::write_atomic_with(&path, text.as_bytes(), &private_file_options())
 }
 
 #[cfg(unix)]
-fn create_private_dir(dir: &std::path::Path) -> anyhow::Result<()> {
+fn create_private_dir(dir: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
     fs::DirBuilder::new()
         .recursive(true)
@@ -187,7 +144,7 @@ fn create_private_dir(dir: &std::path::Path) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create_private_dir(dir: &std::path::Path) -> anyhow::Result<()> {
+fn create_private_dir(dir: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))
 }
 
@@ -202,51 +159,48 @@ fn private_file_options() -> fs::OpenOptions {
     options
 }
 
-/// Whether `server` (a normalized key) covers `url`.
 fn covers(server: &str, url: &str) -> bool {
     url.strip_prefix(server)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-fn select(
-    file: &CredentialsFile,
-    env_token: Option<String>,
-    url: &str,
-) -> anyhow::Result<Option<Credential>> {
-    if let Some(token) = env_token.filter(|token| !token.is_empty()) {
-        return Ok(Some(Credential::Bearer(token)));
+fn select(file: &CredentialsFile, env_token: Option<String>, url: &str) -> Option<Credential> {
+    if let Some(token) = env_token {
+        return Some(Credential::Bearer { token });
     }
     file.servers
         .iter()
-        .filter(|(server, _)| covers(&normalize_server(server), url))
-        .max_by_key(|(server, _)| normalize_server(server).len())
-        .map(|(server, entry)| entry.credential(server))
-        .transpose()
+        .filter(|(server, _)| covers(server, url))
+        .max_by_key(|(server, _)| server.len())
+        .map(|(_, credential)| credential.clone())
 }
 
-/// Returns the credential to use for a request to `url`.
-pub fn lookup(url: &str) -> anyhow::Result<Option<Credential>> {
-    let env_token = std::env::var(TOKEN_ENV)
+/// `$SHELTER_TOKEN`, unless unset or empty.
+fn env_token() -> Option<String> {
+    std::env::var(TOKEN_ENV)
         .ok()
-        .filter(|token| !token.is_empty());
+        .filter(|token| !token.is_empty())
+}
+
+pub fn lookup(url: &str) -> anyhow::Result<Option<Credential>> {
+    let env_token = env_token();
     let file = match env_token {
         Some(_) => CredentialsFile::default(),
         None => read_file()?,
     };
-    select(&file, env_token, url)
+    Ok(select(&file, env_token, url))
 }
 
 /// Whether `$SHELTER_TOKEN` is set, which overrides the credentials file.
 pub fn env_token_set() -> bool {
-    std::env::var_os(TOKEN_ENV).is_some_and(|token| !token.is_empty())
+    env_token().is_some()
 }
 
 /// Stores `credential` for the server root URL `server`, replacing any
 /// previous entry.
 pub fn store(server: &str, credential: Credential) -> anyhow::Result<()> {
     let mut file = read_file()?;
-    file.servers
-        .insert(normalize_server(server), Entry::from(credential));
+    file.servers.insert(normalize_server(server), credential);
     write_file(&file)
 }
 
@@ -260,7 +214,6 @@ pub fn remove(server: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// Lists the server root URLs that have stored credentials.
 pub fn list() -> anyhow::Result<Vec<String>> {
     Ok(read_file()?.servers.into_keys().collect())
 }
@@ -270,7 +223,7 @@ mod tests {
     use super::*;
 
     fn file(text: &str) -> CredentialsFile {
-        toml::from_str(text).unwrap()
+        CredentialsFile::parse(Path::new("credentials.toml"), text).unwrap()
     }
 
     const FILE: &str = r#"
@@ -285,6 +238,12 @@ mod tests {
         token = "other"
     "#;
 
+    fn bearer(token: &str) -> Option<Credential> {
+        Some(Credential::Bearer {
+            token: token.into(),
+        })
+    }
+
     #[test]
     fn longest_prefix_wins() {
         let file = file(FILE);
@@ -293,20 +252,19 @@ mod tests {
                 &file,
                 None,
                 "https://host/prefix/api/shelter/v1/projects/a/b"
-            )
-            .unwrap(),
+            ),
             Some(Credential::Basic {
                 username: "alice".into(),
                 password: "secret".into()
             })
         );
         assert_eq!(
-            select(&file, None, "https://host/api/shelter/v1/info").unwrap(),
-            Some(Credential::Bearer("root".into()))
+            select(&file, None, "https://host/api/shelter/v1/info"),
+            bearer("root")
         );
         assert_eq!(
-            select(&file, None, "https://host/prefixed/api/shelter/v1/info").unwrap(),
-            Some(Credential::Bearer("root".into()))
+            select(&file, None, "https://host/prefixed/api/shelter/v1/info"),
+            bearer("root")
         );
     }
 
@@ -314,16 +272,13 @@ mod tests {
     fn prefix_respects_boundaries() {
         let file = file(FILE);
         assert_eq!(
-            select(&file, None, "https://hostile.example/api/shelter/v1/info").unwrap(),
+            select(&file, None, "https://hostile.example/api/shelter/v1/info"),
             None
         );
+        assert_eq!(select(&file, None, "https://other.example.net/api"), None);
         assert_eq!(
-            select(&file, None, "https://other.example.net/api").unwrap(),
-            None
-        );
-        assert_eq!(
-            select(&file, None, "https://other.example").unwrap(),
-            Some(Credential::Bearer("other".into()))
+            select(&file, None, "https://other.example"),
+            bearer("other")
         );
     }
 
@@ -335,49 +290,36 @@ mod tests {
                 &file,
                 Some("env".into()),
                 "https://host/prefix/api/shelter/v1/info"
-            )
-            .unwrap(),
-            Some(Credential::Bearer("env".into()))
-        );
-        assert_eq!(
-            select(
-                &file,
-                Some(String::new()),
-                "https://host/api/shelter/v1/info"
-            )
-            .unwrap(),
-            Some(Credential::Bearer("root".into()))
+            ),
+            bearer("env")
         );
     }
 
     #[test]
     fn incomplete_entry_is_an_error() {
-        let file = file(
-            r#"
+        let text = r#"
             [servers."https://host"]
             username = "alice"
-            "#,
+        "#;
+        let Err(err) = CredentialsFile::parse(Path::new("credentials.toml"), text) else {
+            panic!("an entry with only a username parsed");
+        };
+        assert!(
+            format!("{err:#}").contains("either `token` or both"),
+            "{err:#}"
         );
-        assert!(select(&file, None, "https://host/api").is_err());
     }
 
     #[test]
     fn round_trip() {
         let mut file = CredentialsFile::default();
-        file.servers.insert(
-            "https://host".into(),
-            Entry::from(Credential::Basic {
-                username: "u".into(),
-                password: "p".into(),
-            }),
-        );
-        let parsed: CredentialsFile = toml::from_str(&toml::to_string(&file).unwrap()).unwrap();
-        assert_eq!(
-            select(&parsed, None, "https://host/x").unwrap(),
-            Some(Credential::Basic {
-                username: "u".into(),
-                password: "p".into()
-            })
-        );
+        let credential = Credential::Basic {
+            username: "u".into(),
+            password: "p".into(),
+        };
+        file.servers
+            .insert("https://host".into(), credential.clone());
+        let parsed = self::file(&toml::to_string(&file).unwrap());
+        assert_eq!(select(&parsed, None, "https://host/x"), Some(credential));
     }
 }

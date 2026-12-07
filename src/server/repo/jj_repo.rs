@@ -66,6 +66,7 @@ use jj_lib::simple_op_store::SimpleOpStore;
 use jj_lib::transaction::Transaction;
 use lru::LruCache;
 use parking_lot::Mutex;
+use shelter_proto::http::error_code;
 use shelter_proto::ids::is_valid_term_count;
 use shelter_proto::pb;
 use tokio::sync::Semaphore;
@@ -329,7 +330,7 @@ impl Mirror {
             // A delete that took the lock first moved the directory away; don't recreate it.
             if !self.project.storage.project_exists(self.project.id).await? {
                 return Err(ApiError::not_found(
-                    "project_not_found",
+                    error_code::PROJECT_NOT_FOUND,
                     format!("project {} was deleted", self.project.key),
                 ));
             }

@@ -1,0 +1,362 @@
+//! The JSON REST API below [`REST_PREFIX`]: the request bodies a client sends and the response
+//! fields it reads. Names are snake_case on the wire. Responses carry more fields than these
+//! types declare; deserializing ignores the rest.
+
+use std::fmt;
+use std::ops::Deref;
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Prefix of the JSON REST API, relative to the server root.
+pub const REST_PREFIX: &str = "/api/v1";
+
+/// The `author` filter of a proposal list that names the caller.
+pub const AUTHOR_CALLER: &str = "@me";
+
+/// The URL of a REST resource: `{server}/api/v1/{path}`. A trailing slash on `server` is ignored.
+pub fn rest_url(server: &str, path: &str) -> String {
+    format!("{}{REST_PREFIX}/{path}", server.trim_end_matches('/'))
+}
+
+/// `text` without control characters (C0, DEL and C1) other than newline and tab.
+pub fn strip_controls(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect()
+}
+
+/// A server-supplied string, stripped of control characters by [`strip_controls`] when
+/// deserialized, so printing it can't inject terminal escape sequences.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct Text(String);
+
+impl Text {
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for Text {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Ok(Self(strip_controls(&text)))
+    }
+}
+
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self(strip_controls(text))
+    }
+}
+
+impl Deref for Text {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Text {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(&self.0)
+    }
+}
+
+impl PartialEq<str> for Text {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+/// The JSON body of a REST error response; the code is also in
+/// [`ERROR_CODE_HEADER`](crate::http::ERROR_CODE_HEADER).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestError {
+    pub code: String,
+    pub message: String,
+}
+
+/// An unknown value of one of the wire enums.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("unknown {kind} {value:?} (expected one of {expected})")]
+pub struct UnknownValue {
+    kind: &'static str,
+    value: String,
+    expected: &'static str,
+}
+
+macro_rules! wire_enum {
+    ($(#[$meta:meta])* $name:ident ($kind:literal) { $($(#[$variant_meta:meta])* $variant:ident => $text:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            $($(#[$variant_meta])* $variant),+
+        }
+
+        impl $name {
+            pub const ALL: &[Self] = &[$(Self::$variant),+];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text),+
+                }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.pad(self.as_str())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = UnknownValue;
+
+            fn from_str(value: &str) -> Result<Self, UnknownValue> {
+                match value {
+                    $($text => Ok(Self::$variant),)+
+                    _ => Err(UnknownValue {
+                        kind: $kind,
+                        value: value.to_owned(),
+                        expected: concat!($("`", $text, "` "),+),
+                    }),
+                }
+            }
+        }
+    };
+}
+
+wire_enum! {
+    /// The state of a proposal.
+    ProposalState ("proposal state") {
+        Draft => "draft",
+        Open => "open",
+        Merged => "merged",
+        Closed => "closed",
+    }
+}
+
+impl ProposalState {
+    /// A draft or open proposal: its source ref may still change and its groups merge.
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Draft | Self::Open)
+    }
+}
+
+wire_enum! {
+    /// Where a proposal's changes come from.
+    ProposalSourceKind ("proposal source kind") {
+        /// A bookmark of the project.
+        Bookmark => "bookmark",
+        /// The proposal's own ref `pr-N`.
+        Anonymous => "anonymous",
+    }
+}
+
+wire_enum! {
+    /// The state of a proposal's merge group.
+    ProposalGroupState ("merge group state") {
+        Open => "open",
+        Draft => "draft",
+        Merged => "merged",
+    }
+}
+
+wire_enum! {
+    /// Why the merge gates of a draft or open proposal cannot be evaluated.
+    GateError ("gate error") {
+        /// The target bookmark does not exist (or is conflicted).
+        TargetMissing => "target_missing",
+        /// The source ref does not exist (or is conflicted).
+        SourceMissing => "source_missing",
+        /// The stack cannot be read: too large, or its commits were pruned.
+        StackUnavailable => "stack_unavailable",
+    }
+}
+
+/// The body of `POST …/projects/{owner}/{name}/proposals`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateProposal {
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    /// Defaults to the project's default bookmark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_bookmark: Option<String>,
+    #[serde(default)]
+    pub draft: bool,
+    /// Change IDs (reverse hex) of the cut points.
+    #[serde(default)]
+    pub cuts: Vec<String>,
+    pub source: ProposalSource,
+}
+
+/// Where a new proposal's changes come from.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalSource {
+    /// A bookmark on the server.
+    Bookmark(String),
+    /// An anonymous proposal's head and the uploaded packs that hold its new commits.
+    Anonymous {
+        head_commit_id: String,
+        #[serde(default)]
+        packs: Vec<String>,
+    },
+}
+
+/// The body of `PATCH …/proposals/{n}`; absent fields stay unchanged.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProposalPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// `draft`, `open` (also reopening a closed proposal), or `closed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<ProposalState>,
+}
+
+impl ProposalPatch {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none() && self.body.is_none() && self.state.is_none()
+    }
+}
+
+/// A proposal in a list, and the head of its detail.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProposalSummary {
+    /// The project-scoped number (`#N`).
+    pub number: u64,
+    pub title: Text,
+    pub state: ProposalState,
+    pub source_kind: ProposalSourceKind,
+    /// The source bookmark, or `pr-N` for an anonymous proposal.
+    pub source_ref: Text,
+    pub to_bookmark: Text,
+    /// The author's username.
+    pub author: Text,
+    /// The head of the stack (hex).
+    pub head_commit_id: Option<String>,
+    /// The latest revision's version; none before the server recorded the first.
+    pub revision: Option<i64>,
+    pub group_count: i64,
+    pub merged_groups: i64,
+    /// The next group to merge passes every gate for the caller.
+    pub next_group_mergeable: bool,
+    #[serde(default)]
+    pub gate_error: Option<GateError>,
+}
+
+/// One page of a proposal list.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProposalPage {
+    pub proposals: Vec<ProposalSummary>,
+    /// More proposals follow this page.
+    pub more: bool,
+}
+
+/// A proposal with its stack and merge groups.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProposalDetail {
+    pub proposal: ProposalSummary,
+    pub body: Text,
+    /// The stack `base..head`, oldest first; empty when it could not be read.
+    pub commits: Vec<ProposalCommit>,
+    /// Merged groups in merge order, then the unmerged groups in merge order.
+    pub groups: Vec<ProposalGroup>,
+}
+
+/// A commit of a proposal's stack.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProposalCommit {
+    pub commit_id: Text,
+    /// Reverse hex.
+    pub change_id: Text,
+    /// The first line of the description.
+    pub description: Text,
+    pub conflicted: bool,
+}
+
+/// A merge group of a proposal.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProposalGroup {
+    #[serde(default)]
+    pub title: Option<Text>,
+    pub state: ProposalGroupState,
+    /// The group's changes (reverse hex), oldest first.
+    pub change_ids: Vec<String>,
+    /// The group's last commit.
+    pub tip_commit_id: Option<String>,
+    /// Usernames whose latest reviews approve exactly the group's commits.
+    pub approved_by: Vec<Text>,
+    pub merged_head_commit_id: Option<String>,
+}
+
+/// A signing key of the caller (`…/user/signing-keys`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SigningKey {
+    pub id: Text,
+    pub title: Text,
+    /// The OpenSSH algorithm name, such as `ssh-ed25519`.
+    pub key_type: Text,
+    /// `SHA256:<unpadded base64>`.
+    pub fingerprint: Text,
+    /// RFC 3339.
+    pub created_at: Text,
+}
+
+/// The body of `POST …/user/signing-keys`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AddSigningKey {
+    #[serde(default)]
+    pub title: String,
+    /// An OpenSSH public key line (`ssh-ed25519 AAAA… comment`).
+    pub public_key: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_control_characters() {
+        assert_eq!(
+            strip_controls("a\u{1b}[31mb\u{7}\u{7f}\u{9b}c\n\td\r"),
+            "a[31mbc\n\td"
+        );
+        let summary: ProposalSummary = serde_json::from_value(serde_json::json!({
+            "number": 1, "title": "x\u{1b}]52;c;y\u{7}", "state": "open",
+            "source_kind": "anonymous", "source_ref": "pr-1", "to_bookmark": "main",
+            "author": "a\u{85}b", "head_commit_id": null, "revision": null,
+            "group_count": 0, "merged_groups": 0, "next_group_mergeable": false,
+        }))
+        .unwrap();
+        assert_eq!(&*summary.title, "x]52;c;y");
+        assert_eq!(&*summary.author, "ab");
+        assert_eq!(summary.state, ProposalState::Open);
+        assert_eq!(summary.gate_error, None);
+    }
+
+    #[test]
+    fn enums_round_trip_through_their_names() {
+        for &state in ProposalState::ALL {
+            assert_eq!(state.as_str().parse(), Ok(state));
+            assert_eq!(
+                serde_json::to_value(state).unwrap(),
+                serde_json::json!(state.as_str())
+            );
+        }
+        for &error in GateError::ALL {
+            assert_eq!(
+                serde_json::from_value::<GateError>(serde_json::json!(error.as_str())).unwrap(),
+                error
+            );
+        }
+        assert!("opened".parse::<ProposalState>().is_err());
+    }
+}

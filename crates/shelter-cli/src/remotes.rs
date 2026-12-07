@@ -47,21 +47,22 @@ use jj_cli::ui::Ui;
 use jj_lib::git;
 use jj_lib::git::GitRefKind;
 use jj_lib::lock::FileLock;
-use jj_lib::object_id::ObjectId as _;
 use jj_lib::ref_name::RefName;
 use jj_lib::ref_name::RemoteName;
 use jj_lib::repo::MutableRepo;
 use jj_lib::repo::Repo as _;
 use jj_lib::store::Store;
+use itertools::Itertools as _;
 use serde::Deserialize;
 use serde::Serialize;
 use shelter_proto::pb;
 
 use crate::client::Client;
+use crate::convert::id_bytes;
+use crate::fsutil;
 use crate::proposals_file::ProposalsFile;
 use crate::runtime::net;
 use crate::servers;
-use crate::user_err;
 
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -128,9 +129,16 @@ impl ObjectFormatEntry {
 }
 
 impl RemoteEntry {
-    /// Builds an entry for the project `client` points at.
-    pub fn new(client: &Client, server: &pb::ServerInfo, project: &pb::ProjectInfo) -> Self {
-        Self {
+    pub fn new(
+        client: &Client,
+        server: &pb::ServerInfo,
+        project: &pb::ProjectInfo,
+    ) -> anyhow::Result<Self> {
+        let format = project
+            .object_format
+            .as_ref()
+            .context("the server sent no object format for the project")?;
+        Ok(Self {
             url: client.url(),
             server: client.server().to_owned(),
             path: client.project_path().to_owned(),
@@ -138,17 +146,14 @@ impl RemoteEntry {
             default_bookmark: project.default_bookmark.clone(),
             max_pack_size: server.max_pack_size,
             max_inline_pack_size: server.max_inline_pack_size,
-            object_format: ObjectFormatEntry::from_pb(
-                &project.object_format.clone().unwrap_or_default(),
-            ),
-        }
+            object_format: ObjectFormatEntry::from_pb(format),
+        })
     }
 
     pub fn client(&self) -> anyhow::Result<Client> {
         Client::new(&self.server, &self.path)
     }
 
-    /// Records the server's current limits.
     pub fn set_limits(&mut self, server: &pb::ServerInfo) {
         self.max_pack_size = server.max_pack_size;
         self.max_inline_pack_size = server.max_inline_pack_size;
@@ -197,64 +202,41 @@ pub fn export_remote_bookmarks(
         .failed_bookmarks
         .iter()
         .map(|(symbol, reason)| format!("{symbol} ({reason})"))
-        .collect::<Vec<_>>()
         .join(", ");
     Err(user_error(format!(
         "Failed to update the Git refs of {failed}"
     )))
 }
 
-/// Writes `contents` to `path` atomically (temporary file + rename).
-pub fn write_atomic(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    let dir = path.parent().context("path has no parent directory")?;
-    std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
-    let tmp = dir.join(format!(
-        ".{}.tmp{}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        std::fs::remove_file(&tmp).ok();
-    }
-    result.with_context(|| format!("failed to write {}", path.display()))
-}
-
 impl RemotesFile {
     pub fn load(repo_path: &Path) -> anyhow::Result<Self> {
-        let path = remotes_path(repo_path);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
-        }
+        fsutil::read_toml_or_default(&remotes_path(repo_path))
+    }
+
+    pub fn for_workspace(workspace_command: &WorkspaceCommandHelper) -> Result<Self, CommandError> {
+        Self::load(workspace_command.repo_path()).map_err(user_error)
     }
 
     pub fn save(&self, repo_path: &Path) -> anyhow::Result<()> {
         let text = toml::to_string_pretty(self)?;
-        write_atomic(&remotes_path(repo_path), text.as_bytes())
+        fsutil::write_atomic(&remotes_path(repo_path), text.as_bytes())
     }
 
     /// Resolves `--remote`, defaulting to the only remote or to `origin`.
     pub fn resolve(&self, name: Option<&str>) -> anyhow::Result<(String, RemoteEntry)> {
-        let name = match name {
-            Some(name) => name.to_owned(),
-            None if self.remotes.len() == 1 => self.remotes.keys().next().unwrap().clone(),
-            None if self.remotes.contains_key("origin") => "origin".to_owned(),
-            None if self.remotes.is_empty() => {
+        let name = match (name, self.remotes.keys().exactly_one()) {
+            (Some(name), _) => name.to_owned(),
+            (None, Ok(only)) => only.clone(),
+            (None, Err(_)) if self.remotes.contains_key("origin") => "origin".to_owned(),
+            (None, Err(_)) if self.remotes.is_empty() => {
                 bail!(
                     "no Shelter remotes configured; add one with `shl remote add origin \
                      <project>`, or publish this repository with `shl project create <project>`"
                 )
             }
-            None => bail!("several Shelter remotes are configured; pick one with --remote"),
+            (None, Err(_)) => {
+                bail!("several Shelter remotes are configured; pick one with --remote")
+            }
         };
         let entry = self
             .remotes
@@ -273,6 +255,27 @@ pub fn is_valid_remote_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+pub fn check_remote_name(name: &str) -> anyhow::Result<()> {
+    if !is_valid_remote_name(name) {
+        bail!("invalid remote name {name:?}");
+    }
+    Ok(())
+}
+
+/// Refuses `name` for a new Shelter remote: invalid, taken by another
+/// Shelter remote, or the name of a Git remote ([`ensure_no_git_remote`]).
+pub fn check_new_remote_name(
+    store: &Store,
+    remotes: &RemotesFile,
+    name: &str,
+) -> anyhow::Result<()> {
+    check_remote_name(name)?;
+    if remotes.remotes.contains_key(name) {
+        bail!("Shelter remote {name} already exists");
+    }
+    ensure_no_git_remote(store, name)
+}
+
 /// Refuses `name` if the backing Git repository has a remote of that name.
 /// Both would share the `name@remote` remote-tracking bookmarks and the Git
 /// refs `refs/remotes/<name>/*`.
@@ -288,29 +291,30 @@ pub fn ensure_no_git_remote(store: &Store, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The object format of the local repository.
 pub fn local_format(store: &Store) -> pb::ObjectFormat {
     pb::ObjectFormat {
         name: store.backend().name().to_owned(),
         object_id_length: store.commit_id_length() as u32,
         change_id_length: store.change_id_length() as u32,
-        root_commit_id: Bytes::from(store.root_commit_id().to_bytes()),
-        root_change_id: Bytes::from(store.root_change_id().to_bytes()),
-        empty_tree_id: Bytes::from(store.empty_tree_id().to_bytes()),
+        root_commit_id: id_bytes(store.root_commit_id()),
+        root_change_id: id_bytes(store.root_change_id()),
+        empty_tree_id: id_bytes(store.empty_tree_id()),
     }
 }
 
 /// The object format of a new jj repository with a SHA-1 Git backend.
 pub fn default_git_format() -> pb::ObjectFormat {
+    const EMPTY_TREE_ID: [u8; 20] = [
+        0x4b, 0x82, 0x5d, 0xc6, 0x42, 0xcb, 0x6e, 0xb9, 0xa0, 0x60, 0xe5, 0x4b, 0xf8, 0xd6, 0x92,
+        0x88, 0xfb, 0xee, 0x49, 0x04,
+    ];
     pb::ObjectFormat {
         name: "git".into(),
         object_id_length: 20,
         change_id_length: 16,
-        root_commit_id: Bytes::from(vec![0u8; 20]),
-        root_change_id: Bytes::from(vec![0u8; 16]),
-        empty_tree_id: Bytes::from(
-            hex::decode("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap(),
-        ),
+        root_commit_id: Bytes::from_static(&[0; 20]),
+        root_change_id: Bytes::from_static(&[0; 16]),
+        empty_tree_id: Bytes::from_static(&EMPTY_TREE_ID),
     }
 }
 
@@ -361,7 +365,6 @@ pub fn check_format_matches(
     Ok(())
 }
 
-/// Checks the local object format against the one stored for a remote.
 pub fn check_object_format(store: &Store, entry: &RemoteEntry) -> anyhow::Result<()> {
     check_format_matches(&local_format(store), &entry.object_format.to_pb()?)
 }
@@ -379,7 +382,7 @@ pub async fn discover_project(reference: &str) -> anyhow::Result<(Client, Remote
             client.url()
         )
     })?;
-    let entry = RemoteEntry::new(&client, &server, &project);
+    let entry = RemoteEntry::new(&client, &server, &project)?;
     Ok((client, entry))
 }
 
@@ -416,57 +419,34 @@ pub async fn cmd_remote(
     match subcommand {
         RemoteCommand::Add { name, project } => {
             let mut workspace_command = command.workspace_helper_no_snapshot(ui).await?;
-            let repo_path = workspace_command.repo_path().to_owned();
-            if !is_valid_remote_name(&name) {
-                return Err(user_error(format!("Invalid remote name {name:?}")));
-            }
-            let mut remotes = RemotesFile::load(&repo_path).map_err(user_err)?;
-            if remotes.remotes.contains_key(&name) {
-                return Err(user_error(format!("Shelter remote {name} already exists")));
-            }
-            ensure_no_git_remote(workspace_command.repo().store(), &name).map_err(user_err)?;
-            let (_, entry) = discover_project(&project).await.map_err(user_err)?;
+            let mut remotes = RemotesFile::for_workspace(&workspace_command)?;
+            check_new_remote_name(workspace_command.repo().store(), &remotes, &name)
+                .map_err(user_error)?;
+            let (_, entry) = discover_project(&project).await.map_err(user_error)?;
             register_in_view(ui, &mut workspace_command, &name).await?;
             writeln!(ui.status(), "Added Shelter remote {name} -> {}", entry.url)?;
             remotes.remotes.insert(name, entry);
-            remotes.save(&repo_path).map_err(user_err)?;
+            remotes
+                .save(workspace_command.repo_path())
+                .map_err(user_error)?;
         }
         RemoteCommand::SetUrl { name, project } => {
             let mut workspace_command = command.workspace_helper(ui).await?;
-            let repo_path = workspace_command.repo_path().to_owned();
-            let mut remotes = RemotesFile::load(&repo_path).map_err(user_err)?;
-            let old = remotes
+            let mut remotes = RemotesFile::for_workspace(&workspace_command)?;
+            let old_project_id = &remotes
                 .remotes
                 .get(&name)
-                .cloned()
-                .ok_or_else(|| user_error(format!("No Shelter remote named {name:?}")))?;
-            let (_, entry) = discover_project(&project).await.map_err(user_err)?;
-            if entry.project_id != old.project_id {
-                let remote = RemoteName::new(&name);
-                let lock = lock_refs(&repo_path)?;
-                if workspace_command
-                    .repo()
-                    .view()
-                    .get_remote_view(remote)
-                    .is_some()
-                {
-                    let mut tx = workspace_command.start_transaction();
-                    tx.repo_mut().remove_remote(remote);
-                    tx.repo_mut().ensure_remote(remote);
-                    export_bookmarks(tx.repo_mut(), remote)?;
-                    tx.finish(
-                        ui,
-                        format!("forget remote-tracking bookmarks of shelter remote {name}"),
-                    )
-                    .await?;
-                    writeln!(
-                        ui.status(),
-                        "{} is a different project; removed the remote-tracking bookmarks of {name}.",
-                        entry.url
-                    )?;
-                }
-                forget_tracked_proposals(&repo_path, &name)?;
-                drop(lock);
+                .ok_or_else(|| user_error(format!("No Shelter remote named {name:?}")))?
+                .project_id;
+            let (_, entry) = discover_project(&project).await.map_err(user_error)?;
+            if entry.project_id != *old_project_id
+                && forget_remote(ui, &mut workspace_command, &name, true).await?
+            {
+                writeln!(
+                    ui.status(),
+                    "{} is a different project; removed the remote-tracking bookmarks of {name}.",
+                    entry.url
+                )?;
             }
             writeln!(
                 ui.status(),
@@ -474,38 +454,25 @@ pub async fn cmd_remote(
                 entry.url
             )?;
             remotes.remotes.insert(name, entry);
-            remotes.save(&repo_path).map_err(user_err)?;
+            remotes
+                .save(workspace_command.repo_path())
+                .map_err(user_error)?;
         }
         RemoteCommand::Remove { name } => {
             let mut workspace_command = command.workspace_helper(ui).await?;
-            let repo_path = workspace_command.repo_path().to_owned();
-            let mut remotes = RemotesFile::load(&repo_path).map_err(user_err)?;
-            if !remotes.remotes.contains_key(&name) {
+            let mut remotes = RemotesFile::for_workspace(&workspace_command)?;
+            if remotes.remotes.remove(&name).is_none() {
                 return Err(user_error(format!("No Shelter remote named {name:?}")));
             }
-            let remote = RemoteName::new(&name);
-            let lock = lock_refs(&repo_path)?;
-            if workspace_command
-                .repo()
-                .view()
-                .get_remote_view(remote)
-                .is_some()
-            {
-                let mut tx = workspace_command.start_transaction();
-                tx.repo_mut().remove_remote(remote);
-                export_bookmarks(tx.repo_mut(), remote)?;
-                tx.finish(ui, format!("remove shelter remote {name}"))
-                    .await?;
-            }
-            forget_tracked_proposals(&repo_path, &name)?;
-            drop(lock);
-            remotes.remotes.remove(&name);
-            remotes.save(&repo_path).map_err(user_err)?;
+            forget_remote(ui, &mut workspace_command, &name, false).await?;
+            remotes
+                .save(workspace_command.repo_path())
+                .map_err(user_error)?;
             writeln!(ui.status(), "Removed Shelter remote {name}")?;
         }
         RemoteCommand::List => {
             let workspace_command = command.workspace_helper_no_snapshot(ui).await?;
-            let remotes = RemotesFile::load(workspace_command.repo_path()).map_err(user_err)?;
+            let remotes = RemotesFile::for_workspace(&workspace_command)?;
             let mut stdout = ui.stdout();
             for (name, entry) in &remotes.remotes {
                 writeln!(stdout, "{name} {}", entry.url)?;
@@ -515,16 +482,54 @@ pub async fn cmd_remote(
     Ok(())
 }
 
+fn has_remote_view(workspace_command: &WorkspaceCommandHelper, remote: &RemoteName) -> bool {
+    workspace_command
+        .repo()
+        .view()
+        .get_remote_view(remote)
+        .is_some()
+}
+
+/// Removes remote `name`'s remote-tracking bookmarks (and their Git refs)
+/// and its tracked proposals. With `keep_registered`, the remote stays known
+/// to jj's view ([`register_in_view`]). Returns whether the view had the
+/// remote.
+async fn forget_remote(
+    ui: &mut Ui,
+    workspace_command: &mut WorkspaceCommandHelper,
+    name: &str,
+    keep_registered: bool,
+) -> Result<bool, CommandError> {
+    let repo_path = workspace_command.repo_path().to_owned();
+    let remote = RemoteName::new(name);
+    let _lock = lock_refs(&repo_path)?;
+    let had_view = has_remote_view(workspace_command, remote);
+    if had_view {
+        let mut tx = workspace_command.start_transaction();
+        tx.repo_mut().remove_remote(remote);
+        let description = if keep_registered {
+            tx.repo_mut().ensure_remote(remote);
+            format!("forget remote-tracking bookmarks of shelter remote {name}")
+        } else {
+            format!("remove shelter remote {name}")
+        };
+        export_bookmarks(tx.repo_mut(), remote)?;
+        tx.finish(ui, description).await?;
+    }
+    forget_tracked_proposals(&repo_path, name)?;
+    Ok(had_view)
+}
+
 /// Forgets the proposals tracked on remote `name`, whose `pr-N@name` refs
 /// are gone with the remote's other remote-tracking refs. The caller holds
 /// `lock_refs`.
 fn forget_tracked_proposals(repo_path: &Path, name: &str) -> Result<(), CommandError> {
-    let mut proposals = ProposalsFile::load(repo_path).map_err(user_err)?;
+    let mut proposals = ProposalsFile::load(repo_path).map_err(user_error)?;
     if proposals.tracked(name).is_empty() {
         return Ok(());
     }
     proposals.remove_remote(name);
-    proposals.save(repo_path).map_err(user_err)
+    proposals.save(repo_path).map_err(user_error)
 }
 
 /// Makes a new Shelter remote known to jj's view, so that
@@ -535,12 +540,7 @@ pub async fn register_in_view(
     name: &str,
 ) -> Result<(), CommandError> {
     let remote = RemoteName::new(name);
-    if workspace_command
-        .repo()
-        .view()
-        .get_remote_view(remote)
-        .is_some()
-    {
+    if has_remote_view(workspace_command, remote) {
         return Ok(());
     }
     let mut tx = workspace_command.start_transaction();

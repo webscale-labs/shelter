@@ -93,6 +93,14 @@ pub fn is_proposal_ref_name(name: &str) -> bool {
     })
 }
 
+/// The number of the proposal ref `name` (`pr-N` → `N`), the inverse of [`proposal_ref_name`].
+pub fn proposal_number(name: &str) -> Option<u64> {
+    if !is_proposal_ref_name(name) {
+        return None;
+    }
+    name.strip_prefix("pr-")?.parse().ok()
+}
+
 /// Whether a new bookmark may not have `name`: a proposal ref name, or a
 /// name whose first `/` component is one (`pr-N/...`). Clients keep
 /// bookmarks and proposals in one Git ref namespace, where `pr-N` and
@@ -116,6 +124,15 @@ mod tests {
         pb::RefTarget {
             terms: terms.iter().map(|t| Bytes::from_static(t)).collect(),
         }
+    }
+
+    #[test]
+    fn numbers_of_proposal_refs() {
+        assert_eq!(proposal_number("pr-42"), Some(42));
+        assert_eq!(proposal_number(&proposal_ref_name(7)), Some(7));
+        assert_eq!(proposal_number("pr-0"), None);
+        assert_eq!(proposal_number("pr-x"), None);
+        assert_eq!(proposal_number("main"), None);
     }
 
     #[test]
