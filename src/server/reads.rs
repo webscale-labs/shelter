@@ -33,6 +33,7 @@ use crate::server::error::ApiResult;
 use crate::server::flake;
 use crate::server::flake::FlakeLock;
 use crate::server::flake::FlakeNix;
+use crate::server::num::saturating_i64;
 use crate::server::project::Caches;
 use crate::server::project::Project;
 use crate::server::repo::conflicts;
@@ -103,9 +104,9 @@ impl From<&CommitInfo> for CommitSummary {
     fn from(info: &CommitInfo) -> Self {
         Self {
             commit_id: info.id.hex(),
-            commit_prefix_len: i64::try_from(info.commit_prefix_len).unwrap_or(i64::MAX),
+            commit_prefix_len: saturating_i64(info.commit_prefix_len),
             change_id: info.change_id.reverse_hex(),
-            change_prefix_len: i64::try_from(info.change_prefix_len).unwrap_or(i64::MAX),
+            change_prefix_len: saturating_i64(info.change_prefix_len),
             parents: info.parents.iter().map(|parent| parent.hex()).collect(),
             description: info.description.clone(),
             author: Person::from(&info.author),
@@ -176,10 +177,6 @@ pub struct LogPage {
     /// traversal that reads the page, took at most a quarter of the revset timeout; `None`
     /// otherwise. Never an estimate.
     pub count: Option<i64>,
-}
-
-fn op_seq(seq: u64) -> i64 {
-    i64::try_from(seq).unwrap_or(i64::MAX)
 }
 
 /// Parses a project path from a client.
@@ -292,7 +289,7 @@ pub async fn refs(state: &AppState, path: &ProjectPath) -> ApiResult<ProjectRefs
             let snapshot = state.registry.snapshot(path, None).await?;
             let refs = snapshot.refs();
             Ok::<_, ApiError>(ProjectRefs {
-                op_seq: op_seq(snapshot.op_seq()),
+                op_seq: saturating_i64(snapshot.op_seq()),
                 bookmarks: refs.bookmarks.iter().map(RefSummary::from).collect(),
                 tags: refs.tags.iter().map(RefSummary::from).collect(),
                 default_bookmark: snapshot.project().config.default_bookmark.clone(),
@@ -311,7 +308,7 @@ pub async fn resolve(state: &AppState, path: &ProjectPath, rev: &str) -> ApiResu
             let id = snapshot.resolve(rev).await?;
             let info = snapshot.commit(&id).await?;
             Ok::<_, ApiError>(CommitView {
-                op_seq: op_seq(snapshot.op_seq()),
+                op_seq: saturating_i64(snapshot.op_seq()),
                 commit: CommitSummary::from(&info),
             })
         })
@@ -373,14 +370,13 @@ async fn read_log(
             let file = file.as_deref();
             let snapshot = state.registry.snapshot(path, None).await?;
             let read = snapshot.log(revset, file, offset, limit).await?;
-            let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
             Ok::<_, ApiError>(LogPage {
-                op_seq: op_seq(snapshot.op_seq()),
+                op_seq: saturating_i64(snapshot.op_seq()),
                 revset: revset.to_owned(),
-                offset: count(offset),
+                offset: saturating_i64(offset),
                 commits: read.page.items.iter().map(CommitSummary::from).collect(),
                 more: read.page.more,
-                count: read.count.map(count),
+                count: read.count.map(saturating_i64),
             })
         })
         .await
@@ -399,7 +395,7 @@ pub async fn commit(
             let id = full_commit_id(commit_id, snapshot.repo().store().commit_id_length())?;
             let info = snapshot.commit(&id).await?;
             Ok::<_, ApiError>(CommitView {
-                op_seq: op_seq(snapshot.op_seq()),
+                op_seq: saturating_i64(snapshot.op_seq()),
                 commit: CommitSummary::from(&info),
             })
         })
@@ -558,7 +554,7 @@ fn file_view(data: FileData) -> FileView {
     FileView {
         kind: data.kind.into(),
         executable: data.executable,
-        size: i64::try_from(data.size).unwrap_or(i64::MAX),
+        size: saturating_i64(data.size),
         binary: has_content && text.is_none(),
         truncated: data.truncated,
         too_large: data.too_large,
@@ -617,7 +613,7 @@ pub async fn browse(
                     PathRead::File(data) => (None, false, Some(file_view(data))),
                 };
             Ok::<_, ApiError>(PathView {
-                op_seq: op_seq(snapshot.op_seq()),
+                op_seq: saturating_i64(snapshot.op_seq()),
                 rev: rev.to_owned(),
                 commit: CommitSummary::from(&info),
                 path: repo_path.as_internal_file_string().to_owned(),
@@ -669,7 +665,7 @@ pub async fn readme(state: &AppState, path: &ProjectPath) -> ApiResult<Option<Re
             let info = snapshot.commit(&id).await?;
             let lower = entry.name.to_ascii_lowercase();
             Ok::<_, ApiError>(Some(ReadmeView {
-                op_seq: op_seq(snapshot.op_seq()),
+                op_seq: saturating_i64(snapshot.op_seq()),
                 commit: CommitSummary::from(&info),
                 markdown: lower.ends_with(".md") || lower.ends_with(".markdown"),
                 path: entry.name.clone(),
@@ -855,7 +851,7 @@ pub async fn file_symbols_at(
                 _ => (Vec::new(), false),
             };
             Ok::<_, ApiError>(FileSymbols {
-                op_seq: op_seq(snapshot.op_seq()),
+                op_seq: saturating_i64(snapshot.op_seq()),
                 rev: rev.to_owned(),
                 commit_id: id.hex(),
                 path: file_path.clone(),
@@ -865,7 +861,7 @@ pub async fn file_symbols_at(
                     .map(|symbol| Symbol {
                         name: symbol.name,
                         kind: symbol.kind.into(),
-                        line: i64::try_from(symbol.line).unwrap_or(i64::MAX),
+                        line: saturating_i64(symbol.line),
                     })
                     .collect(),
                 truncated,
@@ -938,7 +934,6 @@ pub(crate) fn diff_view(
     commit: CommitSummary,
     diff: TreeDiff,
 ) -> DiffView {
-    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
     let files: Vec<DiffFile> = diff
         .files
         .into_iter()
@@ -951,8 +946,8 @@ pub(crate) fn diff_view(
             },
             binary: file.binary,
             conflicted: file.conflicted,
-            additions: count(file.additions),
-            deletions: count(file.deletions),
+            additions: saturating_i64(file.additions),
+            deletions: saturating_i64(file.deletions),
             patch: file.patch,
             patch_too_large: file.patch_too_large,
             too_large: file.too_large,
@@ -960,12 +955,12 @@ pub(crate) fn diff_view(
         })
         .collect();
     DiffView {
-        op_seq: self::op_seq(op_seq),
+        op_seq: saturating_i64(op_seq),
         from,
         commit,
         additions: files.iter().map(|file| file.additions).sum(),
         deletions: files.iter().map(|file| file.deletions).sum(),
-        changed: count(diff.changed),
+        changed: saturating_i64(diff.changed),
         truncated: diff.truncated,
         files,
     }
@@ -1202,7 +1197,7 @@ pub async fn conflicts(
                 })
                 .collect();
             Ok::<_, ApiError>(CommitConflicts {
-                op_seq: op_seq(snapshot.op_seq()),
+                op_seq: saturating_i64(snapshot.op_seq()),
                 rev: rev.to_owned(),
                 commit: CommitSummary::from(&info),
                 paths,
@@ -1241,7 +1236,7 @@ pub async fn conflict(
                     )
                 })?;
             Ok::<_, ApiError>(ConflictDetail {
-                op_seq: op_seq(snapshot.op_seq()),
+                op_seq: saturating_i64(snapshot.op_seq()),
                 rev: rev.to_owned(),
                 commit: CommitSummary::from(&info),
                 file: file.into(),
@@ -1372,7 +1367,7 @@ pub async fn flake(
             problems.extend(found);
             let info = snapshot.commit(&id).await?;
             Ok::<_, ApiError>(Some(FlakeView {
-                op_seq: op_seq(snapshot.op_seq()),
+                op_seq: saturating_i64(snapshot.op_seq()),
                 rev: rev.to_owned(),
                 commit: CommitSummary::from(&info),
                 nix,
@@ -1382,78 +1377,6 @@ pub async fn flake(
         })
         .await
 }
-
-/// The error of a read RPC: the message (internal for a server error), status, and code of an
-/// API error. Treat's codes are kebab-case, so `bad_revset` is `bad-revset`.
-pub(crate) fn rpc_error(err: ApiError) -> treat::Error {
-    let error = if err.status.is_server_error() {
-        tracing::error!(code = err.code, "{}", err.message);
-        treat::Error::internal(err.message)
-    } else {
-        treat::Error::public(err.message)
-    };
-    let error = error.with_status(treat::FailureStatus::new(err.status.as_u16()));
-    match RPC_CODES.iter().find(|(code, _)| *code == err.code) {
-        Some((_, code)) => error.with_code(*code),
-        None => error,
-    }
-}
-
-/// The Treat error codes of the API error codes that reads return.
-const RPC_CODES: [(&str, treat::ErrorCode); 22] = [
-    (
-        "ambiguous_revision",
-        treat::ErrorCode::new("ambiguous-revision"),
-    ),
-    ("bad_commit_id", treat::ErrorCode::new("bad-commit-id")),
-    ("bad_limit", treat::ErrorCode::new("bad-limit")),
-    ("bad_parameter", treat::ErrorCode::new("bad-parameter")),
-    ("bad_path", treat::ErrorCode::new("bad-path")),
-    (
-        "bad_project_path",
-        treat::ErrorCode::new("bad-project-path"),
-    ),
-    ("bad_revset", treat::ErrorCode::new("bad-revset")),
-    (
-        "conflict_too_large",
-        treat::ErrorCode::new("conflict-too-large"),
-    ),
-    ("conflicted_ref", treat::ErrorCode::new("conflicted-ref")),
-    (
-        "divergent_change",
-        treat::ErrorCode::new("divergent-change"),
-    ),
-    ("internal", treat::ErrorCode::new("internal")),
-    ("is_directory", treat::ErrorCode::new("is-directory")),
-    ("no_flake", treat::ErrorCode::new("no-flake")),
-    ("not_found", treat::ErrorCode::new("not-found")),
-    (
-        "object_not_found",
-        treat::ErrorCode::new("object-not-found"),
-    ),
-    (
-        "operation_not_found",
-        treat::ErrorCode::new("operation-not-found"),
-    ),
-    (
-        "path_not_conflicted",
-        treat::ErrorCode::new("path-not-conflicted"),
-    ),
-    ("path_not_found", treat::ErrorCode::new("path-not-found")),
-    (
-        "project_not_found",
-        treat::ErrorCode::new("project-not-found"),
-    ),
-    (
-        "revision_not_found",
-        treat::ErrorCode::new("revision-not-found"),
-    ),
-    ("timeout", treat::ErrorCode::new("timeout")),
-    (
-        "too_many_revisions",
-        treat::ErrorCode::new("too-many-revisions"),
-    ),
-];
 
 /// Development only: `SHELTER_DEV_READ_DELAY_MS` holds back the reads of the Overview, Code, and
 /// Flake sections by that many milliseconds, so their loading states can be seen on
@@ -1474,10 +1397,8 @@ pub async fn project_refs(
     state: &AppState,
     _signed_in: treat::extract::Extract<SignedIn>,
     path: String,
-) -> treat::Result<ProjectRefs> {
-    async { refs(state, &project_path(&path)?).await }
-        .await
-        .map_err(rpc_error)
+) -> ApiResult<ProjectRefs> {
+    refs(state, &project_path(&path)?).await
 }
 
 /// The one commit that `rev` names in the project at `path`.
@@ -1487,10 +1408,8 @@ pub async fn resolve_revision(
     _signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     rev: String,
-) -> treat::Result<CommitView> {
-    async { resolve(state, &project_path(&path)?, &rev).await }
-        .await
-        .map_err(rpc_error)
+) -> ApiResult<CommitView> {
+    resolve(state, &project_path(&path)?, &rev).await
 }
 
 /// One page of the commits of `revset` (default: every visible commit) in the project at
@@ -1503,22 +1422,18 @@ pub async fn project_log(
     revset: Option<String>,
     offset: Option<i64>,
     limit: Option<i64>,
-) -> treat::Result<LogPage> {
+) -> ApiResult<LogPage> {
     dev_read_delay().await;
-    async {
-        let offset = count(offset, "offset")?.unwrap_or(0);
-        let limit = count(limit, "limit")?;
-        log(
-            state,
-            &project_path(&path)?,
-            revset.as_deref(),
-            offset,
-            limit,
-        )
-        .await
-    }
+    let offset = count(offset, "offset")?.unwrap_or(0);
+    let limit = count(limit, "limit")?;
+    log(
+        state,
+        &project_path(&path)?,
+        revset.as_deref(),
+        offset,
+        limit,
+    )
     .await
-    .map_err(rpc_error)
 }
 
 /// One page of the commits of `revset` (default: every visible commit) in the project at `path`
@@ -1534,23 +1449,19 @@ pub async fn file_log(
     file: String,
     offset: Option<i64>,
     limit: Option<i64>,
-) -> treat::Result<LogPage> {
+) -> ApiResult<LogPage> {
     dev_read_delay().await;
-    async {
-        let offset = count(offset, "offset")?.unwrap_or(0);
-        let limit = count(limit, "limit")?;
-        path_log(
-            state,
-            &project_path(&path)?,
-            revset.as_deref(),
-            &file,
-            offset,
-            limit,
-        )
-        .await
-    }
+    let offset = count(offset, "offset")?.unwrap_or(0);
+    let limit = count(limit, "limit")?;
+    path_log(
+        state,
+        &project_path(&path)?,
+        revset.as_deref(),
+        &file,
+        offset,
+        limit,
+    )
     .await
-    .map_err(rpc_error)
 }
 
 /// The declarations (functions, types, modules, constants…) of the file `file` of the one commit
@@ -1564,10 +1475,8 @@ pub async fn file_symbols(
     path: String,
     rev: String,
     file: String,
-) -> treat::Result<FileSymbols> {
-    async { file_symbols_at(state, &project_path(&path)?, &rev, &file).await }
-        .await
-        .map_err(rpc_error)
+) -> ApiResult<FileSymbols> {
+    file_symbols_at(state, &project_path(&path)?, &rev, &file).await
 }
 
 /// The commit with the full ID `commit_id` in the project at `path`.
@@ -1577,10 +1486,8 @@ pub async fn commit_detail(
     _signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     commit_id: String,
-) -> treat::Result<CommitView> {
-    async { commit(state, &project_path(&path)?, &commit_id).await }
-        .await
-        .map_err(rpc_error)
+) -> ApiResult<CommitView> {
+    commit(state, &project_path(&path)?, &commit_id).await
 }
 
 /// The path `file` (`""` for the root) of the revision `rev` (default: the default bookmark) in
@@ -1593,11 +1500,9 @@ pub async fn browse_files(
     path: String,
     rev: Option<String>,
     file: String,
-) -> treat::Result<PathView> {
+) -> ApiResult<PathView> {
     dev_read_delay().await;
-    async { browse(state, &project_path(&path)?, rev.as_deref(), &file).await }
-        .await
-        .map_err(rpc_error)
+    browse(state, &project_path(&path)?, rev.as_deref(), &file).await
 }
 
 /// The README of the default bookmark of the project at `path`, if it has a text one.
@@ -1606,11 +1511,9 @@ pub async fn project_readme(
     state: &AppState,
     _signed_in: treat::extract::Extract<SignedIn>,
     path: String,
-) -> treat::Result<Option<ReadmeView>> {
+) -> ApiResult<Option<ReadmeView>> {
     dev_read_delay().await;
-    async { readme(state, &project_path(&path)?).await }
-        .await
-        .map_err(rpc_error)
+    readme(state, &project_path(&path)?).await
 }
 
 /// The changes of the one commit `rev` names in the project at `path`, against the merge of its
@@ -1621,10 +1524,8 @@ pub async fn revision_diff(
     _signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     rev: String,
-) -> treat::Result<DiffView> {
-    async { diff(state, &project_path(&path)?, &rev).await }
-        .await
-        .map_err(rpc_error)
+) -> ApiResult<DiffView> {
+    diff(state, &project_path(&path)?, &rev).await
 }
 
 /// The changes from `from` to `to` in the project at `path`, as `jj diff --from --to` shows
@@ -1636,10 +1537,8 @@ pub async fn compare_revisions(
     path: String,
     from: String,
     to: String,
-) -> treat::Result<DiffView> {
-    async { compare(state, &project_path(&path)?, &from, &to).await }
-        .await
-        .map_err(rpc_error)
+) -> ApiResult<DiffView> {
+    compare(state, &project_path(&path)?, &from, &to).await
 }
 
 /// The conflicted paths of the one commit `rev` names in the project at `path`, with the kind of
@@ -1650,10 +1549,8 @@ pub async fn commit_conflicts(
     _signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     rev: String,
-) -> treat::Result<CommitConflicts> {
-    async { conflicts(state, &project_path(&path)?, &rev).await }
-        .await
-        .map_err(rpc_error)
+) -> ApiResult<CommitConflicts> {
+    conflicts(state, &project_path(&path)?, &rev).await
 }
 
 /// The conflict at `file` of the one commit `rev` names in the project at `path`: its kind and
@@ -1665,10 +1562,8 @@ pub async fn conflict_file(
     path: String,
     rev: String,
     file: String,
-) -> treat::Result<ConflictDetail> {
-    async { conflict(state, &project_path(&path)?, &rev, &file).await }
-        .await
-        .map_err(rpc_error)
+) -> ApiResult<ConflictDetail> {
+    conflict(state, &project_path(&path)?, &rev, &file).await
 }
 
 /// The flake of the one commit `rev` names (default: the default bookmark) in the project at
@@ -1680,11 +1575,9 @@ pub async fn flake_info(
     _signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     rev: Option<String>,
-) -> treat::Result<Option<FlakeView>> {
+) -> ApiResult<Option<FlakeView>> {
     dev_read_delay().await;
-    async { flake(state, &project_path(&path)?, rev.as_deref()).await }
-        .await
-        .map_err(rpc_error)
+    flake(state, &project_path(&path)?, rev.as_deref()).await
 }
 
 /// A non-negative count parameter.
@@ -1696,30 +1589,4 @@ pub fn count(value: Option<i64>, name: &str) -> ApiResult<Option<usize>> {
             })
         })
         .transpose()
-}
-
-#[cfg(test)]
-mod tests {
-    use treat::axum::http::StatusCode;
-
-    use super::RPC_CODES;
-    use super::rpc_error;
-    use crate::server::error::ApiError;
-
-    #[test]
-    fn rpc_errors_keep_their_codes_in_kebab_case() {
-        let err = rpc_error(ApiError::bad_request("bad_revset", "invalid revset"));
-        assert_eq!(err.code().map(|code| code.as_str()), Some("bad-revset"));
-        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-        let err = rpc_error(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "timeout",
-            "timed out",
-        ));
-        assert_eq!(err.code().map(|code| code.as_str()), Some("timeout"));
-        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
-        for (code, kebab) in RPC_CODES {
-            assert_eq!(code.replace('_', "-"), kebab.as_str());
-        }
-    }
 }

@@ -22,7 +22,6 @@ use jj_lib::repo::Repo as _;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::repo::backend::ShelterBackend;
-use crate::server::repo::files::stop_if_cancelled;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::repo::snapshot::Snapshot;
@@ -78,7 +77,7 @@ impl Snapshot {
                 let mut input = 0u64;
                 let mut has_flake = false;
                 for (path, value) in commit.tree().entries() {
-                    stop_if_cancelled()?;
+                    job::check()?;
                     let value = value.map_err(backend_err)?;
                     let Some(value) = value.as_resolved() else {
                         return Err(ApiError::internal(format!(

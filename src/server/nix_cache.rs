@@ -31,6 +31,7 @@ use std::io::Read as _;
 
 use crate::AppState;
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::key_file;
 use crate::server::project::Project;
 use crate::server::reads;
 use crate::server::storage::ProjectId as StorageProjectId;
@@ -57,38 +58,15 @@ impl Cache {
     /// file is 32 random bytes in hex; the public key is derived from them.
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
         let path = dir.join("nix-cache.key");
-        let seed = match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let bytes =
-                    hex::decode(text.trim()).context("the Nix cache key is not hexadecimal")?;
-                let bytes: [u8; 32] = bytes
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("the Nix cache key must be 32 bytes"))?;
-                bytes
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut bytes = [0u8; 32];
-                getrandom::fill(&mut bytes)
-                    .map_err(|error| anyhow::anyhow!("random key failed: {error}"))?;
-                std::fs::write(&path, format!("{}\n", hex::encode(bytes)))
-                    .with_context(|| format!("failed to write {}", path.display()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                }
-                tracing::info!(
-                    path = %path.display(),
-                    "created the Nix binary cache key; add its public key to trusted-public-keys"
-                );
-                bytes
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to read {}", path.display()));
-            }
-        };
+        let file = key_file::load_or_create(&path)?;
+        if file.created {
+            tracing::info!(
+                path = %path.display(),
+                "created the Nix binary cache key; add its public key to trusted-public-keys"
+            );
+        }
         Ok(Self {
-            key: SigningKey::from_bytes(&seed),
+            key: SigningKey::from_bytes(&file.key),
         })
     }
 

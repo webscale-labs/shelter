@@ -49,7 +49,6 @@ use crate::server::pack_file::PackFile;
 use crate::server::repo::jj_repo;
 use crate::server::repo::jj_repo::JjCache;
 use crate::server::repo::job;
-use crate::server::repo::job::JobError;
 use crate::server::repo::job::ScratchBudget;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
@@ -1058,7 +1057,7 @@ impl Project {
                 let mut decoder = ZstdHead::new(max).map_err(ApiError::internal)?;
                 let (mut offset, mut chunk) = (0, FIRST_CHUNK);
                 while offset < header.data_len {
-                    job::check().map_err(|_| ApiError::from(JobError::TimedOut))?;
+                    job::check()?;
                     let len = chunk.min(header.data_len - offset);
                     let data = self
                         .read_pack_range(&loc.pack, data_start + offset, len as u32)

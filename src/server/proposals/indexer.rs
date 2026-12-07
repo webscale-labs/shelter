@@ -70,7 +70,6 @@ use shelter_proto::pb;
 use super::merge;
 use super::rows;
 use super::rows::Row;
-use super::rows::db_err;
 use super::service;
 use super::stack;
 use super::stack::Stack;
@@ -81,6 +80,7 @@ use crate::server::enums::{
     ProposalEventKind, ProposalRevisionTrigger, ProposalSourceKind, ProposalState,
 };
 use crate::server::error::ApiResult;
+use crate::server::num::saturating_i64;
 use crate::server::project::Project;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectId as StorageProjectId;
@@ -144,16 +144,13 @@ async fn index_locked_with(
     let current = project.current_op();
     let Some(row) = project::Entity::find_by_id(project_id.clone())
         .one(&state.db)
-        .await
-        .map_err(db_err)?
+        .await?
     else {
         return Ok(());
     };
     let cursor = u64::try_from(row.proposals_op_seq).unwrap_or(0);
-    let active = rows::active(&state.db, project_id).await.map_err(db_err)?;
-    let mut finished = rows::merged_after(&state.db, project_id, row.proposals_op_seq)
-        .await
-        .map_err(db_err)?;
+    let active = rows::active(&state.db, project_id).await?;
+    let mut finished = rows::merged_after(&state.db, project_id, row.proposals_op_seq).await?;
     let default_bookmark = project.config.default_bookmark.clone();
 
     let mut run = Run {
@@ -208,7 +205,7 @@ async fn index_locked_with(
             }
         }
         // A final merge records the proposal's last revision at its operation.
-        let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
+        let seq_i64 = saturating_i64(seq);
         for row in finished.extract_if(.., |row| row.proposal.last_op_seq == Some(seq_i64)) {
             if let Some(step) = run
                 .plan_final(&row.proposal, row.number, seq, &view)
@@ -337,8 +334,7 @@ impl Run<'_> {
     async fn merged_at(&mut self, proposal_id: &ProposalId, seq: u64) -> ApiResult<bool> {
         if !self.merges.contains_key(proposal_id) {
             let ops = rows::groups(&self.state.db, proposal_id)
-                .await
-                .map_err(db_err)?
+                .await?
                 .into_iter()
                 .filter_map(|group| u64::try_from(group.merged_op_seq?).ok())
                 .collect();
@@ -541,7 +537,7 @@ impl Run<'_> {
             id: Set(ProposalRevisionId::new()),
             proposal_id: Set(proposal.id.clone()),
             version: Set(next.version),
-            op_seq: Set(i64::try_from(seq).unwrap_or(i64::MAX)),
+            op_seq: Set(saturating_i64(seq)),
             head_commit_id: Set(next.head.clone()),
             base_commit_id: Set(next.base.clone()),
             trigger: Set(trigger),
@@ -564,8 +560,7 @@ impl Run<'_> {
             return Ok(latest.clone());
         }
         let latest = rows::latest_revision(&self.state.db, proposal_id)
-            .await
-            .map_err(db_err)?
+            .await?
             .map(Latest::from);
         self.latest.insert(proposal_id.clone(), latest.clone());
         Ok(latest)
@@ -579,9 +574,7 @@ impl Run<'_> {
         previous: &Latest,
         current: &Latest,
     ) -> ApiResult<Vec<CutFix>> {
-        let groups = rows::groups(&self.state.db, &proposal.id)
-            .await
-            .map_err(db_err)?;
+        let groups = rows::groups(&self.state.db, &proposal.id).await?;
         let cuts: Vec<(ChangeId, &proposal_merge_group::Model)> = rows::cut_rows(&groups)
             .filter_map(|group| {
                 let boundary = group.boundary_change_id.as_deref()?;
@@ -654,7 +647,7 @@ impl Run<'_> {
         trunk: Option<(Option<String>, String)>,
     ) -> ApiResult<()> {
         let now = Utc::now();
-        let txn = self.state.db.begin().await.map_err(db_err)?;
+        let txn = self.state.db.begin().await?;
         for step in &steps {
             match step {
                 Step::Record {
@@ -684,10 +677,9 @@ impl Run<'_> {
                             &latest.base,
                             latest.version,
                         )
-                        .await
-                        .map_err(db_err)?;
+                        .await?;
                     }
-                    revision.clone().insert(&txn).await.map_err(db_err)?;
+                    revision.clone().insert(&txn).await?;
                     for fix in cuts {
                         match &fix.new {
                             Some(new) => {
@@ -698,14 +690,12 @@ impl Run<'_> {
                                     ..Default::default()
                                 }
                                 .update(&txn)
-                                .await
-                                .map_err(db_err)?;
+                                .await?;
                             }
                             None => {
                                 proposal_merge_group::Entity::delete_by_id(fix.group.id.clone())
                                     .exec(&txn)
-                                    .await
-                                    .map_err(db_err)?;
+                                    .await?;
                             }
                         }
                         let payload = json!({
@@ -720,8 +710,7 @@ impl Run<'_> {
                             ProposalEventKind::CutReconciled,
                             payload,
                         )
-                        .await
-                        .map_err(db_err)?;
+                        .await?;
                     }
                     proposal::ActiveModel {
                         id: Unchanged(proposal_id.clone()),
@@ -729,8 +718,7 @@ impl Run<'_> {
                         ..Default::default()
                     }
                     .update(&txn)
-                    .await
-                    .map_err(db_err)?;
+                    .await?;
                 }
                 Step::Close {
                     proposal_id,
@@ -744,13 +732,12 @@ impl Run<'_> {
                         id: Unchanged(proposal_id.clone()),
                         state: Set(ProposalState::Closed),
                         closed_at: Set(Some(now)),
-                        last_op_seq: Set(Some(i64::try_from(*seq).unwrap_or(i64::MAX))),
+                        last_op_seq: Set(Some(saturating_i64(*seq))),
                         updated_at: Set(now),
                         ..Default::default()
                     }
                     .update(&txn)
-                    .await
-                    .map_err(db_err)?;
+                    .await?;
                     let payload = json!({
                         "from": from.as_str(),
                         "to": ProposalState::Closed.as_str(),
@@ -764,18 +751,15 @@ impl Run<'_> {
                         ProposalEventKind::StateChanged,
                         payload,
                     )
-                    .await
-                    .map_err(db_err)?;
+                    .await?;
                 }
             }
         }
         if let Some((before, after)) = &trunk {
-            ci::queue_trunk(&txn, project_id, seq, before.as_deref(), after)
-                .await
-                .map_err(db_err)?;
+            ci::queue_trunk(&txn, project_id, seq, before.as_deref(), after).await?;
         }
         advance_cursor(&txn, project_id, seq).await?;
-        txn.commit().await.map_err(db_err)?;
+        txn.commit().await?;
         for step in steps {
             match step {
                 Step::Record {
@@ -827,14 +811,13 @@ async fn advance_cursor<C: sea_orm::ConnectionTrait>(
     project_id: &ProjectId,
     seq: u64,
 ) -> ApiResult<()> {
-    let seq = i64::try_from(seq).unwrap_or(i64::MAX);
+    let seq = saturating_i64(seq);
     project::Entity::update_many()
         .col_expr(project::Column::ProposalsOpSeq, Expr::value(seq))
         .filter(project::Column::Id.eq(project_id.clone()))
         .filter(project::Column::ProposalsOpSeq.lt(seq))
         .exec(db)
-        .await
-        .map_err(db_err)?;
+        .await?;
     Ok(())
 }
 
@@ -890,11 +873,9 @@ async fn reconcile_project(
     row: &project::Model,
 ) -> ApiResult<()> {
     let project_id = &row.id;
-    let active = rows::active(&state.db, project_id).await.map_err(db_err)?;
-    let pending = rows::pending(&state.db, project_id).await.map_err(db_err)?;
-    let finished = rows::merged_after(&state.db, project_id, row.proposals_op_seq)
-        .await
-        .map_err(db_err)?;
+    let active = rows::active(&state.db, project_id).await?;
+    let pending = rows::pending(&state.db, project_id).await?;
+    let finished = rows::merged_after(&state.db, project_id, row.proposals_op_seq).await?;
     // The stored view, without loading the project.
     let storage_id = StorageProjectId::new(*project_id.uuid().as_bytes());
     let stored = state.registry.storage().latest_op(storage_id).await?;
@@ -952,8 +933,7 @@ async fn reconcile_project(
         if proposal.source_kind != ProposalSourceKind::Anonymous
             || rows::view_target(&view, pb::RefKind::Proposal, &proposal.source_ref).is_some()
             || rows::latest_revision(&state.db, &proposal.id)
-                .await
-                .map_err(db_err)?
+                .await?
                 .is_some()
         {
             continue;
@@ -963,9 +943,9 @@ async fn reconcile_project(
             number = row.number,
             "deleting a proposal whose create never published its ref"
         );
-        let txn = state.db.begin().await.map_err(db_err)?;
-        rows::delete(&txn, proposal).await.map_err(db_err)?;
-        txn.commit().await.map_err(db_err)?;
+        let txn = state.db.begin().await?;
+        rows::delete(&txn, proposal).await?;
+        txn.commit().await?;
     }
     index_locked(state, &project, project_id, None).await
 }

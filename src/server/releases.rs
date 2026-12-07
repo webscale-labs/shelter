@@ -40,7 +40,7 @@ use chrono::{DateTime, Utc};
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use sea_orm::{
-    ActiveModelTrait as _, ColumnTrait as _, DbErr, EntityTrait as _, PaginatorTrait as _,
+    ActiveModelTrait as _, ColumnTrait as _, EntityTrait as _, PaginatorTrait as _,
     QueryFilter as _, QueryOrder as _, QuerySelect as _, Set, SqlErr,
 };
 use serde::Deserialize;
@@ -56,9 +56,10 @@ use crate::server::compare;
 use crate::server::entities::{project, release, user};
 use crate::server::enums::ReleaseState;
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::num::saturating_i64;
 use crate::server::projects::can_maintain;
 use crate::server::proposals::service::{publish_server, usernames};
-use crate::server::reads::{self, CommitSummary, project_path};
+use crate::server::reads::{CommitSummary, project_path};
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
 use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath};
 use crate::server::typeid::ReleaseId;
@@ -317,16 +318,8 @@ fn valid_system(system: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.'".contains(&b))
 }
 
-fn db_err(err: DbErr) -> ApiError {
-    ApiError::internal(format!("database error: {err}"))
-}
-
 fn not_found(tag: &str) -> ApiError {
     ApiError::not_found("release_not_found", format!("no release {tag}"))
-}
-
-fn int(n: impl TryInto<i64>) -> i64 {
-    n.try_into().unwrap_or(i64::MAX)
 }
 
 /// The `projects` row of `path`.
@@ -334,8 +327,7 @@ async fn project_row(state: &AppState, path: &ProjectPath) -> ApiResult<project:
     project::Entity::find()
         .filter(project::Column::Path.eq(path.as_str()))
         .one(&state.db)
-        .await
-        .map_err(db_err)?
+        .await?
         .ok_or_else(|| {
             ApiError::not_found("project_not_found", format!("project {path} not found"))
         })
@@ -348,10 +340,7 @@ async fn maintained(
     path: &ProjectPath,
 ) -> ApiResult<project::Model> {
     let row = project_row(state, path).await?;
-    if !can_maintain(&state.db, &row.id, caller)
-        .await
-        .map_err(db_err)?
-    {
+    if !can_maintain(&state.db, &row.id, caller).await? {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -367,12 +356,11 @@ async fn find(
     row: &project::Model,
     tag: &str,
 ) -> ApiResult<Option<release::Model>> {
-    release::Entity::find()
+    Ok(release::Entity::find()
         .filter(release::Column::ProjectId.eq(row.id.clone()))
         .filter(release::Column::Tag.eq(tag))
         .one(&state.db)
-        .await
-        .map_err(db_err)
+        .await?)
 }
 
 /// The file name of the source archive of release `tag` of the project at `path`:
@@ -393,21 +381,18 @@ pub async fn list(
     path: &ProjectPath,
 ) -> ApiResult<ReleaseList> {
     let row = project_row(state, path).await?;
-    let maintainer = can_maintain(&state.db, &row.id, caller)
-        .await
-        .map_err(db_err)?;
+    let maintainer = can_maintain(&state.db, &row.id, caller).await?;
     let published = release::Entity::find()
         .filter(release::Column::ProjectId.eq(row.id.clone()))
         .filter(release::Column::State.eq(ReleaseState::Published));
-    let total = published.clone().count(&state.db).await.map_err(db_err)?;
+    let total = published.clone().count(&state.db).await?;
     // One more than shown: the previous release of the last one shown.
     let rows = published
         .order_by_desc(release::Column::PublishedAt)
         .order_by_desc(release::Column::Id)
         .limit(MAX_RELEASES + 1)
         .all(&state.db)
-        .await
-        .map_err(db_err)?;
+        .await?;
     let releases = if rows.is_empty() {
         Vec::new()
     } else {
@@ -420,15 +405,14 @@ pub async fn list(
             .filter(release::Column::State.eq(ReleaseState::Draft))
             .order_by_desc(release::Column::UpdatedAt)
             .all(&state.db)
-            .await
-            .map_err(db_err)?;
+            .await?;
         draft_views(state, path, rows).await?
     } else {
         Vec::new()
     };
     Ok(ReleaseList {
         releases,
-        total: int(total),
+        total: saturating_i64(total),
         drafts,
         can_maintain: maintainer,
     })
@@ -457,10 +441,7 @@ async fn view(
     found: release::Model,
 ) -> ApiResult<ReleaseView> {
     if found.state == ReleaseState::Draft {
-        if !can_maintain(&state.db, &row.id, caller)
-            .await
-            .map_err(db_err)?
-        {
+        if !can_maintain(&state.db, &row.id, caller).await? {
             return Err(not_found(&found.tag));
         }
         let tag = found.tag.clone();
@@ -476,8 +457,7 @@ async fn view(
         .order_by_desc(release::Column::PublishedAt)
         .order_by_desc(release::Column::Id)
         .one(&state.db)
-        .await
-        .map_err(db_err)?;
+        .await?;
     let tag = found.tag.clone();
     let rows: Vec<release::Model> = std::iter::once(found).chain(previous).collect();
     let snapshot = state.registry.snapshot(path, None).await?;
@@ -523,7 +503,7 @@ async fn published_views(
                 Some(PreviousRelease {
                     tag: older.tag.clone(),
                     commit_id: older_id,
-                    changes: counted.map(|(count, _)| int(count)),
+                    changes: counted.map(|(count, _)| saturating_i64(count)),
                     more: counted.is_some_and(|(_, more)| more),
                 })
             }
@@ -822,8 +802,7 @@ pub async fn delete(
     }
     release::Entity::delete_by_id(draft.id)
         .exec(&state.db)
-        .await
-        .map_err(db_err)?;
+        .await?;
     Ok(())
 }
 
@@ -907,7 +886,7 @@ async fn save(
     };
     let written = written.map_err(|err| match err.sql_err() {
         Some(SqlErr::UniqueConstraintViolation(_)) => exists(&fields.tag),
-        _ => db_err(err),
+        _ => err.into(),
     })?;
     view(state, caller, path, row, written).await
 }
@@ -992,7 +971,7 @@ async fn publish_tag(
         commit,
         change: info.change_id,
         archive_sha256,
-        archive_size: int(archive.bytes.len()),
+        archive_size: saturating_i64(archive.bytes.len()),
         artifacts,
         has_flake: archive.has_flake,
     })
@@ -1072,43 +1051,6 @@ pub async fn download(
     Ok(response)
 }
 
-/// The Treat error of a release call, with kebab-case codes.
-fn rpc_error(err: ApiError) -> treat::Error {
-    const CODES: [(&str, treat::ErrorCode); 10] = [
-        (
-            "archive_too_large",
-            treat::ErrorCode::new("archive-too-large"),
-        ),
-        ("bad_notes", treat::ErrorCode::new("bad-notes")),
-        (
-            "bad_release_commit",
-            treat::ErrorCode::new("bad-release-commit"),
-        ),
-        ("bad_tag", treat::ErrorCode::new("bad-tag")),
-        ("bad_title", treat::ErrorCode::new("bad-title")),
-        ("forbidden", treat::ErrorCode::new("forbidden")),
-        (
-            "release_conflicted",
-            treat::ErrorCode::new("release-conflicted"),
-        ),
-        ("release_exists", treat::ErrorCode::new("release-exists")),
-        (
-            "release_published",
-            treat::ErrorCode::new("release-published"),
-        ),
-        ("tag_exists", treat::ErrorCode::new("tag-exists")),
-    ];
-    let code = CODES
-        .iter()
-        .find(|(code, _)| *code == err.code)
-        .map(|(_, code)| *code);
-    let error = reads::rpc_error(err);
-    match code {
-        Some(code) => error.with_code(code),
-        None => error,
-    }
-}
-
 /// The releases of the project at `path`: the published ones newest first, and the drafts for a
 /// maintainer.
 #[treat::rpc]
@@ -1116,10 +1058,8 @@ pub async fn project_releases(
     state: &AppState,
     signed_in: Extract<SignedIn>,
     path: String,
-) -> treat::Result<ReleaseList> {
-    async { list(state, signed_in.0.0.user(), &project_path(&path)?).await }
-        .await
-        .map_err(rpc_error)
+) -> ApiResult<ReleaseList> {
+    list(state, signed_in.0.0.user(), &project_path(&path)?).await
 }
 
 /// The newest published release of the project at `path`, if it has one.
@@ -1128,27 +1068,22 @@ pub async fn latest_release(
     state: &AppState,
     signed_in: Extract<SignedIn>,
     path: String,
-) -> treat::Result<Option<ReleaseView>> {
-    async {
-        let path = project_path(&path)?;
-        let row = project_row(state, &path).await?;
-        let newest = release::Entity::find()
-            .filter(release::Column::ProjectId.eq(row.id.clone()))
-            .filter(release::Column::State.eq(ReleaseState::Published))
-            .order_by_desc(release::Column::PublishedAt)
-            .order_by_desc(release::Column::Id)
-            .one(&state.db)
+) -> ApiResult<Option<ReleaseView>> {
+    let path = project_path(&path)?;
+    let row = project_row(state, &path).await?;
+    let newest = release::Entity::find()
+        .filter(release::Column::ProjectId.eq(row.id.clone()))
+        .filter(release::Column::State.eq(ReleaseState::Published))
+        .order_by_desc(release::Column::PublishedAt)
+        .order_by_desc(release::Column::Id)
+        .one(&state.db)
+        .await?;
+    match newest {
+        Some(newest) => view(state, signed_in.0.0.user(), &path, &row, newest)
             .await
-            .map_err(db_err)?;
-        match newest {
-            Some(newest) => view(state, signed_in.0.0.user(), &path, &row, newest)
-                .await
-                .map(Some),
-            None => Ok(None),
-        }
+            .map(Some),
+        None => Ok(None),
     }
-    .await
-    .map_err(rpc_error)
 }
 
 /// The release `tag` of the project at `path`, or `None` when it has none (or it is a draft and
@@ -1159,16 +1094,12 @@ pub async fn project_release(
     signed_in: Extract<SignedIn>,
     path: String,
     tag: String,
-) -> treat::Result<Option<ReleaseView>> {
-    async {
-        match detail(state, signed_in.0.0.user(), &project_path(&path)?, &tag).await {
-            Ok(view) => Ok(Some(view)),
-            Err(err) if err.code == "release_not_found" => Ok(None),
-            Err(err) => Err(err),
-        }
+) -> ApiResult<Option<ReleaseView>> {
+    match detail(state, signed_in.0.0.user(), &project_path(&path)?, &tag).await {
+        Ok(view) => Ok(Some(view)),
+        Err(err) if err.code == "release_not_found" => Ok(None),
+        Err(err) => Err(err),
     }
-    .await
-    .map_err(rpc_error)
 }
 
 /// The packages a trunk build of `revision`'s commit recorded, ready to pin: the choices a
@@ -1179,42 +1110,35 @@ pub async fn release_builds(
     signed_in: Extract<SignedIn>,
     path: String,
     revision: String,
-) -> treat::Result<Vec<ReleaseBuild>> {
-    async {
-        let path = project_path(&path)?;
-        let row = project_row(state, &path).await?;
-        if !can_maintain(&state.db, &row.id, signed_in.0.0.user())
-            .await
-            .map_err(db_err)?
-        {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                format!("only maintainers of {path} write its releases"),
-            ));
-        }
-        let project = state.registry.get(&path).await?;
-        let snapshot = state.registry.snapshot(&path, None).await?;
-        let Ok(commit) = snapshot.resolve(&revision).await else {
-            return Ok(Vec::new());
-        };
-        let builds = project
-            .storage
-            .read_builds(project.id, &commit.hex())
-            .await?;
-        Ok(builds
-            .into_iter()
-            .map(|build| ReleaseBuild {
-                attr: build.attr,
-                system: build.system,
-                ready: true,
-                size: Some(build.nar_size),
-                sha256: Some(build.nar_hash),
-            })
-            .collect())
+) -> ApiResult<Vec<ReleaseBuild>> {
+    let path = project_path(&path)?;
+    let row = project_row(state, &path).await?;
+    if !can_maintain(&state.db, &row.id, signed_in.0.0.user()).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!("only maintainers of {path} write its releases"),
+        ));
     }
-    .await
-    .map_err(rpc_error)
+    let project = state.registry.get(&path).await?;
+    let snapshot = state.registry.snapshot(&path, None).await?;
+    let Ok(commit) = snapshot.resolve(&revision).await else {
+        return Ok(Vec::new());
+    };
+    let builds = project
+        .storage
+        .read_builds(project.id, &commit.hex())
+        .await?;
+    Ok(builds
+        .into_iter()
+        .map(|build| ReleaseBuild {
+            attr: build.attr,
+            system: build.system,
+            ready: true,
+            size: Some(build.nar_size),
+            sha256: Some(build.nar_hash),
+        })
+        .collect())
 }
 
 /// Saves a release of the project at `path`: the draft `draft` (its tag) or a new one, as a draft
@@ -1231,37 +1155,33 @@ pub async fn save_release(
     notes: String,
     packages: Vec<ReleasePackage>,
     publish: bool,
-) -> treat::Result<ReleaseView> {
+) -> ApiResult<ReleaseView> {
     let caller = signed_in.0.0.user();
-    async {
-        let path = project_path(&path)?;
-        match draft {
-            Some(draft) => {
-                let patch = ReleasePatch {
-                    tag: Some(tag),
-                    revision: Some(revision),
-                    title: Some(title),
-                    notes: Some(notes),
-                    packages: Some(packages),
-                    publish,
-                };
-                update(state, caller, &path, &draft, patch).await
-            }
-            None => {
-                let body = ReleaseBody {
-                    tag,
-                    revision,
-                    title,
-                    notes,
-                    packages,
-                    publish,
-                };
-                create(state, caller, &path, body).await
-            }
+    let path = project_path(&path)?;
+    match draft {
+        Some(draft) => {
+            let patch = ReleasePatch {
+                tag: Some(tag),
+                revision: Some(revision),
+                title: Some(title),
+                notes: Some(notes),
+                packages: Some(packages),
+                publish,
+            };
+            update(state, caller, &path, &draft, patch).await
+        }
+        None => {
+            let body = ReleaseBody {
+                tag,
+                revision,
+                title,
+                notes,
+                packages,
+                publish,
+            };
+            create(state, caller, &path, body).await
         }
     }
-    .await
-    .map_err(rpc_error)
 }
 
 /// Deletes the draft release `tag` of the project at `path`.
@@ -1271,9 +1191,7 @@ pub async fn delete_release_draft(
     signed_in: Extract<SignedIn>,
     path: String,
     tag: String,
-) -> treat::Result<bool> {
-    async { delete(state, signed_in.0.0.user(), &project_path(&path)?, &tag).await }
-        .await
-        .map(|()| true)
-        .map_err(rpc_error)
+) -> ApiResult<bool> {
+    delete(state, signed_in.0.0.user(), &project_path(&path)?, &tag).await?;
+    Ok(true)
 }

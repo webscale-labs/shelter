@@ -44,7 +44,6 @@ use crate::server::project::Project;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::jj_repo;
 use crate::server::repo::job;
-use crate::server::repo::job::JobError;
 use crate::server::repo::snapshot::ResolveError;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
@@ -1092,7 +1091,7 @@ async fn timed_out_and_abandoned_jobs_stop_and_free_their_permits() {
         job::run(&project, Some(Duration::from_millis(50)), move || {
             let _stopped = SetOnDrop(flag);
             loop {
-                job::check().map_err(|_| ApiError::from(JobError::TimedOut))?;
+                job::check()?;
                 std::thread::sleep(Duration::from_millis(1));
             }
         })
@@ -1110,7 +1109,7 @@ async fn timed_out_and_abandoned_jobs_stop_and_free_their_permits() {
             let _stopped = SetOnDrop(flag);
             count.fetch_add(1, Ordering::SeqCst);
             loop {
-                job::check().map_err(|_| ApiError::from(JobError::TimedOut))?;
+                job::check()?;
                 std::thread::sleep(Duration::from_millis(1));
             }
         })

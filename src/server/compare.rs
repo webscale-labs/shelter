@@ -22,9 +22,10 @@ use crate::server::auth::SignedIn;
 use crate::server::entities::{issue, proposal, proposal_issue, proposal_merge_group, work_item};
 use crate::server::enums::{IssueState, ProposalGroupState};
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::proposals::rows::{db_err, project_id};
+use crate::server::num::saturating_i64;
+use crate::server::proposals::rows::project_id;
 use crate::server::proposals::service::usernames;
-use crate::server::reads::{CommitSummary, project_path, rpc_error};
+use crate::server::reads::{CommitSummary, project_path};
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
 use crate::server::signing::KeyRing;
@@ -106,10 +107,6 @@ pub struct CompareChange {
     pub deletions: Option<i64>,
 }
 
-fn int(n: usize) -> i64 {
-    i64::try_from(n).unwrap_or(i64::MAX)
-}
-
 /// A merged group whose head is listed.
 struct Landed {
     head: CommitId,
@@ -179,8 +176,8 @@ pub async fn changes(
         };
         sections[at].changes.push(CompareChange {
             commit: CommitSummary::from(info),
-            additions: counts.map(|counts| int(counts.additions)),
-            deletions: counts.map(|counts| int(counts.deletions)),
+            additions: counts.map(|counts| saturating_i64(counts.additions)),
+            deletions: counts.map(|counts| saturating_i64(counts.deletions)),
         });
     }
 
@@ -207,20 +204,20 @@ pub async fn changes(
 
     let compare = &stats.compare;
     Ok(CompareChanges {
-        op_seq: i64::try_from(snapshot.op_seq()).unwrap_or(i64::MAX),
+        op_seq: saturating_i64(snapshot.op_seq()),
         from: CommitSummary::from(&from_info),
         to: CommitSummary::from(&to_info),
         from_signer,
         to_signer,
         revset,
         sections,
-        change_count: int(commits.len()),
+        change_count: saturating_i64(commits.len()),
         more: page.more,
-        files_changed: int(compare.changed),
-        additions: int(compare.additions),
-        deletions: int(compare.deletions),
+        files_changed: saturating_i64(compare.changed),
+        additions: saturating_i64(compare.additions),
+        deletions: saturating_i64(compare.deletions),
         stats_truncated: compare.truncated,
-        proposals_merged: int(proposal_ids.len()),
+        proposals_merged: saturating_i64(proposal_ids.len()),
         issues_closed,
         contributors,
     })
@@ -257,7 +254,7 @@ pub(crate) async fn signers(
             })
         })
         .await??;
-    let keys = KeyRing::load(&state.db).await.map_err(db_err)?;
+    let keys = KeyRing::load(&state.db).await?;
     Ok(commits
         .iter()
         .map(|info| {
@@ -283,8 +280,7 @@ async fn landed(
             .filter(proposal_merge_group::Column::State.eq(ProposalGroupState::Merged))
             .filter(proposal_merge_group::Column::MergedHeadCommitId.is_in(heads))
             .all(&state.db)
-            .await
-            .map_err(db_err)?
+            .await?
             .into_iter()
             .filter_map(|(group, proposal)| Some((group, proposal?)))
             .collect();
@@ -299,8 +295,7 @@ async fn landed(
         .filter(work_item::Column::Id.is_in(items))
         .filter(work_item::Column::ProjectId.eq(project_id(snapshot.project())))
         .all(&state.db)
-        .await
-        .map_err(db_err)?
+        .await?
         .into_iter()
         .map(|item| (item.id, item.scoped_id))
         .collect();
@@ -367,8 +362,7 @@ async fn closed_issues(state: &AppState, proposals: &HashSet<ProposalId>) -> Api
     let issues: HashSet<_> = proposal_issue::Entity::find()
         .filter(proposal_issue::Column::ProposalId.is_in(proposals.iter().cloned()))
         .all(&state.db)
-        .await
-        .map_err(db_err)?
+        .await?
         .into_iter()
         .map(|link| link.issue_id)
         .collect();
@@ -379,9 +373,8 @@ async fn closed_issues(state: &AppState, proposals: &HashSet<ProposalId>) -> Api
         .filter(issue::Column::Id.is_in(issues))
         .filter(issue::Column::State.eq(IssueState::Closed))
         .count(&state.db)
-        .await
-        .map_err(db_err)?;
-    Ok(i64::try_from(closed).unwrap_or(i64::MAX))
+        .await?;
+    Ok(saturating_i64(closed))
 }
 
 /// The changes from `from` to `to` in the project at `path`: the commits of
@@ -394,8 +387,6 @@ pub async fn compare_changes(
     path: String,
     from: String,
     to: String,
-) -> treat::Result<CompareChanges> {
-    async { changes(state, &project_path(&path)?, &from, &to).await }
-        .await
-        .map_err(rpc_error)
+) -> ApiResult<CompareChanges> {
+    changes(state, &project_path(&path)?, &from, &to).await
 }

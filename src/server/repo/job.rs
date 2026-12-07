@@ -327,8 +327,7 @@ pub async fn prefetch_signatures(project: &Project, ids: &[Bytes]) -> ApiResult<
             .collect()
     });
     for batch in missing.chunks(SIGNATURE_BATCH) {
-        job.check()
-            .map_err(|_| ApiError::from(JobError::TimedOut))?;
+        job.check()?;
         let objects: Vec<_> = batch
             .iter()
             .map(|id| (ObjectKind::Commit, id.clone()))

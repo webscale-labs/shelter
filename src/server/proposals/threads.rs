@@ -60,12 +60,11 @@ use sea_orm::{
     EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use serde::Deserialize;
-use treat::ErrorCode;
 use treat::axum::http::StatusCode;
 use treat::extract::Extract;
 
 use super::rows;
-use super::rows::{Row, db_err};
+use super::rows::Row;
 use super::stack;
 use super::stack::Stack;
 use crate::AppState;
@@ -312,15 +311,13 @@ async fn context(state: &AppState, path: &ProjectPath, number: i32) -> ApiResult
     let project = project::Entity::find()
         .filter(project::Column::Path.eq(path.as_str()))
         .one(&state.db)
-        .await
-        .map_err(db_err)?
+        .await?
         .ok_or_else(|| {
             ApiError::not_found("project_not_found", format!("project {path} not found"))
         })?;
     let snapshot = state.registry.snapshot(path, None).await?;
     let row = rows::by_number(&state.db, &project.id, number)
-        .await
-        .map_err(db_err)?
+        .await?
         .ok_or_else(|| {
             ApiError::not_found(
                 "proposal_not_found",
@@ -370,12 +367,11 @@ fn stored_commit(hex: &str) -> ApiResult<CommitId> {
 
 /// The revisions of a proposal, oldest first.
 async fn revisions(state: &AppState, row: &Row) -> ApiResult<Vec<proposal_revision::Model>> {
-    proposal_revision::Entity::find()
+    Ok(proposal_revision::Entity::find()
         .filter(proposal_revision::Column::ProposalId.eq(row.proposal.id.clone()))
         .order_by_asc(proposal_revision::Column::Version)
         .all(&state.db)
-        .await
-        .map_err(db_err)
+        .await?)
 }
 
 /// Fails once the threads or the diff comment bytes of `proposal_id` are over their bounds
@@ -388,8 +384,7 @@ async fn check_room<C: ConnectionTrait>(db: &C, proposal_id: &ProposalId) -> Api
         .filter(proposal_diff_thread::Column::ProposalId.eq(proposal_id.clone()))
         .into_tuple()
         .all(db)
-        .await
-        .map_err(db_err)?;
+        .await?;
     if threads.len() as u64 > MAX_THREADS {
         return Err(ApiError::conflict(
             "thread_limit",
@@ -402,8 +397,7 @@ async fn check_room<C: ConnectionTrait>(db: &C, proposal_id: &ProposalId) -> Api
         .filter(proposal_diff_comment::Column::ThreadId.is_in(threads))
         .into_tuple()
         .one(db)
-        .await
-        .map_err(db_err)?;
+        .await?;
     if bytes.unwrap_or(0) > MAX_COMMENT_BYTES {
         return Err(ApiError::conflict(
             "comment_limit",
@@ -423,8 +417,7 @@ async fn lock_thread<C: ConnectionTrait>(db: &C, id: &ProposalDiffThreadId) -> A
         )
         .filter(proposal_diff_thread::Column::Id.eq(id.clone()))
         .exec(db)
-        .await
-        .map_err(db_err)?
+        .await?
         .rows_affected;
     Ok(locked > 0)
 }
@@ -463,8 +456,7 @@ async fn load(
         .order_by_asc(proposal_diff_thread::Column::CreatedAt)
         .order_by_asc(proposal_diff_thread::Column::Id)
         .all(&state.db)
-        .await
-        .map_err(db_err)?;
+        .await?;
     if threads.is_empty() {
         return Ok(Vec::new());
     }
@@ -479,8 +471,7 @@ async fn load(
         .order_by_asc(proposal_diff_comment::Column::Id)
         .into_tuple()
         .all(&state.db)
-        .await
-        .map_err(db_err)?;
+        .await?;
     for (thread, author) in authors {
         starters.entry(thread).or_insert(author);
     }
@@ -496,8 +487,7 @@ async fn load(
         .order_by_asc(proposal_diff_comment::Column::CreatedAt)
         .order_by_asc(proposal_diff_comment::Column::Id)
         .all(&state.db)
-        .await
-        .map_err(db_err)?
+        .await?
     {
         comments
             .entry(comment.thread_id.clone())
@@ -612,8 +602,7 @@ impl<'a> Positioner<'a> {
         revisions: Vec<proposal_revision::Model>,
     ) -> ApiResult<Self> {
         let merged = rows::groups(&state.db, &row.proposal.id)
-            .await
-            .map_err(db_err)?
+            .await?
             .into_iter()
             .filter(|group| group.state == ProposalGroupState::Merged)
             .collect();
@@ -1268,7 +1257,7 @@ pub async fn create(
 
     let now = Utc::now();
     let thread_id = ProposalDiffThreadId::new();
-    let txn = state.db.begin().await.map_err(db_err)?;
+    let txn = state.db.begin().await?;
     proposal_diff_thread::ActiveModel {
         id: Set(thread_id.clone()),
         proposal_id: Set(ctx.row.proposal.id.clone()),
@@ -1283,14 +1272,12 @@ pub async fn create(
         created_at: Set(now),
     }
     .insert(&txn)
-    .await
-    .map_err(db_err)?;
+    .await?;
     new_comment(&thread_id, caller, text_body, input.pending, now)
         .insert(&txn)
-        .await
-        .map_err(db_err)?;
+        .await?;
     check_room(&txn, &ctx.row.proposal.id).await?;
-    txn.commit().await.map_err(db_err)?;
+    txn.commit().await?;
     tracing::info!(
         user = %caller.id,
         project = %ctx.project.id,
@@ -1332,7 +1319,7 @@ pub async fn reply(
     let text_body = body(&input.body)?;
     let ctx = context(state, path, number).await?;
     let loaded = find_thread(state, &ctx.row, thread_id, caller).await?;
-    let txn = state.db.begin().await.map_err(db_err)?;
+    let txn = state.db.begin().await?;
     if !lock_thread(&txn, &loaded.thread.id).await? {
         return Err(thread_not_found(thread_id));
     }
@@ -1344,10 +1331,9 @@ pub async fn reply(
         Utc::now(),
     )
     .insert(&txn)
-    .await
-    .map_err(db_err)?;
+    .await?;
     check_room(&txn, &ctx.row.proposal.id).await?;
-    txn.commit().await.map_err(db_err)?;
+    txn.commit().await?;
     let names = HashMap::from([(caller.id.clone(), caller.username.clone())]);
     Ok(comment_view(&comment, &names))
 }
@@ -1389,13 +1375,13 @@ pub async fn edit_comment(
     let mut active: proposal_diff_comment::ActiveModel = comment.into();
     active.body = Set(text_body);
     active.updated_at = Set(Utc::now());
-    let txn = state.db.begin().await.map_err(db_err)?;
+    let txn = state.db.begin().await?;
     let comment = active.update(&txn).await.map_err(|err| match err {
         DbErr::RecordNotUpdated => comment_not_found(comment_id),
-        err => db_err(err),
+        err => err.into(),
     })?;
     check_room(&txn, &ctx.row.proposal.id).await?;
-    txn.commit().await.map_err(db_err)?;
+    txn.commit().await?;
     let names = HashMap::from([(caller.id.clone(), caller.username.clone())]);
     Ok(comment_view(&comment, &names))
 }
@@ -1413,7 +1399,7 @@ pub async fn delete_comment(
     let ctx = context(state, path, number).await?;
     let (loaded, comment) = own_comment(state, &ctx, thread_id, comment_id, caller).await?;
     let thread = &loaded.thread.id;
-    let txn = state.db.begin().await.map_err(db_err)?;
+    let txn = state.db.begin().await?;
     if !lock_thread(&txn, thread).await? {
         return Err(thread_not_found(thread_id));
     }
@@ -1422,8 +1408,7 @@ pub async fn delete_comment(
         .filter(proposal_diff_comment::Column::ThreadId.eq(thread.clone()))
         .filter(proposal_diff_comment::Column::AuthorId.eq(caller.id.clone()))
         .exec(&txn)
-        .await
-        .map_err(db_err)?
+        .await?
         .rows_affected;
     if deleted == 0 {
         return Err(comment_not_found(comment_id));
@@ -1431,16 +1416,14 @@ pub async fn delete_comment(
     let left = proposal_diff_comment::Entity::find()
         .filter(proposal_diff_comment::Column::ThreadId.eq(thread.clone()))
         .count(&txn)
-        .await
-        .map_err(db_err)?;
+        .await?;
     let thread_deleted = left == 0;
     if thread_deleted {
         proposal_diff_thread::Entity::delete_by_id(thread.clone())
             .exec(&txn)
-            .await
-            .map_err(db_err)?;
+            .await?;
     }
-    txn.commit().await.map_err(db_err)?;
+    txn.commit().await?;
     Ok(DeletedComment { thread_deleted })
 }
 
@@ -1457,9 +1440,7 @@ pub async fn set_resolved(
     let loaded = find_thread(state, &ctx.row, thread_id, caller).await?;
     let allowed = ctx.row.proposal.author_id == caller.id
         || loaded.starter.as_ref() == Some(&caller.id)
-        || can_maintain(&state.db, &ctx.project.id, caller)
-            .await
-            .map_err(db_err)?;
+        || can_maintain(&state.db, &ctx.project.id, caller).await?;
     if !allowed {
         return Err(not_allowed(
             "only the proposal's author, the thread's starter, or a maintainer may resolve a thread",
@@ -1471,40 +1452,12 @@ pub async fn set_resolved(
         active.resolved_by_id = Set(resolved.then(|| caller.id.clone()));
         active.update(&state.db).await.map_err(|err| match err {
             DbErr::RecordNotUpdated => thread_not_found(thread_id),
-            err => db_err(err),
+            err => err.into(),
         })?;
     }
     let revisions = revisions(state, &ctx.row).await?;
     let mut positioner = Positioner::new(state, &ctx.snapshot, &ctx.row, revisions).await?;
     latest_view(state, &mut positioner, &ctx.row, &loaded.thread.id, caller).await
-}
-
-/// The Treat error codes of the API error codes that thread calls return beside the reads'.
-const RPC_CODES: [(&str, ErrorCode); 12] = [
-    ("bad_body", ErrorCode::new("bad-body")),
-    ("bad_change_id", ErrorCode::new("bad-change-id")),
-    ("bad_line", ErrorCode::new("bad-line")),
-    ("comment_limit", ErrorCode::new("comment-limit")),
-    ("comment_not_found", ErrorCode::new("comment-not-found")),
-    ("file_too_large", ErrorCode::new("file-too-large")),
-    ("not_allowed", ErrorCode::new("not-allowed")),
-    ("proposal_not_found", ErrorCode::new("proposal-not-found")),
-    ("revision_not_found", ErrorCode::new("revision-not-found")),
-    ("thread_limit", ErrorCode::new("thread-limit")),
-    ("thread_not_found", ErrorCode::new("thread-not-found")),
-    ("unknown_commit", ErrorCode::new("unknown-commit")),
-];
-
-fn rpc_error(err: ApiError) -> treat::Error {
-    let code = RPC_CODES
-        .iter()
-        .find(|(code, _)| *code == err.code)
-        .map(|(_, code)| *code);
-    let error = reads::rpc_error(err);
-    match code {
-        Some(code) => error.with_code(code),
-        None => error,
-    }
 }
 
 fn number(number: i64) -> ApiResult<i32> {
@@ -1523,20 +1476,16 @@ pub async fn proposal_threads(
     path: String,
     number: i64,
     revision: Option<i64>,
-) -> treat::Result<DiffThreads> {
-    async {
-        let path = reads::project_path(&path)?;
-        list(
-            state,
-            signed_in.0.0.user(),
-            &path,
-            self::number(number)?,
-            revision,
-        )
-        .await
-    }
+) -> ApiResult<DiffThreads> {
+    let path = reads::project_path(&path)?;
+    list(
+        state,
+        signed_in.0.0.user(),
+        &path,
+        self::number(number)?,
+        revision,
+    )
     .await
-    .map_err(rpc_error)
 }
 
 /// Positions visible threads on the old and new sides of a displayed combined diff.
@@ -1548,26 +1497,22 @@ pub async fn proposal_range_threads(
     number: i64,
     from: String,
     to: String,
-) -> treat::Result<RangeThreads> {
-    async {
-        let path = reads::project_path(&path)?;
-        let commit = |hex: &str| {
-            CommitId::try_from_hex(hex)
-                .ok_or_else(|| ApiError::bad_request("bad_commit_id", "invalid diff bound"))
-        };
-        let (from, to) = (commit(&from)?, commit(&to)?);
-        list_positioned(
-            state,
-            signed_in.0.0.user(),
-            &path,
-            self::number(number)?,
-            None,
-            Some((&from, &to)),
-        )
-        .await
-    }
+) -> ApiResult<RangeThreads> {
+    let path = reads::project_path(&path)?;
+    let commit = |hex: &str| {
+        CommitId::try_from_hex(hex)
+            .ok_or_else(|| ApiError::bad_request("bad_commit_id", "invalid diff bound"))
+    };
+    let (from, to) = (commit(&from)?, commit(&to)?);
+    list_positioned(
+        state,
+        signed_in.0.0.user(),
+        &path,
+        self::number(number)?,
+        None,
+        Some((&from, &to)),
+    )
     .await
-    .map_err(rpc_error)
 }
 
 /// Opens a diff thread on `line` of `side` of `file_path` in the diff of `commit_id`.
@@ -1584,29 +1529,25 @@ pub async fn create_proposal_thread(
     line: i64,
     body: String,
     pending: bool,
-) -> treat::Result<DiffThread> {
-    async {
-        let path = reads::project_path(&path)?;
-        let input = NewThread {
-            change_id,
-            commit_id,
-            file_path,
-            side,
-            line,
-            body,
-            pending,
-        };
-        create(
-            state,
-            signed_in.0.0.user(),
-            &path,
-            self::number(number)?,
-            input,
-        )
-        .await
-    }
+) -> ApiResult<DiffThread> {
+    let path = reads::project_path(&path)?;
+    let input = NewThread {
+        change_id,
+        commit_id,
+        file_path,
+        side,
+        line,
+        body,
+        pending,
+    };
+    create(
+        state,
+        signed_in.0.0.user(),
+        &path,
+        self::number(number)?,
+        input,
+    )
     .await
-    .map_err(rpc_error)
 }
 
 /// Replies to diff thread `thread_id`.
@@ -1619,23 +1560,19 @@ pub async fn reply_proposal_thread(
     thread_id: String,
     body: String,
     pending: bool,
-) -> treat::Result<DiffComment> {
-    async {
-        let path = reads::project_path(&path)?;
-        let input = NewComment { body, pending };
-        let number = self::number(number)?;
-        reply(
-            state,
-            signed_in.0.0.user(),
-            &path,
-            number,
-            &thread_id,
-            input,
-        )
-        .await
-    }
+) -> ApiResult<DiffComment> {
+    let path = reads::project_path(&path)?;
+    let input = NewComment { body, pending };
+    let number = self::number(number)?;
+    reply(
+        state,
+        signed_in.0.0.user(),
+        &path,
+        number,
+        &thread_id,
+        input,
+    )
     .await
-    .map_err(rpc_error)
 }
 
 /// Edits the caller's comment `comment_id` of diff thread `thread_id`.
@@ -1648,16 +1585,12 @@ pub async fn edit_proposal_thread_comment(
     thread_id: String,
     comment_id: String,
     body: String,
-) -> treat::Result<DiffComment> {
-    async {
-        let path = reads::project_path(&path)?;
-        let number = self::number(number)?;
-        let user = signed_in.0.0.user();
-        let input = CommentEdit { body };
-        edit_comment(state, user, &path, number, &thread_id, &comment_id, input).await
-    }
-    .await
-    .map_err(rpc_error)
+) -> ApiResult<DiffComment> {
+    let path = reads::project_path(&path)?;
+    let number = self::number(number)?;
+    let user = signed_in.0.0.user();
+    let input = CommentEdit { body };
+    edit_comment(state, user, &path, number, &thread_id, &comment_id, input).await
 }
 
 /// Deletes the caller's comment `comment_id` of diff thread `thread_id`.
@@ -1669,15 +1602,11 @@ pub async fn delete_proposal_thread_comment(
     number: i64,
     thread_id: String,
     comment_id: String,
-) -> treat::Result<DeletedComment> {
-    async {
-        let path = reads::project_path(&path)?;
-        let number = self::number(number)?;
-        let user = signed_in.0.0.user();
-        delete_comment(state, user, &path, number, &thread_id, &comment_id).await
-    }
-    .await
-    .map_err(rpc_error)
+) -> ApiResult<DeletedComment> {
+    let path = reads::project_path(&path)?;
+    let number = self::number(number)?;
+    let user = signed_in.0.0.user();
+    delete_comment(state, user, &path, number, &thread_id, &comment_id).await
 }
 
 /// Resolves or unresolves diff thread `thread_id`.
@@ -1689,20 +1618,16 @@ pub async fn resolve_proposal_thread(
     number: i64,
     thread_id: String,
     resolved: bool,
-) -> treat::Result<DiffThread> {
-    async {
-        let path = reads::project_path(&path)?;
-        let number = self::number(number)?;
-        set_resolved(
-            state,
-            signed_in.0.0.user(),
-            &path,
-            number,
-            &thread_id,
-            resolved,
-        )
-        .await
-    }
+) -> ApiResult<DiffThread> {
+    let path = reads::project_path(&path)?;
+    let number = self::number(number)?;
+    set_resolved(
+        state,
+        signed_in.0.0.user(),
+        &path,
+        number,
+        &thread_id,
+        resolved,
+    )
     .await
-    .map_err(rpc_error)
 }

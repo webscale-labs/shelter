@@ -53,7 +53,6 @@ use crate::server::repo::conflicts::ConflictFileData;
 use crate::server::repo::conflicts::conflict_data;
 use crate::server::repo::files::file_terms_size;
 use crate::server::repo::files::is_binary;
-use crate::server::repo::files::stop_if_cancelled;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::repo::snapshot::Snapshot;
@@ -297,7 +296,7 @@ async fn diff_trees(
     };
     let mut conflict_lines = limits.max_conflict_lines;
     while let Some(entry) = stream.next().await {
-        stop_if_cancelled()?;
+        job::check()?;
         if limits.out_of_time() {
             diff.truncated = true;
             return Ok(diff);
@@ -505,7 +504,7 @@ fn patch(diff: &mut FileDiff, before: &Side, after: &Side, limits: &DiffLimits) 
         .patches
         .then(|| git_header(&diff.path, before.mode, after.mode));
     for hunk in &hunks {
-        stop_if_cancelled()?;
+        job::check()?;
         if limits.out_of_time() {
             return Ok(false);
         }

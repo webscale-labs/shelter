@@ -52,6 +52,7 @@ use uuid::Uuid;
 
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::num::saturating_i64;
 use crate::server::pack_file::PackFile;
 
 /// The referrer of the pack files of a project.
@@ -700,7 +701,7 @@ impl Storage {
         )
         .bind(prefix)
         .bind(sort_key(after))
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(saturating_i64(limit))
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()

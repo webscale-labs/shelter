@@ -549,7 +549,7 @@ impl Mirror {
         let store = tx.base_repo().store().clone();
         let job = job::current();
         for batch in pending.chunks(INDEX_BATCH) {
-            job::check().map_err(|_| ApiError::from(job::JobError::TimedOut))?;
+            job::check()?;
             job::prefetch_signatures(&self.project, batch).await?;
             let mut commits = Vec::with_capacity(batch.len());
             for id in batch {

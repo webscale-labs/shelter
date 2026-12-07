@@ -57,7 +57,7 @@ use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::jj_repo::error_chain;
 use crate::server::repo::jj_repo::jj_err;
 use crate::server::repo::job;
-use crate::server::repo::job::JobError;
+use crate::server::repo::job::{Cancelled, JobError};
 use crate::server::storage::ProjectPath;
 
 /// Revset aliases, extensions and the ID prefix index of one jj repository.
@@ -189,6 +189,12 @@ impl From<JobError> for ResolveError {
             JobError::TimedOut => Self::Timeout,
             err @ JobError::Failed(_) => Self::Internal(err.into()),
         }
+    }
+}
+
+impl From<Cancelled> for ResolveError {
+    fn from(_: Cancelled) -> Self {
+        Self::Timeout
     }
 }
 
@@ -354,7 +360,7 @@ impl Snapshot {
                 let mut stream = revset.stream();
                 let mut found = None;
                 while let Some(id) = stream.next().await {
-                    job::check().map_err(|_| ResolveError::Timeout)?;
+                    job::check()?;
                     if found.replace(id?).is_some() {
                         return Err(ResolveError::TooMany(rev));
                     }
@@ -432,7 +438,7 @@ impl Snapshot {
                     let Some(id) = stream.next().await else {
                         break true;
                     };
-                    job::check().map_err(|_| ResolveError::Timeout)?;
+                    job::check()?;
                     let id = id?;
                     seen += 1;
                     if seen <= offset {
@@ -477,7 +483,7 @@ impl Snapshot {
                 let mut stream = evaluated.stream();
                 let mut count = 0;
                 while let Some(id) = stream.next().await {
-                    job::check().map_err(|_| ResolveError::Timeout)?;
+                    job::check()?;
                     id?;
                     if count == max {
                         return Ok((max, true));

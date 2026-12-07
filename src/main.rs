@@ -232,36 +232,17 @@ fn load_or_create_auth_key(data_dir: &Path, explicit: Option<&str>) -> anyhow::R
         return Ok(bytes);
     }
 
-    let key_path = data_dir.join("auth.key");
-    if key_path.exists() {
-        let raw = std::fs::read_to_string(&key_path)
-            .with_context(|| format!("failed to read {}", key_path.display()))?;
-        let bytes = hex::decode(raw.trim())
-            .with_context(|| format!("invalid hex in {}", key_path.display()))?;
-        anyhow::ensure!(
-            bytes.len() == 32,
-            "{} must contain 32 bytes (64 hex chars)",
-            key_path.display()
-        );
-        return Ok(bytes);
-    }
-
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|err| anyhow::anyhow!("random key failed: {err}"))?;
     std::fs::create_dir_all(data_dir)
         .with_context(|| format!("failed to create {}", data_dir.display()))?;
-    std::fs::write(&key_path, format!("{}\n", hex::encode(bytes)))
-        .with_context(|| format!("failed to write {}", key_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    let key_path = data_dir.join("auth.key");
+    let file = server::key_file::load_or_create(&key_path)?;
+    if file.created {
+        tracing::warn!(
+            path = %key_path.display(),
+            "SHELTER_AUTH_KEY not set; generated persistent auth key on disk"
+        );
     }
-    tracing::warn!(
-        path = %key_path.display(),
-        "SHELTER_AUTH_KEY not set; generated persistent auth key on disk"
-    );
-    Ok(bytes.to_vec())
+    Ok(file.key.to_vec())
 }
 
 #[tokio::main]

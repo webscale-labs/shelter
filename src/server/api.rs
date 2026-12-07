@@ -469,9 +469,7 @@ async fn check_maintainer(
 ) -> ApiResult<Arc<Project>> {
     let project = state.registry.get(key).await?;
     let project_id = proposals::rows::project_id(&project);
-    let maintains = projects::can_maintain(&state.db, &project_id, caller)
-        .await
-        .map_err(proposals::rows::db_err)?;
+    let maintains = projects::can_maintain(&state.db, &project_id, caller).await?;
     if maintains {
         Ok(project)
     } else {
@@ -511,8 +509,7 @@ pub async fn project_patch(
         } else {
             let admin =
                 projects::project_admin(&state.db, &proposals::rows::project_id(&project), caller)
-                    .await
-                    .map_err(proposals::rows::db_err)?;
+                    .await?;
             if !admin {
                 return Err(forbidden(format!(
                     "only project admins can change the default bookmark of {key}"
@@ -678,9 +675,7 @@ async fn push(
         user = %caller.id,
     );
     let project_id = proposals::rows::project_id(&project);
-    let context = proposals::access::push_context(&state.db, &project_id, caller)
-        .await
-        .map_err(proposals::rows::db_err)?;
+    let context = proposals::access::push_context(&state.db, &project_id, caller).await?;
     let response = push::push(&project, request, &context)
         .instrument(span)
         .await?;

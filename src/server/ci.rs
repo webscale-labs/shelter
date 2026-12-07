@@ -23,7 +23,7 @@ use treat::form::{ActionResult, ValidatedForm};
 use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::projects::read_project_header;
-use crate::server::reads::{project_path, rpc_error};
+use crate::server::reads::project_path;
 use crate::server::storage::ProjectPath;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -423,7 +423,7 @@ pub async fn run_proposal_check(
         .clone()
         .ok_or_else(|| treat::Error::public("Sandbox CI is not enabled"))?;
     let form = form.into_inner();
-    let path = project_path(&form.path).map_err(rpc_error)?;
+    let path = project_path(&form.path)?;
     let user = viewer.0.0.user();
     let can_maintain = read_project_header(&state.db, user, &form.path)
         .await
@@ -440,9 +440,7 @@ pub async fn run_proposal_check(
         .ok()
         .filter(|number| *number > 0)
         .ok_or_else(|| treat::Error::public("Invalid proposal number"))?;
-    let detail = crate::server::proposals::service::detail(state, user, &path, number)
-        .await
-        .map_err(rpc_error)?;
+    let detail = crate::server::proposals::service::detail(state, user, &path, number).await?;
     let is_current = detail.groups.iter().any(|group| {
         group.id == form.group
             && group.gates.is_some()

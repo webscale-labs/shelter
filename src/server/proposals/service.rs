@@ -56,7 +56,7 @@ use super::dto::{
 use super::indexer;
 use super::merge;
 use super::rows;
-use super::rows::{Row, db_err};
+use super::rows::Row;
 use super::stack;
 use super::stack::{
     ChecksGate, ChecksStatus, CutProblem, GroupStatus, MAX_STACK_COMMITS, MergeGates,
@@ -73,6 +73,7 @@ use crate::server::enums::{
     WorkItemKind,
 };
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::num::saturating_i64;
 use crate::server::project::Project;
 use crate::server::projects;
 use crate::server::projects::can_maintain;
@@ -178,8 +179,7 @@ pub(super) async fn target(state: &AppState, path: &ProjectPath) -> ApiResult<Ta
     let row = project::Entity::find()
         .filter(project::Column::Path.eq(path.as_str()))
         .one(&state.db)
-        .await
-        .map_err(db_err)?
+        .await?
         .ok_or_else(|| {
             ApiError::not_found("project_not_found", format!("project {path} not found"))
         })?;
@@ -196,8 +196,7 @@ pub(super) async fn target(state: &AppState, path: &ProjectPath) -> ApiResult<Ta
 
 pub(super) async fn find(state: &AppState, target: &Target, number: i32) -> ApiResult<Row> {
     rows::by_number(&state.db, &target.row.id, number)
-        .await
-        .map_err(db_err)?
+        .await?
         .ok_or_else(|| {
             ApiError::not_found(
                 "proposal_not_found",
@@ -214,9 +213,7 @@ async fn authorize(
     caller: &user::Model,
 ) -> ApiResult<()> {
     if row.proposal.author_id == caller.id
-        || can_maintain(&state.db, &target.row.id, caller)
-            .await
-            .map_err(db_err)?
+        || can_maintain(&state.db, &target.row.id, caller).await?
     {
         return Ok(());
     }
@@ -260,8 +257,7 @@ pub(super) async fn role(
         .filter(project_collaborator::Column::UserId.eq(caller.id.clone()))
         .filter(project_collaborator::Column::PendingInvite.eq(false))
         .one(&state.db)
-        .await
-        .map_err(db_err)?;
+        .await?;
     Ok(collaborator.map(|collaborator| collaborator.role))
 }
 
@@ -329,8 +325,7 @@ pub(super) async fn check_bookmark_source(
         ));
     }
     if let Some(existing) = rows::active(&state.db, &target.row.id)
-        .await
-        .map_err(db_err)?
+        .await?
         .into_iter()
         .find(|row| {
             row.proposal.source_kind == ProposalSourceKind::Bookmark
@@ -627,7 +622,7 @@ async fn issue_ids(state: &AppState, target: &Target, closes: &[i64]) -> ApiResu
                 .one(&state.db)
         });
         let found = match found {
-            Some(query) => query.await.map_err(db_err)?,
+            Some(query) => query.await?,
             None => None,
         };
         let issue = found.ok_or_else(|| {
@@ -749,9 +744,9 @@ pub async fn create(
             Err(err) => match published_anyway(&project, &proposal.source_ref, Some(&head)).await {
                 Some(seq) => seq,
                 None => {
-                    let txn = state.db.begin().await.map_err(db_err)?;
-                    rows::delete(&txn, &proposal).await.map_err(db_err)?;
-                    txn.commit().await.map_err(db_err)?;
+                    let txn = state.db.begin().await?;
+                    rows::delete(&txn, &proposal).await?;
+                    txn.commit().await?;
                     return Err(err);
                 }
             },
@@ -870,7 +865,7 @@ async fn insert(
             Err(err) if is_unique_violation(&err) && attempt < CREATE_ATTEMPTS => {
                 tracing::info!(project = target.row.path, "scoped number taken; retrying");
             }
-            Err(err) => return Err(db_err(err)),
+            Err(err) => return Err(err.into()),
         }
     }
     unreachable!("the last attempt returns")
@@ -948,7 +943,7 @@ pub async fn update(
                 let seq = close_ref(state, &target, &row).await?;
                 edit.state = Set(ProposalState::Closed);
                 edit.closed_at = Set(Some(now));
-                edit.last_op_seq = Set(Some(i64::try_from(seq).unwrap_or(i64::MAX)));
+                edit.last_op_seq = Set(Some(saturating_i64(seq)));
                 transition = Some((proposal.state, ProposalState::Closed, Some(seq)));
             }
             Some(to) if proposal.state == ProposalState::Closed => {
@@ -959,7 +954,7 @@ pub async fn update(
                 reopened = true;
                 // The row first: a crash before `pr-N` is back leaves an open anonymous
                 // proposal without it, which the indexer closes again.
-                edit.clone().update(&state.db).await.map_err(db_err)?;
+                edit.clone().update(&state.db).await?;
                 let seq = match reopen_ref(state, &target, &row).await {
                     Ok(seq) => seq,
                     Err(err) => {
@@ -974,8 +969,7 @@ pub async fn update(
                             ..Default::default()
                         }
                         .update(&state.db)
-                        .await
-                        .map_err(db_err)?;
+                        .await?;
                         return Err(err);
                     }
                 };
@@ -986,14 +980,12 @@ pub async fn update(
                 transition = Some((proposal.state, to, None));
             }
         }
-        let txn = state.db.begin().await.map_err(db_err)?;
+        let txn = state.db.begin().await?;
         if !reopened {
-            edit.update(&txn).await.map_err(db_err)?;
+            edit.update(&txn).await?;
         }
         if let Some(closes) = closes {
-            rows::set_linked_issues(&txn, &proposal.id, &closes, now)
-                .await
-                .map_err(db_err)?;
+            rows::set_linked_issues(&txn, &proposal.id, &closes, now).await?;
         }
         if let Some((from, to, seq)) = transition {
             let payload = json!({ "from": from.as_str(), "to": to.as_str(), "op_seq": seq });
@@ -1004,10 +996,9 @@ pub async fn update(
                 ProposalEventKind::StateChanged,
                 payload,
             )
-            .await
-            .map_err(db_err)?;
+            .await?;
         }
-        txn.commit().await.map_err(db_err)?;
+        txn.commit().await?;
         if reopened {
             index(state, &target.project, &target.row.id, None).await;
             pin_latest(state, &target.project, &proposal.id, number).await;
@@ -1023,9 +1014,7 @@ async fn close_ref(state: &AppState, target: &Target, row: &Row) -> ApiResult<u6
     let project = &target.project;
     let proposal = &row.proposal;
     let view = project.current_view();
-    let latest = rows::latest_revision(&state.db, &proposal.id)
-        .await
-        .map_err(db_err)?;
+    let latest = rows::latest_revision(&state.db, &proposal.id).await?;
     let live = |kind, name: &str| {
         rows::view_target(&view, kind, name)
             .and_then(pb::RefTarget::as_normal)
@@ -1061,9 +1050,7 @@ async fn check_reopen(state: &AppState, target: &Target, row: &Row) -> ApiResult
     let proposal = &row.proposal;
     if proposal.source_kind == ProposalSourceKind::Bookmark {
         bookmark_head(&target.project.current_view(), &proposal.source_ref)?;
-        let active = rows::active(&state.db, &target.row.id)
-            .await
-            .map_err(db_err)?;
+        let active = rows::active(&state.db, &target.row.id).await?;
         if let Some(existing) = active.iter().find(|other| {
             other.proposal.source_kind == ProposalSourceKind::Bookmark
                 && other.proposal.source_ref == proposal.source_ref
@@ -1079,8 +1066,7 @@ async fn check_reopen(state: &AppState, target: &Target, row: &Row) -> ApiResult
         return Ok(());
     }
     rows::latest_revision(&state.db, &proposal.id)
-        .await
-        .map_err(db_err)?
+        .await?
         .ok_or_else(|| {
             ApiError::conflict(
                 "stale_state",
@@ -1099,8 +1085,7 @@ async fn reopen_ref(state: &AppState, target: &Target, row: &Row) -> ApiResult<O
         return Ok(None);
     }
     let latest = rows::latest_revision(&state.db, &proposal.id)
-        .await
-        .map_err(db_err)?
+        .await?
         .ok_or_else(|| {
             ApiError::conflict(
                 "stale_state",
@@ -1188,9 +1173,7 @@ pub async fn set_cut(
         authorize(state, &target, &row, caller).await?;
         ensure_mutable(&row, true)?;
         let proposal = &row.proposal;
-        let groups = rows::groups(&state.db, &proposal.id)
-            .await
-            .map_err(db_err)?;
+        let groups = rows::groups(&state.db, &proposal.id).await?;
         let cut = |id: &ChangeId| {
             let hex = id.reverse_hex();
             rows::cut_rows(&groups).find(|group| group.boundary_change_id.as_deref() == Some(&hex))
@@ -1225,7 +1208,7 @@ pub async fn set_cut(
                 .cut_index(&change)
                 .map_err(|problem| bad_cut(&change, problem))?;
             let now = Utc::now();
-            let txn = state.db.begin().await.map_err(db_err)?;
+            let txn = state.db.begin().await?;
             let (kind, payload) = match moved {
                 Some(group) => {
                     proposal_merge_group::ActiveModel {
@@ -1235,8 +1218,7 @@ pub async fn set_cut(
                         ..Default::default()
                     }
                     .update(&txn)
-                    .await
-                    .map_err(db_err)?;
+                    .await?;
                     let payload = json!({
                         "from": group.boundary_change_id,
                         "to": change.reverse_hex(),
@@ -1246,8 +1228,7 @@ pub async fn set_cut(
                 None => {
                     group_row(&proposal.id, Some(change.reverse_hex()), now)
                         .insert(&txn)
-                        .await
-                        .map_err(db_err)?;
+                        .await?;
                     (
                         ProposalEventKind::CutAdded,
                         json!({ "change_id": change.reverse_hex() }),
@@ -1255,10 +1236,8 @@ pub async fn set_cut(
                 }
             };
             touch(&txn, &proposal.id, now).await?;
-            rows::event(&txn, &proposal.id, Some(caller.id.clone()), kind, payload)
-                .await
-                .map_err(db_err)?;
-            txn.commit().await.map_err(db_err)?;
+            rows::event(&txn, &proposal.id, Some(caller.id.clone()), kind, payload).await?;
+            txn.commit().await?;
         }
     }
     detail(state, caller, path, number).await
@@ -1281,9 +1260,7 @@ pub async fn remove_cut(
         authorize(state, &target, &row, caller).await?;
         ensure_mutable(&row, true)?;
         let proposal = &row.proposal;
-        let groups = rows::groups(&state.db, &proposal.id)
-            .await
-            .map_err(db_err)?;
+        let groups = rows::groups(&state.db, &proposal.id).await?;
         let hex = change.reverse_hex();
         let group = rows::cut_rows(&groups)
             .find(|group| group.boundary_change_id.as_deref() == Some(&hex))
@@ -1293,11 +1270,10 @@ pub async fn remove_cut(
                     format!("{hex} is not a cut point of #{number}"),
                 )
             })?;
-        let txn = state.db.begin().await.map_err(db_err)?;
+        let txn = state.db.begin().await?;
         proposal_merge_group::Entity::delete_by_id(group.id.clone())
             .exec(&txn)
-            .await
-            .map_err(db_err)?;
+            .await?;
         touch(&txn, &proposal.id, Utc::now()).await?;
         rows::event(
             &txn,
@@ -1306,9 +1282,8 @@ pub async fn remove_cut(
             ProposalEventKind::CutRemoved,
             json!({ "change_id": hex }),
         )
-        .await
-        .map_err(db_err)?;
-        txn.commit().await.map_err(db_err)?;
+        .await?;
+        txn.commit().await?;
     }
     detail(state, caller, path, number).await
 }
@@ -1337,8 +1312,7 @@ pub(super) async fn set_group_draft(
         .filter(proposal_merge_group::Column::ProposalId.eq(proposal_id.clone()))
         .filter(proposal_merge_group::Column::State.ne(ProposalGroupState::Merged))
         .one(&state.db)
-        .await
-        .map_err(db_err)?
+        .await?
         .ok_or_else(missing)?;
     let readiness = if draft {
         ProposalGroupState::Draft
@@ -1348,7 +1322,7 @@ pub(super) async fn set_group_draft(
     if group.state == readiness {
         return Ok(());
     }
-    let txn = state.db.begin().await.map_err(db_err)?;
+    let txn = state.db.begin().await?;
     let now = Utc::now();
     proposal_merge_group::ActiveModel {
         id: Unchanged(group.id),
@@ -1357,8 +1331,7 @@ pub(super) async fn set_group_draft(
         ..Default::default()
     }
     .update(&txn)
-    .await
-    .map_err(db_err)?;
+    .await?;
     touch(&txn, proposal_id, now).await?;
     rows::event(
         &txn,
@@ -1367,9 +1340,8 @@ pub(super) async fn set_group_draft(
         ProposalEventKind::GroupUpdated,
         json!({ "group_id": group_id, "state": readiness }),
     )
-    .await
-    .map_err(db_err)?;
-    txn.commit().await.map_err(db_err)
+    .await?;
+    Ok(txn.commit().await?)
 }
 
 async fn touch<C: sea_orm::ConnectionTrait>(
@@ -1383,8 +1355,7 @@ async fn touch<C: sea_orm::ConnectionTrait>(
         ..Default::default()
     }
     .update(db)
-    .await
-    .map_err(db_err)?;
+    .await?;
     Ok(())
 }
 
@@ -1433,8 +1404,7 @@ async fn reviews(
     let found = proposal_review::Entity::find()
         .filter(proposal_review::Column::ProposalId.eq(proposal_id.clone()))
         .all(&state.db)
-        .await
-        .map_err(db_err)?;
+        .await?;
     if found.is_empty() {
         return Ok(Vec::new());
     }
@@ -1443,8 +1413,7 @@ async fn reviews(
     for row in proposal_review_commit::Entity::find()
         .filter(proposal_review_commit::Column::ReviewId.is_in(ids))
         .all(&state.db)
-        .await
-        .map_err(db_err)?
+        .await?
     {
         if let (Some(change), Some(commit)) = (
             ChangeId::try_from_reverse_hex(&row.change_id),
@@ -1602,8 +1571,7 @@ async fn checks_gates(
         };
         let commit = tip.commit_id.hex();
         let status = match crate::server::ci::recorded_run(&state.db, proposal_id.as_str(), &commit)
-            .await
-            .map_err(db_err)?
+            .await?
         {
             // A run without its recorded base (or on another base) does not cover this
             // candidate: the trunk moved or the run predates identity.
@@ -1643,13 +1611,9 @@ async fn maintainers<'a>(
     for user in user::Entity::find()
         .filter(user::Column::Id.is_in(ids))
         .all(&state.db)
-        .await
-        .map_err(db_err)?
+        .await?
     {
-        if can_maintain(&state.db, &project_row.id, &user)
-            .await
-            .map_err(db_err)?
-        {
+        if can_maintain(&state.db, &project_row.id, &user).await? {
             found.insert(user.id);
         }
     }
@@ -1668,8 +1632,7 @@ pub(crate) async fn usernames(
     Ok(user::Entity::find()
         .filter(user::Column::Id.is_in(ids))
         .all(&state.db)
-        .await
-        .map_err(db_err)?
+        .await?
         .into_iter()
         .map(|user| (user.id, user.username))
         .collect())
@@ -1683,8 +1646,7 @@ async fn linked_issues(
     let links = proposal_issue::Entity::find()
         .filter(proposal_issue::Column::ProposalId.is_in(proposal_ids))
         .all(&state.db)
-        .await
-        .map_err(db_err)?;
+        .await?;
     if links.is_empty() {
         return Ok(HashMap::new());
     }
@@ -1693,8 +1655,7 @@ async fn linked_issues(
         .find_also_related(work_item::Entity)
         .filter(issue::Column::Id.is_in(issue_ids))
         .all(&state.db)
-        .await
-        .map_err(db_err)?
+        .await?
         .into_iter()
         .filter_map(|(issue, item)| Some((issue.id.clone(), (i64::from(item?.scoped_id), issue))))
         .collect();
@@ -1777,7 +1738,6 @@ fn summary(
         .iter()
         .filter(|group| group.state == ProposalGroupState::Merged)
         .count();
-    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
     ProposalSummary {
         id: proposal.id.to_string(),
         number: i64::from(row.number),
@@ -1803,17 +1763,20 @@ fn summary(
                 .map(|commit| commit.change_id.reverse_hex())
         },
         change_count: if proposal.state == ProposalState::Merged {
-            Some(count(
+            Some(saturating_i64(
                 frozen(groups)
                     .into_iter()
                     .map(|group| frozen_change_ids(group).len())
-                    .sum(),
+                    .sum::<usize>(),
             ))
         } else {
-            evaluation.stack.as_ref().map(|stack| count(stack.len()))
+            evaluation
+                .stack
+                .as_ref()
+                .map(|stack| saturating_i64(stack.len()))
         },
-        group_count: count(merged_groups + evaluation.unmerged_groups(row, groups)),
-        merged_groups: count(merged_groups),
+        group_count: saturating_i64(merged_groups + evaluation.unmerged_groups(row, groups)),
+        merged_groups: saturating_i64(merged_groups),
         next_group_mergeable: evaluation
             .gates
             .first()
@@ -1853,8 +1816,7 @@ pub async fn list(
         let found = user::Entity::find()
             .filter(user::Column::Username.eq(author.as_str()))
             .one(&state.db)
-            .await
-            .map_err(db_err)?;
+            .await?;
         let Some(author) = found else {
             return Ok(ProposalPage {
                 proposals: Vec::new(),
@@ -1942,7 +1904,6 @@ pub async fn list(
             .limit(batch_limit)
             .all(&state.db)
             .await
-            .map_err(db_err)
     };
     let mut candidates = load(offset).await?;
     if candidates.is_empty() {
@@ -1953,7 +1914,7 @@ pub async fn list(
     }
     let role = role(state, &target.row, caller).await?;
     let (snapshot, view) = snapshot_view(state, &target.project).await?;
-    let keys = KeyRing::load(&state.db).await.map_err(db_err)?;
+    let keys = KeyRing::load(&state.db).await?;
     let mut found = Vec::with_capacity(limit as usize);
     let mut more = false;
     'pages: loop {
@@ -1968,12 +1929,8 @@ pub async fn list(
                 proposal,
                 number: item.scoped_id,
             };
-            let latest = rows::latest_revision(&state.db, &row.proposal.id)
-                .await
-                .map_err(db_err)?;
-            let groups = rows::groups(&state.db, &row.proposal.id)
-                .await
-                .map_err(db_err)?;
+            let latest = rows::latest_revision(&state.db, &row.proposal.id).await?;
+            let groups = rows::groups(&state.db, &row.proposal.id).await?;
             let evaluation = evaluate(
                 state,
                 &snapshot,
@@ -2059,18 +2016,12 @@ pub async fn detail(
     let row = find(state, &target, number).await?;
     let proposal = &row.proposal;
     let role = role(state, &target.row, caller).await?;
-    let can_edit = proposal.author_id == caller.id
-        || can_maintain(&state.db, &target.row.id, caller)
-            .await
-            .map_err(db_err)?;
-    let latest = rows::latest_revision(&state.db, &proposal.id)
-        .await
-        .map_err(db_err)?;
-    let groups = rows::groups(&state.db, &proposal.id)
-        .await
-        .map_err(db_err)?;
+    let can_edit =
+        proposal.author_id == caller.id || can_maintain(&state.db, &target.row.id, caller).await?;
+    let latest = rows::latest_revision(&state.db, &proposal.id).await?;
+    let groups = rows::groups(&state.db, &proposal.id).await?;
     let (snapshot, view) = snapshot_view(state, &target.project).await?;
-    let keys = KeyRing::load(&state.db).await.map_err(db_err)?;
+    let keys = KeyRing::load(&state.db).await?;
     let evaluation = evaluate(
         state,
         &snapshot,
@@ -2298,14 +2249,10 @@ pub(super) async fn current(
     let target = target(state, path).await?;
     let row = find(state, &target, number).await?;
     let role = role(state, &target.row, caller).await?;
-    let latest = rows::latest_revision(&state.db, &row.proposal.id)
-        .await
-        .map_err(db_err)?;
-    let groups = rows::groups(&state.db, &row.proposal.id)
-        .await
-        .map_err(db_err)?;
+    let latest = rows::latest_revision(&state.db, &row.proposal.id).await?;
+    let groups = rows::groups(&state.db, &row.proposal.id).await?;
     let (snapshot, view) = snapshot_view(state, &target.project).await?;
-    let keys = KeyRing::load(&state.db).await.map_err(db_err)?;
+    let keys = KeyRing::load(&state.db).await?;
     let evaluation = evaluate(
         state,
         &snapshot,

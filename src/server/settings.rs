@@ -6,6 +6,7 @@ use sea_orm::{
 };
 use shelter_proto::pb;
 use treat::FailureStatus;
+use treat::IntoError as _;
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
 
@@ -47,15 +48,6 @@ pub struct IssueTypeSettings {
 pub struct DangerSettings {
     pub project_id: String,
     pub delete_at: Option<DateTime<Utc>>,
-}
-
-fn rpc_error(error: ApiError) -> treat::Error {
-    let status = FailureStatus::new(error.status.as_u16());
-    if error.status.is_server_error() {
-        treat::Error::internal(error.message)
-    } else {
-        treat::Error::public(error.message).with_status(status)
-    }
 }
 
 fn bad(message: &str) -> treat::Error {
@@ -116,7 +108,7 @@ pub async fn general_settings(
         ProjectPath::parse(&project.path).ok_or_else(|| bad("Invalid project path"))?;
     let refs = crate::server::reads::refs(state, &project_path)
         .await
-        .map_err(rpc_error)?;
+        .map_err(ApiError::into_error)?;
     let mut bookmarks: Vec<String> = refs
         .bookmarks
         .into_iter()
@@ -208,7 +200,7 @@ async fn apply_settings(
     if form.default_bookmark != project.default_bookmark {
         let refs = crate::server::reads::refs(state, &path)
             .await
-            .map_err(rpc_error)?;
+            .map_err(ApiError::into_error)?;
         if !refs
             .bookmarks
             .iter()
@@ -235,7 +227,7 @@ async fn apply_settings(
                 tracing::warn!(project = %path, "the projects table missed a settings edit: {error}");
             }
         },
-    ).await.map_err(rpc_error)?;
+    ).await.map_err(ApiError::into_error)?;
     if !trunk_changed {
         return Ok(());
     }
@@ -324,7 +316,9 @@ pub async fn danger_settings(
         return Ok(None);
     };
     Ok(Some(DangerSettings {
-        delete_at: deletion_due(state, &project).await?,
+        delete_at: deletion_due(state, &project)
+            .await
+            .map_err(ApiError::into_error)?,
         project_id: project.id.into_string(),
     }))
 }

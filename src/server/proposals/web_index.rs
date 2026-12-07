@@ -21,14 +21,15 @@ use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::entities::{proposal, user, work_item};
 use crate::server::enums::{ProposalSourceKind, ProposalState};
-use crate::server::error::ApiError;
+use crate::server::error::{ApiError, ApiResult};
+use crate::server::num::saturating_i64;
 use crate::server::reads;
+use crate::server::repo::job;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::typeid::UserId;
 
 use super::dto::ProposalSummary;
 use super::rows;
-use super::rpc::rpc_error;
 use super::service::{self, ProposalFilter};
 use super::stack::Stack;
 
@@ -110,115 +111,107 @@ pub async fn proposal_index(
     state: &AppState,
     signed_in: Extract<SignedIn>,
     path: String,
-) -> treat::Result<ProposalIndexData> {
-    async {
-        let caller = signed_in.0.0.user();
-        let path = reads::project_path(&path)?;
-        let target = service::target(state, &path).await?;
-        let project_id = target.row.id.clone();
+) -> ApiResult<ProposalIndexData> {
+    let caller = signed_in.0.0.user();
+    let path = reads::project_path(&path)?;
+    let target = service::target(state, &path).await?;
+    let project_id = target.row.id.clone();
 
-        let count = |proposal_state: ProposalState| {
-            let project_id = project_id.clone();
-            async move {
-                proposal::Entity::find()
-                    .inner_join(work_item::Entity)
-                    .filter(work_item::Column::ProjectId.eq(project_id))
-                    .filter(proposal::Column::State.eq(proposal_state))
-                    .count(&state.db)
-                    .await
-                    .map(|count| i64::try_from(count).unwrap_or(i64::MAX))
-            }
-        };
-        let counts = ProposalCounts {
-            open: count(ProposalState::Open).await.map_err(rows::db_err)?,
-            draft: count(ProposalState::Draft).await.map_err(rows::db_err)?,
-            merged: count(ProposalState::Merged).await.map_err(rows::db_err)?,
-            closed: count(ProposalState::Closed).await.map_err(rows::db_err)?,
-        };
-
-        let author_ids = proposal::Entity::find()
-            .select_only()
-            .column(proposal::Column::AuthorId)
-            .inner_join(work_item::Entity)
-            .filter(work_item::Column::ProjectId.eq(project_id.clone()))
-            .distinct()
-            .into_tuple::<UserId>()
-            .all(&state.db)
-            .await
-            .map_err(rows::db_err)?;
-        let mut authors: Vec<String> = if author_ids.is_empty() {
-            Vec::new()
-        } else {
-            user::Entity::find()
-                .filter(user::Column::Id.is_in(author_ids))
-                .all(&state.db)
+    let count = |proposal_state: ProposalState| {
+        let project_id = project_id.clone();
+        async move {
+            proposal::Entity::find()
+                .inner_join(work_item::Entity)
+                .filter(work_item::Column::ProjectId.eq(project_id))
+                .filter(proposal::Column::State.eq(proposal_state))
+                .count(&state.db)
                 .await
-                .map_err(rows::db_err)?
-                .into_iter()
-                .map(|user| user.username)
-                .collect()
-        };
-        authors.sort();
-
-        let (snapshot, view) = service::snapshot_view(state, &target.project).await?;
-        let active = rows::active(&state.db, &project_id)
-            .await
-            .map_err(rows::db_err)?;
-        let in_use: HashSet<&str> = active
-            .iter()
-            .filter(|row| row.proposal.source_kind == ProposalSourceKind::Bookmark)
-            .map(|row| row.proposal.source_ref.as_str())
-            .collect();
-        let mut bookmarks = Vec::new();
-        for bookmark in &view.bookmarks {
-            let name = bookmark.name.as_str();
-            if name == target.row.default_bookmark
-                || is_reserved_bookmark_name(name)
-                || in_use.contains(&name)
-            {
-                continue;
-            }
-            let Some(head) = bookmark.target.as_ref().and_then(pb::RefTarget::as_normal) else {
-                continue;
-            };
-            let id = CommitId::new(head.to_vec());
-            let Ok(info) = snapshot.commit(&id).await else {
-                continue;
-            };
-            bookmarks.push(ProposalBookmark {
-                name: name.to_owned(),
-                head_change_prefix: short_change(&info),
-                head_committed_at: millis(info.committer.timestamp.timestamp.0),
-            });
-            if bookmarks.len() == 12 {
-                break;
-            }
+                .map(saturating_i64)
         }
-        bookmarks.sort_by(|a, b| a.name.cmp(&b.name));
+    };
+    let counts = ProposalCounts {
+        open: count(ProposalState::Open).await?,
+        draft: count(ProposalState::Draft).await?,
+        merged: count(ProposalState::Merged).await?,
+        closed: count(ProposalState::Closed).await?,
+    };
 
-        let recently_merged = service::list(
-            state,
-            caller,
-            &path,
-            ProposalFilter {
-                state: Some(ProposalState::Merged),
-                limit: Some(2),
-                ..ProposalFilter::default()
-            },
-        )
-        .await?
-        .proposals;
+    let author_ids = proposal::Entity::find()
+        .select_only()
+        .column(proposal::Column::AuthorId)
+        .inner_join(work_item::Entity)
+        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
+        .distinct()
+        .into_tuple::<UserId>()
+        .all(&state.db)
+        .await?;
+    let mut authors: Vec<String> = if author_ids.is_empty() {
+        Vec::new()
+    } else {
+        user::Entity::find()
+            .filter(user::Column::Id.is_in(author_ids))
+            .all(&state.db)
+            .await?
+            .into_iter()
+            .map(|user| user.username)
+            .collect()
+    };
+    authors.sort();
 
-        Ok(ProposalIndexData {
-            counts,
-            authors,
-            bookmarks,
-            recently_merged,
-            checks_required: target.row.trunk_merge_checks_pass,
-        })
+    let (snapshot, view) = service::snapshot_view(state, &target.project).await?;
+    let active = rows::active(&state.db, &project_id).await?;
+    let in_use: HashSet<&str> = active
+        .iter()
+        .filter(|row| row.proposal.source_kind == ProposalSourceKind::Bookmark)
+        .map(|row| row.proposal.source_ref.as_str())
+        .collect();
+    let mut bookmarks = Vec::new();
+    for bookmark in &view.bookmarks {
+        let name = bookmark.name.as_str();
+        if name == target.row.default_bookmark
+            || is_reserved_bookmark_name(name)
+            || in_use.contains(&name)
+        {
+            continue;
+        }
+        let Some(head) = bookmark.target.as_ref().and_then(pb::RefTarget::as_normal) else {
+            continue;
+        };
+        let id = CommitId::new(head.to_vec());
+        let Ok(info) = snapshot.commit(&id).await else {
+            continue;
+        };
+        bookmarks.push(ProposalBookmark {
+            name: name.to_owned(),
+            head_change_prefix: short_change(&info),
+            head_committed_at: millis(info.committer.timestamp.timestamp.0),
+        });
+        if bookmarks.len() == 12 {
+            break;
+        }
     }
-    .await
-    .map_err(rpc_error)
+    bookmarks.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let recently_merged = service::list(
+        state,
+        caller,
+        &path,
+        ProposalFilter {
+            state: Some(ProposalState::Merged),
+            limit: Some(2),
+            ..ProposalFilter::default()
+        },
+    )
+    .await?
+    .proposals;
+
+    Ok(ProposalIndexData {
+        counts,
+        authors,
+        bookmarks,
+        recently_merged,
+        checks_required: target.row.trunk_merge_checks_pass,
+    })
 }
 
 /// The stack, derived title and body, and Tier 2 choke points of proposing `bookmark` to
@@ -230,14 +223,10 @@ pub async fn proposal_preview(
     path: String,
     bookmark: String,
     to_bookmark: Option<String>,
-) -> treat::Result<ProposalPreview> {
-    async {
-        let path = reads::project_path(&path)?;
-        let target = service::target(state, &path).await?;
-        preview(state, &target, &bookmark, to_bookmark).await
-    }
-    .await
-    .map_err(rpc_error)
+) -> ApiResult<ProposalPreview> {
+    let path = reads::project_path(&path)?;
+    let target = service::target(state, &path).await?;
+    preview(state, &target, &bookmark, to_bookmark).await
 }
 
 async fn preview(
@@ -290,8 +279,7 @@ async fn preview_commits(
         .with_repo(move |repo| {
             ids.iter()
                 .map(|id| {
-                    crate::server::repo::job::check()
-                        .map_err(|_| crate::server::repo::job::JobError::TimedOut)?;
+                    job::check()?;
                     futures::executor::block_on(repo.store().get_commit_async(id))
                         .map(|commit| commit.description().to_owned())
                         .map_err(crate::server::repo::jj_repo::backend_err)

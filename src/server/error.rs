@@ -14,8 +14,10 @@ use treat::axum::http::StatusCode;
 use treat::axum::http::header;
 use treat::axum::response::IntoResponse;
 use treat::axum::response::Response;
+use treat::{ErrorCode, FailureStatus};
 
 use crate::server::api::MessageName;
+use crate::server::repo::job::{Cancelled, JobError};
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -75,6 +77,120 @@ impl std::fmt::Display for ApiError {
 }
 
 impl std::error::Error for ApiError {}
+
+impl From<Cancelled> for ApiError {
+    fn from(_: Cancelled) -> Self {
+        JobError::TimedOut.into()
+    }
+}
+
+impl From<sea_orm::DbErr> for ApiError {
+    fn from(err: sea_orm::DbErr) -> Self {
+        Self::internal(format!("database error: {err}"))
+    }
+}
+
+/// The Treat error of an API error, for Treat calls. A server error logs its message and keeps it
+/// internal. Treat reads 422 as form issues, so a 422 API error fails with 400.
+impl treat::IntoError for ApiError {
+    fn into_error(self) -> treat::Error {
+        let error = if self.status.is_server_error() {
+            tracing::error!(code = self.code, "{}", self.message);
+            treat::Error::internal(self.message)
+        } else {
+            treat::Error::public(self.message)
+        };
+        let status =
+            FailureStatus::try_from(self.status.as_u16()).unwrap_or(FailureStatus::BAD_REQUEST);
+        let error = error.with_status(status);
+        match TREAT_CODES.iter().find(|(code, _)| *code == self.code) {
+            Some((_, code)) => error.with_code(*code),
+            None => error,
+        }
+    }
+}
+
+impl From<ApiError> for treat::form::ActionError {
+    fn from(err: ApiError) -> Self {
+        Self::Error(treat::IntoError::into_error(err))
+    }
+}
+
+/// The kebab-case Treat code of each API error code a Treat call keeps. Another code reaches
+/// the client without a code.
+const TREAT_CODES: &[(&str, ErrorCode)] = &[
+    ("ambiguous_revision", ErrorCode::new("ambiguous-revision")),
+    ("archive_too_large", ErrorCode::new("archive-too-large")),
+    ("bad_body", ErrorCode::new("bad-body")),
+    ("bad_change_id", ErrorCode::new("bad-change-id")),
+    ("bad_commit_id", ErrorCode::new("bad-commit-id")),
+    ("bad_cut", ErrorCode::new("bad-cut")),
+    ("bad_groups", ErrorCode::new("bad-groups")),
+    ("bad_key", ErrorCode::new("bad-key")),
+    ("bad_limit", ErrorCode::new("bad-limit")),
+    ("bad_line", ErrorCode::new("bad-line")),
+    ("bad_message", ErrorCode::new("bad-message")),
+    ("bad_notes", ErrorCode::new("bad-notes")),
+    ("bad_parameter", ErrorCode::new("bad-parameter")),
+    ("bad_path", ErrorCode::new("bad-path")),
+    ("bad_project_path", ErrorCode::new("bad-project-path")),
+    ("bad_release_commit", ErrorCode::new("bad-release-commit")),
+    ("bad_revset", ErrorCode::new("bad-revset")),
+    ("bad_source", ErrorCode::new("bad-source")),
+    ("bad_state", ErrorCode::new("bad-state")),
+    ("bad_tag", ErrorCode::new("bad-tag")),
+    ("bad_title", ErrorCode::new("bad-title")),
+    ("bookmark_conflicted", ErrorCode::new("bookmark-conflicted")),
+    ("bookmark_in_use", ErrorCode::new("bookmark-in-use")),
+    ("bookmark_not_found", ErrorCode::new("bookmark-not-found")),
+    ("change_not_found", ErrorCode::new("change-not-found")),
+    ("comment_limit", ErrorCode::new("comment-limit")),
+    ("comment_not_found", ErrorCode::new("comment-not-found")),
+    ("conflict_too_large", ErrorCode::new("conflict-too-large")),
+    ("conflicted_ref", ErrorCode::new("conflicted-ref")),
+    ("cut_not_found", ErrorCode::new("cut-not-found")),
+    ("divergent_change", ErrorCode::new("divergent-change")),
+    ("empty_proposal", ErrorCode::new("empty-proposal")),
+    ("empty_review", ErrorCode::new("empty-review")),
+    ("file_not_changed", ErrorCode::new("file-not-changed")),
+    ("file_too_large", ErrorCode::new("file-too-large")),
+    ("forbidden", ErrorCode::new("forbidden")),
+    ("group_not_found", ErrorCode::new("group-not-found")),
+    ("internal", ErrorCode::new("internal")),
+    ("is_directory", ErrorCode::new("is-directory")),
+    ("issue_not_found", ErrorCode::new("issue-not-found")),
+    ("key_exists", ErrorCode::new("key-exists")),
+    ("merge_conflict", ErrorCode::new("merge-conflict")),
+    ("no_flake", ErrorCode::new("no-flake")),
+    ("not_allowed", ErrorCode::new("not-allowed")),
+    ("not_found", ErrorCode::new("not-found")),
+    ("not_mergeable", ErrorCode::new("not-mergeable")),
+    ("object_not_found", ErrorCode::new("object-not-found")),
+    ("operation_not_found", ErrorCode::new("operation-not-found")),
+    ("path_not_conflicted", ErrorCode::new("path-not-conflicted")),
+    ("path_not_found", ErrorCode::new("path-not-found")),
+    ("project_not_found", ErrorCode::new("project-not-found")),
+    ("proposal_closed", ErrorCode::new("proposal-closed")),
+    ("proposal_exists", ErrorCode::new("proposal-exists")),
+    ("proposal_merged", ErrorCode::new("proposal-merged")),
+    ("proposal_not_found", ErrorCode::new("proposal-not-found")),
+    ("release_conflicted", ErrorCode::new("release-conflicted")),
+    ("release_exists", ErrorCode::new("release-exists")),
+    ("release_published", ErrorCode::new("release-published")),
+    ("revision_not_found", ErrorCode::new("revision-not-found")),
+    ("signature_required", ErrorCode::new("signature-required")),
+    ("source_missing", ErrorCode::new("source-missing")),
+    ("stack_unavailable", ErrorCode::new("stack-unavailable")),
+    ("stale_state", ErrorCode::new("stale-state")),
+    ("tag_exists", ErrorCode::new("tag-exists")),
+    ("target_missing", ErrorCode::new("target-missing")),
+    ("thread_limit", ErrorCode::new("thread-limit")),
+    ("thread_not_found", ErrorCode::new("thread-not-found")),
+    ("timeout", ErrorCode::new("timeout")),
+    ("too_many_keys", ErrorCode::new("too-many-keys")),
+    ("too_many_revisions", ErrorCode::new("too-many-revisions")),
+    ("unknown_commit", ErrorCode::new("unknown-commit")),
+];
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -145,3 +261,33 @@ impl From<WalkError> for ApiError {
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
+
+#[cfg(test)]
+mod tests {
+    use treat::IntoError as _;
+    use treat::axum::http::StatusCode;
+
+    use super::ApiError;
+    use super::TREAT_CODES;
+
+    #[test]
+    fn treat_errors_keep_their_codes_in_kebab_case() {
+        let err = ApiError::bad_request("bad_revset", "invalid revset").into_error();
+        assert_eq!(err.code().map(|code| code.as_str()), Some("bad-revset"));
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        let err =
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "timeout", "timed out").into_error();
+        assert_eq!(err.code().map(|code| code.as_str()), Some("timeout"));
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let err = ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "file_too_large",
+            "too large",
+        )
+        .into_error();
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        for (code, kebab) in TREAT_CODES {
+            assert_eq!(code.replace('_', "-"), kebab.as_str());
+        }
+    }
+}

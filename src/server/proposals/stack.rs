@@ -66,10 +66,10 @@ use crate::server::enums::ProjectRole;
 use crate::server::enums::ProposalReviewState;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::num::saturating_i64;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::jj_repo::jj_err;
 use crate::server::repo::job;
-use crate::server::repo::job::JobError;
 use crate::server::repo::snapshot::ResolveError;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::signing::KeyRing;
@@ -326,13 +326,12 @@ pub async fn load(snapshot: &Snapshot, base: &CommitId, head: &CommitId) -> ApiR
         let evaluated = range
             .evaluate(jj)
             .map_err(|err| ApiError::from(ResolveError::from(err)))?;
-        let cancelled = || ApiError::from(JobError::TimedOut);
         futures::executor::block_on(async {
             // jj's order is children first.
             let mut ids = Vec::new();
             let mut stream = evaluated.stream();
             while let Some(id) = stream.next().await {
-                job::check().map_err(|_| cancelled())?;
+                job::check()?;
                 if ids.len() == MAX_STACK_COMMITS {
                     return Err(ApiError::new(
                         StatusCode::UNPROCESSABLE_ENTITY,
@@ -350,7 +349,7 @@ pub async fn load(snapshot: &Snapshot, base: &CommitId, head: &CommitId) -> ApiR
             job::prefetch_signatures(&project, &raw).await?;
             let mut commits = Vec::with_capacity(ids.len());
             for id in ids {
-                job::check().map_err(|_| cancelled())?;
+                job::check()?;
                 let commit = jj
                     .store()
                     .get_commit_async(&id)
@@ -714,8 +713,8 @@ pub fn gates(
                 .collect()
         };
         let approvals = ApprovalGate {
-            count: i64::try_from(status.approvals).unwrap_or(i64::MAX),
-            total: i64::try_from(status.total_approvals).unwrap_or(i64::MAX),
+            count: saturating_i64(status.approvals),
+            total: saturating_i64(status.total_approvals),
             required: i64::from(settings.approvals_required),
             satisfied: status.approvals >= settings.approvals_required as usize,
         };

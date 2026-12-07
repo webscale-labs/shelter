@@ -4,13 +4,15 @@ use anyhow::{Context as _, ensure};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use sha2::Digest as _;
 use std::time::Duration;
+use treat::IntoError as _;
 use treat::extract::Extract;
 
 use super::ci::{self, CheckStatus, Runner, sql};
 use crate::AppState;
 use crate::server::auth::SignedIn;
+use crate::server::error::ApiError;
 use crate::server::nix_cache;
-use crate::server::reads::{project_path, rpc_error};
+use crate::server::reads::project_path;
 use crate::server::storage::{ProjectPath, now_millis};
 use crate::server::typeid::{ProjectId, ProposalId};
 
@@ -205,8 +207,12 @@ pub async fn flake_evaluation(
             changes: None,
         })
     };
-    let path = project_path(&path).map_err(rpc_error)?;
-    let project = state.registry.get(&path).await.map_err(rpc_error)?;
+    let path = project_path(&path).map_err(ApiError::into_error)?;
+    let project = state
+        .registry
+        .get(&path)
+        .await
+        .map_err(ApiError::into_error)?;
     let project_id = crate::server::proposals::rows::project_id(&project).to_string();
     let parse_error = || treat::Error::public("Invalid flake evaluation commit");
     if commit.len() != 2 * project.id_len() || commit.bytes().any(|c| c.is_ascii_uppercase()) {
@@ -249,11 +255,11 @@ pub async fn flake_evaluation(
         .registry
         .snapshot(&path, None)
         .await
-        .map_err(rpc_error)?;
+        .map_err(ApiError::into_error)?;
     let flake = jj_lib::repo_path::RepoPathBuf::from_internal_string("flake.nix")
         .expect("valid flake path");
     use crate::server::repo::files::{EntryKind, PathRead};
-    if !matches!(snapshot.read_path(&id, &flake, Some(1)).await.map_err(rpc_error)?, PathRead::File(file) if file.kind == EntryKind::File)
+    if !matches!(snapshot.read_path(&id, &flake, Some(1)).await.map_err(ApiError::into_error)?, PathRead::File(file) if file.kind == EntryKind::File)
     {
         return Ok(empty(
             EvaluationStatus::Error,

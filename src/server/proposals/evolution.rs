@@ -212,7 +212,7 @@ async fn classify(
             let store = repo.store();
             let mut relations = Vec::with_capacity(pairs.len());
             for (old, new) in pairs {
-                job::check().map_err(|_| ApiError::from(job::JobError::TimedOut))?;
+                job::check()?;
                 let old = store.get_commit_async(&old).await.map_err(backend_err)?;
                 let new = store.get_commit_async(&new).await.map_err(backend_err)?;
                 let moved = old.parent_ids() != new.parent_ids();
@@ -226,7 +226,7 @@ async fn classify(
             }
             let mut descriptions = Vec::with_capacity(describe.len());
             for id in describe {
-                job::check().map_err(|_| ApiError::from(job::JobError::TimedOut))?;
+                job::check()?;
                 let commit = store.get_commit_async(&id).await.map_err(backend_err)?;
                 descriptions.push(
                     commit

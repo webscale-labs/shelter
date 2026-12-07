@@ -63,7 +63,6 @@ use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::files::BINARY_SNIFF_BYTES;
 use crate::server::repo::files::file_terms_size;
 use crate::server::repo::files::is_binary;
-use crate::server::repo::files::stop_if_cancelled;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::repo::snapshot;
@@ -171,7 +170,7 @@ impl Snapshot {
                 let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
                 let mut paths = Vec::new();
                 for (path, value) in commit.tree().conflicts() {
-                    stop_if_cancelled()?;
+                    job::check()?;
                     if paths.len() == max_paths {
                         return Ok(ConflictedPaths {
                             paths,
@@ -247,7 +246,7 @@ impl Snapshot {
                         let Some(id) = stream.next().await else {
                             break;
                         };
-                        job::check().map_err(|_| ResolveError::Timeout)?;
+                        job::check()?;
                         ids.push(id?);
                     }
                     Ok(ids)
@@ -334,7 +333,7 @@ async fn classify(store: &Store, value: &MergedTreeValue) -> ApiResult<ConflictK
         return Ok(ConflictKind::Executable);
     }
     for id in ids.iter().flatten() {
-        stop_if_cancelled()?;
+        job::check()?;
         if file_is_binary(store, id).await? {
             return Ok(ConflictKind::Binary);
         }
@@ -397,7 +396,7 @@ fn content_regions(
     let mut regions = Vec::new();
     let mut left = max_lines;
     for hunk in hunks {
-        stop_if_cancelled()?;
+        job::check()?;
         if let Some(content) = hunk.as_resolved() {
             let mut new = lines(content);
             if new.is_empty() {

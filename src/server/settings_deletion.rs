@@ -14,11 +14,10 @@ use std::time::Duration;
 use chrono::DateTime;
 use chrono::TimeDelta;
 use chrono::Utc;
-use treat::FailureStatus;
 
 use crate::AppState;
 use crate::server::entities::project;
-use crate::server::error::ApiError;
+use crate::server::error::ApiResult;
 use crate::server::projects;
 use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::storage::now_millis;
@@ -36,13 +35,12 @@ fn storage_id(project: &project::Model) -> StorageProjectId {
 pub(crate) async fn deletion_due(
     state: &AppState,
     project: &project::Model,
-) -> treat::Result<Option<DateTime<Utc>>> {
+) -> ApiResult<Option<DateTime<Utc>>> {
     let at = state
         .registry
         .storage()
         .deletion_at(storage_id(project))
-        .await
-        .map_err(failure)?;
+        .await?;
     Ok(at.and_then(DateTime::from_timestamp_millis))
 }
 
@@ -56,17 +54,14 @@ pub(crate) async fn change_deletion(
     state: &AppState,
     project: &project::Model,
     cancel: bool,
-) -> treat::Result<()> {
+) -> ApiResult<()> {
     let id = storage_id(project);
     let storage = state.registry.storage();
     if cancel {
-        return storage.cancel_deletion(id).await.map_err(failure);
+        return storage.cancel_deletion(id).await;
     }
     let due = Utc::now() + DELETION_DELAY;
-    storage
-        .schedule_deletion(id, due.timestamp_millis())
-        .await
-        .map_err(failure)
+    storage.schedule_deletion(id, due.timestamp_millis()).await
 }
 
 /// Every minute, permanently deletes the projects whose scheduled deletion is due, and removes
@@ -92,18 +87,6 @@ pub fn spawn_due_janitor(state: AppState) {
             }
         }
     });
-}
-
-/// The Treat error of an API error: its message stays public or internal, and its HTTP status
-/// becomes the failure status. The API never produces 422, which has no failure status.
-fn failure(err: ApiError) -> treat::Error {
-    let error = if err.status.is_server_error() {
-        tracing::error!(code = err.code, "{}", err.message);
-        treat::Error::internal(err.message)
-    } else {
-        treat::Error::public(err.message)
-    };
-    error.with_status(FailureStatus::new(err.status.as_u16()))
 }
 
 #[cfg(test)]
@@ -292,7 +275,7 @@ mod tests {
             Some(new)
         );
         let err = change_deletion(&state, &row, true).await.unwrap_err();
-        assert_eq!(err.status(), treat::axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(err.status, treat::axum::http::StatusCode::NOT_FOUND);
         assert!(!store.storage.project_exists(id).await.unwrap());
     }
 }

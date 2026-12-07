@@ -19,6 +19,7 @@ use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::entities::{issue, project, project_collaborator, proposal, user, work_item};
 use crate::server::enums::{IssueState, ProjectRole, ProposalState};
+use crate::server::num::saturating_i64;
 use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::typeid::ProjectId;
 
@@ -117,8 +118,8 @@ pub async fn read_project_header<C: ConnectionTrait>(
         can_maintain: can_maintain(db, &row.id, viewer).await?,
         path: row.path,
         description: row.description,
-        open_issues: i64::try_from(open_issues).unwrap_or(i64::MAX),
-        open_proposals: i64::try_from(open_proposals).unwrap_or(i64::MAX),
+        open_issues: saturating_i64(open_issues),
+        open_proposals: saturating_i64(open_proposals),
     }))
 }
 

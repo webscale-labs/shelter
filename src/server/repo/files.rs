@@ -34,7 +34,6 @@ use crate::server::error::ApiResult;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
-use crate::server::repo::job::JobError;
 use crate::server::repo::snapshot::Snapshot;
 
 /// Leading bytes of a file that are checked for a NUL byte, as Git does.
@@ -144,7 +143,7 @@ impl Snapshot {
                     let (entries, truncated) = list(&dir, max_entries)?;
                     return Ok(PathRead::Directory { entries, truncated });
                 }
-                stop_if_cancelled()?;
+                job::check()?;
                 let value = tree.path_value(&path).await.map_err(backend_err)?;
                 let file = match value.as_resolved() {
                     Some(None) => return Ok(PathRead::Missing),
@@ -253,15 +252,10 @@ pub(super) async fn file_terms_size(
     let backend = ShelterBackend::of(store);
     let mut size = 0u64;
     for id in ids.simplify().iter().flatten() {
-        stop_if_cancelled()?;
+        job::check()?;
         size = size.saturating_add(backend.file_size(id).await.map_err(backend_err)?);
     }
     Ok(Some(size))
-}
-
-/// Stops the job's work once its deadline passed or its caller left.
-pub(super) fn stop_if_cancelled() -> ApiResult<()> {
-    job::check().map_err(|_| ApiError::from(JobError::TimedOut))
 }
 
 /// `bytes` as text, or `None` for binary content: a NUL byte in its first
@@ -301,7 +295,7 @@ fn list(
     let mut entries = Vec::with_capacity(names.len().min(max_entries));
     let mut truncated = false;
     for name in names {
-        stop_if_cancelled()?;
+        job::check()?;
         let value = dir.value(&name);
         let (kind, executable) = match value.as_resolved() {
             Some(None) => continue,

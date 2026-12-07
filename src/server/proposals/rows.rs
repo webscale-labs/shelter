@@ -14,7 +14,6 @@ use crate::server::entities::{
 use crate::server::enums::{
     ProposalEventKind, ProposalGroupState, ProposalSourceKind, ProposalState, WorkItemKind,
 };
-use crate::server::error::ApiError;
 use crate::server::project::Project;
 use crate::server::typeid::{IssueId, ProjectId, ProposalEventId, ProposalId, UserId};
 
@@ -38,11 +37,6 @@ impl Row {
 /// The database ID of a stored project (the same UUID as its storage ID).
 pub fn project_id(project: &Project) -> ProjectId {
     ProjectId::from_uuid(project.id.uuid())
-}
-
-/// The internal error of a failed database call.
-pub fn db_err(err: DbErr) -> ApiError {
-    ApiError::internal(format!("database error: {err}"))
 }
 
 fn rows(found: Vec<(proposal::Model, Option<work_item::Model>)>) -> Vec<Row> {

@@ -10,6 +10,7 @@ use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::entities::{issue, issue_assignee, proposal, proposal_review, user};
 use crate::server::enums::{IssueState, ProposalState};
+use crate::server::num::saturating_i64;
 
 /// The signed-in user of the app shell.
 #[treat::schema]
@@ -66,7 +67,7 @@ pub async fn read_shell_viewer<C: ConnectionTrait>(
         display_name: viewer.display_name.clone(),
         avatar_url: viewer.avatar_url.clone(),
         is_admin: viewer.is_admin,
-        open_proposals: i64::try_from(authored + reviewing).unwrap_or(i64::MAX),
-        assigned_issues: i64::try_from(assigned).unwrap_or(i64::MAX),
+        open_proposals: saturating_i64(authored + reviewing),
+        assigned_issues: saturating_i64(assigned),
     })
 }

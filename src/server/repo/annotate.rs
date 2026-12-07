@@ -51,7 +51,6 @@ use crate::server::error::ApiResult;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::files::file_terms_size;
 use crate::server::repo::files::is_binary;
-use crate::server::repo::files::stop_if_cancelled;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::repo::snapshot::ResolveError;
@@ -115,7 +114,7 @@ impl Snapshot {
             futures::executor::block_on(async {
                 let mut texts = Vec::with_capacity(reads.len());
                 for read in reads {
-                    stop_if_cancelled()?;
+                    job::check()?;
                     texts.push(read_text(&repo, &read, limits.max_diff_side_bytes).await?);
                 }
                 Ok(texts)
@@ -142,7 +141,7 @@ impl Snapshot {
                 let mut cached = 0u64;
                 let mut mapped = Vec::with_capacity(queries.len());
                 for query in queries {
-                    stop_if_cancelled()?;
+                    job::check()?;
                     let mut texts = Vec::with_capacity(2);
                     for read in [&query.from, &query.to] {
                         let text = match cache.get(read) {
@@ -158,7 +157,7 @@ impl Snapshot {
                         };
                         texts.push(text);
                     }
-                    stop_if_cancelled()?;
+                    job::check()?;
                     mapped.push(match (&texts[0], &texts[1]) {
                         (FileText::Text(from), FileText::Text(to)) => {
                             match map_line(from, to, query.line) {
@@ -209,7 +208,7 @@ impl Snapshot {
                 let mut touched = Vec::new();
                 let mut stream = evaluated.stream();
                 while let Some(id) = stream.next().await {
-                    stop_if_cancelled()?;
+                    job::check()?;
                     touched.push(id.map_err(|err| ApiError::from(ResolveError::from(err)))?);
                 }
                 drop(stream);
@@ -231,7 +230,7 @@ impl Snapshot {
                         if !checked.insert(parent.clone()) {
                             continue;
                         }
-                        stop_if_cancelled()?;
+                        job::check()?;
                         let parent = store.get_commit_async(parent).await.map_err(backend_err)?;
                         let value = parent.tree().path_value(&path).await.map_err(backend_err)?;
                         if file_terms_size(store, &value).await?.unwrap_or(0)
@@ -247,7 +246,7 @@ impl Snapshot {
                     .compute(repo.as_ref(), &domain)
                     .await
                     .map_err(|err| ApiError::from(ResolveError::from(err)))?;
-                stop_if_cancelled()?;
+                job::check()?;
                 let annotation = annotator.to_annotation();
                 let (origin, _) = annotation.line_origins().nth(line).ok_or_else(|| {
                     ApiError::internal(format!("line {line} is past the end of {path:?}"))

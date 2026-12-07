@@ -24,7 +24,7 @@
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait as _, ColumnTrait as _, DbErr, EntityTrait as _, PaginatorTrait as _,
+    ActiveModelTrait as _, ColumnTrait as _, EntityTrait as _, PaginatorTrait as _,
     QueryFilter as _, QueryOrder as _, Set, SqlErr,
 };
 use serde::{Deserialize, Serialize};
@@ -41,7 +41,6 @@ use crate::server::api;
 use crate::server::auth::SignedIn;
 use crate::server::entities::{signing_key, user};
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::reads;
 use crate::server::rest;
 use crate::server::typeid::SigningKeyId;
 
@@ -138,8 +137,8 @@ pub struct RemoveSigningKeyForm {
 pub async fn signing_keys(
     state: &AppState,
     signed_in: Extract<SignedIn>,
-) -> treat::Result<Vec<SigningKeySummary>> {
-    list(state, signed_in.0.0.user()).await.map_err(rpc_error)
+) -> ApiResult<Vec<SigningKeySummary>> {
+    list(state, signed_in.0.0.user()).await
 }
 
 /// Registers a signing key for the signed-in user. A session that is not fresh fails with
@@ -158,9 +157,7 @@ pub async fn add_signing_key(
             .into());
     }
     let form = form.into_inner();
-    Ok(add(state, session.user(), &form.title, &form.public_key)
-        .await
-        .map_err(rpc_error)?)
+    Ok(add(state, session.user(), &form.title, &form.public_key).await?)
 }
 
 /// Removes the signed-in user's signing key `id`, and tells whether the user had it.
@@ -170,28 +167,7 @@ pub async fn remove_signing_key(
     signed_in: Extract<SignedIn>,
     form: ValidatedForm<RemoveSigningKeyForm>,
 ) -> ActionResult<bool> {
-    Ok(remove(state, signed_in.0.0.user(), &form.into_inner().id)
-        .await
-        .map_err(rpc_error)?)
-}
-
-/// The Treat error of a signing key call, with kebab-case codes.
-fn rpc_error(err: ApiError) -> treat::Error {
-    const CODES: [(&str, treat::ErrorCode); 4] = [
-        ("bad_key", treat::ErrorCode::new("bad-key")),
-        ("bad_title", treat::ErrorCode::new("bad-title")),
-        ("key_exists", treat::ErrorCode::new("key-exists")),
-        ("too_many_keys", treat::ErrorCode::new("too-many-keys")),
-    ];
-    let code = CODES
-        .iter()
-        .find(|(code, _)| *code == err.code)
-        .map(|(_, code)| *code);
-    let error = reads::rpc_error(err);
-    match code {
-        Some(code) => error.with_code(code),
-        None => error,
-    }
+    Ok(remove(state, signed_in.0.0.user(), &form.into_inner().id).await?)
 }
 
 /// `GET /api/v1/user/signing-keys` by `caller`.
@@ -243,10 +219,6 @@ fn not_found(id: &str) -> ApiError {
     ApiError::not_found("not_found", format!("no signing key {id}"))
 }
 
-fn db_err(err: DbErr) -> ApiError {
-    ApiError::internal(format!("database error: {err}"))
-}
-
 /// The keys of `user`, the oldest first.
 pub async fn list(state: &AppState, user: &user::Model) -> ApiResult<Vec<SigningKeySummary>> {
     let keys = signing_key::Entity::find()
@@ -254,8 +226,7 @@ pub async fn list(state: &AppState, user: &user::Model) -> ApiResult<Vec<Signing
         .order_by_asc(signing_key::Column::CreatedAt)
         .order_by_asc(signing_key::Column::Id)
         .all(&state.db)
-        .await
-        .map_err(db_err)?;
+        .await?;
     Ok(keys.into_iter().map(SigningKeySummary::from).collect())
 }
 
@@ -273,8 +244,7 @@ pub async fn add(
     let count = signing_key::Entity::find()
         .filter(signing_key::Column::UserId.eq(user.id.clone()))
         .count(&state.db)
-        .await
-        .map_err(db_err)?;
+        .await?;
     if count >= MAX_KEYS_PER_USER {
         return Err(ApiError::conflict(
             "too_many_keys",
@@ -290,8 +260,7 @@ pub async fn add(
     if signing_key::Entity::find()
         .filter(signing_key::Column::Fingerprint.eq(key.fingerprint.as_str()))
         .one(&state.db)
-        .await
-        .map_err(db_err)?
+        .await?
         .is_some()
     {
         return Err(exists());
@@ -312,7 +281,7 @@ pub async fn add(
         if matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) {
             exists()
         } else {
-            db_err(err)
+            err.into()
         }
     })?;
     Ok(inserted.into())
@@ -328,8 +297,7 @@ pub async fn remove(state: &AppState, user: &user::Model, id: &str) -> ApiResult
         .filter(signing_key::Column::Id.eq(id))
         .filter(signing_key::Column::UserId.eq(user.id.clone()))
         .exec(&state.db)
-        .await
-        .map_err(db_err)?;
+        .await?;
     Ok(deleted.rows_affected > 0)
 }
 

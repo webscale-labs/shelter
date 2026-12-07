@@ -122,7 +122,7 @@ pub async fn create_project(
                 .at(treat::field!(NewProjectForm.name))
                 .into());
         }
-        Err(err) => return Err(rpc_error(err).into()),
+        Err(err) => return Err(err.into()),
     };
     tracing::info!(project = %path, user = %viewer.id, "created project");
     let mut row = projects::from_info(&project.info(), project.config.created_at_millis)
@@ -140,9 +140,7 @@ pub async fn create_project(
         if form.flake {
             files.push(("flake.nix", flake(name, description)));
         }
-        first_commit(state, &path, viewer, files)
-            .await
-            .map_err(rpc_error)?;
+        first_commit(state, &path, viewer, files).await?;
     }
     Err(treat::redirect_local(format!("/{path}")).into())
 }
@@ -344,16 +342,6 @@ fn nix_string(text: &str) -> String {
 
 fn bad(message: &str) -> treat::Error {
     treat::Error::public(message.to_owned()).with_status(FailureStatus::BAD_REQUEST)
-}
-
-/// The Treat error of an API error: its message stays public, unless it is a server error.
-fn rpc_error(error: ApiError) -> treat::Error {
-    if error.status.is_server_error() {
-        tracing::error!(code = error.code, "{}", error.message);
-        treat::Error::internal(error.message)
-    } else {
-        treat::Error::public(error.message).with_status(FailureStatus::new(error.status.as_u16()))
-    }
 }
 
 #[cfg(test)]
