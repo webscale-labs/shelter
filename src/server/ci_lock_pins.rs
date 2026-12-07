@@ -20,6 +20,7 @@ use anyhow::{Context as _, bail, ensure};
 use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use shelter_proto::ids::is_lower_hex;
 
 use crate::server::flake;
 use crate::server::reads::MAX_FLAKE_FILE;
@@ -254,10 +255,7 @@ fn valid_segment(value: &str) -> bool {
 
 /// An exact Git commit as GitHub's fetcher takes it.
 fn valid_rev(rev: &str) -> bool {
-    rev.len() == 40
-        && rev
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    rev.len() == 40 && is_lower_hex(rev)
 }
 
 /// An SRI SHA-256 hash, such as `sha256-5AIVFLRcx8YAwbFTVPTs7YhwJH7JyHfAQsvXmpovcXI=`.

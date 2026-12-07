@@ -47,7 +47,6 @@ use sea_orm::{
     TransactionTrait,
 };
 use serde::Deserialize;
-use treat::axum::http::StatusCode;
 
 use super::dto::{GateError, ProposalRevisionView};
 use super::rows;
@@ -314,14 +313,10 @@ pub async fn submit(
     let row = &current.row;
     service::ensure_mutable(row, true)?;
     if row.proposal.author_id == caller.id && input.state != ProposalReviewState::Commented {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "not_allowed",
-            format!(
-                "the author of proposal #{number} may only comment on it, not approve it or \
-                 request changes"
-            ),
-        ));
+        return Err(service::not_allowed(format!(
+            "the author of proposal #{number} may only comment on it, not approve it or request \
+             changes"
+        )));
     }
     let stack = stack_of(&current)?;
     if let Some(expected) = &input.head_commit_id {

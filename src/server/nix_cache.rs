@@ -35,6 +35,7 @@ use sha2::Digest as _;
 use treat::axum::response::Response;
 
 use crate::AppState;
+use crate::server::api::IMMUTABLE_PRIVATE;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::key_file;
 use crate::server::nix_store::{self, HASH_LEN, SHA256_LEN, STORE_DIR};
@@ -312,7 +313,7 @@ pub async fn nar_response(state: &AppState, path: &str, hash: &str) -> ApiResult
     );
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=31536000, immutable"),
+        HeaderValue::from_static(IMMUTABLE_PRIVATE),
     );
     Ok(response)
 }

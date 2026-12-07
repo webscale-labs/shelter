@@ -104,7 +104,7 @@ pub async fn edit_profile(
     viewer: Extract<SignedIn>,
     form: ValidatedForm<EditProfileForm>,
 ) -> ActionResult<()> {
-    let viewer = viewer.0.0.user();
+    let viewer = viewer.user();
     let form = form.into_inner();
     let display_name = form.display_name.trim();
     if display_name.is_empty() {
@@ -183,7 +183,7 @@ pub async fn user_profile(
         }
     };
     let id = &person.id;
-    let is_self = viewer.0.0.user().id == *id;
+    let is_self = viewer.user().id == *id;
     let administered = project_collaborator::Entity::find()
         .select_only()
         .column(project_collaborator::Column::ProjectId)

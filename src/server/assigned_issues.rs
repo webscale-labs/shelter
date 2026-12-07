@@ -66,7 +66,7 @@ pub async fn assigned_issues(
     signed_in: Extract<SignedIn>,
     query: AssignedIssueQuery,
 ) -> treat::Result<AssignedIssuePage> {
-    let viewer = signed_in.0.0.user().id.as_str();
+    let viewer = signed_in.user().id.as_str();
     let projects = ProjectCounts::find_by_statement(statement(
         format!(
             "SELECT p.path, sum(i.state = 'open') AS open, sum(i.state = 'closed') AS closed

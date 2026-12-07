@@ -1,10 +1,7 @@
 //! SeaORM database connection wrapper, schema synchronization, and shared query helpers.
 
 use sea_orm::sea_query::Index;
-use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbBackend, DbErr, FromQueryResult, SqlxSqliteConnector,
-    Statement,
-};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, SqlxSqliteConnector};
 use treat::assets::sqlx::SqlitePool;
 
 use crate::server::entities::{
@@ -14,6 +11,7 @@ use crate::server::entities::{
     proposal_review, proposal_review_commit, proposal_revision, release, server_invite,
     signing_key, thread_comment, thread_comment_revision, user, work_item, work_item_label,
 };
+use crate::server::query::statement;
 use crate::server::typeid::ProjectId;
 
 /// Wraps Shelter's existing SQLite pool (shared with Treat Assets and VCS storage) as a
@@ -70,19 +68,19 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     .await?;
     // Project-local work item numbers come from a persistent sequence, so a deleted issue or
     // proposal never frees its number for reuse. See [`next_work_item_scoped_id`].
-    db.execute_raw(Statement::from_string(
-        DbBackend::Sqlite,
+    db.execute_raw(statement(
         "CREATE TABLE IF NOT EXISTS work_item_numbers (
              project_id TEXT PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
              last_id INTEGER NOT NULL
          ) WITHOUT ROWID",
+        [],
     ))
     .await?;
-    db.execute_raw(Statement::from_string(
-        DbBackend::Sqlite,
+    db.execute_raw(statement(
         "INSERT INTO work_item_numbers (project_id, last_id)
          SELECT project_id, max(scoped_id) FROM work_items GROUP BY project_id
          ON CONFLICT(project_id) DO UPDATE SET last_id = max(last_id, excluded.last_id)",
+        [],
     ))
     .await?;
     Ok(())
@@ -106,8 +104,7 @@ pub async fn next_work_item_scoped_id<C: ConnectionTrait>(
     struct Number {
         last_id: i64,
     }
-    Number::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Sqlite,
+    Number::find_by_statement(statement(
         "INSERT INTO work_item_numbers (project_id, last_id)
          SELECT ?, coalesce(max(scoped_id), 0) + 1 FROM work_items WHERE project_id = ?
          ON CONFLICT(project_id) DO UPDATE SET last_id = max(last_id, (

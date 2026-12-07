@@ -35,6 +35,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use bytes::Bytes;
 use prost::Message as _;
+use shelter_proto::http::error_code;
 use shelter_proto::http::is_valid_project_path;
 use shelter_proto::pb;
 use tokio::io::AsyncReadExt as _;
@@ -56,6 +57,7 @@ use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::num::saturating_i64;
 use crate::server::pack_file::PackFile;
+use crate::server::project::SERVER_CLIENT;
 
 pub const PACKS: &str = "packs";
 pub const CLONES: &str = "clones";
@@ -553,9 +555,10 @@ impl Storage {
         .execute(&mut *tx)
         .await
         .map_err(|err| match err.as_database_error() {
-            Some(db) if db.is_unique_violation() => {
-                ApiError::conflict("project_exists", format!("project {path} already exists"))
-            }
+            Some(db) if db.is_unique_violation() => ApiError::conflict(
+                error_code::PROJECT_EXISTS,
+                format!("project {path} already exists"),
+            ),
             _ => err.into(),
         })?
         .rows_affected();
@@ -565,7 +568,7 @@ impl Storage {
         let latest = read_latest_op(&mut tx, project)
             .await?
             .ok_or_else(|| ApiError::internal(format!("project {path} has no operation")))?;
-        let op = next_op(&latest, description, "shelter-server".into());
+        let op = next_op(&latest, description, SERVER_CLIENT.into());
         let seq = op.seq;
         if !insert_op(&mut tx, project, &op).await? {
             return Err(ApiError::internal(format!(
@@ -1296,7 +1299,7 @@ fn written(err: sqlx::Error, project: ProjectId) -> ApiError {
 
 fn gone(project: ProjectId) -> ApiError {
     ApiError::not_found(
-        "project_not_found",
+        error_code::PROJECT_NOT_FOUND,
         format!("project {} no longer exists", hex::encode(project.0)),
     )
 }
@@ -1320,9 +1323,9 @@ fn decode_op(bytes: &[u8]) -> ApiResult<pb::StoredOperation> {
     pb::StoredOperation::decode(bytes).map_err(ApiError::internal)
 }
 
-fn unknown_pack(pack_id: &str) -> ApiError {
+pub fn unknown_pack(pack_id: &str) -> ApiError {
     ApiError::bad_request(
-        "unknown_pack",
+        error_code::UNKNOWN_PACK,
         format!("pack {pack_id} has not been uploaded"),
     )
 }

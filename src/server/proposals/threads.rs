@@ -68,6 +68,7 @@ use super::rows;
 use super::rows::Row;
 use super::service;
 use super::service::Target;
+use super::service::not_allowed;
 use super::stack;
 use super::stack::Stack;
 use crate::AppState;
@@ -342,10 +343,6 @@ async fn context(state: &AppState, path: &ProjectPath, number: i32) -> ApiResult
         snapshot,
         row,
     })
-}
-
-fn not_allowed(message: impl Into<String>) -> ApiError {
-    ApiError::new(StatusCode::FORBIDDEN, "not_allowed", message)
 }
 
 fn thread_not_found(id: &str) -> ApiError {

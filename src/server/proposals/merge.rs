@@ -112,6 +112,7 @@ use crate::server::error::{ApiError, ApiResult};
 use crate::server::ingest::ingest_pack;
 use crate::server::num::saturating_i64;
 use crate::server::project::Project;
+use crate::server::project::SERVER_CLIENT;
 use crate::server::push;
 use crate::server::push::{Authority, PushContext};
 use crate::server::repo::jj_repo::{backend_err, jj_err};
@@ -295,7 +296,7 @@ impl PendingMerge {
     /// bookmark from the old target to the new one, and it moved the source ref from the old
     /// head to the new one (or left it alone when the head stays).
     fn matches(&self, op: &pb::StoredOperation) -> bool {
-        if op.client != service::CLIENT {
+        if op.client != SERVER_CLIENT {
             return false;
         }
         let hex = |target: Option<&pb::RefTarget>| {
@@ -1246,7 +1247,7 @@ async fn publish(
             updates: plan.updates.clone(),
             pins: plan.pins.clone(),
             description: format!("merge proposal #{}", plan.number),
-            client: service::CLIENT.to_owned(),
+            client: SERVER_CLIENT.to_owned(),
             context: &plan.context,
             authority: Authority::Server,
         },

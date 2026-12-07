@@ -26,6 +26,8 @@ use lru::LruCache;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 use shelter_proto::ObjectKind;
+use shelter_proto::http::error_code;
+use shelter_proto::ids::is_lower_hex;
 use shelter_proto::ids::short_hex;
 use shelter_proto::pack::Encoding;
 use shelter_proto::pack::HEADER_LEN;
@@ -53,6 +55,7 @@ use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
 use crate::server::storage::Storage;
 use crate::server::storage::now_millis;
+use crate::server::storage::unknown_pack;
 
 /// Server-wide limits and tuning knobs.
 #[derive(Clone, Debug)]
@@ -334,11 +337,7 @@ pub fn validate_object_format(format: &pb::ObjectFormat) -> ApiResult<()> {
 
 /// Validates a pack ID (lower-case hex SHA-256 of the stored pack).
 pub fn validate_pack_id(pack_id: &str) -> ApiResult<()> {
-    if pack_id.len() != 64
-        || !pack_id
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if pack_id.len() != 64 || !is_lower_hex(pack_id) {
         return Err(ApiError::bad_request(
             "bad_pack_id",
             format!("invalid pack id {pack_id:?}"),
@@ -497,7 +496,7 @@ impl Project {
         };
         if !storage.create_project(&key, &config, &op).await? {
             return Err(ApiError::conflict(
-                "project_exists",
+                error_code::PROJECT_EXISTS,
                 format!("project {key} already exists"),
             ));
         }
@@ -601,7 +600,7 @@ impl Project {
             if op.changes.is_empty() && op.description.starts_with(MOVE_PREFIX) {
                 // This state serves the old path, which no request may use after the move.
                 return Err(ApiError::not_found(
-                    "project_not_found",
+                    error_code::PROJECT_NOT_FOUND,
                     format!("project {} was moved", self.key),
                 ));
             }
@@ -652,12 +651,7 @@ impl Project {
         validate_pack_id(pack_id)?;
         let Some((meta, index)) = pack_file::read_index(&self.storage, self.id, pack_id).await?
         else {
-            return Err(self
-                .unless_deleted(ApiError::bad_request(
-                    "unknown_pack",
-                    format!("pack {pack_id} has not been uploaded"),
-                ))
-                .await);
+            return Err(self.unless_deleted(unknown_pack(pack_id)).await);
         };
         Ok((Arc::new(meta), Arc::new(index)))
     }
@@ -668,7 +662,7 @@ impl Project {
         match self.storage.project_exists(self.id).await {
             Ok(true) => err,
             Ok(false) => ApiError::not_found(
-                "project_not_found",
+                error_code::PROJECT_NOT_FOUND,
                 format!("project {} was deleted", self.key),
             ),
             Err(check) => check,
@@ -1508,7 +1502,7 @@ impl Registry {
             .ok_or_else(|| ApiError::internal(format!("project {key} has a bad project_id")))?;
         if guard?.is_some_and(|guard| guard != id) {
             return Err(ApiError::conflict(
-                "project_id_mismatch",
+                error_code::PROJECT_ID_MISMATCH,
                 format!("project {key} has another project_id"),
             ));
         }

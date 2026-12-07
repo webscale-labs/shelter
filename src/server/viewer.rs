@@ -28,7 +28,7 @@ pub async fn shell_viewer(
     state: &AppState,
     signed_in: Extract<SignedIn>,
 ) -> treat::Result<ShellViewer> {
-    Ok(read_shell_viewer(&state.db, signed_in.0.0.user()).await?)
+    Ok(read_shell_viewer(&state.db, signed_in.user()).await?)
 }
 
 pub async fn read_shell_viewer<C: ConnectionTrait>(

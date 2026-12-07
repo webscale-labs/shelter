@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use shelter_proto::ids::is_lower_hex;
 
 use super::nix_store;
 
@@ -49,10 +50,7 @@ fn output_name(name: &str) -> bool {
 }
 
 fn sha256_hex(hash: &str) -> bool {
-    hash.len() == 64
-        && hash
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    hash.len() == 64 && is_lower_hex(hash)
 }
 
 fn allowed_host(host: &str) -> bool {

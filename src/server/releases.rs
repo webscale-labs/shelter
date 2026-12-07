@@ -1070,7 +1070,7 @@ pub async fn project_releases(
     signed_in: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<ReleaseList> {
-    list(state, signed_in.0.0.user(), &project_path(&path)?).await
+    list(state, signed_in.user(), &project_path(&path)?).await
 }
 
 #[treat::rpc]
@@ -1083,7 +1083,7 @@ pub async fn latest_release(
     let row = project_row(state, &path).await?;
     let newest = published(&row).one(&state.db).await?;
     match newest {
-        Some(newest) => view(state, signed_in.0.0.user(), &path, &row, newest)
+        Some(newest) => view(state, signed_in.user(), &path, &row, newest)
             .await
             .map(Some),
         None => Ok(None),
@@ -1099,7 +1099,7 @@ pub async fn project_release(
     path: String,
     tag: String,
 ) -> ApiResult<Option<ReleaseView>> {
-    match detail(state, signed_in.0.0.user(), &project_path(&path)?, &tag).await {
+    match detail(state, signed_in.user(), &project_path(&path)?, &tag).await {
         Ok(view) => Ok(Some(view)),
         Err(err) if err.code == "release_not_found" => Ok(None),
         Err(err) => Err(err),
@@ -1116,7 +1116,7 @@ pub async fn release_builds(
     revision: String,
 ) -> ApiResult<Vec<ReleaseBuild>> {
     let path = project_path(&path)?;
-    maintained(state, signed_in.0.0.user(), &path).await?;
+    maintained(state, signed_in.user(), &path).await?;
     let project = state.registry.get(&path).await?;
     let snapshot = state.registry.snapshot(&path).await?;
     let Ok(commit) = snapshot.resolve(&revision).await else {
@@ -1164,7 +1164,7 @@ pub async fn save_release(
     signed_in: Extract<SignedIn>,
     form: ValidatedForm<ReleaseForm>,
 ) -> ActionResult<()> {
-    let caller = signed_in.0.0.user();
+    let caller = signed_in.user();
     let form = form.into_inner();
     let path = project_path(&form.path)?;
     let row = maintained(state, caller, &path).await?;
@@ -1210,5 +1210,5 @@ pub async fn delete_release_draft(
     path: String,
     tag: String,
 ) -> ApiResult<()> {
-    delete(state, signed_in.0.0.user(), &project_path(&path)?, &tag).await
+    delete(state, signed_in.user(), &project_path(&path)?, &tag).await
 }

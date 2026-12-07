@@ -26,7 +26,8 @@ use sea_orm::{
     ActiveModelTrait as _, ColumnTrait as _, DatabaseConnection, EntityTrait as _,
     PaginatorTrait as _, QueryFilter as _, QueryOrder as _, Set, SqlErr,
 };
-use serde::{Deserialize, Serialize};
+use shelter_proto::http::error_code;
+use shelter_proto::rest::{AddSigningKey, SigningKey};
 use ssh_key::{Algorithm, HashAlg, PublicKey};
 use treat::axum::Json;
 use treat::axum::body::Body;
@@ -87,24 +88,14 @@ impl From<signing_key::Model> for SigningKeySummary {
     }
 }
 
-/// [`SigningKeySummary`] on the REST API: snake_case, `created_at` in RFC 3339.
-#[derive(Serialize)]
-struct RestSigningKey<'a> {
-    id: &'a str,
-    title: &'a str,
-    key_type: &'a str,
-    fingerprint: &'a str,
-    created_at: String,
-}
-
-impl<'a> From<&'a SigningKeySummary> for RestSigningKey<'a> {
-    fn from(summary: &'a SigningKeySummary) -> Self {
+impl From<&SigningKeySummary> for SigningKey {
+    fn from(summary: &SigningKeySummary) -> Self {
         Self {
-            id: &summary.id,
-            title: &summary.title,
-            key_type: &summary.key_type,
-            fingerprint: &summary.fingerprint,
-            created_at: summary.created_at.to_rfc3339(),
+            id: summary.id.as_str().into(),
+            title: summary.title.as_str().into(),
+            key_type: summary.key_type.as_str().into(),
+            fingerprint: summary.fingerprint.as_str().into(),
+            created_at: summary.created_at.to_rfc3339().as_str().into(),
         }
     }
 }
@@ -131,7 +122,7 @@ pub async fn signing_keys(
     state: &AppState,
     signed_in: Extract<SignedIn>,
 ) -> ApiResult<Vec<SigningKeySummary>> {
-    list(&state.db, signed_in.0.0.user()).await
+    list(&state.db, signed_in.user()).await
 }
 
 /// Registers a signing key for the signed-in user. A session that is not fresh fails with
@@ -167,40 +158,32 @@ pub async fn remove_signing_key(
     signed_in: Extract<SignedIn>,
     form: ValidatedForm<RemoveSigningKeyForm>,
 ) -> ActionResult<bool> {
-    Ok(remove(&state.db, signed_in.0.0.user(), &form.into_inner().id).await?)
+    Ok(remove(&state.db, signed_in.user(), &form.into_inner().id).await?)
 }
 
 /// `GET /api/v1/user/signing-keys` by `caller`.
 pub async fn rest_list(state: &AppState, caller: &user::Model) -> Response {
     match list(&state.db, caller).await {
         Ok(keys) => {
-            let keys: Vec<RestSigningKey<'_>> = keys.iter().map(RestSigningKey::from).collect();
+            let keys: Vec<SigningKey> = keys.iter().map(SigningKey::from).collect();
             Json(keys).into_response()
         }
         Err(err) => rest::error_response(err),
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AddBody {
-    #[serde(default)]
-    title: String,
-    public_key: String,
-}
-
 /// `POST /api/v1/user/signing-keys` by `caller`, with a JSON body `{"title"?, "public_key"}`.
 pub async fn rest_add(state: &AppState, caller: &user::Model, body: Body) -> Response {
     let result = async {
         let bytes = api::read_body(body, rest::MAX_JSON_BODY).await?;
-        let body: AddBody = serde_json::from_slice(&bytes).map_err(|err| {
+        let body: AddSigningKey = serde_json::from_slice(&bytes).map_err(|err| {
             ApiError::bad_request("bad_json", format!("invalid request body: {err}"))
         })?;
         add(&state.db, caller, &body.title, &body.public_key).await
     }
     .await;
     match result {
-        Ok(key) => (StatusCode::CREATED, Json(RestSigningKey::from(&key))).into_response(),
+        Ok(key) => (StatusCode::CREATED, Json(SigningKey::from(&key))).into_response(),
         Err(err) => rest::error_response(err),
     }
 }
@@ -273,7 +256,7 @@ async fn insert(
     .map_err(|err| {
         if matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) {
             ApiError::conflict(
-                "key_exists",
+                error_code::KEY_EXISTS,
                 format!("the key {} is already registered", key.fingerprint),
             )
         } else {

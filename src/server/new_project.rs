@@ -15,6 +15,7 @@ use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::signing::SignBehavior;
 use shelter_proto::ObjectKind;
+use shelter_proto::http::error_code;
 use shelter_proto::http::is_valid_project_segment;
 use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
@@ -57,7 +58,7 @@ pub async fn create_project(
     viewer: Extract<SignedIn>,
     form: ValidatedForm<NewProjectForm>,
 ) -> ActionResult<()> {
-    let viewer = viewer.0.0.user();
+    let viewer = viewer.user();
     let form = form.into_inner();
     let name = form.name.trim();
     let description = form.description.trim();
@@ -105,10 +106,12 @@ pub async fn create_project(
     };
     let project = match state.registry.create(&path, request).await {
         Ok(project) => project,
-        Err(err) if err.code == "project_exists" => {
-            return Err(issue("project_exists", format!("{path} already exists"))
-                .at(treat::field!(NewProjectForm.name))
-                .into());
+        Err(err) if err.code == error_code::PROJECT_EXISTS => {
+            return Err(
+                issue(error_code::PROJECT_EXISTS, format!("{path} already exists"))
+                    .at(treat::field!(NewProjectForm.name))
+                    .into(),
+            );
         }
         Err(err) => return Err(err.into()),
     };

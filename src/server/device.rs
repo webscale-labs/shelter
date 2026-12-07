@@ -10,6 +10,7 @@
 //! `create_api_token`: Shelter's guards read no scopes.
 
 use chrono::{DateTime, Utc};
+use shelter_proto::http::{DEVICE_CLIENT_ID, DEVICE_SCOPE};
 use treat::RequestContext;
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
@@ -19,16 +20,13 @@ use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::tokens::from_seconds;
 
-pub const CLIENT_ID: &str = "shl";
 /// The display name of the Shelter CLI: the verification page shows it, and the API token of an
 /// approval takes it as its name.
 pub const CLIENT_NAME: &str = "Shelter CLI";
-/// The one scope of the CLI. Tokens are not limited by scope: it only names the access.
-pub const SCOPE: &str = "api";
 pub const VERIFICATION_PATH: &str = "/device";
 
 pub fn client() -> DeviceClient {
-    DeviceClient::new(CLIENT_ID, CLIENT_NAME, [SCOPE])
+    DeviceClient::new(DEVICE_CLIENT_ID, CLIENT_NAME, [DEVICE_SCOPE])
 }
 
 /// What the verification page shows of a pending device authorization.

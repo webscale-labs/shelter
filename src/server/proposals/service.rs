@@ -66,8 +66,8 @@ use super::threads::timed_out;
 use crate::AppState;
 use crate::server::db::next_work_item_scoped_id;
 use crate::server::entities::{
-    issue, project, project_collaborator, proposal, proposal_issue, proposal_merge_group,
-    proposal_review, proposal_review_commit, proposal_revision, user, work_item,
+    issue, project, proposal, proposal_issue, proposal_merge_group, proposal_review,
+    proposal_review_commit, proposal_revision, user, work_item,
 };
 use crate::server::enums::{
     ProjectRole, ProposalEventKind, ProposalGroupState, ProposalSourceKind, ProposalState,
@@ -76,6 +76,7 @@ use crate::server::enums::{
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
 use crate::server::project::Project;
+use crate::server::project::SERVER_CLIENT;
 use crate::server::projects;
 use crate::server::projects::can_maintain;
 use crate::server::push;
@@ -94,8 +95,6 @@ pub const MAX_LIST_LIMIT: u64 = 100;
 const DEFAULT_LIST_LIMIT: u64 = 50;
 /// Attempts to allocate a scoped number before a create gives up.
 const CREATE_ATTEMPTS: usize = 5;
-/// The `client` of the operations the server publishes for proposals.
-pub(super) const CLIENT: &str = "shelter-server";
 
 /// The body of `POST …/proposals`.
 #[derive(Clone, Debug, Deserialize)]
@@ -180,13 +179,9 @@ pub(super) struct Target {
 }
 
 pub(super) async fn target(state: &AppState, path: &ProjectPath) -> ApiResult<Target> {
-    let row = project::Entity::find()
-        .filter(project::Column::Path.eq(path.as_str()))
-        .one(&state.db)
+    let row = projects::find_by_path(&state.db, path.as_str())
         .await?
-        .ok_or_else(|| {
-            ApiError::not_found("project_not_found", format!("project {path} not found"))
-        })?;
+        .ok_or_else(|| ApiError::project_not_found(path))?;
     let project = state.registry.get(path).await?;
     if row.id != rows::project_id(&project) {
         return Err(ApiError::conflict(
@@ -229,14 +224,15 @@ async fn authorize(
     if can_edit(state, &target.row.id, row, caller).await? {
         return Ok(());
     }
-    Err(ApiError::new(
-        StatusCode::FORBIDDEN,
-        "not_allowed",
-        format!(
-            "only the author or a maintainer may change proposal #{}",
-            row.number
-        ),
-    ))
+    Err(not_allowed(format!(
+        "only the author or a maintainer may change proposal #{}",
+        row.number
+    )))
+}
+
+/// The `403` of a proposal write the caller may not make.
+pub(super) fn not_allowed(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, "not_allowed", message)
 }
 
 /// Fails for a merged proposal, and with `active` also for a closed one.
@@ -271,25 +267,6 @@ async fn lock_writable(
     authorize(state, &target, &row, caller).await?;
     ensure_mutable(&row, active)?;
     Ok((target, guard, row))
-}
-
-/// The caller's role for the merge gates: `admin` for a server admin or the owner, else an
-/// accepted collaborator's role.
-pub(super) async fn role(
-    state: &AppState,
-    project: &project::Model,
-    caller: &user::Model,
-) -> ApiResult<Option<ProjectRole>> {
-    if caller.is_admin || project.owner_id.as_ref() == Some(&caller.id) {
-        return Ok(Some(ProjectRole::Admin));
-    }
-    let collaborator = project_collaborator::Entity::find()
-        .filter(project_collaborator::Column::ProjectId.eq(project.id.clone()))
-        .filter(project_collaborator::Column::UserId.eq(caller.id.clone()))
-        .filter(project_collaborator::Column::PendingInvite.eq(false))
-        .one(&state.db)
-        .await?;
-    Ok(collaborator.map(|collaborator| collaborator.role))
 }
 
 fn title(title: &str) -> ApiResult<String> {
@@ -431,7 +408,7 @@ pub(crate) async fn publish_server(
             updates,
             pins,
             description,
-            client: CLIENT.to_owned(),
+            client: SERVER_CLIENT.to_owned(),
             context: &context,
             authority: Authority::Server,
         },
@@ -1378,7 +1355,7 @@ impl Inputs {
         target: &Target,
         caller: &user::Model,
     ) -> ApiResult<Self> {
-        let role = role(state, &target.row, caller).await?;
+        let role = projects::role_of(&state.db, &target.row.id, caller).await?;
         let (snapshot, view) = snapshot_view(state, &target.project).await?;
         let keys = KeyRing::load(&state.db).await?;
         Ok(Self {

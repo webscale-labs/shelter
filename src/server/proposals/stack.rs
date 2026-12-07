@@ -70,7 +70,6 @@ use crate::server::num::saturating_i64;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::jj_repo::jj_err;
 use crate::server::repo::job;
-use crate::server::repo::snapshot::ResolveError;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::signing::KeyRing;
 
@@ -346,9 +345,7 @@ pub async fn load(snapshot: &Snapshot, base: &CommitId, head: &CommitId) -> ApiR
         }
         let range = ResolvedRevsetExpression::commits(vec![base.clone()])
             .range(&ResolvedRevsetExpression::commits(vec![head.clone()]));
-        let evaluated = range
-            .evaluate(jj)
-            .map_err(|err| ApiError::from(ResolveError::from(err)))?;
+        let evaluated = range.evaluate(jj)?;
         futures::executor::block_on(async {
             // jj's order is children first.
             let mut ids = Vec::new();
@@ -358,7 +355,7 @@ pub async fn load(snapshot: &Snapshot, base: &CommitId, head: &CommitId) -> ApiR
                 if ids.len() == MAX_STACK_COMMITS {
                     return Err(stack_too_large());
                 }
-                ids.push(id.map_err(|err| ApiError::from(ResolveError::from(err)))?);
+                ids.push(id?);
             }
             ids.reverse();
             let raw: Vec<Bytes> = ids
@@ -696,12 +693,7 @@ pub struct MergeGates {
 /// Whether `caller` holds `required` or a higher role. A server admin or the project owner is
 /// an `admin`; `None` is no role.
 fn meets(caller: Option<ProjectRole>, required: ProjectRole) -> bool {
-    let rank = |role: ProjectRole| match role {
-        ProjectRole::Contributor => 0,
-        ProjectRole::Maintainer => 1,
-        ProjectRole::Admin => 2,
-    };
-    caller.is_some_and(|caller| rank(caller) >= rank(required))
+    caller.is_some_and(|caller| caller >= required)
 }
 
 /// The merge gates of each group of `stack` (Section 4, step 6), for a caller with the role

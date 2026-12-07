@@ -22,6 +22,29 @@ pub enum ProjectRole {
     Contributor,
 }
 
+impl ProjectRole {
+    /// The role's place in the hierarchy: each role holds the rights of the lower ones.
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Contributor => 0,
+            Self::Maintainer => 1,
+            Self::Admin => 2,
+        }
+    }
+}
+
+impl Ord for ProjectRole {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+impl PartialOrd for ProjectRole {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Discriminator for a [`crate::server::entities::work_item::Model`].
 #[treat::schema(rename_all = "snake_case")]
 #[derive(

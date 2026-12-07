@@ -27,6 +27,8 @@ use shelter_proto::http::CONTENT_TYPE_OBJECT;
 use shelter_proto::http::CONTENT_TYPE_PROTOBUF;
 use shelter_proto::http::ERROR_CODE_HEADER;
 use shelter_proto::http::MAX_HAS_IDS;
+use shelter_proto::http::error_code;
+use shelter_proto::ids::is_lower_hex;
 use shelter_proto::pack::Encoding;
 use shelter_proto::pack::parse_single_frame;
 use shelter_proto::pb;
@@ -245,10 +247,10 @@ async fn with_error_body(response: Response) -> Response {
     let code = match status {
         StatusCode::NOT_FOUND => "not_found",
         StatusCode::UNAUTHORIZED => "unauthorized",
-        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::FORBIDDEN => error_code::FORBIDDEN,
         StatusCode::TOO_MANY_REQUESTS => "rate_limited",
         StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
-        StatusCode::PAYLOAD_TOO_LARGE => "too_large",
+        StatusCode::PAYLOAD_TOO_LARGE => error_code::TOO_LARGE,
         status if status.is_server_error() => "internal",
         _ => "bad_message",
     };
@@ -587,16 +589,9 @@ pub async fn project_delete(
     check_maintainer(state, &key, caller).await?;
     // Checked once the project is known to exist (§5.14).
     let guard = match param(params, "project_id") {
-        Some(hex)
-            if !hex.is_empty()
-                && hex
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
-        {
-            hex::decode(hex)
-                .map_err(|_| bad_project_id())
-                .and_then(|bytes| project_id_guard(&bytes))
-        }
+        Some(hex) if !hex.is_empty() && is_lower_hex(hex) => hex::decode(hex)
+            .map_err(|_| bad_project_id())
+            .and_then(|bytes| project_id_guard(&bytes)),
         Some(_) => Err(bad_project_id()),
         None => Ok(None),
     };

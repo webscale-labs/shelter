@@ -19,15 +19,10 @@ use crate::AppState;
 use crate::server::entities::project;
 use crate::server::error::ApiResult;
 use crate::server::projects;
-use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::storage::now_millis;
 
 /// How long a scheduled deletion waits before the project is permanently deleted.
 pub const DELETION_DELAY: TimeDelta = TimeDelta::days(7);
-
-pub(crate) fn storage_id(project: &project::Model) -> StorageProjectId {
-    StorageProjectId::new(project.id.uuid().into_bytes())
-}
 
 /// When the pending permanent deletion of `project` is due. `None` when no deletion is
 /// scheduled, and also when the schedule's date is unreadable.
@@ -38,7 +33,7 @@ pub(crate) async fn deletion_due(
     let at = state
         .registry
         .storage()
-        .deletion_at(storage_id(project))
+        .deletion_at(projects::storage_id(project))
         .await?;
     Ok(at.and_then(DateTime::from_timestamp_millis))
 }
@@ -54,7 +49,7 @@ pub(crate) async fn schedule_deletion(state: &AppState, project: &project::Model
     state
         .registry
         .storage()
-        .schedule_deletion(storage_id(project), due.timestamp_millis())
+        .schedule_deletion(projects::storage_id(project), due.timestamp_millis())
         .await
 }
 
@@ -65,7 +60,7 @@ pub(crate) async fn cancel_deletion(state: &AppState, project: &project::Model) 
     state
         .registry
         .storage()
-        .cancel_deletion(storage_id(project))
+        .cancel_deletion(projects::storage_id(project))
         .await
 }
 
@@ -97,9 +92,6 @@ pub fn spawn_due_janitor(state: AppState) {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use sea_orm::ColumnTrait as _;
-    use sea_orm::EntityTrait;
-    use sea_orm::QueryFilter;
     use shelter_proto::ObjectKind;
     use shelter_proto::pb;
 
@@ -158,9 +150,7 @@ mod tests {
     }
 
     async fn model(state: &AppState, path: &str) -> project::Model {
-        project::Entity::find()
-            .filter(project::Column::Path.eq(path))
-            .one(&state.db)
+        projects::find_by_path(&state.db, path)
             .await
             .unwrap()
             .expect("the project row exists")
@@ -188,7 +178,7 @@ mod tests {
         assert!(
             store
                 .storage
-                .project_exists(super::storage_id(&row))
+                .project_exists(projects::storage_id(&row))
                 .await
                 .unwrap()
         );
@@ -199,7 +189,7 @@ mod tests {
         let store = TestStore::new().await;
         let state = demo(&store).await;
         let row = model(&state, "alice/demo").await;
-        let id = super::storage_id(&row);
+        let id = projects::storage_id(&row);
 
         store
             .storage
@@ -215,9 +205,7 @@ mod tests {
         }
         assert!(!store.storage.project_exists(id).await.unwrap());
         assert!(
-            project::Entity::find()
-                .filter(project::Column::Path.eq("alice/demo"))
-                .one(&state.db)
+            projects::find_by_path(&state.db, "alice/demo")
                 .await
                 .unwrap()
                 .is_none()
@@ -256,7 +244,7 @@ mod tests {
         let store = TestStore::new().await;
         let state = demo(&store).await;
         let row = model(&state, "alice/demo").await;
-        let id = super::storage_id(&row);
+        let id = projects::storage_id(&row);
 
         store
             .storage

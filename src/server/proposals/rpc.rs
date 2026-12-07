@@ -24,15 +24,9 @@ use super::web_index;
 use super::web_index::{ProposalIndexData, ProposalPreview};
 use crate::AppState;
 use crate::server::auth::SignedIn;
-use crate::server::entities::user;
 use crate::server::enums::{ProposalReviewState, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::reads;
-
-/// The signed-in caller.
-fn caller(signed_in: &Extract<SignedIn>) -> &user::Model {
-    signed_in.0.0.user()
-}
 
 /// `err` as an issue of the form field at `field`.
 fn issue_at<T>(err: ApiError, field: FieldPath<T>) -> ActionError {
@@ -66,7 +60,7 @@ pub async fn project_proposals(
         limit,
     };
     let path = reads::project_path(&path)?;
-    service::list(state, caller(&signed_in), &path, filter).await
+    service::list(state, signed_in.user(), &path, filter).await
 }
 
 /// The counts, authors, propose-able bookmarks, and recently merged proposals of the project at
@@ -78,7 +72,7 @@ pub async fn proposal_index(
     path: String,
 ) -> ApiResult<ProposalIndexData> {
     let path = reads::project_path(&path)?;
-    web_index::index(state, caller(&signed_in), &path).await
+    web_index::index(state, signed_in.user(), &path).await
 }
 
 /// The stack, derived title and body, and Tier 2 choke points of proposing `bookmark` to
@@ -104,7 +98,7 @@ pub async fn proposal_detail(
     number: i32,
 ) -> ApiResult<ProposalDetail> {
     let path = reads::project_path(&path)?;
-    service::detail(state, caller(&signed_in), &path, number).await
+    service::detail(state, signed_in.user(), &path, number).await
 }
 
 /// The form that proposes the changes of `bookmark` to `to_bookmark`.
@@ -142,7 +136,7 @@ pub async fn create_proposal(
         closes: form.closes,
         source: ProposalSource::Bookmark(form.bookmark),
     };
-    let created = service::create(state, caller(&signed_in), &path, input)
+    let created = service::create(state, signed_in.user(), &path, input)
         .await
         .map_err(|err| match err.code {
             "bad_title" => issue_at(err, treat::field!(NewProposalForm.title)),
@@ -182,7 +176,7 @@ pub async fn edit_proposal(
         state: None,
         closes: Some(form.closes),
     };
-    service::update(state, caller(&signed_in), &path, form.number, patch)
+    service::update(state, signed_in.user(), &path, form.number, patch)
         .await
         .map_err(|err| match err.code {
             "bad_title" => issue_at(err, treat::field!(EditProposalForm.title)),
@@ -206,7 +200,7 @@ pub async fn set_proposal_state(
         state: Some(proposal_state),
         ..ProposalPatch::default()
     };
-    service::update(state, caller(&signed_in), &path, number, patch).await
+    service::update(state, signed_in.user(), &path, number, patch).await
 }
 
 /// Adds a cut point after `change_id`.
@@ -219,7 +213,7 @@ pub async fn add_proposal_cut(
     change_id: String,
 ) -> ApiResult<ProposalDetail> {
     let path = reads::project_path(&path)?;
-    service::set_cut(state, caller(&signed_in), &path, number, &change_id, None).await
+    service::set_cut(state, signed_in.user(), &path, number, &change_id, None).await
 }
 
 /// Moves the cut point after `from` to after `to`.
@@ -233,7 +227,7 @@ pub async fn move_proposal_cut(
     to: String,
 ) -> ApiResult<ProposalDetail> {
     let path = reads::project_path(&path)?;
-    service::set_cut(state, caller(&signed_in), &path, number, &to, Some(&from)).await
+    service::set_cut(state, signed_in.user(), &path, number, &to, Some(&from)).await
 }
 
 /// Removes the cut point after `change_id`.
@@ -246,7 +240,7 @@ pub async fn remove_proposal_cut(
     change_id: String,
 ) -> ApiResult<ProposalDetail> {
     let path = reads::project_path(&path)?;
-    service::remove_cut(state, caller(&signed_in), &path, number, &change_id).await
+    service::remove_cut(state, signed_in.user(), &path, number, &change_id).await
 }
 
 /// Marks an individual merge group as draft or ready for review.
@@ -260,7 +254,7 @@ pub async fn set_proposal_group_draft(
     draft: bool,
 ) -> ApiResult<()> {
     let path = reads::project_path(&path)?;
-    service::set_group_draft(state, caller(&signed_in), &path, number, &group_id, draft).await
+    service::set_group_draft(state, signed_in.user(), &path, number, &group_id, draft).await
 }
 
 /// Submits a review of proposal `#number`: `approved`, `changes_requested`, or `commented`, of
@@ -285,7 +279,7 @@ pub async fn submit_proposal_review(
         scope: group_id.map(|group_id| ReviewScope { group_id }),
         head_commit_id,
     };
-    reviews::submit(state, caller(&signed_in), &path, number, input).await
+    reviews::submit(state, signed_in.user(), &path, number, input).await
 }
 
 /// The reviews of proposal `#number`, oldest first.
@@ -309,7 +303,7 @@ pub async fn proposal_review_progress(
     number: i32,
 ) -> ApiResult<ProposalReviewProgress> {
     let path = reads::project_path(&path)?;
-    reviews::progress(state, caller(&signed_in), &path, number).await
+    reviews::progress(state, signed_in.user(), &path, number).await
 }
 
 /// Marks the file `file_path` of proposal `#number` viewed at its current content, or clears
@@ -324,7 +318,7 @@ pub async fn set_proposal_file_viewed(
     viewed: bool,
 ) -> ApiResult<ProposalReviewProgress> {
     let path = reads::project_path(&path)?;
-    let caller = caller(&signed_in);
+    let caller = signed_in.user();
     reviews::set_file_viewed(state, caller, &path, number, &file_path, viewed).await
 }
 
@@ -340,7 +334,7 @@ pub async fn set_proposal_change_reviewed(
     reviewed: bool,
 ) -> ApiResult<ProposalReviewProgress> {
     let path = reads::project_path(&path)?;
-    let caller = caller(&signed_in);
+    let caller = signed_in.user();
     reviews::set_change_reviewed(state, caller, &path, number, &change_id, reviewed).await
 }
 
@@ -354,7 +348,7 @@ pub async fn comment_on_proposal(
     body: String,
 ) -> ApiResult<()> {
     let path = reads::project_path(&path)?;
-    reviews::add_comment(state, caller(&signed_in), &path, number, &body).await
+    reviews::add_comment(state, signed_in.user(), &path, number, &body).await
 }
 
 /// The activity timeline of proposal `#number`: comments, reviews, events, and revisions,
@@ -379,7 +373,7 @@ pub async fn proposal_evolution(
     number: i32,
 ) -> ApiResult<ProposalEvolution> {
     let path = reads::project_path(&path)?;
-    evolution::evolution(state, caller(&signed_in), &path, number).await
+    evolution::evolution(state, signed_in.user(), &path, number).await
 }
 
 /// The interdiff of proposal `#number` from revision `from` (default: the one before `to`) to
@@ -409,7 +403,7 @@ pub async fn proposal_threads(
     revision: Option<i64>,
 ) -> ApiResult<DiffThreads> {
     let path = reads::project_path(&path)?;
-    threads::list(state, caller(&signed_in), &path, number, revision).await
+    threads::list(state, signed_in.user(), &path, number, revision).await
 }
 
 /// Positions visible threads on the old and new sides of a displayed combined diff.
@@ -423,7 +417,7 @@ pub async fn proposal_range_threads(
     to: String,
 ) -> ApiResult<RangeThreads> {
     let path = reads::project_path(&path)?;
-    threads::list_range(state, caller(&signed_in), &path, number, &from, &to).await
+    threads::list_range(state, signed_in.user(), &path, number, &from, &to).await
 }
 
 /// Opens a diff thread with its first comment.
@@ -436,7 +430,7 @@ pub async fn create_proposal_thread(
     thread: ThreadDraft,
 ) -> ApiResult<DiffThread> {
     let path = reads::project_path(&path)?;
-    threads::create(state, caller(&signed_in), &path, number, thread.into()).await
+    threads::create(state, signed_in.user(), &path, number, thread.into()).await
 }
 
 /// Replies to diff thread `thread_id`.
@@ -452,7 +446,7 @@ pub async fn reply_proposal_thread(
 ) -> ApiResult<DiffComment> {
     let path = reads::project_path(&path)?;
     let input = threads::NewComment { body, pending };
-    threads::reply(state, caller(&signed_in), &path, number, &thread_id, input).await
+    threads::reply(state, signed_in.user(), &path, number, &thread_id, input).await
 }
 
 /// Edits the caller's comment `comment_id` of diff thread `thread_id`.
@@ -467,7 +461,7 @@ pub async fn edit_proposal_thread_comment(
     body: String,
 ) -> ApiResult<DiffComment> {
     let path = reads::project_path(&path)?;
-    let user = caller(&signed_in);
+    let user = signed_in.user();
     let input = threads::CommentEdit { body };
     threads::edit_comment(state, user, &path, number, &thread_id, &comment_id, input).await
 }
@@ -483,7 +477,7 @@ pub async fn delete_proposal_thread_comment(
     comment_id: String,
 ) -> ApiResult<DeletedComment> {
     let path = reads::project_path(&path)?;
-    let user = caller(&signed_in);
+    let user = signed_in.user();
     threads::delete_comment(state, user, &path, number, &thread_id, &comment_id).await
 }
 
@@ -498,15 +492,7 @@ pub async fn resolve_proposal_thread(
     resolved: bool,
 ) -> ApiResult<DiffThread> {
     let path = reads::project_path(&path)?;
-    threads::set_resolved(
-        state,
-        caller(&signed_in),
-        &path,
-        number,
-        &thread_id,
-        resolved,
-    )
-    .await
+    threads::set_resolved(state, signed_in.user(), &path, number, &thread_id, resolved).await
 }
 
 /// Plans the merge `options` describes of proposal `#number`, without publishing it.
@@ -519,7 +505,7 @@ pub async fn preview_merge(
     options: MergeOptions,
 ) -> ApiResult<MergeResult> {
     let path = reads::project_path(&path)?;
-    merge::preview(state, caller(&signed_in), &path, number, options.into()).await
+    merge::preview(state, signed_in.user(), &path, number, options.into()).await
 }
 
 /// Merges the next groups of proposal `#number` into its target bookmark as `options` describes,
@@ -533,5 +519,5 @@ pub async fn merge_proposal(
     options: MergeOptions,
 ) -> ApiResult<MergeResult> {
     let path = reads::project_path(&path)?;
-    merge::merge(state, caller(&signed_in), &path, number, options.into()).await
+    merge::merge(state, signed_in.user(), &path, number, options.into()).await
 }

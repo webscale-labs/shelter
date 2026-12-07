@@ -1,4 +1,4 @@
-//! Helpers of the hand-written SQLite list queries.
+//! Helpers of the hand-written SQLite queries and their list pages.
 
 use sea_orm::{DbBackend, Statement, Value};
 

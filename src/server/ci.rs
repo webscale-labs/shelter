@@ -14,10 +14,7 @@ use anyhow::{Context as _, bail, ensure};
 use jj_lib::backend::{CommitId, TreeValue};
 use jj_lib::repo::Repo as _;
 use sea_orm::sea_query::StringLen;
-use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbBackend, DbErr, FromQueryResult, Statement, Value,
-};
-use treat::axum::http::StatusCode;
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
 
@@ -25,6 +22,7 @@ use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects::read_project_header;
+use crate::server::query::statement;
 use crate::server::reads::project_path;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::storage::ProjectPath;
@@ -125,7 +123,7 @@ async fn add_missing_columns(db: &DatabaseConnection) -> Result<(), DbErr> {
     struct Column {
         name: String,
     }
-    let present = Column::find_by_statement(sql(
+    let present = Column::find_by_statement(statement(
         "SELECT name FROM pragma_table_info('proposal_ci_runs')",
         [],
     ))
@@ -133,7 +131,7 @@ async fn add_missing_columns(db: &DatabaseConnection) -> Result<(), DbErr> {
     .await?;
     for column in ["base_commit_id", "report"] {
         if !present.iter().any(|present| present.name == column) {
-            db.execute_raw(sql(
+            db.execute_raw(statement(
                 &format!("ALTER TABLE proposal_ci_runs ADD COLUMN {column} TEXT"),
                 [],
             ))
@@ -144,7 +142,7 @@ async fn add_missing_columns(db: &DatabaseConnection) -> Result<(), DbErr> {
 }
 
 pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(sql(
+    db.execute_raw(statement(
         "CREATE TABLE IF NOT EXISTS proposal_ci_runs (
              proposal_id TEXT NOT NULL REFERENCES proposals (id) ON DELETE CASCADE,
              commit_id TEXT NOT NULL,
@@ -160,7 +158,7 @@ pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     .await?;
     add_missing_columns(db).await?;
     // The single active slot is global, not per project. SQLite enforces it across requests.
-    db.execute_raw(sql(
+    db.execute_raw(statement(
         "CREATE UNIQUE INDEX IF NOT EXISTS proposal_ci_one_active ON proposal_ci_runs (status) WHERE status = 'running'",
         [],
     ))
@@ -169,7 +167,7 @@ pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
 }
 
 pub(crate) async fn mark_interrupted(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(sql(
+    db.execute_raw(statement(
         "UPDATE proposal_ci_runs SET status = 'error', log = 'The server stopped before this run completed.' WHERE status = 'running'",
         [],
     ))
@@ -324,7 +322,7 @@ pub struct ProposalCheck {
 }
 
 async fn can_maintain(state: &AppState, viewer: &SignedIn, path: &str) -> ApiResult<bool> {
-    Ok(read_project_header(&state.db, viewer.0.user(), path)
+    Ok(read_project_header(&state.db, viewer.user(), path)
         .await?
         .is_some_and(|header| header.can_maintain))
 }
@@ -353,7 +351,7 @@ async fn read_run(
     number: i64,
     commit: &str,
 ) -> Result<Option<CheckRun>, DbErr> {
-    StoredRun::find_by_statement(sql(
+    StoredRun::find_by_statement(statement(
         "WITH target AS (
              SELECT p.id FROM proposals p JOIN work_items w ON w.id = p.work_item_id
              JOIN projects j ON j.id = w.project_id WHERE j.path = ?1 AND w.scoped_id = ?2
@@ -382,7 +380,7 @@ pub(crate) async fn recorded_run(
     proposal: &str,
     commit: &str,
 ) -> Result<Option<RecordedRun>, DbErr> {
-    RecordedRun::find_by_statement(sql(
+    RecordedRun::find_by_statement(statement(
         "SELECT base_commit_id, status FROM proposal_ci_runs
          WHERE proposal_id = ? AND commit_id = ? AND status != 'running'",
         [proposal.into(), commit.into()],
@@ -463,14 +461,9 @@ pub async fn run_proposal_check(
     let form = form.into_inner();
     let path = project_path(&form.path)?;
     if !can_maintain(state, &viewer.0, &form.path).await? {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Only project maintainers can run checks",
-        )
-        .into());
+        return Err(ApiError::forbidden("Only project maintainers can run checks").into());
     }
-    let user = viewer.0.0.user();
+    let user = viewer.user();
     let detail = crate::server::proposals::service::detail(state, user, &path, form.number).await?;
     let is_current = detail.groups.iter().any(|group| {
         group.id == form.group
@@ -537,17 +530,13 @@ fn busy() -> ApiError {
     )
 }
 
-pub(super) fn sql<const N: usize>(query: &str, values: [Value; N]) -> Statement {
-    Statement::from_sql_and_values(DbBackend::Sqlite, query, values)
-}
-
 pub(super) async fn claim(
     db: &DatabaseConnection,
     proposal: &str,
     commit: &str,
     base: &str,
 ) -> Result<bool, DbErr> {
-    let result = db.execute_raw(sql(
+    let result = db.execute_raw(statement(
         "INSERT INTO proposal_ci_runs (proposal_id, commit_id, base_commit_id, status)
          SELECT ?, ?, ?, 'running' WHERE NOT EXISTS (SELECT 1 FROM proposal_ci_runs WHERE status = 'running')
          ON CONFLICT (proposal_id, commit_id) DO UPDATE SET status = 'running', log = '', elapsed_ms = NULL, base_commit_id = ?",
@@ -589,7 +578,7 @@ pub(super) async fn run(
         });
     if let Err(error) = state
         .db
-        .execute_raw(sql(
+        .execute_raw(statement(
             "UPDATE proposal_ci_runs SET status = ?, log = ?, elapsed_ms = ?, report = ?
          WHERE proposal_id = ? AND commit_id = ? AND status = 'running'",
             [
@@ -744,7 +733,7 @@ mod tests {
         };
         mark_interrupted(&db).await.unwrap();
         assert!(claim(&db, "proposal", waiting, "base").await.unwrap());
-        let previous: CheckRun = StoredRun::find_by_statement(sql(
+        let previous: CheckRun = StoredRun::find_by_statement(statement(
             "SELECT status, log, elapsed_ms, report FROM proposal_ci_runs WHERE proposal_id = ? AND commit_id = ?",
             ["proposal".into(), claimed.into()],
         )).one(&db).await.unwrap().unwrap().into();

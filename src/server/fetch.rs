@@ -39,6 +39,7 @@ use prost::Message as _;
 use shelter_proto::ObjectKind;
 use shelter_proto::http::CAPABILITY_ABORT_RECORD;
 use shelter_proto::http::CONTENT_TYPE_FETCH;
+use shelter_proto::http::error_code;
 use shelter_proto::pack;
 use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
@@ -53,7 +54,7 @@ use treat::axum::http::header;
 use treat::axum::response::IntoResponse;
 use treat::axum::response::Response;
 
-use crate::server::api::if_none_match;
+use crate::server::api::{IMMUTABLE_PRIVATE, if_none_match};
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::project::PackMeta;
@@ -463,10 +464,7 @@ pub async fn clone_body(
     }
     let etag = format!("\"{hash}\"");
     let cache_headers = [
-        (
-            header::CACHE_CONTROL,
-            "private, max-age=31536000, immutable".to_owned(),
-        ),
+        (header::CACHE_CONTROL, IMMUTABLE_PRIVATE.to_owned()),
         (header::ETAG, etag.clone()),
     ];
     let Some(snapshot) = project.storage.read_clone(project.id, hash).await? else {
@@ -485,7 +483,7 @@ pub async fn clone_body(
 
 fn clone_expired() -> ApiError {
     ApiError::not_found(
-        "clone_expired",
+        error_code::CLONE_EXPIRED,
         "this clone snapshot has been superseded; fetch again",
     )
 }

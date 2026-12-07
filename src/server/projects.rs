@@ -21,6 +21,7 @@ use crate::server::entities::{issue, project, project_collaborator, proposal, us
 use crate::server::enums::{IssueState, ProjectRole, ProposalState};
 use crate::server::num::saturating_i64;
 use crate::server::storage::ProjectId as StorageProjectId;
+use crate::server::storage::ProjectPath;
 use crate::server::typeid::{ProjectId, UserId};
 
 #[treat::schema]
@@ -85,7 +86,7 @@ pub async fn project_header(
     signed_in: treat::extract::Extract<SignedIn>,
     path: String,
 ) -> treat::Result<Option<ProjectHeader>> {
-    Ok(read_project_header(&state.db, signed_in.0.0.user(), &path).await?)
+    Ok(read_project_header(&state.db, signed_in.user(), &path).await?)
 }
 
 pub async fn read_project_header<C: ConnectionTrait>(
@@ -129,6 +130,18 @@ pub async fn find_by_path<C: ConnectionTrait>(
         .await
 }
 
+/// The storage path of the row `project`, whose path was valid when it was written.
+pub fn storage_path(project: &project::Model) -> treat::Result<ProjectPath> {
+    ProjectPath::parse(&project.path).ok_or_else(|| {
+        treat::Error::internal(format!("project row with invalid path {:?}", project.path))
+    })
+}
+
+/// The storage ID of the row `project`: both stores key a project by the same UUID.
+pub fn storage_id(project: &project::Model) -> StorageProjectId {
+    StorageProjectId::new(project.id.uuid().into_bytes())
+}
+
 /// The collaborator roles that maintain a project.
 const MAINTAINER_ROLES: [ProjectRole; 2] = [ProjectRole::Admin, ProjectRole::Maintainer];
 
@@ -140,7 +153,9 @@ pub async fn can_maintain<C: ConnectionTrait>(
     project_id: &ProjectId,
     user: &user::Model,
 ) -> Result<bool, DbErr> {
-    holds_role(db, project_id, user, &MAINTAINER_ROLES).await
+    Ok(role_of(db, project_id, user)
+        .await?
+        .is_some_and(|role| role >= ProjectRole::Maintainer))
 }
 
 /// Every user [`can_maintain`] accepts for `project`: the server admins, the owner, and the
@@ -180,19 +195,18 @@ pub async fn project_admin<C: ConnectionTrait>(
     project_id: &ProjectId,
     user: &user::Model,
 ) -> Result<bool, DbErr> {
-    holds_role(db, project_id, user, &[ProjectRole::Admin]).await
+    Ok(role_of(db, project_id, user).await? == Some(ProjectRole::Admin))
 }
 
-/// Whether `user` is a server admin, the owner of the project `project_id`, or a collaborator
-/// with an accepted invite and one of `roles`.
-async fn holds_role<C: ConnectionTrait>(
+/// The role of `user` in the project `project_id`: `admin` for a server admin or the project's
+/// owner, else the role of an accepted collaborator invite.
+pub async fn role_of<C: ConnectionTrait>(
     db: &C,
     project_id: &ProjectId,
     user: &user::Model,
-    roles: &[ProjectRole],
-) -> Result<bool, DbErr> {
+) -> Result<Option<ProjectRole>, DbErr> {
     if user.is_admin {
-        return Ok(true);
+        return Ok(Some(ProjectRole::Admin));
     }
     let owns = project::Entity::find_by_id(project_id.clone())
         .filter(project::Column::OwnerId.eq(user.id.clone()))
@@ -200,16 +214,15 @@ async fn holds_role<C: ConnectionTrait>(
         .await?
         > 0;
     if owns {
-        return Ok(true);
+        return Ok(Some(ProjectRole::Admin));
     }
-    let collaborates = project_collaborator::Entity::find()
+    let collaborator = project_collaborator::Entity::find()
         .filter(project_collaborator::Column::ProjectId.eq(project_id.clone()))
         .filter(project_collaborator::Column::UserId.eq(user.id.clone()))
         .filter(project_collaborator::Column::PendingInvite.eq(false))
-        .filter(project_collaborator::Column::Role.is_in(roles.iter().copied()))
-        .count(db)
+        .one(db)
         .await?;
-    Ok(collaborates > 0)
+    Ok(collaborator.map(|collaborator| collaborator.role))
 }
 
 /// The [`project::Model`] of a [`pb::ProjectInfo`] record: no owner, and the default merge policy

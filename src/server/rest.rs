@@ -102,6 +102,7 @@ use jj_lib::object_id::ObjectId as _;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use shelter_proto::rest::AUTHOR_CALLER;
 use treat::axum::Json;
 use treat::axum::body::{Body, Bytes};
 use treat::axum::http::HeaderValue;
@@ -200,7 +201,7 @@ async fn resource(
             let filter = ProposalFilter {
                 state: param(query, "state").map(proposal_state).transpose()?,
                 author: param(query, "author").map(|author| match author {
-                    "@me" => caller.username.clone(),
+                    AUTHOR_CALLER => caller.username.clone(),
                     author => author.to_owned(),
                 }),
                 source_ref: param(query, "source_ref").map(str::to_owned),

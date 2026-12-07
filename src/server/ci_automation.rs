@@ -13,12 +13,13 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use treat::extract::Extract;
 
 use super::ci::guest::{self, PreparedGuest};
-use super::ci::{self, CheckStatus, Runner, sql};
+use super::ci::{self, CheckStatus, Runner};
 use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_cache;
 use crate::server::nix_store;
+use crate::server::query::statement;
 use crate::server::reads::project_path;
 use crate::server::repo::files::{EntryKind, PathRead};
 use crate::server::storage::{BuildArtifact, ProjectPath, now_millis};
@@ -33,7 +34,7 @@ const MAX_DESCRIPTION_BYTES: usize = 4096;
 const MAX_QUEUED_EVALUATIONS: i64 = 32;
 
 pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(sql(
+    db.execute_raw(statement(
         "CREATE TABLE IF NOT EXISTS sandbox_jobs (
              id INTEGER PRIMARY KEY,
              project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
@@ -56,13 +57,13 @@ pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_commit ON sandbox_jobs (project_id, commit_id, kind, id)",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_proposal ON sandbox_jobs (proposal_id, commit_id, id)",
     ] {
-        db.execute_raw(sql(index, [])).await?;
+        db.execute_raw(statement(index, [])).await?;
     }
     Ok(())
 }
 
 pub(super) async fn recover(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(sql(
+    db.execute_raw(statement(
         "UPDATE sandbox_jobs SET status = 'queued' WHERE status = 'running'",
         [],
     ))
@@ -77,7 +78,7 @@ pub(crate) async fn queue_trunk(
     before: Option<&str>,
     after: &str,
 ) -> Result<(), DbErr> {
-    tx.execute_raw(sql(
+    tx.execute_raw(statement(
         "INSERT INTO sandbox_jobs (project_id, kind, job_key, before_commit, commit_id)
          VALUES (?, 'trunk', ?, ?, ?) ON CONFLICT (project_id, kind, job_key) DO NOTHING",
         [
@@ -100,7 +101,7 @@ pub(crate) async fn queue_proposal(
     base: &str,
     version: i32,
 ) -> Result<(), DbErr> {
-    tx.execute_raw(sql(
+    tx.execute_raw(statement(
         "INSERT INTO sandbox_jobs (project_id, kind, job_key, proposal_id, proposal_number, commit_id, before_commit)
          VALUES (?, 'proposal', ?, ?, ?, ?, ?) ON CONFLICT (project_id, kind, job_key) DO NOTHING",
         [project.to_string().into(), format!("{proposal}:{version}").into(), proposal.to_string().into(), number.into(), commit.into(), base.into()],
@@ -233,7 +234,7 @@ impl Revision {
     }
 
     async fn recorded(&self, state: &AppState) -> ApiResult<Option<FlakeEvaluation>> {
-        let Some(row) = StoredEvaluation::find_by_statement(sql(
+        let Some(row) = StoredEvaluation::find_by_statement(statement(
             "SELECT status, manifest, changes, log FROM sandbox_jobs
              WHERE project_id = ? AND commit_id = ?
              AND (kind = 'trunk' OR (kind = 'eval' AND (job_key = ? OR status = 'passed')))
@@ -325,7 +326,7 @@ pub async fn evaluate_flake(
     }
     let inserted = state
         .db
-        .execute_raw(sql(
+        .execute_raw(statement(
             "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id)
              SELECT ?1, 'eval', ?3, ?2
              WHERE NOT EXISTS (
@@ -392,7 +393,7 @@ pub(crate) fn spawn(state: &AppState) {
 }
 
 async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr> {
-    let Some(job) = Job::find_by_statement(sql(
+    let Some(job) = Job::find_by_statement(statement(
         "SELECT s.id, s.kind, p.path, s.commit_id, s.before_commit, s.proposal_id, s.proposal_number
          FROM sandbox_jobs s JOIN projects p ON p.id = s.project_id WHERE s.id = coalesce(
              (SELECT min(id) FROM sandbox_jobs WHERE kind IN ('trunk', 'proposal') AND status = 'queued'),
@@ -405,7 +406,7 @@ async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr>
     };
     let claimed = state
         .db
-        .execute_raw(sql(
+        .execute_raw(statement(
             "UPDATE sandbox_jobs SET status = 'running' WHERE id = ? AND status = 'queued'",
             [job.id.into()],
         ))
@@ -422,7 +423,7 @@ async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr>
     }
     state
         .db
-        .execute_raw(sql(
+        .execute_raw(statement(
             "UPDATE sandbox_jobs SET status = ?, manifest = ?, changes = ?, log = ? WHERE id = ?",
             [
                 sea_orm::ActiveEnum::to_value(&result.status).into(),

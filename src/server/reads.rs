@@ -75,11 +75,15 @@ impl From<&backend::Signature> for Person {
         Self {
             name: signature.name.clone(),
             email: signature.email.clone(),
-            timestamp: DateTime::from_timestamp_millis(signature.timestamp.timestamp.0)
-                .unwrap_or_default(),
+            timestamp: utc(&signature.timestamp),
             tz_offset_minutes: i64::from(signature.timestamp.tz_offset),
         }
     }
+}
+
+/// The UTC time of a jj timestamp; one outside chrono's range is the Unix epoch.
+pub fn utc(timestamp: &backend::Timestamp) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(timestamp.timestamp.0).unwrap_or_default()
 }
 
 /// A commit with the shortest unique prefixes of its IDs.

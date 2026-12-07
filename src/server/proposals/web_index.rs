@@ -27,6 +27,7 @@ use crate::server::entities::{proposal, user, work_item};
 use crate::server::enums::{ProposalSourceKind, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
+use crate::server::reads;
 use crate::server::repo::diffs::FileDiff;
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
 use crate::server::storage::ProjectPath;
@@ -184,10 +185,7 @@ pub(super) async fn index(
         bookmarks.push(ProposalBookmark {
             name: name.to_owned(),
             head_change_prefix: change_prefix(&info),
-            head_committed_at: DateTime::from_timestamp_millis(
-                info.committer.timestamp.timestamp.0,
-            )
-            .unwrap_or_default(),
+            head_committed_at: reads::utc(&info.committer.timestamp),
         });
         if bookmarks.len() == MAX_BOOKMARKS {
             break;

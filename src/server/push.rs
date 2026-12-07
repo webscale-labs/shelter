@@ -55,6 +55,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use shelter_proto::ObjectKind;
+use shelter_proto::http::error_code;
 use shelter_proto::http::is_valid_ref_name;
 use shelter_proto::pb;
 use shelter_proto::pb::RefKind;
@@ -426,7 +427,7 @@ async fn check_trunk(
     if !rules.may_push {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "trunk_push_forbidden",
+            error_code::TRUNK_PUSH_FORBIDDEN,
             format!(
                 "pushing the default bookmark {trunk} needs a project admin, with direct admin \
                  pushes allowed in the project settings; open a proposal instead"
@@ -478,9 +479,9 @@ async fn check_trunk(
         return Ok(());
     }
     let code = if unverified.is_empty() {
-        "trunk_rule"
+        error_code::TRUNK_RULE
     } else {
-        "unsigned_commits"
+        error_code::UNSIGNED_COMMITS
     };
     Err(ApiError::conflict(
         code,
@@ -727,7 +728,7 @@ async fn verify_closure(project: &Project, overlay: &Overlay) -> ApiResult<()> {
     for id in &order {
         planner.add_commit(id).await.map_err(|err| match err {
             WalkError::NotFound { .. } => ApiError::bad_request(
-                "missing_object",
+                error_code::MISSING_OBJECT,
                 format!(
                     "push is incomplete: {err} (needed by commit {})",
                     hex::encode(id)
@@ -744,7 +745,7 @@ async fn verify_closure(project: &Project, overlay: &Overlay) -> ApiResult<()> {
                 format!(" (at {})", item.path)
             };
             return Err(ApiError::bad_request(
-                "missing_object",
+                error_code::MISSING_OBJECT,
                 format!(
                     "push is incomplete: {} {}{at} is missing",
                     item.kind,
@@ -783,7 +784,7 @@ fn topo_order(
                     }
                 } else if !project.has_object(ObjectKind::Commit, parent) {
                     return Err(ApiError::bad_request(
-                        "missing_object",
+                        error_code::MISSING_OBJECT,
                         format!(
                             "push is incomplete: commit {} has missing parent {}",
                             hex::encode(id),

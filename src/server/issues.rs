@@ -510,7 +510,7 @@ pub async fn project_issues(
     let rows = issue_rows(
         db,
         &state.work_item_search,
-        &viewer.0.0.user().id,
+        &viewer.user().id,
         &project.id,
         &query,
         PAGE_SIZE + 1,
@@ -824,7 +824,7 @@ pub async fn issue_detail(
     number: i32,
 ) -> ApiResult<Option<IssueDetail>> {
     let db = &state.db;
-    let viewer = viewer.0.0.user();
+    let viewer = viewer.user();
     let project = find_project(db, &path).await?;
     let Some(issue) = find_issue(db, &project.id, number).await? else {
         return Ok(None);
@@ -1088,7 +1088,7 @@ pub async fn create_issue(
     form: ValidatedForm<CreateIssueForm>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
-    let number = insert_issue(&state.db, &viewer.0.0.user().id, &form).await?;
+    let number = insert_issue(&state.db, &viewer.user().id, &form).await?;
     Err(treat::redirect_local(issues_href(&form.path, Some(number))?).into())
 }
 
@@ -1212,7 +1212,7 @@ pub async fn vote_on_issue(
 ) -> ApiResult<()> {
     let form = form.into_inner();
     let (_, issue) = require_issue(&state.db, &form.path, form.number).await?;
-    set_vote(&state.db, &viewer.0.0.user().id, issue.id, form.voted).await?;
+    set_vote(&state.db, &viewer.user().id, issue.id, form.voted).await?;
     Ok(())
 }
 
@@ -1265,7 +1265,7 @@ pub async fn comment_on_issue(
     thread_comment::ActiveModel {
         id: Set(ThreadCommentId::new()),
         work_item_id: Set(issue.work_item_id),
-        author_id: Set(viewer.0.0.user().id.clone()),
+        author_id: Set(viewer.user().id.clone()),
         content: Set(body.into()),
         created_at: Set(now),
         updated_at: Set(now),
@@ -1290,7 +1290,7 @@ pub async fn change_issue_state(
     form: ValidatedForm<IssueStateForm>,
 ) -> ApiResult<()> {
     let form = form.into_inner();
-    let issue = manageable_issue(&state.db, viewer.0.0.user(), &form.path, form.number).await?;
+    let issue = manageable_issue(&state.db, viewer.user(), &form.path, form.number).await?;
     let mut active: issue::ActiveModel = issue.into();
     active.state = Set(if form.closed {
         IssueState::Closed
@@ -1347,7 +1347,7 @@ pub async fn edit_issue(
             .at(treat::field!(EditIssueForm.title))
             .into());
     }
-    let issue = manageable_issue(&state.db, viewer.0.0.user(), &form.path, form.number).await?;
+    let issue = manageable_issue(&state.db, viewer.user(), &form.path, form.number).await?;
     let mut active: issue::ActiveModel = issue.into();
     active.name = Set(title.into());
     active.body = Set(form.body.trim().into());
@@ -1363,7 +1363,7 @@ pub async fn delete_issue(
     form: ValidatedForm<DeleteIssueForm>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
-    let issue = manageable_issue(&state.db, viewer.0.0.user(), &form.path, form.number).await?;
+    let issue = manageable_issue(&state.db, viewer.user(), &form.path, form.number).await?;
     // The work item owns the issue, labels, and discussion; deleting it cascades to them.
     work_item::Entity::delete_by_id(issue.work_item_id)
         .exec(&state.db)
@@ -1406,7 +1406,7 @@ pub async fn update_issue_detail(
 ) -> ApiResult<()> {
     let form = form.into_inner();
     let db = &state.db;
-    let viewer = viewer.0.0.user();
+    let viewer = viewer.user();
     let (project, issue) = require_issue(db, &form.path, form.number).await?;
     let manager = can_change_state(db, viewer, &project.id, &issue).await?;
     let managed = match form.kind {

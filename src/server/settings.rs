@@ -17,9 +17,8 @@ use crate::server::entities::{label, project, user};
 use crate::server::enums::ProjectRole;
 use crate::server::error::ApiError;
 use crate::server::projects::{self, can_maintain};
-use crate::server::settings_deletion::{self, cancel_deletion, deletion_due, schedule_deletion};
+use crate::server::settings_deletion::{cancel_deletion, deletion_due, schedule_deletion};
 use crate::server::settings_issue_types::{self, IssueFieldInput, SettingsIssueType};
-use crate::server::storage::ProjectPath;
 
 #[treat::schema]
 pub struct GeneralSettings {
@@ -51,23 +50,12 @@ pub struct DangerSettings {
     pub delete_at: Option<DateTime<Utc>>,
 }
 
-/// The storage path of the stored row `project`, whose path was valid when it was written.
-fn storage_path(project: &project::Model) -> treat::Result<ProjectPath> {
-    ProjectPath::parse(&project.path).ok_or_else(|| {
-        treat::Error::internal(format!("project row with invalid path {:?}", project.path))
-    })
-}
-
 async fn authorized_project(
     state: &AppState,
     viewer: &user::Model,
     path: &str,
 ) -> treat::Result<Option<project::Model>> {
-    let Some(project) = project::Entity::find()
-        .filter(project::Column::Path.eq(path))
-        .one(&state.db)
-        .await?
-    else {
+    let Some(project) = projects::find_by_path(&state.db, path).await? else {
         return Ok(None);
     };
     if !can_maintain(&state.db, &project.id, viewer).await? {
@@ -103,12 +91,12 @@ pub async fn general_settings(
     viewer: Extract<SignedIn>,
     path: String,
 ) -> treat::Result<Option<GeneralSettings>> {
-    let viewer = viewer.0.0.user();
+    let viewer = viewer.user();
     let Some(project) = authorized_project(state, viewer, &path).await? else {
         return Ok(None);
     };
     let can_edit_trunk = projects::project_admin(&state.db, &project.id, viewer).await?;
-    let refs = crate::server::reads::refs(state, &storage_path(&project)?)
+    let refs = crate::server::reads::refs(state, &projects::storage_path(&project)?)
         .await
         .map_err(ApiError::into_error)?;
     let mut bookmarks: Vec<String> = refs
@@ -160,7 +148,7 @@ pub async fn save_project_settings(
     form: ValidatedForm<SaveProjectSettings>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
-    let viewer = viewer.0.0.user();
+    let viewer = viewer.user();
     let project = writable_project(state, viewer, &form.path, &form.project_id).await?;
     apply_settings(state, viewer, project, form).await
 }
@@ -196,7 +184,7 @@ async fn apply_settings(
         .with_status(FailureStatus::FORBIDDEN)
         .into());
     }
-    let path = storage_path(&project)?;
+    let path = projects::storage_path(&project)?;
     if form.default_bookmark != project.default_bookmark {
         let refs = crate::server::reads::refs(state, &path).await?;
         if !refs
@@ -219,7 +207,7 @@ async fn apply_settings(
         .registry
         .update(
             &path,
-            Ok(Some(settings_deletion::storage_id(&project))),
+            Ok(Some(projects::storage_id(&project))),
             pb::UpdateProjectRequest {
                 description: Some(form.description.trim().to_owned()),
                 default_bookmark,
@@ -260,7 +248,7 @@ pub async fn issue_type_settings(
     viewer: Extract<SignedIn>,
     path: String,
 ) -> treat::Result<Option<IssueTypeSettings>> {
-    let Some(project) = authorized_project(state, viewer.0.0.user(), &path).await? else {
+    let Some(project) = authorized_project(state, viewer.user(), &path).await? else {
         return Ok(None);
     };
     Ok(Some(IssueTypeSettings {
@@ -299,7 +287,7 @@ pub async fn save_project_issue_type(
     form: ValidatedForm<SaveProjectIssueType>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
-    let project = writable_project(state, viewer.0.0.user(), &form.path, &form.project_id).await?;
+    let project = writable_project(state, viewer.user(), &form.path, &form.project_id).await?;
     settings_issue_types::save_issue_type(state, &project, &form).await?;
     Err(treat::redirect_local(format!("/{}/settings#issue-types", project.path)).into())
 }
@@ -310,7 +298,7 @@ pub async fn danger_settings(
     viewer: Extract<SignedIn>,
     path: String,
 ) -> treat::Result<Option<DangerSettings>> {
-    let Some(project) = authorized_project(state, viewer.0.0.user(), &path).await? else {
+    let Some(project) = authorized_project(state, viewer.user(), &path).await? else {
         return Ok(None);
     };
     Ok(Some(DangerSettings {
@@ -336,7 +324,7 @@ pub async fn change_project_deletion(
     form: ValidatedForm<ProjectDeletionForm>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
-    let project = writable_project(state, viewer.0.0.user(), &form.path, &form.project_id).await?;
+    let project = writable_project(state, viewer.user(), &form.path, &form.project_id).await?;
     if form.cancel {
         cancel_deletion(state, &project).await?;
     } else if form.confirmation != project.path {
@@ -358,6 +346,7 @@ mod tests {
 
     use super::*;
     use crate::server::project::Limits;
+    use crate::server::storage::ProjectPath;
     use crate::server::typeid::UserId;
     use crate::tests::TestStore;
 
@@ -490,9 +479,7 @@ mod tests {
         let path = "alice/example";
         let state = store.state(Limits::default()).await;
         create_project(&state, path).await;
-        let row = project::Entity::find()
-            .filter(project::Column::Path.eq(path))
-            .one(&state.db)
+        let row = projects::find_by_path(&state.db, path)
             .await
             .unwrap()
             .unwrap();

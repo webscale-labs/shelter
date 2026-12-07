@@ -59,7 +59,7 @@ pub async fn personal_proposals(
     tab: ProposalWorklistTab,
     offset: i64,
 ) -> treat::Result<PersonalProposals> {
-    let viewer = viewer.0.0.user().id.as_str();
+    let viewer = viewer.user().id.as_str();
     let counts = ProposalWorklistCounts::find_by_statement(statement(
         format!(
             "WITH scoped AS (SELECT {SCOPE} AS tab FROM proposals q)

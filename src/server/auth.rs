@@ -315,6 +315,12 @@ fn github_provider(config: &AuthConfig, api_base: &str) -> Option<Provider> {
 #[derive(Clone)]
 pub struct SignedIn(pub Session<ShelterUsers>);
 
+impl SignedIn {
+    pub fn user(&self) -> &user::Model {
+        self.0.user()
+    }
+}
+
 impl Guard for SignedIn {}
 
 treat_auth::guard!(SignedIn, Session<ShelterUsers>, AppState);
@@ -465,6 +471,12 @@ async fn token_user(state: &AppState, token: &str) -> treat::Result<Option<user:
 /// A signed-in server administrator (`user.is_admin`).
 #[derive(Clone, Debug)]
 pub struct Admin(pub Session<ShelterUsers>);
+
+impl Admin {
+    pub fn user(&self) -> &user::Model {
+        self.0.user()
+    }
+}
 
 impl Guard for Admin {}
 
@@ -712,7 +724,7 @@ pub async fn sign_out(
 
 #[treat::rpc]
 pub async fn current_user(signed_in: Extract<SignedIn>) -> CurrentUser {
-    CurrentUser::from(signed_in.0.0.user())
+    CurrentUser::from(signed_in.user())
 }
 
 /// The visitor's user, or `None` when signed out (used on `/sign-in`).
@@ -830,7 +842,7 @@ pub async fn create_invite(
     server_invite::Entity::insert(server_invite::ActiveModel {
         id: Set(ServerInviteId::new()),
         github_login: Set(login),
-        invited_by_user_id: Set(Some(admin.0.0.user().id.clone())),
+        invited_by_user_id: Set(Some(admin.user().id.clone())),
         accepted_user_id: Set(None),
         created_at: Set(Utc::now()),
         accepted_at: Set(None),

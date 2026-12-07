@@ -7,6 +7,7 @@
 use prost::Message as _;
 use shelter_proto::http::CONTENT_TYPE_PROTOBUF;
 use shelter_proto::http::ERROR_CODE_HEADER;
+use shelter_proto::http::error_code;
 use shelter_proto::pack::PackError;
 use shelter_proto::pb;
 use shelter_proto::walk::WalkError;
@@ -58,15 +59,22 @@ impl ApiError {
     }
 
     pub fn forbidden(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::FORBIDDEN, "forbidden", message)
+        Self::new(StatusCode::FORBIDDEN, error_code::FORBIDDEN, message)
     }
 
     pub fn project_not_found(path: impl std::fmt::Display) -> Self {
-        Self::not_found("project_not_found", format!("project {path} not found"))
+        Self::not_found(
+            error_code::PROJECT_NOT_FOUND,
+            format!("project {path} not found"),
+        )
     }
 
     pub fn too_large(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", message)
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            error_code::TOO_LARGE,
+            message,
+        )
     }
 
     pub fn internal(err: impl std::fmt::Display) -> Self {
@@ -156,12 +164,12 @@ const TREAT_CODES: &[(&str, ErrorCode)] = &[
     ("empty_review", ErrorCode::new("empty-review")),
     ("file_not_changed", ErrorCode::new("file-not-changed")),
     ("file_too_large", ErrorCode::new("file-too-large")),
-    ("forbidden", ErrorCode::new("forbidden")),
+    (error_code::FORBIDDEN, ErrorCode::new("forbidden")),
     ("group_not_found", ErrorCode::new("group-not-found")),
     ("internal", ErrorCode::new("internal")),
     ("is_directory", ErrorCode::new("is-directory")),
     ("issue_not_found", ErrorCode::new("issue-not-found")),
-    ("key_exists", ErrorCode::new("key-exists")),
+    (error_code::KEY_EXISTS, ErrorCode::new("key-exists")),
     ("merge_conflict", ErrorCode::new("merge-conflict")),
     ("no_flake", ErrorCode::new("no-flake")),
     ("not_allowed", ErrorCode::new("not-allowed")),
@@ -171,7 +179,10 @@ const TREAT_CODES: &[(&str, ErrorCode)] = &[
     ("operation_not_found", ErrorCode::new("operation-not-found")),
     ("path_not_conflicted", ErrorCode::new("path-not-conflicted")),
     ("path_not_found", ErrorCode::new("path-not-found")),
-    ("project_not_found", ErrorCode::new("project-not-found")),
+    (
+        error_code::PROJECT_NOT_FOUND,
+        ErrorCode::new("project-not-found"),
+    ),
     ("proposal_closed", ErrorCode::new("proposal-closed")),
     ("proposal_exists", ErrorCode::new("proposal-exists")),
     ("proposal_merged", ErrorCode::new("proposal-merged")),
@@ -261,7 +272,9 @@ impl From<prost::DecodeError> for ApiError {
 impl From<WalkError> for ApiError {
     fn from(err: WalkError) -> Self {
         match err {
-            WalkError::NotFound { .. } => Self::bad_request("missing_object", err.to_string()),
+            WalkError::NotFound { .. } => {
+                Self::bad_request(error_code::MISSING_OBJECT, err.to_string())
+            }
             WalkError::Malformed { .. } => Self::bad_request("bad_object", err.to_string()),
             WalkError::Other(_) => Self::internal(err),
         }

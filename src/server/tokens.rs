@@ -19,6 +19,7 @@ use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 use sea_orm::DatabaseConnection;
 use sha2::Digest as _;
+use shelter_proto::http::DEVICE_SCOPE;
 use treat::extract::Extract;
 use treat::{FailureStatus, RequestContext};
 use treat_auth::{ApiToken, ApiTokenKey, AuthStore as _, IssuedApiToken, NewApiToken, SqlStore};
@@ -26,7 +27,7 @@ use treat_auth::{ApiToken, ApiTokenKey, AuthStore as _, IssuedApiToken, NewApiTo
 use crate::AppState;
 use crate::server::auth::{ShelterUsers, SignedIn};
 use crate::server::db;
-use crate::server::device::{CLIENT_NAME, SCOPE};
+use crate::server::device::CLIENT_NAME;
 use crate::server::entities::user;
 use crate::server::storage::Storage;
 
@@ -103,10 +104,10 @@ async fn listed_tokens(
     state: &AppState,
     signed_in: &SignedIn,
 ) -> treat::Result<(Vec<ApiTokenSummary>, Vec<ApiTokenSummary>)> {
-    let tokens = state.auth.api_tokens().list(signed_in.0.user()).await?;
+    let tokens = state.auth.api_tokens().list(signed_in.user()).await?;
     let (sessions, manual): (Vec<_>, Vec<_>) = tokens.iter().partition(|token| {
         // Device login grants `api`; manually issued tokens have no scopes even if named Shelter CLI.
-        token.name == CLIENT_NAME && token.scopes == [SCOPE]
+        token.name == CLIENT_NAME && token.scopes == [DEVICE_SCOPE]
     });
     let summaries = |tokens: Vec<&ApiToken>| -> Vec<ApiTokenSummary> {
         tokens.into_iter().map(ApiTokenSummary::from).collect()
@@ -142,11 +143,7 @@ pub async fn revoke_api_token(
 ) -> treat::Result<bool> {
     let key = parse_key(&key)
         .map_err(|message| treat::Error::public(message).with_status(FailureStatus::BAD_REQUEST))?;
-    state
-        .auth
-        .api_tokens()
-        .revoke(signed_in.0.0.user(), &key)
-        .await
+    state.auth.api_tokens().revoke(signed_in.user(), &key).await
 }
 
 /// Manages the API tokens of a user.
