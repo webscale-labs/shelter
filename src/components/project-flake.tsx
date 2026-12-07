@@ -1,19 +1,23 @@
 import type { FlakeLock, LockNode, LockRef, NixAttr, NixInput, NixOutputs, NixValue } from "$/flake";
 import { type FlakeView, flakeInfo, resolveRevision } from "$/reads";
-import { CommitLine } from "@/components/project-files";
-import { FlakeEvaluationPanel } from "@/components/project-flake-evaluation";
+import { FlakeOutputs } from "@/components/project-flake-outputs";
+import { FlakeBinaryCache, UseFlake } from "@/components/project-flake-use";
+import { Age } from "@/components/project-overview";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
+import { codeHref } from "@/lib/project-route";
 
 /**
  * The Flake section: `/{owner}/{project}/flake[/{rev}]`, what `flake.nix` and `flake.lock` in the root
  * directory of the revision `rev` (the default bookmark when absent) say, read without evaluating
- * anything: the description, the inputs with their locked revisions, `nixConfig`, and the names
- * of the `outputs` function's arguments. The evaluated outputs of the exact commit come last, from
- * an offline sandbox, rendered by their own panel so that they never hold up the static read.
+ * anything: the description, the inputs with their locked revisions, and the names of the
+ * `outputs` function's arguments. The evaluated outputs of the exact commit fill the Outputs
+ * table from an offline sandbox, in their own client component so that they never hold up the
+ * static read.
  */
 export async function ProjectFlake({ path, rev }: { path: string; rev: string | null }) {
   let view: FlakeView | null;
@@ -43,22 +47,51 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
             </EmptyDescription>
           </EmptyHeader>
         </Empty>
-        {commit && <FlakeEvaluationPanel key={commit.commit.commitId} path={path} commit={commit.commit.commitId} evaluate={false} descriptionKnown={false} />}
+        {commit && (
+          <FlakeOutputs key={commit.commit.commitId} path={path} commit={commit.commit.commitId} evaluate={false} />
+        )}
       </div>
     );
   }
   const nix = view.nix;
+  const description = nix?.description?.string ?? null;
+  const lockedAt = latestInputDate(view.lock);
   return (
     <div className="flex min-w-0 flex-col gap-3">
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <Badge tone="neutral" size="sm">
-          <span className="font-mono">{view.rev}</span>
-        </Badge>
-        <span className="text-caption text-muted-foreground">
-          Read from flake.nix and flake.lock without evaluating them.
-        </span>
-      </div>
-      <CommitLine commit={view.commit} />
+      <header className="flex min-w-0 flex-wrap items-start gap-3">
+        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+          <h1 className="font-display text-lead text-foreground">flake.nix</h1>
+          {description !== null && <p className="text-label text-foreground">{description}</p>}
+          <p className="flex flex-wrap items-center gap-x-1.5 text-caption text-muted-foreground">
+            <span>evaluated at</span>
+            <span className="font-mono">{trunkLabel(view.rev)}</span>
+            <span className="font-mono">{view.commit.changeId.slice(0, Math.max(7, view.commit.changePrefixLen))}</span>
+            <span>·</span>
+            <span className="font-mono">{view.commit.commitId.slice(0, 7)}</span>
+            <span>·</span>
+            <Age timestamp={view.commit.committer.timestamp} prefix="last changed" />
+            {lockedAt !== null && (
+              <>
+                <span>·</span>
+                <Age timestamp={lockedAt.toISOString()} prefix="inputs locked" />
+              </>
+            )}
+          </p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {view.lock !== null && (
+            <Button variant="secondary" render={<a href={codeHref(path, view.rev, "flake.lock")} />}>
+              flake.lock
+            </Button>
+          )}
+          {nix !== null && (
+            <Button variant="secondary" render={<a href={codeHref(path, view.rev, "flake.nix")} />}>
+              View flake.nix
+            </Button>
+          )}
+        </div>
+      </header>
+
       {view.problems.length > 0 && (
         <Alert tone="warning">
           <AlertTitle>{view.problems.length === 1 ? "A problem" : "Some problems"} reading the flake</AlertTitle>
@@ -80,92 +113,105 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
           </AlertDescription>
         </Alert>
       )}
-      {nix?.description && (
-        <Card size="sm" className="px-4 py-3 text-label">
-          {nix.description.string !== null ? nix.description.string : <Value value={nix.description} />}
-        </Card>
-      )}
-      <Inputs inputs={nix?.inputs ?? []} lock={view.lock} />
-      {nix && nix.nixConfig.length > 0 && <Attrs title="nixConfig" attrs={nix.nixConfig} />}
-      {nix?.outputs && <Outputs outputs={nix.outputs} />}
-      {nix && nix.attrs.length > 0 && <Attrs title="Other attributes" attrs={nix.attrs} />}
-      <FlakeEvaluationPanel
-        key={view.commit.commitId}
-        path={path}
-        commit={view.commit.commitId}
-        evaluate={nix !== null}
-        descriptionKnown={nix?.description?.string != null}
-      />
+
+      <div className="flex min-w-0 flex-col gap-4 lg:flex-row lg:items-start">
+        <div className="flex min-w-0 flex-1 flex-col gap-3.5">
+          <UseFlake path={path} commit={view.commit.commitId} />
+          <FlakeOutputs
+            key={view.commit.commitId}
+            path={path}
+            commit={view.commit.commitId}
+            evaluate={nix !== null}
+          />
+          {nix && (nix.nixConfig.length > 0 || nix.attrs.length > 0 || nix.outputs !== null) && (
+            <details className="text-caption">
+              <summary className="cursor-pointer text-muted-foreground">Everything else in flake.nix</summary>
+              <div className="mt-2 flex flex-col gap-3">
+                {nix.outputs !== null && <Outputs outputs={nix.outputs} />}
+                {nix.nixConfig.length > 0 && <Attrs title="nixConfig" attrs={nix.nixConfig} />}
+                {nix.attrs.length > 0 && <Attrs title="Other attributes" attrs={nix.attrs} />}
+              </div>
+            </details>
+          )}
+        </div>
+        <aside className="flex min-w-0 w-full shrink-0 flex-col gap-2.5 lg:w-[300px]">
+          <InputsCard inputs={nix?.inputs ?? []} lock={view.lock} />
+          <FlakeBinaryCache path={path} />
+        </aside>
+      </div>
     </div>
   );
 }
 
-/** A heading above a section of the page. */
+/** The revision as a short label: `trunk()` reads as `trunk`. */
+function trunkLabel(rev: string): string {
+  return rev === "trunk()" ? "trunk" : rev;
+}
+
+/** A heading above a section of the flake.nix details. */
 function SectionTitle({ children }: { children: React.ReactNode }) {
-  return <h2 className="mt-2 text-label font-bold text-foreground">{children}</h2>;
+  return <h2 className="text-label font-bold text-foreground">{children}</h2>;
+}
+
+/** The latest `lastModified` of the lock's nodes, as the time the inputs were locked. */
+function latestInputDate(lock: FlakeLock | null): Date | null {
+  let latest: number | null = null;
+  for (const node of lock?.nodes ?? []) {
+    const value = node.locked?.lastModified ?? null;
+    if (value !== null && (latest === null || value > latest)) latest = value;
+  }
+  const date = latest === null ? null : modifiedDate(latest);
+  return date;
 }
 
 /**
- * The flake's inputs: those flake.nix declares, in its order, then those only flake.lock has. Each
- * joins the root node's input of the same name in the lock file, followed to the node it resolves
- * to.
+ * The flake's inputs, as the sidebar lists them: those flake.nix declares, in its order, then
+ * those only flake.lock has. Each joins the root node's input of the same name in the lock file,
+ * followed to the node it resolves to.
  */
-function Inputs({ inputs, lock }: { inputs: NixInput[]; lock: FlakeLock | null }) {
+function InputsCard({ inputs, lock }: { inputs: NixInput[]; lock: FlakeLock | null }) {
   const nodes = new Map(lock?.nodes.map((node) => [node.key, node]));
   const lockInputs = (lock && nodes.get(lock.root)?.inputs) ?? [];
   const names = inputs.map((input) => input.name);
   for (const input of lockInputs) if (!names.includes(input.name)) names.push(input.name);
-  if (names.length === 0) return null;
   return (
-    <>
-      <SectionTitle>Inputs</SectionTitle>
-      <Table>
-        <TableHeader>
-          <TableRow>
-            <TableHead>Input</TableHead>
-            <TableHead>Locked</TableHead>
-            <TableHead>Follows</TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {names.map((name) => {
-            const declared = inputs.find((input) => input.name === name);
-            const locked = lockInputs.find((input) => input.name === name);
-            const target = locked?.target == null ? undefined : nodes.get(locked.target);
-            const node = locked?.node != null ? target : undefined;
-            const followed = locked?.follows != null ? target : undefined;
-            return (
-              <TableRow key={name}>
-                <TableCell className="align-top whitespace-normal">
-                  <span className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono">
-                    {name}
-                    {(declared?.flake?.boolean === false || node?.flake === false) && (
-                      <Badge tone="outline" size="sm" title="flake = false: its source is used as it is">
-                        not a flake
-                      </Badge>
-                    )}
-                    {declared?.flake && declared.flake.boolean === null && (
-                      <span className="text-caption text-muted-foreground">
-                        flake = <Value value={declared.flake} />
-                      </span>
-                    )}
-                  </span>
-                  <span className="mt-1 block text-caption text-muted-foreground [overflow-wrap:anywhere]">
-                    <Source declared={declared} node={node} />
-                  </span>
-                </TableCell>
-                <TableCell className="align-top">
-                  {node?.locked ? <Locked locked={node.locked} /> : <span className="text-muted-foreground">—</span>}
-                </TableCell>
-                <TableCell className="align-top whitespace-normal">
-                  <Follows declared={declared} follows={locked?.follows ?? null} followed={followed} />
-                </TableCell>
-              </TableRow>
-            );
-          })}
-        </TableBody>
-      </Table>
-    </>
+    <Card className="min-w-0 gap-2">
+      <h2 className="text-label font-bold text-foreground">Inputs</h2>
+      {names.length === 0 ? (
+        <p className="text-caption text-muted-foreground">The flake declares no inputs.</p>
+      ) : (
+        names.map((name) => {
+          const declared = inputs.find((input) => input.name === name);
+          const locked = lockInputs.find((input) => input.name === name);
+          const target = locked?.target == null ? undefined : nodes.get(locked.target);
+          const node = locked?.node != null ? target : undefined;
+          const date = modifiedDate(node?.locked?.lastModified ?? null);
+          return (
+            <div key={name} className="flex min-w-0 items-center gap-1.5">
+              <div className="flex min-w-0 flex-col gap-px text-caption leading-4">
+                <span className="flex items-center gap-1.5 font-mono font-bold text-foreground">
+                  {name}
+                  {(declared?.flake?.boolean === false || node?.flake === false) && (
+                    <Badge tone="outline" size="sm" title="flake = false: its source is used as it is">
+                      not a flake
+                    </Badge>
+                  )}
+                </span>
+                <span className="truncate font-mono text-muted-foreground">
+                  <Source declared={declared} node={node} />
+                </span>
+              </div>
+              <div className="flex-1" />
+              {date && (
+                <span className="shrink-0 text-caption text-muted-foreground">
+                  <Age timestamp={date.toISOString()} />
+                </span>
+              )}
+            </div>
+          );
+        })
+      )}
+    </Card>
   );
 }
 
@@ -174,24 +220,24 @@ function Inputs({ inputs, lock }: { inputs: NixInput[]; lock: FlakeLock | null }
  * lock file's `original`.
  */
 function Source({ declared, node }: { declared: NixInput | undefined; node: LockNode | undefined }) {
-  if (declared?.url?.string != null) return <span className="font-mono">{declared.url.string}</span>;
+  if (declared?.url?.string != null) return <>{declared.url.string}</>;
   if (declared?.url) return <Value value={declared.url} />;
   if (declared?.value) return <Value value={declared.value} />;
   const attrs = declared?.attrs ?? [];
   if (attrs.length > 0) {
     return (
-      <span className="flex flex-wrap gap-x-3 gap-y-1">
-        {attrs.map((attr) => (
+      <>
+        {attrs.map((attr, index) => (
           <span key={attr.name}>
-            <span className="text-muted-foreground">{attr.name} = </span>
-            <Value value={attr.value} />
+            {index > 0 && " "}
+            {attr.name} = <Value value={attr.value} />
           </span>
         ))}
-      </span>
+      </>
     );
   }
-  if (node?.original) return <span className="font-mono">{refLabel(node.original)}</span>;
-  return <span className="text-muted-foreground">—</span>;
+  if (node?.original) return <>{refLabel(node.original)}</>;
+  return <>—</>;
 }
 
 /** A flake reference as a URL-like label: `github:owner/repo/ref`, the `url`, or `path:…`. */
@@ -219,94 +265,12 @@ function modifiedDate(lastModified: number | null): Date | null {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
-/** The locked revision, short, with the date of its last modification. */
-function Locked({ locked }: { locked: LockRef }) {
-  const rev = locked.rev?.slice(0, 12);
-  const date = modifiedDate(locked.lastModified);
-  const revText =
-    rev && locked.kind === "github" && locked.owner && locked.repo ? (
-      <a
-        href={`https://github.com/${locked.owner}/${locked.repo}/commit/${locked.rev}`}
-        className="font-mono text-accent"
-        title={locked.rev ?? undefined}
-      >
-        {rev}
-      </a>
-    ) : rev ? (
-      <span className="font-mono" title={locked.rev ?? undefined}>
-        {rev}
-      </span>
-    ) : (
-      <span className="font-mono text-muted-foreground" title={locked.narHash ?? undefined}>
-        {locked.narHash?.slice(0, 19) ?? "—"}
-      </span>
-    );
-  return (
-    <span className="flex flex-col">
-      {revText}
-      {date && (
-        <time
-          dateTime={date.toISOString()}
-          className="text-caption text-muted-foreground"
-          suppressHydrationWarning
-        >
-          {date.toLocaleDateString()}
-        </time>
-      )}
-    </span>
-  );
-}
-
-/**
- * What an input follows (flake.nix's `follows`, else the lock file's path) and the inputs of the
- * input that flake.nix makes follow others.
- */
-function Follows({
-  declared,
-  follows,
-  followed,
-}: {
-  declared: NixInput | undefined;
-  follows: string[] | null;
-  followed: LockNode | undefined;
-}) {
-  const own = declared?.follows ? (
-    <Value value={declared.follows} />
-  ) : follows !== null ? (
-    <span className="font-mono">{follows.length === 0 ? "(this flake)" : follows.join("/")}</span>
-  ) : null;
-  const nested = declared?.inputs ?? [];
-  if (own === null && nested.length === 0) return <span className="text-muted-foreground">—</span>;
-  return (
-    <span className="flex flex-col gap-1">
-      {own && (
-        <span>
-          {own}
-          {followed?.locked && (
-            <span className="ms-2 text-caption text-muted-foreground">
-              locked as {followed.locked.rev?.slice(0, 12) ?? refLabel(followed.locked)}
-            </span>
-          )}
-        </span>
-      )}
-      {nested.map((input) => (
-        <span key={input.name} className="text-caption">
-          <span className="font-mono text-muted-foreground">inputs.{input.name} → </span>
-          <Value value={input.follows} />
-        </span>
-      ))}
-    </span>
-  );
-}
-
 /** A value of flake.nix: a literal as it reads, or a computed one as a badge with its source. */
 function Value({ value }: { value: NixValue }) {
-  if (value.string !== null) return <span className="font-mono break-all">{JSON.stringify(value.string)}</span>;
-  if (value.boolean !== null) return <span className="font-mono">{String(value.boolean)}</span>;
-  if (value.integer !== null) return <span className="font-mono">{value.integer}</span>;
-  if (value.strings !== null) {
-    return <span className="font-mono break-all">[ {value.strings.map((item) => JSON.stringify(item)).join(" ")} ]</span>;
-  }
+  if (value.string !== null) return <>{JSON.stringify(value.string)}</>;
+  if (value.boolean !== null) return <>{String(value.boolean)}</>;
+  if (value.integer !== null) return <>{value.integer}</>;
+  if (value.strings !== null) return <>[ {value.strings.map((item) => JSON.stringify(item)).join(" ")} ]</>;
   const source = value.dynamic ?? "";
   return (
     <span className="inline-flex max-w-full items-center gap-2" title={source}>
@@ -321,7 +285,7 @@ function Value({ value }: { value: NixValue }) {
 /** Attributes with dotted names and their values. */
 function Attrs({ title, attrs }: { title: string; attrs: NixAttr[] }) {
   return (
-    <>
+    <div className="flex min-w-0 flex-col gap-1.5">
       <SectionTitle>{title}</SectionTitle>
       <Table>
         <TableBody>
@@ -335,7 +299,7 @@ function Attrs({ title, attrs }: { title: string; attrs: NixAttr[] }) {
           ))}
         </TableBody>
       </Table>
-    </>
+    </div>
   );
 }
 
@@ -352,11 +316,11 @@ function Outputs({ outputs }: { outputs: NixOutputs }) {
     body = <code className="font-mono">outputs = {signature}: …</code>;
   }
   return (
-    <>
+    <div className="flex min-w-0 flex-col gap-1.5">
       <SectionTitle>Outputs</SectionTitle>
       <Card size="sm" className="px-4 py-3 text-label">
         {body}
       </Card>
-    </>
+    </div>
   );
 }
