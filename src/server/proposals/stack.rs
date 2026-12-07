@@ -165,17 +165,20 @@ impl Stack {
                 .or_default()
                 .push(index);
         }
-        // `lowest`: the least parent index of the commits after `j - 1`, -1 for a parent
-        // outside the stack.
+        // `lowest`: the least parent index of the commits after `j - 1`; `None` once one of
+        // them has a parent outside the stack.
         let mut choke_points = vec![false; commits.len()];
-        let mut lowest = isize::MAX;
+        let mut lowest = Some(usize::MAX);
         for j in (1..commits.len()).rev() {
             for parent in &commits[j].parents {
-                let index = by_commit.get(parent).map_or(-1, |&index| index as isize);
-                debug_assert!(index < j as isize, "stack commits are not parents first");
-                lowest = lowest.min(index);
+                let index = by_commit.get(parent).copied();
+                debug_assert!(
+                    index.is_none_or(|index| index < j),
+                    "stack commits are not parents first"
+                );
+                lowest = lowest.zip(index).map(|(lowest, index)| lowest.min(index));
             }
-            choke_points[j - 1] = lowest >= (j - 1) as isize;
+            choke_points[j - 1] = lowest.is_some_and(|lowest| lowest >= j - 1);
         }
         Self {
             base,
@@ -222,6 +225,12 @@ impl Stack {
     /// The index of a commit in [`Stack::commits`].
     pub fn index_of(&self, commit: &CommitId) -> Option<usize> {
         self.by_commit.get(commit).copied()
+    }
+
+    /// The commit of `change` in this stack; the newest one of a divergent change.
+    pub fn commit_of(&self, change: &ChangeId) -> Option<&CommitId> {
+        let index = *self.by_change.get(change)?.last()?;
+        Some(&self.commits[index].commit_id)
     }
 
     /// The commits of a group of this stack.
@@ -302,6 +311,20 @@ impl Stack {
     }
 }
 
+/// A stack over [`MAX_STACK_COMMITS`] commits.
+pub fn stack_too_large() -> ApiError {
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "stack_too_large",
+        format!("the stack has more than {MAX_STACK_COMMITS} commits"),
+    )
+}
+
+/// Whether [`load`] failed because the stack cannot be read: a pruned commit, or too many.
+pub fn unreadable(err: &ApiError) -> bool {
+    matches!(err.code, "object_not_found" | "stack_too_large")
+}
+
 /// Reads the stack `base..head` of `snapshot`, hidden commits included, as a job under
 /// [`Limits::revset_timeout`](crate::server::project::Limits::revset_timeout). An unknown
 /// `base` or `head` is `object_not_found`; more than [`MAX_STACK_COMMITS`] commits is
@@ -333,11 +356,7 @@ pub async fn load(snapshot: &Snapshot, base: &CommitId, head: &CommitId) -> ApiR
             while let Some(id) = stream.next().await {
                 job::check()?;
                 if ids.len() == MAX_STACK_COMMITS {
-                    return Err(ApiError::new(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "stack_too_large",
-                        format!("the stack has more than {MAX_STACK_COMMITS} commits"),
-                    ));
+                    return Err(stack_too_large());
                 }
                 ids.push(id.map_err(|err| ApiError::from(ResolveError::from(err)))?);
             }
@@ -614,17 +633,24 @@ impl ChecksGate {
     pub fn of(status: ChecksStatus) -> Self {
         Self {
             status,
-            required: !matches!(
-                status,
-                ChecksStatus::NotRequired | ChecksStatus::NotConfigured
-            ),
-            satisfied: !matches!(
-                status,
-                ChecksStatus::Failed | ChecksStatus::Pending | ChecksStatus::Missing
-            ),
+            required: status.required(),
+            satisfied: status.satisfied(),
         }
     }
 }
+
+impl ChecksStatus {
+    /// Checks are a gate the server can enforce.
+    pub fn required(self) -> bool {
+        !matches!(self, Self::NotRequired | Self::NotConfigured)
+    }
+
+    /// The status lets the group through.
+    pub fn satisfied(self) -> bool {
+        !matches!(self, Self::Failed | Self::Pending | Self::Missing)
+    }
+}
+
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictGate {
@@ -660,8 +686,8 @@ pub struct MergeGates {
     pub draft: bool,
     /// An earlier group is a draft.
     pub draft_above: bool,
-    /// An earlier group fails its approval, conflict, or signature gate; merging this group
-    /// merges the earlier ones too.
+    /// An earlier group fails its approval, checks, conflict, or signature gate; merging this
+    /// group merges the earlier ones too.
     pub blocked_above: bool,
     /// Every gate passes for the caller, and the group has commits.
     pub mergeable: bool,
@@ -680,14 +706,15 @@ fn meets(caller: Option<ProjectRole>, required: ProjectRole) -> bool {
 
 /// The merge gates of each group of `stack` (Section 4, step 6), for a caller with the role
 /// `caller` (see [`meets`]). `statuses` lines up with `groups`, which are in merge order;
-/// `checks` does too, holding each group's checks gate when the project requires checks.
+/// `checks` does too, holding each group's checks gate when the project's checks run here (empty
+/// otherwise).
 pub fn gates(
     stack: &Stack,
     groups: &[Group],
     statuses: &[GroupStatus],
     settings: &MergeSettings,
     caller: Option<ProjectRole>,
-    checks: &[Option<ChecksGate>],
+    checks: &[ChecksGate],
 ) -> Vec<MergeGates> {
     debug_assert_eq!(groups.len(), statuses.len());
     let role = RoleGate {
@@ -703,7 +730,7 @@ pub fn gates(
     let mut blocked_above = false;
     let mut reports = Vec::with_capacity(groups.len());
     for (index, (group, status)) in groups.iter().zip(statuses).enumerate() {
-        let checks = checks.get(index).copied().flatten().unwrap_or(fallback);
+        let checks = checks.get(index).copied().unwrap_or(fallback);
         let commits = stack.group_commits(group);
         let changes = |keep: fn(&StackCommit) -> bool| -> Vec<String> {
             commits
@@ -1106,7 +1133,11 @@ mod tests {
             &statuses,
             &settings(),
             Some(ProjectRole::Admin),
-            &[None, Some(ChecksGate::of(ChecksStatus::Passed)), None],
+            &[
+                ChecksGate::not_configured(),
+                ChecksGate::of(ChecksStatus::Passed),
+                ChecksGate::not_configured(),
+            ],
         );
 
         let first = &reports[0];
@@ -1172,7 +1203,7 @@ mod tests {
             &statuses,
             &settings,
             Some(ProjectRole::Contributor),
-            &[None, None],
+            &[],
         );
         assert!(!reports[0].role.satisfied && !reports[0].approvals.satisfied);
         assert!(!reports[0].signatures.satisfied);
@@ -1180,7 +1211,7 @@ mod tests {
         assert!(reports[1].approvals.satisfied && reports[1].signatures.satisfied);
         assert!(reports[1].blocked_above && !reports[1].mergeable);
 
-        let anonymous = gates(&stack, &groups, &statuses, &settings, None, &[None, None]);
+        let anonymous = gates(&stack, &groups, &statuses, &settings, None, &[]);
         assert!(!anonymous[1].role.satisfied);
         let maintainer = gates(
             &stack,
@@ -1188,7 +1219,7 @@ mod tests {
             &statuses[1..],
             &settings,
             Some(ProjectRole::Maintainer),
-            &[None],
+            &[],
         );
         assert!(maintainer[0].mergeable);
     }

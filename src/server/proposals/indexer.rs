@@ -96,14 +96,20 @@ pub async fn lock(project_id: &ProjectId) -> tokio::sync::OwnedMutexGuard<()> {
     mutex.lock_owned().await
 }
 
+/// The user who wrote the operation `op_seq`, who becomes the actor of the revisions it records.
+#[derive(Clone, Debug)]
+pub struct Actor {
+    pub op_seq: u64,
+    pub user: UserId,
+}
+
 /// Indexes the operations of `project` after its cursor (see the module documentation).
-/// `actor`: the operation a protocol push just wrote and its caller, who becomes the actor of the
-/// revisions that operation records. Call it after every accepted publish; P5's merges call it
-/// after their operation too.
+/// `actor`: the operation a protocol push just wrote and its caller. Call it after every
+/// accepted publish.
 pub async fn index_project(
     state: &AppState,
     project: &Arc<Project>,
-    actor: Option<(u64, UserId)>,
+    actor: Option<Actor>,
 ) -> ApiResult<()> {
     index_project_with_automation(state, project, actor, state.ci.is_some()).await
 }
@@ -113,7 +119,7 @@ pub async fn index_project(
 pub(crate) async fn index_project_with_automation(
     state: &AppState,
     project: &Arc<Project>,
-    actor: Option<(u64, UserId)>,
+    actor: Option<Actor>,
     automation: bool,
 ) -> ApiResult<()> {
     let project_id = rows::project_id(project);
@@ -126,7 +132,7 @@ pub(super) async fn index_locked(
     state: &AppState,
     project: &Project,
     project_id: &ProjectId,
-    actor: Option<&(u64, UserId)>,
+    actor: Option<&Actor>,
 ) -> ApiResult<()> {
     index_locked_with(state, project, project_id, actor, state.ci.is_some()).await
 }
@@ -135,7 +141,7 @@ async fn index_locked_with(
     state: &AppState,
     project: &Project,
     project_id: &ProjectId,
-    actor: Option<&(u64, UserId)>,
+    actor: Option<&Actor>,
     automation: bool,
 ) -> ApiResult<()> {
     project.refresh().await?;
@@ -186,7 +192,8 @@ async fn index_locked_with(
             }
         }
         // A merge that left the source ref alone still records the revision of its new base.
-        for row in run.active.clone() {
+        let active = std::mem::take(&mut run.active);
+        for row in &active {
             if steps
                 .iter()
                 .any(|step| step.proposal_id() == &row.proposal.id)
@@ -203,6 +210,7 @@ async fn index_locked_with(
                 steps.push(step);
             }
         }
+        run.active = active;
         // A final merge records the proposal's last revision at its operation.
         let seq_i64 = saturating_i64(seq);
         for row in finished.extract_if(.., |row| row.proposal.last_op_seq == Some(seq_i64)) {
@@ -224,11 +232,13 @@ async fn index_locked_with(
     }
     let view = current.view.clone().unwrap_or_default();
     let mut steps = Vec::new();
-    for row in run.active.clone() {
-        if let Some(step) = run.plan_current(&row, current.seq, &view).await? {
+    let active = std::mem::take(&mut run.active);
+    for row in &active {
+        if let Some(step) = run.plan_current(row, current.seq, &view).await? {
             steps.push(step);
         }
     }
+    run.active = active;
     if !steps.is_empty() || cursor < current.seq {
         run.write(project_id, current.seq, steps, None).await?;
     }
@@ -287,9 +297,7 @@ enum Step {
         proposal_id: ProposalId,
         number: i32,
         from: ProposalState,
-        /// `source_deleted` (a source bookmark was deleted) or `ref_deleted` (an anonymous
-        /// proposal's `pr-N` is gone while its row is open: a close or reopen that crashed).
-        reason: &'static str,
+        reason: CloseReason,
         seq: u64,
         actor: Option<UserId>,
     },
@@ -303,11 +311,36 @@ impl Step {
     }
 }
 
+/// Why the indexer closes a proposal.
+#[derive(Clone, Copy, Debug)]
+enum CloseReason {
+    /// Its source bookmark was deleted.
+    SourceDeleted,
+    /// An anonymous proposal's `pr-N` is gone while its row is open: a close or reopen that
+    /// crashed.
+    RefDeleted,
+}
+
+impl CloseReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SourceDeleted => "source_deleted",
+            Self::RefDeleted => "ref_deleted",
+        }
+    }
+}
+
+/// The default bookmark's move in an operation, as exact commit IDs.
+struct TrunkMove {
+    before: Option<String>,
+    after: String,
+}
+
 /// One run of the indexer over a project.
 struct Run<'a> {
     state: &'a AppState,
     project: &'a Project,
-    actor: Option<&'a (u64, UserId)>,
+    actor: Option<&'a Actor>,
     /// Whether the run queues sandbox-CI jobs for the operations it walks (in production:
     /// sandbox CI is configured).
     automation: bool,
@@ -325,8 +358,8 @@ struct Run<'a> {
 impl Run<'_> {
     fn actor_at(&self, seq: u64) -> Option<UserId> {
         self.actor
-            .filter(|(at, _)| *at == seq)
-            .map(|(_, user)| user.clone())
+            .filter(|actor| actor.op_seq == seq)
+            .map(|actor| actor.user.clone())
     }
 
     /// Whether operation `seq` merged groups of the proposal.
@@ -365,7 +398,7 @@ impl Run<'_> {
                 proposal_id: proposal.id,
                 number,
                 from: proposal.state,
-                reason: "source_deleted",
+                reason: CloseReason::SourceDeleted,
                 seq: op.seq,
                 actor: self.actor_at(op.seq),
             })),
@@ -394,10 +427,10 @@ impl Run<'_> {
             rows::view_target(view, rows::source_kind(proposal), &proposal.source_ref)
         else {
             let reason = if proposal.source_kind == ProposalSourceKind::Bookmark {
-                "source_deleted"
+                CloseReason::SourceDeleted
             } else if proposal.pending_merge.is_none() && self.latest(&proposal.id).await?.is_some()
             {
-                "ref_deleted"
+                CloseReason::RefDeleted
             } else {
                 return Ok(None);
             };
@@ -643,7 +676,7 @@ impl Run<'_> {
         project_id: &ProjectId,
         seq: u64,
         steps: Vec<Step>,
-        trunk: Option<(Option<String>, String)>,
+        trunk: Option<TrunkMove>,
     ) -> ApiResult<()> {
         let now = Utc::now();
         let txn = self.state.db.begin().await?;
@@ -711,13 +744,7 @@ impl Run<'_> {
                         )
                         .await?;
                     }
-                    proposal::ActiveModel {
-                        id: Unchanged(proposal_id.clone()),
-                        updated_at: Set(now),
-                        ..Default::default()
-                    }
-                    .update(&txn)
-                    .await?;
+                    rows::touch(&txn, proposal_id, now).await?;
                 }
                 Step::Close {
                     proposal_id,
@@ -740,7 +767,7 @@ impl Run<'_> {
                     let payload = json!({
                         "from": from.as_str(),
                         "to": ProposalState::Closed.as_str(),
-                        "reason": reason,
+                        "reason": reason.as_str(),
                         "op_seq": seq,
                     });
                     rows::event(
@@ -754,8 +781,8 @@ impl Run<'_> {
                 }
             }
         }
-        if let Some((before, after)) = &trunk {
-            ci::queue_trunk(&txn, project_id, seq, before.as_deref(), after).await?;
+        if let Some(trunk) = &trunk {
+            ci::queue_trunk(&txn, project_id, seq, trunk.before.as_deref(), &trunk.after).await?;
         }
         advance_cursor(&txn, project_id, seq).await?;
         txn.commit().await?;
@@ -787,7 +814,7 @@ impl Run<'_> {
 /// The default bookmark's move in `op`, as its exact old and new commit IDs, when the operation
 /// changed the bookmark to a resolved commit. A deletion, an unresolved target, or a change of
 /// another ref yields `None`, so only a real move is queued.
-fn trunk_move(bookmark: &str, op: &pb::StoredOperation) -> Option<(Option<String>, String)> {
+fn trunk_move(bookmark: &str, op: &pb::StoredOperation) -> Option<TrunkMove> {
     let change = op
         .changes
         .iter()
@@ -801,7 +828,7 @@ fn trunk_move(bookmark: &str, op: &pb::StoredOperation) -> Option<(Option<String
     if before.as_deref() == Some(after.as_str()) {
         return None;
     }
-    Some((before, after))
+    Some(TrunkMove { before, after })
 }
 
 /// Moves the cursor of a project forward to `seq`, never backwards.
@@ -942,9 +969,7 @@ async fn reconcile_project(
             number = row.number,
             "deleting a proposal whose create never published its ref"
         );
-        let txn = state.db.begin().await?;
-        rows::delete(&txn, proposal).await?;
-        txn.commit().await?;
+        rows::delete(&state.db, proposal).await?;
     }
     index_locked(state, &project, project_id, None).await
 }

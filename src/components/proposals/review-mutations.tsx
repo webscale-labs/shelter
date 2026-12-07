@@ -21,8 +21,14 @@ import { Textarea } from "@/components/ui/textarea";
 import { shortId } from "@/lib/format";
 import { projectHref } from "@/lib/project-route";
 import { cn, isEditableTarget } from "@/lib/utils";
-import { createProposalThread, replyProposalThread, resolveProposalThread, type DiffThread } from "$/proposals/threads";
-import { setProposalChangeReviewed, setProposalFileViewed } from "$/proposals/rpc";
+import type { DiffThread } from "$/proposals/threads";
+import {
+  createProposalThread,
+  replyProposalThread,
+  resolveProposalThread,
+  setProposalChangeReviewed,
+  setProposalFileViewed,
+} from "$/proposals/rpc";
 
 import { canAnchorInline, diffAnchor, outdatedLabel } from "./review-data";
 import { useAction } from "./use-action";
@@ -197,17 +203,15 @@ function ThreadComposer({
     const text = body.trim();
     if (!text) return;
     void action.run(
-      () => createProposalThread(
-        path,
-        number,
-        owner.changeId,
-        owner.commitId,
-        filePath,
-        side === "additions" ? "new" : "old",
+      () => createProposalThread(path, number, {
+        change_id: owner.changeId,
+        commit_id: owner.commitId,
+        file_path: filePath,
+        side: side === "additions" ? "new" : "old",
         line,
-        text,
-        hold,
-      ),
+        body: text,
+        pending: hold,
+      }),
       onDone,
     );
   };

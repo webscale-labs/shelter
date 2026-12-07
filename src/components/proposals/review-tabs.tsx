@@ -6,10 +6,9 @@ import type {
   ProposalEvolution as Evolution,
 } from "$/proposals/evolution";
 import type { ProposalInterdiff } from "$/proposals/evolution";
-import { proposalRangeThreads, proposalThreads } from "$/proposals/threads";
 import type { DiffThread, DiffThreads } from "$/proposals/threads";
 import type { ProposalReviewProgress } from "$/proposals/reviews";
-import { proposalEvolution, proposalInterdiff } from "$/proposals/rpc";
+import { proposalEvolution, proposalInterdiff, proposalRangeThreads, proposalThreads } from "$/proposals/rpc";
 import { EmptyState } from "@/components/empty-state";
 import { FileIcon, fileIconName } from "@/components/file-icon";
 import { LiningFigures } from "@/components/lining-figures";

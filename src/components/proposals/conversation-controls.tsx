@@ -1,19 +1,25 @@
 "use client";
 
 import * as React from "react";
+import { refresh } from "@treatjs/client";
+import { FormErrors, useField, useFieldArray, useForm } from "@treatjs/react";
 import type { ProposalMergeStrategy, ProposalReviewState, ProposalState } from "$/enums";
 import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
-import type { MergeResult } from "$/proposals/merge";
+import type { MergeOptions, MergeResult } from "$/proposals/merge";
 import type { ProposalReviewProgress } from "$/proposals/reviews";
 import {
+  addProposalCut,
   commentOnProposal,
+  editProposal,
   mergeProposal,
+  moveProposalCut,
+  previewMerge,
   removeProposalCut,
-  setProposalCut,
   setProposalGroupDraft,
+  setProposalState,
   submitProposalReview,
-  updateProposal,
 } from "$/proposals/rpc";
+import { FieldIssues } from "@/components/field-issues";
 import { LiningFigures } from "@/components/lining-figures";
 import { errorMessage } from "@/components/problem";
 import { Button } from "@/components/ui/button";
@@ -31,6 +37,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { firstLine, plural, shortId } from "@/lib/format";
 import { commitRev } from "@/lib/project-route";
 
+import { ClosesField } from "./closes-field";
 import { groupNumber, unmergedGroups } from "./review-data";
 import { useAction } from "./use-action";
 
@@ -60,29 +67,12 @@ export function ProposalCheckout({ detail }: { detail: ProposalDetail }) {
 export function ProposalMenu({ path, detail }: { path: string; detail: ProposalDetail }) {
   const item = detail.proposal;
   const [editing, setEditing] = React.useState(false);
-  const [title, setTitle] = React.useState(item.title);
-  const [body, setBody] = React.useState(detail.body);
-  const [closesText, setClosesText] = React.useState(detail.issues.map((issue) => `#${issue.number}`).join(", "));
-  const [closesError, setClosesError] = React.useState<string | null>(null);
   const action = useAction();
   if (!detail.can_edit || item.state === "merged") return null;
-  const setState = (state: ProposalState) => action.run(() => updateProposal(path, item.number, null, null, state, null));
-  const save = () => {
-    const numbers: number[] = [];
-    for (const part of closesText.split(/[\s,]+/).filter(Boolean)) {
-      const value = part.replace(/^#/, "");
-      if (!/^[1-9]\d*$/.test(value) || Number(value) > 2147483647) {
-        setClosesError(`“${part}” is not an issue number.`);
-        return;
-      }
-      numbers.push(Number(value));
-    }
-    setClosesError(null);
-    void action.run(() => updateProposal(path, item.number, title, body, null, numbers), () => setEditing(false));
-  };
+  const setState = (state: ProposalState) => action.run(() => setProposalState(path, item.number, state));
   return (
     <div className="flex items-center gap-2">
-      <ActionError error={editing ? null : action.error} />
+      <ActionError error={action.error} />
       <DropdownMenu>
         <DropdownMenuTrigger render={<Button variant="secondary" size="icon-sm" aria-label="Proposal actions" disabled={action.pending} />}>···</DropdownMenuTrigger>
         <DropdownMenuContent align="end">
@@ -97,23 +87,47 @@ export function ProposalMenu({ path, detail }: { path: string; detail: ProposalD
       <Dialog open={editing} onOpenChange={setEditing}>
         <DialogContent>
           <DialogHeader><DialogTitle>Edit proposal #{item.number}</DialogTitle></DialogHeader>
-          <form className="grid gap-3" onSubmit={(event) => { event.preventDefault(); save(); }}>
-            <label className="grid gap-1">Title<Input value={title} required onChange={(event) => setTitle(event.target.value)} /></label>
-            <MarkdownEditor aria-label="Description" variant="comment" value={body} onChange={setBody} />
-            <label className="grid gap-1">
-              Closes
-              <Input value={closesText} placeholder="#139, #140" onChange={(event) => { setClosesText(event.target.value); setClosesError(null); }} />
-            </label>
-            {closesError ? <p role="alert" className="text-caption text-destructive">{closesError}</p> : <p className="text-caption text-muted-foreground">Issue numbers, comma-separated. They close when the final merge group lands.</p>}
-            <ActionError error={action.error} />
-            <DialogFooter>
-              <DialogClose render={<Button type="button" variant="secondary" />}>Cancel</DialogClose>
-              <Button type="submit" disabled={action.pending || !title.trim()}>Save changes</Button>
-            </DialogFooter>
-          </form>
+          {editing && <ProposalEditForm path={path} detail={detail} onDone={() => setEditing(false)} />}
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+function ProposalEditForm({ path, detail, onDone }: { path: string; detail: ProposalDetail; onDone: () => void }) {
+  const closes = detail.issues.map((issue) => issue.number);
+  const form = useForm(editProposal, {
+    initial: { path, number: detail.proposal.number, title: detail.proposal.title, body: detail.body, closes },
+  });
+  const pathField = useField(form.fields.path);
+  const number = useField(form.fields.number);
+  const title = useField(form.fields.title);
+  const body = useField(form.fields.body);
+  const closeList = useFieldArray(form.fields.closes);
+  return (
+    <form {...form.props} className="grid gap-3" onSubmit={(event) => {
+      event.preventDefault();
+      void form.submit().then((outcome) => {
+        if (outcome.type !== "success") return;
+        onDone();
+        void refresh().catch(() => window.location.reload());
+      });
+    }}>
+      {form.hidden}
+      <input {...pathField.input({ type: "hidden" })} />
+      <input {...number.input({ type: "hidden" })} />
+      <input {...body.input({ type: "hidden" })} />
+      <label className="grid gap-1" htmlFor={title.id}>Title<Input {...title.input({ required: true, maxLength: 200 })} /></label>
+      <FieldIssues field={title} />
+      <MarkdownEditor aria-label="Description" variant="comment" value={body.value} onChange={body.set} />
+      <FieldIssues field={body} />
+      <ClosesField list={closeList} initial={closes} />
+      <FormErrors form={form} />
+      <DialogFooter>
+        <DialogClose render={<Button type="button" variant="secondary" />}>Cancel</DialogClose>
+        <Button type="submit" disabled={form.pending || !title.value.trim()}>Save changes</Button>
+      </DialogFooter>
+    </form>
   );
 }
 
@@ -255,7 +269,7 @@ export function CutPoint({ path, number, change, existing, alternatives }: {
   const [destination, setDestination] = React.useState("");
   if (!existing) return (
     <div className="flex items-center justify-center gap-2 border-t py-0.5 text-caption text-muted-foreground">
-      <Button variant="ghost" size="sm" className="h-6" disabled={action.pending} onClick={() => action.run(() => setProposalCut(path, number, change, null))}>✂ Split here</Button>
+      <Button variant="ghost" size="sm" className="h-6" disabled={action.pending} onClick={() => action.run(() => addProposalCut(path, number, change))}>✂ Split here</Button>
       <ActionError error={action.error} />
     </div>
   );
@@ -270,7 +284,7 @@ export function CutPoint({ path, number, change, existing, alternatives }: {
               <option value="">Choose a cut point</option>
               {alternatives.map((id) => <option key={id} value={id}>{shortId(id)}</option>)}
             </select></label>
-            <Button size="sm" disabled={action.pending || !destination} onClick={() => action.run(() => setProposalCut(path, number, destination, change))}>Move cut point</Button>
+            <Button size="sm" disabled={action.pending || !destination} onClick={() => action.run(() => moveProposalCut(path, number, change, destination))}>Move cut point</Button>
             <ActionError error={action.error} />
           </PopoverContent>
         </Popover>}
@@ -304,13 +318,15 @@ export function MergeProposalControls({ path, detail }: { path: string; detail: 
   React.useEffect(() => {
     if (!open || !head) return;
     let cancelled = false;
-    void mergeProposal(path, item.number, head, count, strategy, null, deleteSource, closeLinked, true).then(
+    const options: MergeOptions = { head_commit_id: head, groups: count, strategy, delete_bookmark: deleteSource, close_issues: closeLinked };
+    void previewMerge(path, item.number, options).then(
       (result) => { if (!cancelled) setPlan({ key, result }); },
       (error) => { if (!cancelled) setPlan({ key, error: errorMessage(error) }); },
     );
     return () => { cancelled = true; };
   }, [open, path, item.number, head, count, strategy, deleteSource, closeLinked, key]);
   if (!head || !group) return null;
+  const options: MergeOptions = { head_commit_id: head, groups: count, strategy, delete_bookmark: deleteSource, close_issues: closeLinked };
   const next = groupNumber(detail, group);
   const range = (count: number) => count > 1 ? `Groups ${next}–${next + count - 1}` : `Group ${next}`;
   const label = grouped ? `Merge ${range(count)}` : "Merge proposal";
@@ -376,7 +392,7 @@ export function MergeProposalControls({ path, detail }: { path: string; detail: 
           <ActionError error={action.error} />
           <DialogFooter>
             <DialogClose render={<Button variant="secondary" disabled={action.pending} />}>Cancel</DialogClose>
-            <Button disabled={action.pending || !current || !("result" in current)} onClick={() => action.run(() => mergeProposal(path, item.number, head, count, strategy, null, deleteSource, closeLinked, false), () => setOpen(false))}>{label}</Button>
+            <Button disabled={action.pending || !current || !("result" in current)} onClick={() => action.run(() => mergeProposal(path, item.number, options), () => setOpen(false))}>{label}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

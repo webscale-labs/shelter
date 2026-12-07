@@ -1,14 +1,12 @@
-//! The Evolution tab of proposals (P6, contract C8): the matrix of each change across the
-//! revisions, and interdiffs between two revisions.
+//! The Evolution tab of proposals: the matrix of each change across the revisions, and
+//! interdiffs between two revisions.
 //!
 //! Each revision's stack is loaded from its pinned `base_commit_id..head_commit_id`
-//! ([`stack::load`](super::stack::load); history is read by commit ID, decision D4). A
-//! revision whose stack cannot
-//! be read (pruned, or too large), or that is older than the newest
-//! [`MAX_REQUEST_STACKS`](super::threads::MAX_REQUEST_STACKS)
-//! revisions, is a column with `available: false` and no cells; the next available revision
-//! compares against the last available one. A request's jj work shares one deadline
-//! ([`Budget`]).
+//! ([`stack::load`](super::stack::load); history is read by commit ID, decision D4). A revision
+//! whose stack cannot be read (pruned, or too large), or that is older than the newest
+//! [`MAX_REQUEST_STACKS`](super::threads::MAX_REQUEST_STACKS) revisions, is a column with
+//! `available: false` and no cells; the next available revision compares against the last
+//! available one. A request's jj work shares one deadline ([`Budget`]).
 //!
 //! - Rows are the change IDs of every revision, oldest first: a change first seen in a later
 //!   revision is placed after the change before it in that revision's stack.
@@ -40,6 +38,7 @@ use jj_lib::rewrite::rebase_to_dest_parent;
 
 use super::dto::ProposalRevisionView;
 use super::reviews;
+use super::rows;
 use super::service;
 use super::stack::Stack;
 use super::threads::{Budget, timed_out};
@@ -169,22 +168,9 @@ async fn revision_stack(
     snapshot: &Snapshot,
     revision: &proposal_revision::Model,
 ) -> ApiResult<Option<Stack>> {
-    let id = |hex: &str| {
-        CommitId::try_from_hex(hex)
-            .ok_or_else(|| ApiError::internal(format!("bad commit ID {hex:?} in a revision")))
-    };
-    let (base, head) = (id(&revision.base_commit_id)?, id(&revision.head_commit_id)?);
+    let base = rows::commit_id(&revision.base_commit_id)?;
+    let head = rows::commit_id(&revision.head_commit_id)?;
     budget.stack(snapshot, &base, &head).await
-}
-
-/// The commit of `change` in `stack` (the newest of a divergent change).
-fn commit_of<'a>(stack: &'a Stack, change: &ChangeId) -> Option<&'a CommitId> {
-    stack
-        .commits()
-        .iter()
-        .rev()
-        .find(|commit| commit.change_id == *change)
-        .map(|commit| &commit.commit_id)
 }
 
 /// How the new commit of a pair relates to the old one.
@@ -228,14 +214,7 @@ async fn classify(
             for id in describe {
                 job::check()?;
                 let commit = store.get_commit_async(&id).await.map_err(backend_err)?;
-                descriptions.push(
-                    commit
-                        .description()
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned(),
-                );
+                descriptions.push(service::first_line(commit.description()));
             }
             Ok((relations, descriptions))
         })
@@ -252,7 +231,7 @@ pub async fn evolution(
 ) -> ApiResult<ProposalEvolution> {
     let current = service::current(state, caller, path, number).await?;
     let proposal = &current.row.proposal;
-    let revisions = reviews::revisions(state, &proposal.id).await?;
+    let revisions = rows::revisions(&state.db, &proposal.id).await?;
     let mut budget = Budget::new(&current.snapshot);
     // The newest revisions' stacks, as far as the budget goes.
     let mut stacks: Vec<Option<Stack>> = Vec::with_capacity(revisions.len());
@@ -318,8 +297,8 @@ pub async fn evolution(
             ProposalRevisionTrigger::AutoRebased | ProposalRevisionTrigger::GroupMerged
         );
         for (row, change) in order.iter().enumerate() {
-            let now = stack.as_ref().and_then(|stack| commit_of(stack, change));
-            let before = previous.and_then(|stack| commit_of(stack, change));
+            let now = stack.as_ref().and_then(|stack| stack.commit_of(change));
+            let before = previous.and_then(|stack| stack.commit_of(change));
             let transition = match (stack, now, before) {
                 (None, _, _) | (Some(_), None, None) => None,
                 (Some(_), Some(_), None) => Some(EvolutionTransition::New),
@@ -352,9 +331,9 @@ pub async fn evolution(
                 .iter()
                 .rev()
                 .flatten()
-                .find_map(|stack| commit_of(stack, change))
+                .find_map(|stack| stack.commit_of(change))
                 .cloned()
-                .ok_or_else(|| ApiError::internal("a row without a commit".to_owned()))
+                .ok_or_else(|| ApiError::internal("a row without a commit"))
         })
         .collect::<ApiResult<_>>()?;
     let (relations, descriptions) = budget
@@ -371,7 +350,7 @@ pub async fn evolution(
     }
 
     let submitted = reviews::load_reviews(state, proposal, &revisions).await?;
-    let names = reviews::usernames(
+    let names = service::usernames(
         state,
         revisions
             .iter()
@@ -382,7 +361,7 @@ pub async fn evolution(
         .iter()
         .zip(&stacks)
         .map(|(revision, stack)| EvolutionRevision {
-            revision: reviews::revision_view(revision, &names),
+            revision: ProposalRevisionView::of(revision, &names),
             available: stack.is_some(),
             reviews: submitted
                 .iter()
@@ -464,7 +443,7 @@ pub async fn interdiff(
     hide_rebase_only: bool,
 ) -> ApiResult<ProposalInterdiff> {
     let row = service::find_row(state, path, number).await?;
-    let revisions = reviews::revisions(state, &row.proposal.id).await?;
+    let revisions = rows::revisions(&state.db, &row.proposal.id).await?;
     let find = |version: i32| {
         revisions
             .iter()
@@ -504,7 +483,7 @@ pub async fn interdiff(
         if !seen.insert(change.clone()) {
             continue;
         }
-        let entry = match (commit_of(&old_stack, change), commit_of(&new_stack, change)) {
+        let entry = match (old_stack.commit_of(change), new_stack.commit_of(change)) {
             (None, Some(new_id)) => Entry::Added(new_id),
             (Some(old_id), Some(new_id)) if old_id == new_id => Entry::Unchanged(new_id),
             (Some(old_id), Some(new_id)) => {
@@ -566,7 +545,7 @@ pub async fn interdiff(
             diff,
         });
     }
-    let names = reviews::usernames(
+    let names = service::usernames(
         state,
         [old, new]
             .into_iter()
@@ -574,8 +553,8 @@ pub async fn interdiff(
     )
     .await?;
     Ok(ProposalInterdiff {
-        from: reviews::revision_view(old, &names),
-        to: reviews::revision_view(new, &names),
+        from: ProposalRevisionView::of(old, &names),
+        to: ProposalRevisionView::of(new, &names),
         changes,
         truncated,
     })

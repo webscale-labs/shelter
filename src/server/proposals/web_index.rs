@@ -1,37 +1,36 @@
-//! Treat RPCs behind the Proposals list and the bookmark-proposal creation page.
+//! The data behind the Proposals list and the bookmark-proposal creation page.
 //!
-//! Alongside the list, [`proposal_index`] gives the page real state counts, authors, pushed
-//! bookmarks without an active proposal, and the most recently merged proposals.
-//! [`proposal_preview`] reads a pushed bookmark's stack against the project's default bookmark
-//! (or an explicit target) with the same [`Stack`] engine the create path validates, so the page
-//! can show the exact commits, line counts, and Tier 2 choke points before
-//! [`super::rpc::create_proposal`] writes anything.
+//! Alongside the list, [`index`] gives the page its state counts, authors, pushed bookmarks
+//! without an active proposal, and the most recently merged proposals. [`preview`] reads a
+//! pushed bookmark's stack against the project's default bookmark (or an explicit target) with
+//! the same [`Stack`] engine the create path validates, so the page can show the exact commits,
+//! line counts, and Tier 2 choke points before [`super::rpc::create_proposal`] writes anything.
 
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
-use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect};
+use sea_orm::sea_query::{Expr, ExprTrait};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use shelter_proto::pb;
 use shelter_proto::refs::is_reserved_bookmark_name;
-use treat::extract::Extract;
 
+use super::dto::ProposalSummary;
+use super::merge;
+use super::rows;
+use super::service::{self, ProposalFilter, Target};
+use super::stack;
+use super::stack::Stack;
 use crate::AppState;
-use crate::server::auth::SignedIn;
 use crate::server::entities::{proposal, user, work_item};
 use crate::server::enums::{ProposalSourceKind, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
-use crate::server::reads;
-use crate::server::repo::job;
-use crate::server::repo::snapshot::Snapshot;
+use crate::server::repo::diffs::FileDiff;
+use crate::server::repo::snapshot::{CommitInfo, Snapshot};
+use crate::server::storage::ProjectPath;
 use crate::server::typeid::UserId;
-
-use super::dto::ProposalSummary;
-use super::rows;
-use super::service::{self, ProposalFilter};
-use super::stack::Stack;
 
 /// The proposals of a project, by state.
 #[treat::schema(rename_all = "snake_case")]
@@ -77,7 +76,7 @@ pub struct ProposalPreviewCommit {
     pub commit_id: String,
     /// Reverse hex.
     pub change_id: String,
-    /// The leading reverse-hex digits of `change_id` that identify the change.
+    /// The shortest leading reverse-hex digits of `change_id` that identify the change.
     pub change_prefix: String,
     /// The first line of the description.
     pub description: String,
@@ -104,37 +103,46 @@ pub struct ProposalPreview {
     pub conflicted: bool,
 }
 
+/// Most bookmarks [`index`] offers to propose.
+const MAX_BOOKMARKS: usize = 12;
+/// Most commits of a preview with line counts.
+const MAX_COUNTED_COMMITS: usize = 12;
+/// Longest preview body, in bytes.
+const MAX_PREVIEW_BODY: usize = 20_000;
+
 /// The counts, authors, propose-able bookmarks, and recently merged proposals of the project at
 /// `path`.
-#[treat::rpc]
-pub async fn proposal_index(
+pub(super) async fn index(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
-    path: String,
+    caller: &user::Model,
+    path: &ProjectPath,
 ) -> ApiResult<ProposalIndexData> {
-    let caller = signed_in.0.0.user();
-    let path = reads::project_path(&path)?;
-    let target = service::target(state, &path).await?;
+    let target = service::target(state, path).await?;
     let project_id = target.row.id.clone();
 
-    let count = |proposal_state: ProposalState| {
-        let project_id = project_id.clone();
-        async move {
-            proposal::Entity::find()
-                .inner_join(work_item::Entity)
-                .filter(work_item::Column::ProjectId.eq(project_id))
-                .filter(proposal::Column::State.eq(proposal_state))
-                .count(&state.db)
-                .await
-                .map(saturating_i64)
-        }
-    };
-    let counts = ProposalCounts {
-        open: count(ProposalState::Open).await?,
-        draft: count(ProposalState::Draft).await?,
-        merged: count(ProposalState::Merged).await?,
-        closed: count(ProposalState::Closed).await?,
-    };
+    let by_state: Vec<(ProposalState, i64)> = proposal::Entity::find()
+        .select_only()
+        .column(proposal::Column::State)
+        .column_as(
+            Expr::col((proposal::Entity, proposal::Column::Id)).count(),
+            "count",
+        )
+        .inner_join(work_item::Entity)
+        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
+        .group_by(proposal::Column::State)
+        .into_tuple()
+        .all(&state.db)
+        .await?;
+    let mut counts = ProposalCounts::default();
+    for (proposal_state, count) in by_state {
+        let slot = match proposal_state {
+            ProposalState::Open => &mut counts.open,
+            ProposalState::Draft => &mut counts.draft,
+            ProposalState::Merged => &mut counts.merged,
+            ProposalState::Closed => &mut counts.closed,
+        };
+        *slot = count;
+    }
 
     let author_ids = proposal::Entity::find()
         .select_only()
@@ -145,17 +153,10 @@ pub async fn proposal_index(
         .into_tuple::<UserId>()
         .all(&state.db)
         .await?;
-    let mut authors: Vec<String> = if author_ids.is_empty() {
-        Vec::new()
-    } else {
-        user::Entity::find()
-            .filter(user::Column::Id.is_in(author_ids))
-            .all(&state.db)
-            .await?
-            .into_iter()
-            .map(|user| user.username)
-            .collect()
-    };
+    let mut authors: Vec<String> = service::usernames(state, author_ids)
+        .await?
+        .into_values()
+        .collect();
     authors.sort();
 
     let (snapshot, view) = service::snapshot_view(state, &target.project).await?;
@@ -177,16 +178,18 @@ pub async fn proposal_index(
         let Some(head) = bookmark.target.as_ref().and_then(pb::RefTarget::as_normal) else {
             continue;
         };
-        let id = CommitId::new(head.to_vec());
-        let Ok(info) = snapshot.commit(&id).await else {
+        let Ok(info) = snapshot.commit(&CommitId::new(head.to_vec())).await else {
             continue;
         };
         bookmarks.push(ProposalBookmark {
             name: name.to_owned(),
-            head_change_prefix: short_change(&info),
-            head_committed_at: millis(info.committer.timestamp.timestamp.0),
+            head_change_prefix: change_prefix(&info),
+            head_committed_at: DateTime::from_timestamp_millis(
+                info.committer.timestamp.timestamp.0,
+            )
+            .unwrap_or_default(),
         });
-        if bookmarks.len() == 12 {
+        if bookmarks.len() == MAX_BOOKMARKS {
             break;
         }
     }
@@ -195,7 +198,7 @@ pub async fn proposal_index(
     let recently_merged = service::list(
         state,
         caller,
-        &path,
+        path,
         ProposalFilter {
             state: Some(ProposalState::Merged),
             limit: Some(2),
@@ -216,31 +219,19 @@ pub async fn proposal_index(
 
 /// The stack, derived title and body, and Tier 2 choke points of proposing `bookmark` to
 /// `to_bookmark` (the project's default bookmark when unset).
-#[treat::rpc]
-pub async fn proposal_preview(
+pub(super) async fn preview(
     state: &AppState,
-    _signed_in: Extract<SignedIn>,
-    path: String,
-    bookmark: String,
-    to_bookmark: Option<String>,
-) -> ApiResult<ProposalPreview> {
-    let path = reads::project_path(&path)?;
-    let target = service::target(state, &path).await?;
-    preview(state, &target, &bookmark, to_bookmark).await
-}
-
-async fn preview(
-    state: &AppState,
-    target: &service::Target,
+    path: &ProjectPath,
     bookmark: &str,
     to_bookmark: Option<String>,
-) -> Result<ProposalPreview, ApiError> {
+) -> ApiResult<ProposalPreview> {
+    let target: Target = service::target(state, path).await?;
     let to_bookmark = to_bookmark.unwrap_or_else(|| target.row.default_bookmark.clone());
-    service::check_bookmark_source(state, target, bookmark, &to_bookmark).await?;
+    service::check_bookmark_source(state, &target, bookmark, &to_bookmark).await?;
     let (snapshot, view) = service::snapshot_view(state, &target.project).await?;
     let base = service::bookmark_head(&view, &to_bookmark)?;
     let head = service::bookmark_head(&view, bookmark)?;
-    let stack = super::stack::load(
+    let stack = stack::load(
         &snapshot,
         &CommitId::new(base.to_vec()),
         &CommitId::new(head.to_vec()),
@@ -252,7 +243,7 @@ async fn preview(
             format!("the changes are already in {to_bookmark}"),
         ));
     }
-    let conflicted = super::merge::preview_conflicts(&snapshot, &stack).await?;
+    let conflicted = merge::preview_conflicts(&snapshot, &stack).await?;
     let (commits, title, body) = preview_commits(&snapshot, &stack).await?;
     Ok(ProposalPreview {
         bookmark: bookmark.to_owned(),
@@ -264,46 +255,35 @@ async fn preview(
     })
 }
 
-/// Reads descriptions in one repository job. Optional line counts share one diff deadline.
+/// The commits of `stack` with the title and body they derive. The line counts of the first
+/// [`MAX_COUNTED_COMMITS`] share one diff deadline.
 async fn preview_commits(
     snapshot: &Snapshot,
     stack: &Stack,
-) -> Result<(Vec<ProposalPreviewCommit>, String, String), ApiError> {
-    use jj_lib::repo::Repo as _;
-    let ids = stack
-        .commits()
-        .iter()
-        .map(|commit| commit.commit_id.clone())
-        .collect::<Vec<_>>();
-    let descriptions = snapshot
-        .with_repo(move |repo| {
-            ids.iter()
-                .map(|id| {
-                    job::check()?;
-                    futures::executor::block_on(repo.store().get_commit_async(id))
-                        .map(|commit| commit.description().to_owned())
-                        .map_err(crate::server::repo::jj_repo::backend_err)
-                })
-                .collect::<Result<Vec<_>, ApiError>>()
-        })
-        .await??;
+) -> ApiResult<(Vec<ProposalPreviewCommit>, String, String)> {
     let deadline = tokio::time::Instant::now() + snapshot.project().limits().revset_timeout;
     let mut commits = Vec::with_capacity(stack.len());
     let mut title = String::new();
     let mut body = String::new();
-    for (index, (commit, description)) in stack.commits().iter().zip(descriptions).enumerate() {
-        let (subject, rest) = description.split_once('\n').unwrap_or((&description, ""));
+    for (index, commit) in stack.commits().iter().enumerate() {
+        let info = snapshot.commit(&commit.commit_id).await?;
+        let (subject, rest) = info
+            .description
+            .split_once('\n')
+            .unwrap_or((&info.description, ""));
         if index == 0 {
             title = subject.trim().to_owned();
         }
         let rest = rest.trim();
-        if !rest.is_empty() && body.len().saturating_add(rest.len()).saturating_add(2) <= 20_000 {
+        if !rest.is_empty()
+            && body.len().saturating_add(rest.len()).saturating_add(2) <= MAX_PREVIEW_BODY
+        {
             if !body.is_empty() {
                 body.push_str("\n\n");
             }
             body.push_str(rest);
         }
-        let stats = if index < 12 && tokio::time::Instant::now() < deadline {
+        let stats = if index < MAX_COUNTED_COMMITS && tokio::time::Instant::now() < deadline {
             tokio::time::timeout_at(deadline, snapshot.commit_diff(&commit.commit_id))
                 .await
                 .ok()
@@ -316,18 +296,18 @@ async fn preview_commits(
         } else {
             None
         };
-        let change_id = commit.change_id.reverse_hex();
+        let lines = |count: fn(&FileDiff) -> usize| {
+            stats
+                .as_ref()
+                .map(|diff| saturating_i64(diff.files.iter().map(count).sum::<usize>()))
+        };
         commits.push(ProposalPreviewCommit {
             commit_id: commit.commit_id.hex(),
-            change_prefix: change_id[..8.min(change_id.len())].to_owned(),
-            change_id,
+            change_id: commit.change_id.reverse_hex(),
+            change_prefix: change_prefix(&info),
             description: subject.to_owned(),
-            additions: stats
-                .as_ref()
-                .map(|diff| diff.files.iter().map(|file| file.additions as i64).sum()),
-            deletions: stats
-                .as_ref()
-                .map(|diff| diff.files.iter().map(|file| file.deletions as i64).sum()),
+            additions: lines(|file| file.additions),
+            deletions: lines(|file| file.deletions),
             cut_after: stack.cut_index(&commit.change_id).is_ok(),
             conflicted: commit.conflicted,
         });
@@ -335,11 +315,8 @@ async fn preview_commits(
     Ok((commits, title, body))
 }
 
-fn millis(value: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp_millis(value).unwrap_or_default()
-}
-
-fn short_change(info: &crate::server::repo::snapshot::CommitInfo) -> String {
+/// The shortest reverse-hex prefix that identifies the change of `info`.
+fn change_prefix(info: &CommitInfo) -> String {
     let hex = info.change_id.reverse_hex();
     let len = info.change_prefix_len.clamp(1, hex.len());
     hex[..len].to_owned()

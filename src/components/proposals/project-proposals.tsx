@@ -1,9 +1,8 @@
 import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
 import type { ProposalReviewProgress, ProposalTimelineItem } from "$/proposals/reviews";
 import { proposalCheck } from "$/ci";
-import { proposalDetail, proposalReviewProgress, proposalTimeline } from "$/proposals/rpc";
+import { proposalDetail, proposalReviewProgress, proposalThreads, proposalTimeline } from "$/proposals/rpc";
 import { userAvatars } from "$/profiles";
-import { proposalThreads } from "$/proposals/threads";
 import { LiningFigures } from "@/components/lining-figures";
 import { Markdown } from "@/components/markdown";
 import { siteLinks } from "@/components/shell/links";

@@ -1,10 +1,12 @@
 //! Database reads and ref lookups shared by the proposal lifecycle ([`super::service`]), the
 //! operation-log indexer ([`super::indexer`]), and push access ([`super::access`]).
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use jj_lib::backend::{ChangeId, CommitId};
+use jj_lib::object_id::ObjectId as _;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
-    QueryFilter, QueryOrder,
+    ActiveModelTrait, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait, ConnectionTrait,
+    DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
 };
 use shelter_proto::pb;
 
@@ -14,6 +16,7 @@ use crate::server::entities::{
 use crate::server::enums::{
     ProposalEventKind, ProposalGroupState, ProposalSourceKind, ProposalState, WorkItemKind,
 };
+use crate::server::error::{ApiError, ApiResult};
 use crate::server::project::Project;
 use crate::server::typeid::{IssueId, ProjectId, ProposalEventId, ProposalId, UserId};
 
@@ -31,6 +34,12 @@ pub struct Row {
 impl Row {
     pub fn is_active(&self) -> bool {
         ACTIVE.contains(&self.proposal.state)
+    }
+
+    /// Whether the proposal's source is the bookmark `bookmark`.
+    pub fn proposes_bookmark(&self, bookmark: &str) -> bool {
+        self.proposal.source_kind == ProposalSourceKind::Bookmark
+            && self.proposal.source_ref == bookmark
     }
 }
 
@@ -124,6 +133,18 @@ pub async fn latest_revision<C: ConnectionTrait>(
         .await
 }
 
+/// The revisions of a proposal, oldest first.
+pub async fn revisions<C: ConnectionTrait>(
+    db: &C,
+    proposal_id: &ProposalId,
+) -> Result<Vec<proposal_revision::Model>, DbErr> {
+    proposal_revision::Entity::find()
+        .filter(proposal_revision::Column::ProposalId.eq(proposal_id.clone()))
+        .order_by_asc(proposal_revision::Column::Version)
+        .all(db)
+        .await
+}
+
 /// The merge group rows of a proposal, oldest first.
 pub async fn groups<C: ConnectionTrait>(
     db: &C,
@@ -146,6 +167,33 @@ pub fn cut_rows(
     })
 }
 
+/// Moves a proposal's `updated_at` to `now`.
+pub async fn touch<C: ConnectionTrait>(
+    db: &C,
+    proposal_id: &ProposalId,
+    now: DateTime<Utc>,
+) -> Result<(), DbErr> {
+    proposal::ActiveModel {
+        id: Unchanged(proposal_id.clone()),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .update(db)
+    .await?;
+    Ok(())
+}
+
+/// A hex commit ID stored in a proposal row.
+pub fn commit_id(hex: &str) -> ApiResult<CommitId> {
+    CommitId::try_from_hex(hex)
+        .ok_or_else(|| ApiError::internal(format!("bad commit ID {hex:?} in a proposal row")))
+}
+
+/// A full change ID in jj's reverse hex.
+pub fn change_id(text: &str) -> Option<ChangeId> {
+    ChangeId::try_from_reverse_hex(text).filter(|id| !id.as_bytes().is_empty())
+}
+
 /// The target of the ref `name` of `kind` in `view`.
 pub fn view_target<'a>(
     view: &'a pb::View,
@@ -160,12 +208,17 @@ pub fn view_target<'a>(
     shelter_proto::refs::find_ref(refs, name).and_then(|found| found.target.as_ref())
 }
 
-/// The kind of ref a proposal's `source_ref` names.
-pub fn source_kind(proposal: &proposal::Model) -> pb::RefKind {
-    match proposal.source_kind {
+/// The kind of ref a proposal source of `kind` names.
+pub fn ref_kind(kind: ProposalSourceKind) -> pb::RefKind {
+    match kind {
         ProposalSourceKind::Bookmark => pb::RefKind::Bookmark,
         ProposalSourceKind::Anonymous => pb::RefKind::Proposal,
     }
+}
+
+/// The kind of ref a proposal's `source_ref` names.
+pub fn source_kind(proposal: &proposal::Model) -> pb::RefKind {
+    ref_kind(proposal.source_kind)
 }
 
 /// Replaces the issues proposal `proposal_id` closes with `issues`: links to issues it no longer
@@ -226,13 +279,15 @@ pub async fn event<C: ConnectionTrait>(
     Ok(())
 }
 
-/// Deletes a proposal with its work item; its groups, revisions, events, and links cascade.
-pub async fn delete<C: ConnectionTrait>(db: &C, proposal: &proposal::Model) -> Result<(), DbErr> {
+/// Deletes a proposal with its work item in one transaction; its groups, revisions, events, and
+/// links cascade.
+pub async fn delete(db: &DatabaseConnection, proposal: &proposal::Model) -> Result<(), DbErr> {
+    let txn = db.begin().await?;
     proposal::Entity::delete_by_id(proposal.id.clone())
-        .exec(db)
+        .exec(&txn)
         .await?;
     work_item::Entity::delete_by_id(proposal.work_item_id.clone())
-        .exec(db)
+        .exec(&txn)
         .await?;
-    Ok(())
+    txn.commit().await
 }

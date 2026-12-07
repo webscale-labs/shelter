@@ -1,6 +1,5 @@
 import { projectRefs } from "$/reads";
-import { projectProposals } from "$/proposals/rpc";
-import { proposalIndex, proposalPreview } from "$/proposals/web_index";
+import { projectProposals, proposalIndex, proposalPreview } from "$/proposals/rpc";
 import type { ProposalSummary } from "$/proposals/dto";
 import { EmptyState } from "@/components/empty-state";
 import { PageLinks } from "@/components/page-links";

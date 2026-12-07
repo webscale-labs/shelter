@@ -469,7 +469,10 @@ pub async fn project_post(
                     .results
                     .iter()
                     .any(|result| result.outcome() == pb::ref_update_result::Outcome::Updated);
-                let actor = wrote.then(|| (response.op_seq, caller.id.clone()));
+                let actor = wrote.then(|| proposals::indexer::Actor {
+                    op_seq: response.op_seq,
+                    user: caller.id.clone(),
+                });
                 if let Err(err) = proposals::indexer::index_project(state, &project, actor).await {
                     tracing::warn!(project = %key, "proposal indexing failed: {err}");
                 }

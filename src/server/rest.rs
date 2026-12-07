@@ -460,8 +460,11 @@ async fn write(
         (&Method::POST, ["proposals", n, "merge"]) => {
             let request: MergeRequest = from_json(&body)?;
             let number = proposal_number(n)?;
-            let dry_run = flag(query, "dry_run")?;
-            let result = merge::merge(state, caller, &path, number, request, dry_run).await?;
+            let result = if flag(query, "dry_run")? {
+                merge::preview(state, caller, &path, number, request).await?
+            } else {
+                merge::merge(state, caller, &path, number, request).await?
+            };
             Ok(json(&result))
         }
         (&Method::POST, ["proposals", n, "threads"]) => {

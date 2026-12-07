@@ -1,11 +1,11 @@
 "use client";
 
 import * as React from "react";
-import XIcon from "@hugeicons/core-free-icons/Cancel01Icon";
-import { HugeiconsIcon } from "@hugeicons/react";
 import { navigate } from "@treatjs/client";
+import { FormErrors, type ListItem, useField, useFieldArray, useForm } from "@treatjs/react";
 import { createProposal } from "$/proposals/rpc";
 import type { ProposalPreview } from "$/proposals/web_index";
+import { FieldIssues } from "@/components/field-issues";
 import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -15,10 +15,12 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { projectHref, scopedNumber } from "@/lib/project-route";
+import { projectHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
-const EMPTY_CUTS: ReadonlySet<number> = new Set();
+import { ClosesField } from "./closes-field";
+
+const EMPTY_CUTS: readonly string[] = [];
 
 /**
  * The creation form of a bookmark proposal. The stack, title and body come from the server's
@@ -33,88 +35,77 @@ export function NewProposalForm({ path, bookmark, target, targets, preview, prev
   preview: ProposalPreview | null;
   previewError: string | null;
 }) {
-  const [titleEdit, setTitle] = React.useState<string | null>(null);
-  const [bodyEdit, setBody] = React.useState<string | null>(null);
-  const [cutSelection, setCutSelection] = React.useState<{ preview: ProposalPreview; indices: ReadonlySet<number> } | null>(null);
+  const form = useForm(createProposal, {
+    initial: {
+      path,
+      bookmark,
+      toBookmark: preview?.to_bookmark ?? target,
+      title: preview?.title ?? "",
+      body: preview?.body ?? "",
+      draft: false,
+      cuts: [],
+      closes: [],
+    },
+  });
+  const pathField = useField(form.fields.path);
+  const bookmarkField = useField(form.fields.bookmark);
+  const toBookmark = useField(form.fields.toBookmark);
+  const title = useField(form.fields.title);
+  const body = useField(form.fields.body);
+  const draft = useField(form.fields.draft);
+  const cutList = useFieldArray(form.fields.cuts);
+  const closeList = useFieldArray(form.fields.closes);
+  // The cut list submits the change IDs; this mirrors them in order, so an ID's position names its
+  // list item.
+  const [cutSelection, setCutSelection] = React.useState<{ preview: ProposalPreview; ids: readonly string[] } | null>(null);
   const [switchingTo, setSwitchingTo] = React.useState<string | null>(null);
-  const [draft, setDraft] = React.useState(false);
-  const [closes, setCloses] = React.useState<number[]>([]);
-  const [issue, setIssue] = React.useState("");
-  const [issueError, setIssueError] = React.useState<string | null>(null);
-  const [error, setError] = React.useState<string | null>(null);
-  const [pending, setPending] = React.useState(false);
-  const lock = React.useRef(false);
+  const [switchError, setSwitchError] = React.useState<string | null>(null);
 
-  const title = titleEdit ?? preview?.title ?? "";
-  const body = bodyEdit ?? preview?.body ?? "";
-  const cuts = cutSelection?.preview === preview ? cutSelection.indices : EMPTY_CUTS;
+  const cuts = cutSelection?.preview === preview ? cutSelection.ids : EMPTY_CUTS;
   const targetValue = switchingTo ?? (targets.includes(target) ? target : null);
+  const busy = form.pending || switchingTo !== null;
+
+  // A new preview (another target) starts without cuts, so the cut list drops its items.
+  React.useEffect(() => {
+    if (preview) toBookmark.set(preview.to_bookmark);
+    for (const item of cutList.items) cutList.remove(item.key);
+  }, [preview]);
 
   async function changeTarget(next: string | null) {
-    if (next === null || next === target || switchingTo || lock.current) return;
+    if (next === null || next === target || busy) return;
     setSwitchingTo(next);
-    setError(null);
+    setSwitchError(null);
     try {
       await navigate(`${projectHref(path, "/proposals/new")}?${new URLSearchParams({ bookmark, target: next })}`);
     } catch (error) {
-      setError(errorMessage(error));
+      setSwitchError(errorMessage(error));
     } finally {
       setSwitchingTo(null);
     }
   }
 
-  function toggleCut(index: number) {
+  function toggleCut(changeId: string) {
     if (!preview) return;
-    const indices = new Set(cuts);
-    if (indices.has(index)) indices.delete(index);
-    else indices.add(index);
-    setCutSelection({ preview, indices });
-  }
-
-  function addIssue() {
-    const number = scopedNumber(issue.trim().replace(/^#/, ""));
-    if (number === null) {
-      setIssueError("Enter an issue number, like 139.");
-      return;
-    }
-    setIssueError(null);
-    setCloses((current) => current.includes(number) ? current : [...current, number]);
-    setIssue("");
-  }
-
-  async function submit(event: React.FormEvent) {
-    event.preventDefault();
-    if (!preview || switchingTo || lock.current) return;
-    const trimmed = title.trim();
-    if (!trimmed) {
-      setError("A proposal needs a title.");
-      return;
-    }
-    lock.current = true;
-    setPending(true);
-    setError(null);
-    const cutIds = [...cuts].sort((a, b) => a - b).map((index) => preview.commits[index].change_id);
-    try {
-      const created = await createProposal(
-        path,
-        preview.bookmark,
-        trimmed,
-        body.trim() || null,
-        preview.to_bookmark,
-        draft,
-        cutIds,
-        closes,
-      );
-      window.location.assign(projectHref(path, "/proposals/[number]", { number: created.proposal.number }));
-    } catch (error) {
-      setError(errorMessage(error));
-      lock.current = false;
-      setPending(false);
+    const index = cuts.indexOf(changeId);
+    if (index === -1) {
+      cutList.append(changeId);
+      setCutSelection({ preview, ids: [...cuts, changeId] });
+    } else {
+      cutList.remove(cutList.items[index].key);
+      setCutSelection({ preview, ids: cuts.filter((id) => id !== changeId) });
     }
   }
 
+
+  const failed = switchError !== null || form.error !== undefined || form.issues.length > 0;
   return (
-    <form onSubmit={submit} className="flex min-w-0 flex-col">
+    <form {...form.props} className="flex min-w-0 flex-col">
+      {form.hidden}
+      <input {...pathField.input({ type: "hidden" })} />
+      <input {...bookmarkField.input({ type: "hidden" })} />
+      <input {...toBookmark.input({ type: "hidden" })} />
+      <input {...draft.checkbox()} hidden />
+      {cutList.items.map((item) => <HiddenCut key={item.key} item={item} />)}
       <Card size="sm" className="gap-4 p-[18px]">
         <div className="flex flex-wrap items-baseline gap-2.5 text-caption">
           <div className="flex min-w-0 flex-wrap items-baseline gap-2">
@@ -123,7 +114,7 @@ export function NewProposalForm({ path, bookmark, target, targets, preview, prev
           </div>
           <div className="flex min-w-0 items-baseline gap-2">
             <Label htmlFor="proposal-target" className="shrink-0 text-caption font-bold">Into</Label>
-            <Select<string> value={targetValue} onValueChange={changeTarget} disabled={pending || switchingTo !== null || targets.length === 0}>
+            <Select<string> value={targetValue} onValueChange={changeTarget} disabled={busy || targets.length === 0}>
               <SelectTrigger id="proposal-target" aria-label="Target bookmark" size="sm" className="min-w-0">
                 <SelectValue placeholder="Choose a bookmark" className="font-mono text-caption" />
               </SelectTrigger>
@@ -142,91 +133,76 @@ export function NewProposalForm({ path, bookmark, target, targets, preview, prev
         {previewError && !switchingTo && <p role="alert" className="text-caption text-destructive">{previewError}</p>}
 
         {preview && <div className="flex flex-col overflow-hidden rounded-md border bg-muted">
-          {preview.commits.map((commit, index) => (
-            <React.Fragment key={commit.commit_id}>
-              <div className={cn("flex items-center gap-2.5 border-b px-3 py-2 text-caption last:border-b-0", cuts.has(index - 1) && "border-b-border")}>
-                <span aria-hidden className="font-mono">{index === 0 || cuts.has(index - 1) ? "◇" : "·"}</span>
-                <span className="font-mono">{commit.change_prefix}</span>
-                <span className="min-w-0 truncate">{commit.description || "(no description)"}</span>
-                {commit.conflicted && <Badge tone="warning" size="sm">conflicted</Badge>}
-                {commit.additions !== null && commit.deletions !== null && <span className="ms-auto shrink-0 font-mono text-muted-foreground">
-                  <span className="text-success">+{commit.additions}</span> <span className="text-destructive">−{commit.deletions}</span>
-                </span>}
-              </div>
-              {commit.cut_after && (
-                <button
-                  type="button"
-                  onClick={() => toggleCut(index)}
-                  aria-pressed={cuts.has(index)}
-                  className={cn(
-                    "flex items-center gap-2 border-b px-3 py-1 text-[11px] text-muted-foreground focus-ring",
-                    cuts.has(index) ? "bg-secondary text-foreground" : "hover:bg-secondary/60",
-                  )}
-                >
-                  <span aria-hidden className="h-px flex-1 bg-border" />
-                  <span>{cuts.has(index) ? "✂ Merge group cut here · remove" : "✂ Add merge group cut point here (optional)"}</span>
-                  <span aria-hidden className="h-px flex-1 bg-border" />
-                </button>
-              )}
-            </React.Fragment>
-          ))}
+          {preview.commits.map((commit, index) => {
+            const cutBefore = index > 0 && cuts.includes(preview.commits[index - 1].change_id);
+            const cut = cuts.includes(commit.change_id);
+            return (
+              <React.Fragment key={commit.commit_id}>
+                <div className={cn("flex items-center gap-2.5 border-b px-3 py-2 text-caption last:border-b-0", cutBefore && "border-b-border")}>
+                  <span aria-hidden className="font-mono">{index === 0 || cutBefore ? "◇" : "·"}</span>
+                  <span className="font-mono">{commit.change_prefix}</span>
+                  <span className="min-w-0 truncate">{commit.description || "(no description)"}</span>
+                  {commit.conflicted && <Badge tone="warning" size="sm">conflicted</Badge>}
+                  {commit.additions !== null && commit.deletions !== null && <span className="ms-auto shrink-0 font-mono text-muted-foreground">
+                    <span className="text-success">+{commit.additions}</span> <span className="text-destructive">−{commit.deletions}</span>
+                  </span>}
+                </div>
+                {commit.cut_after && (
+                  <button
+                    type="button"
+                    onClick={() => toggleCut(commit.change_id)}
+                    aria-pressed={cut}
+                    className={cn(
+                      "flex items-center gap-2 border-b px-3 py-1 text-[11px] text-muted-foreground focus-ring",
+                      cut ? "bg-secondary text-foreground" : "hover:bg-secondary/60",
+                    )}
+                  >
+                    <span aria-hidden className="h-px flex-1 bg-border" />
+                    <span>{cut ? "✂ Merge group cut here · remove" : "✂ Add merge group cut point here (optional)"}</span>
+                    <span aria-hidden className="h-px flex-1 bg-border" />
+                  </button>
+                )}
+              </React.Fragment>
+            );
+          })}
         </div>}
         {preview && <p className="-mt-2 text-caption text-muted-foreground">
-          {cuts.size === 0 ? "Merged as one group." : `Merged as ${cuts.size + 1} groups, oldest first.`}
+          {cuts.length === 0 ? "Merged as one group." : `Merged as ${cuts.length + 1} groups, oldest first.`}
         </p>}
+        <FieldIssues field={cutList} />
 
         <div className="flex flex-col gap-1.5">
-          <Label htmlFor="proposal-title">Title</Label>
-          <Input id="proposal-title" value={title} onChange={(event) => setTitle(event.target.value)} maxLength={200} required />
+          <Label htmlFor={title.id}>Title</Label>
+          <Input {...title.input({ maxLength: 200, required: true })} />
+          <FieldIssues field={title} />
         </div>
 
         <div className="flex flex-col gap-1.5">
-          <Label htmlFor="proposal-body">Description</Label>
-          <Textarea id="proposal-body" value={body} onChange={(event) => setBody(event.target.value)} rows={4} maxLength={20_000} />
+          <Label htmlFor={body.id}>Description</Label>
+          <Textarea {...body.textarea({ rows: 4, maxLength: 20_000 })} />
+          <FieldIssues field={body} />
         </div>
 
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor="proposal-issue">Closes</Label>
-          <div className="flex flex-wrap items-center gap-1.5">
-            {closes.map((number) => (
-              <Badge key={number} size="sm" className="gap-1">
-                #{number}
-                <button type="button" aria-label={`Remove issue ${number}`} onClick={() => setCloses((current) => current.filter((value) => value !== number))} className="text-muted-foreground hover:text-foreground">
-                  <HugeiconsIcon icon={XIcon} strokeWidth={2} className="size-3" />
-                </button>
-              </Badge>
-            ))}
-            <span className="flex items-center gap-1.5">
-              <Input
-                id="proposal-issue"
-                value={issue}
-                onChange={(event) => { setIssue(event.target.value); setIssueError(null); }}
-                onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); addIssue(); } }}
-                placeholder="#139"
-                inputMode="numeric"
-                aria-label="Issue number to close"
-                aria-invalid={issueError ? true : undefined}
-                className="h-7 w-24"
-              />
-              <Button type="button" size="sm" variant="ghost" className="text-caption font-bold" onClick={() => addIssue()}>+ Add issue</Button>
-            </span>
-          </div>
-          {issueError && <p role="alert" className="text-caption text-destructive">{issueError}</p>}
-          <p className="text-caption text-muted-foreground">The issues close when the proposal's final group merges.</p>
-        </div>
+        <ClosesField list={closeList} />
 
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <label className="me-auto flex items-center gap-2 text-caption">
-            <Checkbox checked={draft} onCheckedChange={setDraft} />
+            <Checkbox checked={draft.value} onCheckedChange={(checked) => draft.set(checked)} />
             Create as draft
           </label>
-          {error && <p role="alert" className="min-w-0 flex-1 text-caption text-destructive">{error}</p>}
+          <FormErrors form={form} className="min-w-0 flex-1 text-caption text-destructive" />
+          {switchError && <p role="alert" className="min-w-0 flex-1 text-caption text-destructive">{switchError}</p>}
           <Button type="button" variant="secondary" render={<a href={projectHref(path, "/proposals")} />}>Cancel</Button>
-          <Button type="submit" status={pending ? "loading" : error ? "error" : undefined} disabled={!preview || pending || switchingTo !== null}>
+          <Button type="submit" status={form.pending ? "loading" : failed ? "error" : undefined} disabled={!preview || busy}>
             Create proposal
           </Button>
         </div>
       </Card>
     </form>
   );
+}
+
+function HiddenCut({ item }: { item: ListItem<string> }) {
+  const field = useField(item.fields);
+  return <input {...field.input({ type: "hidden" })} />;
 }

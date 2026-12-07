@@ -3,13 +3,17 @@
 //! snake_case on the wire; change IDs are jj's reverse hex unless a field says otherwise, commit
 //! IDs hex.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 
 use super::stack::{CutProblem, MergeGates};
+use crate::server::entities::proposal_revision;
 use crate::server::enums::{
     IssueState, ProposalGroupState, ProposalMergeStrategy, ProposalRevisionTrigger,
     ProposalSourceKind, ProposalState,
 };
+use crate::server::typeid::UserId;
 use crate::server::work_item_search::SearchSnippet;
 
 /// Why the merge gates of a draft or open proposal cannot be evaluated.
@@ -70,7 +74,7 @@ pub struct ProposalSummary {
 
 /// One page of a proposal list, in the requested order.
 #[treat::schema(rename_all = "snake_case")]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProposalPage {
     pub proposals: Vec<ProposalSummary>,
     /// More proposals follow this page.
@@ -98,6 +102,24 @@ pub struct ProposalRevisionView {
     /// Username of who pushed it, when known.
     pub actor: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+impl ProposalRevisionView {
+    /// The view of `revision`, its actor named from `names`.
+    pub fn of(revision: &proposal_revision::Model, names: &HashMap<UserId, String>) -> Self {
+        Self {
+            version: i64::from(revision.version),
+            op_seq: revision.op_seq,
+            head_commit_id: revision.head_commit_id.clone(),
+            base_commit_id: revision.base_commit_id.clone(),
+            trigger: revision.trigger,
+            actor: revision
+                .actor_id
+                .as_ref()
+                .and_then(|id| names.get(id).cloned()),
+            created_at: revision.created_at,
+        }
+    }
 }
 
 /// A commit of a proposal's stack.
@@ -142,6 +164,33 @@ pub struct ProposalGroup {
     pub merged_base_commit_id: Option<String>,
     pub merged_head_commit_id: Option<String>,
     pub merged_at: Option<DateTime<Utc>>,
+}
+
+impl ProposalGroup {
+    /// An unmerged group, before its changes, approvals, and gates are known.
+    pub fn unmerged(
+        id: String,
+        title: Option<String>,
+        state: ProposalGroupState,
+        boundary_change_id: Option<String>,
+    ) -> Self {
+        Self {
+            id,
+            title,
+            state,
+            boundary_change_id,
+            change_ids: Vec::new(),
+            tip_commit_id: None,
+            approved_by: Vec::new(),
+            gates: None,
+            merge_order: None,
+            merge_strategy: None,
+            merged_by: None,
+            merged_base_commit_id: None,
+            merged_head_commit_id: None,
+            merged_at: None,
+        }
+    }
 }
 
 /// A stored cut point that does not apply to the current stack.

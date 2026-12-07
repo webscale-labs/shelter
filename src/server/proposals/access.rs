@@ -53,17 +53,11 @@ pub async fn push_context<C: ConnectionTrait>(
     let settings = project::Entity::find_by_id(project_id.clone())
         .one(db)
         .await?;
-    let (admin_push, require_signed, no_conflicts) = settings.as_ref().map_or(
-        // The defaults of a new row (`projects::from_info`).
-        (true, false, true),
-        |row| {
-            (
-                row.trunk_moved_by_admin_push,
-                row.trunk_merge_changes_signed,
-                row.trunk_merge_no_conflicts,
-            )
-        },
-    );
+    // A missing row has the defaults of a new one (`projects::from_info`).
+    let settings = settings.as_ref();
+    let admin_push = settings.is_none_or(|row| row.trunk_moved_by_admin_push);
+    let require_signed = settings.is_some_and(|row| row.trunk_merge_changes_signed);
+    let no_conflicts = settings.is_none_or(|row| row.trunk_merge_no_conflicts);
     let may_push = admin_push && project_admin(db, project_id, caller).await?;
     let keys = if may_push && require_signed {
         Some(KeyRing::load(db).await?)

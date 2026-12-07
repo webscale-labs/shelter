@@ -1,4 +1,4 @@
-//! The proposal lifecycle (P4): create, edit, draft/ready, close/reopen, cut points, and the reads
+//! The proposal lifecycle: create, edit, draft/ready, close/reopen, cut points, and the reads
 //! behind the list and the detail. The REST API ([`crate::server::rest`]) and the Treat RPCs
 //! ([`super::rpc`]) call these.
 //!
@@ -53,6 +53,7 @@ use super::dto::{
     ProposalPage, ProposalRevisionView, ProposalSummary,
 };
 use super::indexer;
+use super::indexer::Actor;
 use super::merge;
 use super::rows;
 use super::rows::Row;
@@ -61,6 +62,7 @@ use super::stack::{
     ChecksGate, ChecksStatus, CutProblem, GroupStatus, MAX_STACK_COMMITS, MergeGates,
     MergeSettings, Partition, Stack, StackCommit,
 };
+use super::threads::timed_out;
 use crate::AppState;
 use crate::server::db::next_work_item_scoped_id;
 use crate::server::entities::{
@@ -85,6 +87,7 @@ use crate::server::typeid::{
     IssueId, ProjectId, ProposalId, ProposalMergeGroupId, ProposalReviewId, UserId, WorkItemId,
 };
 use crate::server::work_item_search::{SearchSnippet, ranked_ids};
+use tokio::sync::OwnedMutexGuard;
 
 /// Most proposals a list returns per page, and its default page size.
 pub const MAX_LIST_LIMIT: u64 = 100;
@@ -94,7 +97,7 @@ const CREATE_ATTEMPTS: usize = 5;
 /// The `client` of the operations the server publishes for proposals.
 pub(super) const CLIENT: &str = "shelter-server";
 
-/// The body of `POST …/proposals` (C5).
+/// The body of `POST …/proposals`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateProposal {
@@ -132,7 +135,7 @@ pub struct AnonymousSource {
     pub packs: Vec<String>,
 }
 
-/// The body of `PATCH …/proposals/{n}` (C5). `state` takes `draft`, `open` (also reopening a
+/// The body of `PATCH …/proposals/{n}`. `state` takes `draft`, `open` (also reopening a
 /// closed proposal), or `closed`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,7 +163,9 @@ pub struct ProposalFilter {
     pub limit: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+/// The order of a proposal list.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProposalSort {
     #[default]
     Relevance,
@@ -204,6 +209,16 @@ pub(super) async fn find(state: &AppState, target: &Target, number: i32) -> ApiR
         })
 }
 
+/// Whether `caller` may edit the proposal: its author, or a maintainer of the project.
+pub(super) async fn can_edit(
+    state: &AppState,
+    project_id: &ProjectId,
+    row: &Row,
+    caller: &user::Model,
+) -> ApiResult<bool> {
+    Ok(row.proposal.author_id == caller.id || can_maintain(&state.db, project_id, caller).await?)
+}
+
 /// Fails unless `caller` is the proposal's author or maintains the project.
 async fn authorize(
     state: &AppState,
@@ -211,9 +226,7 @@ async fn authorize(
     row: &Row,
     caller: &user::Model,
 ) -> ApiResult<()> {
-    if row.proposal.author_id == caller.id
-        || can_maintain(&state.db, &target.row.id, caller).await?
-    {
+    if can_edit(state, &target.row.id, row, caller).await? {
         return Ok(());
     }
     Err(ApiError::new(
@@ -239,6 +252,25 @@ pub(super) fn ensure_mutable(row: &Row, active: bool) -> ApiResult<()> {
         )),
         _ => Ok(()),
     }
+}
+
+/// The write path of proposal `#number`: the project, its [`indexer::lock`] (held while the
+/// guard lives) with leftover merge intents settled ([`merge::recover`]), and the proposal,
+/// which `caller` may edit and which is not merged (with `active`, nor closed).
+async fn lock_writable(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+    active: bool,
+) -> ApiResult<(Target, OwnedMutexGuard<()>, Row)> {
+    let target = target(state, path).await?;
+    let guard = indexer::lock(&target.row.id).await;
+    merge::recover(state, &target.project, &target.row.id).await?;
+    let row = find(state, &target, number).await?;
+    authorize(state, &target, &row, caller).await?;
+    ensure_mutable(&row, active)?;
+    Ok((target, guard, row))
 }
 
 /// The caller's role for the merge gates: `admin` for a server admin or the owner, else an
@@ -273,14 +305,12 @@ fn title(title: &str) -> ApiResult<String> {
 
 /// A full change ID in jj's reverse hex.
 fn change_id(text: &str) -> ApiResult<ChangeId> {
-    ChangeId::try_from_reverse_hex(text)
-        .filter(|id| !id.as_bytes().is_empty())
-        .ok_or_else(|| {
-            ApiError::bad_request(
-                "bad_cut",
-                format!("{text:?} is not a full change ID in reverse hex"),
-            )
-        })
+    rows::change_id(text).ok_or_else(|| {
+        ApiError::bad_request(
+            "bad_cut",
+            format!("{text:?} is not a full change ID in reverse hex"),
+        )
+    })
 }
 
 fn bad_cut(change: &ChangeId, problem: CutProblem) -> ApiError {
@@ -326,10 +356,7 @@ pub(super) async fn check_bookmark_source(
     if let Some(existing) = rows::active(&state.db, &target.row.id)
         .await?
         .into_iter()
-        .find(|row| {
-            row.proposal.source_kind == ProposalSourceKind::Bookmark
-                && row.proposal.source_ref == bookmark
-        })
+        .find(|row| row.proposes_bookmark(bookmark))
     {
         return Err(ApiError::conflict(
             "proposal_exists",
@@ -339,17 +366,26 @@ pub(super) async fn check_bookmark_source(
     Ok(())
 }
 
-pub(super) fn commit_id(hex: &str) -> ApiResult<CommitId> {
-    CommitId::try_from_hex(hex)
-        .ok_or_else(|| ApiError::internal(format!("bad commit ID {hex:?} in a proposal row")))
-}
-
-fn stack_too_large() -> ApiError {
-    ApiError::new(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "stack_too_large",
-        format!("the stack has more than {MAX_STACK_COMMITS} commits"),
-    )
+/// The error of a write that needs what `error` names as missing.
+pub(super) fn gate_error(error: GateError, row: &Row) -> ApiError {
+    let proposal = &row.proposal;
+    match error {
+        GateError::TargetMissing => ApiError::conflict(
+            "target_missing",
+            format!(
+                "target bookmark {} is missing or conflicted",
+                proposal.to_bookmark
+            ),
+        ),
+        GateError::SourceMissing => ApiError::conflict(
+            "source_missing",
+            format!("source {} is missing or conflicted", proposal.source_ref),
+        ),
+        GateError::StackUnavailable => ApiError::conflict(
+            "stack_unavailable",
+            format!("the stack of proposal #{} cannot be read", row.number),
+        ),
+    }
 }
 
 /// Whether a database error is a unique constraint violation (a scoped number taken
@@ -402,24 +438,61 @@ pub(crate) async fn publish_server(
     )
     .await?;
     if !response.accepted {
-        let reasons: Vec<&str> = response
-            .results
-            .iter()
-            .map(|result| result.message.as_str())
-            .filter(|message| !message.is_empty())
-            .collect();
-        return Err(ApiError::conflict(
-            "stale_state",
-            format!("{}: {}", response.message, reasons.join("; ")),
-        ));
+        return Err(rejection(&response));
     }
+    advance_projects_row(state, project).await;
+    Ok(response.op_seq)
+}
+
+/// The `409 stale_state` of a server publish that was not accepted.
+pub(super) fn rejection(response: &pb::PushResponse) -> ApiError {
+    let reasons: Vec<&str> = response
+        .results
+        .iter()
+        .map(|result| result.message.as_str())
+        .filter(|message| !message.is_empty())
+        .collect();
+    ApiError::conflict(
+        "stale_state",
+        format!("{}: {}", response.message, reasons.join("; ")),
+    )
+}
+
+/// Moves the `projects` row of `project` forward to its current operation; a failure is
+/// logged, since the operation is already published.
+pub(super) async fn advance_projects_row(state: &AppState, project: &Project) {
     let op = project.current_op();
     if let Some(row) = projects::from_info(&project.info(), op.timestamp_millis)
         && let Err(err) = projects::advance(state, row).await
     {
         tracing::warn!(project = %project.key, "the projects table missed an update: {err}");
     }
-    Ok(response.op_seq)
+}
+
+/// Publishes `update` of a proposal ref with `pins` and `packs` ([`publish_server`]). A failed
+/// publish may still have written its operation: when the ref is where `update` puts it
+/// anyway, that operation is the result ([`published_anyway`]).
+async fn publish_ref(
+    state: &AppState,
+    project: &Project,
+    update: (pb::RefKind, pb::RefUpdate),
+    pins: Vec<Bytes>,
+    packs: Vec<String>,
+    description: String,
+) -> ApiResult<u64> {
+    let name = update.1.name.clone();
+    let head = update
+        .1
+        .new_target
+        .as_ref()
+        .and_then(pb::RefTarget::as_normal)
+        .cloned();
+    match publish_server(state, project, vec![update], pins, packs, description).await {
+        Ok(seq) => Ok(seq),
+        Err(err) => published_anyway(project, &name, head.as_ref())
+            .await
+            .ok_or(err),
+    }
 }
 
 /// After a failed publish of the proposal ref `name`: the current operation, if the ref is at
@@ -489,12 +562,7 @@ pub(super) async fn pin_latest(
 
 /// Runs the indexer after a write, under the caller's [`indexer::lock`]; a failure is logged,
 /// since the write already happened and the next run catches up.
-async fn index(
-    state: &AppState,
-    project: &Project,
-    project_id: &ProjectId,
-    actor: Option<&(u64, UserId)>,
-) {
+async fn index(state: &AppState, project: &Project, project_id: &ProjectId, actor: Option<&Actor>) {
     if let Err(err) = indexer::index_locked(state, project, project_id, actor).await {
         tracing::warn!(project = %project.key, "proposal indexing failed: {err}");
     }
@@ -565,7 +633,7 @@ async fn overlay_stack(
             }
             let commit = overlay.commits.get(&id).ok_or_else(|| unknown(&id))?;
             if seen.len() > MAX_STACK_COMMITS + 1 {
-                return Err(stack_too_large());
+                return Err(stack::stack_too_large());
             }
             todo.push((id.clone(), true));
             for parent in commit.parents.iter().rev() {
@@ -574,7 +642,7 @@ async fn overlay_stack(
         }
         let server = graph.missing(&frontier, &[base_node]);
         if server.len() + new.len() > MAX_STACK_COMMITS {
-            return Err(stack_too_large());
+            return Err(stack::stack_too_large());
         }
         let to_stack = |id: &Bytes, commit: &pb::Commit| StackCommit {
             commit_id: CommitId::new(id.to_vec()),
@@ -612,21 +680,17 @@ async fn issue_ids(state: &AppState, target: &Target, closes: &[i64]) -> ApiResu
     let numbers: BTreeSet<i64> = closes.iter().copied().collect();
     let mut ids = Vec::with_capacity(numbers.len());
     for number in numbers {
-        let found = i32::try_from(number).ok().map(|number| {
-            issue::Entity::find()
-                .inner_join(work_item::Entity)
-                .filter(work_item::Column::ProjectId.eq(target.row.id.clone()))
-                .filter(work_item::Column::ScopedId.eq(number))
-                .filter(work_item::Column::Kind.eq(WorkItemKind::Issue))
-                .one(&state.db)
-        });
-        let found = match found {
-            Some(query) => query.await?,
-            None => None,
-        };
-        let issue = found.ok_or_else(|| {
-            ApiError::bad_request("issue_not_found", format!("issue #{number} not found"))
-        })?;
+        let not_found =
+            || ApiError::bad_request("issue_not_found", format!("issue #{number} not found"));
+        let scoped = i32::try_from(number).map_err(|_| not_found())?;
+        let issue = issue::Entity::find()
+            .inner_join(work_item::Entity)
+            .filter(work_item::Column::ProjectId.eq(target.row.id.clone()))
+            .filter(work_item::Column::ScopedId.eq(scoped))
+            .filter(work_item::Column::Kind.eq(WorkItemKind::Issue))
+            .one(&state.db)
+            .await?
+            .ok_or_else(not_found)?;
         ids.push(issue.id);
     }
     Ok(ids)
@@ -725,36 +789,23 @@ pub async fn create(
     .await?;
     let seq = if source_kind == ProposalSourceKind::Anonymous {
         let head = Bytes::copy_from_slice(stack.head().as_bytes());
-        let published = publish_server(
-            state,
-            &project,
-            vec![proposal_update(
-                &proposal.source_ref,
-                None,
-                Some(head.clone()),
-            )],
-            Vec::new(),
-            packs,
-            format!("open proposal #{number}"),
-        )
-        .await;
-        match published {
+        let update = proposal_update(&proposal.source_ref, None, Some(head));
+        let description = format!("open proposal #{number}");
+        match publish_ref(state, &project, update, Vec::new(), packs, description).await {
             Ok(seq) => seq,
-            Err(err) => match published_anyway(&project, &proposal.source_ref, Some(&head)).await {
-                Some(seq) => seq,
-                None => {
-                    let txn = state.db.begin().await?;
-                    rows::delete(&txn, &proposal).await?;
-                    txn.commit().await?;
-                    return Err(err);
-                }
-            },
+            Err(err) => {
+                rows::delete(&state.db, &proposal).await?;
+                return Err(err);
+            }
         }
     } else {
         project.current_op().seq
     };
     tracing::info!(project = %path, number, user = %caller.id, "opened proposal");
-    let actor = (seq, caller.id.clone());
+    let actor = Actor {
+        op_seq: seq,
+        user: caller.id.clone(),
+    };
     index(state, &project, &target.row.id, Some(&actor)).await;
     pin_latest(state, &project, &proposal.id, number).await;
     drop(guard);
@@ -903,13 +954,8 @@ pub async fn update(
     number: i32,
     patch: ProposalPatch,
 ) -> ApiResult<ProposalDetail> {
-    let target = target(state, path).await?;
     {
-        let _guard = indexer::lock(&target.row.id).await;
-        merge::recover(state, &target.project, &target.row.id).await?;
-        let row = find(state, &target, number).await?;
-        authorize(state, &target, &row, caller).await?;
-        ensure_mutable(&row, false)?;
+        let (target, _guard, row) = lock_writable(state, caller, path, number, false).await?;
         let closes = match &patch.closes {
             Some(numbers) => Some(issue_ids(state, &target, numbers).await?),
             None => None,
@@ -1031,14 +1077,7 @@ async fn close_ref(state: &AppState, target: &Target, row: &Row) -> ApiResult<u6
         && let Some(current) = rows::view_target(&view, pb::RefKind::Proposal, &proposal.source_ref)
     {
         let update = proposal_update(&proposal.source_ref, Some(current.clone()), None);
-        return match publish_server(state, project, vec![update], pins, Vec::new(), description)
-            .await
-        {
-            Ok(seq) => Ok(seq),
-            Err(err) => published_anyway(project, &proposal.source_ref, None)
-                .await
-                .ok_or(err),
-        };
+        return publish_ref(state, project, update, pins, Vec::new(), description).await;
     }
     publish_server(state, project, Vec::new(), pins, Vec::new(), description).await
 }
@@ -1050,10 +1089,10 @@ async fn check_reopen(state: &AppState, target: &Target, row: &Row) -> ApiResult
     if proposal.source_kind == ProposalSourceKind::Bookmark {
         bookmark_head(&target.project.current_view(), &proposal.source_ref)?;
         let active = rows::active(&state.db, &target.row.id).await?;
-        if let Some(existing) = active.iter().find(|other| {
-            other.proposal.source_kind == ProposalSourceKind::Bookmark
-                && other.proposal.source_ref == proposal.source_ref
-        }) {
+        if let Some(existing) = active
+            .iter()
+            .find(|other| other.proposes_bookmark(&proposal.source_ref))
+        {
             return Err(ApiError::conflict(
                 "proposal_exists",
                 format!(
@@ -1091,58 +1130,29 @@ async fn reopen_ref(state: &AppState, target: &Target, row: &Row) -> ApiResult<O
                 format!("proposal #{} has no revision to reopen at", row.number),
             )
         })?;
-    let head = Bytes::from(commit_id(&latest.head_commit_id)?.as_bytes().to_vec());
+    let head = Bytes::from(rows::commit_id(&latest.head_commit_id)?.as_bytes().to_vec());
     let view = project.current_view();
     let current = rows::view_target(&view, pb::RefKind::Proposal, &proposal.source_ref);
     if current.and_then(pb::RefTarget::as_normal) == Some(&head) {
         return Ok(None);
     }
-    let update = proposal_update(&proposal.source_ref, current.cloned(), Some(head.clone()));
+    let update = proposal_update(&proposal.source_ref, current.cloned(), Some(head));
     let description = format!("reopen proposal #{}", row.number);
-    match publish_server(
-        state,
-        project,
-        vec![update],
-        Vec::new(),
-        Vec::new(),
-        description,
-    )
-    .await
-    {
-        Ok(seq) => Ok(Some(seq)),
-        Err(err) => published_anyway(project, &proposal.source_ref, Some(&head))
-            .await
-            .map(Some)
-            .ok_or(err),
-    }
+    publish_ref(state, project, update, Vec::new(), Vec::new(), description)
+        .await
+        .map(Some)
 }
 
 /// The current stack of a draft or open proposal, for cut edits.
-async fn current_stack(
-    state: &AppState,
-    target: &Target,
-    proposal: &proposal::Model,
-) -> ApiResult<Stack> {
+async fn current_stack(state: &AppState, target: &Target, row: &Row) -> ApiResult<Stack> {
+    let proposal = &row.proposal;
     let view = target.project.current_view();
     let base = rows::view_target(&view, pb::RefKind::Bookmark, &proposal.to_bookmark)
         .and_then(pb::RefTarget::as_normal)
-        .ok_or_else(|| {
-            ApiError::conflict(
-                "target_missing",
-                format!(
-                    "target bookmark {} is missing or conflicted",
-                    proposal.to_bookmark
-                ),
-            )
-        })?;
+        .ok_or_else(|| gate_error(GateError::TargetMissing, row))?;
     let head = rows::view_target(&view, rows::source_kind(proposal), &proposal.source_ref)
         .and_then(pb::RefTarget::as_normal)
-        .ok_or_else(|| {
-            ApiError::conflict(
-                "source_missing",
-                format!("source {} is missing or conflicted", proposal.source_ref),
-            )
-        })?;
+        .ok_or_else(|| gate_error(GateError::SourceMissing, row))?;
     let snapshot = state.registry.snapshot(&target.project.key).await?;
     stack::load(
         &snapshot,
@@ -1164,45 +1174,34 @@ pub async fn set_cut(
 ) -> ApiResult<ProposalDetail> {
     let change = change_id(change)?;
     let replaces = replaces.map(change_id).transpose()?;
-    let target = target(state, path).await?;
     {
-        let _guard = indexer::lock(&target.row.id).await;
-        merge::recover(state, &target.project, &target.row.id).await?;
-        let row = find(state, &target, number).await?;
-        authorize(state, &target, &row, caller).await?;
-        ensure_mutable(&row, true)?;
+        let (target, _guard, row) = lock_writable(state, caller, path, number, true).await?;
         let proposal = &row.proposal;
         let groups = rows::groups(&state.db, &proposal.id).await?;
         let cut = |id: &ChangeId| {
             let hex = id.reverse_hex();
             rows::cut_rows(&groups).find(|group| group.boundary_change_id.as_deref() == Some(&hex))
         };
-        if let Some(old) = &replaces
-            && cut(old).is_none()
-        {
-            return Err(ApiError::not_found(
-                "cut_not_found",
-                format!("{} is not a cut point of #{number}", old.reverse_hex()),
-            ));
-        }
+        let moved = replaces
+            .as_ref()
+            .map(|old| {
+                cut(old).ok_or_else(|| {
+                    ApiError::not_found(
+                        "cut_not_found",
+                        format!("{} is not a cut point of #{number}", old.reverse_hex()),
+                    )
+                })
+            })
+            .transpose()?;
         let unchanged = match &replaces {
             Some(old) => *old == change,
             None => cut(&change).is_some(),
         };
         if !unchanged {
-            let moved = match &replaces {
-                Some(old) => Some(cut(old).ok_or_else(|| {
-                    ApiError::not_found(
-                        "cut_not_found",
-                        format!("{} is not a cut point of #{number}", old.reverse_hex()),
-                    )
-                })?),
-                None => None,
-            };
             if cut(&change).is_some() {
                 return Err(bad_cut(&change, CutProblem::Duplicate));
             }
-            let stack = current_stack(state, &target, proposal).await?;
+            let stack = current_stack(state, &target, &row).await?;
             stack
                 .cut_index(&change)
                 .map_err(|problem| bad_cut(&change, problem))?;
@@ -1234,7 +1233,7 @@ pub async fn set_cut(
                     )
                 }
             };
-            touch(&txn, &proposal.id, now).await?;
+            rows::touch(&txn, &proposal.id, now).await?;
             rows::event(&txn, &proposal.id, Some(caller.id.clone()), kind, payload).await?;
             txn.commit().await?;
         }
@@ -1251,13 +1250,8 @@ pub async fn remove_cut(
     change: &str,
 ) -> ApiResult<ProposalDetail> {
     let change = change_id(change)?;
-    let target = target(state, path).await?;
     {
-        let _guard = indexer::lock(&target.row.id).await;
-        merge::recover(state, &target.project, &target.row.id).await?;
-        let row = find(state, &target, number).await?;
-        authorize(state, &target, &row, caller).await?;
-        ensure_mutable(&row, true)?;
+        let (_target, _guard, row) = lock_writable(state, caller, path, number, true).await?;
         let proposal = &row.proposal;
         let groups = rows::groups(&state.db, &proposal.id).await?;
         let hex = change.reverse_hex();
@@ -1273,7 +1267,7 @@ pub async fn remove_cut(
         proposal_merge_group::Entity::delete_by_id(group.id.clone())
             .exec(&txn)
             .await?;
-        touch(&txn, &proposal.id, Utc::now()).await?;
+        rows::touch(&txn, &proposal.id, Utc::now()).await?;
         rows::event(
             &txn,
             &proposal.id,
@@ -1300,12 +1294,7 @@ pub(super) async fn set_group_draft(
     let id = group_id
         .parse::<ProposalMergeGroupId>()
         .map_err(|_| missing())?;
-    let target = target(state, path).await?;
-    let _guard = indexer::lock(&target.row.id).await;
-    merge::recover(state, &target.project, &target.row.id).await?;
-    let row = find(state, &target, number).await?;
-    authorize(state, &target, &row, caller).await?;
-    ensure_mutable(&row, true)?;
+    let (_target, _guard, row) = lock_writable(state, caller, path, number, true).await?;
     let proposal_id = &row.proposal.id;
     let group = proposal_merge_group::Entity::find_by_id(id)
         .filter(proposal_merge_group::Column::ProposalId.eq(proposal_id.clone()))
@@ -1331,7 +1320,7 @@ pub(super) async fn set_group_draft(
     }
     .update(&txn)
     .await?;
-    touch(&txn, proposal_id, now).await?;
+    rows::touch(&txn, proposal_id, now).await?;
     rows::event(
         &txn,
         proposal_id,
@@ -1341,21 +1330,6 @@ pub(super) async fn set_group_draft(
     )
     .await?;
     Ok(txn.commit().await?)
-}
-
-async fn touch<C: sea_orm::ConnectionTrait>(
-    db: &C,
-    proposal_id: &ProposalId,
-    now: chrono::DateTime<Utc>,
-) -> ApiResult<()> {
-    proposal::ActiveModel {
-        id: Unchanged(proposal_id.clone()),
-        updated_at: Set(now),
-        ..Default::default()
-    }
-    .update(db)
-    .await?;
-    Ok(())
 }
 
 /// A proposal's stack and gates as the current view sees them.
@@ -1382,6 +1356,64 @@ impl Evaluation {
                 .count(),
         }
     }
+
+    /// The next group to merge passes every gate.
+    fn next_mergeable(&self) -> bool {
+        self.gates.first().is_some_and(|gates| gates.mergeable)
+    }
+}
+
+/// What evaluating proposals of a project for one caller reads once: the caller's role, a
+/// snapshot with the view of its operation ([`snapshot_view`]), and the registered signing keys.
+pub(super) struct Inputs {
+    pub(super) role: Option<ProjectRole>,
+    pub(super) snapshot: Snapshot,
+    pub(super) view: pb::View,
+    keys: KeyRing,
+}
+
+impl Inputs {
+    pub(super) async fn load(
+        state: &AppState,
+        target: &Target,
+        caller: &user::Model,
+    ) -> ApiResult<Self> {
+        let role = role(state, &target.row, caller).await?;
+        let (snapshot, view) = snapshot_view(state, &target.project).await?;
+        let keys = KeyRing::load(&state.db).await?;
+        Ok(Self {
+            role,
+            snapshot,
+            view,
+            keys,
+        })
+    }
+}
+
+/// A proposal with its latest revision, merge group rows, and [`Evaluation`].
+pub(super) struct Loaded {
+    pub(super) row: Row,
+    pub(super) latest: Option<proposal_revision::Model>,
+    pub(super) groups: Vec<proposal_merge_group::Model>,
+    pub(super) evaluation: Evaluation,
+}
+
+/// Loads the rows of the proposal `row` of `target` and evaluates it with `inputs`.
+pub(super) async fn load(
+    state: &AppState,
+    target: &Target,
+    inputs: &Inputs,
+    row: Row,
+) -> ApiResult<Loaded> {
+    let latest = rows::latest_revision(&state.db, &row.proposal.id).await?;
+    let groups = rows::groups(&state.db, &row.proposal.id).await?;
+    let evaluation = evaluate(state, inputs, &target.row, &row, latest.as_ref(), &groups).await?;
+    Ok(Loaded {
+        row,
+        latest,
+        groups,
+        evaluation,
+    })
 }
 
 /// The unmerged row of a partition group: its cut's row, or the tail row.
@@ -1436,21 +1468,18 @@ async fn reviews(
 }
 
 /// Evaluates a proposal against the current view (see [`GateError`] for what can be missing).
-pub(super) async fn evaluate(
+async fn evaluate(
     state: &AppState,
-    snapshot: &Snapshot,
-    view: &pb::View,
+    inputs: &Inputs,
     project_row: &project::Model,
     row: &Row,
     latest: Option<&proposal_revision::Model>,
     groups: &[proposal_merge_group::Model],
-    role: Option<ProjectRole>,
-    keys: &KeyRing,
 ) -> ApiResult<Evaluation> {
     let proposal = &row.proposal;
     let active = row.is_active();
     let live = |kind, name: &str| {
-        rows::view_target(view, kind, name)
+        rows::view_target(&inputs.view, kind, name)
             .and_then(pb::RefTarget::as_normal)
             .map(|id| hex::encode(id))
     };
@@ -1469,14 +1498,18 @@ pub(super) async fn evaluate(
     base = base.or_else(|| latest.map(|revision| revision.base_commit_id.clone()));
     let stack = match (&head, &base) {
         (Some(head), Some(base)) => {
-            match stack::load(snapshot, &commit_id(base)?, &commit_id(head)?).await {
+            let loaded = stack::load(
+                &inputs.snapshot,
+                &rows::commit_id(base)?,
+                &rows::commit_id(head)?,
+            )
+            .await;
+            match loaded {
                 Ok(mut stack) => {
-                    stack.verify_signatures(keys);
+                    stack.verify_signatures(&inputs.keys);
                     Some(stack)
                 }
-                Err(err)
-                    if matches!(err.code, "object_not_found" | "stack_too_large" | "timeout") =>
-                {
+                Err(err) if stack::unreadable(&err) || timed_out(&err) => {
                     tracing::info!(number = row.number, "proposal stack unavailable: {err}");
                     if active {
                         gate_error.get_or_insert(GateError::StackUnavailable);
@@ -1510,7 +1543,8 @@ pub(super) async fn evaluate(
             })
             .collect();
         if active && gate_error.is_none() {
-            let maintainers = maintainers(state, project_row, approvals.iter().flatten()).await?;
+            let maintainers =
+                maintainers(state, &project_row.id, approvals.iter().flatten()).await?;
             let statuses: Vec<GroupStatus> = partition
                 .groups
                 .iter()
@@ -1537,7 +1571,7 @@ pub(super) async fn evaluate(
                 &partition.groups,
                 &statuses,
                 &settings,
-                role,
+                inputs.role,
                 &checks,
             );
         }
@@ -1561,11 +1595,11 @@ async fn checks_gates(
     proposal_id: &ProposalId,
     stack: &Stack,
     groups: &[stack::Group],
-) -> ApiResult<Vec<Option<ChecksGate>>> {
+) -> ApiResult<Vec<ChecksGate>> {
     let mut gates = Vec::with_capacity(groups.len());
     for group in groups {
         let Some(tip) = stack.tip(group) else {
-            gates.push(Some(ChecksGate::of(ChecksStatus::Missing)));
+            gates.push(ChecksGate::of(ChecksStatus::Missing));
             continue;
         };
         let commit = tip.commit_id.hex();
@@ -1579,7 +1613,7 @@ async fn checks_gates(
             }
             _ => ChecksStatus::Missing,
         };
-        gates.push(Some(ChecksGate::of(status)));
+        gates.push(ChecksGate::of(status));
     }
     Ok(gates)
 }
@@ -1597,9 +1631,9 @@ fn checks_status(status: crate::server::ci::CheckStatus) -> ChecksStatus {
 
 /// The users among `users` who maintain the project ([`can_maintain`]): only their approvals
 /// count toward the approval gate.
-async fn maintainers<'a>(
+pub(super) async fn maintainers<'a>(
     state: &AppState,
-    project_row: &project::Model,
+    project_id: &ProjectId,
     users: impl IntoIterator<Item = &'a UserId>,
 ) -> ApiResult<HashSet<UserId>> {
     let ids: BTreeSet<UserId> = users.into_iter().cloned().collect();
@@ -1612,7 +1646,7 @@ async fn maintainers<'a>(
         .all(&state.db)
         .await?
     {
-        if can_maintain(&state.db, &project_row.id, &user).await? {
+        if can_maintain(&state.db, project_id, &user).await? {
             found.insert(user.id);
         }
     }
@@ -1707,12 +1741,12 @@ async fn landed_commits(
         else {
             continue;
         };
-        match stack::load(snapshot, &commit_id(base)?, &commit_id(head)?).await {
+        match stack::load(snapshot, &rows::commit_id(base)?, &rows::commit_id(head)?).await {
             Ok(mut stack) => {
                 stack.verify_signatures(keys);
                 commits.extend_from_slice(stack.commits());
             }
-            Err(err) if matches!(err.code, "object_not_found" | "stack_too_large" | "timeout") => {
+            Err(err) if stack::unreadable(&err) || timed_out(&err) => {
                 tracing::info!(
                     number,
                     "landed commits of a merged group unavailable: {err}"
@@ -1725,13 +1759,16 @@ async fn landed_commits(
 }
 
 fn summary(
-    row: &Row,
-    author: &HashMap<UserId, String>,
-    latest: Option<&proposal_revision::Model>,
-    groups: &[proposal_merge_group::Model],
-    evaluation: &Evaluation,
+    loaded: &Loaded,
+    names: &HashMap<UserId, String>,
     closes: &[(i64, issue::Model)],
 ) -> ProposalSummary {
+    let Loaded {
+        row,
+        latest,
+        groups,
+        evaluation,
+    } = loaded;
     let proposal = &row.proposal;
     let merged_groups = groups
         .iter()
@@ -1745,10 +1782,10 @@ fn summary(
         source_kind: proposal.source_kind,
         source_ref: proposal.source_ref.clone(),
         to_bookmark: proposal.to_bookmark.clone(),
-        author: author.get(&proposal.author_id).cloned().unwrap_or_default(),
+        author: names.get(&proposal.author_id).cloned().unwrap_or_default(),
         head_commit_id: evaluation.head.clone(),
         base_commit_id: evaluation.base.clone(),
-        revision: latest.map(|revision| i64::from(revision.version)),
+        revision: latest.as_ref().map(|revision| i64::from(revision.version)),
         // A merged proposal's changes are the ones its groups landed (its final stack is empty).
         head_change_id: if proposal.state == ProposalState::Merged {
             frozen(groups)
@@ -1776,10 +1813,7 @@ fn summary(
         },
         group_count: saturating_i64(merged_groups + evaluation.unmerged_groups(row, groups)),
         merged_groups: saturating_i64(merged_groups),
-        next_group_mergeable: evaluation
-            .gates
-            .first()
-            .is_some_and(|gates| gates.mergeable),
+        next_group_mergeable: evaluation.next_mergeable(),
         gate_error: evaluation.gate_error,
         closes: closes.iter().map(|(number, _)| *number).collect(),
         created_at: proposal.created_at,
@@ -1817,10 +1851,7 @@ pub async fn list(
             .one(&state.db)
             .await?;
         let Some(author) = found else {
-            return Ok(ProposalPage {
-                proposals: Vec::new(),
-                more: false,
-            });
+            return Ok(ProposalPage::default());
         };
         query = query.filter(proposal::Column::AuthorId.eq(author.id));
     }
@@ -1850,10 +1881,7 @@ pub async fn list(
                 .await
                 .map_err(|err| ApiError::internal(format!("Searching proposals: {err:#}")))?;
             if hits.is_empty() {
-                return Ok(ProposalPage {
-                    proposals: Vec::new(),
-                    more: false,
-                });
+                return Ok(ProposalPage::default());
             }
             let ids = ranked_ids(&hits).map_err(|err| ApiError::internal(err.to_string()))?;
             let join =
@@ -1896,7 +1924,7 @@ pub async fn list(
     };
     let mut offset = if filter.ready_only { 0 } else { filter.offset };
     let mut skip = if filter.ready_only { filter.offset } else { 0 };
-    let load = async |offset| {
+    let page = async |offset| {
         query
             .clone()
             .offset(offset)
@@ -1904,23 +1932,19 @@ pub async fn list(
             .all(&state.db)
             .await
     };
-    let mut candidates = load(offset).await?;
+    let mut candidates = page(offset).await?;
     if candidates.is_empty() {
-        return Ok(ProposalPage {
-            proposals: Vec::new(),
-            more: false,
-        });
+        return Ok(ProposalPage::default());
     }
-    let role = role(state, &target.row, caller).await?;
-    let (snapshot, view) = snapshot_view(state, &target.project).await?;
-    let keys = KeyRing::load(&state.db).await?;
-    let mut found = Vec::with_capacity(limit as usize);
+    let inputs = Inputs::load(state, &target, caller).await?;
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut found: Vec<Loaded> = Vec::with_capacity(limit);
     let mut more = false;
     'pages: loop {
-        let count = candidates.len() as u64;
+        let count = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
         for (proposal, item) in candidates {
             let Some(item) = item else { continue };
-            if !filter.ready_only && found.len() as u64 == limit {
+            if !filter.ready_only && found.len() == limit {
                 more = true;
                 break 'pages;
             }
@@ -1928,71 +1952,50 @@ pub async fn list(
                 proposal,
                 number: item.scoped_id,
             };
-            let latest = rows::latest_revision(&state.db, &row.proposal.id).await?;
-            let groups = rows::groups(&state.db, &row.proposal.id).await?;
-            let evaluation = evaluate(
-                state,
-                &snapshot,
-                &view,
-                &target.row,
-                &row,
-                latest.as_ref(),
-                &groups,
-                role,
-                &keys,
-            )
-            .await?;
+            let loaded = load(state, &target, &inputs, row).await?;
             if filter.ready_only {
-                if !evaluation
-                    .gates
-                    .first()
-                    .is_some_and(|gates| gates.mergeable)
-                {
+                if !loaded.evaluation.next_mergeable() {
                     continue;
                 }
                 if skip != 0 {
                     skip -= 1;
                     continue;
                 }
-                if found.len() as u64 == limit {
+                if found.len() == limit {
                     more = true;
                     break 'pages;
                 }
             }
-            found.push((row, latest, groups, evaluation));
+            found.push(loaded);
         }
         if count < batch_limit || !filter.ready_only {
             break;
         }
         offset += count;
-        candidates = load(offset).await?;
+        candidates = page(offset).await?;
     }
     let authors = usernames(
         state,
-        found.iter().map(|(row, ..)| row.proposal.author_id.clone()),
+        found
+            .iter()
+            .map(|loaded| loaded.row.proposal.author_id.clone()),
     )
     .await?;
     let mut issues = linked_issues(
         state,
         found
             .iter()
-            .map(|(row, ..)| row.proposal.id.clone())
+            .map(|loaded| loaded.row.proposal.id.clone())
             .collect(),
     )
     .await?;
     let proposals = found
         .into_iter()
-        .map(|(row, latest, groups, evaluation)| {
-            let closes = issues.remove(&row.proposal.id).unwrap_or_default();
-            let mut item = summary(
-                &row,
-                &authors,
-                latest.as_ref(),
-                &groups,
-                &evaluation,
-                &closes,
-            );
-            item.snippet = snippets.remove(row.proposal.id.as_str());
+        .map(|loaded| {
+            let id = &loaded.row.proposal.id;
+            let closes = issues.remove(id).unwrap_or_default();
+            let mut item = summary(&loaded, &authors, &closes);
+            item.snippet = snippets.remove(id.as_str());
             item
         })
         .collect();
@@ -2000,7 +2003,7 @@ pub async fn list(
 }
 
 /// The first line of a description.
-fn first_line(description: &str) -> String {
+pub(super) fn first_line(description: &str) -> String {
     description.lines().next().unwrap_or_default().to_owned()
 }
 
@@ -2013,26 +2016,16 @@ pub async fn detail(
 ) -> ApiResult<ProposalDetail> {
     let target = target(state, path).await?;
     let row = find(state, &target, number).await?;
+    let can_edit = can_edit(state, &target.row.id, &row, caller).await?;
+    let inputs = Inputs::load(state, &target, caller).await?;
+    let loaded = load(state, &target, &inputs, row).await?;
+    let Loaded {
+        row,
+        latest,
+        groups,
+        evaluation,
+    } = &loaded;
     let proposal = &row.proposal;
-    let role = role(state, &target.row, caller).await?;
-    let can_edit =
-        proposal.author_id == caller.id || can_maintain(&state.db, &target.row.id, caller).await?;
-    let latest = rows::latest_revision(&state.db, &proposal.id).await?;
-    let groups = rows::groups(&state.db, &proposal.id).await?;
-    let (snapshot, view) = snapshot_view(state, &target.project).await?;
-    let keys = KeyRing::load(&state.db).await?;
-    let evaluation = evaluate(
-        state,
-        &snapshot,
-        &view,
-        &target.row,
-        &row,
-        latest.as_ref(),
-        &groups,
-        role,
-        &keys,
-    )
-    .await?;
     let mut user_ids: Vec<UserId> = vec![proposal.author_id.clone()];
     user_ids.extend(
         latest
@@ -2048,8 +2041,9 @@ pub async fn detail(
         .unwrap_or_default();
 
     // A merged proposal shows the commits its groups put on the target.
+    let snapshot = &inputs.snapshot;
     let shown: Vec<StackCommit> = if proposal.state == ProposalState::Merged {
-        landed_commits(&snapshot, &groups, row.number, &keys).await?
+        landed_commits(snapshot, groups, row.number, &inputs.keys).await?
     } else {
         evaluation
             .stack
@@ -2091,7 +2085,7 @@ pub async fn detail(
         .collect();
 
     let name_of = |id: &UserId| names.get(id).cloned();
-    let mut group_views: Vec<ProposalGroup> = frozen(&groups)
+    let mut group_views: Vec<ProposalGroup> = frozen(groups)
         .into_iter()
         .map(|group| ProposalGroup {
             id: group.id.to_string(),
@@ -2110,31 +2104,12 @@ pub async fn detail(
             merged_at: group.merged_at,
         })
         .collect();
-    let unmerged = |id: String,
-                    title: Option<String>,
-                    state: ProposalGroupState,
-                    boundary_change_id: Option<String>| ProposalGroup {
-        id,
-        title,
-        state,
-        boundary_change_id,
-        change_ids: Vec::new(),
-        tip_commit_id: None,
-        approved_by: Vec::new(),
-        gates: None,
-        merge_order: None,
-        merge_strategy: None,
-        merged_by: None,
-        merged_base_commit_id: None,
-        merged_head_commit_id: None,
-        merged_at: None,
-    };
     let mut cut_issues = Vec::new();
     match (&evaluation.stack, &evaluation.partition) {
         (Some(stack), Some(partition)) => {
             for (index, group) in partition.groups.iter().enumerate() {
-                let found = row_of(&groups, group);
-                let mut view = unmerged(
+                let found = row_of(groups, group);
+                let mut view = ProposalGroup::unmerged(
                     found.map(|row| row.id.to_string()).unwrap_or_default(),
                     found.and_then(|row| row.title.clone()),
                     found.map_or(ProposalGroupState::Open, |row| row.state),
@@ -2173,7 +2148,7 @@ pub async fn detail(
             // Cut rows in creation order, then the tail.
             rest.sort_by_key(|group| group.boundary_change_id.is_none());
             group_views.extend(rest.into_iter().map(|group| {
-                unmerged(
+                ProposalGroup::unmerged(
                     group.id.to_string(),
                     group.title.clone(),
                     group.state,
@@ -2197,17 +2172,8 @@ pub async fn detail(
         })
         .unwrap_or_default();
 
-    let latest_revision = latest.as_ref().map(|revision| ProposalRevisionView {
-        version: i64::from(revision.version),
-        op_seq: revision.op_seq,
-        head_commit_id: revision.head_commit_id.clone(),
-        base_commit_id: revision.base_commit_id.clone(),
-        trigger: revision.trigger,
-        actor: revision.actor_id.as_ref().and_then(name_of),
-        created_at: revision.created_at,
-    });
     Ok(ProposalDetail {
-        proposal: summary(&row, &names, latest.as_ref(), &groups, &evaluation, &issues),
+        proposal: summary(&loaded, &names, &issues),
         body: proposal.body.clone(),
         issues: issues
             .iter()
@@ -2217,7 +2183,9 @@ pub async fn detail(
                 state: issue.state,
             })
             .collect(),
-        latest_revision,
+        latest_revision: latest
+            .as_ref()
+            .map(|revision| ProposalRevisionView::of(revision, &names)),
         commits,
         groups: group_views,
         cut_issues,
@@ -2246,39 +2214,26 @@ pub(super) async fn current(
     number: i32,
 ) -> ApiResult<Current> {
     let target = target(state, path).await?;
-    let row = find(state, &target, number).await?;
-    let role = role(state, &target.row, caller).await?;
-    let latest = rows::latest_revision(&state.db, &row.proposal.id).await?;
-    let groups = rows::groups(&state.db, &row.proposal.id).await?;
-    let (snapshot, view) = snapshot_view(state, &target.project).await?;
-    let keys = KeyRing::load(&state.db).await?;
-    let evaluation = evaluate(
-        state,
-        &snapshot,
-        &view,
-        &target.row,
-        &row,
-        latest.as_ref(),
-        &groups,
-        role,
-        &keys,
-    )
-    .await?;
-    Ok(Current {
-        row,
-        groups,
-        snapshot,
-        stack: evaluation.stack,
-        partition: evaluation.partition,
-    })
+    current_in(state, caller, &target, number).await
 }
 
-/// The unmerged group row of `group` among `groups` (see [`row_of`]).
-pub(super) fn unmerged_row<'a>(
-    groups: &'a [proposal_merge_group::Model],
-    group: &stack::Group,
-) -> Option<&'a proposal_merge_group::Model> {
-    row_of(groups, group)
+/// [`current`] in the project `target`.
+pub(super) async fn current_in(
+    state: &AppState,
+    caller: &user::Model,
+    target: &Target,
+    number: i32,
+) -> ApiResult<Current> {
+    let row = find(state, target, number).await?;
+    let inputs = Inputs::load(state, target, caller).await?;
+    let loaded = load(state, target, &inputs, row).await?;
+    Ok(Current {
+        row: loaded.row,
+        groups: loaded.groups,
+        snapshot: inputs.snapshot,
+        stack: loaded.evaluation.stack,
+        partition: loaded.evaluation.partition,
+    })
 }
 
 /// Proposal `#number` of the project at `path`, without its stack.

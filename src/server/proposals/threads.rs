@@ -1,4 +1,4 @@
-//! Inline diff comment threads of proposals (P6, contract C9): a thread sits on a line of one
+//! Inline diff comment threads of proposals: a thread sits on a line of one
 //! side of a commit's diff in some revision's stack, is anchored to the change that last touched
 //! that line, and is positioned at any revision by following that change.
 //!
@@ -27,9 +27,11 @@
 //!   reply is never lost to a concurrent deletion. A pending comment (`is_pending`, no review)
 //!   is part of its author's review in progress: only its author sees it (other users' pending
 //!   comments are never loaded), and a thread none of whose comments the caller sees does not
-//!   exist for them. Submitting a review (P6a) attaches the pending comments.
+//!   exist for them. Submitting a review ([`super::reviews::submit`]) attaches the pending
+//!   comments.
 //! - **Resolve.** The proposal's author, the thread's starter (author of its first comment), or
-//!   a maintainer ([`can_maintain`]) resolves and unresolves a thread.
+//!   a maintainer ([`can_maintain`](crate::server::projects::can_maintain)) resolves and
+//!   unresolves a thread.
 //! - **Bounds.** A proposal has at most [`MAX_THREADS`] threads, and its diff comments' bodies
 //!   total at most [`MAX_COMMENT_BYTES`] (`409 thread_limit` / `comment_limit`). A request's jj
 //!   work shares one deadline ([`Budget`]: [`REQUEST_TIMEOUTS`] times
@@ -61,22 +63,20 @@ use sea_orm::{
 };
 use serde::Deserialize;
 use treat::axum::http::StatusCode;
-use treat::extract::Extract;
 
 use super::rows;
 use super::rows::Row;
+use super::service;
+use super::service::Target;
 use super::stack;
 use super::stack::Stack;
 use crate::AppState;
-use crate::server::auth::SignedIn;
 use crate::server::entities::{
-    project, proposal_diff_comment, proposal_diff_thread, proposal_merge_group, proposal_revision,
-    user,
+    proposal_diff_comment, proposal_diff_thread, proposal_merge_group, proposal_revision, user,
 };
 use crate::server::enums::{DiffSide, ProposalGroupState, ProposalMergeStrategy};
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::projects::can_maintain;
-use crate::server::reads;
+use crate::server::num::saturating_i64;
 use crate::server::repo::annotate::{FileText, LineQuery, Mapped, TextRead, line_count};
 use crate::server::repo::job::JobError;
 use crate::server::repo::snapshot::Snapshot;
@@ -142,7 +142,7 @@ impl Budget {
     ) -> ApiResult<Option<Stack>> {
         match self.run(stack::load(snapshot, base, head)).await {
             Ok(stack) => Ok(Some(stack)),
-            Err(err) if matches!(err.code, "object_not_found" | "stack_too_large") => Ok(None),
+            Err(err) if stack::unreadable(&err) => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -284,6 +284,32 @@ pub struct NewThread {
     pub pending: bool,
 }
 
+/// A thread the web opens: its line, as in [`NewThread`], and its first comment.
+#[treat::schema(rename_all = "snake_case")]
+pub struct ThreadDraft {
+    pub change_id: String,
+    pub commit_id: String,
+    pub file_path: String,
+    pub side: DiffSide,
+    pub line: i64,
+    pub body: String,
+    pub pending: bool,
+}
+
+impl From<ThreadDraft> for NewThread {
+    fn from(draft: ThreadDraft) -> Self {
+        Self {
+            change_id: draft.change_id,
+            commit_id: draft.commit_id,
+            file_path: draft.file_path,
+            side: draft.side,
+            line: draft.line,
+            body: draft.body,
+            pending: draft.pending,
+        }
+    }
+}
+
 /// The body of `POST …/threads/{thread_id}/comments`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -302,30 +328,17 @@ pub struct CommentEdit {
 
 /// The project, its current snapshot, and the proposal.
 struct Context {
-    project: project::Model,
+    target: Target,
     snapshot: Snapshot,
     row: Row,
 }
 
 async fn context(state: &AppState, path: &ProjectPath, number: i32) -> ApiResult<Context> {
-    let project = project::Entity::find()
-        .filter(project::Column::Path.eq(path.as_str()))
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| {
-            ApiError::not_found("project_not_found", format!("project {path} not found"))
-        })?;
+    let target = service::target(state, path).await?;
     let snapshot = state.registry.snapshot(path).await?;
-    let row = rows::by_number(&state.db, &project.id, number)
-        .await?
-        .ok_or_else(|| {
-            ApiError::not_found(
-                "proposal_not_found",
-                format!("proposal #{number} not found in {path}"),
-            )
-        })?;
+    let row = service::find(state, &target, number).await?;
     Ok(Context {
-        project,
+        target,
         snapshot,
         row,
     })
@@ -347,8 +360,10 @@ fn bad_line(message: impl Into<String>) -> ApiError {
     ApiError::bad_request("bad_line", message)
 }
 
-fn body(text: &str) -> ApiResult<String> {
-    if text.trim().is_empty() {
+/// A comment body, trimmed: not blank and at most [`MAX_BODY_BYTES`].
+pub(super) fn comment_body(text: &str) -> ApiResult<String> {
+    let text = text.trim();
+    if text.is_empty() {
         return Err(ApiError::bad_request("bad_body", "a comment needs a body"));
     }
     if text.len() > MAX_BODY_BYTES {
@@ -358,20 +373,6 @@ fn body(text: &str) -> ApiResult<String> {
         ));
     }
     Ok(text.to_owned())
-}
-
-fn stored_commit(hex: &str) -> ApiResult<CommitId> {
-    CommitId::try_from_hex(hex)
-        .ok_or_else(|| ApiError::internal(format!("bad commit ID {hex:?} in a proposal row")))
-}
-
-/// The revisions of a proposal, oldest first.
-async fn revisions(state: &AppState, row: &Row) -> ApiResult<Vec<proposal_revision::Model>> {
-    Ok(proposal_revision::Entity::find()
-        .filter(proposal_revision::Column::ProposalId.eq(row.proposal.id.clone()))
-        .order_by_asc(proposal_revision::Column::Version)
-        .all(&state.db)
-        .await?)
 }
 
 /// Fails once the threads or the diff comment bytes of `proposal_id` are over their bounds
@@ -385,7 +386,7 @@ async fn check_room<C: ConnectionTrait>(db: &C, proposal_id: &ProposalId) -> Api
         .into_tuple()
         .all(db)
         .await?;
-    if threads.len() as u64 > MAX_THREADS {
+    if u64::try_from(threads.len()).unwrap_or(u64::MAX) > MAX_THREADS {
         return Err(ApiError::conflict(
             "thread_limit",
             format!("a proposal has at most {MAX_THREADS} diff threads"),
@@ -420,14 +421,6 @@ async fn lock_thread<C: ConnectionTrait>(db: &C, id: &ProposalDiffThreadId) -> A
         .await?
         .rows_affected;
     Ok(locked > 0)
-}
-
-/// Usernames by user ID.
-async fn usernames(
-    state: &AppState,
-    ids: impl IntoIterator<Item = UserId>,
-) -> ApiResult<HashMap<UserId, String>> {
-    super::reviews::usernames(state, ids.into_iter().collect::<HashSet<_>>()).await
 }
 
 /// A thread with the comments a caller sees, oldest first.
@@ -538,7 +531,7 @@ impl Anchor {
         let bad = || ApiError::internal(format!("bad anchor in diff thread {}", thread.id));
         Ok(Self {
             change: ChangeId::try_from_reverse_hex(&thread.change_id).ok_or_else(bad)?,
-            commit: stored_commit(&thread.original_commit_id)?,
+            commit: rows::commit_id(&thread.original_commit_id)?,
             side: thread.side,
             path: RepoPathBuf::from_internal_string(&thread.file_path).map_err(|_| bad())?,
             line: usize::try_from(thread.line - 1).map_err(|_| bad())?,
@@ -637,8 +630,8 @@ impl<'a> Positioner<'a> {
             return Ok(stack.clone());
         }
         let revision = self.revision(version)?;
-        let base = stored_commit(&revision.base_commit_id)?;
-        let head = stored_commit(&revision.head_commit_id)?;
+        let base = rows::commit_id(&revision.base_commit_id)?;
+        let head = rows::commit_id(&revision.head_commit_id)?;
         let stack = self
             .budget
             .stack(self.snapshot, &base, &head)
@@ -677,12 +670,12 @@ impl<'a> Positioner<'a> {
             .collect();
         for (id, squashed, base, head) in landed {
             if squashed {
-                return Ok(Some(stored_commit(&head)?));
+                return Ok(Some(rows::commit_id(&head)?));
             }
             let stack = match self.merged_stacks.get(&id) {
                 Some(stack) => stack.clone(),
                 None => {
-                    let (base, head) = (stored_commit(&base)?, stored_commit(&head)?);
+                    let (base, head) = (rows::commit_id(&base)?, rows::commit_id(&head)?);
                     let stack = self
                         .budget
                         .stack(self.snapshot, &base, &head)
@@ -692,14 +685,14 @@ impl<'a> Positioner<'a> {
                     stack
                 }
             };
-            if let Some(commit) = stack.and_then(|stack| find_change(&stack, change)) {
+            if let Some(commit) = stack.and_then(|stack| stack.commit_of(change).cloned()) {
                 return Ok(Some(commit));
             }
         }
         Ok(self
             .stack(version)
             .await?
-            .and_then(|stack| find_change(&stack, change)))
+            .and_then(|stack| stack.commit_of(change).cloned()))
     }
 
     /// Computes the line maps of `queries` not computed yet, in one job, as far as the budget's
@@ -762,7 +755,7 @@ impl<'a> Positioner<'a> {
             .zip(&commits)
             .map(|(anchor, commit)| {
                 self.status(anchor, commit.as_ref())
-                    .ok_or_else(|| ApiError::internal("a line map is missing".to_owned()))
+                    .ok_or_else(|| ApiError::internal("a line map is missing"))
             })
             .collect::<ApiResult<Vec<Status>>>()?;
         // The revisions between each outdated thread's own and `at`, as far as the budget goes.
@@ -847,16 +840,6 @@ impl<'a> Positioner<'a> {
     }
 }
 
-/// The commit of `change` in `stack`; the newest one for a divergent change.
-fn find_change(stack: &Stack, change: &ChangeId) -> Option<CommitId> {
-    stack
-        .commits()
-        .iter()
-        .rev()
-        .find(|commit| commit.change_id == *change)
-        .map(|commit| commit.commit_id.clone())
-}
-
 fn comment_view(
     comment: &proposal_diff_comment::Model,
     names: &HashMap<UserId, String>,
@@ -900,7 +883,7 @@ async fn render(
                 .chain(loaded.starter.clone())
         })
         .collect();
-    let names = usernames(state, user_ids).await?;
+    let names = service::usernames(state, user_ids).await?;
     Ok(loaded
         .into_iter()
         .zip(placements)
@@ -910,7 +893,7 @@ async fn render(
                 Status::Current(commit, line) => (
                     Some(ThreadPosition {
                         commit_id: commit.hex(),
-                        line: line as i64 + 1,
+                        line: saturating_i64(line + 1),
                     }),
                     None,
                 ),
@@ -964,6 +947,24 @@ pub async fn list(
         .data)
 }
 
+/// The threads of proposal `#number` that `caller` sees, positioned at the latest revision, with
+/// their lines on the old and new sides of the combined diff `from..to` (hex commit IDs).
+pub async fn list_range(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+    from: &str,
+    to: &str,
+) -> ApiResult<RangeThreads> {
+    let commit = |hex: &str| {
+        CommitId::try_from_hex(hex)
+            .ok_or_else(|| ApiError::bad_request("bad_commit_id", "invalid diff bound"))
+    };
+    let (from, to) = (commit(from)?, commit(to)?);
+    list_positioned(state, caller, path, number, None, Some((&from, &to))).await
+}
+
 async fn list_positioned(
     state: &AppState,
     caller: &user::Model,
@@ -973,7 +974,7 @@ async fn list_positioned(
     range: Option<(&CommitId, &CommitId)>,
 ) -> ApiResult<RangeThreads> {
     let ctx = context(state, path, number).await?;
-    let revisions = revisions(state, &ctx.row).await?;
+    let revisions = rows::revisions(&state.db, &ctx.row.proposal.id).await?;
     let at = match revision {
         Some(version) => Some(
             revisions
@@ -1124,21 +1125,19 @@ pub async fn create(
     number: i32,
     input: NewThread,
 ) -> ApiResult<DiffThread> {
-    let text_body = body(&input.body)?;
+    let text_body = comment_body(&input.body)?;
     let commit = CommitId::try_from_hex(&input.commit_id).ok_or_else(|| {
         ApiError::bad_request(
             "bad_commit_id",
             format!("{:?} is not a commit ID", input.commit_id),
         )
     })?;
-    let change = ChangeId::try_from_reverse_hex(&input.change_id)
-        .filter(|id| !id.as_bytes().is_empty())
-        .ok_or_else(|| {
-            ApiError::bad_request(
-                "bad_change_id",
-                format!("{:?} is not a change ID in reverse hex", input.change_id),
-            )
-        })?;
+    let change = rows::change_id(&input.change_id).ok_or_else(|| {
+        ApiError::bad_request(
+            "bad_change_id",
+            format!("{:?} is not a change ID in reverse hex", input.change_id),
+        )
+    })?;
     let file_path = RepoPathBuf::from_internal_string(&input.file_path)
         .ok()
         .filter(|path| !path.is_root())
@@ -1154,7 +1153,7 @@ pub async fn create(
         .ok_or_else(|| bad_line(format!("line {} is not a line number", input.line)))?;
 
     let ctx = context(state, path, number).await?;
-    let revisions = revisions(state, &ctx.row).await?;
+    let revisions = rows::revisions(&state.db, &ctx.row.proposal.id).await?;
     let versions: Vec<i32> = revisions
         .iter()
         .rev()
@@ -1204,7 +1203,7 @@ pub async fn create(
         .run(ctx.snapshot.file_texts(vec![read]))
         .await?
         .pop()
-        .ok_or_else(|| ApiError::internal("a text read gave nothing".to_owned()))?;
+        .ok_or_else(|| ApiError::internal("a text read gave nothing"))?;
     let text = match text {
         FileText::Text(text) => text,
         FileText::Binary => return Err(bad_line(format!("{} is binary", input.file_path))),
@@ -1280,7 +1279,7 @@ pub async fn create(
     txn.commit().await?;
     tracing::info!(
         user = %caller.id,
-        project = %ctx.project.id,
+        project = %ctx.target.row.id,
         proposal = number,
         thread = %thread_id,
         "diff thread opened"
@@ -1316,7 +1315,7 @@ pub async fn reply(
     thread_id: &str,
     input: NewComment,
 ) -> ApiResult<DiffComment> {
-    let text_body = body(&input.body)?;
+    let text_body = comment_body(&input.body)?;
     let ctx = context(state, path, number).await?;
     let loaded = find_thread(state, &ctx.row, thread_id, caller).await?;
     let txn = state.db.begin().await?;
@@ -1369,7 +1368,7 @@ pub async fn edit_comment(
     comment_id: &str,
     input: CommentEdit,
 ) -> ApiResult<DiffComment> {
-    let text_body = body(&input.body)?;
+    let text_body = comment_body(&input.body)?;
     let ctx = context(state, path, number).await?;
     let (_, comment) = own_comment(state, &ctx, thread_id, comment_id, caller).await?;
     let mut active: proposal_diff_comment::ActiveModel = comment.into();
@@ -1438,9 +1437,8 @@ pub async fn set_resolved(
 ) -> ApiResult<DiffThread> {
     let ctx = context(state, path, number).await?;
     let loaded = find_thread(state, &ctx.row, thread_id, caller).await?;
-    let allowed = ctx.row.proposal.author_id == caller.id
-        || loaded.starter.as_ref() == Some(&caller.id)
-        || can_maintain(&state.db, &ctx.project.id, caller).await?;
+    let allowed = loaded.starter.as_ref() == Some(&caller.id)
+        || service::can_edit(state, &ctx.target.row.id, &ctx.row, caller).await?;
     if !allowed {
         return Err(not_allowed(
             "only the proposal's author, the thread's starter, or a maintainer may resolve a thread",
@@ -1455,179 +1453,7 @@ pub async fn set_resolved(
             err => err.into(),
         })?;
     }
-    let revisions = revisions(state, &ctx.row).await?;
+    let revisions = rows::revisions(&state.db, &ctx.row.proposal.id).await?;
     let mut positioner = Positioner::new(state, &ctx.snapshot, &ctx.row, revisions).await?;
     latest_view(state, &mut positioner, &ctx.row, &loaded.thread.id, caller).await
-}
-
-fn number(number: i64) -> ApiResult<i32> {
-    i32::try_from(number)
-        .ok()
-        .filter(|number| *number > 0)
-        .ok_or_else(|| ApiError::not_found("proposal_not_found", format!("no proposal #{number}")))
-}
-
-/// The diff threads of proposal `#number` positioned at `revision` (default: the latest), with
-/// per-file counts.
-#[treat::rpc]
-pub async fn proposal_threads(
-    state: &AppState,
-    signed_in: Extract<SignedIn>,
-    path: String,
-    number: i64,
-    revision: Option<i64>,
-) -> ApiResult<DiffThreads> {
-    let path = reads::project_path(&path)?;
-    list(
-        state,
-        signed_in.0.0.user(),
-        &path,
-        self::number(number)?,
-        revision,
-    )
-    .await
-}
-
-/// Positions visible threads on the old and new sides of a displayed combined diff.
-#[treat::rpc]
-pub async fn proposal_range_threads(
-    state: &AppState,
-    signed_in: Extract<SignedIn>,
-    path: String,
-    number: i64,
-    from: String,
-    to: String,
-) -> ApiResult<RangeThreads> {
-    let path = reads::project_path(&path)?;
-    let commit = |hex: &str| {
-        CommitId::try_from_hex(hex)
-            .ok_or_else(|| ApiError::bad_request("bad_commit_id", "invalid diff bound"))
-    };
-    let (from, to) = (commit(&from)?, commit(&to)?);
-    list_positioned(
-        state,
-        signed_in.0.0.user(),
-        &path,
-        self::number(number)?,
-        None,
-        Some((&from, &to)),
-    )
-    .await
-}
-
-/// Opens a diff thread on `line` of `side` of `file_path` in the diff of `commit_id`.
-#[treat::rpc(browser)]
-pub async fn create_proposal_thread(
-    state: &AppState,
-    signed_in: Extract<SignedIn>,
-    path: String,
-    number: i64,
-    change_id: String,
-    commit_id: String,
-    file_path: String,
-    side: DiffSide,
-    line: i64,
-    body: String,
-    pending: bool,
-) -> ApiResult<DiffThread> {
-    let path = reads::project_path(&path)?;
-    let input = NewThread {
-        change_id,
-        commit_id,
-        file_path,
-        side,
-        line,
-        body,
-        pending,
-    };
-    create(
-        state,
-        signed_in.0.0.user(),
-        &path,
-        self::number(number)?,
-        input,
-    )
-    .await
-}
-
-/// Replies to diff thread `thread_id`.
-#[treat::rpc(browser)]
-pub async fn reply_proposal_thread(
-    state: &AppState,
-    signed_in: Extract<SignedIn>,
-    path: String,
-    number: i64,
-    thread_id: String,
-    body: String,
-    pending: bool,
-) -> ApiResult<DiffComment> {
-    let path = reads::project_path(&path)?;
-    let input = NewComment { body, pending };
-    let number = self::number(number)?;
-    reply(
-        state,
-        signed_in.0.0.user(),
-        &path,
-        number,
-        &thread_id,
-        input,
-    )
-    .await
-}
-
-/// Edits the caller's comment `comment_id` of diff thread `thread_id`.
-#[treat::rpc(browser)]
-pub async fn edit_proposal_thread_comment(
-    state: &AppState,
-    signed_in: Extract<SignedIn>,
-    path: String,
-    number: i64,
-    thread_id: String,
-    comment_id: String,
-    body: String,
-) -> ApiResult<DiffComment> {
-    let path = reads::project_path(&path)?;
-    let number = self::number(number)?;
-    let user = signed_in.0.0.user();
-    let input = CommentEdit { body };
-    edit_comment(state, user, &path, number, &thread_id, &comment_id, input).await
-}
-
-/// Deletes the caller's comment `comment_id` of diff thread `thread_id`.
-#[treat::rpc(browser)]
-pub async fn delete_proposal_thread_comment(
-    state: &AppState,
-    signed_in: Extract<SignedIn>,
-    path: String,
-    number: i64,
-    thread_id: String,
-    comment_id: String,
-) -> ApiResult<DeletedComment> {
-    let path = reads::project_path(&path)?;
-    let number = self::number(number)?;
-    let user = signed_in.0.0.user();
-    delete_comment(state, user, &path, number, &thread_id, &comment_id).await
-}
-
-/// Resolves or unresolves diff thread `thread_id`.
-#[treat::rpc(browser)]
-pub async fn resolve_proposal_thread(
-    state: &AppState,
-    signed_in: Extract<SignedIn>,
-    path: String,
-    number: i64,
-    thread_id: String,
-    resolved: bool,
-) -> ApiResult<DiffThread> {
-    let path = reads::project_path(&path)?;
-    let number = self::number(number)?;
-    set_resolved(
-        state,
-        signed_in.0.0.user(),
-        &path,
-        number,
-        &thread_id,
-        resolved,
-    )
-    .await
 }

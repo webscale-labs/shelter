@@ -1,4 +1,4 @@
-//! Review data of proposals (P6, contract C8): reviews, per-file `Viewed` marks, per-change
+//! Review data of proposals: reviews, per-file `Viewed` marks, per-change
 //! `Mark change reviewed` progress, and the activity timeline. The REST API
 //! ([`crate::server::rest`]) and the Treat RPCs ([`super::rpc`]) call these.
 //!
@@ -43,24 +43,25 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait, ConnectionTrait,
-    EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
+    TransactionTrait,
 };
 use serde::Deserialize;
 use treat::axum::http::StatusCode;
 
-use super::dto::ProposalRevisionView;
-use super::rows::Row;
+use super::dto::{GateError, ProposalRevisionView};
+use super::rows;
 use super::service;
 use super::service::Current;
 use super::stack::{Stack, StackCommit};
+use super::threads;
 use crate::AppState;
 use crate::server::entities::{
     proposal, proposal_change_review, proposal_diff_comment, proposal_diff_thread, proposal_event,
     proposal_file_view, proposal_review, proposal_review_commit, proposal_revision, thread_comment,
     user, work_item,
 };
-use crate::server::enums::{ProposalEventKind, ProposalReviewState, ProposalState};
+use crate::server::enums::{ProposalEventKind, ProposalReviewState};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
 use crate::server::projects::can_maintain;
@@ -68,9 +69,9 @@ use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
-use crate::server::typeid::{ProposalId, ProposalReviewId, ThreadCommentId, UserId};
+use crate::server::typeid::{ProposalReviewId, ThreadCommentId, UserId};
 
-/// The body of `POST …/proposals/{n}/reviews` (C8).
+/// The body of `POST …/proposals/{n}/reviews`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitReview {
@@ -80,7 +81,6 @@ pub struct SubmitReview {
     pub scope: Option<ReviewScope>,
     /// The head commit the reviewer saw; the review fails (`409 stale_state`) when the stack's
     /// head is another commit now.
-    #[serde(default)]
     pub head_commit_id: Option<String>,
 }
 
@@ -126,7 +126,7 @@ pub struct ProposalReviewView {
 
 /// The caller's `Viewed` and `Mark change reviewed` progress on the current stack.
 #[treat::schema(rename_all = "snake_case")]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProposalReviewProgress {
     /// Paths of the combined diff marked viewed whose content has not changed since.
     pub viewed_files: Vec<String>,
@@ -191,56 +191,20 @@ pub(super) async fn add_comment(
     number: i32,
     body: &str,
 ) -> ApiResult<()> {
-    let body = body.trim();
-    if body.is_empty() || body.len() > 32 * 1024 {
-        return Err(ApiError::bad_request(
-            "bad_body",
-            "Use a non-empty comment of at most 32 KB",
-        ));
-    }
+    let body = threads::comment_body(body)?;
     let row = service::find_row(state, path, number).await?;
     let now = Utc::now();
     thread_comment::ActiveModel {
         id: Set(ThreadCommentId::new()),
         work_item_id: Set(row.proposal.work_item_id),
         author_id: Set(caller.id.clone()),
-        content: Set(body.to_owned()),
+        content: Set(body),
         created_at: Set(now),
         updated_at: Set(now),
     }
     .insert(&state.db)
     .await?;
     Ok(())
-}
-
-/// Usernames by user ID.
-pub(super) async fn usernames(
-    state: &AppState,
-    ids: impl IntoIterator<Item = UserId>,
-) -> ApiResult<HashMap<UserId, String>> {
-    let ids: Vec<UserId> = ids.into_iter().collect();
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    Ok(user::Entity::find()
-        .filter(user::Column::Id.is_in(ids))
-        .all(&state.db)
-        .await?
-        .into_iter()
-        .map(|user| (user.id, user.username))
-        .collect())
-}
-
-/// The revisions of a proposal, oldest first.
-pub(super) async fn revisions(
-    state: &AppState,
-    proposal_id: &ProposalId,
-) -> ApiResult<Vec<proposal_revision::Model>> {
-    Ok(proposal_revision::Entity::find()
-        .filter(proposal_revision::Column::ProposalId.eq(proposal_id.clone()))
-        .order_by_asc(proposal_revision::Column::Version)
-        .all(&state.db)
-        .await?)
 }
 
 /// The latest of `revisions` (oldest first) recorded at or before `op_seq`.
@@ -250,24 +214,6 @@ pub(super) fn revision_at(revisions: &[proposal_revision::Model], op_seq: i64) -
         .rev()
         .find(|revision| revision.op_seq <= op_seq)
         .map(|revision| revision.version)
-}
-
-pub(super) fn revision_view(
-    revision: &proposal_revision::Model,
-    names: &HashMap<UserId, String>,
-) -> ProposalRevisionView {
-    ProposalRevisionView {
-        version: i64::from(revision.version),
-        op_seq: revision.op_seq,
-        head_commit_id: revision.head_commit_id.clone(),
-        base_commit_id: revision.base_commit_id.clone(),
-        trigger: revision.trigger,
-        actor: revision
-            .actor_id
-            .as_ref()
-            .and_then(|id| names.get(id).cloned()),
-        created_at: revision.created_at,
-    }
 }
 
 /// The reviews of `proposal`, oldest first.
@@ -305,25 +251,18 @@ pub(super) async fn load_reviews(
         }
     }
     let reviewers: HashSet<UserId> = found.iter().map(|review| review.user_id.clone()).collect();
-    let reviewers = user::Entity::find()
-        .filter(user::Column::Id.is_in(reviewers))
-        .all(&state.db)
-        .await?;
     let project_id = work_item::Entity::find_by_id(proposal.work_item_id.clone())
         .one(&state.db)
         .await?
         .ok_or_else(|| ApiError::internal(format!("proposal {} has no work item", proposal.id)))?
         .project_id;
-    let mut names = HashMap::new();
-    let mut counted = HashSet::new();
-    for reviewer in reviewers {
-        if reviewer.id != proposal.author_id
-            && can_maintain(&state.db, &project_id, &reviewer).await?
-        {
-            counted.insert(reviewer.id.clone());
-        }
-        names.insert(reviewer.id, reviewer.username);
-    }
+    let counted = service::maintainers(
+        state,
+        &project_id,
+        reviewers.iter().filter(|id| **id != proposal.author_id),
+    )
+    .await?;
+    let names = service::usernames(state, reviewers).await?;
     Ok(found
         .into_iter()
         .map(|review| {
@@ -353,42 +292,11 @@ pub(super) async fn load_reviews(
         .collect())
 }
 
-/// Fails unless the proposal is draft or open.
-fn ensure_active(row: &Row) -> ApiResult<()> {
-    match row.proposal.state {
-        ProposalState::Merged => Err(ApiError::conflict(
-            "proposal_merged",
-            format!("proposal #{} is merged", row.number),
-        )),
-        ProposalState::Closed => Err(ApiError::conflict(
-            "proposal_closed",
-            format!("proposal #{} is closed", row.number),
-        )),
-        ProposalState::Draft | ProposalState::Open => Ok(()),
-    }
-}
-
 fn stack_of(current: &Current) -> ApiResult<&Stack> {
-    current.stack.as_ref().ok_or_else(|| {
-        ApiError::conflict(
-            "stack_unavailable",
-            format!(
-                "the stack of proposal #{} cannot be read",
-                current.row.number
-            ),
-        )
-    })
-}
-
-async fn touch<C: ConnectionTrait>(db: &C, proposal_id: &ProposalId) -> ApiResult<()> {
-    proposal::ActiveModel {
-        id: Unchanged(proposal_id.clone()),
-        updated_at: Set(Utc::now()),
-        ..Default::default()
-    }
-    .update(db)
-    .await?;
-    Ok(())
+    current
+        .stack
+        .as_ref()
+        .ok_or_else(|| service::gate_error(GateError::StackUnavailable, &current.row))
 }
 
 /// Submits a review of proposal `#number` by `caller` (see the module documentation).
@@ -402,9 +310,9 @@ pub async fn submit(
     let target = service::target(state, path).await?;
     // Held through the commit: no lifecycle change, merge pre-flight, or indexer run interleaves.
     let _guard = super::indexer::lock(&target.row.id).await;
-    let current = service::current(state, caller, path, number).await?;
+    let current = service::current_in(state, caller, &target, number).await?;
     let row = &current.row;
-    ensure_active(row)?;
+    service::ensure_mutable(row, true)?;
     if row.proposal.author_id == caller.id && input.state != ProposalReviewState::Commented {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -428,14 +336,15 @@ pub async fn submit(
     let (scope, group_id): (&[StackCommit], _) = match &input.scope {
         None => (stack.commits(), None),
         Some(scope) => {
-            let partition = current.partition.as_ref().ok_or_else(|| {
-                ApiError::internal("a readable stack has no partition".to_owned())
-            })?;
+            let partition = current
+                .partition
+                .as_ref()
+                .ok_or_else(|| ApiError::internal("a readable stack has no partition"))?;
             partition
                 .groups
                 .iter()
                 .find_map(|group| {
-                    let found = service::unmerged_row(&current.groups, group)?;
+                    let found = service::row_of(&current.groups, group)?;
                     (found.id.to_string() == scope.group_id)
                         .then(|| (stack.group_commits(group), Some(found.id.clone())))
                 })
@@ -466,14 +375,15 @@ pub async fn submit(
     let id = ProposalReviewId::new();
     let txn = state.db.begin().await?;
     let empty = input.state == ProposalReviewState::Commented && body.is_none();
+    let op_seq = saturating_i64(current.snapshot.op_seq());
     proposal_review::ActiveModel {
         id: Set(id.clone()),
         proposal_id: Set(row.proposal.id.clone()),
         user_id: Set(caller.id.clone()),
         state: Set(input.state),
-        content: Set(body),
-        op_seq: Set(saturating_i64(current.snapshot.op_seq())),
-        target_group_id: Set(group_id),
+        content: Set(body.clone()),
+        op_seq: Set(op_seq),
+        target_group_id: Set(group_id.clone()),
         created_at: Set(now),
     }
     .insert(&txn)
@@ -498,29 +408,46 @@ pub async fn submit(
         ));
     }
     let mut seen = HashSet::new();
-    let rows: Vec<proposal_review_commit::ActiveModel> = scope
+    let mut commits: Vec<ReviewedCommit> = scope
         .iter()
         .filter(|commit| seen.insert(commit.change_id.clone()))
-        .map(|commit| proposal_review_commit::ActiveModel {
-            review_id: Set(id.clone()),
-            change_id: Set(commit.change_id.reverse_hex()),
-            commit_id: Set(commit.commit_id.hex()),
+        .map(|commit| ReviewedCommit {
+            change_id: commit.change_id.reverse_hex(),
+            commit_id: commit.commit_id.hex(),
         })
         .collect();
-    if !rows.is_empty() {
+    if !commits.is_empty() {
+        let rows = commits
+            .iter()
+            .map(|commit| proposal_review_commit::ActiveModel {
+                review_id: Set(id.clone()),
+                change_id: Set(commit.change_id.clone()),
+                commit_id: Set(commit.commit_id.clone()),
+            });
         proposal_review_commit::Entity::insert_many(rows)
             .exec(&txn)
             .await?;
     }
-    touch(&txn, &row.proposal.id).await?;
+    rows::touch(&txn, &row.proposal.id, now).await?;
     txn.commit().await?;
 
-    let revisions = revisions(state, &row.proposal.id).await?;
-    load_reviews(state, &row.proposal, &revisions)
-        .await?
-        .into_iter()
-        .find(|review| review.id == id.to_string())
-        .ok_or_else(|| ApiError::internal("the submitted review is gone".to_owned()))
+    let counts = input.state == ProposalReviewState::Approved
+        && can_maintain(&state.db, &target.row.id, caller).await?;
+    let revisions = rows::revisions(&state.db, &row.proposal.id).await?;
+    commits.sort_by(|a, b| a.change_id.cmp(&b.change_id));
+    Ok(ProposalReviewView {
+        id: id.to_string(),
+        author: caller.username.clone(),
+        counts,
+        state: input.state,
+        body,
+        op_seq,
+        revision: revision_at(&revisions, op_seq).map(i64::from),
+        group_id: group_id.map(|id| id.to_string()),
+        commits,
+        comment_count: saturating_i64(attached),
+        created_at: now,
+    })
 }
 
 /// The reviews of proposal `#number`, oldest first.
@@ -530,7 +457,7 @@ pub async fn list(
     number: i32,
 ) -> ApiResult<Vec<ProposalReviewView>> {
     let row = service::find_row(state, path, number).await?;
-    let revisions = revisions(state, &row.proposal.id).await?;
+    let revisions = rows::revisions(&state.db, &row.proposal.id).await?;
     load_reviews(state, &row.proposal, &revisions).await
 }
 
@@ -602,14 +529,7 @@ async fn progress_of(
 ) -> ApiResult<ProposalReviewProgress> {
     let proposal_id = &current.row.proposal.id;
     let Some(stack) = &current.stack else {
-        return Ok(ProposalReviewProgress {
-            viewed_files: Vec::new(),
-            files_viewed: 0,
-            file_count: 0,
-            reviewed_changes: Vec::new(),
-            changes_reviewed: 0,
-            change_count: 0,
-        });
+        return Ok(ProposalReviewProgress::default());
     };
     let files = combined_files(&current.snapshot, stack).await?;
     let viewed_files: Vec<String> = proposal_file_view::Entity::find()
@@ -674,7 +594,7 @@ pub async fn set_file_viewed(
     viewed: bool,
 ) -> ApiResult<ProposalReviewProgress> {
     let current = service::current(state, caller, path, number).await?;
-    ensure_active(&current.row)?;
+    service::ensure_mutable(&current.row, true)?;
     let proposal_id = &current.row.proposal.id;
     // The combined diff is jj work: it runs before the transaction, which stays short.
     let fingerprint = if viewed {
@@ -721,7 +641,7 @@ pub async fn set_change_reviewed(
     reviewed: bool,
 ) -> ApiResult<ProposalReviewProgress> {
     let current = service::current(state, caller, path, number).await?;
-    ensure_active(&current.row)?;
+    service::ensure_mutable(&current.row, true)?;
     let proposal_id = &current.row.proposal.id;
     let txn = state.db.begin().await?;
     proposal_change_review::Entity::delete_many()
@@ -731,12 +651,9 @@ pub async fn set_change_reviewed(
         .exec(&txn)
         .await?;
     if reviewed {
-        let commit: &CommitId = stack_of(&current)?
-            .commits()
-            .iter()
-            .rev()
-            .find(|commit| commit.change_id.reverse_hex() == change_id)
-            .map(|commit| &commit.commit_id)
+        let stack = stack_of(&current)?;
+        let commit: &CommitId = rows::change_id(change_id)
+            .and_then(|change| stack.commit_of(&change))
             .ok_or_else(|| {
                 ApiError::not_found(
                     "change_not_found",
@@ -765,7 +682,7 @@ pub async fn timeline(
 ) -> ApiResult<Vec<ProposalTimelineItem>> {
     let row = service::find_row(state, path, number).await?;
     let proposal = &row.proposal;
-    let revisions = revisions(state, &proposal.id).await?;
+    let revisions = rows::revisions(&state.db, &proposal.id).await?;
     let reviews = load_reviews(state, proposal, &revisions).await?;
     let comments = thread_comment::Entity::find()
         .filter(thread_comment::Column::WorkItemId.eq(proposal.work_item_id.clone()))
@@ -775,7 +692,7 @@ pub async fn timeline(
         .filter(proposal_event::Column::ProposalId.eq(proposal.id.clone()))
         .all(&state.db)
         .await?;
-    let names = usernames(
+    let names = service::usernames(
         state,
         comments
             .iter()
@@ -806,7 +723,7 @@ pub async fn timeline(
             revision.created_at,
             name(revision.actor_id.as_ref()),
         );
-        entry.revision = Some(revision_view(revision, &names));
+        entry.revision = Some(ProposalRevisionView::of(revision, &names));
         items.push((revision.created_at, 0, revision.id.to_string(), entry));
     }
     for event in events {
