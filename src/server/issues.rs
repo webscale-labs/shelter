@@ -84,7 +84,8 @@ pub struct IssuePage {
 pub struct IssueQuery {
     pub state: IssueState,
     pub search: String,
-    pub label: String,
+    /// Labels an issue must all carry.
+    pub labels: Vec<String>,
     pub author: String,
     pub sort: String,
     pub offset: i64,
@@ -375,8 +376,8 @@ async fn issue_rows(
     sql.push_str(" AND i.state = ?");
     sql.push_str(&filters);
     values.extend(filter_values);
-    if !query.label.is_empty() {
-        filter_label(&mut sql, &mut values, &query.label);
+    for label in &query.labels {
+        filter_label(&mut sql, &mut values, label);
     }
     if !query.author.is_empty() {
         filter_author(&mut sql, &mut values, &query.author);
@@ -467,7 +468,11 @@ pub async fn project_issues(
     path: String,
     query: IssueQuery,
 ) -> treat::Result<IssuePage> {
-    if query.search.len() > 512 || query.label.len() > 256 || query.author.len() > 128 {
+    if query.search.len() > 512
+        || query.labels.len() > 20
+        || query.labels.iter().any(|label| label.len() > 256)
+        || query.author.len() > 128
+    {
         return Err(bad("Issue search is too long"));
     }
     let db = &state.db;
@@ -598,7 +603,7 @@ fn builtin_template(key: &str) -> EffectiveTemplate {
     let (name, description, fields) = match key {
         "bug" => (
             "Report a bug",
-            "Something isn’t working. The form asks for steps to reproduce, expected vs. actual, and your version.",
+            "Is something not working like you’d expect?",
             vec![
                 field(0, "Steps to reproduce", LongText, true),
                 field(1, "Expected behavior", LongText, true),
@@ -608,7 +613,7 @@ fn builtin_template(key: &str) -> EffectiveTemplate {
         ),
         "feature" => (
             "Suggest a feature",
-            "Propose an improvement. Start with the problem it solves, then the change you’d like.",
+            "Would you like something improved?",
             vec![
                 field(0, "Problem to solve", LongText, true),
                 field(1, "Suggested change", LongText, true),
@@ -616,7 +621,7 @@ fn builtin_template(key: &str) -> EffectiveTemplate {
         ),
         _ => (
             "Ask a question",
-            "Get help from maintainers. Check related docs and answered questions first.",
+            "Just need some help from a maintainer?",
             vec![field(0, "What have you tried?", LongText, false)],
         ),
     };
@@ -1746,7 +1751,7 @@ mod tests {
         let query = IssueQuery {
             state: IssueState::Open,
             search: "clon label:bug author:@mira votes:>0".into(),
-            label: String::new(),
+            labels: Vec::new(),
             author: String::new(),
             sort: "relevance".into(),
             offset: 0,
@@ -1772,6 +1777,45 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+        let by_labels = |labels: &[&str]| IssueQuery {
+            state: IssueState::Open,
+            search: String::new(),
+            labels: labels.iter().map(|label| (*label).into()).collect(),
+            author: String::new(),
+            sort: "oldest".into(),
+            offset: 0,
+        };
+        let numbers =
+            |rows: Vec<IssueSummary>| rows.iter().map(|row| row.number).collect::<Vec<_>>();
+        assert_eq!(
+            numbers(
+                issue_rows(
+                    db,
+                    &search,
+                    &viewer.id,
+                    &ids[0],
+                    &by_labels(&["BUG"]),
+                    PAGE_SIZE
+                )
+                .await
+                .unwrap()
+            ),
+            [1, 2]
+        );
+        // Every label must match, not any of them.
+        assert!(
+            issue_rows(
+                db,
+                &search,
+                &viewer.id,
+                &ids[0],
+                &by_labels(&["bug", "question"]),
+                PAGE_SIZE
+            )
+            .await
+            .unwrap()
+            .is_empty()
         );
         set_vote(db, &viewer.id, issue.id.clone(), false)
             .await

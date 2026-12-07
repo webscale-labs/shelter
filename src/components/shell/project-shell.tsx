@@ -106,6 +106,7 @@ export function ProjectShell({
       },
       {
         heading: "Commands",
+        inLists: true,
         items: [
           { id: "create-issue", label: "Create issue…", href: projectHref(path, "/issues/new") },
           { id: "compare", label: "Compare revisions…", href: projectHref(path, "/compare") },

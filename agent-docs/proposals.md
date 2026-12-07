@@ -185,10 +185,11 @@ Figma reference (`Toddframes`, page `306:7310`):
 - **Main list:** Each row displays `#scoped_id`, title, optional `Ready to merge` or `1/3 groups merged` progress pill (multi-group pill shown only when >1 group exists), source pill (`ssh-signing → trunk` for bookmarks or `pr-41 → trunk` for anonymous proposals), head change ID, change/group counts, author (`via shl pr` when anonymous), linked issue (`closes #N`), and right-aligned Checks + Review status (scoped to the next-to-merge group when stacked). Below open proposals sits a compact **Recently merged** list.
 - **Right sidebar:**
   - **Propose from the CLI:** Copyable `$ shl pr` snippet for pushing and opening/updating an anonymous proposal directly from `jj`.
-  - **Your bookmarks:** Pushed bookmarks without an open proposal yet, each with a one-click `Propose` button leading to the web creation page.
+  - **Ready to propose:** Pushed bookmarks without an open proposal yet, each with a one-click `Propose` button leading to the web creation page.
 
 ### Propose a Bookmark (`306:9196`)
-- Shows `From <bookmark> → trunk`, oldest-at-top change stack with an optional inline `✂ Add merge group cut point here` divider between valid Tier 2 choke points, Title (pre-filled from first change), Description (drafted from change descriptions), linked `Closes` issues, suggested `Reviewers`, and `Create proposal`.
+- Starts with the project's default target, but any other unconflicted pushed bookmark can be selected. The stack, suggested title and description, and conflict check update for the selected target; title and description edits are kept and merge-group cuts reset. The conflict check previews a rebase of the uncut stack without publishing objects.
+- Shows the change stack oldest first, optional cut points at valid Tier 2 choke points, Title, Description, linked `Closes` issues, and controls to create a draft or open proposal.
 - Right sidebar shows `$ shl push <bookmark>` (with a note that `shl pr` opens anonymous proposals directly without bookmarks) and `"Checks run on each merge group's tip"`.
 
 ### Proposal Detail (`306:9284`)

@@ -29,6 +29,14 @@ npm run dev -- --address 127.0.0.1:3100
 
 Do not run `npm install` or `bun install` before setup on a new computer: the manifest references local tarballs that setup creates. Setup needs network access for Nix, Cargo, and non-Treat npm dependencies. The first embedded Bun build needs substantial disk space and can take a long time.
 
+### UI annotations
+
+Agentation’s toolbar appears on desktop in development only. It syncs annotations to
+`http://localhost:4747`. To read them in oh-my-pi, add `agentation` as a stdio MCP
+server with command `npx` and arguments `-y agentation-mcp@1.3.2 server`, then run
+`/mcp reload`. If the toolbar is offline, call `agentation_get_all_pending` to start
+the server. Add a note and ask your agent to read pending Agentation annotations.
+
 ## Flake
 
 The checkout is a flake. Its dev shell is Treat's shell with the Treat revision of `flake.lock`
@@ -159,6 +167,7 @@ Shallow clones and fetches (`--depth`, `--unshallow`) work; `--shallow-since`, `
 - `src/routes/healthz/get.rs`: liveness probe.
 - `src/routes/page.tsx`, `layout.tsx`, `layout.css`, `not-found.tsx`: the home page, which shows the server facts through `$/overview` and the projects through `$/projects`, the document, and the 404 page. The root layout wraps every page except a project page in the site shell; `not-found.tsx` brings the site shell itself for a path that names no project.
 - `src/routes/new/page.tsx`: the New repository page. `src/components/new-project-form.tsx` posts to `create_project` in `src/server/new_project.rs`, which creates `{viewer}/{name}` with the Git (SHA-1) object format, makes the viewer its owner, and, with the trunk option, writes a first commit on the root commit (optionally with a `flake.nix` that has `checks` and a `README.md`) and publishes the default bookmark at it.
+  The owner picker uses the shared Select and lists the signed-in account; the adjacent name field previews the repository address as you type.
 - `src/routes/[owner]/[project]`: the project pages, one route directory per page: `page.tsx` is the overview (`/{owner}/{project}`), and `issues/`, `code/`, `changes/`, `proposals/`, `flake/`, `releases/` and `settings/` hold their sections' pages (`issues/[number]`, `code/[rev]/[...file]`, `proposals/[number]/changes`, …), each a thin page over its component; `files/` and `commits/` only redirect to `code/` and `changes/`. `src/lib/project-route.ts` builds their URLs from the route strings (`projectHref(path, "/issues/[number]", { number })`), so a link to a page that doesn't exist fails the typecheck. The layout reads the header through `$/projects` (`projectHeader`) and wraps the pages in the project shell, so the shell stays mounted while the section changes. A path below a project that names none of its pages lands on `[...rest]/page.tsx`, which gives `not-found.tsx` inside the project shell. Keep `loading.tsx` out of `src/routes`: a loading boundary there remounts this layout on each section change.
 - `src/components/shell`: the app shell: the site and project headers at phone, `md` and `xl` widths, the section nav with its sliding pill, the Clone, •••, and account menus, the ☰ sheets of phones, and the ⌘K command palette. The account controls show the signed-in viewer of `$/viewer`.
 - `src/components/project-overview.tsx`, `project-code.tsx`, `project-files.tsx`, `project-commits.tsx`, `file-view.tsx`, `markdown.tsx`, `src/lib/conflicts.ts`: the Overview section (a notice of conflicted bookmarks; a bar with the latest published release and the default bookmark's change; the README of the default bookmark, rendered from Markdown without raw HTML; and summaries of the root directory and the flake's inputs), the Code section (`/{owner}/{project}/code[/{rev}[/{file…}]][?revset=&offset=]`: the change the page reads with a link to its diff, directory listings, highlighted files, images, conflicted files in `ConflictView` when their lines conflict, links to the raw bytes, the Changes rail that lists a revset's changes and picks the revision, and a file's `Symbols | History` sidebar; see `agent-docs/code-page.md`), a change's page (`/{owner}/{project}/changes/{rev}`: one commit and its diff against its parents in `DiffView`, conflicted files as `ConflictView`), the safe Markdown renderer, and the mapping of the server's conflicts onto `ConflictView`'s types.

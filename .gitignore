@@ -5,6 +5,7 @@
 /dist/
 /.idea/
 /shelter-data/
+/shelter-data.tgz
 /.env
 /.env.*
 /.direnv/

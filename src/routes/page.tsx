@@ -6,16 +6,23 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
 import { ThemeSwitcher } from "@/components/ui/theme-switcher";
 
-export default async function Home() {
+import type { PageProps } from "./$types";
+
+export default async function Home({ request }: PageProps) {
   const [{ version, store }, projects] = await Promise.all([overview(), allProjects()]);
+  const query = (request.searchParams.get("q") ?? "").trim();
+  const needle = query.toLowerCase();
+  const shown = needle
+    ? projects.filter((project) => [project.path, project.description].some((text) => text.toLowerCase().includes(needle)))
+    : projects;
 
   return (
     <>
-      <SearchArea />
+      <SearchArea list={{ noun: "projects", base: "/", value: query, fields: {}, placeholder: "Filter projects by name or description…", maxLength: 128 }} />
 
       <div className="flex flex-col items-start gap-4 lg:flex-row">
         <section className="flex w-full min-w-0 flex-1 flex-col gap-3">
-          <ProjectList projects={projects} />
+          <ProjectList projects={shown} query={query} />
         </section>
 
         <aside className="flex w-full shrink-0 flex-col gap-3 lg:w-[300px]">

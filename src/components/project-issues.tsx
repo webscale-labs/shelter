@@ -1,16 +1,15 @@
 import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
-import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { issueDetail, projectIssues, type IssueLabel, type IssueQuery, type IssueSummary, type IssueTemplate } from "$/issues";
 import { ProjectIssueDetail } from "@/components/project-issue-detail";
 import { IssueFilters, IssueVote } from "@/components/project-issue-controls";
+import { SearchArea } from "@/components/shell/command-palette";
 import { SectionNav } from "@/components/shell/section-nav";
 import { SearchHighlight } from "@/components/search-highlight";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
-import { Input } from "@/components/ui/input";
 import { projectHref, scopedNumber } from "@/lib/project-route";
 
 const PAGE_SIZE = 25;
@@ -33,7 +32,7 @@ export async function ProjectIssue({ path, number, notFound }: {
  */
 export async function ProjectIssues({ path, searchParams, renderDialog }: {
   path: string;
-  searchParams: { get(name: string): string | null };
+  searchParams: Pick<URLSearchParams, "get" | "getAll">;
   renderDialog?: (templates: IssueTemplate[], back: string) => React.ReactNode;
 }) {
   const selectedSort = searchParams.get("sort");
@@ -45,18 +44,19 @@ export async function ProjectIssues({ path, searchParams, renderDialog }: {
   const query: IssueQuery = {
     state: searchParams.get("state") === "closed" ? "closed" : "open",
     search,
-    label: searchParams.get("label") ?? "",
+    labels: searchParams.getAll("label").filter(Boolean),
     author: searchParams.get("author") ?? "",
     sort,
     offset: Math.min(2147483647, Math.max(0, Number.parseInt(searchParams.get("offset") ?? "0", 10) || 0)),
   };
+  const filtered = Boolean(query.search || query.labels.length || query.author);
   const base = projectHref(path, "/issues");
   const params = (change: Partial<IssueQuery> = {}) => {
-    const { state, search, label, author, sort, offset } = { ...query, ...change };
+    const { state, search, labels, author, sort, offset } = { ...query, ...change };
     const queryParams = new URLSearchParams();
     if (state === "closed") queryParams.set("state", state);
     if (search) queryParams.set("q", search);
-    if (label) queryParams.set("label", label);
+    for (const label of labels) queryParams.append("label", label);
     if (author) queryParams.set("author", author);
     if (sort !== defaultSort(search)) queryParams.set("sort", sort);
     if (offset > 0) queryParams.set("offset", String(offset));
@@ -66,17 +66,14 @@ export async function ProjectIssues({ path, searchParams, renderDialog }: {
   const newHref = (template: string) => `${projectHref(path, "/issues/new/[template]", { template })}${params()}`;
   return (
     <section aria-label="Project issues" className="flex min-w-0 flex-col gap-5">
-      <form action={base} method="get" role="search" className="flex items-center gap-3 rounded-lg border bg-background px-4 py-2.5">
-        <HugeiconsIcon aria-hidden icon={Search01Icon} strokeWidth={2} className="size-5 shrink-0 text-muted-foreground" />
-        {query.state === "closed" && <input type="hidden" name="state" value="closed" />}
-        {query.label && <input type="hidden" name="label" value={query.label} />}
-        {query.author && <input type="hidden" name="author" value={query.author} />}
-        {selectedSort === sort && <input type="hidden" name="sort" value={sort} />}
-        <Input key={query.search} type="search" name="q" aria-label="Search issues" maxLength={128} defaultValue={query.search}
-          placeholder="Search issues and filter by label:, author:, or votes:>10…"
-          className="min-w-0 flex-1 border-transparent bg-transparent px-1" />
-        <Button type="submit" variant="secondary" size="sm">Search</Button>
-      </form>
+      <SearchArea list={{
+        noun: "issues",
+        base,
+        value: query.search,
+        fields: { state: query.state === "closed" ? "closed" : "", label: query.labels, author: query.author, sort: selectedSort === sort ? sort : "" },
+        placeholder: "Filter issues by text, label:, author:, or votes:>10…",
+        maxLength: 128,
+      }} />
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
         {page.templates.map((template) => <StarterCard key={template.key} template={template} href={newHref(template.key)} />)}
@@ -110,11 +107,11 @@ export async function ProjectIssues({ path, searchParams, renderDialog }: {
           ) : (
             <Empty className="border border-dashed border-border bg-card">
               <EmptyHeader>
-                <EmptyTitle>{query.search || query.label || query.author ? "No matching issues" : `No ${query.state} issues`}</EmptyTitle>
-                <EmptyDescription>{query.search || query.label || query.author ? "Try a different search or clear your filters." : "Choose an issue type above to start a conversation."}</EmptyDescription>
+                <EmptyTitle>{filtered ? "No matching issues" : `No ${query.state} issues`}</EmptyTitle>
+                <EmptyDescription>{filtered ? "Try a different search or clear your filters." : "Choose an issue type above to start a conversation."}</EmptyDescription>
               </EmptyHeader>
-              {(query.search || query.label || query.author) && (
-                <Button size="sm" variant="secondary" render={<a href={`${base}${params({ search: "", label: "", author: "", offset: 0 })}`} />}>Clear filters</Button>
+              {filtered && (
+                <Button size="sm" variant="secondary" render={<a href={`${base}${params({ search: "", labels: [], author: "", offset: 0 })}`} />}>Clear filters</Button>
               )}
             </Empty>
           )}
@@ -128,7 +125,7 @@ export async function ProjectIssues({ path, searchParams, renderDialog }: {
         <aside className="flex min-w-0 flex-col gap-3">
           <Card size="sm" className="gap-2 p-4">
             <h2 className="font-semibold">Upvote, don’t “+1”</h2>
-            <p className="text-caption text-muted-foreground">Press ▲ on issues that affect you. Maintainers sort by votes, so there’s no need to reply just to say “me too”. Replies stay for details that move the issue forward.</p>
+            <p className="text-caption text-muted-foreground">Press ▲ on issues that affect you. Maintainers sort by votes, so skip “me too” replies.</p>
             <div className="flex flex-wrap gap-x-4 gap-y-1 text-caption text-muted-foreground">
               <span><Badge tone="outline" size="sm" aria-hidden>▲</Badge> Not voted</span>
               <span><Badge tone="accent" size="sm" aria-hidden>▲</Badge> You voted</span>
@@ -138,15 +135,19 @@ export async function ProjectIssues({ path, searchParams, renderDialog }: {
             <h2 className="font-semibold">Labels</h2>
             {page.labels.length ? (
               <ul className="flex flex-col gap-1">
-                {page.labels.map((label) => (
+                {page.labels.map((label) => {
+                  const selected = query.labels.includes(label.name);
+                  const labels = selected ? query.labels.filter((name) => name !== label.name) : [...query.labels, label.name];
+                  return (
                   <li key={label.name}>
-                    <a href={`${base}${params({ label: label.name === query.label ? "" : label.name, offset: 0 })}`}
-                      aria-current={label.name === query.label ? "true" : undefined}
-                      className="flex items-center justify-between gap-3 rounded-sm focus-ring hover:bg-secondary/60">
+                    <a href={`${base}${params({ labels, offset: 0 })}`}
+                      aria-current={selected ? "true" : undefined}
+                      className="-mx-1.5 flex items-center justify-between gap-3 rounded-sm px-1.5 py-1 focus-ring hover:bg-secondary/60 aria-[current=true]:bg-secondary">
                       <LabelBadge label={label} /><span className="font-mono text-caption text-muted-foreground">{label.count}</span>
                     </a>
                   </li>
-                ))}
+                  );
+                })}
               </ul>
             ) : <p className="text-caption text-muted-foreground">No labels yet.</p>}
           </Card>
@@ -187,11 +188,13 @@ function IssueDate({ value }: { value: string }) {
 function IssueRow({ path, item }: { path: string; item: IssueSummary }) {
   const href = projectHref(path, "/issues/[number]", { number: item.number });
   return (
-    <li className="flex min-w-0 items-center gap-4 px-4 py-3.5 hover:bg-secondary/40">
-      <IssueVote path={path} item={item} />
+    <li className="relative flex min-w-0 items-center gap-4 px-4 py-3.5 hover:bg-secondary/40 has-[[data-list-row]:focus-visible]:bg-secondary/40">
+      <div className="relative z-10 shrink-0">
+        <IssueVote path={path} item={item} />
+      </div>
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <a href={href} className="min-w-0 break-words text-label font-semibold hover:underline">
+          <a href={href} data-list-row className="min-w-0 break-words text-label font-semibold after:absolute after:inset-0 hover:underline">
             {item.snippet?.title.some((part) => part.matched) ? <SearchHighlight parts={item.snippet.title} /> : item.title}
           </a>
           {item.labels.map((label) => <LabelBadge key={label.name} label={label} />)}
@@ -206,7 +209,7 @@ function IssueRow({ path, item }: { path: string; item: IssueSummary }) {
           {item.linkedProposals > 0 && ` · linked to ${item.linkedProposals} ${item.linkedProposals === 1 ? "proposal" : "proposals"}`}
         </p>
       </div>
-      <a href={`${href}#discussion`} className="max-sm:hidden shrink-0 text-caption text-muted-foreground hover:underline">
+      <a href={`${href}#discussion`} className="relative z-10 max-sm:hidden shrink-0 text-caption text-muted-foreground hover:underline">
         {item.replies === 0 ? "No replies" : `${item.replies} ${item.replies === 1 ? "reply" : "replies"}`}
       </a>
     </li>

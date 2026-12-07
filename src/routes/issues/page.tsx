@@ -1,11 +1,11 @@
 import { assignedIssues, type AssignedIssue, type AssignedIssueQuery } from "$/assigned_issues";
 import { IssueVote } from "@/components/project-issue-controls";
 import { SearchArea } from "@/components/shell/command-palette";
+import { SectionNav } from "@/components/shell/section-nav";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { projectHref } from "@/lib/project-route";
-import { cn } from "@/lib/utils";
 import { AssignmentFilters } from "./filters";
 import type { PageProps } from "./$types";
 
@@ -34,21 +34,21 @@ export default async function AssignedIssuesPage({ request: { searchParams } }: 
     <>
       <SearchArea />
       <section aria-label="Assigned issues" className="flex min-w-0 flex-col gap-4 md:gap-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <nav aria-label="Issue state" className="inline-flex w-fit gap-1 rounded-md bg-secondary p-0.5">
-            {(["open", "closed"] as const).map((state) => {
-              const active = query.state === state;
-              return (
-                <Button key={state} size="sm" variant="ghost"
-                  className={cn("h-9 gap-1.5 rounded-sm border border-transparent px-2.5 md:h-7", active && "border-border bg-background hover:bg-background")}
-                  render={<a aria-current={active ? "page" : undefined} href={href({ state, offset: 0 })} />}>
-                  {state === "open" ? "Open" : "Closed"}
-                  <span className="text-caption text-muted-foreground">{page[state]}</span>
-                </Button>
-              );
-            })}
-          </nav>
-          <AssignmentFilters key={href({})} base={base} query={query} projects={page.projects} />
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <SectionNav
+            label="Issue state"
+            size="lg"
+            plainCounts
+            className="max-sm:w-full"
+            listClassName="max-sm:w-full"
+            linkClassName="max-sm:grow max-sm:basis-0"
+            active={query.state}
+            items={[
+              { id: "open", label: "Open", href: href({ state: "open", offset: 0 }), count: page.open, countLabel: "open issues" },
+              { id: "closed", label: "Closed", href: href({ state: "closed", offset: 0 }), count: page.closed, countLabel: "closed issues" },
+            ]}
+          />
+          <AssignmentFilters base={base} query={query} projects={page.projects} />
         </div>
 
         {page.issues.length ? (

@@ -2,7 +2,8 @@ import { Fragment, type ReactNode } from "react";
 import type { IssueDetail, IssuePerson } from "$/issues";
 import { Markdown } from "@/components/markdown";
 import { IssueCommentForm, IssueVote } from "@/components/project-issue-controls";
-import { IssueCommentActions, IssueDetailActions, IssueDetailPicker, IssueDetailSearch } from "@/components/project-issue-detail-controls";
+import { IssueCommentActions, IssueDetailActions, IssueDetailPicker } from "@/components/project-issue-detail-controls";
+import { SearchArea } from "@/components/shell/command-palette";
 import { BottomBar } from "@/components/shell/frame";
 import { siteLinks } from "@/components/shell/links";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -64,7 +65,7 @@ export function ProjectIssueDetail({ path, detail }: { path: string; detail: Iss
 
   return (
     <>
-      <IssueDetailSearch base={listHref} />
+      <SearchArea />
       <section aria-label={`Issue ${issue.number}`} className="flex min-w-0 flex-col gap-3.5 md:gap-5">
         <header className="flex min-w-0 flex-col gap-3">
           <a href={listHref} className="w-fit rounded-sm text-label font-bold text-muted-foreground focus-ring hover:text-foreground md:text-caption">

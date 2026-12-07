@@ -27,6 +27,7 @@ Only maintainers (`projects::can_maintain`) write releases (`403 forbidden`). Ev
 
 - `/{owner}/{project}/releases[?q=]` (`ProjectReleases`): heading with the count, a GET search over tags, titles, and notes, a maintainer's drafts, the newest matching release in full (`ReleaseCard`), older ones folded. Phones put the heading above the search, list downloads as rows, and move New release to the bottom.
 - `/releases/{tag…}` (`ProjectRelease`): one release; the Overview's "What's new" links here.
+- Download rows show the archive filename and a SHA-256 checksum. The checksum reveals in full on hover or keyboard focus and copies in full when activated, on both desktop and phone.
 - `/releases/new[?draft=tag]` (`NewRelease`, `release-form.tsx`): tag (with the last release's tag), the revision with the commit it named at render time, title, notes, Save draft, Publish release, Delete draft.
 
 ## Not built (needs infrastructure Shelter lacks)

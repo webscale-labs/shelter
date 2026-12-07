@@ -1,11 +1,11 @@
-import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
-import { HugeiconsIcon } from "@hugeicons/react";
+import { projectRefs } from "$/reads";
 import { projectProposals } from "$/proposals/rpc";
 import { proposalIndex, proposalPreview } from "$/proposals/web_index";
 import type { ProposalSummary } from "$/proposals/dto";
 import { NewProposalForm } from "@/components/proposals/new-proposal-form";
 import { ProposalFilters } from "@/components/proposals/proposal-filters";
 import { SearchHighlight } from "@/components/search-highlight";
+import { SearchArea } from "@/components/shell/command-palette";
 import { SectionNav } from "@/components/shell/section-nav";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -62,35 +62,6 @@ function parseSearch(raw: string): { text: string; author: string; bookmark: str
   return { text: words.join(" "), author, bookmark, ready };
 }
 
-/** The page-level proposal search: a real GET form that also understands `author:` and `status:ready`. */
-export function ProposalSearch({ path, searchParams }: { path: string; searchParams: SearchParams }) {
-  const base = projectHref(path, "/proposals");
-  const state = searchParams.get("state");
-  const author = searchParams.get("author");
-  const sort = searchParams.get("sort");
-  const ready = searchParams.get("ready");
-  return (
-    <form action={base} method="get" role="search" className="flex items-center gap-3 rounded-lg border bg-background px-4 py-2.5">
-      <HugeiconsIcon aria-hidden icon={Search01Icon} strokeWidth={2} className="size-5 shrink-0 text-muted-foreground" />
-      {state && state !== "open" && <input type="hidden" name="state" value={state} />}
-      {author && <input type="hidden" name="author" value={author} />}
-      {sort && <input type="hidden" name="sort" value={sort} />}
-      {ready === "1" && <input type="hidden" name="ready" value="1" />}
-      <Input
-        key={searchParams.get("q") ?? ""}
-        type="search"
-        name="q"
-        aria-label="Search proposals"
-        maxLength={160}
-        defaultValue={searchParams.get("q") ?? ""}
-        placeholder="Search proposals and filter by author:, bookmark:, or status:ready…"
-        className="min-w-0 flex-1 border-transparent bg-transparent px-1"
-      />
-      <Button type="submit" variant="secondary" size="sm">Search</Button>
-    </form>
-  );
-}
-
 /** An empty proposal page: no proposals at all, or none match the filters. */
 function EmptyPage({ base, filtered }: { base: string; filtered: boolean }) {
   return (
@@ -142,7 +113,19 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
 
   return (
     <section aria-label="Project proposals" className="flex min-w-0 flex-col gap-5">
-      <ProposalSearch path={path} searchParams={searchParams} />
+      <SearchArea list={{
+        noun: "proposals",
+        base,
+        value: q,
+        fields: {
+          state: state === "open" ? "" : state,
+          author: searchParams.get("author") ?? "",
+          sort: selectedSort ?? "",
+          ready: searchParams.get("ready") === "1" ? "1" : "",
+        },
+        placeholder: "Filter proposals by text, author:, bookmark:, or status:ready…",
+        maxLength: 160,
+      }} />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <SectionNav
@@ -212,15 +195,14 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
         <aside className="flex min-w-0 flex-col gap-2.5">
           <Card size="sm" className="gap-2 p-3.5">
             <h2 className="font-bold">Propose from the CLI</h2>
-            <p className="text-caption">Push and open an anonymous proposal directly from jj—no bookmark needed. Run again to update it.</p>
+            <p className="text-caption">Push and open an anonymous proposal straight from jj, no bookmark needed. Run it again to update.</p>
             <div className="flex items-center justify-between gap-2 rounded-sm border bg-background px-2 py-1.5 text-caption">
               <code className="font-mono">$ shl pr</code>
               <CopyButton value="shl pr" size="sm" variant="ghost" className="h-auto px-1 text-caption">Copy</CopyButton>
             </div>
           </Card>
           <Card size="sm" className="gap-2 p-3.5">
-            <h2 className="font-bold">Pushed bookmarks</h2>
-            <p className="text-caption text-muted-foreground">Pushed bookmarks without a proposal yet.</p>
+            <h2 className="font-bold">Ready to propose</h2>
             {index.bookmarks.length > 0 ? (
               <ul className="flex flex-col gap-3">
                 {index.bookmarks.map((bookmark) => (
@@ -240,7 +222,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
                 ))}
               </ul>
             ) : (
-              <p className="text-caption text-muted-foreground">No pushed bookmarks are waiting for a proposal.</p>
+              <p className="text-caption text-muted-foreground">Push a bookmark and it shows up here.</p>
             )}
           </Card>
         </aside>
@@ -275,6 +257,7 @@ function ProposalRow({ path, proposal, checksRequired }: { path: string; proposa
     <li>
       <a
         href={projectHref(path, "/proposals/[number]", { number: proposal.number })}
+        data-list-row
         className="flex min-w-0 items-center gap-4 py-3.5 ps-4 pe-5 focus-ring hover:bg-secondary/40"
       >
         <span aria-hidden className="grid size-9 shrink-0 place-items-center rounded-sm border bg-background text-body font-bold">⇢</span>
@@ -314,24 +297,24 @@ function ProposalRow({ path, proposal, checksRequired }: { path: string; proposa
 /** The New bookmark proposal page: the preview of `?bookmark=`, or a chooser when it is missing. */
 export async function NewProposal({ path, searchParams }: { path: string; searchParams: SearchParams }) {
   const bookmark = searchParams.get("bookmark")?.trim() ?? "";
+  const target = searchParams.get("target") || null;
   const candidates = bookmark ? [] : (await proposalIndex(path)).bookmarks;
   const back = projectHref(path, "/proposals");
 
   return (
     <section aria-label="New proposal" className="flex min-w-0 flex-col gap-5">
-      <ProposalSearch path={path} searchParams={searchParams} />
+      <SearchArea />
       <div className="flex min-w-0 flex-col gap-2.5">
         <a href={back} className="text-caption font-bold text-muted-foreground focus-ring hover:text-foreground">← All proposals</a>
         <h1 className="font-display text-tab text-foreground">
           Propose {bookmark || "a bookmark"}
         </h1>
-        <p className="text-label">Submit a pushed bookmark to be merged into the default bookmark.</p>
       </div>
 
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
         <div className="min-w-0">
           {bookmark ? (
-            <Preview path={path} bookmark={bookmark} />
+            <Preview path={path} bookmark={bookmark} target={target} />
           ) : (
             <Card size="sm" className="gap-3 p-4">
               <h2 className="font-bold">Choose a bookmark to propose</h2>
@@ -381,18 +364,23 @@ export async function NewProposal({ path, searchParams }: { path: string; search
 }
 
 /** The server-rendered preview, handed to the client form. */
-async function Preview({ path, bookmark }: { path: string; bookmark: string }) {
-  let preview;
-  try {
-    preview = await proposalPreview(path, bookmark, null);
-  } catch (error) {
-    return (
-      <Card size="sm" className="gap-2 border-destructive/40 p-4">
-        <h2 className="font-bold">This bookmark can't be proposed</h2>
-        <p className="text-caption text-destructive">{error instanceof Error ? error.message : String(error)}</p>
-        <Button size="sm" variant="secondary" render={<a href={projectHref(path, "/proposals/new")} />}>Choose another bookmark</Button>
-      </Card>
-    );
-  }
-  return <NewProposalForm path={path} preview={preview} />;
+async function Preview({ path, bookmark, target }: { path: string; bookmark: string; target: string | null }) {
+  const refs = await projectRefs(path);
+  const selected = target ?? refs.defaultBookmark;
+  const targets = refs.bookmarks.filter((ref) => !ref.conflicted && ref.name !== bookmark).map((ref) => ref.name);
+  const { preview, error } = await proposalPreview(path, bookmark, selected).then(
+    (preview) => ({ preview, error: null }),
+    (error: unknown) => ({ preview: null, error: error instanceof Error ? error.message : String(error) }),
+  );
+  return (
+    <NewProposalForm
+      key={JSON.stringify([path, bookmark])}
+      path={path}
+      bookmark={bookmark}
+      target={selected}
+      targets={targets}
+      preview={preview}
+      previewError={error}
+    />
+  );
 }

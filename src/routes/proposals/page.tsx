@@ -1,11 +1,11 @@
 import { personalProposals, type PersonalProposal, type ProposalWorklistTab } from "$/personal_proposals";
 import { SearchArea } from "@/components/shell/command-palette";
+import { SectionNav } from "@/components/shell/section-nav";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { projectHref } from "@/lib/project-route";
-import { cn } from "@/lib/utils";
 import type { PageProps } from "./$types";
 
 const tabs = { mine: "Mine", reviewing: "Reviewing", merged: "Merged" } as const;
@@ -28,16 +28,22 @@ export default async function PersonalProposalsPage({ request: { searchParams } 
       <SearchArea />
       <section aria-label="Your proposals" className="flex min-w-0 flex-col gap-4 md:gap-5">
         <h1 className="font-display text-[24px]/[32px] md:text-[32px]/[40px]">Your proposals</h1>
-        <nav aria-label="Proposal views" className="flex w-fit max-w-full items-center gap-1 rounded-md bg-secondary p-1">
-          {(Object.keys(tabs) as ProposalWorklistTab[]).map((view) => (
-            <a key={view} href={tabHref(view)} aria-current={view === tab ? "page" : undefined} className={cn(
-              "flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-sm border border-transparent px-2 py-1.5 text-caption focus-ring hover:text-foreground sm:px-3 md:py-2 md:text-body",
-              view === tab ? "border-border bg-background text-foreground" : "text-muted-foreground",
-            )}>
-              {tabs[view]} <span className="rounded-full bg-secondary px-1.5 text-label tabular-nums">{counts[view]}</span>
-            </a>
-          ))}
-        </nav>
+        <SectionNav
+          label="Proposal views"
+          active={tab}
+          size="lg"
+          plainCounts
+          className="max-sm:w-full"
+          listClassName="max-sm:w-full"
+          linkClassName="max-sm:grow max-sm:basis-0"
+          items={(Object.keys(tabs) as ProposalWorklistTab[]).map((view) => ({
+            id: view,
+            label: tabs[view],
+            href: tabHref(view),
+            count: counts[view],
+            countLabel: "proposals",
+          }))}
+        />
         {rows.length > 0 ? <ProposalRows rows={rows} showAuthor={tab === "reviewing"} /> : (
           <Card>
             <Empty><EmptyHeader><EmptyTitle>No proposals</EmptyTitle><EmptyDescription>{offset ? "There are no proposals on this page." : tab === "mine" ? "Your open proposals and drafts will appear here." : tab === "reviewing" ? "Open proposals you’ve reviewed will appear here." : "Your merged proposals will appear here."}</EmptyDescription></EmptyHeader></Empty>

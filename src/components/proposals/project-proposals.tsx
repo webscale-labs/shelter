@@ -9,12 +9,12 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
+import { SearchArea } from "@/components/shell/command-palette";
 import { changeHref, codeHref, commitRev, projectHref, rawHref, resolveRepoPath, scopedNumber } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 import { CiRunControls } from "./ci-run-controls";
 import { CutPoint, GroupReadiness, MergeProposalControls, ProposalCheckout, ProposalComposer, ProposalMenu } from "./conversation-controls";
-import { ProposalSearch } from "./index-page";
 import { ProposalChanges, ProposalEvolution, ProposalFiles } from "./review-tabs";
 
 type Query = { get(name: string): string | null };
@@ -57,7 +57,7 @@ export async function ProjectProposal({ path, number: id, tab: active, searchPar
   const counts = { conversation: null, files: item.state === "merged" ? null : progress.file_count, changes: item.change_count, evolution: item.revision, checks: null };
   return (
     <section aria-label="Proposal detail" className="flex min-w-0 flex-col gap-5">
-      <ProposalSearch path={path} searchParams={searchParams} />
+      <SearchArea />
       <header className="grid min-w-0 gap-3">
         <a className={`${caption} w-fit hover:underline`} href={projectHref(path, "/proposals")}>← All proposals</a>
         <div className="flex flex-wrap items-center justify-between gap-3">

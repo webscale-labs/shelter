@@ -855,7 +855,7 @@ async fn rewrite(
             let store = repo.store().clone();
             let mut tx = repo.start_transaction();
             let mut_repo = tx.repo_mut();
-            let in_stack: HashSet<CommitId> = ids.iter().cloned().collect();
+            let in_stack: HashSet<&CommitId> = ids.iter().collect();
             let mut mapping: HashMap<CommitId, CommitId> = HashMap::new();
             let mut target = base;
             let mut groups = Vec::with_capacity(ranges.len());
@@ -972,6 +972,53 @@ async fn rewrite(
     .await
 }
 
+/// Checks whether the uncut stack is conflicted on its target, without publishing any objects.
+pub(super) async fn preview_conflicts(snapshot: &Snapshot, stack: &Stack) -> ApiResult<bool> {
+    if stack.commits().iter().any(|commit| commit.conflicted) {
+        return Ok(true);
+    }
+    let ids: Vec<_> = stack
+        .commits()
+        .iter()
+        .map(|commit| commit.commit_id.clone())
+        .collect();
+    let base = stack.base().clone();
+    let repo = snapshot.repo().clone();
+    let project = snapshot.project();
+    job::run(project, Some(project.limits().revset_timeout), move || {
+        futures::executor::block_on(async {
+            let mut tx = repo.start_transaction();
+            let in_stack: HashSet<&CommitId> = ids.iter().collect();
+            let mut mapping = HashMap::new();
+            for id in &ids {
+                job::check().map_err(|_| job::JobError::TimedOut)?;
+                let old = repo
+                    .store()
+                    .get_commit_async(id)
+                    .await
+                    .map_err(backend_err)?;
+                if let Some(new) = rebase(
+                    tx.repo_mut(),
+                    &old,
+                    &base,
+                    &in_stack,
+                    &mapping,
+                    old.committer(),
+                )
+                .await?
+                {
+                    if new.has_conflict() {
+                        return Ok(true);
+                    }
+                    mapping.insert(id.clone(), new.id().clone());
+                }
+            }
+            Ok(false)
+        })
+    })
+    .await
+}
+
 /// Rebases `old` onto the rewritten versions of its parents in the stack (`mapping`), or onto
 /// `onto` when it has no parent in the stack; parents outside the stack stay, unless they are
 /// ancestors of the others. `None` when its parents stay the same, so it is kept as it is; also
@@ -981,7 +1028,7 @@ async fn rebase(
     mut_repo: &mut MutableRepo,
     old: &Commit,
     onto: &CommitId,
-    in_stack: &HashSet<CommitId>,
+    in_stack: &HashSet<&CommitId>,
     mapping: &HashMap<CommitId, CommitId>,
     committer: &Signature,
 ) -> ApiResult<Option<Commit>> {

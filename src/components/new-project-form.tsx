@@ -9,9 +9,8 @@ import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { FieldError } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Snippet } from "@/components/ui/snippet";
-
-const selectClass = "h-8 w-full min-w-0 rounded-sm border border-input bg-background px-2.5 text-label focus-ring";
 
 type IssueField = Parameters<typeof FieldErrors>[0]["field"];
 
@@ -48,17 +47,32 @@ export function NewProjectForm({ owner }: { owner: string }) {
       <div className="flex flex-col items-start gap-4 max-sm:pb-16 lg:flex-row">
         <form {...form.props} className="w-full min-w-0 flex-1">
           {form.hidden}
+          <input {...ownerField.input({ type: "hidden" })} />
           {/* Outside the labels, which would otherwise toggle them instead of the visible checkboxes. */}
           {starters.map(({ field }) => <input key={field.id} {...field.checkbox()} hidden />)}
           <Card className="gap-4 p-4 sm:p-5">
             <div className="flex items-end gap-2.5">
-              <label className="flex w-[90px] shrink-0 flex-col gap-1.5 sm:w-[200px]" htmlFor={ownerField.id}>
-                <span className="text-caption font-bold">Owner</span>
-                <select {...ownerField.select({ className: selectClass })}>
-                  <option value={owner}>{owner}</option>
-                </select>
-              </label>
-              <span aria-hidden className="font-display text-lead text-muted-foreground">/</span>
+              <div className="flex w-[90px] shrink-0 flex-col gap-1.5 sm:w-[200px]">
+                <label className="text-caption font-bold" htmlFor={`${ownerField.id}-trigger`}>Owner</label>
+                <Select
+                  value={ownerField.value}
+                  onValueChange={(value) => {
+                    if (value !== null) ownerField.set(value);
+                  }}
+                >
+                  <SelectTrigger
+                    id={`${ownerField.id}-trigger`}
+                    aria-invalid={ownerField.issues.length > 0}
+                    className="w-full min-w-0"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent position="popper">
+                    <SelectItem value={owner}>{owner}</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <span aria-hidden className="grid h-8 place-items-center text-label text-muted-foreground">/</span>
               <label className="flex min-w-0 flex-1 flex-col gap-1.5" htmlFor={name.id}>
                 <span className="flex items-center gap-1.5">
                   <span className="text-caption font-bold">Name</span>
@@ -116,7 +130,7 @@ export function NewProjectForm({ owner }: { owner: string }) {
             <h2 className="text-label font-bold">Already have a jj repo?</h2>
             <Snippet prompt lines={[`cd ${projectName}`, `shl project create ${address ?? path}`, "shl push --all"]} />
             <p className="text-caption text-muted-foreground">
-              Works with repos that aren’t git-colocated. Your full op log stays local; the server starts its own.
+              Works with repos that aren’t git-colocated.
             </p>
           </Card>
         </aside>

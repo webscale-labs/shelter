@@ -183,7 +183,7 @@ export function AccountMenu({ viewer }: { viewer: ShellViewer }) {
             />
           }
         >
-          <ViewerAvatar viewer={viewer} className="size-9" />
+          <ViewerAvatar viewer={viewer} className="size-full" />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-65">
           <DropdownMenuLinkItem href={siteLinks.profile(viewer.username)} className="gap-2.5 p-2">

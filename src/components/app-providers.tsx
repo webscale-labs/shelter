@@ -1,5 +1,6 @@
 "use client";
 
+import { Agentation } from "agentation";
 import type { ReactNode } from "react";
 
 import { SkulletProvider } from "@/components/ui/skeleton";
@@ -14,6 +15,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
       <TooltipProvider>
         <SkulletProvider>{children}</SkulletProvider>
         <Toaster />
+        {import.meta.env.DEV && <Agentation endpoint="http://localhost:4747" />}
       </TooltipProvider>
     </ThemeProvider>
   );

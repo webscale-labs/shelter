@@ -1,6 +1,5 @@
-import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
+import Download01Icon from "@hugeicons/core-free-icons/Download01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
-
 import { resolveRevision } from "$/reads";
 import { type ReleaseList, type ReleaseView, projectRelease, projectReleases } from "$/releases";
 import { Markdown } from "@/components/markdown";
@@ -11,9 +10,10 @@ import { NixInstall } from "@/components/release-install";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { ChangeId } from "@/components/ui/change-id";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
-import { Input } from "@/components/ui/input";
+import { SearchArea } from "@/components/shell/command-palette";
 import { changeHref, compareHref, projectHref, releaseDownloadHref, releaseHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
@@ -64,7 +64,10 @@ export async function ProjectReleases({ path, query }: { path: string; query: st
           </Button>
         )}
       </header>
-      <ReleaseSearch path={path} query={query} className="md:-order-1" />
+      <SearchArea
+        className="md:-order-1"
+        list={{ noun: "releases", base: projectHref(path, "/releases"), value: query, fields: {}, placeholder: "Filter releases by tag, title, or notes…", maxLength: 160 }}
+      />
       {list.drafts.length > 0 && <Drafts path={path} drafts={list.drafts} />}
       {list.releases.length === 0 ? (
         <Empty className="border border-dashed border-border bg-card">
@@ -102,39 +105,12 @@ export async function ProjectReleases({ path, query }: { path: string; query: st
   );
 }
 
-/** The release search: a GET form over the tags, titles, and notes. */
-function ReleaseSearch({ path, query, className }: { path: string; query: string; className?: string }) {
-  return (
-    <form
-      action={projectHref(path, "/releases")}
-      method="get"
-      role="search"
-      className={cn("flex items-center gap-3 rounded-lg border bg-background px-4 py-2.5", className)}
-    >
-      <HugeiconsIcon aria-hidden icon={Search01Icon} strokeWidth={2} className="size-5 shrink-0 text-muted-foreground" />
-      <Input
-        key={query}
-        type="search"
-        name="q"
-        aria-label="Search releases"
-        maxLength={160}
-        defaultValue={query}
-        placeholder="Search releases…"
-        className="min-w-0 flex-1 border-transparent bg-transparent px-1"
-      />
-      <Button type="submit" variant="secondary" size="sm">
-        Search
-      </Button>
-    </form>
-  );
-}
-
 /** A published release in full: its tag, title, commit, notes, changes since the one before, and downloads. */
 export function ReleaseCard({ path, release, latest }: { path: string; release: ReleaseView; latest: boolean }) {
   const commit = release.commit;
   return (
     <Card className="min-w-0 gap-3 p-[18px]">
-      <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+      <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-1">
         <h2 className="font-display text-lead break-all text-foreground">
           <a href={releaseHref(path, release.tag)} className="hover:underline">
             {release.tag}
@@ -145,7 +121,7 @@ export function ReleaseCard({ path, release, latest }: { path: string; release: 
             Latest
           </Badge>
         )}
-        <p className="min-w-0 text-body text-foreground">{release.title}</p>
+        <p className="min-w-0 text-lead text-foreground">{release.title}</p>
       </div>
       <p className="flex min-w-0 flex-wrap items-baseline gap-x-1 text-caption text-muted-foreground">
         {release.publishedAt && <Age timestamp={release.publishedAt} prefix="released" />}
@@ -220,9 +196,25 @@ function formatSize(bytes: number): string {
   return `${value.toFixed(1)} ${units[unit]}`;
 }
 
-/** The first and last four hex digits of a SHA-256. */
-function shortHash(sha256: string): string {
-  return `${sha256.slice(0, 4)}…${sha256.slice(-4)}`;
+function DownloadChecksum({ sha256, name }: { sha256: string; name: string }) {
+  return (
+    <ChangeId
+      id={sha256}
+      prefixLength={0}
+      aria-label={`Copy SHA-256 checksum for ${name}`}
+      className={cn(
+        "shrink-0 text-caption",
+        // Grow toward the center of the row instead of past the right edge of the card.
+        "[&_[data-slot=change-id-face]]:top-auto [&_[data-slot=change-id-face]]:-right-1",
+        "[&_[data-slot=change-id-face]]:-bottom-0.5 [&_[data-slot=change-id-face]]:left-auto",
+        "[&_[data-slot=change-id-face]]:max-w-[calc(100vw-6rem)]",
+        // Don't wrap while the tail's reveal animation is still at zero width.
+        "max-md:[&_[data-slot=change-id-tail]]:transition-none",
+        "max-md:[&:is(:hover,:focus-visible,[data-copied])_[data-slot=change-id-tail]]:whitespace-normal",
+        "max-md:[&_[data-slot=change-id-tail]]:break-all",
+      )}
+    />
+  );
 }
 
 /** A table on wider screens; on a phone, one row per file with its facts below its name. */
@@ -233,23 +225,21 @@ function Downloads({ path, release }: { path: string; release: ReleaseView }) {
       <h3 className="text-label font-bold text-foreground">Downloads</h3>
       <ul className="divide-y divide-border rounded-md border bg-card md:hidden">
         {files.map((file) => (
-          <li key={file.name}>
-            <a href={file.href} download={file.name} className="flex min-w-0 items-center gap-3 px-3 py-2.5 hover:bg-secondary/50">
-              <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-caption">
-                <span className="font-mono font-bold break-all text-foreground">
-                  {file.label} · {file.name}
-                </span>
-                <span className="text-muted-foreground">
-                  {file.system} · {formatSize(file.size)} · sha256{" "}
-                  <span title={file.sha256} className="font-mono">
-                    {shortHash(file.sha256)}
-                  </span>
-                </span>
-              </span>
-              <span aria-hidden className="text-label font-bold text-foreground">
-                ↓
-              </span>
+          <li key={file.name} className="px-3 py-2.5 text-caption">
+            <a
+              href={file.href}
+              download={file.name}
+              className="flex min-w-0 items-center justify-between gap-3 font-mono font-medium text-foreground hover:underline"
+            >
+              <span className="min-w-0 break-all">{file.name}</span>
+              <HugeiconsIcon icon={Download01Icon} strokeWidth={1.5} className="size-4 shrink-0" aria-hidden />
             </a>
+            <div className="mt-0.5 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-muted-foreground">
+              <span>{file.system} · {formatSize(file.size)}</span>
+              <span className="inline-flex items-baseline gap-1.5">
+                SHA-256 <DownloadChecksum sha256={file.sha256} name={file.name} />
+              </span>
+            </div>
           </li>
         ))}
       </ul>
@@ -266,8 +256,8 @@ function Downloads({ path, release }: { path: string; release: ReleaseView }) {
               <th scope="col" className="w-[80px] px-3 text-start font-normal">
                 Size
               </th>
-              <th scope="col" className="px-3 text-start font-normal">
-                sha256
+              <th scope="col" className="px-3 text-end font-normal">
+                SHA-256
               </th>
               <th scope="col" className="w-[42px] px-3.5">
                 <span className="sr-only">Download</span>
@@ -277,29 +267,27 @@ function Downloads({ path, release }: { path: string; release: ReleaseView }) {
           <tbody className="[&_tr:last-child]:border-0">
             {files.map((file) => (
               <tr key={file.name} className="h-10 border-b hover:bg-secondary/50">
-                <td className="px-3.5 font-mono font-bold text-foreground">
-                  <a href={file.href} download={file.name} className="hover:underline">
-                      {file.label} · {file.name}
-                    </a>
-                  </td>
-                  <td className="px-3 text-muted-foreground">{file.system}</td>
-                  <td className="px-3 text-foreground">{formatSize(file.size)}</td>
-                  <td className="px-3 font-mono text-muted-foreground">
-                    <span title={file.sha256} className="select-all">
-                      {shortHash(file.sha256)}
-                    </span>
-                  </td>
-                  <td className="px-3.5 text-end">
-                    <a
-                      href={file.href}
-                      download={file.name}
-                      aria-label={`Download ${file.name}`}
-                      className="text-label font-bold text-foreground hover:text-accent"
-                    >
-                      ↓
-                    </a>
-                  </td>
-                </tr>
+                <td className="px-3.5 font-mono font-medium text-foreground">
+                  <a href={file.href} download={file.name} className="break-all hover:underline">
+                    {file.name}
+                  </a>
+                </td>
+                <td className="px-3 text-muted-foreground">{file.system}</td>
+                <td className="px-3 text-foreground">{formatSize(file.size)}</td>
+                <td className="px-3 text-end">
+                  <DownloadChecksum sha256={file.sha256} name={file.name} />
+                </td>
+                <td className="px-3.5 text-end">
+                  <a
+                    href={file.href}
+                    download={file.name}
+                    aria-label={`Download ${file.name}`}
+                    className="inline-flex align-middle text-muted-foreground hover:text-accent"
+                  >
+                    <HugeiconsIcon icon={Download01Icon} strokeWidth={1.5} className="size-4" aria-hidden />
+                  </a>
+                </td>
+              </tr>
             ))}
           </tbody>
         </table>

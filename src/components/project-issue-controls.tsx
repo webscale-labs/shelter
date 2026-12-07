@@ -11,7 +11,8 @@ import { cn } from "@/lib/utils";
 
 export function IssueFilters({ base, query, labels, authors }: { base: string; query: IssueQuery; labels: IssueLabel[]; authors: string[] }) {
   const filters = [
-    { name: "label", label: "Filter by label", value: query.label, items: optionalFilterItems("Label", query.label, labels.map(({ name }) => name)) },
+    { name: "label", label: "Filter by labels", values: query.labels, multiple: true as const, placeholder: "Labels", empty: "No labels.",
+      items: [...query.labels.filter((name) => !labels.some((label) => label.name === name)), ...labels.map(({ name }) => name)] },
     { name: "author", label: "Filter by author", value: query.author, items: optionalFilterItems("Author", query.author, authors) },
     { name: "sort", label: "Sort issues", value: query.sort, items: [
       ...(query.search ? [{ value: "relevance", label: "Sort: Relevance" }] : []),

@@ -24,11 +24,10 @@ use crate::server::enums::{ProposalSourceKind, ProposalState};
 use crate::server::error::ApiError;
 use crate::server::reads;
 use crate::server::repo::snapshot::Snapshot;
-use crate::server::signing::KeyRing;
 use crate::server::typeid::UserId;
 
 use super::dto::ProposalSummary;
-use super::rows::{self, db_err};
+use super::rows;
 use super::rpc::rpc_error;
 use super::service::{self, ProposalFilter};
 use super::stack::Stack;
@@ -94,17 +93,14 @@ pub struct ProposalPreviewCommit {
 pub struct ProposalPreview {
     pub bookmark: String,
     pub to_bookmark: String,
-    pub base_change_prefix: String,
     /// The commits of `base..head`, parents (oldest) first.
     pub commits: Vec<ProposalPreviewCommit>,
     /// The title the CLI would derive: the first line of the oldest change's description.
     pub title: String,
     /// The description bodies of the bookmark's changes, in stack order.
     pub body: String,
-    /// Some commit of the stack has a conflicted tree.
+    /// An existing change is conflicted or rebasing the stack onto the target introduces a conflict.
     pub conflicted: bool,
-    /// Every commit of the stack carries a verified signature.
-    pub signed: bool,
 }
 
 /// The counts, authors, propose-able bookmarks, and recently merged proposals of the project at
@@ -255,8 +251,7 @@ async fn preview(
     let (snapshot, view) = service::snapshot_view(state, &target.project).await?;
     let base = service::bookmark_head(&view, &to_bookmark)?;
     let head = service::bookmark_head(&view, bookmark)?;
-    let base_info = snapshot.commit(&CommitId::new(base.to_vec())).await?;
-    let mut stack = super::stack::load(
+    let stack = super::stack::load(
         &snapshot,
         &CommitId::new(base.to_vec()),
         &CommitId::new(head.to_vec()),
@@ -268,20 +263,15 @@ async fn preview(
             format!("the changes are already in {to_bookmark}"),
         ));
     }
-    stack.verify_signatures(&KeyRing::load(&state.db).await.map_err(db_err)?);
+    let conflicted = super::merge::preview_conflicts(&snapshot, &stack).await?;
     let (commits, title, body) = preview_commits(&snapshot, &stack).await?;
     Ok(ProposalPreview {
         bookmark: bookmark.to_owned(),
         to_bookmark,
-        base_change_prefix: short_change(&base_info),
         commits,
         title,
         body,
-        conflicted: stack.commits().iter().any(|commit| commit.conflicted),
-        signed: stack
-            .commits()
-            .iter()
-            .all(|commit| commit.verified_signer.is_some()),
+        conflicted,
     })
 }
 

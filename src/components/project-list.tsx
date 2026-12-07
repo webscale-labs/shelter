@@ -4,6 +4,7 @@ import Folder01Icon from "@hugeicons/core-free-icons/Folder01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import type { ProjectSummary } from "$/projects";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import {
   Empty,
   EmptyContent,
@@ -24,9 +25,23 @@ import { Snippet } from "@/components/ui/snippet";
 import { projectHref } from "@/lib/project-route";
 
 /**
- * The hosted projects listed from the server's SeaORM `projects` table.
+ * The hosted projects listed from the server's SeaORM `projects` table, or those that match
+ * `query` when the search bar filters them.
  */
-export function ProjectList({ projects }: { projects: ProjectSummary[] }) {
+export function ProjectList({ projects, query }: { projects: ProjectSummary[]; query: string }) {
+  if (projects.length === 0 && query) {
+    return (
+      <Empty className="border border-dashed border-border bg-card">
+        <EmptyHeader>
+          <EmptyTitle>No matching projects</EmptyTitle>
+          <EmptyDescription>No project has “{query}” in its name or description.</EmptyDescription>
+        </EmptyHeader>
+        <EmptyContent>
+          <Button size="sm" variant="secondary" render={<a href="/" />}>Clear search</Button>
+        </EmptyContent>
+      </Empty>
+    );
+  }
   if (projects.length === 0) {
     return (
       <Empty className="border border-dashed border-border bg-card">
@@ -51,7 +66,7 @@ export function ProjectList({ projects }: { projects: ProjectSummary[] }) {
   return (
     <ItemGroup variant="outline" className="bg-card">
       {projects.map((project) => (
-        <Item key={project.id} render={<a href={projectHref(project.path)} />}>
+        <Item key={project.id} render={<a href={projectHref(project.path)} data-list-row />}>
           <ItemContent>
             <ItemTitle className="font-mono">{project.path}</ItemTitle>
             {project.description && <ItemDescription>{project.description}</ItemDescription>}

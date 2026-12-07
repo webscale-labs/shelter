@@ -16,7 +16,6 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLinkItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
-import { Kbd, KbdGroup } from "@/components/ui/kbd";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { copyWithToast } from "@/components/shell/clone";
 import { projectHref } from "@/lib/project-route";
@@ -44,12 +43,6 @@ const pickerPlaceholders: Record<PickerKind, string> = {
   assignee: "Search contributors",
   label: "Filter labels",
   proposal: "Search proposals",
-};
-
-const pickerFooters: Record<PickerKind, string> = {
-  assignee: "Only invited contributors can be assigned.",
-  label: "Changes apply as soon as you toggle a label.",
-  proposal: "Only proposals that are open or already linked are listed.",
 };
 
 const proposalStateLabels: Record<string, { label: string; tone: "neutral" | "accent" | "success" | "warning" }> = {
@@ -153,7 +146,6 @@ export function IssueDetailPicker({
             </p>
           )}
         </div>
-        <p className="border-t bg-muted px-3 py-2.5 text-caption text-muted-foreground">{pickerFooters[kind]}</p>
       </PopoverContent>
     </Popover>
   );
@@ -409,60 +401,4 @@ export function IssueCommentActions({
 function issueUrl(path: string, number: number) {
   const href = projectHref(path, "/issues/[number]", { number });
   return `${location.origin}${href}`;
-}
-
-const SEARCH_PLACEHOLDER = "Search issues and filter by label:, author:, or votes:>10…";
-
-/**
- * The full-width issue search of the detail page, from `md` up. ⌘K/Ctrl+K focuses it while it is
- * shown, so the hint in its corner is true on this page.
- */
-export function IssueDetailSearch({ base, className }: { base: string; className?: string }) {
-  const inputRef = React.useRef<HTMLInputElement>(null);
-  const [apple, setApple] = React.useState(false);
-
-  React.useEffect(() => {
-    setApple(/Mac|iPhone|iPad/.test(navigator.platform));
-  }, []);
-
-  React.useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.key.toLowerCase() !== "k") return;
-      if (!window.matchMedia("(min-width: 768px)").matches) return;
-      const input = inputRef.current;
-      if (!input || input.offsetParent === null) return;
-      event.preventDefault();
-      event.stopPropagation();
-      input.focus();
-      input.select();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, []);
-
-  return (
-    <form
-      action={base}
-      method="get"
-      role="search"
-      className={cn("hidden min-h-[64px] w-full items-center gap-3 rounded-[10px] border bg-background px-4 py-4 md:flex", className)}
-    >
-      <HugeiconsIcon aria-hidden icon={Search01Icon} strokeWidth={2} className="size-5 shrink-0 text-muted-foreground" />
-      <Input
-        ref={inputRef}
-        type="search"
-        name="q"
-        aria-label="Search issues"
-        aria-keyshortcuts="Meta+K Control+K"
-        maxLength={128}
-        placeholder={SEARCH_PLACEHOLDER}
-        className="h-auto min-w-0 flex-1 border-transparent bg-transparent px-0 py-0 text-body placeholder:text-muted-foreground focus-visible:outline-transparent"
-      />
-      <KbdGroup aria-hidden>
-        <Kbd>{apple ? "⌘" : "Ctrl"}</Kbd>
-        <Kbd>K</Kbd>
-      </KbdGroup>
-      <noscript><Button type="submit" size="sm" variant="secondary">Search</Button></noscript>
-    </form>
-  );
 }
