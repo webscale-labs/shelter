@@ -181,6 +181,7 @@ Figma reference (`Toddframes`, page `306:7310`):
 
 ### Proposals List (`306:9077`)
 - **Toolbar:** Segmented state filter (`Open`, `Draft`, `Merged`, `Closed`) + `Author ▾`, `Checks ▾`, `Sort: Recently updated ▾`, backed by the scoped header search bar (`author:`, `bookmark:`, `status:ready`).
+  - In the app, `SectionNav` slides the state indicator while the requested list loads. Merge readiness, Author, and Sort use the same styled filter controls as Issues; picks preserve the other filters and reset pagination. With JavaScript disabled, they submit through a GET form.
 - **Main list:** Each row displays `#scoped_id`, title, optional `Ready to merge` or `1/3 groups merged` progress pill (multi-group pill shown only when >1 group exists), source pill (`ssh-signing → trunk` for bookmarks or `pr-41 → trunk` for anonymous proposals), head change ID, change/group counts, author (`via shl pr` when anonymous), linked issue (`closes #N`), and right-aligned Checks + Review status (scoped to the next-to-merge group when stacked). Below open proposals sits a compact **Recently merged** list.
 - **Right sidebar:**
   - **Propose from the CLI:** Copyable `$ shl pr` snippet for pushing and opening/updating an anonymous proposal directly from `jj`.

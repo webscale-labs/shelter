@@ -204,6 +204,8 @@ pub struct Caches {
     pack_bytes: ByteLru<(u64, String)>,
     /// Decoded trees, used heavily by the planner.
     trees: Mutex<LruCache<(u64, Bytes), Arc<pb::Tree>>>,
+    /// The memoized reads of [`crate::server::reads`], keyed by project operation.
+    pub(crate) reads: crate::server::cache::ReadCache,
     /// The budget of the jj scratch sessions.
     pub(crate) scratch: Arc<ScratchBudget>,
     /// Permits of the jj jobs of the process.
@@ -215,12 +217,15 @@ impl Caches {
         let budget = limits.cache_bytes;
         // Assume ~1 KiB per decoded tree for the count-based tree cache.
         let tree_entries = (budget / 4 / 1024).max(1024);
+        // Assume ~64 KiB per memoized read (a page of commits, a directory, a diff).
+        let read_entries = (budget / 64 / (64 << 10)).max(256);
         Self {
             payloads: ByteLru::new(budget / 4),
             pack_bytes: ByteLru::new(budget / 2),
             trees: Mutex::new(LruCache::new(
                 std::num::NonZeroUsize::new(tree_entries).unwrap(),
             )),
+            reads: crate::server::cache::ReadCache::new(read_entries),
             scratch: Arc::new(ScratchBudget::new(limits.jj_scratch_bytes)),
             jj_jobs: Arc::new(tokio::sync::Semaphore::new(limits.jj_jobs.max(1))),
         }
@@ -559,8 +564,9 @@ impl Project {
     }
 
     /// Changes when the index and graph are rebuilt from a pack list that dropped packs, which
-    /// may have removed commits.
-    pub(crate) fn index_generation(&self) -> u64 {
+    /// may have removed commits. The memoized reads of [`crate::server::cache::ReadCache`] key
+    /// their entries by it, so an entry from before a rebuild never answers again.
+    pub fn index_generation(&self) -> u64 {
         self.cache_id()
     }
 

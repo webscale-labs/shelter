@@ -147,6 +147,15 @@ The Code page ([code-page.md](code-page.md)) reads three things the earlier sect
 - REST has none of the three yet (`log` returns `count`).
 - `ProjectRefs` (`project_refs`, REST `refs`) also carries `default_bookmark`, the bookmark `trunk()` names, so the Code page's line field writes `::trunk()` for it.
 
+## Issues navigation
+
+The Open/Closed selector uses `SectionNav` to slide its indicator as soon as a link is picked, while Treat loads the server-rendered issue list. The links preserve search, label, author, and sort, reset pagination, and keep browser history intact. `aria-current` tracks the committed list, not the pending selection.
+
+Label, Author, and Sort use the shared `Select` component and apply immediately through Treat navigation. They preserve the other filters and reset pagination; without JavaScript, the same options submit through a GET form.
+Below `sm`, Issues and Proposals stretch the state selector across the filter toolbar, then use two equal filter columns with Sort spanning the bottom row. Long selected labels truncate without shifting the layout. At `sm` and above, each dropdown trigger glides to the selected label's width without remounting on query changes. The popup fits its longest option within the available width, so option text stays on one line.
+
+Only the new-issue routes import `create-issue-dialog.tsx`; they pass the list a server-side render callback. Vite groups client references by their importing server chunk, so importing the dialog from the shared list renderer would pull its Markdown editor into list navigation even with Flight prefetched.
+
 ## HTTP surface
 
 - **Treat RPCs** (`src/server/reads.rs`), for the web UI, through `SignedIn` like the existing RPCs: `project_refs`, `resolve_revision`, `project_log`, `file_log`, `commit_detail`, `browse_files`, `file_symbols`, `project_readme`, `revision_diff`, `compare_revisions`, `commit_conflicts`, `conflict_file`, and `flake_info` (implemented), and `compare_changes` in `src/server/compare.rs` (above). Commit IDs travel as hex, change IDs as jj's reverse hex, each with its shortest unique prefix length. The DTOs use `#[treat::schema]` and follow `DiffFileData`, `ConflictFile`, `Region`, and `Term`; the pages map them onto the components' types (a `ConflictRegion` is a record with a `kind` and both `lines` and `sides`/`bases`, since Treat tags data enums as `type`/`value`; `src/lib/conflicts.ts` maps it). A log pages by `offset` within the current operation; every response carries its `op_seq`, so a client sees when the project changed between pages. An RPC error keeps the API error's status and its code, in Treat's kebab-case (`bad_revset` → `bad-revset`). Diff patches quote paths as Git does (`core.quotePath`: C escapes in double quotes for a quote, a backslash, a control character or a byte outside ASCII), so no path can start another file of the patch.

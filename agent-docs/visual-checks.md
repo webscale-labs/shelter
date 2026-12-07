@@ -60,6 +60,7 @@ Why: every page except `/sign-in` needs a session, GitHub OAuth redirects to the
    ```
 
 5. Open `http://localhost:7393/sign-in` with `browser.open({ app: "chromium", ... })` and click **Sign in with GitHub**; it lands on `/` signed in. Use `localhost`, not `127.0.0.1`, so the origin matches `--origin`. Check desktop (1440) and phone (390) widths with `page.setViewport`.
+   For header changes, also resize across `lg` on the site and `xl` in a project. The second-row tabs should fill the row and the active pill should stay aligned while resizing, but still slide when switching tabs.
 6. To see a later edit, repeat steps 3–4 (build, copy, restart the server); the session cookie survives a restart.
 7. Clean up: stop both services, `rm -rf /tmp/shelter-verify /tmp/mock_github.py /tmp/shelter-verify-server`, and close the tab.
 

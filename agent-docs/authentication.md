@@ -58,6 +58,8 @@ Signed-in pages render inside the app shell (`src/components/shell`), which take
 
 - `src/routes/layout.tsx` wraps every page except `/sign-in` and the project pages in the site shell; `src/routes/[...rest]/layout.tsx` wraps the project pages in the project shell. Both read the viewer, so a signed-out visitor goes to `/sign-in`. The 404 pages render inside a shell too: the project shell for an unknown page of a project, the site shell otherwise (`src/routes/not-found.tsx` adds it for a path that names no project).
 - The avatar menu (and the ☰ sheet on phones) holds the account links, **Invite contributors** (`/admin/invites`) for server admins, and **Sign out**, which submits `sign_out` through one form that `AccountProvider` keeps mounted.
+  The desktop header uses a 36px avatar inside the 40px account button; the menu and phone sheet keep the default avatar size.
+- The document reserves a right-side gutter for classic scrollbars to keep the header in place across navigation. Header dropdown triggers use the same pointer cursor as other shared `Button` controls.
 - `project_header` (`SignedIn`) also gives `can_maintain`: a server admin, the project's owner, or an `admin`/`maintainer` collaborator whose invite is accepted. It shows **Project settings** in the ••• menu.
 - `src/routes/sign-in/page.tsx` stays a standalone centered card without a header (Figma `165:1642`).
 

@@ -25,7 +25,7 @@ const pressScale = [
 
 const buttonVariants = cva(
   [
-    "group/button inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-sm font-sans text-label select-none",
+    "group/button inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-sm font-sans text-label select-none",
     "focus-ring outline-transparent",
     "transition-[var(--theme-color-properties),outline-width,outline-offset,scale] duration-base ease-out",
     "data-[status=loading]:cursor-progress",

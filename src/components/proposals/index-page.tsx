@@ -6,6 +6,7 @@ import type { ProposalSummary } from "$/proposals/dto";
 import { NewProposalForm } from "@/components/proposals/new-proposal-form";
 import { ProposalFilters } from "@/components/proposals/proposal-filters";
 import { SearchHighlight } from "@/components/search-highlight";
+import { SectionNav } from "@/components/shell/section-nav";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -144,28 +145,23 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
       <ProposalSearch path={path} searchParams={searchParams} />
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <nav aria-label="Proposal state" className="inline-flex w-fit gap-0.5 rounded-md bg-secondary p-0.5">
-          {([
-            ["open", "Open", index.counts.open],
-            ["draft", "Draft", index.counts.draft],
-            ["merged", "Merged", index.counts.merged],
-            ["closed", "Closed", index.counts.closed],
-          ] as const).map(([value, label, count]) => {
-            const active = value === state;
-            return (
-              <Button
-                key={value}
-                size="sm"
-                variant="ghost"
-                className={cn("h-7 gap-1.5", active && "border border-border bg-background text-foreground")}
-                render={<a aria-current={active ? "page" : undefined} href={hrefFor({ state: value, offset: 0 })} />}
-              >
-                {label} <span className="font-mono text-caption text-muted-foreground">{count}</span>
-              </Button>
-            );
-          })}
-        </nav>
-        <ProposalFilters key={hrefFor({ offset: 0 })} base={base} state={state}
+        <SectionNav
+          label="Proposal state"
+          active={state}
+          size="lg"
+          plainCounts
+          scroll
+          className="min-w-0 max-w-full max-sm:w-full"
+          linkClassName="max-sm:px-1.5"
+          items={(["open", "draft", "merged", "closed"] as const).map((id) => ({
+            id,
+            label: stateLabels[id],
+            href: hrefFor({ state: id, offset: 0 }),
+            count: index.counts[id],
+            countLabel: "proposals",
+          }))}
+        />
+        <ProposalFilters key={base} base={base} state={state}
           q={[parsed.text, parsed.bookmark && `bookmark:${parsed.bookmark}`].filter(Boolean).join(" ")}
           author={author} authors={index.authors} sort={sort} ready={ready} hasText={Boolean(parsed.text)} />
       </div>

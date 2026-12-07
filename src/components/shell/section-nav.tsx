@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { flushSync } from "react-dom";
 import { navigate } from "@treatjs/client";
 
 import { AnimatedNumber } from "@/components/ui/animated-number";
@@ -64,7 +65,7 @@ export function SectionNav({
   const [pending, setPending] = React.useState<{ from: string | null; id: string } | null>(null);
   const shown = pending !== null && pending.from === active ? pending.id : active;
   const listRef = React.useRef<HTMLDivElement>(null);
-  const [box, setBox] = React.useState<Box | null>(null);
+  const [box, setBox] = React.useState<(Box & { resizeKey: number }) | null>(null);
   const scrolledOnce = React.useRef(false);
 
   React.useLayoutEffect(() => {
@@ -75,20 +76,40 @@ export function SectionNav({
       return;
     }
 
-    const measure = () => {
+    let measured: Box | undefined;
+    const measure = (resized: boolean) => {
       // The header of another breakpoint is under `display: none` and has no box.
       if (list.offsetParent === null) return;
       const listRect = list.getBoundingClientRect();
       const linkRect = link.getBoundingClientRect();
-      setBox({
+      const next = {
         left: linkRect.left - listRect.left - list.clientLeft + list.scrollLeft,
         top: linkRect.top - listRect.top - list.clientTop + list.scrollTop,
         width: linkRect.width,
         height: linkRect.height,
-      });
+      };
+      if (
+        measured?.left === next.left &&
+        measured.top === next.top &&
+        measured.width === next.width &&
+        measured.height === next.height
+      ) {
+        return;
+      }
+      measured = next;
+
+      const update = () =>
+        setBox((previous) => ({
+          ...next,
+          resizeKey: (previous?.resizeKey ?? 0) + (resized ? 1 : 0),
+        }));
+      // Start a fresh pill at the resized bounds before paint. Tab changes reuse the
+      // existing pill and its slide; the observer's initial notification is a no-op.
+      if (resized) flushSync(update);
+      else update();
     };
-    measure();
-    const observer = new ResizeObserver(measure);
+    measure(false);
+    const observer = new ResizeObserver(() => measure(true));
     observer.observe(list);
     observer.observe(link);
     return () => observer.disconnect();
@@ -183,6 +204,7 @@ export function SectionNav({
         })}
         {box !== null && (
           <span
+            key={box.resizeKey}
             aria-hidden
             data-slot="tabs-indicator"
             className={tabsIndicatorVariants({ variant: "segmented" })}

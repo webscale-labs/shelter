@@ -92,9 +92,9 @@ export function AccountProvider({ children }: { children: React.ReactNode }) {
   );
 }
 
-export function ViewerAvatar({ viewer }: { viewer: ShellViewer }) {
+export function ViewerAvatar({ viewer, className }: { viewer: ShellViewer; className?: string }) {
   return (
-    <Avatar>
+    <Avatar className={className}>
       {viewer.avatarUrl != null && <AvatarImage src={viewer.avatarUrl} alt="" />}
       <AvatarFallback>{viewer.displayName.slice(0, 1) || viewer.username.slice(0, 1)}</AvatarFallback>
     </Avatar>
@@ -183,7 +183,7 @@ export function AccountMenu({ viewer }: { viewer: ShellViewer }) {
             />
           }
         >
-          <ViewerAvatar viewer={viewer} />
+          <ViewerAvatar viewer={viewer} className="size-9" />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-65">
           <DropdownMenuLinkItem href={siteLinks.profile(viewer.username)} className="gap-2.5 p-2">

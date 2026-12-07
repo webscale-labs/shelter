@@ -7,6 +7,7 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import type { ProjectHeader } from "$/projects";
 import type { ShellViewer } from "$/viewer";
 
+import { prefetchPages } from "@/components/prefetch";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -75,6 +76,23 @@ export function ProjectShell({
   // A change's page belongs to the Code section, whose rail and change rows link to it.
   const current = section === "changes" ? "code" : section;
   const active = navItems.some((item) => item.id === current) ? current : null;
+
+  // The section roots, whose Flight output the browser fetches while idle so a click on the nav
+  // renders at once (see `prefetch.ts`). Revision-pinned pages are left out: their reads are the
+  // expensive ones, and a link to one carries its own revision.
+  const prefetch = React.useMemo(
+    () =>
+      [
+        projectHref(path),
+        projectHref(path, "/code"),
+        projectHref(path, "/issues"),
+        projectHref(path, "/proposals"),
+        projectHref(path, "/releases"),
+        projectHref(path, "/flake"),
+      ] as const,
+    [path],
+  );
+  React.useEffect(() => prefetchPages(prefetch), [prefetch]);
 
   const paletteGroups = React.useMemo<PaletteGroup[]>(
     () => [

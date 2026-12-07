@@ -3,7 +3,8 @@ import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { issueDetail, projectIssues, type IssueLabel, type IssueQuery, type IssueSummary, type IssueTemplate } from "$/issues";
 import { ProjectIssueDetail } from "@/components/project-issue-detail";
-import { CreateIssueDialog, IssueFilters, IssueVote } from "@/components/project-issue-controls";
+import { IssueFilters, IssueVote } from "@/components/project-issue-controls";
+import { SectionNav } from "@/components/shell/section-nav";
 import { SearchHighlight } from "@/components/search-highlight";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,13 +28,13 @@ export async function ProjectIssue({ path, number, notFound }: {
 }
 
 /**
- * The issues of the project at `path`. With `create`, the dialog that creates one is open, on
- * the issue type `create.template` when given.
+ * The issues of the project at `path`. The new-issue routes also render a dialog over the list.
+ * Keep its client reference in those routes so Vite doesn't group it with the list's controls.
  */
-export async function ProjectIssues({ path, searchParams, create }: {
+export async function ProjectIssues({ path, searchParams, renderDialog }: {
   path: string;
   searchParams: { get(name: string): string | null };
-  create?: { template?: string };
+  renderDialog?: (templates: IssueTemplate[], back: string) => React.ReactNode;
 }) {
   const selectedSort = searchParams.get("sort");
   const search = (searchParams.get("q") ?? "").trim();
@@ -82,17 +83,20 @@ export async function ProjectIssues({ path, searchParams, create }: {
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <nav aria-label="Issue state" className="inline-flex w-fit gap-0.5 rounded-lg bg-secondary p-1">
-          {[["open", "Open", page.open], ["closed", "Closed", page.closed]].map(([state, label, count]) => {
-            const active = state === query.state;
-            return <Button key={state} size="sm" variant={active ? "secondary" : "ghost"}
-              className={active ? "bg-background shadow-sm" : undefined}
-              render={<a aria-current={active ? "page" : undefined} href={`${base}${params({ state: state === "closed" ? "closed" : "open", offset: 0 })}`} />}>
-              {label} <span className="font-mono text-caption text-muted-foreground">{count}</span>
-            </Button>;
-          })}
-        </nav>
-        <IssueFilters key={params()} base={base} query={query} labels={page.labels} authors={page.authors} />
+        <SectionNav
+          label="Issue state"
+          size="lg"
+          plainCounts
+          className="max-sm:w-full"
+          listClassName="max-sm:w-full"
+          linkClassName="max-sm:grow max-sm:basis-0"
+          active={query.state}
+          items={[
+            { id: "open", label: "Open", href: `${base}${params({ state: "open", offset: 0 })}`, count: page.open, countLabel: "open issues" },
+            { id: "closed", label: "Closed", href: `${base}${params({ state: "closed", offset: 0 })}`, count: page.closed, countLabel: "closed issues" },
+          ]}
+        />
+        <IssueFilters key={base} base={base} query={query} labels={page.labels} authors={page.authors} />
       </div>
 
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
@@ -148,7 +152,7 @@ export async function ProjectIssues({ path, searchParams, create }: {
           </Card>
         </aside>
       </div>
-      {create && <CreateIssueDialog key={create.template ?? "new"} path={path} templates={page.templates} initial={create.template} back={`${base}${params()}`} />}
+      {renderDialog?.(page.templates, `${base}${params()}`)}
     </section>
   );
 }

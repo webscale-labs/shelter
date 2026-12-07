@@ -140,6 +140,7 @@ function roundOffsetSize(element: HTMLElement | null) {
  * `fit="widest"` sizes the trigger to its widest text label from the root's `items`, or the
  * placeholder, so picking an option never resizes it. The container's width still caps it;
  * below that the value truncates. Multiple selection joins labels and can still truncate.
+ * Pass `fit={{ label }}` to glide to the width of the current label instead.
  * A secondary click (right button, or Control-click on macOS) leaves the popup closed.
  */
 function SelectTrigger({
@@ -152,18 +153,21 @@ function SelectTrigger({
   ...props
 }: WithClassName<React.ComponentProps<typeof SelectPrimitive.Trigger>> & {
   size?: "sm" | "default"
-  fit?: "widest"
+  fit?: "widest" | { label: string }
 }) {
   const labelsContext = React.useContext(SelectLabelsContext)
   const iconRef = React.useRef<SVGSVGElement>(null)
   const fontsVersion = useFontsVersion()
   const [fitWidth, setFitWidth] = React.useState<number | null>(null)
 
+  const widest = fit === "widest" ? labelsContext : null
+  const fitLabel = typeof fit === "object" ? fit.label : undefined
   const texts = React.useMemo(() => {
-    if (fit !== "widest" || !labelsContext) return []
-    const { labels, placeholder } = labelsContext
+    if (fitLabel !== undefined) return [fitLabel]
+    if (!widest) return []
+    const { labels, placeholder } = widest
     return placeholder === null ? labels : [...labels, placeholder]
-  }, [fit, labelsContext])
+  }, [fitLabel, widest])
 
   React.useLayoutEffect(() => {
     const icon = iconRef.current
@@ -196,14 +200,15 @@ function SelectTrigger({
     <SelectPrimitive.Trigger
       data-slot="select-trigger"
       data-size={size}
-      data-fit={fit}
+      data-fit={typeof fit === "object" ? "selected" : fit}
       className={cn(
-        "group/select-trigger flex w-fit items-center justify-between gap-2 rounded-sm border border-input bg-background font-sans text-label whitespace-nowrap text-foreground select-none",
+        "group/select-trigger flex w-[var(--select-fit-width,fit-content)] items-center justify-between gap-2 rounded-sm border border-input bg-background font-sans text-label whitespace-nowrap text-foreground select-none",
         "data-[size=default]:h-8 data-[size=default]:pe-2 data-[size=default]:ps-2.5 data-[size=sm]:h-7 data-[size=sm]:pe-1.5 data-[size=sm]:ps-2",
         "data-fit:max-w-full",
         "data-placeholder:text-muted-foreground",
         "focus-ring outline-transparent focus-visible:outline-ring data-popup-open:outline-ring",
         "transition-[var(--theme-color-properties),outline-width,outline-offset] duration-base ease-out",
+        "data-[fit=selected]:transition-[width,var(--theme-color-properties),outline-width,outline-offset]",
         "aria-invalid:outline-destructive aria-invalid:animate-shake",
         "data-disabled:cursor-not-allowed data-disabled:bg-disabled data-disabled:text-disabled-foreground",
         "*:data-[slot=select-value]:line-clamp-1 *:data-[slot=select-value]:flex *:data-[slot=select-value]:items-center *:data-[slot=select-value]:gap-2",
@@ -213,7 +218,7 @@ function SelectTrigger({
       style={
         fitWidth === null
           ? style
-          : (state) => ({ ...(typeof style === "function" ? style(state) : style), width: fitWidth })
+          : (state) => ({ ...(typeof style === "function" ? style(state) : style), "--select-fit-width": `${fitWidth}px` })
       }
       onMouseDown={(event) => {
         if (isSecondaryClick(event)) event.preventBaseUIHandler()
@@ -299,7 +304,8 @@ function SelectContent({
         <SelectPrimitive.Popup
           data-slot="select-content"
           className={cn(
-            "relative flex min-h-0 min-w-[max(8rem,var(--anchor-width))] flex-col overflow-hidden origin-(--transform-origin)",
+            "relative flex w-max min-h-0 flex-col overflow-hidden origin-(--transform-origin)",
+            "[--select-max-width:var(--available-width,calc(100dvw_-_2rem))] min-w-[min(max(8rem,var(--anchor-width,0px)),var(--select-max-width))] max-w-(--select-max-width)",
             "[:not([data-anchor-hidden])>&]:data-open:pointer-events-auto",
             "rounded-md border border-border bg-popover font-sans text-label text-popover-foreground shadow-floating outline-hidden",
             /*
@@ -383,8 +389,8 @@ function SelectItem({
           </svg>
         </SelectPrimitive.ItemIndicator>
       </span>
-      <SelectPrimitive.ItemText data-slot="select-item-text" className="flex items-center gap-2">
-        {children}
+      <SelectPrimitive.ItemText data-slot="select-item-text" className="flex min-w-0 items-center gap-2 whitespace-nowrap">
+        {typeof children === "string" ? <span className="truncate">{children}</span> : children}
       </SelectPrimitive.ItemText>
     </SelectPrimitive.Item>
   )

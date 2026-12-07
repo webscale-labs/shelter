@@ -23,14 +23,18 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
+use std::sync::Arc;
 
 use crate::AppState;
 use crate::server::auth::SignedIn;
+use crate::server::cache;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::flake;
 use crate::server::flake::FlakeLock;
 use crate::server::flake::FlakeNix;
+use crate::server::project::Caches;
+use crate::server::project::Project;
 use crate::server::repo::conflicts;
 use crate::server::repo::conflicts::ConflictFileData;
 use crate::server::repo::diffs::Change;
@@ -185,28 +189,133 @@ pub fn project_path(path: &str) -> ApiResult<ProjectPath> {
     })
 }
 
+/// The memoization of the reads below ([`crate::server::cache::ReadCache`]): each read's result,
+/// as its wire JSON, keyed by the read's arguments at the project operation it saw.
+///
+/// A read runs through this when it can name its key cheaply, which every one below can: a
+/// tuple or scalar of its arguments, serialized as JSON. [`Memoized`] holds the project state
+/// one read saw, so the same key at another operation is another entry: an answer never crosses
+/// a push, a proposal publish, a prune, or a pack rebuild.
+///
+/// Reads answer their DTO; a failed read answers its error directly, and nothing is stored, so
+/// the next caller runs it again (an error, such as a timeout, is not deterministic). A read
+/// whose result depends on more than its arguments and the operation — none below — must not
+/// run through this.
+struct Memoized {
+    project: Arc<Project>,
+    op_seq: u64,
+    cache_id: u64,
+    caches: Arc<Caches>,
+}
+
+impl Memoized {
+    /// The state of the reads of the project at `path`, snapshot once for a request.
+    async fn of(state: &AppState, path: &ProjectPath) -> ApiResult<Self> {
+        let project = state.registry.get(path).await?;
+        project.refresh().await?;
+        let op = project.current_op();
+        Ok(Self {
+            op_seq: op.seq,
+            cache_id: project.index_generation(),
+            caches: project.caches().clone(),
+            project,
+        })
+    }
+
+    /// The answer of the read `method` with `args`: its memoized result, or `read` run once for
+    /// every caller that asks at this operation while it runs. `read` runs on the snapshot of
+    /// this request, so a later operation answers through another entry, and an error answers
+    /// directly, with nothing stored.
+    async fn read<T, A, F, E>(&self, method: &'static str, args: &A, read: F) -> ApiResult<T>
+    where
+        A: serde::Serialize,
+        T: Clone + serde::Serialize + serde::de::DeserializeOwned,
+        E: Into<ApiError>,
+        F: Future<Output = Result<T, E>>,
+    {
+        // The read's state lives on the heap, behind one pointer here: every read holds the
+        // caller's body inline, and a page asks several, so without this a test thread carries
+        // each body's frame through its own and overflows its stack.
+        let read = Box::pin(read);
+        let key = cache::ReadKey {
+            project: self.project.id.clone(),
+            method,
+            args: serde_json::to_string(args).map_err(ApiError::internal)?,
+        };
+        let op_seq = self.op_seq;
+        let cache_id = self.cache_id;
+        let mut read = Some(read);
+        let mut failed = None;
+        let answer = self
+            .caches
+            .reads
+            .once(key, op_seq, cache_id, async {
+                let read = read.take().expect("the read runs once");
+                let value = match read.await {
+                    Ok(value) => value,
+                    Err(err) => {
+                        failed = Some(err.into());
+                        return None;
+                    }
+                };
+                match serde_json::to_value(&value) {
+                    Ok(json) => Some(json),
+                    Err(err) => {
+                        failed = Some(ApiError::internal(format!(
+                            "a memoized read lost its shape: {err}"
+                        )));
+                        None
+                    }
+                }
+            })
+            .await;
+        match (answer, failed) {
+            (Some(json), _) => serde_json::from_value(json).map_err(|err| {
+                ApiError::internal(format!("a memoized read lost its shape: {err}"))
+            }),
+            (None, Some(err)) => Err(err),
+            // Another caller's fill answered this key at another operation: run the read here.
+            (None, None) => read
+                .take()
+                .expect("the read runs once")
+                .await
+                .map_err(Into::into),
+        }
+    }
+}
+
 /// The bookmarks and tags of the project at `path`.
 pub async fn refs(state: &AppState, path: &ProjectPath) -> ApiResult<ProjectRefs> {
-    let snapshot = state.registry.snapshot(path, None).await?;
-    let refs = snapshot.refs();
-    Ok(ProjectRefs {
-        op_seq: op_seq(snapshot.op_seq()),
-        bookmarks: refs.bookmarks.iter().map(RefSummary::from).collect(),
-        tags: refs.tags.iter().map(RefSummary::from).collect(),
-        default_bookmark: snapshot.project().config.default_bookmark.clone(),
-    })
+    let memoized = Memoized::of(state, path).await?;
+    memoized
+        .read("refs", &(), async {
+            let snapshot = state.registry.snapshot(path, None).await?;
+            let refs = snapshot.refs();
+            Ok::<_, ApiError>(ProjectRefs {
+                op_seq: op_seq(snapshot.op_seq()),
+                bookmarks: refs.bookmarks.iter().map(RefSummary::from).collect(),
+                tags: refs.tags.iter().map(RefSummary::from).collect(),
+                default_bookmark: snapshot.project().config.default_bookmark.clone(),
+            })
+        })
+        .await
 }
 
 /// The one commit of the revset `rev`: a bookmark, tag, commit or change ID prefix, or any
 /// revset that yields one commit.
 pub async fn resolve(state: &AppState, path: &ProjectPath, rev: &str) -> ApiResult<CommitView> {
-    let snapshot = state.registry.snapshot(path, None).await?;
-    let id = snapshot.resolve(rev).await?;
-    let info = snapshot.commit(&id).await?;
-    Ok(CommitView {
-        op_seq: op_seq(snapshot.op_seq()),
-        commit: CommitSummary::from(&info),
-    })
+    let memoized = Memoized::of(state, path).await?;
+    memoized
+        .read("resolve", &(rev,), async {
+            let snapshot = state.registry.snapshot(path, None).await?;
+            let id = snapshot.resolve(rev).await?;
+            let info = snapshot.commit(&id).await?;
+            Ok::<_, ApiError>(CommitView {
+                op_seq: op_seq(snapshot.op_seq()),
+                commit: CommitSummary::from(&info),
+            })
+        })
+        .await
 }
 
 /// `limit` commits of `revset` (default [`DEFAULT_LOG_REVSET`]) after the first `offset`.
@@ -252,17 +361,29 @@ async fn read_log(
             "limit must be at least 1",
         ));
     }
-    let snapshot = state.registry.snapshot(path, None).await?;
-    let read = snapshot.log(revset, file, offset, limit).await?;
-    let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
-    Ok(LogPage {
-        op_seq: op_seq(snapshot.op_seq()),
-        revset: revset.to_owned(),
-        offset: count(offset),
-        commits: read.page.items.iter().map(CommitSummary::from).collect(),
-        more: read.page.more,
-        count: read.count.map(count),
-    })
+    let memoized = Memoized::of(state, path).await?;
+    let file = file.map(|file| file.as_internal_file_string().to_owned());
+    memoized
+        .read("log", &(revset, &file, offset, limit), async {
+            let file = file
+                .as_deref()
+                .map(RepoPathBuf::from_internal_string)
+                .transpose()
+                .map_err(|_| ApiError::bad_request("bad_path", "invalid path"))?;
+            let file = file.as_deref();
+            let snapshot = state.registry.snapshot(path, None).await?;
+            let read = snapshot.log(revset, file, offset, limit).await?;
+            let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+            Ok::<_, ApiError>(LogPage {
+                op_seq: op_seq(snapshot.op_seq()),
+                revset: revset.to_owned(),
+                offset: count(offset),
+                commits: read.page.items.iter().map(CommitSummary::from).collect(),
+                more: read.page.more,
+                count: read.count.map(count),
+            })
+        })
+        .await
 }
 
 /// The commit with the full hex ID `commit_id`, visible or hidden.
@@ -271,13 +392,18 @@ pub async fn commit(
     path: &ProjectPath,
     commit_id: &str,
 ) -> ApiResult<CommitView> {
-    let snapshot = state.registry.snapshot(path, None).await?;
-    let id = full_commit_id(commit_id, snapshot.repo().store().commit_id_length())?;
-    let info = snapshot.commit(&id).await?;
-    Ok(CommitView {
-        op_seq: op_seq(snapshot.op_seq()),
-        commit: CommitSummary::from(&info),
-    })
+    let memoized = Memoized::of(state, path).await?;
+    memoized
+        .read("commit", &(commit_id,), async {
+            let snapshot = state.registry.snapshot(path, None).await?;
+            let id = full_commit_id(commit_id, snapshot.repo().store().commit_id_length())?;
+            let info = snapshot.commit(&id).await?;
+            Ok::<_, ApiError>(CommitView {
+                op_seq: op_seq(snapshot.op_seq()),
+                commit: CommitSummary::from(&info),
+            })
+        })
+        .await
 }
 
 /// Parses a full commit ID of `len` bytes from lower-case or upper-case hex.
@@ -454,92 +580,104 @@ pub async fn browse(
     let rev = rev
         .filter(|rev| !rev.trim().is_empty())
         .unwrap_or(DEFAULT_FILES_REV);
-    let repo_path = repo_path(file_path)?;
-    let snapshot = state.registry.snapshot(path, None).await?;
-    let id = snapshot.resolve(rev).await?;
-    let info = snapshot.commit(&id).await?;
-    let max_text = state.registry.limits().max_file_text;
-    let (entries, entries_truncated, file) =
-        match snapshot.read_path(&id, &repo_path, Some(max_text)).await? {
-            PathRead::Missing => {
-                return Err(ApiError::not_found(
-                    "path_not_found",
-                    format!(
-                        "{rev} has no path {:?}",
-                        repo_path.as_internal_file_string()
+    let file_path = repo_path(file_path)?.as_internal_file_string().to_owned();
+    let memoized = Memoized::of(state, path).await?;
+    memoized
+        .read("browse", &(rev, &file_path), async {
+            let repo_path = repo_path(&file_path)?;
+            let snapshot = state.registry.snapshot(path, None).await?;
+            let id = snapshot.resolve(rev).await?;
+            let info = snapshot.commit(&id).await?;
+            let max_text = state.registry.limits().max_file_text;
+            let (entries, entries_truncated, file) =
+                match snapshot.read_path(&id, &repo_path, Some(max_text)).await? {
+                    PathRead::Missing => {
+                        return Err(ApiError::not_found(
+                            "path_not_found",
+                            format!(
+                                "{rev} has no path {:?}",
+                                repo_path.as_internal_file_string()
+                            ),
+                        ));
+                    }
+                    PathRead::Directory { entries, truncated } => (
+                        Some(
+                            entries
+                                .into_iter()
+                                .map(|entry| TreeEntry {
+                                    name: entry.name,
+                                    kind: entry.kind.into(),
+                                    executable: entry.executable,
+                                })
+                                .collect(),
+                        ),
+                        truncated,
+                        None,
                     ),
-                ));
-            }
-            PathRead::Directory { entries, truncated } => (
-                Some(
-                    entries
-                        .into_iter()
-                        .map(|entry| TreeEntry {
-                            name: entry.name,
-                            kind: entry.kind.into(),
-                            executable: entry.executable,
-                        })
-                        .collect(),
-                ),
-                truncated,
-                None,
-            ),
-            PathRead::File(data) => (None, false, Some(file_view(data))),
-        };
-    Ok(PathView {
-        op_seq: op_seq(snapshot.op_seq()),
-        rev: rev.to_owned(),
-        commit: CommitSummary::from(&info),
-        path: repo_path.as_internal_file_string().to_owned(),
-        entries,
-        entries_truncated,
-        file,
-    })
+                    PathRead::File(data) => (None, false, Some(file_view(data))),
+                };
+            Ok::<_, ApiError>(PathView {
+                op_seq: op_seq(snapshot.op_seq()),
+                rev: rev.to_owned(),
+                commit: CommitSummary::from(&info),
+                path: repo_path.as_internal_file_string().to_owned(),
+                entries,
+                entries_truncated,
+                file,
+            })
+        })
+        .await
 }
 
 /// The README in the root directory of the project's default bookmark, if it has a text one.
 pub async fn readme(state: &AppState, path: &ProjectPath) -> ApiResult<Option<ReadmeView>> {
-    let snapshot = state.registry.snapshot(path, None).await?;
-    let id = snapshot.resolve(DEFAULT_FILES_REV).await?;
-    let PathRead::Directory { entries, .. } =
-        snapshot.read_path(&id, RepoPath::root(), None).await?
-    else {
-        return Ok(None);
-    };
-    let found = README_NAMES.iter().find_map(|name| {
-        entries.iter().find(|entry| {
-            entry.name.eq_ignore_ascii_case(name)
-                && matches!(
-                    entry.kind,
-                    files::EntryKind::File | files::EntryKind::Conflict
-                )
+    let memoized = Memoized::of(state, path).await?;
+    memoized
+        .read("readme", &(), async {
+            let snapshot = state.registry.snapshot(path, None).await?;
+            let id = snapshot.resolve(DEFAULT_FILES_REV).await?;
+            let PathRead::Directory { entries, .. } =
+                snapshot.read_path(&id, RepoPath::root(), None).await?
+            else {
+                return Ok(None);
+            };
+            let found = README_NAMES.iter().find_map(|name| {
+                entries.iter().find(|entry| {
+                    entry.name.eq_ignore_ascii_case(name)
+                        && matches!(
+                            entry.kind,
+                            files::EntryKind::File | files::EntryKind::Conflict
+                        )
+                })
+            });
+            let Some(entry) = found else {
+                return Ok(None);
+            };
+            let file_path = repo_path(&entry.name)?;
+            let max_text = state.registry.limits().max_file_text;
+            let PathRead::File(data) = snapshot.read_path(&id, &file_path, Some(max_text)).await?
+            else {
+                return Ok(None);
+            };
+            if data.too_large || data.kind_conflict {
+                return Ok(None);
+            }
+            let truncated = data.truncated;
+            let Some(text) = files::text(&data.bytes, truncated).map(str::to_owned) else {
+                return Ok(None);
+            };
+            let info = snapshot.commit(&id).await?;
+            let lower = entry.name.to_ascii_lowercase();
+            Ok::<_, ApiError>(Some(ReadmeView {
+                op_seq: op_seq(snapshot.op_seq()),
+                commit: CommitSummary::from(&info),
+                markdown: lower.ends_with(".md") || lower.ends_with(".markdown"),
+                path: entry.name.clone(),
+                text,
+                truncated,
+            }))
         })
-    });
-    let Some(entry) = found else {
-        return Ok(None);
-    };
-    let file_path = repo_path(&entry.name)?;
-    let max_text = state.registry.limits().max_file_text;
-    let PathRead::File(data) = snapshot.read_path(&id, &file_path, Some(max_text)).await? else {
-        return Ok(None);
-    };
-    if data.too_large || data.kind_conflict {
-        return Ok(None);
-    }
-    let truncated = data.truncated;
-    let Some(text) = files::text(&data.bytes, truncated).map(str::to_owned) else {
-        return Ok(None);
-    };
-    let info = snapshot.commit(&id).await?;
-    let lower = entry.name.to_ascii_lowercase();
-    Ok(Some(ReadmeView {
-        op_seq: op_seq(snapshot.op_seq()),
-        commit: CommitSummary::from(&info),
-        markdown: lower.ends_with(".md") || lower.ends_with(".markdown"),
-        path: entry.name.clone(),
-        text,
-        truncated,
-    }))
+        .await
 }
 
 /// The whole content of the file `file_path` of the revision `rev`. A conflict too large to
@@ -666,68 +804,75 @@ pub async fn file_symbols_at(
     rev: &str,
     file_path: &str,
 ) -> ApiResult<FileSymbols> {
-    let repo_path = repo_path(file_path)?;
-    let snapshot = state.registry.snapshot(path, None).await?;
-    let id = snapshot.resolve(rev).await?;
-    let data = match snapshot
-        .read_path(&id, &repo_path, Some(MAX_SYMBOLS_FILE))
-        .await?
-    {
-        PathRead::File(data) => data,
-        PathRead::Directory { .. } => {
-            return Err(ApiError::bad_request(
-                "is_directory",
-                format!("{file_path:?} is a directory"),
-            ));
-        }
-        PathRead::Missing => {
-            return Err(ApiError::not_found(
-                "path_not_found",
-                format!("{rev} has no path {file_path:?}"),
-            ));
-        }
-    };
-    let file_path = repo_path.as_internal_file_string().to_owned();
-    let language = symbols::Language::of(&file_path);
-    let text = match data.kind {
-        files::EntryKind::File => files::text(&data.bytes, data.truncated).map(str::to_owned),
-        _ => None,
-    };
-    let unavailable = match data.kind {
-        files::EntryKind::Conflict => Some(NoOutline::Conflict),
-        files::EntryKind::File => None,
-        _ => Some(NoOutline::NotFile),
-    }
-    .or_else(|| language.is_none().then_some(NoOutline::Language))
-    .or_else(|| data.truncated.then_some(NoOutline::TooLarge))
-    .or_else(|| text.is_none().then_some(NoOutline::Binary));
-    let (found, truncated) = match (unavailable, language, text) {
-        (None, Some(language), Some(text)) => {
-            let timeout = snapshot.project().limits().revset_timeout;
-            crate::server::repo::job::run(snapshot.project(), Some(timeout), move || {
-                Ok::<_, ApiError>(symbols::outline(language, &text, MAX_SYMBOLS))
+    let file_path = repo_path(file_path)?.as_internal_file_string().to_owned();
+    let memoized = Memoized::of(state, path).await?;
+    memoized
+        .read("file_symbols", &(rev, &file_path), async {
+            let repo_path = repo_path(&file_path)?;
+            let snapshot = state.registry.snapshot(path, None).await?;
+            let id = snapshot.resolve(rev).await?;
+            let data = match snapshot
+                .read_path(&id, &repo_path, Some(MAX_SYMBOLS_FILE))
+                .await?
+            {
+                PathRead::File(data) => data,
+                PathRead::Directory { .. } => {
+                    return Err(ApiError::bad_request(
+                        "is_directory",
+                        format!("{file_path:?} is a directory"),
+                    ));
+                }
+                PathRead::Missing => {
+                    return Err(ApiError::not_found(
+                        "path_not_found",
+                        format!("{rev} has no path {file_path:?}"),
+                    ));
+                }
+            };
+            let language = symbols::Language::of(&file_path);
+            let text = match data.kind {
+                files::EntryKind::File => {
+                    files::text(&data.bytes, data.truncated).map(str::to_owned)
+                }
+                _ => None,
+            };
+            let unavailable = match data.kind {
+                files::EntryKind::Conflict => Some(NoOutline::Conflict),
+                files::EntryKind::File => None,
+                _ => Some(NoOutline::NotFile),
+            }
+            .or_else(|| language.is_none().then_some(NoOutline::Language))
+            .or_else(|| data.truncated.then_some(NoOutline::TooLarge))
+            .or_else(|| text.is_none().then_some(NoOutline::Binary));
+            let (found, truncated) = match (unavailable, language, text) {
+                (None, Some(language), Some(text)) => {
+                    let timeout = snapshot.project().limits().revset_timeout;
+                    crate::server::repo::job::run(snapshot.project(), Some(timeout), move || {
+                        Ok::<_, ApiError>(symbols::outline(language, &text, MAX_SYMBOLS))
+                    })
+                    .await?
+                }
+                _ => (Vec::new(), false),
+            };
+            Ok::<_, ApiError>(FileSymbols {
+                op_seq: op_seq(snapshot.op_seq()),
+                rev: rev.to_owned(),
+                commit_id: id.hex(),
+                path: file_path.clone(),
+                language: language.map(|language| language.name().to_owned()),
+                symbols: found
+                    .into_iter()
+                    .map(|symbol| Symbol {
+                        name: symbol.name,
+                        kind: symbol.kind.into(),
+                        line: i64::try_from(symbol.line).unwrap_or(i64::MAX),
+                    })
+                    .collect(),
+                truncated,
+                unavailable,
             })
-            .await?
-        }
-        _ => (Vec::new(), false),
-    };
-    Ok(FileSymbols {
-        op_seq: op_seq(snapshot.op_seq()),
-        rev: rev.to_owned(),
-        commit_id: id.hex(),
-        path: file_path,
-        language: language.map(|language| language.name().to_owned()),
-        symbols: found
-            .into_iter()
-            .map(|symbol| Symbol {
-                name: symbol.name,
-                kind: symbol.kind.into(),
-                line: i64::try_from(symbol.line).unwrap_or(i64::MAX),
-            })
-            .collect(),
-        truncated,
-        unavailable,
-    })
+        })
+        .await
 }
 
 /// How a path changed.
@@ -828,16 +973,21 @@ pub(crate) fn diff_view(
 
 /// The changes of the one commit `rev` names, against the merge of its parents.
 pub async fn diff(state: &AppState, path: &ProjectPath, rev: &str) -> ApiResult<DiffView> {
-    let snapshot = state.registry.snapshot(path, None).await?;
-    let id = snapshot.resolve(rev).await?;
-    let info = snapshot.commit(&id).await?;
-    let diff = snapshot.commit_diff(&id).await?;
-    Ok(diff_view(
-        snapshot.op_seq(),
-        None,
-        CommitSummary::from(&info),
-        diff,
-    ))
+    let memoized = Memoized::of(state, path).await?;
+    memoized
+        .read("diff", &(rev,), async {
+            let snapshot = state.registry.snapshot(path, None).await?;
+            let id = snapshot.resolve(rev).await?;
+            let info = snapshot.commit(&id).await?;
+            let diff = snapshot.commit_diff(&id).await?;
+            Ok::<_, ApiError>(diff_view(
+                snapshot.op_seq(),
+                None,
+                CommitSummary::from(&info),
+                diff,
+            ))
+        })
+        .await
 }
 
 /// The changes from the tree of `from` to the tree of `to`.
@@ -847,18 +997,23 @@ pub async fn compare(
     from: &str,
     to: &str,
 ) -> ApiResult<DiffView> {
-    let snapshot = state.registry.snapshot(path, None).await?;
-    let from_id = snapshot.resolve(from).await?;
-    let to_id = snapshot.resolve(to).await?;
-    let from_info = snapshot.commit(&from_id).await?;
-    let to_info = snapshot.commit(&to_id).await?;
-    let diff = snapshot.compare(&from_id, &to_id).await?;
-    Ok(diff_view(
-        snapshot.op_seq(),
-        Some(CommitSummary::from(&from_info)),
-        CommitSummary::from(&to_info),
-        diff,
-    ))
+    let memoized = Memoized::of(state, path).await?;
+    memoized
+        .read("compare", &(from, to), async {
+            let snapshot = state.registry.snapshot(path, None).await?;
+            let from_id = snapshot.resolve(from).await?;
+            let to_id = snapshot.resolve(to).await?;
+            let from_info = snapshot.commit(&from_id).await?;
+            let to_info = snapshot.commit(&to_id).await?;
+            let diff = snapshot.compare(&from_id, &to_id).await?;
+            Ok::<_, ApiError>(diff_view(
+                snapshot.op_seq(),
+                Some(CommitSummary::from(&from_info)),
+                CommitSummary::from(&to_info),
+                diff,
+            ))
+        })
+        .await
 }
 
 /// What a conflicted path disagrees about, as `ConflictView`'s `fileConflict` names it (see
@@ -1031,25 +1186,30 @@ pub async fn conflicts(
     path: &ProjectPath,
     rev: &str,
 ) -> ApiResult<CommitConflicts> {
-    let snapshot = state.registry.snapshot(path, None).await?;
-    let id = snapshot.resolve(rev).await?;
-    let info = snapshot.commit(&id).await?;
-    let listed = snapshot.conflicted_paths(&id).await?;
-    let paths = listed
-        .paths
-        .into_iter()
-        .map(|summary| ConflictedPath {
-            path: summary.path,
-            kind: summary.kind.into(),
+    let memoized = Memoized::of(state, path).await?;
+    memoized
+        .read("conflicts", &(rev,), async {
+            let snapshot = state.registry.snapshot(path, None).await?;
+            let id = snapshot.resolve(rev).await?;
+            let info = snapshot.commit(&id).await?;
+            let listed = snapshot.conflicted_paths(&id).await?;
+            let paths = listed
+                .paths
+                .into_iter()
+                .map(|summary| ConflictedPath {
+                    path: summary.path,
+                    kind: summary.kind.into(),
+                })
+                .collect();
+            Ok::<_, ApiError>(CommitConflicts {
+                op_seq: op_seq(snapshot.op_seq()),
+                rev: rev.to_owned(),
+                commit: CommitSummary::from(&info),
+                paths,
+                truncated: listed.truncated,
+            })
         })
-        .collect();
-    Ok(CommitConflicts {
-        op_seq: op_seq(snapshot.op_seq()),
-        rev: rev.to_owned(),
-        commit: CommitSummary::from(&info),
-        paths,
-        truncated: listed.truncated,
-    })
+        .await
 }
 
 /// The conflict at `file_path` of the one commit `rev` names; `path_not_conflicted` when the
@@ -1060,28 +1220,34 @@ pub async fn conflict(
     rev: &str,
     file_path: &str,
 ) -> ApiResult<ConflictDetail> {
-    let repo_path = repo_path(file_path)?;
-    let snapshot = state.registry.snapshot(path, None).await?;
-    let id = snapshot.resolve(rev).await?;
-    let info = snapshot.commit(&id).await?;
-    let file = snapshot
-        .conflict_file(&id, &repo_path)
-        .await?
-        .ok_or_else(|| {
-            ApiError::not_found(
-                "path_not_conflicted",
-                format!(
-                    "{rev} has no conflict at {:?}",
-                    repo_path.as_internal_file_string()
-                ),
-            )
-        })?;
-    Ok(ConflictDetail {
-        op_seq: op_seq(snapshot.op_seq()),
-        rev: rev.to_owned(),
-        commit: CommitSummary::from(&info),
-        file: file.into(),
-    })
+    let file_path = repo_path(file_path)?.as_internal_file_string().to_owned();
+    let memoized = Memoized::of(state, path).await?;
+    memoized
+        .read("conflict", &(rev, &file_path), async {
+            let repo_path = repo_path(&file_path)?;
+            let snapshot = state.registry.snapshot(path, None).await?;
+            let id = snapshot.resolve(rev).await?;
+            let info = snapshot.commit(&id).await?;
+            let file = snapshot
+                .conflict_file(&id, &repo_path)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::not_found(
+                        "path_not_conflicted",
+                        format!(
+                            "{rev} has no conflict at {:?}",
+                            repo_path.as_internal_file_string()
+                        ),
+                    )
+                })?;
+            Ok::<_, ApiError>(ConflictDetail {
+                op_seq: op_seq(snapshot.op_seq()),
+                rev: rev.to_owned(),
+                commit: CommitSummary::from(&info),
+                file: file.into(),
+            })
+        })
+        .await
 }
 
 /// Most bytes of `flake.nix` or `flake.lock` that a flake read parses.
@@ -1150,65 +1316,71 @@ pub async fn flake(
     let rev = rev
         .filter(|rev| !rev.trim().is_empty())
         .unwrap_or(DEFAULT_FILES_REV);
-    let snapshot = state.registry.snapshot(path, None).await?;
-    let id = snapshot.resolve(rev).await?;
-    let mut problems = Vec::new();
-    let nix_file = flake_file(&snapshot, &id, "flake.nix", &mut problems).await?;
-    let lock_file = flake_file(&snapshot, &id, "flake.lock", &mut problems).await?;
-    if matches!(
-        (&nix_file, &lock_file),
-        (FlakeFile::Missing, FlakeFile::Missing)
-    ) {
-        return Ok(None);
-    }
-    if matches!(nix_file, FlakeFile::Missing) {
-        problems.push("flake.lock has no flake.nix beside it".to_owned());
-    }
-    let text = |file: FlakeFile| match file {
-        FlakeFile::Text(text) => Some(text),
-        FlakeFile::Missing | FlakeFile::Unreadable => None,
-    };
-    let (nix_text, lock_text) = (text(nix_file), text(lock_file));
-    let project = state.registry.get(path).await?;
-    let timeout = project.limits().revset_timeout;
-    let (nix, lock, found) = crate::server::repo::job::run(&project, Some(timeout), move || {
-        let mut found = Vec::new();
-        let nix = nix_text.map(|text| {
-            let (nix, problems) = flake::parse_nix(&text);
-            found.extend(
-                problems
-                    .into_iter()
-                    .map(|problem| format!("flake.nix {problem}")),
-            );
-            nix
-        });
-        let lock = lock_text.and_then(|text| match flake::parse_lock(&text) {
-            Ok((lock, problems)) => {
-                found.extend(
-                    problems
-                        .into_iter()
-                        .map(|problem| format!("flake.lock {problem}")),
-                );
-                Some(lock)
+    let memoized = Memoized::of(state, path).await?;
+    memoized
+        .read("flake", &(rev,), async {
+            let snapshot = state.registry.snapshot(path, None).await?;
+            let id = snapshot.resolve(rev).await?;
+            let mut problems = Vec::new();
+            let nix_file = flake_file(&snapshot, &id, "flake.nix", &mut problems).await?;
+            let lock_file = flake_file(&snapshot, &id, "flake.lock", &mut problems).await?;
+            if matches!(
+                (&nix_file, &lock_file),
+                (FlakeFile::Missing, FlakeFile::Missing)
+            ) {
+                return Ok(None);
             }
-            Err(err) => {
-                found.push(format!("flake.lock {err}"));
-                None
+            if matches!(nix_file, FlakeFile::Missing) {
+                problems.push("flake.lock has no flake.nix beside it".to_owned());
             }
-        });
-        Ok::<_, ApiError>((nix, lock, found))
-    })
-    .await?;
-    problems.extend(found);
-    let info = snapshot.commit(&id).await?;
-    Ok(Some(FlakeView {
-        op_seq: op_seq(snapshot.op_seq()),
-        rev: rev.to_owned(),
-        commit: CommitSummary::from(&info),
-        nix,
-        lock,
-        problems,
-    }))
+            let text = |file: FlakeFile| match file {
+                FlakeFile::Text(text) => Some(text),
+                FlakeFile::Missing | FlakeFile::Unreadable => None,
+            };
+            let (nix_text, lock_text) = (text(nix_file), text(lock_file));
+            let project = state.registry.get(path).await?;
+            let timeout = project.limits().revset_timeout;
+            let (nix, lock, found) =
+                crate::server::repo::job::run(&project, Some(timeout), move || {
+                    let mut found = Vec::new();
+                    let nix = nix_text.map(|text| {
+                        let (nix, problems) = flake::parse_nix(&text);
+                        found.extend(
+                            problems
+                                .into_iter()
+                                .map(|problem| format!("flake.nix {problem}")),
+                        );
+                        nix
+                    });
+                    let lock = lock_text.and_then(|text| match flake::parse_lock(&text) {
+                        Ok((lock, problems)) => {
+                            found.extend(
+                                problems
+                                    .into_iter()
+                                    .map(|problem| format!("flake.lock {problem}")),
+                            );
+                            Some(lock)
+                        }
+                        Err(err) => {
+                            found.push(format!("flake.lock {err}"));
+                            None
+                        }
+                    });
+                    Ok::<_, ApiError>((nix, lock, found))
+                })
+                .await?;
+            problems.extend(found);
+            let info = snapshot.commit(&id).await?;
+            Ok::<_, ApiError>(Some(FlakeView {
+                op_seq: op_seq(snapshot.op_seq()),
+                rev: rev.to_owned(),
+                commit: CommitSummary::from(&info),
+                nix,
+                lock,
+                problems,
+            }))
+        })
+        .await
 }
 
 /// The error of a read RPC: the message (internal for a server error), status, and code of an
