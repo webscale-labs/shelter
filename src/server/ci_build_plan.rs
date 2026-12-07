@@ -7,24 +7,20 @@
 //! records a download source only for fixed-output SHA-256 results with an allowlisted URL. The
 //! result never carries a builder, arguments, environment, input sources, or a derivation path
 //! outside `roots`; the network VM receives only output paths, their dependencies, and pinned
-//! source URLs.
-//!
-//! The plan is
-//! `{"roots":[output paths],"nodes":{output path:{"deps":[output paths],"present":bool,
-//! "source":{"url":...,"hash":"sha256:<hex>","unpack":bool}}}}`.
-//! `source` is absent when the output is not a SHA-256 fixed-output fetch, already present, or
-//! fetched from a URL outside [`FETCH_HOSTS`]. An empty plan means no root needs a download.
+//! source URLs. An empty plan means no root needs a download.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Hosts (with their exact port) the network VM may fetch from. Only HTTPS on port 443 is
-/// accepted, and a URL must otherwise be a plain path without credentials, query, or fragment.
+use super::nix_store;
+
+/// Hosts the network VM may fetch from, with their port; see [`fetch_url`].
 pub(super) const FETCH_HOSTS: &[&str] = &[
     "cache.nixos.org:443",
     "static.rust-lang.org:443",
@@ -36,7 +32,8 @@ pub(super) const FETCH_HOSTS: &[&str] = &[
     "release-assets.githubusercontent.com:443",
 ];
 
-const MAX_BYTES: usize = 16 << 20;
+/// The largest build graph the offline guest may report.
+pub(super) const MAX_GRAPH_BYTES: u64 = 16 << 20;
 const MAX_PLAN_BYTES: usize = 8 << 20;
 const MAX_DERIVATIONS: usize = 32_768;
 const MAX_NODES: usize = 16_384;
@@ -44,61 +41,11 @@ const MAX_EDGES: usize = 65_536;
 const MAX_ROOTS: usize = 4_096;
 const MAX_PRESENT: usize = 65_536;
 const MAX_OUTPUTS: usize = 64;
-const MAX_PATH: usize = 512;
 const MAX_URL: usize = 4_096;
 const MAX_ENV_JSON: usize = 1 << 20;
-const STORE_HASH_LEN: usize = 32;
-const STORE_NAME_MAX: usize = 211;
-
-fn nix_base32(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'0'..=b'9' | b'a'..=b'd' | b'f'..=b'n' | b'p'..=b'r' | b's' | b'v'..=b'z'
-    )
-}
-
-fn store_name(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'.' | b'_' | b'?' | b'=' | b'-'
-    )
-}
-
-fn store_path(path: &str, drv: bool) -> bool {
-    if path.len() > MAX_PATH {
-        return false;
-    }
-    let Some(rest) = path.strip_prefix("/nix/store/") else {
-        return false;
-    };
-    let rest = if drv {
-        match rest.strip_suffix(".drv") {
-            Some(rest) => rest,
-            None => return false,
-        }
-    } else {
-        rest
-    };
-    let Some((hash, name)) = rest.split_once('-') else {
-        return false;
-    };
-    hash.len() == STORE_HASH_LEN
-        && hash.bytes().all(nix_base32)
-        && !name.is_empty()
-        && name.len() <= STORE_NAME_MAX
-        && name.bytes().all(store_name)
-}
-
-fn derivation_path(path: &str) -> bool {
-    store_path(path, true)
-}
-
-fn output_path(path: &str) -> bool {
-    store_path(path, false)
-}
 
 fn output_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= MAX_OUTPUTS && name.bytes().all(store_name)
+    !name.is_empty() && name.len() <= MAX_OUTPUTS && name.bytes().all(nix_store::is_name_byte)
 }
 
 fn sha256_hex(hash: &str) -> bool {
@@ -118,12 +65,10 @@ fn allowed_host(host: &str) -> bool {
 /// other schemes, ports, credentials, queries, fragments, non-ASCII text, dot segments, and
 /// hosts outside [`FETCH_HOSTS`].
 fn fetch_url(raw: &str) -> Option<String> {
-    if raw.len() > MAX_URL || !raw.is_ascii() {
-        return None;
-    }
-    if raw
-        .bytes()
-        .any(|byte| byte.is_ascii_control() || byte == b' ')
+    if raw.len() > MAX_URL
+        || raw
+            .bytes()
+            .any(|byte| !byte.is_ascii() || byte.is_ascii_control() || byte == b' ')
     {
         return None;
     }
@@ -211,17 +156,14 @@ struct Derivation {
     outputs: BTreeMap<String, Output>,
     #[serde(default, rename = "inputDrvs")]
     input_drvs: BTreeMap<String, InputDrv>,
-    #[serde(default)]
     env: Option<Value>,
 }
 
 #[derive(Deserialize)]
 struct Output {
-    #[serde(default)]
     path: Option<String>,
-    #[serde(default)]
     hash: Option<String>,
-    #[serde(default, rename = "hashAlgo")]
+    #[serde(rename = "hashAlgo")]
     hash_algo: Option<String>,
 }
 
@@ -254,29 +196,6 @@ struct Source {
     unpack: bool,
 }
 
-struct GuestPresent {
-    paths: HashSet<String>,
-}
-
-impl GuestPresent {
-    fn parse(paths: &[String]) -> anyhow::Result<Self> {
-        ensure!(
-            paths.len() <= MAX_PRESENT,
-            "the guest listed more than {MAX_PRESENT} present paths"
-        );
-        let mut set = HashSet::with_capacity(paths.len());
-        for path in paths {
-            ensure!(output_path(path), "the guest listed an invalid store path");
-            set.insert(path.clone());
-        }
-        Ok(Self { paths: set })
-    }
-
-    fn contains(&self, path: &str) -> bool {
-        self.paths.contains(path)
-    }
-}
-
 /// Converts the offline guest's raw graph into the normalized fetch plan. An empty result means
 /// every requested root output already exists in the offline store, so no network VM is needed.
 pub(super) fn plan(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -285,8 +204,8 @@ pub(super) fn plan(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
         "the offline guest returned no build graph"
     );
     ensure!(
-        bytes.len() <= MAX_BYTES,
-        "the offline build graph exceeds {MAX_BYTES} bytes"
+        bytes.len() as u64 <= MAX_GRAPH_BYTES,
+        "the offline build graph exceeds {MAX_GRAPH_BYTES} bytes"
     );
     let guest: Guest = serde_json::from_slice(bytes).context("parse the offline build graph")?;
     ensure!(
@@ -297,12 +216,23 @@ pub(super) fn plan(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
         guest.roots.len() <= MAX_ROOTS,
         "the offline build graph has more than {MAX_ROOTS} roots"
     );
-    let present = GuestPresent::parse(&guest.present)?;
+    ensure!(
+        guest.present.len() <= MAX_PRESENT,
+        "the guest listed more than {MAX_PRESENT} present paths"
+    );
+    ensure!(
+        guest
+            .present
+            .iter()
+            .all(|path| nix_store::is_store_path(path)),
+        "the guest listed an invalid store path"
+    );
+    let present: HashSet<&str> = guest.present.iter().map(String::as_str).collect();
 
     let mut root_drvs = BTreeSet::new();
     for root in &guest.roots {
         ensure!(
-            derivation_path(root),
+            nix_store::is_drv_path(root),
             "a root is not a store derivation path"
         );
         ensure!(
@@ -342,7 +272,7 @@ pub(super) fn plan(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
                 "the selected build closure uses dynamic outputs"
             );
             ensure!(
-                derivation_path(input_path),
+                nix_store::is_drv_path(input_path),
                 "a selected derivation depends on an invalid derivation path"
             );
             ensure!(
@@ -352,9 +282,7 @@ pub(super) fn plan(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
             let provider = guest.derivations.get(input_path).with_context(|| {
                 format!("a selected derivation depends on {input_path}, which is missing")
             })?;
-            edges = edges
-                .checked_add(1 + input.outputs.len())
-                .context("selected build closure edge overflow")?;
+            edges += 1 + input.outputs.len();
             ensure!(
                 edges <= MAX_EDGES,
                 "the selected build closure has more than {MAX_EDGES} edges"
@@ -370,7 +298,7 @@ pub(super) fn plan(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
                     .as_deref()
                     .context("a required dependency output has no store path")?;
                 ensure!(
-                    output_path(path),
+                    nix_store::is_store_path(path),
                     "a dependency output is not a valid store path"
                 );
                 if let Some(owner) = output_owner.insert(path.to_owned(), input_path) {
@@ -395,7 +323,10 @@ pub(super) fn plan(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
                 .path
                 .as_deref()
                 .context("a root output has no store path")?;
-            ensure!(output_path(path), "a root output is not a valid store path");
+            ensure!(
+                nix_store::is_store_path(path),
+                "a root output is not a valid store path"
+            );
             selected.insert(path.to_owned());
             output_owner.entry(path.to_owned()).or_insert(drv_path);
             root_outputs.insert(path.to_owned());
@@ -406,7 +337,10 @@ pub(super) fn plan(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
         selected.len() <= MAX_NODES,
         "the selected build closure has more than {MAX_NODES} outputs"
     );
-    if root_outputs.iter().all(|path| present.contains(path)) {
+    if root_outputs
+        .iter()
+        .all(|path| present.contains(path.as_str()))
+    {
         return Ok(Vec::new());
     }
 
@@ -416,7 +350,7 @@ pub(super) fn plan(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
             .get(&path)
             .context("a selected output has no producing derivation")?;
         let drv = &guest.derivations[*owner];
-        let is_present = present.contains(&path);
+        let is_present = present.contains(path.as_str());
         let source = if is_present {
             None
         } else {
@@ -470,7 +404,7 @@ fn fixed_output_source(drv: &Derivation) -> Option<Source> {
     } else {
         drv.name.as_str()
     };
-    let (_, store_name) = path.strip_prefix("/nix/store/")?.split_once('-')?;
+    let (_, store_name) = nix_store::parse(path)?;
     if store_name != name {
         return None;
     }
@@ -484,15 +418,15 @@ fn fixed_output_source(drv: &Derivation) -> Option<Source> {
 /// Returns the structured attribute set of a derivation: the nested JSON of `__json` when Nix
 /// passes structured attributes, else the plain environment object. The environment is data:
 /// only the URL fields are read, and nothing is copied into the plan.
-fn env_data(env: &Value) -> Option<Value> {
+fn env_data(env: &Value) -> Option<Cow<'_, Value>> {
     let object = env.as_object()?;
     if let Some(json) = object.get("__json").and_then(Value::as_str) {
         if json.len() > MAX_ENV_JSON {
             return None;
         }
-        return serde_json::from_str(json).ok();
+        return serde_json::from_str(json).ok().map(Cow::Owned);
     }
-    Some(env.clone())
+    Some(Cow::Borrowed(env))
 }
 
 fn first_source_url(data: &Value) -> Option<String> {
@@ -529,10 +463,9 @@ fn source_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let Some((authority, path)) = rest.split_once('/') else {
+    let Some((host, path)) = rest.split_once('/') else {
         return false;
     };
-    let host = authority.strip_suffix(":443").unwrap_or(authority);
     let segments: Vec<&str> = path.split('/').collect();
     match host {
         "static.rust-lang.org" => {

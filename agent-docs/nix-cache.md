@@ -19,7 +19,7 @@ rest of the REST API (a session, a bearer token, or an API token as the HTTP Bas
 | Path | Body |
 | --- | --- |
 | `nix-cache-info` | `StoreDir: /nix/store`, `WantMassQuery: 1`, `Priority: 40` |
-| `{nar hash}.narinfo` | the signed metadata of that NAR |
+| `{path hash}.narinfo` | the signed metadata of the store path with that hash part |
 | `nar/{nar hash}.nar` | the NAR bytes, `application/x-nix-nar`, cached forever |
 
 Nix accepts any URL prefix as a substituter, so the cache lives under the project's REST path.
@@ -36,9 +36,9 @@ The guest never holds the key. A trunk CI job that passes exports its built outp
 
 - `shelter-ci-export-cache [DRV…]` (in `nix/ci-guest.nix`) dumps each output's runtime closure as
   NARs and writes a tar of `manifest.json` plus `nar/<hash>.nar`.
-- The host reads it (`ci::export_cache`), validates every entry (`nix_cache::parse_bundle`:
-  canonical store paths, Nix base32 hashes, sizes, references, re-hashing each NAR against the
-  manifest), then signs and stores each (`nix_cache::publish`).
+- The host reads it (`ci_guest::export_cache`), validates every entry (`nix_cache::parse_bundle`
+  and `nix_cache::Entry::new`: canonical store paths, Nix base32 hashes, sizes, references,
+  re-hashing each NAR against the manifest), then signs and stores each (`nix_cache::publish`).
 
 An incomplete or mismatched export is rejected whole; nothing is signed from a manifest that the
 NAR bytes do not confirm. Publication failures go to the build log.

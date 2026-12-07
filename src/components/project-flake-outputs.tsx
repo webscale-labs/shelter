@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { type FlakeEvaluation, type FlakeOutput, flakeEvaluation } from "$/ci_automation";
+import { type FlakeEvaluation, type FlakeOutput, evaluateFlake, flakeEvaluation } from "$/ci_automation";
 import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -148,7 +148,7 @@ export function FlakeOutputs({
     setFailure(null);
     const load = async () => {
       try {
-        const result = await flakeEvaluation(path, commit, evaluate);
+        const result = evaluate ? await evaluateFlake(path, commit) : await flakeEvaluation(path, commit);
         if (cancelled) return;
         if (result === null) {
           setAbsent(true);

@@ -1,4 +1,4 @@
-//! A static read of a flake (F1): the input graph of `flake.lock` and the literal parts of
+//! A static read of a flake: the input graph of `flake.lock` and the literal parts of
 //! `flake.nix`. Nothing is evaluated: an attribute of `flake.nix` whose value is computed
 //! (interpolation, `let`, `with`, a function call, a reference) is reported as `dynamic`, with
 //! its source text, and never guessed.
@@ -9,19 +9,12 @@
 //! parser and tree recurse, only up to where [`scan`] finds it nesting no deeper than
 //! [`MAX_NIX_DEPTH`].
 
-use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::collections::HashSet;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
-use rnix::ast;
-use rnix::ast::AstToken as _;
-use rnix::ast::HasEntry as _;
-use rowan::ast::AstChildren;
-use rowan::ast::AstNode as _;
-use serde_json::Map;
-use serde_json::Value;
+use rnix::ast::{self, AstToken as _, HasEntry as _};
+use rowan::ast::{AstChildren, AstNode as _};
+use serde_json::{Map, Value};
 
 /// The lock file versions Nix reads (`nix/src/libflake/lockfile.cc`). Version 5 may keep
 /// `lastModified` and `narHash` in an `info` object beside `locked`; version 7 adds `parent` (the
@@ -70,7 +63,7 @@ pub struct LockInput {
 
 /// The attributes of an `original` or `locked` flake reference.
 #[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LockRef {
     /// The `type` attribute: `github`, `git`, `path`, `tarball`, `indirect`, …
     pub kind: Option<String>,
@@ -88,7 +81,6 @@ pub struct LockRef {
     pub attrs: Vec<LockAttr>,
 }
 
-/// An attribute of a flake reference.
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockAttr {
@@ -132,8 +124,7 @@ pub fn parse_lock(text: &str) -> Result<(FlakeLock, Vec<String>), String> {
     // problem keeps its place in the order the inputs are read.
     let mut problems: Vec<Option<String>> = Vec::new();
     let mut follows = Follows::new(nodes, root);
-    // The follows inputs: their node, their index in it, their path, and their problem's place.
-    let mut followers = Vec::new();
+    let mut followers: Vec<Follower> = Vec::new();
     let mut result = Vec::new();
     let mut seen = HashSet::from([root]);
     let mut queue = VecDeque::from([root]);
@@ -163,7 +154,12 @@ pub fn parse_lock(text: &str) -> Result<(FlakeLock, Vec<String>), String> {
                 Value::Array(_) => match follows_path(value) {
                     Some(path) => {
                         let id = follows.path(&path);
-                        followers.push((result.len(), inputs.len(), id, problems.len()));
+                        followers.push(Follower {
+                            node: result.len(),
+                            input: inputs.len(),
+                            path: id,
+                            problem: problems.len(),
+                        });
                         problems.push(None);
                         input.follows = Some(path);
                     }
@@ -195,7 +191,13 @@ pub fn parse_lock(text: &str) -> Result<(FlakeLock, Vec<String>), String> {
     follows.resolve();
     let mut steps = FOLLOWS_CHECK_STEPS;
     let mut unchecked = false;
-    for (node, at, id, place) in followers {
+    for Follower {
+        node,
+        input: at,
+        path: id,
+        problem: place,
+    } in followers
+    {
         let (found, checked) = follows.find(id, &mut steps);
         unchecked |= !checked;
         let node = &mut result[node];
@@ -234,6 +236,15 @@ pub fn parse_lock(text: &str) -> Result<(FlakeLock, Vec<String>), String> {
     ))
 }
 
+/// A `follows` input, resolved once every follows path is: its node and its index there in the
+/// result, its path, and the place of its problem.
+struct Follower {
+    node: usize,
+    input: usize,
+    path: usize,
+    problem: usize,
+}
+
 fn node_inputs(node: &Map<String, Value>) -> impl Iterator<Item = (&String, &Value)> {
     node.get("inputs")
         .and_then(Value::as_object)
@@ -241,7 +252,6 @@ fn node_inputs(node: &Map<String, Value>) -> impl Iterator<Item = (&String, &Val
         .flatten()
 }
 
-/// A list of input names.
 fn follows_path(value: &Value) -> Option<Vec<String>> {
     value
         .as_array()?
@@ -317,7 +327,6 @@ impl<'a> Follows<'a> {
         }
     }
 
-    /// The id of `path`.
     fn path(&mut self, path: &[String]) -> usize {
         if let Some(&id) = self.ids.get(path) {
             return id;
@@ -331,7 +340,6 @@ impl<'a> Follows<'a> {
         id
     }
 
-    /// The input `name` of the node `at`.
     fn step(&self, at: &str, name: &str) -> Step<'a> {
         let nodes: &'a Map<String, Value> = self.nodes;
         let input = nodes
@@ -526,17 +534,7 @@ fn lock_ref(value: Option<&Value>, info: Option<&Value>) -> Option<LockRef> {
     {
         merged.extend(object.iter().map(|(name, value)| (name.as_str(), value)));
     }
-    let mut result = LockRef {
-        kind: None,
-        owner: None,
-        repo: None,
-        url: None,
-        rev: None,
-        ref_name: None,
-        nar_hash: None,
-        last_modified: None,
-        attrs: Vec::new(),
-    };
+    let mut result = LockRef::default();
     for (name, value) in merged {
         let slot = match name {
             "type" => &mut result.kind,
@@ -573,9 +571,8 @@ fn lock_attr(name: &str, value: &Value) -> LockAttr {
     }
 }
 
-/// The literal parts of `flake.nix`.
 #[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FlakeNix {
     /// What the file is when it is not an attribute set, like "a `let … in` expression": its
     /// attributes are computed, and none are read.
@@ -594,7 +591,7 @@ pub struct FlakeNix {
 /// of strings has its value; anything else (computed, or another kind of literal) has its source
 /// text in `dynamic`.
 #[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NixValue {
     pub string: Option<String>,
     pub boolean: Option<bool>,
@@ -611,9 +608,8 @@ pub struct NixAttr {
     pub value: NixValue,
 }
 
-/// An input of `flake.nix`.
 #[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NixInput {
     pub name: String,
     pub url: Option<NixValue>,
@@ -635,9 +631,8 @@ pub struct NixFollows {
     pub follows: NixValue,
 }
 
-/// The `outputs` function's arguments.
 #[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NixOutputs {
     /// The names of its `{ self, nixpkgs, … }` pattern.
     pub args: Vec<String>,
@@ -656,6 +651,17 @@ enum Bound {
     Inherit(Rc<str>),
     /// `{ }`, which defines its attribute and nothing below it.
     EmptySet,
+}
+
+impl Bound {
+    /// The source text of the binding, which a value that is not read literally shows.
+    fn source(&self) -> String {
+        match self {
+            Self::Expr(expr) => expr.syntax().text().to_string(),
+            Self::Inherit(source) => source.to_string(),
+            Self::EmptySet => "{ }".to_owned(),
+        }
+    }
 }
 
 /// How deep `flake.nix` may nest, as [`scan`] counts it: every bracket, string, attribute path,
@@ -800,7 +806,6 @@ impl Names {
     }
 }
 
-/// Reads the bindings of `flake.nix`'s top-level attribute set into a [`FlakeNix`].
 struct Reader {
     nix: FlakeNix,
     problems: Vec<String>,
@@ -818,14 +823,7 @@ struct Reader {
 impl Reader {
     fn new(len: usize) -> Self {
         Self {
-            nix: FlakeNix {
-                not_attrset: None,
-                description: None,
-                inputs: Vec::new(),
-                nix_config: Vec::new(),
-                outputs: None,
-                attrs: Vec::new(),
-            },
+            nix: FlakeNix::default(),
             problems: Vec::new(),
             names: Names::new(),
             inputs: HashMap::new(),
@@ -985,7 +983,6 @@ impl Reader {
     }
 }
 
-/// Records the binding of `path` in `nix`.
 fn interpret(
     nix: &mut FlakeNix,
     inputs: &mut HashMap<String, usize>,
@@ -1002,12 +999,7 @@ fn interpret(
             let at = *inputs.entry((*name).to_owned()).or_insert_with(|| {
                 nix.inputs.push(NixInput {
                     name: (*name).to_owned(),
-                    url: None,
-                    follows: None,
-                    flake: None,
-                    inputs: Vec::new(),
-                    attrs: Vec::new(),
-                    value: None,
+                    ..NixInput::default()
                 });
                 nix.inputs.len() - 1
             });
@@ -1076,24 +1068,13 @@ fn unparen(mut expr: ast::Expr) -> ast::Expr {
 }
 
 fn value(bound: &Bound) -> NixValue {
-    let mut result = NixValue {
-        string: None,
-        boolean: None,
-        integer: None,
-        strings: None,
-        dynamic: None,
+    let Bound::Expr(expr) = bound else {
+        return NixValue {
+            dynamic: Some(bound.source()),
+            ..NixValue::default()
+        };
     };
-    let expr = match bound {
-        Bound::Expr(expr) => expr,
-        Bound::Inherit(source) => {
-            result.dynamic = Some(source.to_string());
-            return result;
-        }
-        Bound::EmptySet => {
-            result.dynamic = Some("{ }".to_owned());
-            return result;
-        }
-    };
+    let mut result = NixValue::default();
     match expr {
         ast::Expr::Str(text) => result.string = literal_string(text),
         ast::Expr::Literal(literal) => match literal.kind() {
@@ -1129,33 +1110,19 @@ fn value(bound: &Bound) -> NixValue {
         && result.integer.is_none()
         && result.strings.is_none()
     {
-        result.dynamic = Some(expr.syntax().text().to_string());
+        result.dynamic = Some(bound.source());
     }
     result
 }
 
 fn outputs(bound: &Bound) -> NixOutputs {
-    let mut result = NixOutputs {
-        args: Vec::new(),
-        ellipsis: false,
-        binding: None,
-        dynamic: None,
+    let Bound::Expr(ast::Expr::Lambda(lambda)) = bound else {
+        return NixOutputs {
+            dynamic: Some(bound.source()),
+            ..NixOutputs::default()
+        };
     };
-    let lambda = match bound {
-        Bound::Expr(ast::Expr::Lambda(lambda)) => lambda,
-        Bound::Expr(expr) => {
-            result.dynamic = Some(expr.syntax().text().to_string());
-            return result;
-        }
-        Bound::Inherit(source) => {
-            result.dynamic = Some(source.to_string());
-            return result;
-        }
-        Bound::EmptySet => {
-            result.dynamic = Some("{ }".to_owned());
-            return result;
-        }
-    };
+    let mut result = NixOutputs::default();
     match lambda.param() {
         Some(ast::Param::Pattern(pattern)) => {
             result.args = pattern
@@ -1172,7 +1139,7 @@ fn outputs(bound: &Bound) -> NixOutputs {
         Some(ast::Param::IdentParam(param)) => {
             result.binding = param.ident().map(|ident| ident_name(&ident));
         }
-        None => result.dynamic = Some(lambda.syntax().text().to_string()),
+        None => result.dynamic = Some(bound.source()),
     }
     result
 }
@@ -1241,7 +1208,6 @@ mod scan {
         At { offset: usize, problem: String },
     }
 
-    /// Scans `text` to its end, or to where it stops.
     pub(super) fn scan(text: &str) -> Result<(), Stop> {
         let mut scanner = Scanner {
             text,
@@ -1311,7 +1277,6 @@ mod scan {
         }
     }
 
-    /// The token that ends an expression.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Close {
         /// The end of the text: the file's expression.
@@ -1427,6 +1392,15 @@ mod scan {
             first: bool,
         },
         Formals(Formal),
+    }
+
+    impl Frame {
+        fn binds(brace: bool) -> Self {
+            Self::Binds {
+                brace,
+                assign: false,
+            }
+        }
     }
 
     struct Level {
@@ -1638,10 +1612,7 @@ mod scan {
                         if kind != K::TOKEN_ASSIGN {
                             return Err(self.unexpected(&token));
                         }
-                        self.set(Frame::Binds {
-                            brace,
-                            assign: false,
-                        });
+                        self.set(Frame::binds(brace));
                         return self.push(Frame::Expr(Close::Semi, Expr::Start), at);
                     }
                     Frame::Attrpath { expect: true } => {
@@ -1733,21 +1704,9 @@ mod scan {
                         if self.tokens.peek(0) == Some(K::TOKEN_L_BRACE) {
                             self.tokens.next();
                             self.set_expr(Expr::Done);
-                            return self.push(
-                                Frame::Binds {
-                                    brace: true,
-                                    assign: false,
-                                },
-                                at,
-                            );
+                            return self.push(Frame::binds(true), at);
                         }
-                        self.push(
-                            Frame::Binds {
-                                brace: false,
-                                assign: false,
-                            },
-                            at,
-                        )
+                        self.push(Frame::binds(false), at)
                     }
                     K::TOKEN_WITH | K::TOKEN_ASSERT => {
                         self.chain(at)?;
@@ -1838,7 +1797,6 @@ mod scan {
             Ok(())
         }
 
-        /// A simple operand of an expression.
         fn simple(&mut self, token: Token<'a>) -> Result<(), Stop> {
             self.check_simple(&token)?;
             self.chain(token.offset)?;
@@ -1874,31 +1832,18 @@ mod scan {
                 K::TOKEN_STRING_START => self.push(Frame::Str, at),
                 K::TOKEN_L_PAREN => self.push(Frame::Expr(Close::Paren, Expr::Start), at),
                 K::TOKEN_L_BRACK => self.push(Frame::List(Item::Start), at),
-                K::TOKEN_L_BRACE => self.push(
-                    Frame::Binds {
-                        brace: true,
-                        assign: false,
-                    },
-                    at,
-                ),
+                K::TOKEN_L_BRACE => self.push(Frame::binds(true), at),
                 K::TOKEN_REC => {
                     if self.tokens.peek(0) != Some(K::TOKEN_L_BRACE) {
                         return Err(self.unexpected_next());
                     }
                     self.tokens.next();
-                    self.push(
-                        Frame::Binds {
-                            brace: true,
-                            assign: false,
-                        },
-                        at,
-                    )
+                    self.push(Frame::binds(true), at)
                 }
                 _ => Ok(()),
             }
         }
 
-        /// `?` or a binary operator after an operand.
         fn infix(&mut self, token: Token<'a>) -> Result<(), Stop> {
             let at = token.offset;
             if token.kind == K::TOKEN_QUESTION {
@@ -2154,7 +2099,6 @@ mod tests {
         );
         assert_eq!(hm.inputs[0].target.as_deref(), Some("nixpkgs"));
 
-        // github
         let utils = node("flake-utils").locked.as_ref().unwrap();
         assert_eq!(utils.kind.as_deref(), Some("github"));
         assert_eq!(
@@ -2171,7 +2115,6 @@ mod tests {
         let original = node("nixpkgs").original.as_ref().unwrap();
         assert_eq!(original.ref_name.as_deref(), Some("nixos-unstable"));
         assert!(original.rev.is_none() && original.last_modified.is_none());
-        // git, with an attribute kept generically
         let git = hm.locked.as_ref().unwrap();
         assert_eq!(git.kind.as_deref(), Some("git"));
         assert_eq!(git.url.as_deref(), Some("https://example.com/hm.git"));
@@ -2183,7 +2126,6 @@ mod tests {
                 value: "42".into()
             }]
         );
-        // path, flake = false, with a parent
         let local = node("local");
         assert!(!local.flake);
         assert_eq!(local.parent.as_deref(), Some(&[][..]));
@@ -2196,7 +2138,6 @@ mod tests {
                 value: "./vendor/local".into()
             }]
         );
-        // tarball, flake = false
         let src = node("src");
         assert!(!src.flake && src.parent.is_none());
         let tarball = src.locked.as_ref().unwrap();

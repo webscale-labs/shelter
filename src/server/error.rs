@@ -144,6 +144,8 @@ const TREAT_CODES: &[(&str, ErrorCode)] = &[
     ("bookmark_in_use", ErrorCode::new("bookmark-in-use")),
     ("bookmark_not_found", ErrorCode::new("bookmark-not-found")),
     ("change_not_found", ErrorCode::new("change-not-found")),
+    ("ci_busy", ErrorCode::new("ci-busy")),
+    ("ci_disabled", ErrorCode::new("ci-disabled")),
     ("comment_limit", ErrorCode::new("comment-limit")),
     ("comment_not_found", ErrorCode::new("comment-not-found")),
     ("conflict_too_large", ErrorCode::new("conflict-too-large")),

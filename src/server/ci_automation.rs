@@ -1,20 +1,36 @@
 //! Durable jobs for exact published refs and on-demand Flake page evaluation.
 
-use anyhow::{Context as _, ensure};
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
-use sha2::Digest as _;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+use std::sync::Arc;
 use std::time::Duration;
-use treat::IntoError as _;
+
+use anyhow::{Context as _, ensure};
+use jj_lib::backend::CommitId;
+use jj_lib::repo_path::RepoPathBuf;
+use sea_orm::sea_query::StringLen;
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use treat::extract::Extract;
 
+use super::ci::guest::{self, PreparedGuest};
 use super::ci::{self, CheckStatus, Runner, sql};
 use crate::AppState;
 use crate::server::auth::SignedIn;
-use crate::server::error::ApiError;
+use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_cache;
+use crate::server::nix_store;
 use crate::server::reads::project_path;
-use crate::server::storage::{ProjectPath, now_millis};
+use crate::server::repo::files::{EntryKind, PathRead};
+use crate::server::storage::{BuildArtifact, ProjectPath, now_millis};
 use crate::server::typeid::{ProjectId, ProposalId};
+
+/// The flake output kind CI builds, for [`BUILD_SYSTEM`] only.
+const PACKAGES: &str = "packages";
+const BUILD_SYSTEM: &str = "x86_64-linux";
+const MAX_OUTPUTS: usize = 1024;
+const MAX_DESCRIPTION_BYTES: usize = 4096;
+/// Page visits cannot occupy an unlimited fraction of the queue. Push jobs are not dropped.
+const MAX_QUEUED_EVALUATIONS: i64 = 32;
 
 pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     db.execute_raw(sql(
@@ -143,6 +159,11 @@ pub struct FlakeChange {
     pub change: Change,
 }
 
+/// Whether CI builds the output `kind` of `system`.
+fn is_built(kind: &str, system: Option<&str>) -> bool {
+    kind == PACKAGES && system == Some(BUILD_SYSTEM)
+}
+
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Manifest {
     description: Option<String>,
@@ -159,6 +180,18 @@ pub struct FlakeEvaluation {
     pub log: Option<String>,
 }
 
+impl FlakeEvaluation {
+    fn empty(status: EvaluationStatus, log: Option<String>) -> Self {
+        Self {
+            status,
+            log,
+            description: None,
+            outputs: Vec::new(),
+            changes: None,
+        }
+    }
+}
+
 #[derive(FromQueryResult)]
 struct StoredEvaluation {
     status: CheckStatus,
@@ -167,63 +200,66 @@ struct StoredEvaluation {
     log: Option<String>,
 }
 
-// An offline-only evaluation failure must not keep the new fetch-enabled evaluator from
-// seeing this exact revision. Successful manifests and the history of push jobs remain valid.
+/// The key embeds the evaluator version: bump `fetch-v1` to retry evaluations that failed under
+/// an older evaluator. Successful manifests and the history of push jobs remain valid.
 fn evaluation_key(commit: &str) -> String {
     format!("fetch-v1:{commit}")
 }
 
-async fn recorded(
-    db: &DatabaseConnection,
-    project: &str,
-    commit: &str,
-) -> Result<Option<StoredEvaluation>, DbErr> {
-    StoredEvaluation::find_by_statement(sql(
-        "SELECT status, manifest, changes, log FROM sandbox_jobs
-         WHERE project_id = ? AND commit_id = ?
-         AND (kind = 'trunk' OR (kind = 'eval' AND (job_key = ? OR status = 'passed')))
-         ORDER BY kind DESC, id DESC LIMIT 1",
-        [project.into(), commit.into(), evaluation_key(commit).into()],
-    ))
-    .one(db)
-    .await
+/// The exact revision a Flake page shows.
+struct Revision {
+    path: ProjectPath,
+    project_id: String,
+    commit: String,
+    id: CommitId,
 }
 
-/// Report the exact revision's evaluation. First visits queue an evaluation, never a build.
-#[treat::rpc(browser)]
-pub async fn flake_evaluation(
-    state: &AppState,
-    _viewer: Extract<SignedIn>,
-    path: String,
-    commit: String,
-    evaluate: bool,
-) -> treat::Result<Option<FlakeEvaluation>> {
-    let empty = |status, log| {
-        Some(FlakeEvaluation {
-            status,
-            log,
-            description: None,
-            outputs: Vec::new(),
-            changes: None,
-        })
-    };
-    let path = project_path(&path).map_err(ApiError::into_error)?;
-    let project = state
-        .registry
-        .get(&path)
-        .await
-        .map_err(ApiError::into_error)?;
-    let project_id = crate::server::proposals::rows::project_id(&project).to_string();
-    let parse_error = || treat::Error::public("Invalid flake evaluation commit");
-    if commit.len() != 2 * project.id_len() || commit.bytes().any(|c| c.is_ascii_uppercase()) {
-        return Err(parse_error());
-    }
-    let id = jj_lib::backend::CommitId::try_from_hex(&commit).ok_or_else(parse_error)?;
-    if let Some(row) = recorded(&state.db, &project_id, &commit).await? {
-        if state.ci.is_none() && matches!(row.status, CheckStatus::Queued | CheckStatus::Running) {
-            return Ok(empty(EvaluationStatus::Disabled, None));
+impl Revision {
+    async fn resolve(state: &AppState, path: &str, commit: String) -> ApiResult<Self> {
+        let path = project_path(path)?;
+        let project = state.registry.get(&path).await?;
+        let project_id = crate::server::proposals::rows::project_id(&project).to_string();
+        let invalid = || ApiError::bad_request("bad_commit_id", "Invalid flake evaluation commit");
+        if commit.len() != 2 * project.id_len() || commit.bytes().any(|c| c.is_ascii_uppercase()) {
+            return Err(invalid());
         }
-        let invalid = |_| treat::Error::public("Could not read the saved flake evaluation");
+        let id = CommitId::try_from_hex(&commit).ok_or_else(invalid)?;
+        Ok(Self {
+            path,
+            project_id,
+            commit,
+            id,
+        })
+    }
+
+    async fn recorded(&self, state: &AppState) -> ApiResult<Option<FlakeEvaluation>> {
+        let Some(row) = StoredEvaluation::find_by_statement(sql(
+            "SELECT status, manifest, changes, log FROM sandbox_jobs
+             WHERE project_id = ? AND commit_id = ?
+             AND (kind = 'trunk' OR (kind = 'eval' AND (job_key = ? OR status = 'passed')))
+             ORDER BY kind DESC, id DESC LIMIT 1",
+            [
+                self.project_id.as_str().into(),
+                self.commit.as_str().into(),
+                evaluation_key(&self.commit).into(),
+            ],
+        ))
+        .one(&state.db)
+        .await?
+        else {
+            return Ok(None);
+        };
+        if state.ci.is_none() && matches!(row.status, CheckStatus::Queued | CheckStatus::Running) {
+            return Ok(Some(FlakeEvaluation::empty(
+                EvaluationStatus::Disabled,
+                None,
+            )));
+        }
+        let invalid = |error| {
+            ApiError::internal(format!(
+                "could not read the saved flake evaluation: {error}"
+            ))
+        };
         let manifest: Manifest = row
             .manifest
             .as_deref()
@@ -237,67 +273,100 @@ pub async fn flake_evaluation(
             .map(serde_json::from_str)
             .transpose()
             .map_err(invalid)?;
-        return Ok(Some(FlakeEvaluation {
+        Ok(Some(FlakeEvaluation {
             status: row.status.into(),
             description: manifest.description,
             outputs: manifest.outputs,
             changes,
             log: row.log,
-        }));
+        }))
     }
-    if !evaluate {
-        return Ok(None);
+}
+
+/// The exact revision's recorded evaluation, if there is one.
+#[treat::rpc(browser)]
+pub async fn flake_evaluation(
+    state: &AppState,
+    _viewer: Extract<SignedIn>,
+    path: String,
+    commit: String,
+) -> ApiResult<Option<FlakeEvaluation>> {
+    Revision::resolve(state, &path, commit)
+        .await?
+        .recorded(state)
+        .await
+}
+
+/// The exact revision's evaluation, queued on the first visit. It never queues a build.
+#[treat::rpc(browser)]
+pub async fn evaluate_flake(
+    state: &AppState,
+    _viewer: Extract<SignedIn>,
+    path: String,
+    commit: String,
+) -> ApiResult<FlakeEvaluation> {
+    let revision = Revision::resolve(state, &path, commit).await?;
+    if let Some(evaluation) = revision.recorded(state).await? {
+        return Ok(evaluation);
     }
     if state.ci.is_none() {
-        return Ok(empty(EvaluationStatus::Disabled, None));
+        return Ok(FlakeEvaluation::empty(EvaluationStatus::Disabled, None));
     }
-    let snapshot = state
-        .registry
-        .snapshot(&path)
-        .await
-        .map_err(ApiError::into_error)?;
-    let flake = jj_lib::repo_path::RepoPathBuf::from_internal_string("flake.nix")
-        .expect("valid flake path");
-    use crate::server::repo::files::{EntryKind, PathRead};
-    if !matches!(snapshot.read_path(&id, &flake, Some(1)).await.map_err(ApiError::into_error)?, PathRead::File(file) if file.kind == EntryKind::File)
-    {
-        return Ok(empty(
+    let snapshot = state.registry.snapshot(&revision.path).await?;
+    let flake = RepoPathBuf::from_internal_string("flake.nix").expect("valid flake path");
+    if !matches!(
+        snapshot.read_path(&revision.id, &flake, Some(1)).await?,
+        PathRead::File(file) if file.kind == EntryKind::File
+    ) {
+        return Ok(FlakeEvaluation::empty(
             EvaluationStatus::Error,
             Some("This revision has no regular flake.nix.".into()),
         ));
     }
-    // Page visits cannot occupy an unlimited fraction of the queue. Push jobs are not dropped.
     let inserted = state
         .db
         .execute_raw(sql(
             "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id)
-         SELECT ?1, 'eval', ?3, ?2
-         WHERE NOT EXISTS (
-             SELECT 1 FROM sandbox_jobs WHERE project_id = ?1 AND commit_id = ?2
-             AND (kind = 'trunk' OR (kind = 'eval' AND (job_key = ?3 OR status = 'passed')))
-         )
-         AND (SELECT count(*) FROM sandbox_jobs WHERE kind = 'eval' AND status = 'queued') < 32
-         ON CONFLICT (project_id, kind, job_key) DO NOTHING",
+             SELECT ?1, 'eval', ?3, ?2
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM sandbox_jobs WHERE project_id = ?1 AND commit_id = ?2
+                 AND (kind = 'trunk' OR (kind = 'eval' AND (job_key = ?3 OR status = 'passed')))
+             )
+             AND (SELECT count(*) FROM sandbox_jobs WHERE kind = 'eval' AND status = 'queued') < ?4
+             ON CONFLICT (project_id, kind, job_key) DO NOTHING",
             [
-                project_id.as_str().into(),
-                commit.as_str().into(),
-                evaluation_key(&commit).into(),
+                revision.project_id.as_str().into(),
+                revision.commit.as_str().into(),
+                evaluation_key(&revision.commit).into(),
+                MAX_QUEUED_EVALUATIONS.into(),
             ],
         ))
         .await?;
-    if inserted.rows_affected() == 0 && recorded(&state.db, &project_id, &commit).await?.is_none() {
-        return Ok(empty(
+    if inserted.rows_affected() == 0 && revision.recorded(state).await?.is_none() {
+        return Ok(FlakeEvaluation::empty(
             EvaluationStatus::Error,
             Some("The evaluation queue is full. Reload this page to try again.".into()),
         ));
     }
-    Ok(empty(EvaluationStatus::Queued, None))
+    Ok(FlakeEvaluation::empty(EvaluationStatus::Queued, None))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, sea_orm::EnumIter, sea_orm::DeriveActiveEnum)]
+#[sea_orm(
+    rs_type = "String",
+    db_type = "String(StringLen::None)",
+    rename_all = "snake_case"
+)]
+enum JobKind {
+    Trunk,
+    Proposal,
+    Eval,
 }
 
 #[derive(FromQueryResult)]
 struct Job {
     id: i64,
-    kind: String,
+    kind: JobKind,
     path: String,
     commit_id: String,
     before_commit: Option<String>,
@@ -322,7 +391,7 @@ pub(crate) fn spawn(state: &AppState) {
     });
 }
 
-async fn run_next(state: &AppState, runner: &std::sync::Arc<Runner>) -> Result<bool, DbErr> {
+async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr> {
     let Some(job) = Job::find_by_statement(sql(
         "SELECT s.id, s.kind, p.path, s.commit_id, s.before_commit, s.proposal_id, s.proposal_number
          FROM sandbox_jobs s JOIN projects p ON p.id = s.project_id WHERE s.id = coalesce(
@@ -345,15 +414,11 @@ async fn run_next(state: &AppState, runner: &std::sync::Arc<Runner>) -> Result<b
         return Ok(true);
     }
     let mut result = execute(state, runner, &job).await.unwrap_or_else(|error| {
-        tracing::warn!(job = job.id, path = %job.path, commit = %job.commit_id, error = %format!("{error:#}"), "sandbox job failed");
-        Outcome::without_manifest(CheckStatus::Error, error.to_string())
+        tracing::warn!(job = job.id, path = %job.path, commit = %job.commit_id, error = format_args!("{error:#}"), "sandbox job failed");
+        Outcome::without_manifest(CheckStatus::Error, format!("{error:#}"))
     });
-    const TRUNCATED: &str = "[Earlier output truncated]\n";
     if result.log.len() > ci::MAX_LOG_BYTES {
-        let cut = result
-            .log
-            .ceil_char_boundary(result.log.len() - ci::MAX_LOG_BYTES + TRUNCATED.len());
-        result.log.replace_range(..cut, TRUNCATED);
+        ci::prefix_tail(&mut result.log, ci::TRUNCATED);
     }
     state
         .db
@@ -389,11 +454,7 @@ impl Outcome {
     }
 }
 
-async fn execute(
-    state: &AppState,
-    runner: &std::sync::Arc<Runner>,
-    job: &Job,
-) -> anyhow::Result<Outcome> {
+async fn execute(state: &AppState, runner: &Arc<Runner>, job: &Job) -> anyhow::Result<Outcome> {
     let path = ProjectPath::parse(&job.path).context("Invalid sandbox project path")?;
     if let Some(proposal) = &job.proposal_id {
         let number = job
@@ -423,27 +484,24 @@ async fn execute(
     run_flake(state, runner, &path, job).await
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 async fn run_flake(
     state: &AppState,
     runner: &Runner,
     path: &ProjectPath,
     job: &Job,
 ) -> anyhow::Result<Outcome> {
-    let trunk = job.kind == "trunk";
-    let mut log = String::new();
-    let before = if let Some(commit) = job.before_commit.as_deref() {
-        match evaluate_baseline(state, runner, path, commit).await {
-            Ok(manifest) => Some(manifest),
-            Err(error) => {
-                log = format!(
+    let trunk = job.kind == JobKind::Trunk;
+    let (before, mut log) = match job.before_commit.as_deref() {
+        Some(commit) => match evaluate_baseline(state, runner, path, commit).await {
+            Ok(manifest) => (Some(manifest), String::new()),
+            Err(error) => (
+                None,
+                format!(
                     "Could not evaluate the previous revision. Building all local packages.\n{error:#}\n"
-                );
-                None
-            }
-        }
-    } else {
-        None
+                ),
+            ),
+        },
+        None => (None, String::new()),
     };
     let empty = Manifest::default();
     let baseline = if trunk && job.before_commit.is_none() {
@@ -463,9 +521,9 @@ async fn run_flake(
             log: "No flake.nix at this revision; no packages or checks to run.".into(),
         });
     }
-    let vm = ci::start_guest(runner, &source).await?;
+    let vm = guest::start(runner, &source).await?;
     let result = async {
-        let manifest = match evaluate(&vm.vm).await {
+        let manifest = match evaluate(&vm).await {
             Ok((manifest, diagnostic)) => {
                 log.push_str(&diagnostic);
                 manifest
@@ -474,7 +532,7 @@ async fn run_flake(
                 log.push_str(&error);
                 // Checks still run if manifest evaluation fails for one output. Never guess a diff.
                 if trunk && status != CheckStatus::TimedOut {
-                    let (_, checks, _) = ci::check_guest(runner, &vm, &[], None).await;
+                    let (_, checks, _) = guest::check(runner, &vm, &[], None).await;
                     log.push_str("\n\nChecks:\n");
                     log.push_str(&checks);
                 }
@@ -484,22 +542,25 @@ async fn run_flake(
         let changes = baseline.map(|old| compare(old, &manifest));
         let status = if trunk {
             let packages = packages_to_build(&manifest, changes.as_deref());
-            log.push_str(&format!(
-                "Building {} changed local derivation(s) and running flake checks.\n",
+            let _ = writeln!(
+                log,
+                "Building {} changed local derivation(s) and running flake checks.",
                 packages.len()
-            ));
-            let (status, checks, _) = ci::check_guest(runner, &vm, &packages, None).await;
+            );
+            let (status, checks, _) = guest::check(runner, &vm, &packages, None).await;
             log.push_str(&checks);
             // A trunk build records the outputs it published for the exact commit, so a release
             // of this commit can pin them as package downloads.
             if status == CheckStatus::Passed && !packages.is_empty() {
-                let (cache_log, published) = publish_cache(state, &vm.vm, path, &packages).await;
+                let (cache_log, published) = publish_cache(state, &vm, path, &packages).await;
                 log.push_str(&cache_log);
-                match record_published(state, path, &job.commit_id, &manifest, &published).await {
-                    Ok(()) => {}
-                    Err(error) => log.push_str(&format!(
+                if let Err(error) =
+                    record_published(state, path, &job.commit_id, &manifest, &published).await
+                {
+                    let _ = write!(
+                        log,
                         "\nNix binary cache: could not record the build's outputs: {error:#}"
-                    )),
+                    );
                 }
             }
             status
@@ -521,7 +582,6 @@ async fn run_flake(
 }
 
 /// A store path a trunk build published: enough to pin it as a release download.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 struct Published {
     store_path: String,
     nar_hash: String,
@@ -534,37 +594,27 @@ struct Published {
 /// the project's Nix binary cache. Every entry is re-validated on the host (hash, size,
 /// references), then signed; a failure is reported in the build log, never silently. Returns the
 /// log and the entries that were published.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 async fn publish_cache(
     state: &AppState,
-    guest: &playpen::Sandbox,
+    guest: &PreparedGuest,
     path: &ProjectPath,
     packages: &[&str],
 ) -> (String, Vec<Published>) {
-    use std::fmt::Write as _;
     let mut log = String::new();
-    let bundle = match ci::export_cache(
-        guest,
-        packages,
-        nix_cache::MAX_BUNDLE_BYTES,
-        Duration::from_secs(180),
-    )
-    .await
-    {
+    let bundle = match guest::export_cache(guest, packages).await {
         Ok(bytes) => bytes,
         Err(error) => {
             let _ = writeln!(log, "\nNix binary cache: export failed: {error:#}");
             return (log, Vec::new());
         }
     };
-    let bundle = match nix_cache::parse_bundle(&bundle) {
-        Ok(bundle) => bundle,
+    let entries = match nix_cache::parse_bundle(&bundle) {
+        Ok(entries) => entries,
         Err(error) => {
             let _ = writeln!(log, "\nNix binary cache: export rejected: {error:#}");
             return (log, Vec::new());
         }
     };
-    let count = bundle.entries.len();
     let project = match state.registry.get(path).await {
         Ok(project) => project,
         Err(error) => {
@@ -572,28 +622,29 @@ async fn publish_cache(
             return (log, Vec::new());
         }
     };
-    let mut entries = Vec::with_capacity(count);
-    for (export, nar) in bundle.entries {
-        match nix_cache::publish(
-            &project.storage,
-            &state.nix_cache,
-            project.id,
-            &export,
-            &nar,
-        )
-        .await
-        {
-            Ok(()) => entries.push(Published {
-                store_path: export.store_path,
-                nar_hash: export.nar_hash,
-                nar_sha256: hex::encode(sha2::Sha256::digest(&nar)),
-                nar_size: export.nar_size as i64,
-                deriver: export.deriver,
+    let mut published = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let export = entry.export();
+        let Ok(nar_size) = i64::try_from(export.nar_size) else {
+            let _ = writeln!(
+                log,
+                "\nNix binary cache: the NAR of {} is too large to record",
+                export.store_path
+            );
+            continue;
+        };
+        match nix_cache::publish(&project.storage, &state.nix_cache, project.id, entry).await {
+            Ok(()) => published.push(Published {
+                store_path: export.store_path.clone(),
+                nar_hash: export.nar_hash.clone(),
+                nar_sha256: hex::encode(entry.nar_sha256()),
+                nar_size,
+                deriver: export.deriver.clone(),
             }),
             Err(error) => {
                 let _ = writeln!(
                     log,
-                    "\nNix binary cache: could not publish {}: {error:#}",
+                    "\nNix binary cache: could not publish {}: {error}",
                     export.store_path
                 );
             }
@@ -601,17 +652,17 @@ async fn publish_cache(
     }
     let _ = writeln!(
         log,
-        "\nNix binary cache: published {} of {count} store path(s).",
+        "\nNix binary cache: published {} of {} store path(s).",
+        published.len(),
         entries.len()
     );
-    (log, entries)
+    (log, published)
 }
 
 /// Records the outputs of `manifest`'s packages in `published` as this commit's builds, keyed by
 /// attribute and system. Only a top-level package output is recorded: its deriver is the
 /// manifest output's derivation, so runtime-closure entries (which share no such deriver) are
 /// skipped.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 async fn record_published(
     state: &AppState,
     path: &ProjectPath,
@@ -619,34 +670,28 @@ async fn record_published(
     manifest: &Manifest,
     published: &[Published],
 ) -> anyhow::Result<()> {
-    use anyhow::Context as _;
     let project = state.registry.get(path).await?;
-    let mut builds = Vec::new();
-    for output in &manifest.outputs {
-        let (Some(system), Some(derivation)) =
-            (output.system.as_deref(), output.derivation.as_deref())
-        else {
-            continue;
-        };
-        if output.kind != "packages" {
-            continue;
-        }
-        let Some(entry) = published
-            .iter()
-            .find(|entry| entry.deriver.as_deref() == Some(derivation))
-        else {
-            continue;
-        };
-        builds.push(crate::server::storage::BuildArtifact {
-            kind: output.kind.clone(),
-            attr: output.name.clone(),
-            system: system.to_owned(),
-            store_path: entry.store_path.clone(),
-            nar_hash: entry.nar_hash.clone(),
-            nar_sha256: entry.nar_sha256.clone(),
-            nar_size: entry.nar_size,
-        });
-    }
+    let builds: Vec<BuildArtifact> = manifest
+        .outputs
+        .iter()
+        .filter(|output| output.kind == PACKAGES)
+        .filter_map(|output| {
+            let system = output.system.as_deref()?;
+            let derivation = output.derivation.as_deref()?;
+            let entry = published
+                .iter()
+                .find(|entry| entry.deriver.as_deref() == Some(derivation))?;
+            Some(BuildArtifact {
+                kind: output.kind.clone(),
+                attr: output.name.clone(),
+                system: system.to_owned(),
+                store_path: entry.store_path.clone(),
+                nar_hash: entry.nar_hash.clone(),
+                nar_sha256: entry.nar_sha256.clone(),
+                nar_size: entry.nar_size,
+            })
+        })
+        .collect();
     if builds.is_empty() {
         return Ok(());
     }
@@ -657,12 +702,6 @@ async fn record_published(
         .context("record the build's outputs")
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-async fn run_flake(_: &AppState, _: &Runner, _: &ProjectPath, _: &Job) -> anyhow::Result<Outcome> {
-    anyhow::bail!("Sandbox CI requires x86_64 Linux")
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn has_flake(source: &std::path::Path) -> anyhow::Result<bool> {
     match source.join("flake.nix").symlink_metadata() {
         Ok(meta) => {
@@ -674,7 +713,6 @@ fn has_flake(source: &std::path::Path) -> anyhow::Result<bool> {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 async fn evaluate_baseline(
     state: &AppState,
     runner: &Runner,
@@ -687,8 +725,8 @@ async fn evaluate_baseline(
         return Ok(Manifest::default());
     }
     // Use the same mount path as the new revision: the path participates in Nix identities.
-    let vm = ci::start_guest(runner, &source).await?;
-    let result = evaluate(&vm.vm)
+    let vm = guest::start(runner, &source).await?;
+    let result = evaluate(&vm)
         .await
         .map(|(manifest, _)| manifest)
         .map_err(|(_, log)| anyhow::anyhow!(log));
@@ -696,64 +734,13 @@ async fn evaluate_baseline(
     result
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-async fn evaluate(vm: &playpen::Sandbox) -> Result<(Manifest, String), (CheckStatus, String)> {
-    const MAX_MANIFEST_BYTES: usize = 1 << 20;
-    const EVAL_TIMEOUT: Duration = Duration::from_secs(60);
-    let mut log = std::collections::VecDeque::new();
-    let mut truncated = false;
-    let eval = tokio::time::timeout(EVAL_TIMEOUT, async {
-        let mut process = vm
-            .exec(
-                ["/bin/shelter-ci-eval", "/source"],
-                playpen::ExecOptions::default(),
-            )
-            .await?;
-        let mut output = Vec::new();
-        while let Some(event) = process.next().await? {
-            match event {
-                playpen::Output::Stdout(bytes) => {
-                    ensure!(
-                        output.len() + bytes.len() <= MAX_MANIFEST_BYTES,
-                        "Flake output exceeds 1 MiB"
-                    );
-                    output.extend_from_slice(&bytes);
-                }
-                playpen::Output::Stderr(bytes) => ci::append_log(&mut log, &mut truncated, &bytes),
-            }
-        }
-        Ok::<_, anyhow::Error>((output, process.status().and_then(|status| status.code)))
-    })
-    .await;
-    let diagnostic = ci::render_log(&mut log, truncated);
-    let failure = |status, message: String| {
-        (
-            status,
-            if diagnostic.is_empty() {
-                message
-            } else {
-                format!("{message}\n{diagnostic}")
-            },
-        )
-    };
-    match eval {
-        Ok(Ok((output, Some(0)))) => {
-            let manifest = parse_manifest(&output)
-                .map_err(|error| failure(CheckStatus::Error, error.to_string()))?;
-            Ok((manifest, diagnostic))
-        }
-        Ok(Ok((_, Some(125..=127) | None))) => Err(failure(
+async fn evaluate(vm: &PreparedGuest) -> Result<(Manifest, String), (CheckStatus, String)> {
+    let (bytes, diagnostic) = guest::evaluate(vm).await?;
+    match parse_manifest(&bytes) {
+        Ok(manifest) => Ok((manifest, diagnostic)),
+        Err(error) => Err((
             CheckStatus::Error,
-            "Could not start the flake evaluator.".into(),
-        )),
-        Ok(Ok(_)) => Err(failure(
-            CheckStatus::Failed,
-            "Nix could not evaluate this revision.".into(),
-        )),
-        Ok(Err(error)) => Err(failure(CheckStatus::Error, error.to_string())),
-        Err(_) => Err(failure(
-            CheckStatus::TimedOut,
-            "Flake evaluation timed out after 60 seconds.".into(),
+            ci::with_detail(format!("{error:#}"), &diagnostic),
         )),
     }
 }
@@ -763,12 +750,12 @@ fn output_key(output: &FlakeOutput) -> (&str, Option<&str>, &str) {
 }
 
 fn parse_manifest(bytes: &[u8]) -> anyhow::Result<Manifest> {
-    let mut manifest: Manifest = serde_json::from_slice(bytes)
-        .map_err(|error| anyhow::anyhow!("Invalid flake output manifest: {error}"))?;
+    let mut manifest: Manifest =
+        serde_json::from_slice(bytes).context("Invalid flake output manifest")?;
     // Bound both the DOM size and the later argv. Never pass arbitrary guest strings as options.
     ensure!(
-        manifest.outputs.len() <= 1024,
-        "Flake exposes more than 1024 outputs"
+        manifest.outputs.len() <= MAX_OUTPUTS,
+        "Flake exposes more than {MAX_OUTPUTS} outputs"
     );
     for output in &manifest.outputs {
         ensure!(
@@ -778,10 +765,13 @@ fn parse_manifest(bytes: &[u8]) -> anyhow::Result<Manifest> {
             "Invalid flake output name"
         );
         if let Some(drv) = output.derivation.as_deref() {
-            ensure!(valid_drv(drv), "Invalid derivation path in flake output");
+            ensure!(
+                nix_store::is_drv_path(drv),
+                "Invalid derivation path in flake output"
+            );
         } else {
             ensure!(
-                output.kind != "packages",
+                output.kind != PACKAGES,
                 "Flake package has no derivation path"
             );
         }
@@ -790,8 +780,8 @@ fn parse_manifest(bytes: &[u8]) -> anyhow::Result<Manifest> {
         manifest
             .description
             .as_ref()
-            .is_none_or(|s| s.len() <= 4096),
-        "Flake description exceeds 4 KiB"
+            .is_none_or(|s| s.len() <= MAX_DESCRIPTION_BYTES),
+        "Flake description exceeds {MAX_DESCRIPTION_BYTES} bytes"
     );
     manifest
         .outputs
@@ -806,49 +796,23 @@ fn parse_manifest(bytes: &[u8]) -> anyhow::Result<Manifest> {
     Ok(manifest)
 }
 
-fn valid_drv(value: &str) -> bool {
-    let Some(base) = value
-        .strip_prefix("/nix/store/")
-        .and_then(|s| s.strip_suffix(".drv"))
-    else {
-        return false;
-    };
-    let Some((hash, name)) = base.split_once('-') else {
-        return false;
-    };
-    hash.len() == 32
-        && hash
-            .bytes()
-            .all(|c| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&c))
-        && !name.is_empty()
-        && name.len() <= 180
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"+-._?=".contains(&c))
+/// Each output of `manifest` by its key, with its derivation (or fingerprint) as its identity.
+fn identities(manifest: &Manifest) -> BTreeMap<(&str, Option<&str>, &str), Option<&str>> {
+    manifest
+        .outputs
+        .iter()
+        .map(|o| {
+            (
+                output_key(o),
+                o.derivation.as_deref().or(o.fingerprint.as_deref()),
+            )
+        })
+        .collect()
 }
 
 fn compare(old: &Manifest, new: &Manifest) -> Vec<FlakeChange> {
-    use std::collections::BTreeMap;
-    let before: BTreeMap<_, _> = old
-        .outputs
-        .iter()
-        .map(|o| {
-            (
-                output_key(o),
-                o.derivation.as_deref().or(o.fingerprint.as_deref()),
-            )
-        })
-        .collect();
-    let after: BTreeMap<_, _> = new
-        .outputs
-        .iter()
-        .map(|o| {
-            (
-                output_key(o),
-                o.derivation.as_deref().or(o.fingerprint.as_deref()),
-            )
-        })
-        .collect();
+    let before = identities(old);
+    let after = identities(new);
     let entry = |(kind, system, name): (&str, Option<&str>, &str), change| FlakeChange {
         kind: kind.to_owned(),
         system: system.map(str::to_owned),
@@ -863,22 +827,23 @@ fn compare(old: &Manifest, new: &Manifest) -> Vec<FlakeChange> {
             Some(_) => (),
         }
     }
-    for &key in before.keys().filter(|key| !after.contains_key(*key)) {
-        result.push(entry(key, Change::Removed));
-    }
+    result.extend(
+        before
+            .keys()
+            .filter(|key| !after.contains_key(*key))
+            .map(|&key| entry(key, Change::Removed)),
+    );
     result
         .sort_unstable_by(|a, b| (&a.kind, &a.system, &a.name).cmp(&(&b.kind, &b.system, &b.name)));
     result
 }
 
 fn packages_to_build<'a>(manifest: &'a Manifest, changes: Option<&[FlakeChange]>) -> Vec<&'a str> {
-    let changed: Option<std::collections::HashSet<_>> = changes.map(|changes| {
+    let changed: Option<HashSet<_>> = changes.map(|changes| {
         changes
             .iter()
             .filter(|change| {
-                change.kind == "packages"
-                    && change.system.as_deref() == Some("x86_64-linux")
-                    && change.change != Change::Removed
+                is_built(&change.kind, change.system.as_deref()) && change.change != Change::Removed
             })
             .map(|change| change.name.as_str())
             .collect()
@@ -887,8 +852,7 @@ fn packages_to_build<'a>(manifest: &'a Manifest, changes: Option<&[FlakeChange]>
         .outputs
         .iter()
         .filter(|output| {
-            output.kind == "packages"
-                && output.system.as_deref() == Some("x86_64-linux")
+            is_built(&output.kind, output.system.as_deref())
                 && changed
                     .as_ref()
                     .is_none_or(|names| names.contains(output.name.as_str()))
@@ -910,7 +874,7 @@ mod tests {
             outputs: packages
                 .iter()
                 .map(|(system, name, derivation)| FlakeOutput {
-                    kind: "packages".into(),
+                    kind: PACKAGES.into(),
                     system: Some((*system).into()),
                     name: (*name).into(),
                     derivation: Some((*derivation).into()),
@@ -922,7 +886,7 @@ mod tests {
 
     #[test]
     fn changes_use_derivation_identity_and_build_only_added_or_changed_local_packages() {
-        let linux = "x86_64-linux";
+        let linux = BUILD_SYSTEM;
         let old = manifest(&[
             (linux, "tool", "old"),
             (linux, "stable", "same"),
@@ -981,8 +945,7 @@ mod tests {
             "/nix/store/00000000000000000000000000000000-demo.drv^*",
             "/nix/store/00000000000000000000000000000000-../demo.drv",
         ] {
-            let bytes =
-                serde_json::to_vec(&manifest(&[("x86_64-linux", "invalid", path)])).unwrap();
+            let bytes = serde_json::to_vec(&manifest(&[(BUILD_SYSTEM, "invalid", path)])).unwrap();
             assert!(parse_manifest(&bytes).is_err(), "accepted {path}");
         }
     }

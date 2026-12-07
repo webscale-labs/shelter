@@ -3,100 +3,109 @@
 use super::ci_automation as automation;
 pub(crate) use super::ci_automation::{queue_proposal, queue_trunk};
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use std::collections::VecDeque;
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail, ensure};
-use jj_lib::backend::CommitId;
+use jj_lib::backend::{CommitId, TreeValue};
 use jj_lib::repo::Repo as _;
 use sea_orm::sea_query::StringLen;
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DbBackend, DbErr, FromQueryResult, Statement, Value,
 };
-use treat::FailureStatus;
+use treat::axum::http::StatusCode;
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
 
 use crate::AppState;
 use crate::server::auth::SignedIn;
+use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects::read_project_header;
 use crate::server::reads::project_path;
+use crate::server::repo::backend::ShelterBackend;
 use crate::server::storage::ProjectPath;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const RUN_TIMEOUT: Duration = Duration::from_secs(300);
+pub(super) use super::ci_guest as guest;
+
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SOURCE_BYTES: usize = 64 << 20;
 const MAX_SOURCE_ENTRIES: usize = 20_000;
 pub(super) const MAX_LOG_BYTES: usize = 64 << 10;
+pub(super) const MAX_REPORT_BYTES: usize = 64 << 10;
+const MAX_RESULTS: usize = 256;
+const MAX_RESULT_NAME_BYTES: usize = 256;
+const MAX_RESULT_MESSAGE_BYTES: usize = 4096;
+const MAX_RESULT_DURATION_MS: i64 = 86_400_000;
+
+/// The line that starts a log whose beginning was dropped.
+pub(super) const TRUNCATED: &str = "[Earlier output truncated]\n";
 
 pub(crate) struct Runner {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    runtime: Arc<playpen::Runtime>,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    image: playpen::Image,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub(super) dependency_cache: std::path::PathBuf,
+    pub(super) machine: guest::Machine,
     pub(super) slot: Arc<tokio::sync::Semaphore>,
     live: parking_lot::Mutex<Option<LiveCheck>>,
 }
 
 impl Runner {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn open(vmm: &Path, image: &Path, state_dir: &Path) -> anyhow::Result<Arc<Self>> {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/kvm")
-            .context("sandbox CI needs access to /dev/kvm")?;
-        let vmm = vmm.canonicalize().context("resolve playpen-vmm")?;
-        let meta = vmm.metadata()?;
-        ensure!(
-            meta.is_file() && meta.permissions().mode() & 0o111 != 0,
-            "playpen-vmm must be executable"
-        );
-        let image = playpen::Image::open(
-            image
-                .canonicalize()
-                .context("resolve the Playpen CI image")?,
-        )?;
-        std::fs::create_dir_all(state_dir)?;
-        let mut config = playpen::RuntimeConfig::new(state_dir.canonicalize()?);
-        config.vmm_binary = vmm;
-        config.fs_slots = vec![playpen::SlotKind::ReadOnly; 2];
-        config.no_jail = false;
-        let runtime = playpen::Runtime::new(config).context("initialize Playpen CI runtime")?;
-        let dependency_cache = super::ci_dependencies::open_cache(state_dir)?;
         Ok(Arc::new(Self {
-            runtime,
-            image,
-            dependency_cache,
+            machine: guest::Machine::open(vmm, image, state_dir)?,
             slot: Arc::new(tokio::sync::Semaphore::new(1)),
             live: parking_lot::Mutex::new(None),
         }))
     }
+}
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub(super) async fn boot_guest(
-        &self,
-        setup: playpen::SandboxSetup,
-    ) -> anyhow::Result<playpen::Sandbox> {
-        let mut spec = playpen::SandboxSpec::new(self.image.clone());
-        spec.memory_mib = 4096;
-        spec.scratch_mib = 16 * 1024;
-        self.runtime
-            .create(spec, setup)
-            .await
-            .context("start Playpen VM")
+/// Sandbox CI needs Playpen, which runs only on x86_64 Linux. Elsewhere no [`guest::Machine`]
+/// opens, so no [`Runner`] exists and nothing here can be reached.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub(super) mod guest {
+    use std::path::Path;
+
+    use super::{CheckReport, CheckStatus, RunUpdates, Runner};
+
+    pub(crate) enum Machine {}
+
+    impl Machine {
+        pub(crate) fn open(_: &Path, _: &Path, _: &Path) -> anyhow::Result<Self> {
+            anyhow::bail!("Sandbox CI requires x86_64 Linux")
+        }
     }
 
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    pub(crate) fn open(_: &Path, _: &Path, _: &Path) -> anyhow::Result<Arc<Self>> {
-        bail!("sandbox CI requires x86_64 Linux")
+    pub(crate) enum PreparedGuest {}
+
+    impl PreparedGuest {
+        pub(crate) async fn kill(self) {
+            match self {}
+        }
+    }
+
+    pub(crate) async fn start(runner: &Runner, _: &Path) -> anyhow::Result<PreparedGuest> {
+        match runner.machine {}
+    }
+
+    pub(crate) async fn check(
+        _: &Runner,
+        guest: &PreparedGuest,
+        _: &[&str],
+        _: Option<&RunUpdates>,
+    ) -> (CheckStatus, String, Option<CheckReport>) {
+        match *guest {}
+    }
+
+    pub(crate) async fn evaluate(
+        guest: &PreparedGuest,
+    ) -> Result<(Vec<u8>, String), (CheckStatus, String)> {
+        match *guest {}
+    }
+
+    pub(crate) async fn export_cache(guest: &PreparedGuest, _: &[&str]) -> anyhow::Result<Vec<u8>> {
+        match *guest {}
     }
 }
 
@@ -109,27 +118,33 @@ struct LiveCheck {
     updates: tokio::sync::watch::Receiver<Arc<CheckRun>>,
 }
 
-// Runs recorded before candidate identity and structured reports existed stay advisory:
-// their base_commit_id is null, so the checks gate treats them as not covering the candidate.
+/// Runs recorded before candidate identity and structured reports existed stay advisory: their
+/// base_commit_id is null, so the checks gate treats them as not covering the candidate.
 async fn add_missing_columns(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(Statement::from_string(
-        DbBackend::Sqlite,
-        "ALTER TABLE proposal_ci_runs ADD COLUMN base_commit_id TEXT",
+    #[derive(FromQueryResult)]
+    struct Column {
+        name: String,
+    }
+    let present = Column::find_by_statement(sql(
+        "SELECT name FROM pragma_table_info('proposal_ci_runs')",
+        [],
     ))
-    .await
-    .ok();
-    db.execute_raw(Statement::from_string(
-        DbBackend::Sqlite,
-        "ALTER TABLE proposal_ci_runs ADD COLUMN report TEXT",
-    ))
-    .await
-    .ok();
+    .all(db)
+    .await?;
+    for column in ["base_commit_id", "report"] {
+        if !present.iter().any(|present| present.name == column) {
+            db.execute_raw(sql(
+                &format!("ALTER TABLE proposal_ci_runs ADD COLUMN {column} TEXT"),
+                [],
+            ))
+            .await?;
+        }
+    }
     Ok(())
 }
 
 pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    add_missing_columns(db).await?;
-    db.execute_raw(Statement::from_string(DbBackend::Sqlite,
+    db.execute_raw(sql(
         "CREATE TABLE IF NOT EXISTS proposal_ci_runs (
              proposal_id TEXT NOT NULL REFERENCES proposals (id) ON DELETE CASCADE,
              commit_id TEXT NOT NULL,
@@ -140,21 +155,26 @@ pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              report TEXT,
              PRIMARY KEY (proposal_id, commit_id)
          ) WITHOUT ROWID",
-    )).await?;
+        [],
+    ))
+    .await?;
+    add_missing_columns(db).await?;
     // The single active slot is global, not per project. SQLite enforces it across requests.
-    db.execute_raw(Statement::from_string(DbBackend::Sqlite,
+    db.execute_raw(sql(
         "CREATE UNIQUE INDEX IF NOT EXISTS proposal_ci_one_active ON proposal_ci_runs (status) WHERE status = 'running'",
-    )).await?;
-    automation::sync_schema(db).await?;
-    Ok(())
+        [],
+    ))
+    .await?;
+    automation::sync_schema(db).await
 }
 
 pub(crate) async fn mark_interrupted(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(Statement::from_string(DbBackend::Sqlite,
+    db.execute_raw(sql(
         "UPDATE proposal_ci_runs SET status = 'error', log = 'The server stopped before this run completed.' WHERE status = 'running'",
-    )).await?;
-    automation::recover(db).await?;
-    Ok(())
+        [],
+    ))
+    .await?;
+    automation::recover(db).await
 }
 
 #[treat::schema(rename_all = "snake_case")]
@@ -211,7 +231,7 @@ pub struct CheckRun {
 }
 
 impl CheckRun {
-    fn running(log: String) -> Self {
+    pub(super) fn running(log: String) -> Self {
         Self {
             status: CheckStatus::Running,
             log,
@@ -247,36 +267,53 @@ impl From<StoredRun> for CheckRun {
     }
 }
 
-/// A run of one candidate: the trunk base it was exported on, and its status.
 #[derive(Clone, FromQueryResult)]
 pub(crate) struct RecordedRun {
     pub base_commit_id: Option<String>,
     pub status: CheckStatus,
 }
 
-pub(super) const MAX_REPORT_BYTES: usize = 64 << 10;
-const MAX_RESULTS: usize = 256;
-
 /// Validates a guest-collected report. Malformed bounds fail the run, never pass it.
-fn parse_report(bytes: &[u8]) -> anyhow::Result<CheckReport> {
+pub(super) fn parse_report(bytes: &[u8]) -> anyhow::Result<CheckReport> {
     ensure!(bytes.len() <= MAX_REPORT_BYTES, "check report is too large");
-    let mut report: CheckReport = serde_json::from_slice(bytes)
-        .map_err(|error| anyhow::anyhow!("invalid check report: {error}"))?;
+    let mut report: CheckReport = serde_json::from_slice(bytes).context("invalid check report")?;
     ensure!(
         report.results.len() <= MAX_RESULTS,
         "check report has more than {MAX_RESULTS} results"
     );
     for result in &mut report.results {
         ensure!(
-            result.check.len() <= 256 && result.name.len() <= 256,
+            result.check.len() <= MAX_RESULT_NAME_BYTES
+                && result.name.len() <= MAX_RESULT_NAME_BYTES,
             "check report has an overlong name"
         );
         if let Some(message) = result.message.as_mut() {
-            ensure!(message.len() <= 4096, "check report message is too long");
+            ensure!(
+                message.len() <= MAX_RESULT_MESSAGE_BYTES,
+                "check report message is too long"
+            );
         }
-        result.duration_ms = result.duration_ms.map(|ms| ms.clamp(0, 86_400_000));
+        result.duration_ms = result
+            .duration_ms
+            .map(|ms| ms.clamp(0, MAX_RESULT_DURATION_MS));
     }
     Ok(report)
+}
+
+/// `message`, then `detail` on the following lines when there is any.
+pub(super) fn with_detail(message: String, detail: &str) -> String {
+    if detail.is_empty() {
+        message
+    } else {
+        format!("{message}\n{detail}")
+    }
+}
+
+/// Starts `log` with `head`, dropping the start of `log` so the result fits [`MAX_LOG_BYTES`].
+pub(super) fn prefix_tail(log: &mut String, head: &str) {
+    let keep = MAX_LOG_BYTES.saturating_sub(head.len());
+    let cut = log.ceil_char_boundary(log.len().saturating_sub(keep));
+    log.replace_range(..cut, head);
 }
 
 #[treat::schema]
@@ -286,6 +323,12 @@ pub struct ProposalCheck {
     pub run: Option<CheckRun>,
 }
 
+async fn can_maintain(state: &AppState, viewer: &SignedIn, path: &str) -> ApiResult<bool> {
+    Ok(read_project_header(&state.db, viewer.0.user(), path)
+        .await?
+        .is_some_and(|header| header.can_maintain))
+}
+
 #[treat::rpc]
 pub async fn proposal_check(
     state: &AppState,
@@ -293,12 +336,9 @@ pub async fn proposal_check(
     path: String,
     number: i64,
     commit: String,
-) -> treat::Result<ProposalCheck> {
+) -> ApiResult<ProposalCheck> {
     let enabled = state.ci.is_some();
-    let can_run = enabled
-        && read_project_header(&state.db, viewer.0.0.user(), &path)
-            .await?
-            .is_some_and(|header| header.can_maintain);
+    let can_run = enabled && can_maintain(state, &viewer.0, &path).await?;
     let run = read_run(state, &path, number, &commit).await?;
     Ok(ProposalCheck {
         enabled,
@@ -337,7 +377,6 @@ async fn read_run(
     .map(|row| row.map(CheckRun::from))
 }
 
-/// The recorded run of `proposal`'s commit `commit`, for the checks gate.
 pub(crate) async fn recorded_run(
     db: &DatabaseConnection,
     proposal: &str,
@@ -361,9 +400,7 @@ pub(crate) async fn follow(
     use futures::StreamExt as _;
     let initial = read_run(state, path, number, commit)
         .await?
-        .ok_or_else(|| {
-            treat::Error::public("Sandbox check not found").with_status(FailureStatus::NOT_FOUND)
-        })?;
+        .ok_or_else(treat::not_found)?;
     let pending = initial.pending();
     let target = (state.clone(), path.to_owned(), number, commit.to_owned());
     type Receiver = tokio::sync::watch::Receiver<Arc<CheckRun>>;
@@ -407,7 +444,8 @@ pub(crate) async fn follow(
 #[treat::schema]
 pub struct RunProposalCheckForm {
     pub path: String,
-    pub number: i64,
+    #[check(min(1))]
+    pub number: i32,
     pub commit: String,
     pub group: String,
 }
@@ -421,41 +459,36 @@ pub async fn run_proposal_check(
     let runner = state
         .ci
         .clone()
-        .ok_or_else(|| treat::Error::public("Sandbox CI is not enabled"))?;
+        .ok_or_else(|| ApiError::bad_request("ci_disabled", "Sandbox CI is not enabled"))?;
     let form = form.into_inner();
     let path = project_path(&form.path)?;
-    let user = viewer.0.0.user();
-    let can_maintain = read_project_header(&state.db, user, &form.path)
-        .await
-        .map_err(treat::Error::from)?
-        .is_some_and(|header| header.can_maintain);
-    if !can_maintain {
-        return Err(
-            treat::Error::public("Only project maintainers can run checks")
-                .with_status(FailureStatus::FORBIDDEN)
-                .into(),
-        );
+    if !can_maintain(state, &viewer.0, &form.path).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only project maintainers can run checks",
+        )
+        .into());
     }
-    let number = i32::try_from(form.number)
-        .ok()
-        .filter(|number| *number > 0)
-        .ok_or_else(|| treat::Error::public("Invalid proposal number"))?;
-    let detail = crate::server::proposals::service::detail(state, user, &path, number).await?;
+    let user = viewer.0.0.user();
+    let detail = crate::server::proposals::service::detail(state, user, &path, form.number).await?;
     let is_current = detail.groups.iter().any(|group| {
         group.id == form.group
             && group.gates.is_some()
             && group.tip_commit_id.as_deref() == Some(&form.commit)
     });
     if !is_current {
-        return Err(treat::Error::public(
+        return Err(ApiError::conflict(
+            "stale_state",
             "The check target changed. Refresh the proposal and try again.",
         )
-        .with_status(FailureStatus::CONFLICT)
         .into());
     }
     let base = detail.proposal.base_commit_id.clone().ok_or_else(|| {
-        treat::Error::public("The proposal's target bookmark is unavailable")
-            .with_status(FailureStatus::CONFLICT)
+        ApiError::conflict(
+            "target_missing",
+            "The proposal's target bookmark is unavailable",
+        )
     })?;
     let permit = runner
         .slot
@@ -464,12 +497,12 @@ pub async fn run_proposal_check(
         .map_err(|_| busy())?;
     if !claim(&state.db, &detail.proposal.id, &form.commit, &base)
         .await
-        .map_err(treat::Error::from)?
+        .map_err(ApiError::from)?
     {
         return Err(busy().into());
     }
     let state = state.clone();
-    let updates = live_updates(&runner, form.path, form.number, &form.commit);
+    let updates = live_updates(&runner, form.path, form.number.into(), &form.commit);
     tokio::spawn(async move {
         let _permit = permit;
         run(
@@ -497,9 +530,11 @@ pub(super) fn live_updates(runner: &Runner, path: String, number: i64, commit: &
     updates
 }
 
-fn busy() -> treat::Error {
-    treat::Error::public("A sandbox check is already running on this server")
-        .with_status(FailureStatus::CONFLICT)
+fn busy() -> ApiError {
+    ApiError::conflict(
+        "ci_busy",
+        "A sandbox check is already running on this server",
+    )
 }
 
 pub(super) fn sql<const N: usize>(query: &str, values: [Value; N]) -> Statement {
@@ -534,8 +569,8 @@ pub(super) async fn run(
     {
         Ok(outcome) => outcome,
         Err(error) => {
-            tracing::warn!(%path, %proposal, %commit, error = %format!("{error:#}"), "sandbox CI could not run");
-            (CheckStatus::Error, error.to_string(), None)
+            tracing::warn!(%path, %proposal, %commit, error = format_args!("{error:#}"), "sandbox CI could not run");
+            (CheckStatus::Error, format!("{error:#}"), None)
         }
     };
     let elapsed = i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX);
@@ -580,9 +615,6 @@ pub(super) async fn run(
     status
 }
 
-/// Where `shelter-ci-check` leaves its aggregated `report.json` inside the guest.
-const REPORT_PATH: &str = "/tmp/shelter-ci-report.json";
-
 async fn run_isolated(
     state: &AppState,
     runner: &Runner,
@@ -594,7 +626,10 @@ async fn run_isolated(
     updates.send_replace(Arc::new(CheckRun::running(
         "Preparing locked dependencies…".into(),
     )));
-    run_guest(runner, &source.path().join("source"), updates).await
+    let guest = guest::start(runner, &source.path().join("source")).await?;
+    let result = guest::check(runner, &guest, &[], Some(updates)).await;
+    guest.kill().await;
+    Ok(result)
 }
 
 pub(super) async fn export_source(
@@ -626,11 +661,6 @@ async fn export(
         .with_repo(move |repo| {
             futures::executor::block_on(async {
                 let source = temp.path().join("source");
-                use crate::server::repo::backend::ShelterBackend;
-                use jj_lib::backend::TreeValue;
-                #[cfg(unix)]
-                use std::os::unix::fs::{PermissionsExt as _, symlink};
-
                 let store = repo.store();
                 let commit = store
                     .get_commit_async(&id)
@@ -660,7 +690,6 @@ async fn export(
                                 "The selected commit is too large for sandbox CI"
                             );
                             bytes_left -= size;
-                            use std::io::Write as _;
                             let mut file = std::fs::OpenOptions::new()
                                 .write(true)
                                 .create_new(true)
@@ -694,226 +723,6 @@ async fn export(
         .context("The commit export did not complete")?
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(super) struct PreparedGuest {
-    pub(super) vm: playpen::Sandbox,
-    dependencies: super::ci_dependencies::Dependencies,
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-impl PreparedGuest {
-    pub(super) async fn kill(self) {
-        self.vm.kill().await;
-    }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(super) async fn start_guest(runner: &Runner, source: &Path) -> anyhow::Result<PreparedGuest> {
-    use super::ci_dependencies::Dependencies;
-    let dependencies = Dependencies::for_source(runner, source).await?;
-    // Unlike the fetch VMs, this guest has no network backend, including during evaluation.
-    let setup = playpen::SandboxSetup::default()
-        .mount(playpen::Mount::ro(source, "/source"))
-        .mount(playpen::Mount::ro(dependencies.path(), "/dependencies"));
-    let vm = runner.boot_guest(setup).await?;
-    if let Err(error) = dependencies.import_sources(&vm).await {
-        vm.kill().await;
-        return Err(error);
-    }
-    Ok(PreparedGuest { vm, dependencies })
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-async fn run_guest(
-    runner: &Runner,
-    source: &Path,
-    updates: &RunUpdates,
-) -> anyhow::Result<(CheckStatus, String, Option<CheckReport>)> {
-    let vm = start_guest(runner, source).await?;
-    let result = check_guest(runner, &vm, &[], Some(updates)).await;
-    vm.kill().await;
-    Ok(result)
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(super) async fn check_guest(
-    runner: &Runner,
-    guest: &PreparedGuest,
-    packages: &[&str],
-    updates: Option<&RunUpdates>,
-) -> (CheckStatus, String, Option<CheckReport>) {
-    let mut tail = VecDeque::new();
-    let mut truncated = false;
-    if let Some(updates) = updates {
-        updates.send_replace(Arc::new(CheckRun::running(
-            "Preparing the build dependency closure…".into(),
-        )));
-    }
-    let preparation = match guest
-        .dependencies
-        .import_build_inputs(runner, &guest.vm, packages)
-        .await
-    {
-        Ok(message) => message,
-        Err(error) => {
-            let diagnostic: String = format!("{error:#}").chars().take(1_000).collect();
-            format!(
-                "Build dependency preparation failed; trying the build offline.\n{diagnostic}\n"
-            )
-        }
-    };
-    if let Some(updates) = updates
-        && !preparation.is_empty()
-    {
-        updates.send_replace(Arc::new(CheckRun::running(preparation.clone())));
-    }
-    let result = tokio::time::timeout(RUN_TIMEOUT, async {
-        let argv = std::iter::once("/bin/shelter-ci-check").chain(packages.iter().copied());
-        let mut process = guest.vm.exec(argv, playpen::ExecOptions::default()).await?;
-        let mut dirty = false;
-        let mut interval = tokio::time::interval(Duration::from_millis(500));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            let record = tokio::select! {
-                _ = interval.tick(), if dirty && updates.is_some() => {
-                    if let Some(updates) = updates {
-                        updates.send_replace(Arc::new(CheckRun::running(render_log(&mut tail, truncated))));
-                    }
-                    dirty = false;
-                    continue;
-                }
-                record = process.next() => record?,
-            };
-            let Some(playpen::Output::Stdout(bytes) | playpen::Output::Stderr(bytes)) = record else {
-                return Ok::<_, playpen::Error>(process.status().and_then(|status| status.code));
-            };
-            append_log(&mut tail, &mut truncated, &bytes);
-            dirty = true;
-        }
-    }).await;
-    let mut log = render_log(&mut tail, truncated);
-    let status = match result {
-        Ok(Ok(Some(0))) => CheckStatus::Passed,
-        Ok(Ok(Some(125..=127) | None)) => CheckStatus::Error,
-        Ok(Ok(Some(_))) => CheckStatus::Failed,
-        Ok(Err(error)) => {
-            use std::fmt::Write as _;
-            let _ = writeln!(log, "\nPlaypen: {error}");
-            CheckStatus::Error
-        }
-        Err(_) => {
-            log.push_str("\nSandbox check timed out after 5 minutes.\n");
-            CheckStatus::TimedOut
-        }
-    };
-    if !preparation.is_empty() {
-        let cut =
-            log.ceil_char_boundary(log.len().saturating_sub(MAX_LOG_BYTES - preparation.len()));
-        log.replace_range(..cut, &preparation);
-    }
-    let report = match guest
-        .vm
-        .guest()
-        .read_file_limited(REPORT_PATH, MAX_REPORT_BYTES)
-        .await
-    {
-        Ok(bytes) => match parse_report(&bytes) {
-            Ok(report) => Some(report),
-            Err(error) => {
-                use std::fmt::Write as _;
-                let _ = writeln!(log, "\nShelter CI: ignoring check report: {error}");
-                None
-            }
-        },
-        Err(error) => {
-            // A passing run that opted out is fine; log that no report was collected.
-            if status == CheckStatus::Passed {
-                use std::fmt::Write as _;
-                let _ = writeln!(
-                    log,
-                    "\nShelter CI: no structured report at {REPORT_PATH}: {error}"
-                );
-            }
-            None
-        }
-    };
-    (status, log, report)
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(super) async fn export_cache(
-    guest: &playpen::Sandbox,
-    outputs: &[&str],
-    max: u64,
-    timeout: Duration,
-) -> anyhow::Result<Vec<u8>> {
-    use anyhow::ensure;
-    let argv = std::iter::once("/bin/shelter-ci-export-cache").chain(outputs.iter().copied());
-    let mut out = Vec::new();
-    let mut tail = VecDeque::new();
-    let mut truncated = false;
-    let result = tokio::time::timeout(timeout, async {
-        let mut process = guest.exec(argv, playpen::ExecOptions::default()).await?;
-        while let Some(event) = process.next().await? {
-            match event {
-                playpen::Output::Stdout(bytes) => {
-                    ensure!(
-                        out.len() as u64 + bytes.len() as u64 <= max,
-                        "the cache export exceeds the byte limit"
-                    );
-                    out.extend_from_slice(&bytes);
-                }
-                playpen::Output::Stderr(bytes) => append_log(&mut tail, &mut truncated, &bytes),
-            }
-        }
-        ensure!(
-            process.status().is_some_and(|status| status.success()),
-            "the cache export did not succeed"
-        );
-        Ok::<_, anyhow::Error>(())
-    })
-    .await
-    .context("the cache export timed out");
-    match result.and_then(|result| result) {
-        Ok(()) => Ok(out),
-        Err(error) => {
-            let detail = render_log(&mut tail, truncated);
-            if detail.is_empty() {
-                Err(error)
-            } else {
-                Err(anyhow::anyhow!("{error:#}\n{detail}"))
-            }
-        }
-    }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(super) fn append_log(tail: &mut VecDeque<u8>, truncated: &mut bool, bytes: &[u8]) {
-    let kept = &bytes[bytes.len().saturating_sub(MAX_LOG_BYTES)..];
-    let overflow = (tail.len() + kept.len()).saturating_sub(MAX_LOG_BYTES);
-    *truncated |= overflow != 0 || bytes.len() != kept.len();
-    tail.drain(..overflow);
-    tail.extend(kept);
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(super) fn render_log(tail: &mut VecDeque<u8>, truncated: bool) -> String {
-    let mut log = String::from_utf8_lossy(tail.make_contiguous()).into_owned();
-    if truncated {
-        log.insert_str(0, "[Earlier output truncated]\n");
-    }
-    log
-}
-
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-async fn run_guest(
-    _: &Runner,
-    _: &Path,
-    _: &RunUpdates,
-) -> anyhow::Result<(CheckStatus, String, Option<CheckReport>)> {
-    bail!("Sandbox CI requires x86_64 Linux")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -941,5 +750,16 @@ mod tests {
         )).one(&db).await.unwrap().unwrap().into();
         assert_eq!(previous.status, CheckStatus::Error);
         assert!(previous.log.contains("server stopped"));
+    }
+
+    #[test]
+    fn a_prefixed_log_fits_the_limit() {
+        let mut log = "x".repeat(MAX_LOG_BYTES);
+        prefix_tail(&mut log, TRUNCATED);
+        assert_eq!(log.len(), MAX_LOG_BYTES);
+        assert!(log.starts_with(TRUNCATED));
+        let mut short = "tail".to_owned();
+        prefix_tail(&mut short, "head\n");
+        assert_eq!(short, "head\ntail");
     }
 }

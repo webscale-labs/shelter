@@ -3,7 +3,7 @@
 use treat::axum::http::StatusCode;
 
 use super::proposals_merge::Fixture;
-use crate::server::nix_cache::{self, Export};
+use crate::server::nix_cache::{self, Entry, Export};
 use crate::server::rest;
 
 const PATH: &str = "alice/tool";
@@ -49,17 +49,13 @@ async fn serves_cache_info_narinfo_and_nar_for_a_published_entry() {
         .get(&crate::server::reads::project_path(PATH).unwrap())
         .await
         .unwrap();
-    nix_cache::publish(
-        &project.storage,
-        &f.state.nix_cache,
-        project.id,
-        &export,
-        &nar,
-    )
-    .await
-    .unwrap();
+    let path_hash = export.path_hash().to_owned();
+    let entry = Entry::new(export, nar.clone()).unwrap();
+    nix_cache::publish(&project.storage, &f.state.nix_cache, project.id, &entry)
+        .await
+        .unwrap();
 
-    let (status, body) = get(&f, &format!("nix-cache/{}.narinfo", export.path_hash())).await;
+    let (status, body) = get(&f, &format!("nix-cache/{path_hash}.narinfo")).await;
     assert_eq!(status, StatusCode::OK);
     let narinfo = String::from_utf8(body).unwrap();
     assert!(narinfo.contains(&format!("StorePath: {store_path}")));

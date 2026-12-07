@@ -124,6 +124,7 @@ tower-http = { version = "0.6", features = ["trace"] }
 uuid = { version = "1", default-features = false, features = ["v7"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libc = "0.2"
 playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "aa6fe59cbaaab3cbbe37e54f5c3f865d9869d7cd" }
 
 [dev-dependencies]

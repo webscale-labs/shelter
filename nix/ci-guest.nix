@@ -1,10 +1,11 @@
 { playpenSource }:
 
-# The sandboxed CI guest used by `src/server/ci.rs` and `src/server/ci_automation.rs`.
+# The sandboxed CI guest used by `src/server/ci_guest.rs`, `src/server/ci_dependencies.rs`, and
+# `src/server/ci_automation.rs` (whose published packages `src/server/nix_cache.rs` serves).
 #
-#   shelter-ci-eval [DIR]       DIR is `/source` (default) or `/baseline`. Evaluate that tree
-#                               with pure, offline Nix and print one JSON manifest on stdout;
-#                               every diagnostic goes to stderr.
+#   shelter-ci-eval [DIR]       DIR is `/source` (the default, and the only accepted value).
+#                               Evaluate that tree with pure, offline Nix and print one JSON
+#                               manifest on stdout; every diagnostic goes to stderr.
 #   shelter-ci-check [DRV...]   Build each DRV (a prevalidated x86_64-linux derivation path,
 #                               built as `DRV^*`), then run `nix flake check path:/source`.
 #                               Without arguments it only runs the checks. Checks run even
@@ -155,9 +156,9 @@ let
 
     dir="''${1:-/source}"
     case "$dir" in
-      /source|/baseline) ;;
+      /source) ;;
       *)
-        echo "shelter-ci-eval: expected /source or /baseline, got '$dir'" >&2
+        echo "shelter-ci-eval: expected /source, got '$dir'" >&2
         exit 125
         ;;
     esac
