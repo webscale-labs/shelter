@@ -4,7 +4,7 @@ import { resolveRevision } from "$/reads";
 import { type ReleaseList, type ReleaseView, projectRelease, projectReleases } from "$/releases";
 import { Markdown } from "@/components/markdown";
 import { Problem, errorMessage } from "@/components/problem";
-import { Age } from "@/components/project-overview";
+import { Time } from "@/components/time";
 import { ReleaseForm, type RevisionPreview } from "@/components/release-form";
 import { NixInstall } from "@/components/release-install";
 import { Badge } from "@/components/ui/badge";
@@ -14,6 +14,7 @@ import { ChangeId } from "@/components/ui/change-id";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { SearchArea } from "@/components/shell/command-palette";
+import { formatSize } from "@/lib/format";
 import { changeHref, compareHref, projectCacheHref, projectHref, releaseDownloadHref, releaseHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
@@ -54,7 +55,7 @@ export async function ProjectReleases({ path, query }: { path: string; query: st
           {latest?.publishedAt && (
             <p className="text-caption text-muted-foreground">
               {list.total === 1 ? "1 release" : `${list.total} releases`} ·{" "}
-              <Age timestamp={latest.publishedAt} prefix="latest" />
+              <Time value={latest.publishedAt} format="narrow" prefix="latest" />
             </p>
           )}
         </div>
@@ -124,7 +125,7 @@ export function ReleaseCard({ path, release, latest }: { path: string; release: 
         <p className="min-w-0 text-lead text-foreground">{release.title}</p>
       </div>
       <p className="flex min-w-0 flex-wrap items-baseline gap-x-1 text-caption text-muted-foreground">
-        {release.publishedAt && <Age timestamp={release.publishedAt} prefix="released" />}
+        {release.publishedAt && <Time value={release.publishedAt} format="narrow" prefix="released" />}
         {release.author && <span>by {release.author}</span>}
         <span aria-hidden>·</span>
         <span>
@@ -186,18 +187,6 @@ export function ReleaseCard({ path, release, latest }: { path: string; release: 
       )}
     </Card>
   );
-}
-
-function formatSize(bytes: number): string {
-  if (bytes < 1000) return `${bytes} B`;
-  const units = ["kB", "MB", "GB"];
-  let value = bytes / 1000;
-  let unit = 0;
-  while (value >= 1000 && unit < units.length - 1) {
-    value /= 1000;
-    unit += 1;
-  }
-  return `${value.toFixed(1)} ${units[unit]}`;
 }
 
 function DownloadChecksum({ sha256, name }: { sha256: string; name: string }) {
@@ -327,7 +316,7 @@ function OlderReleases({ path, releases }: { path: string; releases: ReleaseView
                 <span className="min-w-0 flex-1 truncate text-label text-foreground">{release.title}</span>
                 {release.publishedAt && (
                   <span className="shrink-0 text-caption text-muted-foreground">
-                    <Age timestamp={release.publishedAt} />
+                    <Time value={release.publishedAt} format="narrow" />
                   </span>
                 )}
               </CollapsibleTrigger>
@@ -360,7 +349,7 @@ function Drafts({ path, drafts }: { path: string; drafts: ReleaseView[] }) {
               <span className="shrink-0 font-mono text-label font-bold text-foreground">{draft.tag}</span>
               <span className="min-w-0 flex-1 truncate text-label text-foreground">{draft.title}</span>
               <span className="shrink-0 text-caption text-muted-foreground">
-                <Age timestamp={draft.updatedAt} prefix="edited" />
+                <Time value={draft.updatedAt} format="narrow" prefix="edited" />
               </span>
             </a>
           </li>

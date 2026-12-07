@@ -1,0 +1,32 @@
+/** `noun` for `count` of it: `plural(1, "change")` is "change", `plural(3, "change")` is "changes". */
+export function plural(count: number, noun: string, nouns = `${noun}s`): string {
+  return count === 1 ? noun : nouns;
+}
+
+/** The short form of a change or commit ID for dense rows: its first 8 characters. */
+export function shortId(id: string): string {
+  return id.slice(0, 8);
+}
+
+/** A byte count in IEC units: "512 B", "3.2 KiB", "1.4 GiB". */
+export function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KiB", "MiB", "GiB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value.toFixed(1)} ${units[unit]}`;
+}
+
+/** The title of a commit: the first line of its description. */
+export function firstLine(commit: { readonly description: string }): string {
+  return commit.description.split("\n")[0] || "(no description set)";
+}
+
+/** Who authored a commit: their name, else their email. */
+export function commitAuthor(commit: { readonly author: { readonly name: string; readonly email: string } }): string {
+  return commit.author.name || commit.author.email;
+}

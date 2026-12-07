@@ -2,6 +2,7 @@
 
 import * as React from "react"
 
+import { useCopied } from "@/components/ui/copy-button"
 import { cn } from "@/lib/utils"
 
 /* jj's default log shows this many characters of a change ID. */
@@ -42,11 +43,8 @@ function ChangeId({
   prefixLength: number
   timeout?: number
 }) {
-  const [copied, setCopied] = React.useState(false)
+  const [copied, markCopied] = useCopied(timeout)
   const [flash, setFlash] = React.useState(0)
-  const timer = React.useRef<number | undefined>(undefined)
-
-  React.useEffect(() => () => window.clearTimeout(timer.current), [])
 
   const shortLength = Math.min(id.length, Math.max(SHORT_LENGTH, prefixLength))
   const short = id.slice(0, shortLength)
@@ -61,9 +59,7 @@ function ChangeId({
       return
     }
     setFlash((count) => count + 1)
-    setCopied(true)
-    window.clearTimeout(timer.current)
-    timer.current = window.setTimeout(() => setCopied(false), timeout)
+    markCopied()
   }
 
   const shortText = (

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { cn } from "@/lib/utils";
+import { cn, prefersReducedMotion } from "@/lib/utils";
 
 /**
  * One section of a settings panel; `id` is the anchor the settings nav scrolls to. `badge` sits
@@ -102,7 +102,7 @@ export function SettingsNav({ label, base, sections, inPage = true, active }: {
             held.current = true;
             setSpied(id);
             history.replaceState(history.state, "", `#${id}`);
-            const smooth = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+            const smooth = !prefersReducedMotion();
             section.scrollIntoView({ behavior: smooth ? "smooth" : "instant", block: "start" });
           } : undefined}
           className={cn("whitespace-nowrap rounded-sm px-2 py-1 text-caption focus-ring md:px-2.5 md:py-2 md:text-label",

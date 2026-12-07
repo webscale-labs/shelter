@@ -7,6 +7,8 @@ import { navigate, refresh } from "@treatjs/client";
 import { toast } from "sonner";
 
 import { LiningFigures } from "@/components/lining-figures";
+import { errorMessage } from "@/components/problem";
+import { Time } from "@/components/time";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -16,12 +18,14 @@ import { DiffView, type DiffAnnotation, type DiffFileData, type DiffLayout, type
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { shortId } from "@/lib/format";
 import { projectHref } from "@/lib/project-route";
-import { cn } from "@/lib/utils";
+import { cn, isEditableTarget } from "@/lib/utils";
 import { createProposalThread, replyProposalThread, resolveProposalThread, type DiffThread } from "$/proposals/threads";
 import { setProposalChangeReviewed, setProposalFileViewed } from "$/proposals/rpc";
 
-import { canAnchorInline, diffAnchor, outdatedLabel, shortId, timeAgo } from "./review-data";
+import { canAnchorInline, diffAnchor, outdatedLabel } from "./review-data";
+import { useAction } from "./use-action";
 
 /** One thing hosted between diff lines: a thread, or the composer for the selected lines. */
 type ReviewAnnotation =
@@ -39,10 +43,6 @@ type ReviewAnnotation =
 
 /** Where a file's lines may be commented on: its last change in the shown range. */
 export type FileOwner = { changeId: string; commitId: string };
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 /** Avatar of a username, without any profile lookup the page does not have. */
 function AuthorAvatar({ name }: { name: string }) {
@@ -72,31 +72,21 @@ function ThreadCard({
   className?: string;
 }) {
   const [body, setBody] = React.useState("");
-  const [busy, setBusy] = React.useState<"reply" | "resolve" | null>(null);
+  const reply = useAction({ toastErrors: true });
+  const resolve = useAction({ toastErrors: true });
   const outdated = outdatedLabel(thread.outdated, thread.addressed_in);
   const anchorHref = `${projectHref(path, "/proposals/[number]/changes", { number })}?change=${encodeURIComponent(thread.change_id)}`;
   const comments = thread.comments;
 
   const send = () => {
     const text = body.trim();
-    if (!text || busy) return;
-    setBusy("reply");
-    replyProposalThread(path, number, thread.id, text, false)
-      .then(() => {
-        setBody("");
-        void refresh();
-      })
-      .catch((error: unknown) => toast.error(message(error)))
-      .finally(() => setBusy(null));
+    if (!text || reply.pending || resolve.pending) return;
+    void reply.run(() => replyProposalThread(path, number, thread.id, text, false), () => setBody(""));
   };
 
   const toggleResolved = () => {
-    if (busy) return;
-    setBusy("resolve");
-    resolveProposalThread(path, number, thread.id, !thread.resolved)
-      .then(() => void refresh())
-      .catch((error: unknown) => toast.error(message(error)))
-      .finally(() => setBusy(null));
+    if (reply.pending || resolve.pending) return;
+    void resolve.run(() => resolveProposalThread(path, number, thread.id, !thread.resolved));
   };
 
   return (
@@ -122,9 +112,9 @@ function ThreadCard({
             Resolved{thread.resolved_by ? ` by ${thread.resolved_by}` : ""}
           </Badge>
         )}
-        <span className="ms-auto text-caption text-muted-foreground">{timeAgo(thread.created_at)}</span>
+        <Time value={thread.created_at} className="ms-auto text-caption text-muted-foreground" />
         {!readOnly && (
-          <Button size="sm" variant="ghost" status={busy === "resolve" ? "loading" : "idle"} onClick={toggleResolved}>
+          <Button size="sm" variant="ghost" status={resolve.pending ? "loading" : "idle"} onClick={toggleResolved}>
             {thread.resolved ? "Unresolve" : "Resolve"}
           </Button>
         )}
@@ -135,7 +125,7 @@ function ThreadCard({
           <div key={comment.id} className="flex flex-col gap-0.5">
             {index > 0 && (
               <span className="text-caption text-muted-foreground">
-                {comment.author} · {timeAgo(comment.created_at)}
+                {comment.author} · <Time value={comment.created_at} />
               </span>
             )}
             <p className="whitespace-pre-wrap text-label text-foreground">{comment.body}</p>
@@ -166,7 +156,7 @@ function ThreadCard({
             className="min-h-16 text-label"
           />
           <div className="flex items-center justify-end">
-            <Button size="sm" variant="secondary" status={busy === "reply" ? "loading" : "idle"} disabled={!body.trim()} onClick={send}>
+            <Button size="sm" variant="secondary" status={reply.pending ? "loading" : "idle"} disabled={!body.trim()} onClick={send}>
               Reply
             </Button>
           </div>
@@ -201,29 +191,25 @@ function ThreadComposer({
 }) {
   const [body, setBody] = React.useState("");
   const [hold, setHold] = React.useState(false);
-  const [busy, setBusy] = React.useState(false);
+  const action = useAction({ toastErrors: true });
 
   const send = () => {
     const text = body.trim();
-    if (!text || busy) return;
-    setBusy(true);
-    createProposalThread(
-      path,
-      number,
-      owner.changeId,
-      owner.commitId,
-      filePath,
-      side === "additions" ? "new" : "old",
-      line,
-      text,
-      hold,
-    )
-      .then(() => {
-        onDone();
-        void refresh();
-      })
-      .catch((error: unknown) => toast.error(message(error)))
-      .finally(() => setBusy(false));
+    if (!text) return;
+    void action.run(
+      () => createProposalThread(
+        path,
+        number,
+        owner.changeId,
+        owner.commitId,
+        filePath,
+        side === "additions" ? "new" : "old",
+        line,
+        text,
+        hold,
+      ),
+      onDone,
+    );
   };
 
   return (
@@ -263,7 +249,7 @@ function ThreadComposer({
         <Button size="sm" variant="ghost" onClick={onCancel}>
           Cancel
         </Button>
-        <Button size="sm" variant="primary" status={busy ? "loading" : "idle"} disabled={!body.trim()} onClick={send}>
+        <Button size="sm" variant="primary" status={action.pending ? "loading" : "idle"} disabled={!body.trim()} onClick={send}>
           Comment
         </Button>
       </div>
@@ -373,7 +359,7 @@ export function ReviewDiff({
       .then(() => void refresh())
       .catch((error: unknown) => {
         setViewedList(before);
-        toast.error(message(error));
+        toast.error(errorMessage(error));
       });
   };
 
@@ -424,8 +410,7 @@ export function ChangeKeyboard({ older, newer, children }: {
   children: React.ReactNode;
 }) {
   return <div className="flex min-w-0 flex-col items-start gap-4 lg:flex-row" onKeyDown={(event) => {
-    if (event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey ||
-      (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]"))) return;
+    if (event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey || isEditableTarget(event.target)) return;
     const to = event.key === "j" ? newer : event.key === "k" ? older : null;
     if (to) {
       event.preventDefault();
@@ -446,20 +431,13 @@ export function MarkReviewedButton({
   changeId: string;
   reviewed: boolean;
 }) {
-  const [busy, setBusy] = React.useState(false);
-  const toggle = () => {
-    if (busy) return;
-    setBusy(true);
-    setProposalChangeReviewed(path, number, changeId, !reviewed)
-      .then(() => void refresh())
-      .catch((error: unknown) => toast.error(message(error)))
-      .finally(() => setBusy(false));
-  };
+  const action = useAction({ toastErrors: true });
+  const toggle = () => void action.run(() => setProposalChangeReviewed(path, number, changeId, !reviewed));
   return (
     <Button
       size="sm"
       variant={reviewed ? "secondary" : "primary"}
-      status={busy ? "loading" : "idle"}
+      status={action.pending ? "loading" : "idle"}
       onClick={toggle}
     >
       {reviewed ? "Reviewed ✓ · clear" : "Mark change reviewed"}

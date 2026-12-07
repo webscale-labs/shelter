@@ -1,22 +1,16 @@
 "use client";
 
-import { FieldErrors, useField, useForm, FormErrors } from "@treatjs/react";
+import { useField, useForm, FormErrors } from "@treatjs/react";
 import { createProject } from "$/new_project";
+import { FieldIssues } from "@/components/field-issues";
 import { useProjectAddress } from "@/components/shell/clone";
 import { siteLinks } from "@/components/shell/links";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
-import { FieldError } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Snippet } from "@/components/ui/snippet";
-
-type IssueField = Parameters<typeof FieldErrors>[0]["field"];
-
-function Issues({ field }: { field: IssueField }) {
-  return <FieldError>{field.issues.length > 0 && <FieldErrors field={field} />}</FieldError>;
-}
 
 /** The New repository page: the form that creates a project under the viewer's name. */
 export function NewProjectForm({ owner }: { owner: string }) {
@@ -83,14 +77,14 @@ export function NewProjectForm({ owner }: { owner: string }) {
                 <Input {...name.input({ autoComplete: "off", spellCheck: false, maxLength: 100, required: true })} placeholder="paws" />
               </label>
             </div>
-            <Issues field={ownerField} />
-            <Issues field={name} />
+            <FieldIssues field={ownerField} />
+            <FieldIssues field={name} />
 
             <label className="flex flex-col gap-1.5" htmlFor={description.id}>
               <span className="text-caption font-bold">Description</span>
               <Input {...description.input({ maxLength: 2048 })} placeholder="A tiny CLI for adopting shelter dogs (optional)" />
             </label>
-            <Issues field={description} />
+            <FieldIssues field={description} />
 
             <fieldset className="flex flex-col gap-4">
               <legend className="mb-4 text-caption font-bold">Start with</legend>
@@ -111,7 +105,7 @@ export function NewProjectForm({ owner }: { owner: string }) {
                 </label>
               ))}
             </fieldset>
-            <Issues field={trunk} />
+            <FieldIssues field={trunk} />
 
             <FormErrors form={form} />
             <div className="flex items-center justify-end gap-2 pt-1.5 max-sm:fixed max-sm:inset-x-0 max-sm:bottom-0 max-sm:z-10 max-sm:gap-2.5 max-sm:border-t max-sm:bg-card max-sm:px-4 max-sm:py-3">

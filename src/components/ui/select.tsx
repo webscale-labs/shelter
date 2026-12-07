@@ -7,11 +7,9 @@ import ArrowUp01Icon from "@hugeicons/core-free-icons/ArrowUp01Icon"
 import { HugeiconsIcon } from "@hugeicons/react"
 
 import { blinkOnPick, Highlight } from "@/components/ui/highlight"
+import { TickPath } from "@/components/ui/tick"
 import { naturalWidth, textStyleOf, useFontsVersion } from "@/lib/text-layout"
-import { cn, isSecondaryClick } from "@/lib/utils"
-
-/* Wrappers take plain class strings so they compose with `cn`. */
-type WithClassName<T> = Omit<T, "className"> & { className?: string }
+import { cn, isSecondaryClick, type WithClassName } from "@/lib/utils"
 
 /*
  * The tick is one stroke normalised to `pathLength="1"`, as in Checkbox. Selecting draws it
@@ -386,8 +384,7 @@ function SelectItem({
             strokeLinejoin="round"
             className="size-4"
           >
-            {/* Tick02 geometry from HugeIcons. */}
-            <path d="M5 14L8.5 17.5L19 6.5" pathLength={1} className={cn(tickClassName)} />
+            <TickPath className={cn(tickClassName)} />
           </svg>
         </SelectPrimitive.ItemIndicator>
       </span>

@@ -10,7 +10,7 @@ import { useReducedMotion } from "motion/react"
 
 import { CollapsibleChevron } from "@/components/ui/collapsible"
 import { Highlight } from "@/components/ui/highlight"
-import { lineStats, textHeight, useContentWidth, useFontsVersion, useTextStyle } from "@/lib/text-layout"
+import { lineStats, plainText, textHeight, useContentWidth, useFontsVersion, useTextStyle } from "@/lib/text-layout"
 import { cn } from "@/lib/utils"
 
 /*
@@ -205,18 +205,6 @@ function ItemDescription({
 }
 
 const CLAMP_LINES = 2
-
-/* Joins string and number children, or returns null when any child is an element. */
-function plainText(children: React.ReactNode): string | null {
-  if (typeof children === "string" || typeof children === "number") return String(children)
-  if (!Array.isArray(children)) return null
-  let text = ""
-  for (const child of children) {
-    if (typeof child !== "string" && typeof child !== "number") return null
-    text += child
-  }
-  return text
-}
 
 /*
  * The text clamps while collapsed and at rest. A toggle drops the clamp, pins the current height

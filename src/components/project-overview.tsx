@@ -1,4 +1,3 @@
-import type { FlakeLock, NixInput } from "$/flake";
 import {
   type CommitSummary,
   type FlakeView,
@@ -11,13 +10,16 @@ import {
   projectRefs,
 } from "$/reads";
 import { type ReleaseView, latestRelease } from "$/releases";
-import { refLabel } from "@/components/project-flake";
+import { EmptyState } from "@/components/empty-state";
 import { type Failed, settle } from "@/components/problem";
 import { Markdown } from "@/components/markdown";
+import { ACCENT_LINK } from "@/components/text-links";
+import { Time } from "@/components/time";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Card } from "@/components/ui/card";
 import { ChangeId } from "@/components/ui/change-id";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { type FlakeInput, flakeInputs, refLabel } from "@/lib/flake";
+import { firstLine, plural } from "@/lib/format";
 import {
   changeHref,
   codeHref,
@@ -34,8 +36,6 @@ import { cn } from "@/lib/utils";
 const FILES_SHOWN = 6;
 /** Flake inputs the Flake card lists before "View flake.nix". */
 const INPUTS_SHOWN = 6;
-
-const LINK = "font-bold text-accent hover:text-accent-hover";
 
 /**
  * The overview of the project at `path`: a notice of its conflicted bookmarks, if any, a bar with
@@ -62,14 +62,7 @@ export async function ProjectOverview({ path }: { path: string }) {
       <div className="flex min-w-0 flex-col gap-4 xl:flex-row xl:items-start">
         <div className="min-w-0 flex-1">
           {readme === null ? (
-            <Empty className="border border-dashed border-border bg-card">
-              <EmptyHeader>
-                <EmptyTitle>No README</EmptyTitle>
-                <EmptyDescription>
-                  Add a README.md to the default bookmark to introduce this project here.
-                </EmptyDescription>
-              </EmptyHeader>
-            </Empty>
+            <EmptyState title="No README">Add a README.md to the default bookmark to introduce this project here.</EmptyState>
           ) : (
             <Readme path={path} readme={readme} />
           )}
@@ -78,34 +71,6 @@ export async function ProjectOverview({ path }: { path: string }) {
       </div>
     </div>
   );
-}
-
-const relativeTime = new Intl.RelativeTimeFormat("en", { style: "narrow", numeric: "auto" });
-
-const AGE_UNITS = [
-  [31536000, "year"],
-  [2592000, "month"],
-  [604800, "week"],
-  [86400, "day"],
-  [3600, "hour"],
-  [60, "minute"],
-] as const;
-
-/** When `timestamp` was, compactly: "12m ago", "3d ago". */
-export function Age({ timestamp, prefix }: { timestamp: string; prefix?: string }) {
-  const date = new Date(timestamp);
-  const seconds = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));
-  const unit = AGE_UNITS.find(([length]) => seconds >= length);
-  const text = unit ? relativeTime.format(-Math.floor(seconds / unit[0]), unit[1]) : "just now";
-  return (
-    <time dateTime={timestamp} title={date.toLocaleString()} suppressHydrationWarning>
-      {prefix ? `${prefix} ${text}` : text}
-    </time>
-  );
-}
-
-function firstLine(commit: CommitSummary): string {
-  return commit.description.split("\n")[0] || "(no description set)";
 }
 
 /**
@@ -145,11 +110,9 @@ function RepositoryState({
           meta={
             <>
               {release.publishedAt && (
-                <span className="text-muted-foreground max-md:hidden">
-                  <Age timestamp={release.publishedAt} />
-                </span>
+                <Time value={release.publishedAt} format="narrow" className="text-muted-foreground max-md:hidden" />
               )}
-              <a href={releaseHref(path, release.tag)} className={LINK}>
+              <a href={releaseHref(path, release.tag)} className={ACCENT_LINK}>
                 What’s new →
               </a>
               {trunk && releaseCommit && trunk.commitId !== releaseCommit.commitId && (
@@ -160,7 +123,7 @@ function RepositoryState({
                     fromId: releaseCommit.commitId,
                     toId: trunk.commitId,
                   })}
-                  className={LINK}
+                  className={ACCENT_LINK}
                 >
                   Compare with trunk →
                 </a>
@@ -186,9 +149,7 @@ function RepositoryState({
             </>
           }
           meta={
-            <span className="text-muted-foreground max-md:hidden">
-              <Age timestamp={trunk.committer.timestamp} prefix="updated" />
-            </span>
+            <Time value={trunk.committer.timestamp} format="narrow" prefix="updated" className="text-muted-foreground max-md:hidden" />
           }
         />
       )}
@@ -259,7 +220,10 @@ function Readme({ path, readme }: { path: string; readme: ReadmeView }) {
  */
 function ProjectSummary({ path, root, flake }: { path: string; root: PathView; flake: FlakeView | Failed | null }) {
   const entries = root.entries ?? [];
-  const inputs = flake === null || "failed" in flake ? [] : flakeInputs(flake.nix?.inputs ?? [], flake.lock);
+  const inputs =
+    flake === null || "failed" in flake
+      ? []
+      : flakeInputs(flake.nix?.inputs ?? [], flake.lock).map((input) => ({ name: input.name, source: inputSource(input) }));
   const more = entries.length - 3 + (root.entriesTruncated ? 1 : 0);
   return (
     <>
@@ -278,7 +242,7 @@ function ProjectSummary({ path, root, flake }: { path: string; root: PathView; f
             href={projectHref(path, "/flake")}
             title="Flake"
             detail={
-              "failed" in flake ? "couldn’t be read" : `${inputs.length} ${inputs.length === 1 ? "input" : "inputs"}`
+              "failed" in flake ? "couldn’t be read" : `${inputs.length} ${plural(inputs.length, "input")}`
             }
           />
         )}
@@ -309,7 +273,7 @@ function ProjectSummary({ path, root, flake }: { path: string; root: PathView; f
               ))}
             </ul>
           )}
-          <a href={projectHref(path, "/code")} className={cn("w-fit text-caption", LINK)}>
+          <a href={projectHref(path, "/code")} className={cn("w-fit text-caption", ACCENT_LINK)}>
             View all files →
           </a>
         </Card>
@@ -321,7 +285,7 @@ function ProjectSummary({ path, root, flake }: { path: string; root: PathView; f
             ) : (
               <FlakeSummary flake={flake} inputs={inputs} />
             )}
-            <a href={projectHref(path, "/flake")} className={cn("w-fit text-caption", LINK)}>
+            <a href={projectHref(path, "/flake")} className={cn("w-fit text-caption", ACCENT_LINK)}>
               View flake.nix →
             </a>
           </Card>
@@ -352,27 +316,15 @@ function SummaryRow({ href, title, detail }: { href: string; title: string; deta
 
 type FlakeInputSummary = { name: string; source: string };
 
-/**
- * The flake's inputs, those flake.nix declares and then those only its lock has, each with where
- * it comes from as far as it can be read without evaluation.
- */
-function flakeInputs(declared: NixInput[], lock: FlakeLock | null): FlakeInputSummary[] {
-  const nodes = new Map(lock?.nodes.map((node) => [node.key, node]));
-  const locked = (lock && nodes.get(lock.root)?.inputs) ?? [];
-  const names = declared.map((input) => input.name);
-  for (const input of locked) if (!names.includes(input.name)) names.push(input.name);
-  return names.map((name) => {
-    const input = declared.find((item) => item.name === name);
-    const lockInput = locked.find((item) => item.name === name);
-    const node = lockInput?.node != null && lockInput.target != null ? nodes.get(lockInput.target) : undefined;
-    const follows = input?.follows?.string ?? lockInput?.follows?.join("/");
-    const source =
-      input?.url?.string ??
-      (node?.original ? refLabel(node.original) : null) ??
-      (follows != null ? `follows ${follows || "self"}` : null) ??
-      "computed";
-    return { name, source };
-  });
+/** Where a flake input comes from, as far as it can be read without evaluation. */
+function inputSource({ declared, locked, node }: FlakeInput): string {
+  const follows = declared?.follows?.string ?? locked?.follows?.join("/");
+  return (
+    declared?.url?.string ??
+    (node?.original ? refLabel(node.original) : null) ??
+    (follows != null ? `follows ${follows || "self"}` : null) ??
+    "computed"
+  );
 }
 
 function FlakeSummary({ flake, inputs }: { flake: FlakeView; inputs: FlakeInputSummary[] }) {
@@ -400,7 +352,7 @@ function FlakeSummary({ flake, inputs }: { flake: FlakeView; inputs: FlakeInputS
         </dl>
       )}
       {inputs.length > INPUTS_SHOWN && (
-        <p className="text-caption text-muted-foreground">and {inputs.length - INPUTS_SHOWN} more inputs</p>
+        <p className="text-caption text-muted-foreground">and {inputs.length - INPUTS_SHOWN} more {plural(inputs.length - INPUTS_SHOWN, "input")}</p>
       )}
     </>
   );

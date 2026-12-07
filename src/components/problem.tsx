@@ -1,4 +1,4 @@
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { EmptyState } from "@/components/empty-state";
 
 /**
  * A read that failed, in place of what it would have shown. It takes the message, not the error:
@@ -7,14 +7,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
  * Pass a failed read on as `errorMessage(error)` or as a `Failed` from `settle`.
  */
 export function Problem({ message }: { message: string }) {
-  return (
-    <Empty className="border border-dashed border-border bg-card">
-      <EmptyHeader>
-        <EmptyTitle>Nothing to show here</EmptyTitle>
-        <EmptyDescription>{message}</EmptyDescription>
-      </EmptyHeader>
-    </Empty>
-  );
+  return <EmptyState title="Nothing to show here">{message}</EmptyState>;
 }
 
 /** The message of a thrown value. */

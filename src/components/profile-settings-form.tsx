@@ -1,12 +1,13 @@
 "use client";
 
-import { FieldErrors, FormErrors, useField, useForm } from "@treatjs/react";
+import { FormErrors, useField, useForm } from "@treatjs/react";
 import type { CurrentUser } from "$/auth";
 import { editProfile } from "$/profiles";
+import { FieldIssues } from "@/components/field-issues";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { SettingsSection } from "@/components/settings-nav";
-import { Field, FieldError } from "@/components/ui/field";
+import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 
@@ -30,7 +31,7 @@ export function ProfileSettingsForm({ user }: { user: CurrentUser }) {
           <Field>
             <label htmlFor={displayName.id} className={label}>Display name</label>
             <Input {...displayName.input({ required: true, maxLength: 80 })} />
-            <FieldError>{displayName.issues.length > 0 && <FieldErrors field={displayName} />}</FieldError>
+            <FieldIssues field={displayName} />
           </Field>
           <Field>
             <label htmlFor="profile-username" className={label}>Username</label>
@@ -44,7 +45,7 @@ export function ProfileSettingsForm({ user }: { user: CurrentUser }) {
         <Field>
           <label htmlFor={bio.id} className={label}>Bio</label>
           <Textarea {...bio.textarea({ maxLength: 500, rows: 3 })} />
-          <FieldError>{bio.issues.length > 0 && <FieldErrors field={bio} />}</FieldError>
+          <FieldIssues field={bio} />
         </Field>
         <FormErrors form={form} />
         <Button type="submit" className="justify-self-end" disabled={form.pending}>Save profile</Button>

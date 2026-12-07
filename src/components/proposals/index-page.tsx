@@ -2,36 +2,29 @@ import { projectRefs } from "$/reads";
 import { projectProposals } from "$/proposals/rpc";
 import { proposalIndex, proposalPreview } from "$/proposals/web_index";
 import type { ProposalSummary } from "$/proposals/dto";
+import { EmptyState } from "@/components/empty-state";
+import { PageLinks } from "@/components/page-links";
+import { errorMessage } from "@/components/problem";
 import { NewProposalForm } from "@/components/proposals/new-proposal-form";
 import { ProposalFilters } from "@/components/proposals/proposal-filters";
 import { SearchHighlight } from "@/components/search-highlight";
 import { SearchArea } from "@/components/shell/command-palette";
 import { SectionNav } from "@/components/shell/section-nav";
+import { BackLink } from "@/components/text-links";
+import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { CopyButton } from "@/components/ui/copy-button";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
-import { projectHref } from "@/lib/project-route";
+import { plural, shortId } from "@/lib/format";
+import { pageOffset, projectHref } from "@/lib/project-route";
+import { PROPOSAL_STATES } from "@/lib/proposal-states";
 import { cn } from "@/lib/utils";
 
 const PAGE_SIZE = 25;
-const stateLabels = { open: "Open", draft: "Draft", merged: "Merged", closed: "Closed" };
 
 type SearchParams = { get(name: string): string | null };
-
-const relative = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
-const units = [[604800, "week"], [86400, "day"], [3600, "hour"], [60, "minute"]] as const;
-
-/** A compact age: "2 hours ago", "3 days ago". */
-function age(value: string | null | undefined): string {
-  if (!value) return "unknown";
-  const seconds = Math.round((Date.parse(value) - Date.now()) / 1000);
-  const unit = units.find(([length]) => Math.abs(seconds) >= length);
-  if (!unit) return "just now";
-  return relative.format(Math.round(seconds / unit[0]), unit[1]);
-}
 
 /** The free-text search, minus its `author:`, `bookmark:`, and `status:ready` filter words. */
 function parseSearch(raw: string): { text: string; author: string; bookmark: string; ready: boolean } {
@@ -65,16 +58,13 @@ function parseSearch(raw: string): { text: string; author: string; bookmark: str
 /** An empty proposal page: no proposals at all, or none match the filters. */
 function EmptyPage({ base, filtered }: { base: string; filtered: boolean }) {
   return (
-    <Empty className="border border-dashed border-border bg-card">
-      <EmptyHeader>
-        <EmptyTitle>{filtered ? "No matching proposals" : "No proposals yet"}</EmptyTitle>
-        <EmptyDescription>
-          {filtered ? "Try a different search or clear your filters."
-            : "Push a bookmark with shl push, then propose it here, or run shl pr to open an anonymous proposal."}
-        </EmptyDescription>
-      </EmptyHeader>
-      {filtered && <Button size="sm" variant="secondary" render={<a href={base} />}>Clear filters</Button>}
-    </Empty>
+    <EmptyState
+      title={filtered ? "No matching proposals" : "No proposals yet"}
+      action={filtered && <Button size="sm" variant="secondary" render={<a href={base} />}>Clear filters</Button>}
+    >
+      {filtered ? "Try a different search or clear your filters."
+        : "Push a bookmark with shl push, then propose it here, or run shl pr to open an anonymous proposal."}
+    </EmptyState>
   );
 }
 
@@ -89,7 +79,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
   const defaultSort = (hasText: boolean) => hasText ? "relevance" : "recent";
   const sort = selectedSort === "oldest" || selectedSort === "recent" ? selectedSort : defaultSort(Boolean(parsed.text));
   const ready = searchParams.get("ready") === "1" || parsed.ready;
-  const offset = Math.min(2147483647, Math.max(0, Number.parseInt(searchParams.get("offset") ?? "0", 10) || 0));
+  const offset = pageOffset(searchParams);
 
   const base = projectHref(path, "/proposals");
   const hrefFor = (change: { state?: string; author?: string; sort?: string; q?: string; ready?: boolean; offset?: number }) => {
@@ -138,7 +128,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
           linkClassName="max-sm:px-1.5"
           items={(["open", "draft", "merged", "closed"] as const).map((id) => ({
             id,
-            label: stateLabels[id],
+            label: PROPOSAL_STATES[id].label,
             href: hrefFor({ state: id, offset: 0 }),
             count: index.counts[id],
             countLabel: "proposals",
@@ -160,12 +150,11 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
           ) : (
             <EmptyPage base={base} filtered={filtered} />
           )}
-          {(offset > 0 || page.more) && (
-            <nav aria-label="Proposal pages" className="flex gap-2">
-              {offset > 0 && <Button size="sm" variant="secondary" render={<a href={hrefFor({ offset: Math.max(0, offset - PAGE_SIZE) })} />}>Previous</Button>}
-              {page.more && <Button size="sm" variant="secondary" render={<a href={hrefFor({ offset: offset + PAGE_SIZE })} />}>Next</Button>}
-            </nav>
-          )}
+          <PageLinks
+            label="Proposal pages"
+            previous={offset > 0 ? hrefFor({ offset: Math.max(0, offset - PAGE_SIZE) }) : null}
+            next={page.more ? hrefFor({ offset: offset + PAGE_SIZE }) : null}
+          />
 
           {state === "open" && !filtered && index.recently_merged.length > 0 && (
             <div className="flex min-w-0 flex-col gap-2">
@@ -180,9 +169,11 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
                           <span className="text-muted-foreground">#{proposal.number}</span> {proposal.title}
                         </span>
                         <Badge size="sm" className="border-border font-bold">{proposal.source_ref}</Badge>
-                        <span className="ms-auto shrink-0 text-caption text-muted-foreground">
-                          merged {age(proposal.merged_at)}
-                        </span>
+                        {proposal.merged_at && (
+                          <span className="ms-auto shrink-0 text-caption text-muted-foreground">
+                            merged <Time value={proposal.merged_at} />
+                          </span>
+                        )}
                       </a>
                     </li>
                   ))}
@@ -209,7 +200,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
                   <li key={bookmark.name} className="flex items-center justify-between gap-2">
                     <span className="flex min-w-0 flex-col text-caption">
                       <span className="truncate font-bold">{bookmark.name}</span>
-                      <span className="text-muted-foreground">head committed {age(bookmark.head_committed_at)}</span>
+                      <span className="text-muted-foreground">head committed <Time value={bookmark.head_committed_at} /></span>
                     </span>
                     <Button
                       size="sm"
@@ -252,7 +243,7 @@ function ProposalRow({ path, proposal, checksRequired }: { path: string; proposa
     ? "Stack unavailable"
     : proposal.next_group_mergeable
       ? "Ready to merge"
-      : proposal.state === "open" ? "Not ready to merge" : stateLabels[proposal.state];
+      : proposal.state === "open" ? "Not ready to merge" : PROPOSAL_STATES[proposal.state].label;
   return (
     <li>
       <a
@@ -277,7 +268,7 @@ function ProposalRow({ path, proposal, checksRequired }: { path: string; proposa
           <span className="flex min-w-0 flex-wrap items-center gap-2 text-caption text-muted-foreground">
             <Badge size="sm" className="max-w-full truncate border-border font-bold">{proposal.source_ref} → {proposal.to_bookmark}</Badge>
             <span className="truncate">
-              {proposal.head_change_id && `${proposal.head_change_id.slice(0, 8)} · `}{proposal.change_count ?? "?"} changes · by {proposal.author} · updated {age(proposal.updated_at)}
+              {proposal.head_change_id && `${shortId(proposal.head_change_id)} · `}{proposal.change_count ?? "?"} {plural(proposal.change_count ?? 0, "change")} · by {proposal.author} · updated <Time value={proposal.updated_at} />
               {proposal.closes.length > 0 && ` · closes ${proposal.closes.map((number) => `#${number}`).join(", ")}`}
             </span>
           </span>
@@ -305,7 +296,7 @@ export async function NewProposal({ path, searchParams }: { path: string; search
     <section aria-label="New proposal" className="flex min-w-0 flex-col gap-5">
       <SearchArea />
       <div className="flex min-w-0 flex-col gap-2.5">
-        <a href={back} className="text-caption font-bold text-muted-foreground focus-ring hover:text-foreground">← All proposals</a>
+        <BackLink href={back}>← All proposals</BackLink>
         <h1 className="font-display text-tab text-foreground">
           Propose {bookmark || "a bookmark"}
         </h1>
@@ -325,7 +316,7 @@ export async function NewProposal({ path, searchParams }: { path: string; search
                     <li key={candidate.name} className="flex items-center justify-between gap-3 rounded-sm border p-2.5">
                       <span className="flex min-w-0 flex-col text-caption">
                         <span className="font-bold">{candidate.name}</span>
-                        <span className="text-muted-foreground">{candidate.head_change_prefix} · head committed {age(candidate.head_committed_at)}</span>
+                        <span className="text-muted-foreground">{candidate.head_change_prefix} · head committed <Time value={candidate.head_committed_at} /></span>
                       </span>
                       <Button size="sm" variant="secondary" render={<a href={`${projectHref(path, "/proposals/new")}?bookmark=${encodeURIComponent(candidate.name)}`} />}>Propose</Button>
                     </li>
@@ -370,7 +361,7 @@ async function Preview({ path, bookmark, target }: { path: string; bookmark: str
   const targets = refs.bookmarks.filter((ref) => !ref.conflicted && ref.name !== bookmark).map((ref) => ref.name);
   const { preview, error } = await proposalPreview(path, bookmark, selected).then(
     (preview) => ({ preview, error: null }),
-    (error: unknown) => ({ preview: null, error: error instanceof Error ? error.message : String(error) }),
+    (error: unknown) => ({ preview: null, error: errorMessage(error) }),
   );
   return (
     <NewProposalForm

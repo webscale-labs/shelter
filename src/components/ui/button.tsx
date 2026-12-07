@@ -2,10 +2,10 @@
 
 import * as React from "react"
 import { useRender } from "@base-ui/react/use-render"
-import Loading03Icon from "@hugeicons/core-free-icons/Loading03Icon"
-import { HugeiconsIcon } from "@hugeicons/react"
 import { cva, type VariantProps } from "class-variance-authority"
 
+import { Spinner } from "@/components/ui/spinner"
+import { TickPath } from "@/components/ui/tick"
 import { cn, followPress } from "@/lib/utils"
 
 /* Fill variants flash green on success. `!` beats their hover fill. */
@@ -137,7 +137,7 @@ function ButtonStatusContent({ children }: { children: React.ReactNode }) {
           "group-data-[status=loading]/button:opacity-100 group-data-[status=loading]/button:scale-100 group-data-[status=loading]/button:blur-[0px]"
         )}
       >
-        <HugeiconsIcon data-slot="spinner" icon={Loading03Icon} strokeWidth={2} className="animate-spin" />
+        <Spinner />
       </span>
       <span aria-hidden className={cn(swap, "inline-flex opacity-0 group-data-[status=success]/button:opacity-100")}>
         {/* One stroke normalised to `pathLength="1"`, so the dash offset draws it, as in Checkbox. */}
@@ -149,9 +149,7 @@ function ButtonStatusContent({ children }: { children: React.ReactNode }) {
           strokeLinecap="round"
           strokeLinejoin="round"
         >
-          <path
-            d="M5 14L8.5 17.5L19 6.5"
-            pathLength={1}
+          <TickPath
             className={cn(
               "[stroke-dasharray:1] [stroke-dashoffset:1] transition-[stroke-dashoffset,var(--theme-color-properties)] duration-draw ease-out",
               "group-data-[status=success]/button:[stroke-dashoffset:0] group-data-[status=success]/button:delay-draw"

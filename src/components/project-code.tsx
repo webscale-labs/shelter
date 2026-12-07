@@ -18,8 +18,9 @@ import { type Failed, Problem, errorMessage, settle } from "@/components/problem
 import { CodeFileTree, type TreeDir } from "@/components/code-file-tree";
 import { FileIcon, entryIcons } from "@/components/file-icon";
 import type { FileIconName } from "@/components/file-icons.generated";
-import { CommitLine, Entries, FileContent } from "@/components/project-files";
-import { Age } from "@/components/project-overview";
+import { CommitLine } from "@/components/commit-line";
+import { Entries, FileContent } from "@/components/project-files";
+import { Time } from "@/components/time";
 import { RevsetField, type RevsetRefs } from "@/components/revset-field";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -46,7 +47,9 @@ import {
   rangeSides,
   revsetRefs,
   withSearch,
+  pageOffset,
 } from "@/lib/project-route";
+import { commitAuthor, firstLine } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 /** Changes of a page of the rail and of the History tab. */
@@ -71,7 +74,7 @@ function railState(searchParams: { get(name: string): string | null }): RailStat
   const revset = searchParams.get("revset")?.trim() ?? "";
   return {
     revset: revset === DEFAULT_LINE ? "" : revset,
-    offset: Math.max(0, Number.parseInt(searchParams.get("offset") ?? "0", 10) || 0),
+    offset: pageOffset(searchParams),
     tab: searchParams.get("tab") === "history" ? "history" : "symbols",
   };
 }
@@ -659,8 +662,8 @@ function ChangeRow({
   current: boolean;
   note?: ReactNode;
 }) {
-  const title = commit.description.split("\n")[0] || "(no description set)";
-  const author = commit.author.name || commit.author.email;
+  const title = firstLine(commit);
+  const author = commitAuthor(commit);
   return (
     <li className={cn("group relative px-3 py-2", current ? "bg-accent-subtle" : "hover:bg-secondary/50")}>
       <div className="flex min-w-0 items-center gap-2 text-caption">
@@ -681,7 +684,7 @@ function ChangeRow({
         )}
         <span className="ms-auto min-w-0 truncate text-muted-foreground">
           {author && `${author} · `}
-          <Age timestamp={commit.author.timestamp} />
+          <Time value={commit.author.timestamp} format="narrow" />
         </span>
       </div>
       <div className="flex min-w-0 items-baseline gap-2">

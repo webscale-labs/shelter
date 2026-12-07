@@ -69,7 +69,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Toggle } from "@/components/ui/toggle"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { cn, durationMs } from "@/lib/utils"
+import { TICK_PATH } from "@/components/ui/tick"
+import { cn, durationMs, EASE_OUT, isApplePlatform, prefersReducedMotion } from "@/lib/utils"
 
 /*
  * A CodeMirror 6 markdown editor. The markdown string is the only state: decorations, the
@@ -103,14 +104,10 @@ type MarkdownUploadResult = { url: string; alt?: string }
 /* jj prints change IDs with the letters k to z. Three letters is enough to start suggesting. */
 const changeIdTrigger = /[k-z]{3,32}$/
 
-const EASE_OUT = "cubic-bezier(0.23, 1, 0.32, 1)"
 const SANS = "var(--font-sans, ui-serif, Georgia, serif)"
 const MONO = "var(--font-mono, ui-monospace, monospace)"
 const DISPLAY = "var(--font-display, ui-serif, Georgia, serif)"
 const THEME_COLORS = "var(--theme-color-properties)"
-
-const isMac =
-  typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent)
 
 /* ------------------------------------------------------------------------------------------ */
 /* Commands. Each works on every selection range and toggles: run twice, get the input back. */
@@ -629,7 +626,7 @@ function uploadFiles(
 /* The approach follows codemirror-markdown-hybrid (MIT) but works from the lezer syntax tree.  */
 /* ------------------------------------------------------------------------------------------ */
 
-const CHECK_PATH = '<path d="M5 14L8.5 17.5L19 6.5" pathLength="1"/>'
+const CHECK_PATH = `<path d="${TICK_PATH}" pathLength="1"/>`
 
 function toggleTaskAt(view: EditorView, pos: number, checked: boolean) {
   if (view.state.readOnly) return
@@ -1361,7 +1358,7 @@ function glideFrame(frame: HTMLElement, editor: HTMLElement) {
     last = next
     // A hidden panel reports 0; showing it again shouldn't grow from nothing.
     if (!previous || !next || Math.abs(previous - next) < 0.5) return
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return
+    if (prefersReducedMotion()) return
     const border = frame.offsetHeight - frame.clientHeight
     const start = glide ? parseFloat(getComputedStyle(frame).height) : previous + border
     glide?.cancel()
@@ -1408,8 +1405,8 @@ const tooltipKbd =
 function ShortcutKeys({ shortcut }: { shortcut: Shortcut }) {
   return (
     <KbdGroup data-slot="markdown-editor-shortcut" className="gap-0.5">
-      <Kbd keys={isMac ? "Meta" : "Control"} className={tooltipKbd}>
-        {isMac ? "⌘" : "Ctrl"}
+      <Kbd keys={isApplePlatform() ? "Meta" : "Control"} className={tooltipKbd}>
+        {isApplePlatform() ? "⌘" : "Ctrl"}
       </Kbd>
       {shortcut.shift && (
         <Kbd keys="Shift" className={tooltipKbd}>
@@ -1425,7 +1422,7 @@ function ShortcutKeys({ shortcut }: { shortcut: Shortcut }) {
 
 function ariaShortcut(shortcut: Shortcut | undefined) {
   if (!shortcut) return undefined
-  return [isMac ? "Meta" : "Control", shortcut.shift && "Shift", shortcut.key.toUpperCase()].filter(Boolean).join("+")
+  return [isApplePlatform() ? "Meta" : "Control", shortcut.shift && "Shift", shortcut.key.toUpperCase()].filter(Boolean).join("+")
 }
 
 function ToolbarTooltip({ label, shortcut, children }: { label: string; shortcut?: Shortcut; children: React.ReactElement }) {

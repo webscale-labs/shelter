@@ -10,16 +10,18 @@ import { proposalRangeThreads, proposalThreads } from "$/proposals/threads";
 import type { DiffThread, DiffThreads } from "$/proposals/threads";
 import type { ProposalReviewProgress } from "$/proposals/reviews";
 import { proposalEvolution, proposalInterdiff } from "$/proposals/rpc";
+import { EmptyState } from "@/components/empty-state";
 import { FileIcon, fileIconName } from "@/components/file-icon";
 import { LiningFigures } from "@/components/lining-figures";
 import { Problem, errorMessage } from "@/components/problem";
 import { SectionNav } from "@/components/shell/section-nav";
+import { Time } from "@/components/time";
 import { ChangeId } from "@/components/ui/change-id";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { toDiffFile } from "@/lib/diff-files";
+import { plural, shortId } from "@/lib/format";
 import { commitRev, projectHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
@@ -49,8 +51,6 @@ import {
   mergedRange,
   pendingCommentCount,
   progressLabel,
-  shortId,
-  timeAgo,
   unmergedChanges,
   unmergedGroups,
   unmergedRange,
@@ -290,7 +290,7 @@ export async function ProposalFiles({ path, detail, searchParams, progress }: Pr
           viewed={viewed ?? []}
           unresolved={unresolved}
           focus={focus}
-          title={`${diff.files.length} ${diff.files.length === 1 ? "file" : "files"}`}
+          title={`${diff.files.length} ${plural(diff.files.length, "file")}`}
           summary={viewedEditable ? viewedLabel(progress) : undefined}
         />
         <div className="flex min-w-0 flex-1 flex-col gap-3">
@@ -301,12 +301,7 @@ export async function ProposalFiles({ path, detail, searchParams, progress }: Pr
             </Card>
           )}
           {diff.files.length === 0 ? (
-            <Empty className="border border-dashed border-border bg-card">
-              <EmptyHeader>
-                <EmptyTitle>No changes</EmptyTitle>
-                <EmptyDescription>This scope changes no files against its base.</EmptyDescription>
-              </EmptyHeader>
-            </Empty>
+            <EmptyState title="No changes">This scope changes no files against its base.</EmptyState>
           ) : (
             <ReviewDiff
               key={`${range.from}:${range.to}`}
@@ -461,7 +456,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
       <div className="flex flex-wrap items-center gap-3">
         <div className="min-w-0 flex-1">
           <h2 className="text-label font-bold text-foreground">
-            {groups.length} {groups.length === 1 ? "group" : "groups"} · oldest first
+            {groups.length} {plural(groups.length, "group")} · oldest first
           </h2>
           <p className="text-caption text-muted-foreground">{progressLabel(progress)}</p>
         </div>
@@ -487,7 +482,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
             All unmerged changes ({changes.length})
           </div>
           <div className="border-t border-border px-3.5 py-2.5 font-mono text-caption text-muted-foreground">
-            {detail.proposal.to_bookmark} · base {shortId(detail.proposal.base_commit_id)}
+            {detail.proposal.to_bookmark}{detail.proposal.base_commit_id && ` · base ${shortId(detail.proposal.base_commit_id)}`}
           </div>
           <ul className="flex flex-col">
             {merged.map((group) => (
@@ -520,7 +515,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
                     <span className="font-bold text-foreground"><LiningFigures>{groupLabel(detail, group)}</LiningFigures></span>
                   )}
                   <span className="ms-auto text-caption text-muted-foreground">
-                    {group.change_ids.length} {group.change_ids.length === 1 ? "change" : "changes"}
+                    {group.change_ids.length} {plural(group.change_ids.length, "change")}
                   </span>
                 </div>
                 <ul>
@@ -555,12 +550,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
             </Card>
           )}
           {selectedCommit === null || selectedId === null ? (
-            <Empty className="border border-dashed border-border bg-card">
-              <EmptyHeader>
-                <EmptyTitle>No change selected</EmptyTitle>
-                <EmptyDescription>The proposal has no unmerged change to show.</EmptyDescription>
-              </EmptyHeader>
-            </Empty>
+            <EmptyState title="No change selected">The proposal has no unmerged change to show.</EmptyState>
           ) : (
             <>
               <Card size="sm" className="gap-2.5 px-4 py-3.5">
@@ -621,7 +611,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
 
               <div className="flex flex-wrap items-center gap-3">
                 <span className="text-caption text-muted-foreground">
-                  {diff ? `${diff.files.length} ${diff.files.length === 1 ? "file" : "files"} in this view` : "No diff"}
+                  {diff ? `${diff.files.length} ${plural(diff.files.length, "file")} in this view` : "No diff"}
                 </span>
                 {diff && diffStats(diff)}
                 <SectionNav
@@ -707,7 +697,7 @@ function revisionCell(revision: EvolutionRevision) {
         )}
       </span>
       <span className="text-caption text-muted-foreground">
-        {timeAgo(detail.created_at)} · {detail.actor ?? "unknown"}
+        <Time value={detail.created_at} /> · {detail.actor ?? "unknown"}
       </span>
       <span className="flex flex-wrap items-center gap-1 text-caption text-muted-foreground">
         base <ChangeId id={detail.base_commit_id} prefixLength={0} aria-label="Copy base commit ID" className="text-caption" />
@@ -758,7 +748,7 @@ function InterdiffCard({
           {interdiffStatusLabel(change.status)}
         </Badge>
         <span className="ms-auto text-caption text-muted-foreground">
-          {diff ? `${diff.files.length} ${diff.files.length === 1 ? "file" : "files"}` : "no diff"}
+          {diff ? `${diff.files.length} ${plural(diff.files.length, "file")}` : "no diff"}
         </span>
       </div>
       {diff === null ? (
@@ -833,7 +823,7 @@ export async function ProposalEvolution({ path, detail, searchParams }: Proposal
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <h2 className="text-label font-bold text-foreground">
-        <LiningFigures>{`${evolution.revisions.length} ${evolution.revisions.length === 1 ? "revision" : "revisions"}`}</LiningFigures>
+        <LiningFigures>{`${evolution.revisions.length} ${plural(evolution.revisions.length, "revision")}`}</LiningFigures>
       </h2>
       {threads instanceof Error && (
         <Card size="sm" className="border-warning/60 px-3.5 py-2.5">
@@ -937,12 +927,7 @@ export async function ProposalEvolution({ path, detail, searchParams }: Proposal
           </div>
 
           {interdiffResult.changes.length === 0 ? (
-            <Empty className="border border-dashed border-border bg-card">
-              <EmptyHeader>
-                <EmptyTitle>No interdiff</EmptyTitle>
-                <EmptyDescription>These revisions hold the same changes.</EmptyDescription>
-              </EmptyHeader>
-            </Empty>
+            <EmptyState title="No interdiff">These revisions hold the same changes.</EmptyState>
           ) : (
             interdiffResult.changes.map((change) => (
               <InterdiffCard

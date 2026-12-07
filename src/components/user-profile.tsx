@@ -1,17 +1,17 @@
 import type { Profile, ProfileActivity, ProfileSection } from "$/profiles";
-import { timeAgo } from "@/components/proposals/review-data";
 import { siteLinks } from "@/components/shell/links";
 import { SectionNav } from "@/components/shell/section-nav";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Time } from "@/components/time";
+import { plural } from "@/lib/format";
 import { projectHref } from "@/lib/project-route";
+import { PROPOSAL_STATES } from "@/lib/proposal-states";
 
-const joinedDate = new Intl.DateTimeFormat("en", { month: "long", year: "numeric", timeZone: "UTC" });
 const caption = "text-caption text-muted-foreground";
 const row = "focus-ring flex min-w-0 flex-col gap-[3px] p-3 hover:bg-secondary/60 md:flex-row md:items-center md:gap-3 md:px-3.5";
-const states = { draft: "Draft", open: "Open", closed: "Closed", merged: "Merged" };
 const verbs = {
   opened_issue: "Opened",
   opened_proposal: "Proposed",
@@ -43,9 +43,9 @@ export function UserProfile({ profile, section }: { profile: Profile; section: P
         </div>
         {profile.bio && <p className="wrap-anywhere whitespace-pre-line text-label">{profile.bio}</p>}
         <ul className="grid gap-3 text-caption">
-          <li>{profile.signingKeys} signing {profile.signingKeys === 1 ? "key" : "keys"}</li>
-          <li>Joined <time dateTime={profile.joinedAt}>{joinedDate.format(new Date(profile.joinedAt))}</time></li>
-          <li>Maintains {profile.projectCount} {profile.projectCount === 1 ? "project" : "projects"}</li>
+          <li>{profile.signingKeys} signing {plural(profile.signingKeys, "key")}</li>
+          <li>Joined <Time value={profile.joinedAt} format="month" /></li>
+          <li>Maintains {profile.projectCount} {plural(profile.projectCount, "project")}</li>
         </ul>
         {profile.isSelf && <Button render={<a href={siteLinks.settings} />} variant="secondary" size="sm" className="md:h-8 md:text-label">Edit profile</Button>}
       </aside>
@@ -74,8 +74,8 @@ export function UserProfile({ profile, section }: { profile: Profile; section: P
                           {project.description && <p className="wrap-anywhere text-caption">{project.description}</p>}
                         </div>
                         <span className={caption}>
-                          {project.openProposals > 0 && `${project.openProposals} open ${project.openProposals === 1 ? "proposal" : "proposals"} · `}
-                          updated <RelativeTime value={project.updatedAt} />
+                          {project.openProposals > 0 && `${project.openProposals} open ${plural(project.openProposals, "proposal")} · `}
+                          updated <Time value={project.updatedAt} />
                         </span>
                       </a>
                     </li>
@@ -95,9 +95,9 @@ export function UserProfile({ profile, section }: { profile: Profile; section: P
                     <a href={projectHref(proposal.path, "/proposals/[number]", { number: proposal.number })} className={row}>
                       <div className="min-w-0 flex-1">
                         <p className="wrap-anywhere text-label font-bold">{proposal.title}</p>
-                        <p className={`wrap-anywhere ${caption}`}>{proposal.path} #{proposal.number} · Updated <RelativeTime value={proposal.updatedAt} /></p>
+                        <p className={`wrap-anywhere ${caption}`}>{proposal.path} #{proposal.number} · Updated <Time value={proposal.updatedAt} /></p>
                       </div>
-                      <Badge size="sm" className="self-start md:self-auto">{states[proposal.state]}</Badge>
+                      <Badge size="sm" tone={PROPOSAL_STATES[proposal.state].tone} className="self-start md:self-auto">{PROPOSAL_STATES[proposal.state].label}</Badge>
                     </a>
                   </li>
                 ))}
@@ -126,7 +126,7 @@ function Activity({ items, recent = false }: { items: ProfileActivity[]; recent?
                   {isIssue ? `#${number} ${title}` : `“${title}”`}
                 </a>{" "}
                 {kind === "merged_proposal" && <>into <a className="focus-ring rounded-sm hover:underline" href={projectHref(path)}>{path}</a>{" "}</>}
-                · <RelativeTime value={at} />
+                · <Time value={at} />
               </li>
             );
           })}
@@ -134,10 +134,6 @@ function Activity({ items, recent = false }: { items: ProfileActivity[]; recent?
       )}
     </Card>
   );
-}
-
-function RelativeTime({ value }: { value: string }) {
-  return <time dateTime={value} title={value}>{timeAgo(value)}</time>;
 }
 
 function Empty({ text }: { text: string }) {

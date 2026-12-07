@@ -4,10 +4,7 @@ import * as React from "react"
 import { Avatar as AvatarPrimitive } from "@base-ui/react/avatar"
 import { useRender } from "@base-ui/react/use-render"
 
-import { cn } from "@/lib/utils"
-
-// Our parts merge classes with `cn`, so they take string classNames only.
-type WithClassName<Props> = Omit<Props, "className"> & { className?: string }
+import { cn, type WithClassName } from "@/lib/utils"
 
 function Avatar({
   className,

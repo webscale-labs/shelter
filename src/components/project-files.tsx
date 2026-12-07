@@ -1,18 +1,15 @@
 import GitMergeIcon from "@hugeicons/core-free-icons/GitMergeIcon";
 import LinkSquare02Icon from "@hugeicons/core-free-icons/LinkSquare02Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { type CommitSummary, type FileView as File, type PathView, type TreeEntry } from "$/reads";
+import { type FileView as File, type PathView, type TreeEntry } from "$/reads";
+import { EmptyState } from "@/components/empty-state";
 import { FileIcon, entryIcons } from "@/components/file-icon";
 import { FileView } from "@/components/file-view";
-import { Age } from "@/components/project-overview";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
-import { ChangeId } from "@/components/ui/change-id";
 import { CopyRawButton } from "@/components/copy-raw-button";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { formatSize } from "@/lib/format";
 import { codeHref, rawHref } from "@/lib/project-route";
-import { cn } from "@/lib/utils";
 
 /** The icon of `entry` (see `entryIcons`); a conflict gets the merge glyph. */
 function EntryIcon({ entry }: { entry: TreeEntry }) {
@@ -26,74 +23,13 @@ function EntryIcon({ entry }: { entry: TreeEntry }) {
 const IMAGE = /\.(png|jpe?g|gif|webp|avif|ico|svg)$/i;
 
 /**
- * The change a page shows: its author, change ID, commit ID, the first line of its description,
- * and when it was authored. With `href`, the whole row links there (its description is the link,
- * stretched over the row; the change ID still copies) and ends with "View change →".
- */
-export function CommitLine({ commit, href }: { commit: CommitSummary; href?: string }) {
-  const title = commit.description.split("\n")[0] || "(no description set)";
-  const author = commit.author.name || commit.author.email;
-  return (
-    <Card
-      size="sm"
-      className={cn(
-        "relative flex-row items-center gap-3 px-3 py-2 text-caption",
-        href && "group/commit focus-ring outline-transparent hover:bg-secondary/50 has-[a:focus-visible]:outline-ring",
-      )}
-    >
-      <Avatar size="sm" className="max-sm:hidden">
-        <AvatarFallback>{author.slice(0, 1)}</AvatarFallback>
-      </Avatar>
-      <span className="shrink-0 font-bold text-foreground max-sm:hidden">{author}</span>
-      <ChangeId id={commit.changeId} prefixLength={commit.changePrefixLen} className="relative z-10 shrink-0" />
-      <span className="shrink-0 font-mono text-muted-foreground max-md:hidden">
-        {commit.commitId.slice(0, Math.max(8, commit.commitPrefixLen))}
-      </span>
-      {href ? (
-        <a
-          href={href}
-          title={commit.description}
-          className="min-w-0 flex-1 truncate text-foreground outline-none after:absolute after:inset-0 after:rounded-[inherit]"
-        >
-          {title}
-        </a>
-      ) : (
-        <span title={commit.description} className="min-w-0 flex-1 truncate text-foreground">
-          {title}
-        </span>
-      )}
-      {commit.conflicted && (
-        <Badge tone="warning" size="sm">
-          Conflicted
-        </Badge>
-      )}
-      <span className="shrink-0 text-muted-foreground">
-        <Age timestamp={commit.author.timestamp} />
-      </span>
-      {href && (
-        <span aria-hidden className="shrink-0 text-accent group-hover/commit:text-accent-hover">
-          View change →
-        </span>
-      )}
-    </Card>
-  );
-}
-
-/**
  * The entries of the directory `view`, each a link to its path at the same revision with the
  * query `search` (the Changes rail's), when there is one.
  */
 export function Entries({ path, view, search }: { path: string; view: PathView; search?: { toString(): string } }) {
   const entries = view.entries ?? [];
   if (entries.length === 0) {
-    return (
-      <Empty className="border border-dashed border-border bg-card">
-        <EmptyHeader>
-          <EmptyTitle>Empty directory</EmptyTitle>
-          <EmptyDescription>This revision has no files here.</EmptyDescription>
-        </EmptyHeader>
-      </Empty>
-    );
+    return <EmptyState title="Empty directory">This revision has no files here.</EmptyState>;
   }
   const base = view.path === "" ? "" : `${view.path}/`;
   return (
@@ -262,10 +198,4 @@ function FileBody({ view, file, raw }: { view: PathView; file: File; raw: string
       )}
     </>
   );
-}
-
-function formatSize(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }

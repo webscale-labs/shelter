@@ -1,11 +1,13 @@
 import { assignedIssues, type AssignedIssue, type AssignedIssueQuery } from "$/assigned_issues";
+import { EmptyState } from "@/components/empty-state";
+import { IssueStateNav } from "@/components/issue-lists";
+import { PageLinks } from "@/components/page-links";
 import { IssueVote } from "@/components/project-issue-controls";
 import { SearchArea } from "@/components/shell/command-palette";
-import { SectionNav } from "@/components/shell/section-nav";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
-import { projectHref } from "@/lib/project-route";
+import { plural } from "@/lib/format";
+import { pageOffset, projectHref } from "@/lib/project-route";
 import { AssignmentFilters } from "./filters";
 import type { PageProps } from "./$types";
 
@@ -17,7 +19,7 @@ export default async function AssignedIssuesPage({ request: { searchParams } }: 
     state: searchParams.get("state") === "closed" ? "closed" : "open",
     project: searchParams.get("project") ?? "",
     sort: selectedSort === "newest" || selectedSort === "oldest" ? selectedSort : "votes",
-    offset: Math.min(2147483647, Math.max(0, Number.parseInt(searchParams.get("offset") ?? "0", 10) || 0)),
+    offset: pageOffset(searchParams),
   };
   const page = await assignedIssues(query);
   const href = (change: Partial<AssignedIssueQuery>) => {
@@ -35,19 +37,7 @@ export default async function AssignedIssuesPage({ request: { searchParams } }: 
       <SearchArea />
       <section aria-label="Assigned issues" className="flex min-w-0 flex-col gap-4 md:gap-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <SectionNav
-            label="Issue state"
-            size="lg"
-            plainCounts
-            className="max-sm:w-full"
-            listClassName="max-sm:w-full"
-            linkClassName="max-sm:grow max-sm:basis-0"
-            active={query.state}
-            items={[
-              { id: "open", label: "Open", href: href({ state: "open", offset: 0 }), count: page.open, countLabel: "open issues" },
-              { id: "closed", label: "Closed", href: href({ state: "closed", offset: 0 }), count: page.closed, countLabel: "closed issues" },
-            ]}
-          />
+          <IssueStateNav active={query.state} open={page.open} closed={page.closed} href={(state) => href({ state, offset: 0 })} />
           <AssignmentFilters base={base} query={query} projects={page.projects} />
         </div>
 
@@ -58,20 +48,19 @@ export default async function AssignedIssuesPage({ request: { searchParams } }: 
             </ul>
           </Card>
         ) : (
-          <Empty className="border border-dashed border-border bg-card">
-            <EmptyHeader>
-              <EmptyTitle>No {query.state} assigned issues</EmptyTitle>
-              <EmptyDescription>{query.offset ? "There are no more results." : query.project ? "No issues in this project match the selected state." : "Issues assigned to you will appear here."}</EmptyDescription>
-            </EmptyHeader>
-            {query.project && <Button size="sm" variant="secondary" render={<a href={href({ project: "", offset: 0 })} />}>All projects</Button>}
-          </Empty>
+          <EmptyState
+            title={`No ${query.state} assigned issues`}
+            action={query.project && <Button size="sm" variant="secondary" render={<a href={href({ project: "", offset: 0 })} />}>All projects</Button>}
+          >
+            {query.offset ? "There are no more results." : query.project ? "No issues in this project match the selected state." : "Issues assigned to you will appear here."}
+          </EmptyState>
         )}
-        {(page.previousOffset != null || page.nextOffset != null) && (
-          <nav aria-label="Issue pages" className="flex justify-end gap-2">
-            {page.previousOffset != null && <Button size="sm" variant="secondary" render={<a href={href({ offset: page.previousOffset })} />}>Previous</Button>}
-            {page.nextOffset != null && <Button size="sm" variant="secondary" render={<a href={href({ offset: page.nextOffset })} />}>Next</Button>}
-          </nav>
-        )}
+        <PageLinks
+          label="Issue pages"
+          className="justify-end"
+          previous={page.previousOffset != null ? href({ offset: page.previousOffset }) : null}
+          next={page.nextOffset != null ? href({ offset: page.nextOffset }) : null}
+        />
       </section>
     </>
   );
@@ -79,9 +68,8 @@ export default async function AssignedIssuesPage({ request: { searchParams } }: 
 
 function AssignmentRow({ item }: { item: AssignedIssue }) {
   const proposalStatus = item.openProposals > 0
-    ? item.openProposals === 1 ? "1 active linked proposal" : `${item.openProposals} active linked proposals`
-    : item.mergedProposals === 1 ? "1 merged linked proposal"
-      : item.mergedProposals > 1 ? `${item.mergedProposals} merged linked proposals` : null;
+    ? `${item.openProposals} active linked ${plural(item.openProposals, "proposal")}`
+    : item.mergedProposals > 0 ? `${item.mergedProposals} merged linked ${plural(item.mergedProposals, "proposal")}` : null;
   return (
     <li className="relative flex items-start gap-3 px-3 py-3 hover:bg-secondary/40 md:items-center md:px-3.5">
       <div className="relative z-10 shrink-0">

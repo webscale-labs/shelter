@@ -37,12 +37,6 @@ export function diffAnchor(toCommit: string | null, commitDiff: boolean): DiffAn
   return { toCommit, oldSideSafe: commitDiff };
 }
 
-/** A short form of a change or commit ID for dense rows: its first 8 characters. */
-export function shortId(id: string | null | undefined): string {
-  if (!id) return "";
-  return id.length > 8 ? `${id.slice(0, 8)}…` : id;
-}
-
 /** The combined range of the merged groups: the first merged base → the last merged tip. */
 export function mergedRange(detail: ProposalDetail): { from: string; to: string } | null {
   const merged = mergedGroups(detail);
@@ -245,23 +239,4 @@ export function interdiffTotals(interdiff: ProposalInterdiff) {
     deletions += change.diff?.deletions ?? 0;
   }
   return { rewritten, rebasedOnly, added, removed, additions, deletions };
-}
-
-/** A short, human relative time for ISO timestamps. */
-export function timeAgo(iso: string | null | undefined): string {
-  if (!iso) return "";
-  const then = new Date(iso).getTime();
-  if (!Number.isFinite(then)) return "";
-  const seconds = Math.max(0, Math.round((Date.now() - then) / 1000));
-  if (seconds < 60) return "just now";
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} min ago`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours} ${hours === 1 ? "hour" : "hours"} ago`;
-  const days = Math.round(hours / 24);
-  if (days < 31) return `${days} ${days === 1 ? "day" : "days"} ago`;
-  const months = Math.round(days / 30);
-  if (months < 12) return `${months} ${months === 1 ? "month" : "months"} ago`;
-  const years = Math.round(months / 12);
-  return `${years} ${years === 1 ? "year" : "years"} ago`;
 }

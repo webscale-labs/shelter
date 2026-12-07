@@ -1,10 +1,9 @@
 "use client"
 
 import * as React from "react"
-import Loading03Icon from "@hugeicons/core-free-icons/Loading03Icon"
-import { HugeiconsIcon } from "@hugeicons/react"
 import { Toaster as Sonner, type ToasterProps } from "sonner"
 
+import { Spinner } from "@/components/ui/spinner"
 import { cn } from "@/lib/utils"
 
 /*
@@ -119,9 +118,7 @@ function Toaster({ className, style, toastOptions, ...props }: ToasterProps) {
       className={cn("toaster group font-sans!", className)}
       icons={{
         ...statusIcons,
-        loading: (
-          <HugeiconsIcon icon={Loading03Icon} strokeWidth={2} className="size-4 animate-spin text-muted-foreground" />
-        ),
+        loading: <Spinner className="size-4 text-muted-foreground" />,
       }}
       style={
         {

@@ -5,13 +5,10 @@ import { Tabs as TabsPrimitive } from "@base-ui/react/tabs"
 import { cva, type VariantProps } from "class-variance-authority"
 
 import { AnimatedNumber } from "@/components/ui/animated-number"
-import { cn } from "@/lib/utils"
+import { cn, type WithClassName } from "@/lib/utils"
 
 type TabsVariant = "line" | "segmented"
 type TabsSize = "default" | "lg" | "xl"
-
-// Our parts merge classes with `cn`, so they take string classNames only.
-type WithClassName<Props> = Omit<Props, "className"> & { className?: string }
 
 const TabsListContext = React.createContext<{ variant: TabsVariant; size: TabsSize }>({
   variant: "line",

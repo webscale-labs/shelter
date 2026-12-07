@@ -1,10 +1,11 @@
 import { type DiffView as Diff, resolveRevision, revisionDiff } from "$/reads";
 import { Problem, errorMessage } from "@/components/problem";
-import { CommitLine } from "@/components/project-files";
+import { CommitLine } from "@/components/commit-line";
 import { Card } from "@/components/ui/card";
 import { DiffView } from "@/components/ui/diff-view";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { toDiffFile } from "@/lib/diff-files";
+import { plural, shortId } from "@/lib/format";
 import { changeHref, codeHref, commitRev, compareHref } from "@/lib/project-route";
 
 /**
@@ -33,13 +34,13 @@ export async function CommitDiff({ path, rev }: { path: string; rev: string }) {
       )}
       <div className="flex flex-wrap items-center gap-3 text-caption text-muted-foreground">
         <span>
-          {diff.changed} {diff.changed === 1 ? "file" : "files"} changed
+          {diff.changed} {plural(diff.changed, "file")} changed
         </span>
         <span className="text-success">+{diff.additions}</span>
         <span className="text-destructive">−{diff.deletions}</span>
         {commit.parents.map((parent) => (
           <a key={parent} href={changeHref(path, parent)} className="font-mono text-accent">
-            parent {parent.slice(0, 8)}
+            parent {shortId(parent)}
           </a>
         ))}
         <a href={codeHref(path, commitRev(commit.commitId))} className="text-accent">

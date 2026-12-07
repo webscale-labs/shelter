@@ -81,10 +81,18 @@ export function withSearch(url: string, search?: Query): string {
   return query ? `${url}?${query}` : url;
 }
 
+/** The largest issue or proposal number and page offset: the server keeps them as `i32`. */
+const MAX_I32 = 2147483647;
+
 /** The issue or proposal number in the route param `value`, or `null` when it is not one. */
 export function scopedNumber(value: string): number | null {
   const number = Number(value);
-  return /^[1-9][0-9]*$/.test(value) && number <= 2147483647 ? number : null;
+  return /^[1-9][0-9]*$/.test(value) && number <= MAX_I32 ? number : null;
+}
+
+/** The `?offset=` of a paged list: a whole number from 0 to `MAX_I32`, 0 when absent or malformed. */
+export function pageOffset(searchParams: { get(name: string): string | null }): number {
+  return Math.min(MAX_I32, Math.max(0, Number.parseInt(searchParams.get("offset") ?? "0", 10) || 0));
 }
 
 /**
@@ -138,9 +146,7 @@ export function compareHref(
   if (query.fromId) search.set("fromId", query.fromId);
   if (query.toId) search.set("toId", query.toId);
   if (query.tab === "files") search.set("tab", "files");
-  const base = projectHref(path, "/compare");
-  const rest = search.toString();
-  return rest ? `${base}?${rest}` : base;
+  return withSearch(projectHref(path, "/compare"), search);
 }
 
 /**

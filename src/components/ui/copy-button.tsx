@@ -18,6 +18,21 @@ const swapOut = [
   "blur-[0px] group-data-copied/copy-button:opacity-0 group-data-copied/copy-button:scale-80 group-data-copied/copy-button:blur-[2px]",
 ]
 
+/* `copied` turns true on `markCopied()` and back to false `timeout` ms after the last one. */
+function useCopied(timeout: number) {
+  const [copied, setCopied] = React.useState(false)
+  const timer = React.useRef<number | undefined>(undefined)
+
+  React.useEffect(() => () => window.clearTimeout(timer.current), [])
+
+  const markCopied = React.useCallback(() => {
+    setCopied(true)
+    window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => setCopied(false), timeout)
+  }, [timeout])
+  return [copied, markCopied] as const
+}
+
 /**
  * Copies `value` to the clipboard and confirms with a tick for `timeout` ms.
  * `value` may be a function that reads the text when clicked (a fetch); it is
@@ -43,11 +58,8 @@ function CopyButton({
   timeout?: number
   copiedLabel?: string
 }) {
-  const [copied, setCopied] = React.useState(false)
-  const timer = React.useRef<number | undefined>(undefined)
+  const [copied, markCopied] = useCopied(timeout)
   const hasLabel = children != null
-
-  React.useEffect(() => () => window.clearTimeout(timer.current), [])
 
   async function handleClick(event: React.MouseEvent<HTMLButtonElement>) {
     onClick?.(event)
@@ -68,9 +80,7 @@ function CopyButton({
       return
     }
     onCopy?.(text)
-    setCopied(true)
-    window.clearTimeout(timer.current)
-    timer.current = window.setTimeout(() => setCopied(false), timeout)
+    markCopied()
   }
 
   return (
@@ -106,4 +116,4 @@ function CopyButton({
   )
 }
 
-export { CopyButton }
+export { CopyButton, useCopied }

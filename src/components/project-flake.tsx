@@ -1,14 +1,16 @@
-import type { FlakeLock, LockNode, LockRef, NixAttr, NixInput, NixOutputs, NixValue } from "$/flake";
+import type { FlakeLock, LockNode, NixAttr, NixInput, NixOutputs, NixValue } from "$/flake";
 import { type FlakeView, flakeInfo, resolveRevision } from "$/reads";
+import { EmptyState } from "@/components/empty-state";
+import { errorMessage, Problem } from "@/components/problem";
 import { FlakeOutputs } from "@/components/project-flake-outputs";
 import { FlakeBinaryCache, UseFlake } from "@/components/project-flake-use";
-import { Age } from "@/components/project-overview";
+import { Time } from "@/components/time";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
+import { type FlakeInput, flakeInputs, refLabel } from "@/lib/flake";
 import { codeHref } from "@/lib/project-route";
 
 /**
@@ -24,29 +26,17 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
   try {
     view = await flakeInfo(path, rev);
   } catch (error) {
-    return (
-      <Empty className="border border-dashed border-border bg-card">
-        <EmptyHeader>
-          <EmptyTitle>Nothing to show here</EmptyTitle>
-          <EmptyDescription>{error instanceof Error ? error.message : String(error)}</EmptyDescription>
-        </EmptyHeader>
-      </Empty>
-    );
+    return <Problem message={errorMessage(error)} />;
   }
   if (view === null) {
     // A trunk push that removes flake.nix still has an output diff.
     const commit = await resolveRevision(path, rev || "trunk()").catch(() => null);
     return (
       <div className="flex min-w-0 flex-col gap-3">
-        <Empty className="border border-dashed border-border bg-card">
-          <EmptyHeader>
-            <EmptyTitle>No flake</EmptyTitle>
-            <EmptyDescription>
-              {rev === null ? "The default bookmark" : <span className="font-mono">{rev}</span>} has no flake.nix or
-              flake.lock in its root directory.
-            </EmptyDescription>
-          </EmptyHeader>
-        </Empty>
+        <EmptyState title="No flake">
+          {rev === null ? "The default bookmark" : <span className="font-mono">{rev}</span>} has no flake.nix or
+          flake.lock in its root directory.
+        </EmptyState>
         {commit && (
           <FlakeOutputs key={commit.commit.commitId} path={path} commit={commit.commit.commitId} evaluate={false} />
         )}
@@ -69,11 +59,11 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
             <span>·</span>
             <span className="font-mono">{view.commit.commitId.slice(0, 7)}</span>
             <span>·</span>
-            <Age timestamp={view.commit.committer.timestamp} prefix="last changed" />
+            <Time value={view.commit.committer.timestamp} prefix="last changed" />
             {lockedAt !== null && (
               <>
                 <span>·</span>
-                <Age timestamp={lockedAt.toISOString()} prefix="inputs locked" />
+                <Time value={lockedAt.toISOString()} prefix="inputs locked" />
               </>
             )}
           </p>
@@ -135,7 +125,7 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
           )}
         </div>
         <aside className="flex min-w-0 w-full shrink-0 flex-col gap-2.5 lg:w-[300px]">
-          <InputsCard inputs={nix?.inputs ?? []} lock={view.lock} />
+          <InputsCard inputs={flakeInputs(nix?.inputs ?? [], view.lock)} />
           <FlakeBinaryCache path={path} />
         </aside>
       </div>
@@ -164,27 +154,15 @@ function latestInputDate(lock: FlakeLock | null): Date | null {
   return date;
 }
 
-/**
- * The flake's inputs, as the sidebar lists them: those flake.nix declares, in its order, then
- * those only flake.lock has. Each joins the root node's input of the same name in the lock file,
- * followed to the node it resolves to.
- */
-function InputsCard({ inputs, lock }: { inputs: NixInput[]; lock: FlakeLock | null }) {
-  const nodes = new Map(lock?.nodes.map((node) => [node.key, node]));
-  const lockInputs = (lock && nodes.get(lock.root)?.inputs) ?? [];
-  const names = inputs.map((input) => input.name);
-  for (const input of lockInputs) if (!names.includes(input.name)) names.push(input.name);
+/** The flake's inputs as the sidebar lists them: where each comes from and when it was locked. */
+function InputsCard({ inputs }: { inputs: FlakeInput[] }) {
   return (
     <Card className="min-w-0 gap-2">
       <h2 className="text-label font-bold text-foreground">Inputs</h2>
-      {names.length === 0 ? (
+      {inputs.length === 0 ? (
         <p className="text-caption text-muted-foreground">The flake declares no inputs.</p>
       ) : (
-        names.map((name) => {
-          const declared = inputs.find((input) => input.name === name);
-          const locked = lockInputs.find((input) => input.name === name);
-          const target = locked?.target == null ? undefined : nodes.get(locked.target);
-          const node = locked?.node != null ? target : undefined;
+        inputs.map(({ name, declared, node }) => {
           const date = modifiedDate(node?.locked?.lastModified ?? null);
           return (
             <div key={name} className="flex min-w-0 items-center gap-1.5">
@@ -204,7 +182,7 @@ function InputsCard({ inputs, lock }: { inputs: NixInput[]; lock: FlakeLock | nu
               <div className="flex-1" />
               {date && (
                 <span className="shrink-0 text-caption text-muted-foreground">
-                  <Age timestamp={date.toISOString()} />
+                  <Time value={date.toISOString()} />
                 </span>
               )}
             </div>
@@ -238,24 +216,6 @@ function Source({ declared, node }: { declared: NixInput | undefined; node: Lock
   }
   if (node?.original) return <>{refLabel(node.original)}</>;
   return <>—</>;
-}
-
-/** A flake reference as a URL-like label: `github:owner/repo/ref`, the `url`, or `path:…`. */
-export function refLabel(ref: LockRef): string {
-  const attr = (name: string) => ref.attrs.find((item) => item.name === name)?.value ?? "";
-  const suffix = ref.refName ? `/${ref.refName}` : "";
-  switch (ref.kind) {
-    case "github":
-    case "gitlab":
-    case "sourcehut":
-      return `${ref.kind}:${ref.owner}/${ref.repo}${suffix}`;
-    case "indirect":
-      return `${attr("id")}${suffix}`;
-    case "path":
-      return `path:${attr("path")}`;
-    default:
-      return ref.url ?? ref.kind ?? "";
-  }
 }
 
 /** The date of `lastModified` (seconds since the Unix epoch), unless it is negative or past what a `Date` holds. */

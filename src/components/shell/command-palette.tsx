@@ -23,7 +23,7 @@ import {
 import { DialogClose } from "@/components/ui/dialog";
 import { Kbd } from "@/components/ui/kbd";
 import { projectHref } from "@/lib/project-route";
-import { cn } from "@/lib/utils";
+import { cn, isEditableTarget } from "@/lib/utils";
 
 import { PaletteContext } from "./palette-context";
 
@@ -267,16 +267,11 @@ const panelClass = cn(
   "[animation:dogwoman-rise-in_var(--duration-fast)_var(--ease-out)_both]",
 );
 
-/** Whether `target` takes typed text, so a bare `/` belongs to it. */
-function isEditable(target: EventTarget | null) {
-  return target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select, [contenteditable]") !== null);
-}
-
 /** `/` focuses the bar while it is shown. */
 function useSlashFocus(inputRef: React.RefObject<HTMLInputElement | null>) {
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey || isEditable(event.target)) return;
+      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey || isEditableTarget(event.target)) return;
       const input = inputRef.current;
       if (!input || input.getClientRects().length === 0) return;
       event.preventDefault();

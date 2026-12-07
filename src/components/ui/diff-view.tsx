@@ -19,10 +19,10 @@ import {
   DOGWOMAN_SHIKI_THEME_NAME,
   enhanceExpandButtons,
   flashElements,
-  prefersReducedMotion,
+  stickyTopStyle,
   useHighlighterReady,
 } from "@/lib/diffs"
-import { cn, durationMs } from "@/lib/utils"
+import { cn, durationMs, EASE_OUT, isEditableTarget, prefersReducedMotion } from "@/lib/utils"
 
 /* ---------------------------------------------------------------------------------------------
  * Types
@@ -64,9 +64,6 @@ type DiffLineDiffType = "word-alt" | "word" | "char" | "none"
 
 type PierreOptions = FileDiffOptions<DiffAnnotation<unknown>, undefined>
 type TokenHandler = NonNullable<PierreOptions["onTokenEnter"]>
-
-/* Matches Collapsible: Tailwind's ease-out, the slow token to open and base to close. */
-const EASE_OUT = "cubic-bezier(0, 0, 0.2, 1)"
 
 const WIDE_QUERY = "(min-width: 1024px)"
 
@@ -524,11 +521,7 @@ function DiffFile<T = unknown>({
       role="group"
       aria-label={file.path}
       className={cn("scroll-mt-[calc(var(--diff-sticky-top,0px)+0.75rem)] overflow-clip rounded-md border bg-card", className)}
-      style={
-        stickyTop === undefined
-          ? style
-          : ({ "--diff-sticky-top": typeof stickyTop === "number" ? `${stickyTop}px` : stickyTop, ...style } as React.CSSProperties)
-      }
+      style={stickyTopStyle(stickyTop, style)}
       onKeyDown={(event) => {
         onKeyDown?.(event)
         conflictView?.onKeyDown(event)
@@ -636,11 +629,6 @@ type DiffViewProps<T> = Omit<React.ComponentProps<"div">, "children"> & {
   onTokenEnter?: TokenHandler
   onTokenLeave?: TokenHandler
   stickyTop?: number | string
-}
-
-function isEditable(target: EventTarget | undefined) {
-  if (!(target instanceof HTMLElement)) return false
-  return target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)
 }
 
 /* Tints a line and its gutter cell with Snippet's copy flash, so a jump shows where it landed. */
@@ -753,7 +741,7 @@ function DiffView<T = unknown>({
   function handleKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
     onKeyDown?.(event)
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
-    if (isEditable(event.nativeEvent.composedPath()[0])) return
+    if (isEditableTarget(event.nativeEvent.composedPath()[0])) return
     const moves: Record<string, ["file" | "hunk", 1 | -1]> = {
       n: ["file", 1],
       p: ["file", -1],

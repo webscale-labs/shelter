@@ -9,10 +9,8 @@ import { HugeiconsIcon } from "@hugeicons/react"
 import { motion, useReducedMotion } from "motion/react"
 
 import { blinkOnPick, Highlight } from "@/components/ui/highlight"
-import { cn, duration, isSecondaryClick } from "@/lib/utils"
-
-/* Wrappers take plain class strings so they compose with `cn`. */
-type WithClassName<T> = Omit<T, "className"> & { className?: string }
+import { TickPath } from "@/components/ui/tick"
+import { cn, duration, isSecondaryClick, type WithClassName } from "@/lib/utils"
 
 type PositionerProps = Pick<
   React.ComponentProps<typeof MenuPrimitive.Positioner>,
@@ -354,8 +352,7 @@ function DropdownMenuCheckboxItem({
             strokeLinejoin="round"
             className="size-4"
           >
-            {/* Tick02 geometry from HugeIcons. */}
-            <path d="M5 14L8.5 17.5L19 6.5" pathLength={1} className={cn(tickClassName)} />
+            <TickPath className={cn(tickClassName)} />
           </svg>
         </MenuPrimitive.CheckboxItemIndicator>
       </span>

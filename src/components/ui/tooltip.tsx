@@ -3,11 +3,10 @@
 import * as React from "react"
 import { Tooltip as TooltipPrimitive } from "@base-ui/react/tooltip"
 
-import { lineStats, shrinkWrapWidth, textStyleOf, useFontsVersion } from "@/lib/text-layout"
-import { cn } from "@/lib/utils"
+import { lineStats, plainText, shrinkWrapWidth, textStyleOf, useFontsVersion } from "@/lib/text-layout"
+import { cn, EASE_OUT, prefersReducedMotion } from "@/lib/utils"
 
 const TRAVEL_DURATION = 200
-const TRAVEL_EASING = "cubic-bezier(0.23, 1, 0.32, 1)"
 const TRIGGER_SELECTOR = '[data-slot="tooltip-trigger"]'
 const TEXT_SELECTOR = ':scope > [data-slot="tooltip-text"]'
 const ARROW_SELECTOR = ':scope > [data-slot="tooltip-arrow"]'
@@ -209,7 +208,7 @@ function useTooltipTravel(open: boolean, forwardedRef: React.Ref<HTMLDivElement>
       const text = node.querySelector<HTMLElement>(TEXT_SELECTOR)
       const arrow = node.querySelector<HTMLElement>(ARROW_SELECTOR)
       const arrowRect = arrow?.getBoundingClientRect()
-      const timing: KeyframeAnimationOptions = { duration: TRAVEL_DURATION, easing: TRAVEL_EASING, fill: "forwards" }
+      const timing: KeyframeAnimationOptions = { duration: TRAVEL_DURATION, easing: EASE_OUT, fill: "forwards" }
 
       // A morphing popup moves its top inline-start corner while its size changes; others slide
       // centre to centre. In right-to-left text the popup and its text hug the right edge.
@@ -288,7 +287,7 @@ function useTooltipTravel(open: boolean, forwardedRef: React.Ref<HTMLDivElement>
       const previous = group?.current
       if (group) group.current = node
       if (!previous || previous === node || !previous.isConnected) return
-      if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return
+      if (prefersReducedMotion()) return
 
       // The sibling closes in this commit or in a layout effect right after it; both have
       // landed by the microtask, which still runs before paint.
@@ -322,15 +321,6 @@ function useTooltipTravel(open: boolean, forwardedRef: React.Ref<HTMLDivElement>
     },
     [start, forwardedRef]
   )
-}
-
-/* Children that render as plain text, joined, or null for anything else. */
-function plainText(children: React.ReactNode) {
-  if (typeof children === "string" || typeof children === "number") return String(children)
-  if (Array.isArray(children) && children.every((child) => typeof child === "string" || typeof child === "number")) {
-    return children.join("")
-  }
-  return null
 }
 
 /*

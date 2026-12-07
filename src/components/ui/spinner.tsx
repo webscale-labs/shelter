@@ -4,6 +4,7 @@ import { HugeiconsIcon } from "@hugeicons/react"
 
 import { cn } from "@/lib/utils"
 
+/* Decorative: the control or toast that shows it announces the loading. */
 function Spinner({
   className,
   ...props
@@ -12,10 +13,9 @@ function Spinner({
     <HugeiconsIcon
       icon={Loading03Icon}
       strokeWidth={2}
-      role="status"
-      aria-label="Loading"
+      aria-hidden
       data-slot="spinner"
-      className={cn("size-4 shrink-0 animate-spin", className)}
+      className={cn("shrink-0 animate-spin", className)}
       {...props}
     />
   )

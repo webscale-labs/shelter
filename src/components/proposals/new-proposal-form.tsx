@@ -6,6 +6,7 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import { navigate } from "@treatjs/client";
 import { createProposal } from "$/proposals/rpc";
 import type { ProposalPreview } from "$/proposals/web_index";
+import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -14,7 +15,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { projectHref } from "@/lib/project-route";
+import { projectHref, scopedNumber } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 const EMPTY_CUTS: ReadonlySet<number> = new Set();
@@ -56,7 +57,7 @@ export function NewProposalForm({ path, bookmark, target, targets, preview, prev
     try {
       await navigate(`${projectHref(path, "/proposals/new")}?${new URLSearchParams({ bookmark, target: next })}`);
     } catch (error) {
-      setError(error instanceof Error ? error.message : String(error));
+      setError(errorMessage(error));
     } finally {
       setSwitchingTo(null);
     }
@@ -71,9 +72,8 @@ export function NewProposalForm({ path, bookmark, target, targets, preview, prev
   }
 
   function addIssue() {
-    const value = issue.trim().replace(/^#/, "");
-    const number = Number(value);
-    if (!/^[1-9]\d*$/.test(value) || number > 2147483647) {
+    const number = scopedNumber(issue.trim().replace(/^#/, ""));
+    if (number === null) {
       setIssueError("Enter an issue number, like 139.");
       return;
     }
@@ -107,7 +107,7 @@ export function NewProposalForm({ path, bookmark, target, targets, preview, prev
       );
       window.location.assign(projectHref(path, "/proposals/[number]", { number: created.proposal.number }));
     } catch (error) {
-      setError(error instanceof Error ? error.message : String(error));
+      setError(errorMessage(error));
       lock.current = false;
       setPending(false);
     }

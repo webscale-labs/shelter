@@ -6,10 +6,7 @@ import Cancel01Icon from "@hugeicons/core-free-icons/Cancel01Icon"
 import { HugeiconsIcon } from "@hugeicons/react"
 
 import { Button } from "@/components/ui/button"
-import { cn, durationMs } from "@/lib/utils"
-
-/* Matches the `--ease-out` token for the Web Animations API. */
-const EASE_OUT = "cubic-bezier(0.23, 1, 0.32, 1)"
+import { cn, durationMs, EASE_OUT, prefersReducedMotion } from "@/lib/utils"
 
 /* Dialog hands DialogContent this ref so a refused dismiss can pulse the popup. */
 const DialogPopupRefContext = React.createContext<React.RefObject<HTMLDivElement | null> | null>(null)
@@ -38,7 +35,7 @@ function Dialog({
     const popup = popupRef.current
     if (!popup) return
     pulseRef.current?.cancel()
-    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    const reduceMotion = prefersReducedMotion()
     const [property, rest, peak] = reduceMotion ? ["opacity", "0", "1"] : ["scale", "1", "1.015"]
     pulseRef.current = popup.animate(
       [

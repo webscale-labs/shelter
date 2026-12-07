@@ -2,9 +2,7 @@
 
 import { ScrollArea as ScrollAreaPrimitive } from "@base-ui/react/scroll-area"
 
-import { cn } from "@/lib/utils"
-
-type WithClassName<Props> = Omit<Props, "className"> & { className?: string }
+import { cn, type WithClassName } from "@/lib/utils"
 
 /*
  * A scroller with slim overlay scrollbars. Both scrollbars are built in, and each mounts only

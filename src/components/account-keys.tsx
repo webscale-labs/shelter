@@ -2,25 +2,23 @@
 
 import * as React from "react";
 import { refresh, TreatServerError } from "@treatjs/client";
-import { FieldErrors, FormErrors, useField, useForm } from "@treatjs/react";
+import { FormErrors, useField, useForm } from "@treatjs/react";
 import { addSigningKey, removeSigningKey, type SigningKeySummary } from "$/signing_keys";
 import { type ApiTokenSummary, type CreatedApiToken, createApiToken, revokeApiToken } from "$/tokens";
+import { EmptyNote } from "@/components/empty-state";
+import { FieldIssues } from "@/components/field-issues";
 import { GitHubSignInForm } from "@/components/github-sign-in-form";
+import { errorMessage } from "@/components/problem";
 import { siteLinks } from "@/components/shell/links";
+import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { SettingsSection } from "@/components/settings-nav";
-import { Field, FieldError } from "@/components/ui/field";
+import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Snippet } from "@/components/ui/snippet";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-
-const dateFormat = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" });
-
-function formatDate(value: string): string {
-  return dateFormat.format(new Date(value));
-}
 
 /** Asks for a fresh sign-in, which comes back to `next`. */
 function ReauthNotice({ action, next }: { readonly action: string; readonly next: string }) {
@@ -55,7 +53,7 @@ export function ApiTokensSection({ tokens }: { readonly tokens: ApiTokenSummary[
       })
       .catch((failure: unknown) => {
         if (failure instanceof TreatServerError && failure.code === "reauth-required") setReauth(true);
-        else setError(failure instanceof Error ? failure.message : String(failure));
+        else setError(errorMessage(failure));
       })
       .finally(() => setPending(false));
   }
@@ -107,9 +105,7 @@ export function ApiTokensSection({ tokens }: { readonly tokens: ApiTokenSummary[
       )}
 
       {tokens.length === 0 ? (
-        <p className="rounded-md border border-dashed px-3 py-6 text-center text-caption text-muted-foreground">
-          No tokens yet.
-        </p>
+        <EmptyNote>No tokens yet.</EmptyNote>
       ) : (
         <ul className="divide-y overflow-hidden rounded-md border">
           {tokens.map((token) => (
@@ -129,9 +125,7 @@ export function CliSessionsSection({ sessions }: { readonly sessions: ApiTokenSu
       </p>
     }>
       {sessions.length === 0 ? (
-        <p className="rounded-md border border-dashed px-3 py-6 text-center text-caption text-muted-foreground">
-          No active CLI sessions.
-        </p>
+        <EmptyNote>No active CLI sessions.</EmptyNote>
       ) : (
         <ul aria-label="CLI sessions" className="divide-y overflow-hidden rounded-md border">
           {sessions.map((session) => <TokenRow key={session.key} token={session} cli />)}
@@ -152,7 +146,7 @@ function TokenRow({ token, cli = false }: { readonly token: ApiTokenSummary; cli
     setError(null);
     revokeApiToken(token.key)
       .then(() => void refresh())
-      .catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
+      .catch((failure: unknown) => setError(errorMessage(failure)))
       .finally(() => setPending(false));
   }
 
@@ -164,8 +158,8 @@ function TokenRow({ token, cli = false }: { readonly token: ApiTokenSummary; cli
             {token.name}{cli && ` · ${keyPrefix}`}
           </span>
           <span className="text-caption text-muted-foreground">
-            {cli ? "Signed in " : "Created "}<time dateTime={token.createdAt}>{formatDate(token.createdAt)}</time>
-            {" · expires "}<time dateTime={token.expiresAt}>{formatDate(token.expiresAt)}</time>
+            {cli ? "Signed in " : "Created "}<Time value={token.createdAt} format="date" />
+            {" · expires "}<Time value={token.expiresAt} format="date" />
             {!cli && <> · <span className="font-mono">{keyPrefix}</span></>}
           </span>
         </div>
@@ -207,9 +201,7 @@ export function SigningKeysSection({
     }>
 
       {signingKeys.length === 0 ? (
-        <p className="rounded-md border border-dashed px-3 py-6 text-center text-caption text-muted-foreground">
-          No signing keys yet.
-        </p>
+        <EmptyNote>No signing keys yet.</EmptyNote>
       ) : (
         <ul className="divide-y overflow-hidden rounded-md border">
           {signingKeys.map((key) => (
@@ -222,7 +214,7 @@ export function SigningKeysSection({
                   </Badge>
                 </span>
                 <span className="truncate font-mono text-caption text-muted-foreground">{key.fingerprint}</span>
-                <span className="text-caption text-muted-foreground">Added {formatDate(key.createdAt)}</span>
+                <span className="text-caption text-muted-foreground">Added <Time value={key.createdAt} format="date" /></span>
               </div>
               <RemoveSigningKeyButton id={key.id} title={key.title} />
             </li>
@@ -250,7 +242,7 @@ export function SigningKeysSection({
               Title
             </label>
             <Input {...title.input({ placeholder: "e.g. laptop", maxLength: 100 })} />
-            <FieldError>{title.issues.length > 0 && <FieldErrors field={title} />}</FieldError>
+            <FieldIssues field={title} />
           </Field>
           <Field>
             <label htmlFor={publicKey.id} className="text-caption font-semibold">
@@ -265,7 +257,7 @@ export function SigningKeysSection({
               })}
               className="font-mono text-caption"
             />
-            <FieldError>{publicKey.issues.length > 0 && <FieldErrors field={publicKey} />}</FieldError>
+            <FieldIssues field={publicKey} />
           </Field>
           <FormErrors form={form} />
           <Button type="submit" className="self-end" disabled={form.pending}>

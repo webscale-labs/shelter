@@ -1,18 +1,18 @@
 "use client";
 
-import { FieldErrors, FormErrors, useField, useForm } from "@treatjs/react";
+import { FormErrors, useField, useForm } from "@treatjs/react";
 import { createInvite, revokeInvite, type ContributorAdmin, type ServerInviteSummary } from "$/auth";
+import { FieldIssues } from "@/components/field-issues";
 import { siteLinks } from "@/components/shell/links";
+import { Time } from "@/components/time";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuLinkItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { Field, FieldError } from "@/components/ui/field";
+import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 
-const month = new Intl.DateTimeFormat("en", { month: "short", year: "numeric", timeZone: "UTC" });
-const day = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" });
 const muted = "text-caption text-muted-foreground";
 const headings = `${muted} hidden items-center gap-4 pb-2 uppercase md:grid`;
 const inviteColumns = "md:grid-cols-[minmax(0,220px)_minmax(0,160px)_minmax(0,1fr)_auto]";
@@ -56,7 +56,7 @@ export function AdminInvites({ pendingInvites, people }: ContributorAdmin) {
                     <div className="min-w-0">
                       <a href={profile} className="focus-ring wrap-anywhere rounded-sm text-label font-bold hover:underline">{name}</a>
                       <p className={`wrap-anywhere md:hidden ${muted}`}>
-                        @{username} · joined <DateLabel value={createdAt} format={month} />
+                        @{username} · joined <Time value={createdAt} format="month" />
                       </p>
                     </div>
                   </div>
@@ -65,7 +65,7 @@ export function AdminInvites({ pendingInvites, people }: ContributorAdmin) {
                     {isAdmin ? "Admin" : "Contributor"}
                   </Badge>
                   <span className={`hidden md:block ${muted}`}>
-                    <span className="sr-only">Joined </span><DateLabel value={createdAt} format={month} />
+                    <span className="sr-only">Joined </span><Time value={createdAt} format="month" />
                   </span>
                   <DropdownMenu>
                     <DropdownMenuTrigger render={<Button variant="secondary" size="icon-sm" aria-label={`Actions for @${username}`} />}>
@@ -99,7 +99,7 @@ function InviteContributor() {
         <Field className="md:max-w-[50%]">
           <label htmlFor={loginField.id} className="text-caption font-bold">GitHub username</label>
           <Input {...loginField.input({ required: true, placeholder: "@octocat", autoComplete: "off", spellCheck: false })} className="bg-background" />
-          <FieldError>{loginField.issues.length > 0 && <FieldErrors field={loginField} />}</FieldError>
+          <FieldIssues field={loginField} />
         </Field>
         <FormErrors form={form} />
         <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
@@ -127,7 +127,7 @@ function PendingInvite({ invite }: { invite: ServerInviteSummary }) {
         </span>
         <span className={muted}>
           <span aria-hidden className="md:hidden">· </span>
-          <span className="md:sr-only">on </span><DateLabel value={createdAt} format={day} />
+          <span className="md:sr-only">on </span><Time value={createdAt} format="date" />
         </span>
       </div>
       <form {...form.props} className="mt-1 md:mt-0">
@@ -149,8 +149,4 @@ function PanelHeading({ title, description }: { title: string; description: stri
       <p className={muted}>{description}</p>
     </div>
   );
-}
-
-function DateLabel({ value, format }: { value: string; format: Intl.DateTimeFormat }) {
-  return <time dateTime={value}>{format.format(new Date(value))}</time>;
 }

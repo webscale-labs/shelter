@@ -1,7 +1,6 @@
 "use client";
 
 import * as React from "react";
-import { refresh } from "@treatjs/client";
 import type { ProposalMergeStrategy, ProposalReviewState, ProposalState } from "$/enums";
 import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
 import type { MergeResult } from "$/proposals/merge";
@@ -16,6 +15,7 @@ import {
   updateProposal,
 } from "$/proposals/rpc";
 import { LiningFigures } from "@/components/lining-figures";
+import { errorMessage } from "@/components/problem";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -28,34 +28,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Snippet } from "@/components/ui/snippet";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { firstLine, plural, shortId } from "@/lib/format";
 import { commitRev } from "@/lib/project-route";
 
 import { groupNumber, unmergedGroups } from "./review-data";
-
-const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
-
-function useMutation() {
-  const [pending, setPending] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
-  const lock = React.useRef(false);
-  async function run(action: () => Promise<unknown>, onSuccess?: () => void) {
-    if (lock.current) return;
-    lock.current = true;
-    setPending(true);
-    setError(null);
-    try {
-      await action();
-      onSuccess?.();
-      await refresh().catch(() => window.location.reload());
-    } catch (error) {
-      setError(errorMessage(error));
-    } finally {
-      lock.current = false;
-      setPending(false);
-    }
-  }
-  return { pending, error, run };
-}
+import { useAction } from "./use-action";
 
 function ActionError({ error }: { error: string | null }) {
   return error && <p role="alert" className="text-caption text-destructive">{error}</p>;
@@ -87,7 +64,7 @@ export function ProposalMenu({ path, detail }: { path: string; detail: ProposalD
   const [body, setBody] = React.useState(detail.body);
   const [closesText, setClosesText] = React.useState(detail.issues.map((issue) => `#${issue.number}`).join(", "));
   const [closesError, setClosesError] = React.useState<string | null>(null);
-  const action = useMutation();
+  const action = useAction();
   if (!detail.can_edit || item.state === "merged") return null;
   const setState = (state: ProposalState) => action.run(() => updateProposal(path, item.number, null, null, state, null));
   const save = () => {
@@ -144,7 +121,7 @@ export function ProposalComposer({ path, detail, progress, pendingCount }: {
   path: string; detail: ProposalDetail; progress: ProposalReviewProgress; pendingCount: number;
 }) {
   const [body, setBody] = React.useState("");
-  const action = useMutation();
+  const action = useAction();
   const comment = () => {
     if (body.trim()) void action.run(() => commentOnProposal(path, detail.proposal.number, body), () => setBody(""));
   };
@@ -188,13 +165,13 @@ export function ProposalReview({ path, detail, progress, group, pendingCount = 0
   const [open, setOpen] = React.useState(false);
   const [verdict, setVerdict] = React.useState<ProposalReviewState>("commented");
   const [summary, setSummary] = React.useState("");
-  const action = useMutation();
+  const action = useAction();
   if ((item.state !== "open" && item.state !== "draft") || !item.head_commit_id || !detail.commits.length) return null;
   const needsBody = verdict === "commented" && pendingCount === 0;
   const reviewed = new Set(progress.reviewed_changes);
   const changeIds = scoped ? scoped.change_ids : unmerged.flatMap((entry) => entry.change_ids);
   const reviewedCount = changeIds.filter((changeId) => reviewed.has(changeId)).length;
-  const changes = `${changeIds.length} ${changeIds.length === 1 ? "change" : "changes"}`;
+  const changes = `${changeIds.length} ${plural(changeIds.length, "change")}`;
   const scopeName = scoped ? `Group ${groupNumber(detail, scoped)}` : grouped ? "all" : "";
   const help = verdict === "approved"
     ? scoped ? `Approves the ${changes} of ${scopeName} at their current commits.` : `Approves ${changeIds.length === 1 ? "the change" : `all ${changes}`} at their current commits.`
@@ -221,11 +198,11 @@ export function ProposalReview({ path, detail, progress, group, pendingCount = 0
           {scoped && (
             <ul className="grid gap-0.5 text-caption">
               {scoped.change_ids.slice(0, LISTED_CHANGES).map((changeId) => {
-                const description = detail.commits.find((commit) => commit.change_id === changeId)?.description.split("\n")[0];
+                const commit = detail.commits.find((entry) => entry.change_id === changeId);
                 return (
                   <li key={changeId} className="flex min-w-0 gap-1.5">
-                    <code className="shrink-0 text-muted-foreground">{changeId.slice(0, 8)}</code>
-                    <span className="truncate">{description || "(no description)"}</span>
+                    <code className="shrink-0 text-muted-foreground">{shortId(changeId)}</code>
+                    <span className="truncate">{commit ? firstLine(commit) : "(no description set)"}</span>
                   </li>
                 );
               })}
@@ -249,7 +226,7 @@ export function ProposalReview({ path, detail, progress, group, pendingCount = 0
           <Textarea aria-label="Review summary" placeholder={detail.viewer_is_author ? "A note for reviewers…" : `${needsBody ? "Summary" : "Optional summary"} for ${item.author}…`} value={summary} onChange={(event) => setSummary(event.target.value)} />
           <ActionError error={action.error} />
           <div className="flex items-center justify-end gap-2">
-            {pendingCount > 0 && <p className="mr-auto text-caption text-muted-foreground">{pendingCount} pending {pendingCount === 1 ? "comment" : "comments"} will be posted</p>}
+            {pendingCount > 0 && <p className="mr-auto text-caption text-muted-foreground">{pendingCount} pending {plural(pendingCount, "comment")} will be posted</p>}
             <Button type="submit" size="sm" disabled={action.pending || (needsBody && !summary.trim())}>{verdicts.find(([value]) => value === verdict)?.[1]}</Button>
           </div>
         </form>
@@ -261,7 +238,7 @@ export function ProposalReview({ path, detail, progress, group, pendingCount = 0
 export function GroupReadiness({ path, number, id, draft }: {
   path: string; number: number; id: string; draft: boolean;
 }) {
-  const action = useMutation();
+  const action = useAction();
   return <>
     <Button variant="ghost" size="sm" className="h-6" disabled={action.pending}
       onClick={() => action.run(() => setProposalGroupDraft(path, number, id, !draft))}>
@@ -274,7 +251,7 @@ export function GroupReadiness({ path, number, id, draft }: {
 export function CutPoint({ path, number, change, existing, alternatives }: {
   path: string; number: number; change: string; existing?: boolean; alternatives: string[];
 }) {
-  const action = useMutation();
+  const action = useAction();
   const [destination, setDestination] = React.useState("");
   if (!existing) return (
     <div className="flex items-center justify-center gap-2 border-t py-0.5 text-caption text-muted-foreground">
@@ -284,14 +261,14 @@ export function CutPoint({ path, number, change, existing, alternatives }: {
   );
   return (
     <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-y border-primary/40 bg-secondary px-4 py-1 text-caption">
-      <span>✂ Cut point after <code>{change.slice(0, 8)}</code></span>
+      <span>✂ Cut point after <code>{shortId(change)}</code></span>
       <div className="flex items-center gap-1">
         {alternatives.length > 0 && <Popover>
           <PopoverTrigger render={<Button variant="ghost" size="sm" className="h-6" disabled={action.pending} />}>Move</PopoverTrigger>
           <PopoverContent align="end" className="w-56">
             <label className="grid gap-1">After change<select className="rounded border bg-background p-1 font-mono" value={destination} onChange={(event) => setDestination(event.target.value)}>
               <option value="">Choose a cut point</option>
-              {alternatives.map((id) => <option key={id} value={id}>{id.slice(0, 8)}</option>)}
+              {alternatives.map((id) => <option key={id} value={id}>{shortId(id)}</option>)}
             </select></label>
             <Button size="sm" disabled={action.pending || !destination} onClick={() => action.run(() => setProposalCut(path, number, destination, change))}>Move cut point</Button>
             <ActionError error={action.error} />
@@ -308,7 +285,6 @@ export function MergeProposalControls({ path, detail }: { path: string; detail: 
   const item = detail.proposal;
   const unmerged = detail.groups.filter((group) => group.state !== "merged");
   const group = unmerged[0];
-  const next = detail.groups.length - unmerged.length + 1;
   const grouped = detail.groups.length > 1;
   const consecutive = unmerged.findIndex((group) => !group.gates?.mergeable);
   const max = consecutive === -1 ? unmerged.length : consecutive;
@@ -318,7 +294,7 @@ export function MergeProposalControls({ path, detail }: { path: string; detail: 
   const [deleteBookmark, setDeleteBookmark] = React.useState(false);
   const [closeIssues, setCloseIssues] = React.useState(true);
   const [plan, setPlan] = React.useState<{ key: string; result: MergeResult } | { key: string; error: string } | null>(null);
-  const action = useMutation();
+  const action = useAction();
   const head = item.head_commit_id;
   const final = count === unmerged.length;
   const deleteSource = final && item.source_kind === "bookmark" && deleteBookmark;
@@ -335,6 +311,7 @@ export function MergeProposalControls({ path, detail }: { path: string; detail: 
     return () => { cancelled = true; };
   }, [open, path, item.number, head, count, strategy, deleteSource, closeLinked, key]);
   if (!head || !group) return null;
+  const next = groupNumber(detail, group);
   const range = (count: number) => count > 1 ? `Groups ${next}–${next + count - 1}` : `Group ${next}`;
   const label = grouped ? `Merge ${range(count)}` : "Merge proposal";
   const changes = unmerged.slice(0, count).reduce((sum, group) => sum + group.change_ids.length, 0);
@@ -354,7 +331,7 @@ export function MergeProposalControls({ path, detail }: { path: string; detail: 
         <DialogContent>
           <DialogHeader>
             <DialogTitle><LiningFigures>{label}</LiningFigures> into {item.to_bookmark}</DialogTitle>
-            <DialogDescription>#{item.number} · {item.title} · {changes} {changes === 1 ? "change" : "changes"}</DialogDescription>
+            <DialogDescription>#{item.number} · {item.title} · {changes} {plural(changes, "change")}</DialogDescription>
           </DialogHeader>
           {max > 1 && (
             <div className="flex items-center gap-2 text-label">
@@ -389,8 +366,8 @@ export function MergeProposalControls({ path, detail }: { path: string; detail: 
           <div aria-live="polite" className="grid gap-1 rounded-md border bg-secondary p-3 font-mono text-caption">
             {current === null ? <p>Preparing merge preview…</p> : "error" in current
               ? <ActionError error={current.error} /> : <>
-                <p>{item.to_bookmark} · {current.result.old_target.slice(0, 8)} → {current.result.new_target.slice(0, 8)}</p>
-                {current.result.remaining.length > 0 && <p>{current.result.remaining.length} remaining changes rebased onto the new {item.to_bookmark}{current.result.remaining.some((change) => change.conflicted) && " · conflicts to resolve"}</p>}
+                <p>{item.to_bookmark} · {shortId(current.result.old_target)} → {shortId(current.result.new_target)}</p>
+                {current.result.remaining.length > 0 && <p>{current.result.remaining.length} remaining {plural(current.result.remaining.length, "change")} rebased onto the new {item.to_bookmark}{current.result.remaining.some((change) => change.conflicted) && " · conflicts to resolve"}</p>}
               </>}
           </div>
           {final && item.source_kind === "bookmark" && <label className="flex items-center gap-2"><Checkbox checked={deleteBookmark} onCheckedChange={setDeleteBookmark} />Delete {item.source_ref} after merging</label>}

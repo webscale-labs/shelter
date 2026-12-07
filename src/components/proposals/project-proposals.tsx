@@ -7,22 +7,25 @@ import { proposalThreads } from "$/proposals/threads";
 import { LiningFigures } from "@/components/lining-figures";
 import { Markdown } from "@/components/markdown";
 import { siteLinks } from "@/components/shell/links";
+import { BackLink } from "@/components/text-links";
+import { Time } from "@/components/time";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
 import { SearchArea } from "@/components/shell/command-palette";
+import { plural, shortId } from "@/lib/format";
 import { changeHref, codeHref, commitRev, projectHref, rawHref, resolveRepoPath, scopedNumber } from "@/lib/project-route";
+import { PROPOSAL_STATES } from "@/lib/proposal-states";
 import { cn } from "@/lib/utils";
 
 import { CiRunControls } from "./ci-run-controls";
 import { CutPoint, GroupReadiness, MergeProposalControls, ProposalCheckout, ProposalComposer, ProposalMenu } from "./conversation-controls";
+import { groupNumber } from "./review-data";
 import { ProposalChanges, ProposalEvolution, ProposalFiles } from "./review-tabs";
 
 type Query = { get(name: string): string | null };
 const tabs = [["conversation", "Conversation"], ["files", "Files"], ["changes", "Changes"], ["evolution", "Evolution"], ["checks", "Checks"]] as const;
-const stateLabels = { open: "Open", draft: "Draft", merged: "Merged", closed: "Closed" };
-const stateTones = { open: "success", draft: "warning", merged: "accent", closed: "neutral" } as const;
 const verdictLabels = { approved: "Approved", commented: "Commented", changes_requested: "Changes requested" };
 const eventLabels = {
   cut_added: "added a cut point", cut_moved: "moved a cut point", cut_removed: "removed a cut point",
@@ -61,17 +64,17 @@ export async function ProjectProposal({ path, number: id, tab: active, searchPar
     <section aria-label="Proposal detail" className="flex min-w-0 flex-col gap-5">
       <SearchArea />
       <header className="grid min-w-0 gap-3">
-        <a className={`${caption} w-fit hover:underline`} href={projectHref(path, "/proposals")}>← All proposals</a>
+        <BackLink href={projectHref(path, "/proposals")}>← All proposals</BackLink>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="grid min-w-0 gap-2">
             <h1 className="text-xl wrap-break-word">{item.title} <span className="text-muted-foreground">#{item.number}</span></h1>
             <div className={`flex flex-wrap items-center gap-x-2 gap-y-1 ${caption}`}>
-              <Badge size="sm" tone={stateTones[item.state]}>
-                {stateLabels[item.state]}{item.state !== "merged" && item.merged_groups > 0 && ` · ${item.merged_groups}/${item.group_count} groups merged`}
+              <Badge size="sm" tone={PROPOSAL_STATES[item.state].tone}>
+                {PROPOSAL_STATES[item.state].label}{item.state !== "merged" && item.merged_groups > 0 && ` · ${item.merged_groups}/${item.group_count} groups merged`}
               </Badge>
               <Badge size="sm" className="max-w-full truncate font-mono">{item.source_ref} → {item.to_bookmark}</Badge>
-              <span>proposed by <a className="hover:underline" href={siteLinks.profile(item.author)}>{item.author}</a> · <DateText value={item.created_at} /></span>
-              {item.change_count !== null && <span>· {item.change_count} {item.change_count === 1 ? "change" : "changes"}</span>}
+              <span>proposed by <a className="hover:underline" href={siteLinks.profile(item.author)}>{item.author}</a> · <Time value={item.created_at} /></span>
+              {item.change_count !== null && <span>· {item.change_count} {plural(item.change_count, "change")}</span>}
               {item.revision !== null && <span>· revision {item.revision}</span>}
               {item.closes.map((issue) => <a key={issue} className="hover:underline" href={projectHref(path, "/issues/[number]", { number: issue })}>· closes #{issue}</a>)}
             </div>
@@ -104,12 +107,6 @@ export async function ProjectProposal({ path, number: id, tab: active, searchPar
               : <Conversation path={path} detail={detail} progress={progress} base={base} next={next} />}
     </section>
   );
-}
-
-function DateText({ value }: { value: string }) {
-  const days = Math.floor((Date.now() - new Date(value).getTime()) / 86_400_000);
-  const text = days <= 0 ? "today" : days === 1 ? "yesterday" : days < 7 ? `${days} days ago` : new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" }).format(new Date(value));
-  return <time dateTime={value} title={value}>{text}</time>;
 }
 
 function Actor({ name, avatarUrl }: { name: string | null; avatarUrl?: string | null }) {
@@ -154,7 +151,7 @@ async function Conversation({ path, detail, progress, base, next }: {
     <div className={sideLayout}>
       <div className="flex min-w-0 flex-col gap-3.5">
         <Card className="gap-3 p-4">
-          <div className="flex flex-wrap items-center gap-2"><Actor name={item.author} avatarUrl={avatars.get(item.author)} /><span className={caption}>opened <DateText value={item.created_at} /></span></div>
+          <div className="flex flex-wrap items-center gap-2"><Actor name={item.author} avatarUrl={avatars.get(item.author)} /><span className={caption}>opened <Time value={item.created_at} /></span></div>
           {detail.body ? <ProposalMarkdown path={path} head={item.head_commit_id} text={detail.body} /> : <p className={caption}>No description provided.</p>}
         </Card>
         <MergeStack path={path} detail={detail} base={base} />
@@ -166,8 +163,8 @@ async function Conversation({ path, detail, progress, base, next }: {
         <Card className={sidebar}>
           <h2 className="font-semibold">Reviewers</h2>
           {reviews.size === 0 ? <p className={caption}>No reviews yet.</p> : [...reviews.values()].map((review) => {
-            const groupIndex = detail.groups.findIndex((group) => group.id === review.group_id);
-            return <div key={review.id} className="flex flex-wrap items-center justify-between gap-1.5"><Actor name={review.author} avatarUrl={avatars.get(review.author)} /><span className={caption}>{verdictLabels[review.state]}{groupIndex !== -1 && <LiningFigures>{` · Group ${groupIndex + 1}`}</LiningFigures>}</span></div>;
+            const group = detail.groups.find((entry) => entry.id === review.group_id);
+            return <div key={review.id} className="flex flex-wrap items-center justify-between gap-1.5"><Actor name={review.author} avatarUrl={avatars.get(review.author)} /><span className={caption}>{verdictLabels[review.state]}{group && <LiningFigures>{` · Group ${groupNumber(detail, group)}`}</LiningFigures>}</span></div>;
           })}
         </Card>
         {detail.issues.length > 0 && <Card className={sidebar}>
@@ -191,16 +188,16 @@ function MergeStack({ path, detail, base }: { path: string; detail: ProposalDeta
   return (
     <Card className="gap-0 overflow-hidden p-0">
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-3">
-        <h2 className="font-semibold">{grouped ? `Merge stack · ${detail.groups.length} groups` : item.state === "merged" ? `Merged into ${item.to_bookmark}` : `Merges ${item.change_count ?? 0} changes into ${item.to_bookmark}`}</h2>
-        <p className={caption}>Oldest first{item.base_commit_id && <> · based on {item.to_bookmark} <code>{item.base_commit_id.slice(0, 8)}</code></>}</p>
+        <h2 className="font-semibold">{grouped ? `Merge stack · ${detail.groups.length} groups` : item.state === "merged" ? `Merged into ${item.to_bookmark}` : `Merges ${item.change_count ?? 0} ${plural(item.change_count ?? 0, "change")} into ${item.to_bookmark}`}</h2>
+        <p className={caption}>Oldest first{item.base_commit_id && <> · based on {item.to_bookmark} <code>{shortId(item.base_commit_id)}</code></>}</p>
       </div>
       {detail.groups.length === 0 && <p className={`border-t p-4 ${caption}`}>No merge groups to show.</p>}
       {detail.groups.map((group, index) => {
-        const groupLabel = `Group ${index + 1}${group.title ? ` · ${group.title}` : ""}`;
+        const label = `Group ${groupNumber(detail, group)}${group.title ? ` · ${group.title}` : ""}`;
         if (group.state === "merged") return (
           <a key={group.id} href={`${base}/files?${new URLSearchParams({ group: group.id })}`} className="flex flex-wrap items-center gap-2 border-t px-4 py-3 hover:bg-secondary/60">
-            <Badge tone="success" size="sm">✓ Merged</Badge><span className="font-semibold"><LiningFigures>{groupLabel}</LiningFigures></span>
-            <span className={`ml-auto ${caption}`}>{group.change_ids.length} changes landed{group.merged_by && ` by ${group.merged_by}`} · View diff ›</span>
+            <Badge tone="success" size="sm">✓ Merged</Badge><span className="font-semibold"><LiningFigures>{label}</LiningFigures></span>
+            <span className={`ml-auto ${caption}`}>{group.change_ids.length} {plural(group.change_ids.length, "change")} landed{group.merged_by && ` by ${group.merged_by}`} · View diff ›</span>
           </a>
         );
         const commits = detail.commits.slice(offset, offset + group.change_ids.length);
@@ -209,8 +206,8 @@ function MergeStack({ path, detail, base }: { path: string; detail: ProposalDeta
           <div key={group.id || index}>
             {grouped && <div className="flex flex-wrap items-center gap-2 border-t bg-secondary/60 px-4 py-2">
               {group.state === "draft" || group.gates?.draft ? <Badge size="sm" tone="warning">Draft</Badge> : group.gates?.is_next && <Badge size="sm" tone="success">Next to merge</Badge>}
-              <h3 className="font-semibold"><LiningFigures>{groupLabel}</LiningFigures></h3>
-              <span className={`ml-auto ${caption}`}>{group.approved_by.length > 0 && `Approved by ${group.approved_by.join(", ")} · `}{group.change_ids.length} {group.change_ids.length === 1 ? "change" : "changes"}</span>
+              <h3 className="font-semibold"><LiningFigures>{label}</LiningFigures></h3>
+              <span className={`ml-auto ${caption}`}>{group.approved_by.length > 0 && `Approved by ${group.approved_by.join(", ")} · `}{group.change_ids.length} {plural(group.change_ids.length, "change")}</span>
               {edits && item.state === "open" && group.id && <GroupReadiness path={path} number={item.number} id={group.id} draft={group.state === "draft"} />}
             </div>}
             {commits.map((commit) => {
@@ -218,7 +215,7 @@ function MergeStack({ path, detail, base }: { path: string; detail: ProposalDeta
               return <div key={commit.commit_id}>
                 <a href={`${base}/changes?${new URLSearchParams({ change: id })}`} className="flex items-center gap-2.5 border-t px-4 py-2.5 hover:bg-secondary/60">
                   <span aria-hidden className="text-muted-foreground">{commit.conflicted ? "×" : "◇"}</span>
-                  <code className="shrink-0 text-caption">{id.slice(0, 8)}</code>
+                  <code className="shrink-0 text-caption">{shortId(id)}</code>
                   <span className="min-w-0 flex-1 wrap-break-word">{commit.description || "(no description)"}</span>
                   {commit.verified_signer
                     ? <span className="shrink-0 text-caption text-success">✓ signed by {commit.verified_signer}</span>
@@ -230,12 +227,12 @@ function MergeStack({ path, detail, base }: { path: string; detail: ProposalDeta
             })}
             {group.boundary_change_id && (edits
               ? <CutPoint path={path} number={item.number} change={group.boundary_change_id} existing alternatives={addable} />
-              : <p className={`border-t px-4 py-1 ${caption}`}>✂ Cut point after <code>{group.boundary_change_id.slice(0, 8)}</code></p>)}
+              : <p className={`border-t px-4 py-1 ${caption}`}>✂ Cut point after <code>{shortId(group.boundary_change_id)}</code></p>)}
           </div>
         );
       })}
       {detail.cut_issues.map(({ change_id, problem }) => <div key={change_id} className="border-t">
-        <p className="px-4 py-2 text-caption text-warning">Cut after <code>{change_id.slice(0, 8)}</code> {cutProblems[problem]}.</p>
+        <p className="px-4 py-2 text-caption text-warning">Cut after <code>{shortId(change_id)}</code> {cutProblems[problem]}.</p>
         {edits && <CutPoint path={path} number={item.number} change={change_id} existing alternatives={addable} />}
       </div>)}
     </Card>
@@ -260,17 +257,17 @@ function Activity({ path, entry, detail, base, avatars }: {
   const actor = entry.actor ?? "Shelter";
   if (entry.comment || entry.review) {
     const review = entry.review;
-    const group = review ? detail.groups.findIndex((group) => group.id === review.group_id) : -1;
+    const group = review ? detail.groups.find((candidate) => candidate.id === review.group_id) : undefined;
     const body = entry.comment?.body ?? review?.body;
     return (
       <Card className="gap-2.5 p-4">
         <div className="flex flex-wrap items-center gap-2">
           <Actor name={entry.actor} avatarUrl={entry.actor ? avatars.get(entry.actor) : null} />
-          {review && <Badge size="sm" tone={review.state === "approved" ? "success" : review.state === "changes_requested" ? "warning" : "neutral"}>{verdictLabels[review.state]}{group >= 0 && <LiningFigures>{` Group ${group + 1}`}</LiningFigures>}</Badge>}
-          <span className={caption}><DateText value={entry.created_at} />{review?.revision && ` · revision ${review.revision}`}</span>
+          {review && <Badge size="sm" tone={review.state === "approved" ? "success" : review.state === "changes_requested" ? "warning" : "neutral"}>{verdictLabels[review.state]}{group && <LiningFigures>{` Group ${groupNumber(detail, group)}`}</LiningFigures>}</Badge>}
+          <span className={caption}><Time value={entry.created_at} />{review?.revision && ` · revision ${review.revision}`}</span>
         </div>
         {body && <ProposalMarkdown path={path} head={detail.proposal.head_commit_id} text={body} />}
-        {review && review.comment_count > 0 && <a className={`${caption} hover:underline`} href={`${base}/files`}>{review.comment_count} inline {review.comment_count === 1 ? "comment" : "comments"}</a>}
+        {review && review.comment_count > 0 && <a className={`${caption} hover:underline`} href={`${base}/files`}>{review.comment_count} inline {plural(review.comment_count, "comment")}</a>}
       </Card>
     );
   }
@@ -279,7 +276,7 @@ function Activity({ path, entry, detail, base, avatars }: {
     <p className={`flex flex-wrap items-center gap-x-2 px-4 ${caption}`}>
       <span className="rounded-full border bg-secondary px-1.5 py-0.5" aria-hidden>{entry.revision ? "↻" : "◇"}</span>
       <span>{actor} {entry.event ? eventLabels[entry.event.kind] : entry.revision ? `${revisionLabels[entry.revision.trigger]} ${entry.revision.version}` : ""}</span>
-      <DateText value={entry.created_at} />
+      <Time value={entry.created_at} />
       {entry.revision && entry.revision.version > 1 && <a className="underline" href={`${base}/evolution?${new URLSearchParams({ to: String(entry.revision.version) })}`}>View interdiff</a>}
     </p>
   );
@@ -289,23 +286,23 @@ function MergeStatus({ detail, path, next }: { detail: ProposalDetail; path: str
   const item = detail.proposal;
   const gates = next?.gates;
   const grouped = detail.groups.length > 1;
-  const groupNumber = next ? detail.groups.indexOf(next) + 1 : null;
+  const nextNumber = next ? groupNumber(detail, next) : null;
   if (item.state === "merged") return (
     <Card className={sidebar}>
       <h2 className="font-semibold text-success">✓ Merged into {item.to_bookmark}</h2>
-      <p className={caption}>{item.change_count ?? 0} changes landed{item.merged_at && <> · <DateText value={item.merged_at} /></>}.</p>
-      {item.head_commit_id && <a className="font-mono text-caption hover:underline" href={changeHref(path, item.head_commit_id)}>{item.head_commit_id.slice(0, 8)} ↗</a>}
+      <p className={caption}>{item.change_count ?? 0} {plural(item.change_count ?? 0, "change")} landed{item.merged_at && <> · <Time value={item.merged_at} /></>}.</p>
+      {item.head_commit_id && <a className="font-mono text-caption hover:underline" href={changeHref(path, item.head_commit_id)}>{shortId(item.head_commit_id)} ↗</a>}
     </Card>
   );
   return (
     <Card className={sidebar}>
-      <h2 className="font-semibold">{item.state === "closed" ? "Proposal closed" : item.state === "draft" ? "Draft proposal" : gates?.mergeable ? "Ready to merge" : "Merge status"}{grouped && groupNumber && <LiningFigures>{` · Group ${groupNumber}`}</LiningFigures>}</h2>
+      <h2 className="font-semibold">{item.state === "closed" ? "Proposal closed" : item.state === "draft" ? "Draft proposal" : gates?.mergeable ? "Ready to merge" : "Merge status"}{grouped && nextNumber && <LiningFigures>{` · Group ${nextNumber}`}</LiningFigures>}</h2>
       {gates ? <>
         <ul className="grid gap-1.5 text-caption">
           <Gate pass={gates.checks.satisfied}>{checkGateLabel(gates.checks)}</Gate>
           <Gate pass={gates.approvals.satisfied}>{gates.approvals.count}/{gates.approvals.required} required approvals{next.approved_by.length > 0 && ` · ${next.approved_by.join(", ")}`}</Gate>
-          <Gate pass={gates.conflicts.conflicted_change_ids.length === 0}>{gates.conflicts.conflicted_change_ids.length ? `${gates.conflicts.conflicted_change_ids.length} conflicted ${gates.conflicts.conflicted_change_ids.length === 1 ? "change" : "changes"}${gates.conflicts.enforced ? " (merge blocked)" : " (allowed by policy)"}` : "No conflicts in the stack"}</Gate>
-          <Gate pass={gates.signatures.unverified_change_ids.length === 0}>{gates.signatures.unverified_change_ids.length ? `${gates.signatures.unverified_change_ids.length} ${gates.signatures.unverified_change_ids.length === 1 ? "change" : "changes"} without a verified signature${gates.signatures.required ? " (signatures required)" : " (signatures optional)"}` : "All changes have verified signatures"}</Gate>
+          <Gate pass={gates.conflicts.conflicted_change_ids.length === 0}>{gates.conflicts.conflicted_change_ids.length ? `${gates.conflicts.conflicted_change_ids.length} conflicted ${plural(gates.conflicts.conflicted_change_ids.length, "change")}${gates.conflicts.enforced ? " (merge blocked)" : " (allowed by policy)"}` : "No conflicts in the stack"}</Gate>
+          <Gate pass={gates.signatures.unverified_change_ids.length === 0}>{gates.signatures.unverified_change_ids.length ? `${gates.signatures.unverified_change_ids.length} ${plural(gates.signatures.unverified_change_ids.length, "change")} without a verified signature${gates.signatures.required ? " (signatures required)" : " (signatures optional)"}` : "All changes have verified signatures"}</Gate>
         </ul>
         {item.state === "open" && <MergeProposalControls path={path} detail={detail} />}
         {!gates.role.satisfied && <p className={caption}>Only {gates.role.required}s or users with a higher project role can merge.</p>}
@@ -348,7 +345,7 @@ async function Checks({ path, number, detail, base, groupId }: {
   const head = detail.proposal.head_commit_id;
   const group = detail.groups.find((entry) => entry.id === groupId)
     ?? detail.groups.find((entry) => entry.tip_commit_id === head);
-  const groupNumber = group ? detail.groups.indexOf(group) + 1 : null;
+  const scopeNumber = group ? groupNumber(detail, group) : null;
   const tip = group?.tip_commit_id ?? head;
   const configured = group?.gates?.checks.status;
   const unreadable = detail.proposal.gate_error !== null;
@@ -360,10 +357,10 @@ async function Checks({ path, number, detail, base, groupId }: {
       {detail.groups.length > 1 && <nav aria-label="Check scope" className="flex flex-wrap gap-2">
         {detail.groups.map((entry, index) => <a key={entry.id || index} aria-current={entry === group ? "page" : undefined}
           className={cn("rounded-md border px-2.5 py-1.5 text-label hover:bg-secondary", entry === group && "border-primary bg-secondary")}
-          href={`${base}/checks?${new URLSearchParams({ group: entry.id })}`}><LiningFigures>{`Group ${index + 1}`}</LiningFigures>{entry.state === "merged" ? " · Merged" : entry.gates?.is_next ? " · Next to merge" : entry.state === "draft" ? " · Draft" : ""}</a>)}
+          href={`${base}/checks?${new URLSearchParams({ group: entry.id })}`}><LiningFigures>{`Group ${groupNumber(detail, entry)}`}</LiningFigures>{entry.state === "merged" ? " · Merged" : entry.gates?.is_next ? " · Next to merge" : entry.state === "draft" ? " · Draft" : ""}</a>)}
       </nav>}
       <div className={sideLayout}>
-        {tip && check ? <CiRunControls key={tip} path={path} number={number} commit={tip} group={group?.id ?? ""} scope={groupNumber ? <LiningFigures>{`Group ${groupNumber}`}</LiningFigures> : "Proposal tip"}
+        {tip && check ? <CiRunControls key={tip} path={path} number={number} commit={tip} group={group?.id ?? ""} scope={scopeNumber ? <LiningFigures>{`Group ${scopeNumber}`}</LiningFigures> : "Proposal tip"}
           enabled={check.enabled} canRun={check.canRun} eligible={eligible} run={check.run} />
           : <Card className="p-4">
             <h2 className="font-semibold">Sandbox check</h2>

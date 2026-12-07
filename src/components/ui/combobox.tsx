@@ -8,9 +8,8 @@ import { HugeiconsIcon } from "@hugeicons/react"
 
 import { Highlight } from "@/components/ui/highlight"
 import { MiddleTruncate } from "@/components/ui/middle-truncate"
-import { cn, isSecondaryClick } from "@/lib/utils"
-
-type WithClassName<T> = Omit<T, "className"> & { className?: string }
+import { TickPath } from "@/components/ui/tick"
+import { cn, isSecondaryClick, type WithClassName } from "@/lib/utils"
 
 const ChipsMotionContext = React.createContext<React.RefObject<boolean> | null>(null)
 
@@ -241,9 +240,7 @@ function ComboboxItem({
           strokeLinejoin="round"
           className="size-4"
         >
-          <path
-            d="M5 14L8.5 17.5L19 6.5"
-            pathLength={1}
+          <TickPath
             className={cn(
               "[stroke-dasharray:1] [stroke-dashoffset:1] opacity-0 transition-[stroke-dashoffset,opacity,var(--theme-color-properties)] duration-fast ease-out",
               "group-data-selected/combobox-item:[stroke-dashoffset:0] group-data-selected/combobox-item:opacity-100",

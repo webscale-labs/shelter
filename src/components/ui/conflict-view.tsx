@@ -26,10 +26,11 @@ import {
   DOGWOMAN_SHIKI_THEME_NAME,
   enhanceExpandButtons,
   flashElements,
-  prefersReducedMotion,
+  stickyTopStyle,
   useHighlighterReady,
 } from "@/lib/diffs"
-import { cn } from "@/lib/utils"
+import { plural, shortId } from "@/lib/format"
+import { cn, isEditableTarget, prefersReducedMotion } from "@/lib/utils"
 
 /* --- Data model and parser --- */
 
@@ -363,10 +364,6 @@ function toContents(lines: string[]) {
   return lines.length === 0 ? "" : `${lines.join("\n")}\n`
 }
 
-function plural(count: number, word: string) {
-  return `${count} ${word}${count === 1 ? "" : "s"}`
-}
-
 function TermLabel({ term, title, detail }: { term: Term; title: string; detail?: string }) {
   return (
     <div data-slot="conflict-term-label" className="flex min-w-0 items-center gap-2 px-3 py-1.5 text-caption">
@@ -376,7 +373,7 @@ function TermLabel({ term, title, detail }: { term: Term; title: string; detail?
       {term.commitId && (
         <span className="shrink-0 font-mono text-muted-foreground">
           <span className="sr-only">commit </span>
-          {term.commitId.slice(0, 8)}
+          {shortId(term.commitId)}
         </span>
       )}
       {term.description ? (
@@ -512,7 +509,7 @@ function ConflictRegionView({
     })
   }
 
-  const summary = `Conflict ${index + 1} of ${total} · ${plural(region.sides.length, "side")}`
+  const summary = `Conflict ${index + 1} of ${total} · ${region.sides.length} ${plural(region.sides.length, "side")}`
 
   return (
     <div
@@ -531,7 +528,7 @@ function ConflictRegionView({
         className="flex min-h-9 flex-wrap items-center gap-x-3 gap-y-1 bg-conflict/12 px-3 py-1.5 text-caption"
       >
         <span className="font-display text-label text-foreground">Conflict {index + 1}</span>
-        <span className="text-muted-foreground">{plural(region.sides.length, "side")}</span>
+        <span className="text-muted-foreground">{region.sides.length} {plural(region.sides.length, "side")}</span>
         {actions != null && <div className="ms-auto flex items-center gap-1">{actions}</div>}
       </div>
       <div
@@ -576,7 +573,7 @@ function ResolvedRegionView({
           )}
         >
           <CollapsibleChevron variant="expand" side="start" className="size-3.5 text-current" />
-          {plural(hidden.length, "resolved line")}
+          {hidden.length} {plural(hidden.length, "resolved line")}
         </CollapsibleTrigger>
         <CollapsibleContent keepMounted>
           <SnapshotCode path={path} lines={hidden} />
@@ -695,8 +692,7 @@ function useConflictView({
 
   const onKeyDown = (event: React.KeyboardEvent) => {
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
-    const target = event.nativeEvent.composedPath()[0]
-    if (target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return
+    if (isEditableTarget(event.nativeEvent.composedPath()[0])) return
     const direction = event.key === "n" ? 1 : event.key === "p" ? -1 : 0
     if (direction && step(direction)) event.preventDefault()
   }
@@ -709,7 +705,7 @@ function useConflictView({
         </Badge>
       )}
       <span className="text-caption text-muted-foreground">
-        {summaryOnly ? plural(sides, "side") : `${plural(total, "conflict")} · ${plural(sides, "side")}`}
+        {`${summaryOnly ? "" : `${total} ${plural(total, "conflict")} · `}${sides} ${plural(sides, "side")}`}
       </span>
     </>
   )
@@ -858,11 +854,7 @@ function ConflictView({
       role="group"
       aria-label={`${file.path}, conflicted`}
       className={cn("overflow-clip rounded-md border bg-card", className)}
-      style={
-        stickyTop === undefined
-          ? style
-          : ({ "--diff-sticky-top": typeof stickyTop === "number" ? `${stickyTop}px` : stickyTop, ...style } as React.CSSProperties)
-      }
+      style={stickyTopStyle(stickyTop, style)}
       onKeyDown={(event) => {
         onKeyDown?.(event)
         view.onKeyDown(event)

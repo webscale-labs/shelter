@@ -11,7 +11,7 @@ import {
   tabsListVariants,
   tabsTriggerVariants,
 } from "@/components/ui/tabs";
-import { cn } from "@/lib/utils";
+import { cn, prefersReducedMotion } from "@/lib/utils";
 
 import type { NavItem } from "./types";
 
@@ -131,7 +131,7 @@ export function SectionNav({
     if (start - inset < left) left = start - inset;
     else if (end + inset > left + list.clientWidth) left = end + inset - list.clientWidth;
 
-    const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const reduceMotion = prefersReducedMotion();
     list.scrollTo({ left, behavior: scrolledOnce.current && !reduceMotion ? "smooth" : "instant" });
     scrolledOnce.current = true;
   }, [scroll, shown]);

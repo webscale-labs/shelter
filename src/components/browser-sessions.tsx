@@ -2,19 +2,19 @@
 
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import { signOutBrowserSession, type BrowserSessionSummary } from "$/browser_sessions";
+import { EmptyNote } from "@/components/empty-state";
+import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { SettingsSection } from "@/components/settings-nav";
 import { forgetShapes } from "@/components/ui/skeleton";
-
-const timestamp = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
 
 export function BrowserSessionsSection({ sessions }: { readonly sessions: BrowserSessionSummary[] }) {
   return (
     <SettingsSection id="browser-sessions" title="Browser sessions"
       description={<p className="text-caption text-muted-foreground">Browsers signed in to your Shelter account.</p>}>
       {sessions.length === 0 ? (
-        <p className="rounded-md border border-dashed px-3 py-6 text-center text-caption text-muted-foreground">No active browser sessions.</p>
+        <EmptyNote>No active browser sessions.</EmptyNote>
       ) : (
         <ul aria-label="Browser sessions" className="divide-y rounded-md border">
           {sessions.map((session) => <BrowserSessionRow key={session.key} session={session} />)}
@@ -49,7 +49,7 @@ function BrowserSessionRow({ session }: { readonly session: BrowserSessionSummar
               {session.current && <Badge size="sm" tone="accent">This browser</Badge>}
             </div>
             <div className="text-caption text-muted-foreground">
-              Signed in <SessionTime seconds={session.signedIn} /> · Last seen <SessionTime seconds={session.lastSeen} /> UTC
+              Signed in <Time value={new Date(session.signedIn * 1000).toISOString()} format="dateTime" /> · Last seen <Time value={new Date(session.lastSeen * 1000).toISOString()} format="dateTime" />
             </div>
           </div>
           <Button
@@ -67,11 +67,6 @@ function BrowserSessionRow({ session }: { readonly session: BrowserSessionSummar
       </form>
     </li>
   );
-}
-
-function SessionTime({ seconds }: { seconds: number }) {
-  const date = new Date(seconds * 1000);
-  return <time dateTime={date.toISOString()}>{timestamp.format(date)}</time>;
 }
 
 function browserName(agent: string | null): string {

@@ -3,9 +3,8 @@
 import * as React from "react"
 
 import { textHeight, textStyleOf, useFontsVersion, type TextStyle } from "@/lib/text-layout"
-import { cn, durationMs } from "@/lib/utils"
+import { cn, durationMs, EASE_OUT, prefersReducedMotion } from "@/lib/utils"
 
-const EASE_OUT = "cubic-bezier(0.23, 1, 0.32, 1)"
 const PRE_WRAP = { whiteSpace: "pre-wrap" } as const
 
 /* Safari before 26 and Firefox lack `field-sizing`, so the height is written from the prediction. */
@@ -129,7 +128,7 @@ function glideHeight(textarea: HTMLTextAreaElement): HeightGlide {
 
   const run = (start: number, end: number) => {
     stop()
-    if (Math.abs(end - start) < 0.5 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return
+    if (Math.abs(end - start) < 0.5 || prefersReducedMotion()) return
     const animation = textarea.animate(
       { height: [`${start}px`, `${end}px`], overflow: ["clip", "clip"] },
       { duration: durationMs("base"), easing: EASE_OUT, fill: "forwards" }

@@ -182,3 +182,12 @@ export function extensionLength(name: string) {
   const dot = name.lastIndexOf(".")
   return dot > 0 && name.length - dot <= 8 ? name.length - dot : 0
 }
+
+/* Children that render as plain text, joined, or null for anything else, which can't be measured. */
+export function plainText(children: React.ReactNode): string | null {
+  if (typeof children === "string" || typeof children === "number") return String(children)
+  if (Array.isArray(children) && children.every((child) => typeof child === "string" || typeof child === "number")) {
+    return children.join("")
+  }
+  return null
+}

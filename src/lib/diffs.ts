@@ -10,7 +10,7 @@ import {
 } from "@pierre/diffs"
 
 import { DOGWOMAN_SHIKI_THEME_NAME, dogwomanShikiTheme } from "@/lib/shiki-theme"
-import { durationMs } from "@/lib/utils"
+import { durationMs, prefersReducedMotion } from "@/lib/utils"
 
 /*
  * Dogwoman's setup for @pierre/diffs, shared by DiffView and ConflictView: the token-driven Shiki
@@ -125,8 +125,10 @@ const DIFF_VARIABLES = {
   "--diffs-selection-number-fg": "var(--foreground)",
 } as React.CSSProperties
 
-function prefersReducedMotion() {
-  return window.matchMedia("(prefers-reduced-motion: reduce)").matches
+/* Sets `--diff-sticky-top`, the offset that the sticky file headers keep below a page's own sticky bar. */
+function stickyTopStyle(stickyTop: number | string | undefined, style: React.CSSProperties | undefined) {
+  if (stickyTop === undefined) return style
+  return { "--diff-sticky-top": typeof stickyTop === "number" ? `${stickyTop}px` : stickyTop, ...style } as React.CSSProperties
 }
 
 const EXPAND_LABELS = { up: "Show lines above", down: "Show lines below", both: "Show hidden lines" }
@@ -194,6 +196,6 @@ export {
   DOGWOMAN_SHIKI_THEME_NAME,
   enhanceExpandButtons,
   flashElements,
-  prefersReducedMotion,
+  stickyTopStyle,
   useHighlighterReady,
 }

@@ -22,6 +22,26 @@ export const cn = createCn({
   },
 })
 
+/** A component's props with `className` narrowed to a string, as `cn` merges it. */
+export type WithClassName<Props> = Omit<Props, "className"> & { className?: string }
+
+/** The `--ease-out` token, for the Web Animations API. */
+export const EASE_OUT = "cubic-bezier(0.23, 1, 0.32, 1)"
+
+export function prefersReducedMotion(): boolean {
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches
+}
+
+/** Whether `target` takes typed text, so a bare key press belongs to it. */
+export function isEditableTarget(target: EventTarget | null | undefined): boolean {
+  return target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select") !== null)
+}
+
+/** Whether this runs on macOS or iOS, where Command takes Control's role. */
+export function isApplePlatform(): boolean {
+  return typeof navigator !== "undefined" && /^(Mac|iP)/.test(navigator.platform)
+}
+
 type DurationToken = "fast" | "base" | "slow" | "slower" | "hold" | "bump" | "flash" | "blink"
 
 const DEFAULT_DURATIONS: Record<DurationToken, number> = {
@@ -71,7 +91,7 @@ export function isOverAtRest(element: HTMLElement, x: number, y: number): boolea
  */
 export function isSecondaryClick(event: { button: number; ctrlKey: boolean }): boolean {
   if (event.button === 2) return true
-  return event.button === 0 && event.ctrlKey && typeof navigator !== "undefined" && /^(Mac|iP)/.test(navigator.platform)
+  return event.button === 0 && event.ctrlKey && isApplePlatform()
 }
 
 /*

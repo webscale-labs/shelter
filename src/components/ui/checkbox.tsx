@@ -2,7 +2,8 @@
 
 import { Checkbox as CheckboxPrimitive } from "@base-ui/react/checkbox"
 
-import { cn, followPress } from "@/lib/utils"
+import { TickPath } from "@/components/ui/tick"
+import { cn, followPress, type WithClassName } from "@/lib/utils"
 
 /*
  * Each mark is one stroke normalised to `pathLength="1"`, so the dash offset draws it.
@@ -15,7 +16,7 @@ function Checkbox({
   className,
   onPointerDown,
   ...props
-}: Omit<CheckboxPrimitive.Root.Props, "className"> & { className?: string }) {
+}: WithClassName<CheckboxPrimitive.Root.Props>) {
   return (
     <CheckboxPrimitive.Root
       data-slot="checkbox"
@@ -51,10 +52,8 @@ function Checkbox({
           strokeLinejoin="round"
           className="size-3"
         >
-          {/* Tick02 and MinusSign geometry from HugeIcons; the minus draws from the inline start. */}
-          <path
-            d="M5 14L8.5 17.5L19 6.5"
-            pathLength={1}
+          {/* MinusSign geometry from HugeIcons; the minus draws from the inline start. */}
+          <TickPath
             className={cn(
               markClassName,
               "group-data-checked/checkbox:[stroke-dashoffset:0] group-data-checked/checkbox:opacity-100",
