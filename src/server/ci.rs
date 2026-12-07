@@ -619,7 +619,7 @@ async fn export(
 ) -> anyhow::Result<()> {
     let snapshot = state
         .registry
-        .snapshot(path, None)
+        .snapshot(path)
         .await
         .context("Could not open the project")?;
     snapshot

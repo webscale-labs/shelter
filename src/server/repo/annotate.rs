@@ -27,11 +27,6 @@ use futures::StreamExt as _;
 use jj_lib::annotate::FileAnnotator;
 use jj_lib::backend::CommitId;
 use jj_lib::backend::TreeValue;
-use jj_lib::conflicts::ConflictMarkerStyle;
-use jj_lib::conflicts::ConflictMaterializeOptions;
-use jj_lib::conflicts::MaterializedTreeValue;
-use jj_lib::conflicts::materialize_merge_result_to_bytes;
-use jj_lib::conflicts::materialize_tree_value;
 use jj_lib::diff::ContentDiff;
 use jj_lib::diff::DiffHunkKind;
 use jj_lib::fileset::FilesetExpression;
@@ -42,18 +37,17 @@ use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::revset::ResolvedRevsetExpression;
 use jj_lib::revset::RevsetFilterPredicate;
-use jj_lib::rewrite::merge_commit_trees;
 use jj_lib::store::Store;
 
 use crate::server::enums::DiffSide;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
-use crate::server::repo::backend::ShelterBackend;
+use crate::server::repo::diffs::parent_tree;
+use crate::server::repo::files::diff_content;
 use crate::server::repo::files::file_terms_size;
 use crate::server::repo::files::is_binary;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
-use crate::server::repo::snapshot::ResolveError;
 use crate::server::repo::snapshot::Snapshot;
 
 /// A path on one side of a commit's diff.
@@ -108,17 +102,14 @@ impl Snapshot {
     /// The texts of `reads`, in order, read in one job under
     /// [`Limits::revset_timeout`](crate::server::project::Limits::revset_timeout).
     pub async fn file_texts(&self, reads: Vec<TextRead>) -> ApiResult<Vec<FileText>> {
-        let repo = self.repo.repo.clone();
         let limits = self.project.limits().clone();
-        job::run(&self.project, Some(limits.revset_timeout), move || {
-            futures::executor::block_on(async {
-                let mut texts = Vec::with_capacity(reads.len());
-                for read in reads {
-                    job::check()?;
-                    texts.push(read_text(&repo, &read, limits.max_diff_side_bytes).await?);
-                }
-                Ok(texts)
-            })
+        self.job(limits.revset_timeout, move |repo| async move {
+            let mut texts = Vec::with_capacity(reads.len());
+            for read in reads {
+                job::check()?;
+                texts.push(read_text(&repo, &read, limits.max_diff_side_bytes).await?);
+            }
+            Ok(texts)
         })
         .await
     }
@@ -132,44 +123,38 @@ impl Snapshot {
         queries: Vec<LineQuery>,
         cache_bytes: u64,
     ) -> ApiResult<Vec<Mapped>> {
-        let repo = self.repo.repo.clone();
         let limits = self.project.limits().clone();
-        job::run(&self.project, Some(limits.revset_timeout), move || {
-            futures::executor::block_on(async {
-                let max_side = limits.max_diff_side_bytes;
-                let mut cache: HashMap<TextRead, FileText> = HashMap::new();
-                let mut cached = 0u64;
-                let mut mapped = Vec::with_capacity(queries.len());
-                for query in queries {
-                    job::check()?;
-                    let mut texts = Vec::with_capacity(2);
-                    for read in [&query.from, &query.to] {
-                        let text = match cache.get(read) {
-                            Some(text) => text.clone(),
-                            None => {
-                                let text = read_text(&repo, read, max_side).await?;
-                                if cached + text.size() <= cache_bytes {
-                                    cached += text.size();
-                                    cache.insert(read.clone(), text.clone());
-                                }
-                                text
+        self.job(limits.revset_timeout, move |repo| async move {
+            let max_side = limits.max_diff_side_bytes;
+            let mut cache: HashMap<TextRead, FileText> = HashMap::new();
+            let mut cached = 0u64;
+            let mut mapped = Vec::with_capacity(queries.len());
+            for query in queries {
+                job::check()?;
+                let mut texts = Vec::with_capacity(2);
+                for read in [&query.from, &query.to] {
+                    let text = match cache.get(read) {
+                        Some(text) => text.clone(),
+                        None => {
+                            let text = read_text(&repo, read, max_side).await?;
+                            if cached + text.size() <= cache_bytes {
+                                cached += text.size();
+                                cache.insert(read.clone(), text.clone());
                             }
-                        };
-                        texts.push(text);
-                    }
-                    job::check()?;
-                    mapped.push(match (&texts[0], &texts[1]) {
-                        (FileText::Text(from), FileText::Text(to)) => {
-                            match map_line(from, to, query.line) {
-                                Some(line) => Mapped::Line(line),
-                                None => Mapped::Gone,
-                            }
+                            text
                         }
-                        _ => Mapped::Unreadable,
-                    });
+                    };
+                    texts.push(text);
                 }
-                Ok(mapped)
-            })
+                job::check()?;
+                mapped.push(match (&texts[0], &texts[1]) {
+                    (FileText::Text(from), FileText::Text(to)) => {
+                        map_line(from, to, query.line).map_or(Mapped::Gone, Mapped::Line)
+                    }
+                    _ => Mapped::Unreadable,
+                });
+            }
+            Ok(mapped)
         })
         .await
     }
@@ -189,72 +174,64 @@ impl Snapshot {
         text: Bytes,
         line: usize,
     ) -> ApiResult<Option<(CommitId, usize)>> {
-        let repo = self.repo.repo.clone();
         let (base, commit, path) = (base.clone(), commit.clone(), path.to_owned());
         let limits = self.project.limits().clone();
-        job::run(&self.project, Some(limits.revset_timeout), move || {
-            futures::executor::block_on(async {
-                let store = repo.store();
-                let domain = ResolvedRevsetExpression::commits(vec![base])
-                    .range(&ResolvedRevsetExpression::commits(vec![commit.clone()]));
-                // The commits of the range that touched the path, newest first: the ones blame
-                // visits besides `commit`.
-                let touching = domain.filtered(RevsetFilterPredicate::File(
-                    FilesetExpression::file_path(path.clone()),
-                ));
-                let evaluated = touching
-                    .evaluate(repo.as_ref())
-                    .map_err(|err| ApiError::from(ResolveError::from(err)))?;
-                let mut touched = Vec::new();
-                let mut stream = evaluated.stream();
-                while let Some(id) = stream.next().await {
+        self.job(limits.revset_timeout, move |repo| async move {
+            let store = repo.store();
+            let domain = ResolvedRevsetExpression::commits(vec![base])
+                .range(&ResolvedRevsetExpression::commits(vec![commit.clone()]));
+            // The commits of the range that touched the path, newest first: the ones blame
+            // visits besides `commit`.
+            let touching = domain.filtered(RevsetFilterPredicate::File(
+                FilesetExpression::file_path(path.clone()),
+            ));
+            let evaluated = touching.evaluate(repo.as_ref())?;
+            let mut touched = Vec::new();
+            let mut stream = evaluated.stream();
+            while let Some(id) = stream.next().await {
+                job::check()?;
+                touched.push(id?);
+            }
+            drop(stream);
+
+            let head = store.get_commit_async(&commit).await.map_err(backend_err)?;
+            let value = head.tree().path_value(&path).await.map_err(backend_err)?;
+            if matches!(
+                value.as_resolved(),
+                Some(Some(TreeValue::Symlink(_) | TreeValue::GitSubmodule(_)))
+            ) {
+                return Ok(touched.into_iter().next().map(|origin| (origin, line)));
+            }
+
+            // Every version blame reads: the parents of each commit it visits.
+            let mut checked = HashSet::from([commit.clone()]);
+            for id in std::iter::once(&commit).chain(&touched) {
+                let visited = store.get_commit_async(id).await.map_err(backend_err)?;
+                for parent in visited.parent_ids() {
+                    if !checked.insert(parent.clone()) {
+                        continue;
+                    }
                     job::check()?;
-                    touched.push(id.map_err(|err| ApiError::from(ResolveError::from(err)))?);
-                }
-                drop(stream);
-
-                let head = store.get_commit_async(&commit).await.map_err(backend_err)?;
-                let value = head.tree().path_value(&path).await.map_err(backend_err)?;
-                if matches!(
-                    value.as_resolved(),
-                    Some(Some(TreeValue::Symlink(_) | TreeValue::GitSubmodule(_)))
-                ) {
-                    return Ok(touched.into_iter().next().map(|origin| (origin, line)));
-                }
-
-                // Every version blame reads: the parents of each commit it visits.
-                let mut checked = HashSet::from([commit.clone()]);
-                for id in std::iter::once(&commit).chain(&touched) {
-                    let visited = store.get_commit_async(id).await.map_err(backend_err)?;
-                    for parent in visited.parent_ids() {
-                        if !checked.insert(parent.clone()) {
-                            continue;
-                        }
-                        job::check()?;
-                        let parent = store.get_commit_async(parent).await.map_err(backend_err)?;
-                        let value = parent.tree().path_value(&path).await.map_err(backend_err)?;
-                        if file_terms_size(store, &value).await?.unwrap_or(0)
-                            > limits.max_diff_side_bytes
-                        {
-                            return Ok(None);
-                        }
+                    let parent = store.get_commit_async(parent).await.map_err(backend_err)?;
+                    let value = parent.tree().path_value(&path).await.map_err(backend_err)?;
+                    if file_terms_size(store, &value).await?.unwrap_or(0)
+                        > limits.max_diff_side_bytes
+                    {
+                        return Ok(None);
                     }
                 }
+            }
 
-                let mut annotator = FileAnnotator::with_file_content(&commit, &path, text.to_vec());
-                annotator
-                    .compute(repo.as_ref(), &domain)
-                    .await
-                    .map_err(|err| ApiError::from(ResolveError::from(err)))?;
-                job::check()?;
-                let annotation = annotator.to_annotation();
-                let (origin, _) = annotation.line_origins().nth(line).ok_or_else(|| {
-                    ApiError::internal(format!("line {line} is past the end of {path:?}"))
-                })?;
-                Ok(origin
-                    .ok()
-                    .map(|origin| (origin.commit_id.clone(), origin.line_number)))
-            })
+            let mut annotator = FileAnnotator::with_file_content(&commit, &path, text.to_vec());
+            annotator.compute(repo.as_ref(), &domain).await?;
+            job::check()?;
+            let annotation = annotator.to_annotation();
+            let (origin, _) = annotation.line_origins().nth(line).ok_or_else(|| {
+                ApiError::internal(format!("line {line} is past the end of {path:?}"))
+            })?;
+            Ok(origin
+                .ok()
+                .map(|origin| (origin.commit_id.clone(), origin.line_number)))
         })
         .await
     }
@@ -269,19 +246,14 @@ async fn read_text(repo: &ReadonlyRepo, read: &TextRead, max_side: u64) -> ApiRe
         .map_err(backend_err)?;
     let tree = match read.side {
         DiffSide::New => commit.tree(),
-        DiffSide::Old => {
-            let parents = commit.parents().await.map_err(backend_err)?;
-            merge_commit_trees(repo, &parents)
-                .await
-                .map_err(backend_err)?
-        }
+        DiffSide::Old => parent_tree(repo, &commit).await?,
     };
     tree_text(store, &tree, &read.path, max_side).await
 }
 
 /// The text of `path` in `tree`, unless its file terms are over `max_side` bytes together.
 async fn tree_text(
-    store: &std::sync::Arc<Store>,
+    store: &Store,
     tree: &MergedTree,
     path: &RepoPath,
     max_side: u64,
@@ -290,43 +262,8 @@ async fn tree_text(
     if file_terms_size(store, &value).await?.unwrap_or(0) > max_side {
         return Ok(FileText::TooLarge);
     }
-    let content: Bytes = match value.as_resolved() {
-        Some(None | Some(TreeValue::Tree(_))) => Bytes::new(),
-        Some(Some(TreeValue::File { id, .. })) => ShelterBackend::of(store)
-            .read_file_bytes(id)
-            .await
-            .map_err(backend_err)?,
-        _ => match materialize_tree_value(store, path, value, tree.labels())
-            .await
-            .map_err(backend_err)?
-        {
-            MaterializedTreeValue::Absent | MaterializedTreeValue::Tree(_) => Bytes::new(),
-            MaterializedTreeValue::AccessDenied(err) => {
-                return Err(ApiError::internal(format!("reading {path:?}: {err}")));
-            }
-            MaterializedTreeValue::Symlink { target, .. } => Bytes::from(target),
-            MaterializedTreeValue::GitSubmodule(id) => {
-                Bytes::from(format!("Subproject commit {id}\n"))
-            }
-            MaterializedTreeValue::FileConflict(file) => {
-                let options = ConflictMaterializeOptions {
-                    marker_style: ConflictMarkerStyle::Diff,
-                    marker_len: None,
-                    merge: store.merge_options().clone(),
-                };
-                let content =
-                    materialize_merge_result_to_bytes(&file.contents, &file.labels, &options);
-                Bytes::from(Vec::from(content))
-            }
-            MaterializedTreeValue::OtherConflict { id, labels } => {
-                Bytes::from(id.describe(&labels))
-            }
-            MaterializedTreeValue::File(mut file) => {
-                Bytes::from(file.read_all(path).await.map_err(backend_err)?)
-            }
-        },
-    };
-    if is_binary(&content, false) {
+    let (content, _) = diff_content(store, path, value, tree.labels()).await?;
+    if is_binary(&content) {
         return Ok(FileText::Binary);
     }
     Ok(FileText::Text(content))

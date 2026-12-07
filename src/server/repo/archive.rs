@@ -12,6 +12,7 @@
 //! headers before anything is decoded. Building runs as a job of the project within
 //! [`ARCHIVE_TIMEOUT`].
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use jj_lib::backend::CommitId;
@@ -38,6 +39,10 @@ const GZIP_LEVEL: i32 = 6;
 /// zlib's window bits for a gzip wrapper: 15 bits of window, plus 16.
 const GZIP_WINDOW_BITS: i32 = 16 + 15;
 
+/// Output room for each round of compression.
+const GZIP_CHUNK: usize = 64 << 10;
+
+/// Size of a tar block: a header, or a unit of file content, padded with NUL bytes.
 const BLOCK: usize = 512;
 
 /// A built archive.
@@ -54,72 +59,67 @@ impl Snapshot {
     /// documentation). A conflicted commit is `409 release_conflicted`; one with more than
     /// [`MAX_ARCHIVE_INPUT`] bytes of files is `409 archive_too_large`.
     pub async fn archive(&self, commit: &CommitId, prefix: &str) -> ApiResult<Archive> {
-        let repo = self.repo.repo.clone();
         let commit = commit.clone();
         let prefix = prefix.to_owned();
-        job::run(&self.project, Some(ARCHIVE_TIMEOUT), move || {
-            futures::executor::block_on(async {
-                let store = repo.store();
-                let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
-                if commit.has_conflict() {
-                    return Err(ApiError::conflict(
-                        "release_conflicted",
-                        format!(
-                            "{} has conflicts, so it has no single tree to archive",
-                            commit.id().hex()
-                        ),
-                    ));
-                }
-                let mtime =
-                    u64::try_from(commit.committer().timestamp.timestamp.0 / 1000).unwrap_or(0);
-                let backend = ShelterBackend::of(store);
-                let mut tar = Tar::new(mtime);
-                let mut input = 0u64;
-                let mut has_flake = false;
-                for (path, value) in commit.tree().entries() {
-                    job::check()?;
-                    let value = value.map_err(backend_err)?;
-                    let Some(value) = value.as_resolved() else {
+        self.job(ARCHIVE_TIMEOUT, move |repo| async move {
+            let store = repo.store();
+            let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
+            if commit.has_conflict() {
+                return Err(ApiError::conflict(
+                    "release_conflicted",
+                    format!(
+                        "{} has conflicts, so it has no single tree to archive",
+                        commit.id().hex()
+                    ),
+                ));
+            }
+            let mtime = u64::try_from(commit.committer().timestamp.timestamp.0 / 1000).unwrap_or(0);
+            let backend = ShelterBackend::of(store);
+            let mut tar = Tar::new(mtime);
+            let mut input = 0u64;
+            let mut has_flake = false;
+            for (path, value) in commit.tree().entries() {
+                job::check()?;
+                let value = value.map_err(backend_err)?;
+                let Some(value) = value.as_resolved() else {
+                    return Err(ApiError::internal(format!(
+                        "{path:?} is conflicted in a commit without conflicts"
+                    )));
+                };
+                let name = format!("{prefix}/{}", path.as_internal_file_string());
+                match value {
+                    None | Some(TreeValue::GitSubmodule(_)) => {}
+                    Some(TreeValue::File { id, executable, .. }) => {
+                        input =
+                            input.saturating_add(backend.file_size(id).await.map_err(backend_err)?);
+                        if input > MAX_ARCHIVE_INPUT {
+                            return Err(ApiError::conflict(
+                                "archive_too_large",
+                                format!(
+                                    "the files of {} hold more than {MAX_ARCHIVE_INPUT} bytes",
+                                    commit.id().hex()
+                                ),
+                            ));
+                        }
+                        has_flake |= path.as_internal_file_string() == "flake.nix";
+                        let bytes = backend.read_file_bytes(id).await.map_err(backend_err)?;
+                        let mode = if *executable { 0o755 } else { 0o644 };
+                        tar.file(&name, mode, &bytes)?;
+                    }
+                    Some(TreeValue::Symlink(id)) => {
+                        let target = store.read_symlink(&path, id).await.map_err(backend_err)?;
+                        tar.symlink(&name, &target)?;
+                    }
+                    Some(TreeValue::Tree(_)) => {
                         return Err(ApiError::internal(format!(
-                            "{path:?} is conflicted in a commit without conflicts"
+                            "{path:?} is a tree that the entries walk missed"
                         )));
-                    };
-                    let name = format!("{prefix}/{}", path.as_internal_file_string());
-                    match value {
-                        None | Some(TreeValue::GitSubmodule(_)) => {}
-                        Some(TreeValue::File { id, executable, .. }) => {
-                            input = input
-                                .saturating_add(backend.file_size(id).await.map_err(backend_err)?);
-                            if input > MAX_ARCHIVE_INPUT {
-                                return Err(ApiError::conflict(
-                                    "archive_too_large",
-                                    format!(
-                                        "the files of {} hold more than {MAX_ARCHIVE_INPUT} bytes",
-                                        commit.id().hex()
-                                    ),
-                                ));
-                            }
-                            has_flake |= path.as_internal_file_string() == "flake.nix";
-                            let bytes = backend.read_file_bytes(id).await.map_err(backend_err)?;
-                            let mode = if *executable { 0o755 } else { 0o644 };
-                            tar.file(&name, mode, &bytes)?;
-                        }
-                        Some(TreeValue::Symlink(id)) => {
-                            let target =
-                                store.read_symlink(&path, id).await.map_err(backend_err)?;
-                            tar.symlink(&name, &target)?;
-                        }
-                        Some(TreeValue::Tree(_)) => {
-                            return Err(ApiError::internal(format!(
-                                "{path:?} is a tree that the entries walk missed"
-                            )));
-                        }
                     }
                 }
-                Ok(Archive {
-                    bytes: tar.finish()?,
-                    has_flake,
-                })
+            }
+            Ok(Archive {
+                bytes: tar.finish()?,
+                has_flake,
             })
         })
         .await
@@ -232,7 +232,7 @@ fn pax_record(out: &mut String, key: &str, value: &str) {
     while body + length.to_string().len() != length {
         length = body + length.to_string().len();
     }
-    out.push_str(&format!("{length} {key}={value}\n"));
+    let _ = writeln!(out, "{length} {key}={value}");
 }
 
 /// A gzip stream compressed as it is written.
@@ -240,9 +240,6 @@ struct Gzip {
     deflate: zlib_rs::Deflate,
     out: Vec<u8>,
 }
-
-/// Output room for each round of compression.
-const GZIP_CHUNK: usize = 64 << 10;
 
 impl Gzip {
     fn new() -> Self {

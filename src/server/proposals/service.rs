@@ -506,7 +506,7 @@ pub(super) async fn snapshot_view(
     state: &AppState,
     project: &Project,
 ) -> ApiResult<(Snapshot, pb::View)> {
-    let snapshot = state.registry.snapshot(&project.key, None).await?;
+    let snapshot = state.registry.snapshot(&project.key).await?;
     let seq = snapshot.op_seq();
     let current = project.current_op();
     let op = if current.seq == seq {
@@ -662,7 +662,7 @@ pub async fn create(
         ProposalSource::Bookmark(bookmark) => {
             check_bookmark_source(state, &target, bookmark, &to_bookmark).await?;
             let head = bookmark_head(&view, bookmark)?;
-            let snapshot = state.registry.snapshot(path, None).await?;
+            let snapshot = state.registry.snapshot(path).await?;
             let stack = stack::load(
                 &snapshot,
                 &CommitId::new(base.to_vec()),
@@ -1143,7 +1143,7 @@ async fn current_stack(
                 format!("source {} is missing or conflicted", proposal.source_ref),
             )
         })?;
-    let snapshot = state.registry.snapshot(&target.project.key, None).await?;
+    let snapshot = state.registry.snapshot(&target.project.key).await?;
     stack::load(
         &snapshot,
         &CommitId::new(base.to_vec()),

@@ -117,16 +117,21 @@ impl ScratchBudget {
 /// [`ObjectKind::File`] whether jj wrote them as files or symlinks, like Git keeps one blob.
 pub struct Session {
     budget: Arc<ScratchBudget>,
-    objects: Mutex<HashMap<(ObjectKind, Bytes), Bytes>>,
-    used: AtomicUsize,
+    kept: Mutex<Kept>,
+}
+
+#[derive(Default)]
+struct Kept {
+    objects: HashMap<(ObjectKind, Bytes), Bytes>,
+    /// Payload bytes of `objects`, reserved from the budget.
+    bytes: usize,
 }
 
 impl Session {
     fn new(budget: Arc<ScratchBudget>) -> Self {
         Self {
             budget,
-            objects: Mutex::new(HashMap::new()),
-            used: AtomicUsize::new(0),
+            kept: Mutex::default(),
         }
     }
 
@@ -139,28 +144,29 @@ impl Session {
     }
 
     pub fn get(&self, kind: ObjectKind, id: &[u8]) -> Option<Bytes> {
-        self.objects.lock().get(&Self::key(kind, id)).cloned()
+        self.kept.lock().objects.get(&Self::key(kind, id)).cloned()
     }
 
     /// Keeps an object. A write that exceeds the remaining budget fails; nothing is evicted, so
     /// every object written in a job stays readable until the job ends.
     pub fn insert(&self, kind: ObjectKind, id: &[u8], payload: Bytes) -> Result<(), String> {
-        let mut objects = self.objects.lock();
+        let mut kept = self.kept.lock();
         let key = Self::key(kind, id);
-        if objects.contains_key(&key) {
+        if kept.objects.contains_key(&key) {
             return Ok(());
         }
         self.budget.reserve(payload.len())?;
-        self.used.fetch_add(payload.len(), Ordering::Relaxed);
-        objects.insert(key, payload);
+        kept.bytes += payload.len();
+        kept.objects.insert(key, payload);
         Ok(())
     }
 
     /// Every object kept so far, as `(kind, id, payload)`; blobs are [`ObjectKind::File`]. A job
     /// whose writes outlive it (a server merge) packs these before its session ends.
     pub fn objects(&self) -> Vec<(ObjectKind, Bytes, Bytes)> {
-        self.objects
+        self.kept
             .lock()
+            .objects
             .iter()
             .map(|((kind, id), payload)| (*kind, id.clone(), payload.clone()))
             .collect()
@@ -169,7 +175,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.budget.release(*self.used.get_mut());
+        self.budget.release(self.kept.get_mut().bytes);
     }
 }
 

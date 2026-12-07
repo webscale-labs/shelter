@@ -13,6 +13,7 @@
 //! Lines are counted as the code view counts them: by `\n`, the first line is 1.
 
 /// What a symbol declares.
+#[treat::schema(module = "reads", rename = "SymbolKind", rename_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Module,

@@ -457,7 +457,7 @@ impl Project {
             project = %project.key,
             op = project.current_op().seq,
             packs = packs.len(),
-            commits = project.graph.read().len() - 1,
+            commits = project.graph.read().commit_count() - 1,
             "loaded project"
         );
         Ok(Some(project))

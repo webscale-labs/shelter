@@ -480,7 +480,7 @@ pub async fn interdiff(
     };
     let from = from.unwrap_or((to - 1).max(1));
     let (old, new) = (find(from)?, find(to)?);
-    let snapshot = state.registry.snapshot(path, None).await?;
+    let snapshot = state.registry.snapshot(path).await?;
     let budget = Budget::new(&snapshot);
     let unavailable = |version: i32| {
         ApiError::conflict(

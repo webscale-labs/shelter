@@ -123,10 +123,14 @@ impl Fixture {
         );
     }
 
-    async fn snapshot(&self, at_op: Option<u64>) -> Snapshot {
+    async fn snapshot(&self) -> Snapshot {
+        self.state.registry.snapshot(&Self::path()).await.unwrap()
+    }
+
+    async fn snapshot_at(&self, seq: u64) -> Snapshot {
         self.state
             .registry
-            .snapshot(&Self::path(), at_op)
+            .snapshot_at(&Self::path(), seq)
             .await
             .unwrap()
     }
@@ -264,7 +268,7 @@ async fn resolves_refs_prefixes_and_trunk() {
         .push(objects, &[("main", &b), ("topic", &a)], &[("v1", &a)])
         .await;
 
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     let refs = snapshot.refs();
     let names = |refs: &[crate::server::repo::snapshot::NamedRef]| {
         refs.iter().map(|r| r.name.clone()).collect::<Vec<_>>()
@@ -360,7 +364,7 @@ async fn ambiguous_prefixes_and_divergent_changes() {
     bookmarks.push(("right", &right));
     fixture.push(objects, &bookmarks, &[]).await;
 
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     assert!(matches!(
         snapshot.resolve(&shared).await,
         Err(ResolveError::Ambiguous(prefix)) if prefix == shared
@@ -433,7 +437,7 @@ async fn conflicted_bookmarks_are_kept_as_merges() {
             .unwrap()
     );
 
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     assert_eq!(snapshot.op_seq(), seq);
     let main = &snapshot.refs().bookmarks[0];
     assert_eq!(main.name, "main");
@@ -475,7 +479,7 @@ async fn evaluate_pages_through_ancestors() {
     let c = objects.commit(3, &b, &tree, "c");
     fixture.push(objects, &[("main", &c)], &[]).await;
 
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     let page = snapshot.evaluate("::main", 0, 2).await.unwrap();
     let ids: Vec<CommitId> = page.items.iter().map(|info| info.id.clone()).collect();
     assert_eq!(ids, [commit_id(&c), commit_id(&b)]);
@@ -539,7 +543,7 @@ async fn conflicted_commits_read_through_the_backend() {
     let id = objects.raw(ObjectKind::Commit, &encoded.payload);
     fixture.push(objects, &[("main", &id)], &[]).await;
 
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     let commit_id = commit_id(&id);
     let read = with_repo(&snapshot, move |repo| repo.store().get_commit(&commit_id)).await;
     let read = read.unwrap();
@@ -595,7 +599,7 @@ async fn older_operations_keep_their_view() {
     let a = objects.commit(1, &ROOT, &tree, "a");
     let first = fixture.push(objects, &[("main", &a)], &[]).await;
     assert_eq!(
-        fixture.snapshot(None).await.resolve("main").await.unwrap(),
+        fixture.snapshot().await.resolve("main").await.unwrap(),
         commit_id(&a)
     );
 
@@ -604,10 +608,10 @@ async fn older_operations_keep_their_view() {
     let second = fixture.push(objects, &[("main", &b)], &[]).await;
     assert!(second > first);
 
-    let current = fixture.snapshot(None).await;
+    let current = fixture.snapshot().await;
     assert_eq!(current.op_seq(), second);
     assert_eq!(current.resolve("main").await.unwrap(), commit_id(&b));
-    let older = fixture.snapshot(Some(first)).await;
+    let older = fixture.snapshot_at(first).await;
     assert_eq!(older.op_seq(), first);
     assert_eq!(older.resolve("main").await.unwrap(), commit_id(&a));
     // `b` is not visible at the older operation, but jj knows it as a hidden commit.
@@ -631,8 +635,7 @@ async fn older_operations_keep_their_view() {
 
     let missing = fixture
         .state
-        .registry
-        .snapshot(&Fixture::path(), Some(second + 10))
+        .registry.snapshot_at(&Fixture::path(), second + 10)
         .await;
     assert_eq!(missing.err().unwrap().code, "operation_not_found");
 }
@@ -659,7 +662,7 @@ async fn backend_writes_round_trip_through_the_scratch_store() {
     let parent = objects.commit(1, &ROOT, &base_tree, "base");
     fixture.push(objects, &[("main", &parent)], &[]).await;
 
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     let parent = commit_id(&parent);
     let conflict = Merge::from_vec(vec![
         TreeId::from_bytes(&side1),
@@ -754,11 +757,11 @@ async fn pruned_commits_rebuild_the_cache() {
     let tree = objects.tree("a.txt", b"a\n");
     let a = objects.commit(1, &ROOT, &tree, "dropped");
     fixture.push(objects, &[("main", &a)], &[]).await;
-    fixture.snapshot(None).await;
+    fixture.snapshot().await;
     let mut objects = Objects::new();
     let b = objects.commit(2, &ROOT, &tree, "kept");
     fixture.push(objects, &[("main", &b)], &[]).await;
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     let a_hex = hex::encode(&a);
     let a_id = commit_id(&a);
     let indexed = with_repo(&snapshot, move |repo| repo.index().has_id(&a_id).unwrap()).await;
@@ -774,7 +777,7 @@ async fn pruned_commits_rebuild_the_cache() {
     // This process picks up the prune; so does a new one.
     let new_state = fixture.store.state(Limits::default()).await;
     for registry in [&fixture.state.registry, &new_state.registry] {
-        let snapshot = registry.snapshot(&Fixture::path(), None).await.unwrap();
+        let snapshot = registry.snapshot(&Fixture::path()).await.unwrap();
         assert_eq!(snapshot.resolve("main").await.unwrap(), commit_id(&b));
         assert!(matches!(
             snapshot.resolve(&a_hex).await,
@@ -832,7 +835,7 @@ async fn backend_reads_equal_jj_git_backend_reads() {
     let written = objects.written.clone();
     fixture.push(objects, &[("main", &conflicted)], &[]).await;
 
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     let info = snapshot.commit(&commit_id(&merge)).await.unwrap();
     assert_eq!(info.parents, [commit_id(&left), commit_id(&right)]);
     assert!(matches!(
@@ -920,7 +923,7 @@ async fn trunk_falls_back_to_root_and_takes_the_latest_term() {
             &[("v1", &older)],
         )
         .await;
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     // No `main`: trunk() is the root commit, like jj's.
     let root = CommitId::from_bytes(&ROOT);
     assert_eq!(snapshot.resolve("trunk()").await.unwrap(), root);
@@ -957,7 +960,7 @@ async fn trunk_falls_back_to_root_and_takes_the_latest_term() {
     fixture
         .set_conflicted_bookmark("main", vec![older.clone(), Bytes::new(), newer.clone()])
         .await;
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     assert_eq!(
         snapshot.resolve("trunk()").await.unwrap(),
         commit_id(&newer)
@@ -983,7 +986,7 @@ async fn removed_terms_and_unreferenced_commits_are_hidden() {
         .set_conflicted_bookmark("main", vec![left.clone(), base.clone(), right.clone()])
         .await;
 
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     let page = snapshot.evaluate("all()", 0, 10).await.unwrap();
     let mut ids: Vec<CommitId> = page.items.iter().map(|info| info.id.clone()).collect();
     ids.sort();
@@ -1016,7 +1019,7 @@ async fn unknown_commits_and_pruned_operations_are_not_found() {
     let b = objects.commit(2, &ROOT, &tree, "kept");
     fixture.push(objects, &[("main", &b)], &[]).await;
 
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     let err = snapshot
         .commit(&CommitId::new(vec![0xab; 20]))
         .await
@@ -1034,8 +1037,7 @@ async fn unknown_commits_and_pruned_operations_are_not_found() {
         .unwrap();
     let err = fixture
         .state
-        .registry
-        .snapshot(&Fixture::path(), Some(first))
+        .registry.snapshot_at(&Fixture::path(), first)
         .await
         .err()
         .unwrap();
@@ -1065,7 +1067,7 @@ async fn timed_out_and_abandoned_jobs_stop_and_free_their_permits() {
     let tree = objects.tree("a.txt", b"a\n");
     let a = objects.commit(1, &ROOT, &tree, "a");
     fixture.push(objects, &[("main", &a)], &[]).await;
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     let project = fixture.project().await;
     let permits = |project: &Project| {
         (
@@ -1141,7 +1143,7 @@ async fn scratch_writes_stay_within_one_budget_and_end_with_the_job() {
     let tree = objects.tree("a.txt", b"a\n");
     let a = objects.commit(1, &ROOT, &tree, "a");
     fixture.push(objects, &[("main", &a)], &[]).await;
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     let project = fixture.project().await;
     let budget = project.caches().scratch.clone();
 
@@ -1362,7 +1364,7 @@ async fn reads_serve_refs_revisions_logs_and_commits() {
 async fn file_logs_follow_one_path_and_logs_count_their_revsets() {
     use crate::server::reads;
     use crate::server::reads::NoOutline;
-    use crate::server::reads::SymbolKind;
+    use crate::server::symbols::Kind as SymbolKind;
 
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
@@ -1529,7 +1531,7 @@ async fn rest_serves_json_and_json_errors() {
 #[tokio::test]
 async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
     use crate::server::reads;
-    use crate::server::reads::EntryKind;
+    use crate::server::repo::files::EntryKind;
     use shelter_proto::pb::tree_entry::Value;
 
     let fixture = Fixture::new().await;
@@ -1677,7 +1679,7 @@ async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
 #[tokio::test]
 async fn conflicted_paths_list_and_read_as_conflicts() {
     use crate::server::reads;
-    use crate::server::reads::EntryKind;
+    use crate::server::repo::files::EntryKind;
 
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
@@ -1760,7 +1762,7 @@ fn files_tree(objects: &mut Objects, files: &[(&str, &[u8])]) -> Bytes {
 #[tokio::test]
 async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
     use crate::server::reads;
-    use crate::server::reads::FileChange;
+    use crate::server::repo::diffs::Change as FileChange;
 
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
@@ -2016,7 +2018,7 @@ async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
     );
     fixture.push(objects, &[("main", &merged)], &[]).await;
 
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     let id = commit_id(&merged);
     let summary = |path: &str, kind| ConflictSummary {
         path: path.to_owned(),
@@ -2122,12 +2124,9 @@ async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
         file.conflict.as_ref().map(|conflict| conflict.kind)
     };
     assert_eq!(conflict("bin"), None);
-    assert_eq!(conflict("tool.sh"), Some(reads::ConflictKind::Executable));
-    assert_eq!(
-        conflict("deleted.txt"),
-        Some(reads::ConflictKind::ModifyDelete)
-    );
-    assert_eq!(conflict("content.txt"), Some(reads::ConflictKind::Content));
+    assert_eq!(conflict("tool.sh"), Some(ConflictKind::Executable));
+    assert_eq!(conflict("deleted.txt"), Some(ConflictKind::ModifyDelete));
+    assert_eq!(conflict("content.txt"), Some(ConflictKind::Content));
 
     let (status, body) = rest_get(&fixture, "conflicts/main", &[]).await;
     assert_eq!(status, StatusCode::OK);
@@ -2206,7 +2205,7 @@ async fn content_conflicts_read_as_regions_and_conflicted_commits_are_found() {
         .push(objects, &[("three", &three), ("five", &five)], &[])
         .await;
 
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     let f = RepoPath::from_internal_string("f.txt").unwrap();
     let lines = |lines: &[&str]| lines.iter().map(|line| (*line).to_owned()).collect();
     let data = snapshot
@@ -2272,7 +2271,7 @@ async fn content_conflicts_read_as_regions_and_conflicted_commits_are_found() {
         .await
         .unwrap();
     let conflict = view.files[0].conflict.as_ref().unwrap();
-    assert_eq!(conflict.kind, reads::ConflictKind::Content);
+    assert_eq!(conflict.kind, ConflictKind::Content);
     assert_eq!(conflict.regions.len(), 3);
     assert_eq!(conflict.regions[1].kind, reads::RegionKind::Conflict);
     assert_eq!(conflict.regions[1].sides[1].lines, ["three-right\r"]);
@@ -2551,7 +2550,7 @@ async fn deep_revsets_are_refused_before_jj_parses_them() {
     let a = objects.commit(1, &ROOT, &tree, "a");
     fixture.push(objects, &[("main", &a)], &[]).await;
     let path = Fixture::path();
-    let snapshot = fixture.snapshot(None).await;
+    let snapshot = fixture.snapshot().await;
     let started = std::time::Instant::now();
     let deep = [
         format!("{}main{}", "(".repeat(100_000), ")".repeat(100_000)),
@@ -2718,7 +2717,7 @@ async fn diffs_stop_at_their_limits_and_quote_paths_as_git_does() {
 #[tokio::test]
 async fn conflicts_listings_and_kind_conflicts_stay_within_their_limits() {
     use crate::server::reads;
-    use crate::server::reads::EntryKind;
+    use crate::server::repo::files::EntryKind;
     use crate::server::reads::RegionKind;
 
     let limits = Limits {

@@ -253,7 +253,7 @@ pub async fn flake_evaluation(
     }
     let snapshot = state
         .registry
-        .snapshot(&path, None)
+        .snapshot(&path)
         .await
         .map_err(ApiError::into_error)?;
     let flake = jj_lib::repo_path::RepoPathBuf::from_internal_string("flake.nix")

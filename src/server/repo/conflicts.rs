@@ -14,7 +14,7 @@
 //!    `resolve_trivial` with the store's `same-change` option), so only the executable bits
 //!    disagree.
 //! 5. `binary`: a present file is binary by the rule files and diffs share
-//!    ([`is_binary`]), judged on its first [`BINARY_SNIFF_BYTES`] bytes.
+//!    ([`is_binary_head`]), judged on its first [`BINARY_SNIFF_BYTES`] bytes.
 //! 6. `add-add`: no base (removed term) is present: every side added the file.
 //! 7. `content`: files whose contents differ; an absent base reads as empty, as in jj.
 //!
@@ -62,7 +62,7 @@ use crate::server::error::ApiResult;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::files::BINARY_SNIFF_BYTES;
 use crate::server::repo::files::file_terms_size;
-use crate::server::repo::files::is_binary;
+use crate::server::repo::files::is_binary_head;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::repo::snapshot;
@@ -72,36 +72,47 @@ use crate::server::repo::snapshot::Snapshot;
 /// jj's note on a conflict term without a final newline.
 const NO_ENDING_EOL_COMMENT: &str = "(no terminating newline)";
 
-/// What a conflicted path disagrees about; see the [module documentation](self) for the rules.
+/// What a conflicted path disagrees about, as `ConflictView`'s `fileConflict` names it; see the
+/// [module documentation](self) for the rules.
+#[treat::schema(module = "reads", rename_all = "kebab-case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictKind {
+    /// Files whose contents differ.
     Content,
+    /// A side deletes what another side keeps.
     ModifyDelete,
+    /// Every side added the file; there is no base.
     AddAdd,
+    /// A file is binary.
     Binary,
+    /// Only the executable bits differ.
     Executable,
+    /// Different kinds of entries (file, symlink, directory, submodule), or symlinks or
+    /// submodules with different targets.
     Type,
 }
 
 /// One conflicted path of a commit.
+#[treat::schema(module = "reads", rename = "ConflictedPath")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictSummary {
     pub path: String,
     pub kind: ConflictKind,
 }
 
-/// One term of a conflict region.
+/// One term of a conflict: a side or a base. `label` is jj's label of the term; when it names
+/// a commit (`qpvuntsm 90bbf324 "Fix the parser" (rebase destination)`), its change ID, commit ID
+/// (as short as jj wrote them) and description are read out of it. `lines` have no terminators:
+/// no trailing `""` for a final newline, none for an empty term; a carriage return stays. A
+/// content term without a final newline has ` (no terminating newline)` at the end of its label,
+/// as in jj's markers. A term of a file-level conflict holds one line describing the entry.
+#[treat::schema(module = "reads")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictTerm {
-    /// jj's label of the term.
     pub label: String,
-    /// The change ID, commit ID and description that a label like
-    /// `qpvuntsm 90bbf324 "Fix the parser" (rebase destination)` names, as short as jj wrote them.
     pub change_id: Option<String>,
     pub commit_id: Option<String>,
     pub description: Option<String>,
-    /// The term's lines without terminators: no trailing `""` for a final newline, none for an
-    /// empty term; a carriage return before a newline stays.
     pub lines: Vec<String>,
 }
 
@@ -160,33 +171,30 @@ pub struct ConflictedPaths {
 impl Snapshot {
     /// The unresolved paths of the tree of `commit`, in path order, with their kinds.
     pub async fn conflicted_paths(&self, commit: &CommitId) -> ApiResult<ConflictedPaths> {
-        let repo = self.repo.repo.clone();
         let commit = commit.clone();
         let limits = self.project.limits();
         let max_paths = limits.max_conflicted_paths;
-        job::run(&self.project, Some(limits.revset_timeout), move || {
-            futures::executor::block_on(async {
-                let store = repo.store();
-                let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
-                let mut paths = Vec::new();
-                for (path, value) in commit.tree().conflicts() {
-                    job::check()?;
-                    if paths.len() == max_paths {
-                        return Ok(ConflictedPaths {
-                            paths,
-                            truncated: true,
-                        });
-                    }
-                    let value = value.map_err(backend_err)?.simplify();
-                    paths.push(ConflictSummary {
-                        kind: classify(store, &value).await?,
-                        path: path.as_internal_file_string().to_owned(),
+        self.job(limits.revset_timeout, move |repo| async move {
+            let store = repo.store();
+            let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
+            let mut paths = Vec::new();
+            for (path, value) in commit.tree().conflicts() {
+                job::check()?;
+                if paths.len() == max_paths {
+                    return Ok(ConflictedPaths {
+                        paths,
+                        truncated: true,
                     });
                 }
-                Ok(ConflictedPaths {
-                    paths,
-                    truncated: false,
-                })
+                let value = value.map_err(backend_err)?.simplify();
+                paths.push(ConflictSummary {
+                    kind: classify(store, &value).await?,
+                    path: path.as_internal_file_string().to_owned(),
+                });
+            }
+            Ok(ConflictedPaths {
+                paths,
+                truncated: false,
             })
         })
         .await
@@ -199,24 +207,21 @@ impl Snapshot {
         commit: &CommitId,
         path: &RepoPath,
     ) -> ApiResult<Option<ConflictFileData>> {
-        let repo = self.repo.repo.clone();
         let commit = commit.clone();
         let path = path.to_owned();
         let limits = self.project.limits();
         let (max_lines, max_side) = (limits.max_conflict_lines, limits.max_diff_side_bytes);
-        job::run(&self.project, Some(limits.revset_timeout), move || {
-            futures::executor::block_on(async {
-                let store = repo.store();
-                let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
-                let tree = commit.tree();
-                let value = tree.path_value(&path).await.map_err(backend_err)?;
-                if value.is_resolved() || value.is_tree() {
-                    return Ok(None);
-                }
-                conflict_data(store, &path, value, tree.labels(), max_lines, max_side)
-                    .await
-                    .map(Some)
-            })
+        self.job(limits.revset_timeout, move |repo| async move {
+            let store = repo.store();
+            let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
+            let tree = commit.tree();
+            let value = tree.path_value(&path).await.map_err(backend_err)?;
+            if value.is_resolved() || value.is_tree() {
+                return Ok(None);
+            }
+            conflict_data(store, &path, value, tree.labels(), max_lines, max_side)
+                .await
+                .map(Some)
         })
         .await
     }
@@ -344,14 +349,14 @@ async fn classify(store: &Store, value: &MergedTreeValue) -> ApiResult<ConflictK
     Ok(ConflictKind::Content)
 }
 
-/// Whether the file `id` is binary ([`is_binary`]), judged on its first [`BINARY_SNIFF_BYTES`]
-/// bytes, which are all that is decoded.
+/// Whether the file `id` is binary ([`is_binary_head`]), judged on its first
+/// [`BINARY_SNIFF_BYTES`] bytes, which are all that is decoded.
 async fn file_is_binary(store: &Store, id: &FileId) -> ApiResult<bool> {
     let (head, size) = ShelterBackend::of(store)
         .read_file_head(id, BINARY_SNIFF_BYTES)
         .await
         .map_err(backend_err)?;
-    Ok(is_binary(&head, (head.len() as u64) < size))
+    Ok(is_binary_head(&head, size))
 }
 
 /// One line describing the entry `term` of a conflict of `kind`.

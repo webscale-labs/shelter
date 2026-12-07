@@ -315,7 +315,7 @@ async fn context(state: &AppState, path: &ProjectPath, number: i32) -> ApiResult
         .ok_or_else(|| {
             ApiError::not_found("project_not_found", format!("project {path} not found"))
         })?;
-    let snapshot = state.registry.snapshot(path, None).await?;
+    let snapshot = state.registry.snapshot(path).await?;
     let row = rows::by_number(&state.db, &project.id, number)
         .await?
         .ok_or_else(|| {

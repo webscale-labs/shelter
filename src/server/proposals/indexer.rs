@@ -613,7 +613,7 @@ impl Run<'_> {
             return None;
         };
         if self.snapshot.is_none() {
-            match self.state.registry.snapshot(&self.project.key, None).await {
+            match self.state.registry.snapshot(&self.project.key).await {
                 Ok(snapshot) => self.snapshot = Some(snapshot),
                 Err(err) => {
                     tracing::warn!(project = %self.project.key, "cannot open a snapshot: {err}");

@@ -20,14 +20,17 @@ use jj_lib::backend::TreeValue;
 use jj_lib::conflict_labels::ConflictLabels;
 use jj_lib::conflicts::ConflictMarkerStyle;
 use jj_lib::conflicts::ConflictMaterializeOptions;
+use jj_lib::conflicts::MaterializedFileConflictValue;
 use jj_lib::conflicts::MaterializedTreeValue;
 use jj_lib::conflicts::materialize_merge_result_to_bytes;
 use jj_lib::conflicts::materialize_tree_value;
 use jj_lib::conflicts::resolve_file_executable;
+use jj_lib::merge::Merge;
 use jj_lib::merge::MergedTreeValue;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::store::Store;
+use jj_lib::tree::Tree;
 
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
@@ -40,6 +43,7 @@ use crate::server::repo::snapshot::Snapshot;
 pub const BINARY_SNIFF_BYTES: usize = 8000;
 
 /// What a directory entry or a path is.
+#[treat::schema(module = "reads", rename_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
     Directory,
@@ -102,6 +106,12 @@ impl FileData {
             submodule: None,
         }
     }
+
+    /// The content as text ([`text`]); a character cut off at the end of `truncated` content
+    /// is dropped.
+    pub fn text(&self) -> Option<&str> {
+        decode(&self.bytes, self.truncated)
+    }
 }
 
 /// A path of a commit.
@@ -128,63 +138,59 @@ impl Snapshot {
         path: &RepoPath,
         cap: Option<usize>,
     ) -> ApiResult<PathRead> {
-        let repo = self.repo.repo.clone();
         let commit = commit.clone();
         let path = path.to_owned();
         let limits = self.project.limits();
         let (max_entries, max_side) = (limits.max_dir_entries, limits.max_diff_side_bytes);
-        job::run(&self.project, Some(limits.revset_timeout), move || {
-            futures::executor::block_on(async {
-                let store = repo.store();
-                let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
-                let tree = commit.tree();
-                let trees = tree.trees().await.map_err(backend_err)?;
-                if let Some(dir) = trees.sub_tree_recursive(&path).await.map_err(backend_err)? {
-                    let (entries, truncated) = list(&dir, max_entries)?;
-                    return Ok(PathRead::Directory { entries, truncated });
+        self.job(limits.revset_timeout, move |repo| async move {
+            let store = repo.store();
+            let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
+            let tree = commit.tree();
+            let trees = tree.trees().await.map_err(backend_err)?;
+            if let Some(dir) = trees.sub_tree_recursive(&path).await.map_err(backend_err)? {
+                let (entries, truncated) = list(&dir, max_entries)?;
+                return Ok(PathRead::Directory { entries, truncated });
+            }
+            job::check()?;
+            let value = tree.path_value(&path).await.map_err(backend_err)?;
+            let file = match value.as_resolved() {
+                Some(None) => return Ok(PathRead::Missing),
+                Some(Some(TreeValue::File { id, executable, .. })) => {
+                    let backend = ShelterBackend::of(store);
+                    match cap {
+                        Some(cap) => {
+                            let (head, size) =
+                                backend.read_file_head(id, cap).await.map_err(backend_err)?;
+                            FileData::head(EntryKind::File, *executable, head, size)
+                        }
+                        None => {
+                            let bytes = backend.read_file_bytes(id).await.map_err(backend_err)?;
+                            FileData::cut(EntryKind::File, *executable, bytes, None)
+                        }
+                    }
                 }
-                job::check()?;
-                let value = tree.path_value(&path).await.map_err(backend_err)?;
-                let file = match value.as_resolved() {
-                    Some(None) => return Ok(PathRead::Missing),
-                    Some(Some(TreeValue::File { id, executable, .. })) => {
-                        let backend = ShelterBackend::of(store);
-                        match cap {
-                            Some(cap) => {
-                                let (head, size) =
-                                    backend.read_file_head(id, cap).await.map_err(backend_err)?;
-                                FileData::head(EntryKind::File, *executable, head, size)
-                            }
-                            None => {
-                                let bytes =
-                                    backend.read_file_bytes(id).await.map_err(backend_err)?;
-                                FileData::cut(EntryKind::File, *executable, bytes, None)
-                            }
-                        }
+                Some(Some(TreeValue::Symlink(id))) => {
+                    let target = store.read_symlink(&path, id).await.map_err(backend_err)?;
+                    FileData {
+                        symlink_target: Some(target.clone()),
+                        ..FileData::cut(EntryKind::Symlink, false, target.into(), cap)
                     }
-                    Some(Some(TreeValue::Symlink(id))) => {
-                        let target = store.read_symlink(&path, id).await.map_err(backend_err)?;
-                        FileData {
-                            symlink_target: Some(target.clone()),
-                            ..FileData::cut(EntryKind::Symlink, false, target.into(), cap)
-                        }
-                    }
-                    Some(Some(TreeValue::GitSubmodule(id))) => FileData {
-                        submodule: Some(id.clone()),
-                        ..FileData::cut(EntryKind::Submodule, false, Bytes::new(), cap)
-                    },
-                    Some(Some(TreeValue::Tree(_))) => {
-                        return Err(ApiError::internal(format!(
-                            "{path:?} is a tree that sub_tree_recursive missed"
-                        )));
-                    }
-                    None => {
-                        let labels = tree.labels();
-                        conflict(store, &path, value, labels, cap, max_side).await?
-                    }
-                };
-                Ok(PathRead::File(file))
-            })
+                }
+                Some(Some(TreeValue::GitSubmodule(id))) => FileData {
+                    submodule: Some(id.clone()),
+                    ..FileData::cut(EntryKind::Submodule, false, Bytes::new(), cap)
+                },
+                Some(Some(TreeValue::Tree(_))) => {
+                    return Err(ApiError::internal(format!(
+                        "{path:?} is a tree that sub_tree_recursive missed"
+                    )));
+                }
+                None => {
+                    let labels = tree.labels();
+                    conflict(store, &path, value, labels, cap, max_side).await?
+                }
+            };
+            Ok(PathRead::File(file))
         })
         .await
     }
@@ -216,28 +222,79 @@ async fn conflict(
         .await
         .map_err(backend_err)?
     {
-        MaterializedTreeValue::FileConflict(conflict) => {
-            let options = ConflictMaterializeOptions {
-                marker_style: ConflictMarkerStyle::Diff,
-                marker_len: None,
-                merge: store.merge_options().clone(),
-            };
-            let bytes =
-                materialize_merge_result_to_bytes(&conflict.contents, &conflict.labels, &options);
-            let bytes = Bytes::from(Vec::from(bytes));
-            Ok(FileData::cut(EntryKind::Conflict, executable, bytes, cap))
-        }
+        MaterializedTreeValue::FileConflict(file) => Ok(FileData::cut(
+            EntryKind::Conflict,
+            executable,
+            conflict_text(store, &file),
+            cap,
+        )),
         MaterializedTreeValue::OtherConflict { id, labels } => Ok(FileData {
             kind_conflict: true,
             ..FileData::cut(EntryKind::Conflict, false, id.describe(&labels).into(), cap)
         }),
-        MaterializedTreeValue::AccessDenied(err) => {
-            Err(ApiError::internal(format!("reading {path:?}: {err}")))
-        }
+        MaterializedTreeValue::AccessDenied(err) => Err(unreadable(path, &*err)),
         _ => Err(ApiError::internal(format!(
             "the conflict at {path:?} materialized as a resolved value"
         ))),
     }
+}
+
+/// The text of a file conflict with jj's diff-style conflict markers, as `jj file show` and
+/// `jj diff --git` show it.
+fn conflict_text(store: &Store, conflict: &MaterializedFileConflictValue) -> Bytes {
+    let options = ConflictMaterializeOptions {
+        marker_style: ConflictMarkerStyle::Diff,
+        marker_len: None,
+        merge: store.merge_options().clone(),
+    };
+    let text = materialize_merge_result_to_bytes(&conflict.contents, &conflict.labels, &options);
+    Bytes::from(Vec::from(text))
+}
+
+fn unreadable(path: &RepoPath, err: &dyn std::error::Error) -> ApiError {
+    ApiError::internal(format!("reading {path:?}: {err}"))
+}
+
+/// The content of `value` at `path` as jj diffs it, and its Git mode (`None` for an absent
+/// path): a file's bytes, a file conflict with its markers ([`conflict_text`]), a symlink's
+/// target, a submodule's `Subproject commit` line, or jj's description of a conflict of other
+/// kinds of entries.
+pub(super) async fn diff_content(
+    store: &Store,
+    path: &RepoPath,
+    value: MergedTreeValue,
+    labels: &ConflictLabels,
+) -> ApiResult<(Bytes, Option<&'static str>)> {
+    let file_mode = |executable: bool| if executable { "100755" } else { "100644" };
+    if let Some(Some(TreeValue::File { id, executable, .. })) = value.as_resolved() {
+        let content = ShelterBackend::of(store)
+            .read_file_bytes(id)
+            .await
+            .map_err(backend_err)?;
+        return Ok((content, Some(file_mode(*executable))));
+    }
+    let materialized = materialize_tree_value(store, path, value, labels)
+        .await
+        .map_err(backend_err)?;
+    Ok(match materialized {
+        MaterializedTreeValue::Absent | MaterializedTreeValue::Tree(_) => (Bytes::new(), None),
+        MaterializedTreeValue::AccessDenied(err) => return Err(unreadable(path, &*err)),
+        MaterializedTreeValue::File(mut file) => {
+            let content = file.read_all(path).await.map_err(backend_err)?;
+            (content.into(), Some(file_mode(file.executable)))
+        }
+        MaterializedTreeValue::Symlink { target, .. } => (target.into(), Some("120000")),
+        MaterializedTreeValue::GitSubmodule(id) => {
+            (format!("Subproject commit {id}\n").into(), Some("160000"))
+        }
+        MaterializedTreeValue::FileConflict(file) => (
+            conflict_text(store, &file),
+            Some(file_mode(file.executable == Some(true))),
+        ),
+        MaterializedTreeValue::OtherConflict { id, labels } => {
+            (id.describe(&labels).into(), Some("100644"))
+        }
+    })
 }
 
 /// The size of the file terms of the conflict `value` together, simplified as jj materializes
@@ -258,10 +315,25 @@ pub(super) async fn file_terms_size(
     Ok(Some(size))
 }
 
-/// `bytes` as text, or `None` for binary content: a NUL byte in its first
-/// [`BINARY_SNIFF_BYTES`], or not UTF-8. A character cut off at the end of `cut` content (the
-/// first bytes of a longer file) is dropped. Files, diffs and conflicts share this rule.
-pub fn text(bytes: &[u8], cut: bool) -> Option<&str> {
+/// `bytes`, all of a file, as text, or `None` for binary content: a NUL byte in its first
+/// [`BINARY_SNIFF_BYTES`], or not UTF-8. Files, diffs and conflicts share this rule.
+pub fn text(bytes: &[u8]) -> Option<&str> {
+    decode(bytes, false)
+}
+
+/// Whether `bytes`, all of a file, is binary; see [`text`].
+pub fn is_binary(bytes: &[u8]) -> bool {
+    text(bytes).is_none()
+}
+
+/// Whether a file of `size` bytes whose first bytes are `head` is binary; see [`text`].
+pub fn is_binary_head(head: &[u8], size: u64) -> bool {
+    decode(head, (head.len() as u64) < size).is_none()
+}
+
+/// [`text`] of `bytes`, which are the first bytes of a longer file when `cut`: a character cut
+/// off at their end is dropped.
+fn decode(bytes: &[u8], cut: bool) -> Option<&str> {
     if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
         return None;
     }
@@ -274,17 +346,9 @@ pub fn text(bytes: &[u8], cut: bool) -> Option<&str> {
     }
 }
 
-/// Whether `bytes` (all of a file, or its first bytes when `cut`) is binary; see [`text`].
-pub fn is_binary(bytes: &[u8], cut: bool) -> bool {
-    text(bytes, cut).is_none()
-}
-
 /// The entries of the merged directory `dir`, directories first: those of its first
 /// `max_entries` names, and whether there are more.
-fn list(
-    dir: &jj_lib::merge::Merge<jj_lib::tree::Tree>,
-    max_entries: usize,
-) -> ApiResult<(Vec<DirEntry>, bool)> {
+fn list(dir: &Merge<Tree>, max_entries: usize) -> ApiResult<(Vec<DirEntry>, bool)> {
     let names: BTreeSet<_> = dir
         .iter()
         .flat_map(|tree| {

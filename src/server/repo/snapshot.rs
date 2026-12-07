@@ -10,7 +10,7 @@
 //! Visibility is the view's heads, as in jj. Every commit the project stores is known to jj
 //! (see [`jj_repo`]), so a commit that no ref of the operation reaches is a hidden commit: a full
 //! or unambiguous commit ID resolves to it, revsets like `all()` leave it out. This holds for
-//! commits of later operations too: at an older operation (`at_op`), a commit pushed afterwards
+//! commits of later operations too: at an older operation, a commit pushed afterwards
 //! is known but hidden, where jj's `--at-op` would not know it.
 //!
 //! Each query runs as a [job](super::job). Revset queries stop after
@@ -45,6 +45,7 @@ use jj_lib::revset::RevsetParseContext;
 use jj_lib::revset::RevsetResolutionError;
 use jj_lib::revset::SymbolResolver;
 use jj_lib::revset::UserRevsetExpression;
+use shelter_proto::pb;
 
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
@@ -202,8 +203,9 @@ impl From<ResolveError> for ApiError {
     fn from(err: ResolveError) -> Self {
         let message = err.to_string();
         match err {
-            ResolveError::Parse(_) => ApiError::bad_request("bad_revset", message),
-            ResolveError::Evaluation(_) => ApiError::bad_request("bad_revset", message),
+            ResolveError::Parse(_) | ResolveError::Evaluation(_) => {
+                ApiError::bad_request("bad_revset", message)
+            }
             ResolveError::NotFound(_) => ApiError::not_found("revision_not_found", message),
             ResolveError::Ambiguous(_) => ApiError::bad_request("ambiguous_revision", message),
             ResolveError::Divergent { .. } => ApiError::conflict("divergent_change", message),
@@ -212,6 +214,12 @@ impl From<ResolveError> for ApiError {
             ResolveError::Timeout => JobError::TimedOut.into(),
             ResolveError::Internal(err) => err,
         }
+    }
+}
+
+impl From<RevsetEvaluationError> for ApiError {
+    fn from(err: RevsetEvaluationError) -> Self {
+        ResolveError::from(err).into()
     }
 }
 
@@ -284,30 +292,42 @@ pub struct Snapshot {
 }
 
 impl Registry {
-    /// A snapshot of the project at `path`. `at_op: None` is the current operation. Older
-    /// operations are internal-only for now; one whose commits were pruned is
-    /// `operation_not_found`.
-    pub async fn snapshot(&self, path: &ProjectPath, at_op: Option<u64>) -> ApiResult<Snapshot> {
+    /// A snapshot of the project at `path`, at its current operation.
+    pub async fn snapshot(&self, path: &ProjectPath) -> ApiResult<Snapshot> {
+        let project = self.get(path).await?;
+        project.refresh().await?;
+        let op = project.current_op();
+        Snapshot::at(project, &op).await
+    }
+
+    /// A snapshot of the project at `path` at the operation `seq`; one whose commits were
+    /// pruned is `operation_not_found`.
+    #[cfg(test)]
+    pub async fn snapshot_at(&self, path: &ProjectPath, seq: u64) -> ApiResult<Snapshot> {
         let project = self.get(path).await?;
         project.refresh().await?;
         let current = project.current_op();
-        let op = match at_op {
-            None => current,
-            Some(seq) if seq == current.seq => current,
-            Some(seq) => Arc::new(project.read_op(seq).await?.ok_or_else(|| {
+        let op = if seq == current.seq {
+            current
+        } else {
+            Arc::new(project.read_op(seq).await?.ok_or_else(|| {
                 ApiError::not_found(
                     "operation_not_found",
                     format!("project {path} has no operation {seq}"),
                 )
-            })?),
+            })?)
         };
-        let view = op.view.clone().unwrap_or_default();
-        let repo = jj_repo::repo_at(&project, op.seq, &view).await?;
-        Ok(Snapshot { project, repo })
+        Snapshot::at(project, &op).await
     }
 }
 
 impl Snapshot {
+    async fn at(project: Arc<Project>, op: &pb::StoredOperation) -> ApiResult<Self> {
+        let view = op.view.clone().unwrap_or_default();
+        let repo = jj_repo::repo_at(&project, op.seq, &view).await?;
+        Ok(Self { project, repo })
+    }
+
     pub fn op_seq(&self) -> u64 {
         self.repo.op_seq
     }
@@ -332,6 +352,21 @@ impl Snapshot {
     ) -> ApiResult<T> {
         let repo = self.repo.repo.clone();
         job::run(&self.project, None, move || Ok(body(&repo))).await
+    }
+
+    /// Runs the future of `body` on the repository as a job under `timeout`, on a blocking
+    /// thread that waits for it.
+    pub(super) async fn job<T, F, Fut>(&self, timeout: Duration, body: F) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<ReadonlyRepo>) -> Fut + Send + 'static,
+        Fut: Future<Output = ApiResult<T>>,
+    {
+        let repo = self.repo.repo.clone();
+        job::run(&self.project, Some(timeout), move || {
+            futures::executor::block_on(body(repo))
+        })
+        .await
     }
 
     pub fn refs(&self) -> Refs {
@@ -382,10 +417,7 @@ impl Snapshot {
         offset: usize,
         limit: usize,
     ) -> Result<Page<CommitInfo>, ResolveError> {
-        Ok(self
-            .read_log(revset, None, offset, limit, false)
-            .await?
-            .page)
+        Ok(self.read_log(revset, None, offset, limit, None).await?.page)
     }
 
     /// A page of `revset` as [`Snapshot::evaluate`] reads it, with the size of the revset when
@@ -400,26 +432,26 @@ impl Snapshot {
         offset: usize,
         limit: usize,
     ) -> Result<LogRead, ResolveError> {
-        self.read_log(revset, file, offset, limit, true).await
+        self.read_log(revset, file, offset, limit, Some(self.timeout() / 4))
+            .await
     }
 
-    /// One traversal of the revset for both: the page, then, when `count`, the rest of the
-    /// revset's commit IDs (no commit is read) up to [`MAX_LOG_COUNT`] or a quarter of the
-    /// revset timeout, whichever comes first.
+    /// One traversal of the revset for both: the page, then, with a `count_budget`, the rest of
+    /// the revset's commit IDs (no commit is read) up to [`MAX_LOG_COUNT`] or that long,
+    /// whichever comes first.
     async fn read_log(
         &self,
         revset: &str,
         file: Option<&RepoPath>,
         offset: usize,
         limit: usize,
-        count: bool,
+        count_budget: Option<Duration>,
     ) -> Result<LogRead, ResolveError> {
         let limit = limit.min(self.project.limits().revset_page_rows);
         let project = self.project.clone();
         let repo = self.repo.clone();
         let revset = revset.to_owned();
         let file = file.map(RepoPath::to_owned);
-        let count_budget = self.timeout() / 4;
         job::run(&self.project, Some(self.timeout()), move || {
             let started = Instant::now();
             let mut expression = parse(&repo, &revset)?;
@@ -449,7 +481,9 @@ impl Snapshot {
                         continue;
                     }
                     more = true;
-                    if !count || seen > MAX_LOG_COUNT || started.elapsed() >= count_budget {
+                    if count_budget
+                        .is_none_or(|budget| seen > MAX_LOG_COUNT || started.elapsed() >= budget)
+                    {
                         break false;
                     }
                 };
@@ -465,7 +499,7 @@ impl Snapshot {
                 }
                 Ok(LogRead {
                     page: Page { items, more },
-                    count: (count && exhausted).then_some(seen),
+                    count: (count_budget.is_some() && exhausted).then_some(seen),
                 })
             })
         })
@@ -509,19 +543,19 @@ impl Snapshot {
 }
 
 /// Longest revset text that a query parses.
-pub const MAX_REVSET_LEN: usize = 16 << 10;
+const MAX_REVSET_LEN: usize = 16 << 10;
 
 /// Deepest nesting of a revset that a query parses, as [`measure`] counts it. jj parses,
 /// resolves, optimizes and evaluates a revset recursively, so a deeper one could overflow the
 /// stack of a job's thread and abort the process.
-pub const MAX_REVSET_DEPTH: usize = 100;
+const MAX_REVSET_DEPTH: usize = 100;
 
 /// Most parsing work of a revset that a query accepts, as [`measure`] estimates it. jj's
 /// grammar parses a group in parentheses (or a function's arguments) about three times per
 /// level around it, since `range_expression` tries its alternatives one after another, each
 /// from the start; the work grows exponentially with the nesting, and a parse cannot be
 /// interrupted. This allows a revset of 16 KiB two levels deep, or one nested nine levels.
-pub const MAX_REVSET_COST: u64 = 250_000;
+const MAX_REVSET_COST: u64 = 250_000;
 
 /// Parses `text` and resolves its symbols in `repo`. A revset longer than [`MAX_REVSET_LEN`],
 /// deeper than [`MAX_REVSET_DEPTH`], or costlier to parse than [`MAX_REVSET_COST`] is refused

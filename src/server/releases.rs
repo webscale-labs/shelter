@@ -396,7 +396,7 @@ pub async fn list(
     let releases = if rows.is_empty() {
         Vec::new()
     } else {
-        let snapshot = state.registry.snapshot(path, None).await?;
+        let snapshot = state.registry.snapshot(path).await?;
         published_views(state, &snapshot, &rows, MAX_RELEASES as usize).await?
     };
     let drafts = if maintainer {
@@ -460,7 +460,7 @@ async fn view(
         .await?;
     let tag = found.tag.clone();
     let rows: Vec<release::Model> = std::iter::once(found).chain(previous).collect();
-    let snapshot = state.registry.snapshot(path, None).await?;
+    let snapshot = state.registry.snapshot(path).await?;
     published_views(state, &snapshot, &rows, 1)
         .await?
         .pop()
@@ -545,7 +545,7 @@ async fn draft_views(
     rows: Vec<release::Model>,
 ) -> ApiResult<Vec<ReleaseView>> {
     let names = usernames(state, rows.iter().filter_map(|row| row.author_id.clone())).await?;
-    let snapshot = state.registry.snapshot(path, None).await.ok();
+    let snapshot = state.registry.snapshot(path).await.ok();
     let project = state.registry.get(path).await.ok();
     let mut views = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -907,7 +907,7 @@ async fn publish_tag(
     path: &ProjectPath,
     fields: &Fields,
 ) -> ApiResult<Published> {
-    let snapshot = state.registry.snapshot(path, None).await?;
+    let snapshot = state.registry.snapshot(path).await?;
     let commit = snapshot.resolve(&fields.revision).await?;
     let info = snapshot.commit(&commit).await?;
     if info.parents.is_empty() {
@@ -1121,7 +1121,7 @@ pub async fn release_builds(
         ));
     }
     let project = state.registry.get(&path).await?;
-    let snapshot = state.registry.snapshot(&path, None).await?;
+    let snapshot = state.registry.snapshot(&path).await?;
     let Ok(commit) = snapshot.resolve(&revision).await else {
         return Ok(Vec::new());
     };

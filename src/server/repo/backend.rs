@@ -251,7 +251,6 @@ impl ShelterBackend {
         signature_of(&payload)
     }
 
-    /// Converts a decoded commit to jj's model.
     fn to_commit(&self, commit: &pb::Commit, secure_sig: Option<SecureSig>) -> Commit {
         let labels = if commit.conflict_labels.is_empty() {
             Merge::resolved(String::new())
@@ -309,18 +308,9 @@ fn to_pb_signature(signature: &Signature) -> pb::Signature {
     }
 }
 
-fn object_type(kind: ObjectKind) -> &'static str {
-    match kind {
-        ObjectKind::Commit => "commit",
-        ObjectKind::Tree => "tree",
-        ObjectKind::File => "file",
-        ObjectKind::Symlink => "symlink",
-    }
-}
-
 fn not_found(kind: ObjectKind, id: &[u8]) -> BackendError {
     BackendError::ObjectNotFound {
-        object_type: object_type(kind).to_owned(),
+        object_type: kind.name().to_owned(),
         hash: hex::encode(id),
         source: format!("{kind} {} is not in the project", hex::encode(id)).into(),
     }
@@ -330,7 +320,7 @@ fn read_err(kind: ObjectKind, id: &[u8], err: impl Into<ReadError>) -> BackendEr
     match err.into() {
         ReadError::Api(err) if err.code == "object_not_found" => not_found(kind, id),
         err => BackendError::ReadObject {
-            object_type: object_type(kind).to_owned(),
+            object_type: kind.name().to_owned(),
             hash: hex::encode(id),
             source: err.into(),
         },
@@ -342,9 +332,13 @@ fn write_err(
     err: impl Into<Box<dyn std::error::Error + Send + Sync>>,
 ) -> BackendError {
     BackendError::WriteObject {
-        object_type: object_type(kind),
+        object_type: kind.name(),
         source: err.into(),
     }
+}
+
+fn no_copies() -> BackendError {
+    BackendError::Unsupported("The Shelter backend doesn't support tracked copies".to_owned())
 }
 
 /// A failed read: from the project, or a malformed object.
@@ -438,21 +432,15 @@ impl Backend for ShelterBackend {
     }
 
     async fn read_copy(&self, _id: &CopyId) -> BackendResult<CopyHistory> {
-        Err(BackendError::Unsupported(
-            "The Shelter backend doesn't support tracked copies yet".to_owned(),
-        ))
+        Err(no_copies())
     }
 
     async fn write_copy(&self, _contents: &CopyHistory) -> BackendResult<CopyId> {
-        Err(BackendError::Unsupported(
-            "The Shelter backend doesn't support tracked copies yet".to_owned(),
-        ))
+        Err(no_copies())
     }
 
     async fn get_related_copies(&self, _copy_id: &CopyId) -> BackendResult<Vec<RelatedCopy>> {
-        Err(BackendError::Unsupported(
-            "The Shelter backend doesn't support tracked copies yet".to_owned(),
-        ))
+        Err(no_copies())
     }
 
     async fn read_tree(&self, _path: &RepoPath, id: &TreeId) -> BackendResult<Tree> {
@@ -581,21 +569,21 @@ impl Backend for ShelterBackend {
                 "The Shelter backend doesn't sign commits".to_owned(),
             ));
         }
-        let ids = |ids: &mut dyn Iterator<Item = &[u8]>| {
-            ids.map(Bytes::copy_from_slice).collect::<Vec<_>>()
-        };
+        fn ids<'a>(ids: impl Iterator<Item = &'a [u8]>) -> Vec<Bytes> {
+            ids.map(Bytes::copy_from_slice).collect()
+        }
         let labels = if contents.conflict_labels.is_resolved() {
             vec![]
         } else {
             contents.conflict_labels.iter().cloned().collect()
         };
         let commit = pb::Commit {
-            parents: ids(&mut contents.parents.iter().map(|id| id.as_bytes())),
-            root_tree: ids(&mut contents.root_tree.iter().map(|id| id.as_bytes())),
+            parents: ids(contents.parents.iter().map(|id| id.as_bytes())),
+            root_tree: ids(contents.root_tree.iter().map(|id| id.as_bytes())),
             extra_trees: vec![],
             conflict_labels: labels,
             change_id: Bytes::copy_from_slice(contents.change_id.as_bytes()),
-            description: contents.description.clone(),
+            description: contents.description,
             author: Some(to_pb_signature(&contents.author)),
             committer: Some(to_pb_signature(&contents.committer)),
             signed: false,

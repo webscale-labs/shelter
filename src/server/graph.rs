@@ -57,12 +57,9 @@ impl CommitGraph {
         graph
     }
 
-    pub fn len(&self) -> usize {
+    /// Commits of the graph, the root commit included.
+    pub fn commit_count(&self) -> usize {
         self.nodes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.nodes.len() <= 1
     }
 
     pub fn contains(&self, id: &[u8]) -> bool {

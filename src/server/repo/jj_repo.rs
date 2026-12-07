@@ -137,7 +137,6 @@ impl JjCache {
         }
     }
 
-    /// The permits of the project's jj jobs.
     pub fn jobs(&self) -> Arc<Semaphore> {
         self.jobs.clone()
     }
@@ -197,7 +196,7 @@ pub fn backend_err(err: BackendError) -> ApiError {
 pub async fn repo_at(project: &Arc<Project>, seq: u64, view: &pb::View) -> ApiResult<Arc<JjRepo>> {
     let cache = &project.jj;
     let generation = project.index_generation();
-    let commits = project.with_graph(|graph| graph.len());
+    let commits = project.with_graph(|graph| graph.commit_count());
     if let Some(repo) = cache.loaded(generation, commits, seq) {
         return Ok(repo);
     }
@@ -220,7 +219,8 @@ pub async fn repo_at(project: &Arc<Project>, seq: u64, view: &pb::View) -> ApiRe
     let owner = project.clone();
     let (repo, commits) = job::run(project, None, move || {
         let _guard = guard;
-        let (repo, commits, head) = mirror.run()?;
+        let (repo, head) = mirror.run()?;
+        let commits = head.commits;
         // Stored before the mirror lock is released, so the next mirror builds on it.
         owner.jj.state.lock().head = Some(head);
         Ok::<_, ApiError>((repo, commits))
@@ -257,26 +257,29 @@ pub async fn delete_cache(dir: PathBuf) {
             if !dir.exists() {
                 return Ok(());
             }
-            let name = dir.file_name().unwrap_or_default().to_string_lossy();
-            let trash = root.join(format!("trash-{name}-{}", unique()));
-            std::fs::rename(&dir, &trash)?;
-            trash
+            trash(&dir, root)?
         };
         std::fs::remove_dir_all(trash)
     })
-    .await;
-    match deleted {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => tracing::warn!("deleting a jj cache failed: {err}"),
-        Err(err) => tracing::warn!("deleting a jj cache failed: {err}"),
+    .await
+    .map_err(std::io::Error::other)
+    .and_then(|deleted| deleted);
+    if let Err(err) = deleted {
+        tracing::warn!("deleting a jj cache failed: {err}");
     }
 }
 
-fn unique() -> u128 {
-    std::time::SystemTime::now()
+/// Moves `dir` aside to a unique `trash-*` path in `parent`, which [`sweep_trash`] removes when
+/// the caller does not.
+fn trash(dir: &Path, parent: &Path) -> std::io::Result<PathBuf> {
+    let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_nanos()
+        .as_nanos();
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let trash = parent.join(format!("trash-{name}-{unique}"));
+    std::fs::rename(dir, &trash)?;
+    Ok(trash)
 }
 
 /// The settings of every jj repository of the server.
@@ -310,11 +313,11 @@ struct Mirror {
     head: Option<Head>,
 }
 
-/// A loaded operation: its repository, the graph commits its index has, and the new head.
-type Loaded = (Arc<ReadonlyRepo>, usize, Head);
+/// A loaded operation: its repository and the new head.
+type Loaded = (Arc<ReadonlyRepo>, Head);
 
 impl Mirror {
-    /// Returns the repository, the graph commits its index has, and the head repository.
+    /// Returns the repository and the head repository.
     fn run(self) -> ApiResult<Loaded> {
         let root = self
             .dir
@@ -347,7 +350,7 @@ impl Mirror {
 
     async fn run_locked(&self) -> ApiResult<Loaded> {
         let settings = settings()?;
-        let commits = self.project.with_graph(|graph| graph.len());
+        let commits = self.project.with_graph(|graph| graph.commit_count());
         let mut loader = self.open(&settings).await?;
         let mut head = self.head(&loader).await?;
         if self.check && !self.index_is_live(&head.repo)? {
@@ -370,7 +373,7 @@ impl Mirror {
             match head.repo.loader().load_operation(&op_id).await {
                 Ok(op) => {
                     if let Some(repo) = with_index(&head.repo, op).await? {
-                        return Ok((repo, head.commits, head));
+                        return Ok((repo, head));
                     }
                     tracing::warn!(
                         project = %self.project.key,
@@ -389,14 +392,14 @@ impl Mirror {
         let mapping = Mapping {
             op_id: repo.op_id().clone(),
             commits,
-            index_commits: Some(default_index(&repo)?.num_commits()),
+            index_commits: default_index(&repo)?.num_commits(),
         };
         write_file(&self.op_file(self.seq), mapping.to_string().as_bytes())?;
         let head = Head {
             repo: repo.clone(),
             commits,
         };
-        Ok((repo, commits, head))
+        Ok((repo, head))
     }
 
     /// The repository at the directory's head operation: the one this instance last saw if it
@@ -434,12 +437,13 @@ impl Mirror {
             return Ok(0);
         };
         let index_commits = default_index(repo)?.num_commits();
-        Ok(match mapping.index_commits {
-            Some(recorded) if mapping.op_id == *repo.op_id() && index_commits >= recorded => {
+        Ok(
+            if mapping.op_id == *repo.op_id() && index_commits >= mapping.index_commits {
                 mapping.commits
-            }
-            _ => 0,
-        })
+            } else {
+                0
+            },
+        )
     }
 
     /// Store factories whose backend reads this project.
@@ -507,8 +511,7 @@ impl Mirror {
     /// files.
     fn clear(&self) -> ApiResult<()> {
         let repo_dir = self.repo_dir();
-        let trash = self.dir.join(format!("trash-{}", unique()));
-        std::fs::rename(&repo_dir, &trash).map_err(io_err(&repo_dir))?;
+        let trash = trash(&repo_dir, &self.dir).map_err(io_err(&repo_dir))?;
         if let Err(err) = std::fs::remove_dir_all(&trash) {
             tracing::warn!(path = %trash.display(), "removing an old jj cache failed: {err}");
         }
@@ -622,17 +625,19 @@ struct Mapping {
     op_id: OperationId,
     /// Commits of the project's graph when the operation was mirrored.
     commits: usize,
-    /// Commits of the operation's index (jj's count, with the root); absent in older files.
-    index_commits: Option<u32>,
+    /// Commits of the operation's index (jj's count, with the root).
+    index_commits: u32,
 }
 
 impl std::fmt::Display for Mapping {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {}", self.op_id.hex(), self.commits)?;
-        if let Some(index_commits) = self.index_commits {
-            write!(f, " {index_commits}")?;
-        }
-        Ok(())
+        write!(
+            f,
+            "{} {} {}",
+            self.op_id.hex(),
+            self.commits,
+            self.index_commits
+        )
     }
 }
 
@@ -644,16 +649,17 @@ fn read_mapping(file: &Path) -> ApiResult<Option<Mapping>> {
         Err(err) => return Err(io_err(file)(err)),
     };
     let mut fields = text.split_whitespace();
-    let (Some(op_id), Some(commits)) = (
+    let (Some(op_id), Some(commits), Some(index_commits)) = (
         fields.next().and_then(OperationId::try_from_hex),
         fields.next().and_then(|commits| commits.parse().ok()),
+        fields.next().and_then(|count| count.parse().ok()),
     ) else {
         return Ok(None);
     };
     Ok(Some(Mapping {
         op_id,
         commits,
-        index_commits: fields.next().and_then(|count| count.parse().ok()),
+        index_commits,
     }))
 }
 

@@ -8,7 +8,7 @@
 //! materialized text with jj's conflict markers, as `jj diff --git` shows it, and a file whose
 //! new side is conflicted and that has a patch also gets the conflict's regions
 //! ([`conflict_data`]) while they fit the diff's budget of conflict lines. Moves show as a
-//! deletion and an addition: there is no copy detection yet.
+//! deletion and an addition: there is no copy detection.
 //!
 //! The work is bounded by [`Limits`]: a side whose content is over
 //! [`Limits::max_diff_side_bytes`] is not read (the file is `too_large`), a patch stops growing
@@ -19,38 +19,37 @@
 //! [`Snapshot::diff_stats`] only counts lines: the same diff without patches, file entries, or
 //! conflict regions, for many commits and a comparison in one job under one such deadline.
 
+use std::fmt::Write as _;
+use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 
 use bstr::BStr;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use jj_lib::backend::CommitId;
-use jj_lib::backend::TreeValue;
+use jj_lib::commit::Commit;
 use jj_lib::conflict_labels::ConflictLabels;
-use jj_lib::conflicts::ConflictMarkerStyle;
-use jj_lib::conflicts::ConflictMaterializeOptions;
-use jj_lib::conflicts::MaterializedTreeValue;
-use jj_lib::conflicts::materialize_merge_result_to_bytes;
-use jj_lib::conflicts::materialize_tree_value;
 use jj_lib::diff_presentation::LineCompareMode;
 use jj_lib::diff_presentation::unified::DiffLineType;
+use jj_lib::diff_presentation::unified::UnifiedDiffHunk;
 use jj_lib::diff_presentation::unified::unified_diff_hunks;
 use jj_lib::matchers::EverythingMatcher;
 use jj_lib::merge::Diff;
 use jj_lib::merge::MergedTreeValue;
 use jj_lib::merged_tree::MergedTree;
+use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::rewrite::merge_commit_trees;
 use jj_lib::rewrite::rebase_to_dest_parent;
 use jj_lib::store::Store;
 
-use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::project::Limits;
-use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::conflicts::ConflictFileData;
 use crate::server::repo::conflicts::conflict_data;
+use crate::server::repo::files::diff_content;
 use crate::server::repo::files::file_terms_size;
 use crate::server::repo::files::is_binary;
 use crate::server::repo::jj_repo::backend_err;
@@ -101,6 +100,7 @@ impl DiffLimits {
 }
 
 /// How a path changed.
+#[treat::schema(module = "reads", rename = "FileChange", rename_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
     Added,
@@ -133,7 +133,7 @@ pub struct FileDiff {
 }
 
 /// The changed paths between two trees, in path order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TreeDiff {
     /// Empty for line counts ([`Snapshot::diff_stats`]).
     pub files: Vec<FileDiff>,
@@ -168,40 +168,35 @@ pub struct DiffStats {
 impl Snapshot {
     /// The diff of `commit` against the merge of its parents, as `jj diff -r` shows it.
     pub async fn commit_diff(&self, commit: &CommitId) -> ApiResult<TreeDiff> {
-        let repo = self.repo.repo.clone();
         let commit = commit.clone();
         let limits = self.project.limits().clone();
-        job::run(&self.project, Some(limits.revset_timeout), move || {
+        self.job(limits.revset_timeout, move |repo| {
             let limits = DiffLimits::new(&limits);
-            futures::executor::block_on(async {
+            async move {
                 let commit = repo
                     .store()
                     .get_commit_async(&commit)
                     .await
                     .map_err(backend_err)?;
-                let parents = commit.parents().await.map_err(backend_err)?;
-                let base = merge_commit_trees(repo.as_ref(), &parents)
-                    .await
-                    .map_err(backend_err)?;
+                let base = parent_tree(&repo, &commit).await?;
                 diff_trees(repo.store(), &base, &commit.tree(), limits).await
-            })
+            }
         })
         .await
     }
 
     /// The diff from the tree of `from` to the tree of `to`, as `jj diff --from --to` shows it.
     pub async fn compare(&self, from: &CommitId, to: &CommitId) -> ApiResult<TreeDiff> {
-        let repo = self.repo.repo.clone();
         let (from, to) = (from.clone(), to.clone());
         let limits = self.project.limits().clone();
-        job::run(&self.project, Some(limits.revset_timeout), move || {
+        self.job(limits.revset_timeout, move |repo| {
             let limits = DiffLimits::new(&limits);
-            futures::executor::block_on(async {
+            async move {
                 let store = repo.store();
                 let from = store.get_commit_async(&from).await.map_err(backend_err)?;
                 let to = store.get_commit_async(&to).await.map_err(backend_err)?;
                 diff_trees(store, &from.tree(), &to.tree(), limits).await
-            })
+            }
         })
         .await
     }
@@ -210,12 +205,11 @@ impl Snapshot {
     /// the tree of `from` rebased onto the parents of `to` (jj's `rebase_to_dest_parent`) to the
     /// tree of `to`. It is empty when `to` only rebased `from`.
     pub async fn interdiff(&self, from: &CommitId, to: &CommitId) -> ApiResult<TreeDiff> {
-        let repo = self.repo.repo.clone();
         let (from, to) = (from.clone(), to.clone());
         let limits = self.project.limits().clone();
-        job::run(&self.project, Some(limits.revset_timeout), move || {
+        self.job(limits.revset_timeout, move |repo| {
             let limits = DiffLimits::new(&limits);
-            futures::executor::block_on(async {
+            async move {
                 let store = repo.store();
                 let from = store.get_commit_async(&from).await.map_err(backend_err)?;
                 let to = store.get_commit_async(&to).await.map_err(backend_err)?;
@@ -223,7 +217,7 @@ impl Snapshot {
                     .await
                     .map_err(backend_err)?;
                 diff_trees(store, &rebased, &to.tree(), limits).await
-            })
+            }
         })
         .await
     }
@@ -238,13 +232,12 @@ impl Snapshot {
         from: &CommitId,
         to: &CommitId,
     ) -> ApiResult<DiffStats> {
-        let repo = self.repo.repo.clone();
         let commits = commits.to_vec();
         let (from, to) = (from.clone(), to.clone());
         let limits = self.project.limits().clone();
-        job::run(&self.project, Some(limits.revset_timeout), move || {
+        self.job(limits.revset_timeout, move |repo| {
             let limits = DiffLimits::stats(&limits);
-            futures::executor::block_on(async {
+            async move {
                 let store = repo.store();
                 let from = store.get_commit_async(&from).await.map_err(backend_err)?;
                 let to = store.get_commit_async(&to).await.map_err(backend_err)?;
@@ -255,10 +248,7 @@ impl Snapshot {
                         break;
                     }
                     let commit = store.get_commit_async(id).await.map_err(backend_err)?;
-                    let parents = commit.parents().await.map_err(backend_err)?;
-                    let base = merge_commit_trees(repo.as_ref(), &parents)
-                        .await
-                        .map_err(backend_err)?;
+                    let base = parent_tree(&repo, &commit).await?;
                     let diff = diff_trees(store, &base, &commit.tree(), limits).await?;
                     if diff.truncated {
                         break;
@@ -273,27 +263,29 @@ impl Snapshot {
                     compare,
                     commits: counts,
                 })
-            })
+            }
         })
         .await
     }
 }
 
+/// The merge of the trees of `commit`'s parents, which its diff starts from.
+pub(super) async fn parent_tree(repo: &ReadonlyRepo, commit: &Commit) -> ApiResult<MergedTree> {
+    let parents = commit.parents().await.map_err(backend_err)?;
+    merge_commit_trees(repo, &parents)
+        .await
+        .map_err(backend_err)
+}
+
 /// The diff from `from` to `to`; with [`DiffLimits::patches`] off, only its counts.
 async fn diff_trees(
-    store: &std::sync::Arc<Store>,
+    store: &Arc<Store>,
     from: &MergedTree,
     to: &MergedTree,
     limits: DiffLimits,
 ) -> ApiResult<TreeDiff> {
     let mut stream = from.diff_stream(to, &EverythingMatcher);
-    let mut diff = TreeDiff {
-        files: Vec::new(),
-        changed: 0,
-        additions: 0,
-        deletions: 0,
-        truncated: false,
-    };
+    let mut diff = TreeDiff::default();
     let mut conflict_lines = limits.max_conflict_lines;
     while let Some(entry) = stream.next().await {
         job::check()?;
@@ -329,7 +321,7 @@ async fn diff_trees(
 
 /// Both sides of a changed path.
 struct Sides<'a> {
-    store: &'a std::sync::Arc<Store>,
+    store: &'a Arc<Store>,
     path: &'a RepoPath,
     before: MergedTreeValue,
     after: MergedTreeValue,
@@ -386,8 +378,22 @@ impl Sides<'_> {
         let before = side(store, path, before, before_labels).await?;
         let after = side(store, path, after, after_labels).await?;
         diff.binary = before.binary || after.binary;
-        if !diff.binary && !patch(&mut diff, &before, &after, limits)? {
-            return Ok(None);
+        if !diff.binary {
+            let counts = if limits.patches {
+                let Some(patch) = patch(&diff.path, &before, &after, limits)? else {
+                    return Ok(None);
+                };
+                diff.patch_too_large = patch.text.is_none();
+                diff.patch = patch.text;
+                patch.counts
+            } else {
+                let Some(counts) = line_counts(&before, &after, limits)? else {
+                    return Ok(None);
+                };
+                counts
+            };
+            diff.additions = counts.additions;
+            diff.deletions = counts.deletions;
         }
         if let Some(value) = after_value.filter(|_| diff.patch.is_some()) {
             let data = conflict_data(
@@ -416,16 +422,6 @@ struct Side {
     mode: Option<&'static str>,
 }
 
-impl Side {
-    fn text(content: impl Into<Bytes>, mode: &'static str) -> Self {
-        Self {
-            content: content.into(),
-            binary: false,
-            mode: Some(mode),
-        }
-    }
-}
-
 /// The side `value` at `path`, whose content (its file terms together) is within the limits.
 async fn side(
     store: &Store,
@@ -433,122 +429,100 @@ async fn side(
     value: MergedTreeValue,
     labels: &ConflictLabels,
 ) -> ApiResult<Side> {
-    if let Some(Some(TreeValue::File { id, executable, .. })) = value.as_resolved() {
-        let content = ShelterBackend::of(store)
-            .read_file_bytes(id)
-            .await
-            .map_err(backend_err)?;
-        return Ok(Side {
-            binary: is_binary(&content, false),
-            content,
-            mode: Some(if *executable { "100755" } else { "100644" }),
-        });
-    }
-    let materialized = materialize_tree_value(store, path, value, labels)
-        .await
-        .map_err(backend_err)?;
-    Ok(match materialized {
-        MaterializedTreeValue::Absent => Side {
-            content: Bytes::new(),
-            binary: false,
-            mode: None,
-        },
-        MaterializedTreeValue::AccessDenied(err) => {
-            return Err(ApiError::internal(format!("reading {path:?}: {err}")));
-        }
-        MaterializedTreeValue::Symlink { target, .. } => Side::text(target, "120000"),
-        MaterializedTreeValue::GitSubmodule(id) => {
-            Side::text(format!("Subproject commit {id}\n"), "160000")
-        }
-        MaterializedTreeValue::FileConflict(file) => {
-            let options = ConflictMaterializeOptions {
-                marker_style: ConflictMarkerStyle::Diff,
-                marker_len: None,
-                merge: store.merge_options().clone(),
-            };
-            let content = materialize_merge_result_to_bytes(&file.contents, &file.labels, &options);
-            let mode = if file.executable == Some(true) {
-                "100755"
-            } else {
-                "100644"
-            };
-            Side {
-                binary: is_binary(&content, false),
-                content: Vec::from(content).into(),
-                mode: Some(mode),
-            }
-        }
-        MaterializedTreeValue::OtherConflict { id, labels } => {
-            Side::text(id.describe(&labels), "100644")
-        }
-        MaterializedTreeValue::File(_) | MaterializedTreeValue::Tree(_) => {
-            return Err(ApiError::internal(format!(
-                "unexpected tree value in the diff at {path:?}"
-            )));
-        }
+    let (content, mode) = diff_content(store, path, value, labels).await?;
+    Ok(Side {
+        binary: is_binary(&content),
+        content,
+        mode,
     })
 }
 
-/// Fills in the patch and line counts of `diff`. The patch stops growing, and is dropped, once
-/// it passes [`DiffLimits::max_patch_bytes`]; the lines are still counted. Without
-/// [`DiffLimits::patches`], only the lines are counted. Returns `false` when the diff ran out
-/// of time.
-fn patch(diff: &mut FileDiff, before: &Side, after: &Side, limits: &DiffLimits) -> ApiResult<bool> {
-    let context = if limits.patches { CONTEXT_LINES } else { 0 };
-    let hunks = unified_diff_hunks(
+/// The lines of the diff of two sides, with `context` lines around each change.
+fn hunks<'a>(before: &'a Side, after: &'a Side, context: usize) -> Vec<UnifiedDiffHunk<'a>> {
+    unified_diff_hunks(
         Diff::new(BStr::new(&before.content), BStr::new(&after.content)),
         context,
         LineCompareMode::Exact,
-    );
-    let mut patch = limits
-        .patches
-        .then(|| git_header(&diff.path, before.mode, after.mode));
-    for hunk in &hunks {
+    )
+}
+
+/// The added and removed lines from `before` to `after`; `None` when the diff ran out of time.
+fn line_counts(before: &Side, after: &Side, limits: &DiffLimits) -> ApiResult<Option<LineCounts>> {
+    let mut counts = LineCounts::default();
+    for hunk in &hunks(before, after, 0) {
         job::check()?;
         if limits.out_of_time() {
-            return Ok(false);
+            return Ok(None);
         }
-        if let Some(text) = &mut patch {
-            text.push_str(&format!(
-                "@@ -{} +{} @@\n",
+        for (kind, _) in &hunk.lines {
+            match kind {
+                DiffLineType::Context => {}
+                DiffLineType::Removed => counts.deletions += 1,
+                DiffLineType::Added => counts.additions += 1,
+            }
+        }
+    }
+    Ok(Some(counts))
+}
+
+/// A file's unified patch and its line counts.
+struct Patch {
+    counts: LineCounts,
+    /// `None` once the patch passed [`DiffLimits::max_patch_bytes`].
+    text: Option<String>,
+}
+
+/// The patch of `path` from `before` to `after`. It stops growing, and is dropped, once it
+/// passes [`DiffLimits::max_patch_bytes`]; the lines are still counted. `None` when the diff ran
+/// out of time.
+fn patch(path: &str, before: &Side, after: &Side, limits: &DiffLimits) -> ApiResult<Option<Patch>> {
+    let mut counts = LineCounts::default();
+    let mut text = Some(git_header(path, before.mode, after.mode));
+    for hunk in &hunks(before, after, CONTEXT_LINES) {
+        job::check()?;
+        if limits.out_of_time() {
+            return Ok(None);
+        }
+        if let Some(text) = &mut text {
+            let _ = writeln!(
+                text,
+                "@@ -{} +{} @@",
                 hunk_range(&hunk.left_line_range),
                 hunk_range(&hunk.right_line_range)
-            ));
+            );
         }
         for (kind, tokens) in &hunk.lines {
             let prefix = match kind {
                 DiffLineType::Context => ' ',
                 DiffLineType::Removed => {
-                    diff.deletions += 1;
+                    counts.deletions += 1;
                     '-'
                 }
                 DiffLineType::Added => {
-                    diff.additions += 1;
+                    counts.additions += 1;
                     '+'
                 }
             };
-            let Some(text) = &mut patch else {
+            let Some(patch) = &mut text else {
                 continue;
             };
-            text.push(prefix);
+            patch.push(prefix);
             let mut ends_with_newline = false;
             for (_, bytes) in tokens {
-                text.push_str(&String::from_utf8_lossy(bytes));
+                patch.push_str(&String::from_utf8_lossy(bytes));
                 if !bytes.is_empty() {
                     ends_with_newline = bytes.ends_with(b"\n");
                 }
             }
             if !ends_with_newline {
-                text.push_str("\n\\ No newline at end of file\n");
+                patch.push_str("\n\\ No newline at end of file\n");
             }
-            if text.len() > limits.max_patch_bytes {
-                patch = None;
-                diff.patch_too_large = true;
+            if patch.len() > limits.max_patch_bytes {
+                text = None;
             }
         }
     }
-    diff.patch = patch;
-    Ok(true)
+    Ok(Some(Patch { counts, text }))
 }
 
 /// The `diff --git` header of a path whose sides have the Git modes `before` and `after`.
@@ -557,10 +531,14 @@ fn git_header(path: &str, before: Option<&str>, after: Option<&str>) -> String {
     let new = quote_path("b/", path);
     let mut header = format!("diff --git {old} {new}\n");
     match (before, after) {
-        (None, Some(mode)) => header.push_str(&format!("new file mode {mode}\n")),
-        (Some(mode), None) => header.push_str(&format!("deleted file mode {mode}\n")),
+        (None, Some(mode)) => {
+            let _ = writeln!(header, "new file mode {mode}");
+        }
+        (Some(mode), None) => {
+            let _ = writeln!(header, "deleted file mode {mode}");
+        }
         (Some(old), Some(new)) if old != new => {
-            header.push_str(&format!("old mode {old}\nnew mode {new}\n"));
+            let _ = write!(header, "old mode {old}\nnew mode {new}\n");
         }
         _ => {}
     }
@@ -576,11 +554,12 @@ fn git_header(path: &str, before: Option<&str>, after: Option<&str>) -> String {
             name
         }
     };
-    header.push_str(&format!(
+    let _ = write!(
+        header,
         "--- {}\n+++ {}\n",
         label(old, before.is_some()),
         label(new, after.is_some())
-    ));
+    );
     header
 }
 
@@ -604,7 +583,9 @@ fn quote_path(prefix: &str, path: &str) -> String {
             b'\r' => quoted.push_str("\\r"),
             b'"' => quoted.push_str("\\\""),
             b'\\' => quoted.push_str("\\\\"),
-            byte if needs_quotes(byte) => quoted.push_str(&format!("\\{byte:03o}")),
+            byte if needs_quotes(byte) => {
+                let _ = write!(quoted, "\\{byte:03o}");
+            }
             byte => quoted.push(char::from(byte)),
         }
     }
@@ -614,7 +595,7 @@ fn quote_path(prefix: &str, path: &str) -> String {
 
 /// A hunk's line range in unified diff notation: `start,count`, where an empty range starts at
 /// the line before it.
-fn hunk_range(range: &std::ops::Range<usize>) -> String {
+fn hunk_range(range: &Range<usize>) -> String {
     let count = range.len();
     let start = if count == 0 {
         range.start

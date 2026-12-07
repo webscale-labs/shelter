@@ -13,7 +13,7 @@
 //! have. A revset that calls such a function stays a `bad_revset`.
 //!
 //! Access: every signed-in user (RPCs, [`SignedIn`]) and every API caller (REST, cookie session
-//! or bearer token) may read every project, as projects have no visibility setting yet.
+//! or bearer token) may read every project, as projects have no visibility setting.
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -38,11 +38,15 @@ use crate::server::project::Caches;
 use crate::server::project::Project;
 use crate::server::repo::conflicts;
 use crate::server::repo::conflicts::ConflictFileData;
+use crate::server::repo::conflicts::ConflictKind;
+use crate::server::repo::conflicts::ConflictSummary;
+use crate::server::repo::conflicts::ConflictTerm;
 use crate::server::repo::diffs::Change;
 use crate::server::repo::diffs::TreeDiff;
 use crate::server::repo::files;
 use crate::server::repo::files::FileData;
 use crate::server::repo::files::PathRead;
+use crate::server::repo::job;
 use crate::server::repo::snapshot::CommitInfo;
 use crate::server::repo::snapshot::NamedRef;
 use crate::server::repo::snapshot::Snapshot;
@@ -179,7 +183,6 @@ pub struct LogPage {
     pub count: Option<i64>,
 }
 
-/// Parses a project path from a client.
 pub fn project_path(path: &str) -> ApiResult<ProjectPath> {
     ProjectPath::parse(path).ok_or_else(|| {
         ApiError::bad_request("bad_project_path", format!("invalid project path {path:?}"))
@@ -286,7 +289,7 @@ pub async fn refs(state: &AppState, path: &ProjectPath) -> ApiResult<ProjectRefs
     let memoized = Memoized::of(state, path).await?;
     memoized
         .read("refs", &(), async {
-            let snapshot = state.registry.snapshot(path, None).await?;
+            let snapshot = state.registry.snapshot(path).await?;
             let refs = snapshot.refs();
             Ok::<_, ApiError>(ProjectRefs {
                 op_seq: saturating_i64(snapshot.op_seq()),
@@ -304,7 +307,7 @@ pub async fn resolve(state: &AppState, path: &ProjectPath, rev: &str) -> ApiResu
     let memoized = Memoized::of(state, path).await?;
     memoized
         .read("resolve", &(rev,), async {
-            let snapshot = state.registry.snapshot(path, None).await?;
+            let snapshot = state.registry.snapshot(path).await?;
             let id = snapshot.resolve(rev).await?;
             let info = snapshot.commit(&id).await?;
             Ok::<_, ApiError>(CommitView {
@@ -359,16 +362,15 @@ async fn read_log(
         ));
     }
     let memoized = Memoized::of(state, path).await?;
-    let file = file.map(|file| file.as_internal_file_string().to_owned());
+    let key = (
+        revset,
+        file.map(RepoPath::as_internal_file_string),
+        offset,
+        limit,
+    );
     memoized
-        .read("log", &(revset, &file, offset, limit), async {
-            let file = file
-                .as_deref()
-                .map(RepoPathBuf::from_internal_string)
-                .transpose()
-                .map_err(|_| ApiError::bad_request("bad_path", "invalid path"))?;
-            let file = file.as_deref();
-            let snapshot = state.registry.snapshot(path, None).await?;
+        .read("log", &key, async {
+            let snapshot = state.registry.snapshot(path).await?;
             let read = snapshot.log(revset, file, offset, limit).await?;
             Ok::<_, ApiError>(LogPage {
                 op_seq: saturating_i64(snapshot.op_seq()),
@@ -391,7 +393,7 @@ pub async fn commit(
     let memoized = Memoized::of(state, path).await?;
     memoized
         .read("commit", &(commit_id,), async {
-            let snapshot = state.registry.snapshot(path, None).await?;
+            let snapshot = state.registry.snapshot(path).await?;
             let id = full_commit_id(commit_id, snapshot.repo().store().commit_id_length())?;
             let info = snapshot.commit(&id).await?;
             Ok::<_, ApiError>(CommitView {
@@ -429,36 +431,12 @@ const README_NAMES: [&str; 5] = [
     "readme.rst",
 ];
 
-/// What a path is.
-#[treat::schema(rename_all = "snake_case")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EntryKind {
-    Directory,
-    File,
-    Symlink,
-    Submodule,
-    /// A conflict jj could not resolve.
-    Conflict,
-}
-
-impl From<files::EntryKind> for EntryKind {
-    fn from(kind: files::EntryKind) -> Self {
-        match kind {
-            files::EntryKind::Directory => Self::Directory,
-            files::EntryKind::File => Self::File,
-            files::EntryKind::Symlink => Self::Symlink,
-            files::EntryKind::Submodule => Self::Submodule,
-            files::EntryKind::Conflict => Self::Conflict,
-        }
-    }
-}
-
 /// One entry of a directory.
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeEntry {
     pub name: String,
-    pub kind: EntryKind,
+    pub kind: files::EntryKind,
     pub executable: bool,
 }
 
@@ -470,7 +448,7 @@ pub struct TreeEntry {
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileView {
-    pub kind: EntryKind,
+    pub kind: files::EntryKind,
     pub executable: bool,
     /// Size of the whole content in bytes; of its file terms together for a conflict that is
     /// `too_large`.
@@ -541,18 +519,32 @@ fn repo_path(text: &str) -> ApiResult<RepoPathBuf> {
     RepoPathBuf::from_internal_string(trimmed).map_err(|_| bad())
 }
 
+fn path_not_found(rev: &str, path: &RepoPath) -> ApiError {
+    ApiError::not_found(
+        "path_not_found",
+        format!("{rev} has no path {:?}", path.as_internal_file_string()),
+    )
+}
+
+fn is_directory(path: &RepoPath) -> ApiError {
+    ApiError::bad_request(
+        "is_directory",
+        format!("{:?} is a directory", path.as_internal_file_string()),
+    )
+}
+
 fn file_view(data: FileData) -> FileView {
     let text = match data.kind {
         files::EntryKind::File | files::EntryKind::Conflict | files::EntryKind::Symlink
             if !data.too_large =>
         {
-            files::text(&data.bytes, data.truncated).map(str::to_owned)
+            data.text().map(str::to_owned)
         }
         _ => None,
     };
     let has_content = !data.bytes.is_empty();
     FileView {
-        kind: data.kind.into(),
+        kind: data.kind,
         executable: data.executable,
         size: saturating_i64(data.size),
         binary: has_content && text.is_none(),
@@ -576,52 +568,47 @@ pub async fn browse(
     let rev = rev
         .filter(|rev| !rev.trim().is_empty())
         .unwrap_or(DEFAULT_FILES_REV);
-    let file_path = repo_path(file_path)?.as_internal_file_string().to_owned();
+    let repo_path = repo_path(file_path)?;
     let memoized = Memoized::of(state, path).await?;
     memoized
-        .read("browse", &(rev, &file_path), async {
-            let repo_path = repo_path(&file_path)?;
-            let snapshot = state.registry.snapshot(path, None).await?;
-            let id = snapshot.resolve(rev).await?;
-            let info = snapshot.commit(&id).await?;
-            let max_text = state.registry.limits().max_file_text;
-            let (entries, entries_truncated, file) =
-                match snapshot.read_path(&id, &repo_path, Some(max_text)).await? {
-                    PathRead::Missing => {
-                        return Err(ApiError::not_found(
-                            "path_not_found",
-                            format!(
-                                "{rev} has no path {:?}",
-                                repo_path.as_internal_file_string()
+        .read(
+            "browse",
+            &(rev, repo_path.as_internal_file_string()),
+            async {
+                let snapshot = state.registry.snapshot(path).await?;
+                let id = snapshot.resolve(rev).await?;
+                let info = snapshot.commit(&id).await?;
+                let max_text = state.registry.limits().max_file_text;
+                let (entries, entries_truncated, file) =
+                    match snapshot.read_path(&id, &repo_path, Some(max_text)).await? {
+                        PathRead::Missing => return Err(path_not_found(rev, &repo_path)),
+                        PathRead::Directory { entries, truncated } => (
+                            Some(
+                                entries
+                                    .into_iter()
+                                    .map(|entry| TreeEntry {
+                                        name: entry.name,
+                                        kind: entry.kind,
+                                        executable: entry.executable,
+                                    })
+                                    .collect(),
                             ),
-                        ));
-                    }
-                    PathRead::Directory { entries, truncated } => (
-                        Some(
-                            entries
-                                .into_iter()
-                                .map(|entry| TreeEntry {
-                                    name: entry.name,
-                                    kind: entry.kind.into(),
-                                    executable: entry.executable,
-                                })
-                                .collect(),
+                            truncated,
+                            None,
                         ),
-                        truncated,
-                        None,
-                    ),
-                    PathRead::File(data) => (None, false, Some(file_view(data))),
-                };
-            Ok::<_, ApiError>(PathView {
-                op_seq: saturating_i64(snapshot.op_seq()),
-                rev: rev.to_owned(),
-                commit: CommitSummary::from(&info),
-                path: repo_path.as_internal_file_string().to_owned(),
-                entries,
-                entries_truncated,
-                file,
-            })
-        })
+                        PathRead::File(data) => (None, false, Some(file_view(data))),
+                    };
+                Ok::<_, ApiError>(PathView {
+                    op_seq: saturating_i64(snapshot.op_seq()),
+                    rev: rev.to_owned(),
+                    commit: CommitSummary::from(&info),
+                    path: repo_path.as_internal_file_string().to_owned(),
+                    entries,
+                    entries_truncated,
+                    file,
+                })
+            },
+        )
         .await
 }
 
@@ -630,7 +617,7 @@ pub async fn readme(state: &AppState, path: &ProjectPath) -> ApiResult<Option<Re
     let memoized = Memoized::of(state, path).await?;
     memoized
         .read("readme", &(), async {
-            let snapshot = state.registry.snapshot(path, None).await?;
+            let snapshot = state.registry.snapshot(path).await?;
             let id = snapshot.resolve(DEFAULT_FILES_REV).await?;
             let PathRead::Directory { entries, .. } =
                 snapshot.read_path(&id, RepoPath::root(), None).await?
@@ -659,7 +646,7 @@ pub async fn readme(state: &AppState, path: &ProjectPath) -> ApiResult<Option<Re
                 return Ok(None);
             }
             let truncated = data.truncated;
-            let Some(text) = files::text(&data.bytes, truncated).map(str::to_owned) else {
+            let Some(text) = data.text().map(str::to_owned) else {
                 return Ok(None);
             };
             let info = snapshot.commit(&id).await?;
@@ -685,7 +672,7 @@ pub async fn raw(
     file_path: &str,
 ) -> ApiResult<RawFile> {
     let repo_path = repo_path(file_path)?;
-    let snapshot = state.registry.snapshot(path, None).await?;
+    let snapshot = state.registry.snapshot(path).await?;
     let commit_id = snapshot.resolve(rev).await?;
     match snapshot.read_path(&commit_id, &repo_path, None).await? {
         PathRead::File(data) if data.too_large => Err(ApiError::conflict(
@@ -696,14 +683,8 @@ pub async fn raw(
             commit_id,
             bytes: data.bytes,
         }),
-        PathRead::Directory { .. } => Err(ApiError::bad_request(
-            "is_directory",
-            format!("{file_path:?} is a directory"),
-        )),
-        PathRead::Missing => Err(ApiError::not_found(
-            "path_not_found",
-            format!("{rev} has no path {file_path:?}"),
-        )),
+        PathRead::Directory { .. } => Err(is_directory(&repo_path)),
+        PathRead::Missing => Err(path_not_found(rev, &repo_path)),
     }
 }
 
@@ -713,45 +694,12 @@ pub const MAX_SYMBOLS_FILE: usize = 512 << 10;
 /// Most symbols of an outline; the rest are dropped (`truncated`).
 pub const MAX_SYMBOLS: usize = 1_000;
 
-/// What a symbol declares.
-#[treat::schema(rename_all = "snake_case")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SymbolKind {
-    Module,
-    Struct,
-    Class,
-    Enum,
-    Trait,
-    Interface,
-    Type,
-    Impl,
-    Fn,
-    Const,
-}
-
-impl From<symbols::Kind> for SymbolKind {
-    fn from(kind: symbols::Kind) -> Self {
-        match kind {
-            symbols::Kind::Module => Self::Module,
-            symbols::Kind::Struct => Self::Struct,
-            symbols::Kind::Class => Self::Class,
-            symbols::Kind::Enum => Self::Enum,
-            symbols::Kind::Trait => Self::Trait,
-            symbols::Kind::Interface => Self::Interface,
-            symbols::Kind::Type => Self::Type,
-            symbols::Kind::Impl => Self::Impl,
-            symbols::Kind::Fn => Self::Fn,
-            symbols::Kind::Const => Self::Const,
-        }
-    }
-}
-
 /// One declaration of a file.
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Symbol {
     pub name: String,
-    pub kind: SymbolKind,
+    pub kind: symbols::Kind,
     /// 1-based, as the code view numbers lines.
     pub line: i64,
 }
@@ -800,84 +748,75 @@ pub async fn file_symbols_at(
     rev: &str,
     file_path: &str,
 ) -> ApiResult<FileSymbols> {
-    let file_path = repo_path(file_path)?.as_internal_file_string().to_owned();
+    let repo_path = repo_path(file_path)?;
     let memoized = Memoized::of(state, path).await?;
     memoized
-        .read("file_symbols", &(rev, &file_path), async {
-            let repo_path = repo_path(&file_path)?;
-            let snapshot = state.registry.snapshot(path, None).await?;
-            let id = snapshot.resolve(rev).await?;
-            let data = match snapshot
-                .read_path(&id, &repo_path, Some(MAX_SYMBOLS_FILE))
-                .await?
-            {
-                PathRead::File(data) => data,
-                PathRead::Directory { .. } => {
-                    return Err(ApiError::bad_request(
-                        "is_directory",
-                        format!("{file_path:?} is a directory"),
-                    ));
-                }
-                PathRead::Missing => {
-                    return Err(ApiError::not_found(
-                        "path_not_found",
-                        format!("{rev} has no path {file_path:?}"),
-                    ));
-                }
-            };
-            let language = symbols::Language::of(&file_path);
-            let text = match data.kind {
-                files::EntryKind::File => {
-                    files::text(&data.bytes, data.truncated).map(str::to_owned)
-                }
-                _ => None,
-            };
-            let unavailable = match data.kind {
-                files::EntryKind::Conflict => Some(NoOutline::Conflict),
-                files::EntryKind::File => None,
-                _ => Some(NoOutline::NotFile),
-            }
-            .or_else(|| language.is_none().then_some(NoOutline::Language))
-            .or_else(|| data.truncated.then_some(NoOutline::TooLarge))
-            .or_else(|| text.is_none().then_some(NoOutline::Binary));
-            let (found, truncated) = match (unavailable, language, text) {
-                (None, Some(language), Some(text)) => {
-                    let timeout = snapshot.project().limits().revset_timeout;
-                    crate::server::repo::job::run(snapshot.project(), Some(timeout), move || {
-                        Ok::<_, ApiError>(symbols::outline(language, &text, MAX_SYMBOLS))
-                    })
+        .read(
+            "file_symbols",
+            &(rev, repo_path.as_internal_file_string()),
+            async {
+                let snapshot = state.registry.snapshot(path).await?;
+                let id = snapshot.resolve(rev).await?;
+                let data = match snapshot
+                    .read_path(&id, &repo_path, Some(MAX_SYMBOLS_FILE))
                     .await?
-                }
-                _ => (Vec::new(), false),
-            };
-            Ok::<_, ApiError>(FileSymbols {
-                op_seq: saturating_i64(snapshot.op_seq()),
-                rev: rev.to_owned(),
-                commit_id: id.hex(),
-                path: file_path.clone(),
-                language: language.map(|language| language.name().to_owned()),
-                symbols: found
-                    .into_iter()
-                    .map(|symbol| Symbol {
-                        name: symbol.name,
-                        kind: symbol.kind.into(),
-                        line: saturating_i64(symbol.line),
-                    })
-                    .collect(),
-                truncated,
-                unavailable,
-            })
-        })
+                {
+                    PathRead::File(data) => data,
+                    PathRead::Directory { .. } => return Err(is_directory(&repo_path)),
+                    PathRead::Missing => return Err(path_not_found(rev, &repo_path)),
+                };
+                let file_path = repo_path.as_internal_file_string();
+                let language = symbols::Language::of(file_path);
+                let (found, truncated, unavailable) = match outline_input(&data, language) {
+                    Ok((language, text)) => {
+                        let timeout = snapshot.project().limits().revset_timeout;
+                        let (found, truncated) =
+                            job::run(snapshot.project(), Some(timeout), move || {
+                                Ok::<_, ApiError>(symbols::outline(language, &text, MAX_SYMBOLS))
+                            })
+                            .await?;
+                        (found, truncated, None)
+                    }
+                    Err(reason) => (Vec::new(), false, Some(reason)),
+                };
+                Ok::<_, ApiError>(FileSymbols {
+                    op_seq: saturating_i64(snapshot.op_seq()),
+                    rev: rev.to_owned(),
+                    commit_id: id.hex(),
+                    path: file_path.to_owned(),
+                    language: language.map(|language| language.name().to_owned()),
+                    symbols: found
+                        .into_iter()
+                        .map(|symbol| Symbol {
+                            name: symbol.name,
+                            kind: symbol.kind,
+                            line: saturating_i64(symbol.line),
+                        })
+                        .collect(),
+                    truncated,
+                    unavailable,
+                })
+            },
+        )
         .await
 }
 
-/// How a path changed.
-#[treat::schema(rename_all = "snake_case")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileChange {
-    Added,
-    Modified,
-    Deleted,
+/// The language and text of a file to outline, or why it has no outline.
+fn outline_input(
+    data: &FileData,
+    language: Option<symbols::Language>,
+) -> Result<(symbols::Language, String), NoOutline> {
+    match data.kind {
+        files::EntryKind::File => {}
+        files::EntryKind::Conflict => return Err(NoOutline::Conflict),
+        _ => return Err(NoOutline::NotFile),
+    }
+    let language = language.ok_or(NoOutline::Language)?;
+    if data.truncated {
+        return Err(NoOutline::TooLarge);
+    }
+    let text = data.text().ok_or(NoOutline::Binary)?;
+    Ok((language, text.to_owned()))
 }
 
 /// One changed path. `patch` is a unified diff with a `diff --git` header (its paths quoted as
@@ -889,7 +828,7 @@ pub enum FileChange {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffFile {
     pub path: String,
-    pub change: FileChange,
+    pub change: Change,
     pub binary: bool,
     /// The new side is a conflict; its patch shows jj's conflict markers, and `conflict` has
     /// its regions while they fit the diff's limit of conflict lines.
@@ -939,11 +878,7 @@ pub(crate) fn diff_view(
         .into_iter()
         .map(|file| DiffFile {
             path: file.path,
-            change: match file.change {
-                Change::Added => FileChange::Added,
-                Change::Modified => FileChange::Modified,
-                Change::Deleted => FileChange::Deleted,
-            },
+            change: file.change,
             binary: file.binary,
             conflicted: file.conflicted,
             additions: saturating_i64(file.additions),
@@ -971,7 +906,7 @@ pub async fn diff(state: &AppState, path: &ProjectPath, rev: &str) -> ApiResult<
     let memoized = Memoized::of(state, path).await?;
     memoized
         .read("diff", &(rev,), async {
-            let snapshot = state.registry.snapshot(path, None).await?;
+            let snapshot = state.registry.snapshot(path).await?;
             let id = snapshot.resolve(rev).await?;
             let info = snapshot.commit(&id).await?;
             let diff = snapshot.commit_diff(&id).await?;
@@ -995,7 +930,7 @@ pub async fn compare(
     let memoized = Memoized::of(state, path).await?;
     memoized
         .read("compare", &(from, to), async {
-            let snapshot = state.registry.snapshot(path, None).await?;
+            let snapshot = state.registry.snapshot(path).await?;
             let from_id = snapshot.resolve(from).await?;
             let to_id = snapshot.resolve(to).await?;
             let from_info = snapshot.commit(&from_id).await?;
@@ -1011,73 +946,12 @@ pub async fn compare(
         .await
 }
 
-/// What a conflicted path disagrees about, as `ConflictView`'s `fileConflict` names it (see
-/// [`crate::server::repo::conflicts`] for the rules).
-#[treat::schema(rename_all = "kebab-case")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConflictKind {
-    /// Files whose contents differ.
-    Content,
-    /// A side deletes what another side keeps.
-    ModifyDelete,
-    /// Every side added the file; there is no base.
-    AddAdd,
-    /// A file is binary.
-    Binary,
-    /// Only the executable bits differ.
-    Executable,
-    /// Different kinds of entries (file, symlink, directory, submodule), or symlinks or
-    /// submodules with different targets.
-    Type,
-}
-
-impl From<conflicts::ConflictKind> for ConflictKind {
-    fn from(kind: conflicts::ConflictKind) -> Self {
-        match kind {
-            conflicts::ConflictKind::Content => Self::Content,
-            conflicts::ConflictKind::ModifyDelete => Self::ModifyDelete,
-            conflicts::ConflictKind::AddAdd => Self::AddAdd,
-            conflicts::ConflictKind::Binary => Self::Binary,
-            conflicts::ConflictKind::Executable => Self::Executable,
-            conflicts::ConflictKind::Type => Self::Type,
-        }
-    }
-}
-
 /// Whether a conflict region is text every side agrees on or a conflict.
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionKind {
     Resolved,
     Conflict,
-}
-
-/// One term of a conflict: a side or a base. `label` is jj's label of the term; when it names
-/// a commit (`qpvuntsm 90bbf324 "Fix the parser" (rebase destination)`), its change ID, commit ID
-/// (as short as jj wrote them) and description are read out of it. `lines` have no terminators:
-/// no trailing `""` for a final newline, none for an empty term; a carriage return stays. A
-/// content term without a final newline has ` (no terminating newline)` at the end of its label,
-/// as in jj's markers. A term of a file-level conflict holds one line describing the entry.
-#[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConflictTerm {
-    pub label: String,
-    pub change_id: Option<String>,
-    pub commit_id: Option<String>,
-    pub description: Option<String>,
-    pub lines: Vec<String>,
-}
-
-impl From<conflicts::ConflictTerm> for ConflictTerm {
-    fn from(term: conflicts::ConflictTerm) -> Self {
-        Self {
-            label: term.label,
-            change_id: term.change_id,
-            commit_id: term.commit_id,
-            description: term.description,
-            lines: term.lines,
-        }
-    }
 }
 
 /// A stretch of a conflicted file: `resolved` has the `lines` every side agrees on, `conflict`
@@ -1110,9 +984,6 @@ pub struct ConflictFileView {
 
 impl From<ConflictFileData> for ConflictFileView {
     fn from(data: ConflictFileData) -> Self {
-        let terms = |terms: Vec<conflicts::ConflictTerm>| {
-            terms.into_iter().map(ConflictTerm::from).collect()
-        };
         let regions = data
             .regions
             .into_iter()
@@ -1126,26 +997,18 @@ impl From<ConflictFileData> for ConflictFileView {
                 conflicts::ConflictRegion::Conflict { sides, bases } => ConflictRegion {
                     kind: RegionKind::Conflict,
                     lines: Vec::new(),
-                    sides: terms(sides),
-                    bases: terms(bases),
+                    sides,
+                    bases,
                 },
             })
             .collect();
         Self {
             path: data.path,
-            kind: data.kind.into(),
+            kind: data.kind,
             regions,
             truncated: data.truncated,
         }
     }
-}
-
-/// One conflicted path of a commit.
-#[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConflictedPath {
-    pub path: String,
-    pub kind: ConflictKind,
 }
 
 /// The conflicted paths of a commit, in path order.
@@ -1159,7 +1022,7 @@ pub struct CommitConflicts {
     /// At most [`Limits::max_conflicted_paths`] paths.
     ///
     /// [`Limits::max_conflicted_paths`]: crate::server::project::Limits::max_conflicted_paths
-    pub paths: Vec<ConflictedPath>,
+    pub paths: Vec<ConflictSummary>,
     /// The commit has more conflicted paths than `paths`.
     pub truncated: bool,
 }
@@ -1184,23 +1047,15 @@ pub async fn conflicts(
     let memoized = Memoized::of(state, path).await?;
     memoized
         .read("conflicts", &(rev,), async {
-            let snapshot = state.registry.snapshot(path, None).await?;
+            let snapshot = state.registry.snapshot(path).await?;
             let id = snapshot.resolve(rev).await?;
             let info = snapshot.commit(&id).await?;
             let listed = snapshot.conflicted_paths(&id).await?;
-            let paths = listed
-                .paths
-                .into_iter()
-                .map(|summary| ConflictedPath {
-                    path: summary.path,
-                    kind: summary.kind.into(),
-                })
-                .collect();
             Ok::<_, ApiError>(CommitConflicts {
                 op_seq: saturating_i64(snapshot.op_seq()),
                 rev: rev.to_owned(),
                 commit: CommitSummary::from(&info),
-                paths,
+                paths: listed.paths,
                 truncated: listed.truncated,
             })
         })
@@ -1215,33 +1070,36 @@ pub async fn conflict(
     rev: &str,
     file_path: &str,
 ) -> ApiResult<ConflictDetail> {
-    let file_path = repo_path(file_path)?.as_internal_file_string().to_owned();
+    let repo_path = repo_path(file_path)?;
     let memoized = Memoized::of(state, path).await?;
     memoized
-        .read("conflict", &(rev, &file_path), async {
-            let repo_path = repo_path(&file_path)?;
-            let snapshot = state.registry.snapshot(path, None).await?;
-            let id = snapshot.resolve(rev).await?;
-            let info = snapshot.commit(&id).await?;
-            let file = snapshot
-                .conflict_file(&id, &repo_path)
-                .await?
-                .ok_or_else(|| {
-                    ApiError::not_found(
-                        "path_not_conflicted",
-                        format!(
-                            "{rev} has no conflict at {:?}",
-                            repo_path.as_internal_file_string()
-                        ),
-                    )
-                })?;
-            Ok::<_, ApiError>(ConflictDetail {
-                op_seq: saturating_i64(snapshot.op_seq()),
-                rev: rev.to_owned(),
-                commit: CommitSummary::from(&info),
-                file: file.into(),
-            })
-        })
+        .read(
+            "conflict",
+            &(rev, repo_path.as_internal_file_string()),
+            async {
+                let snapshot = state.registry.snapshot(path).await?;
+                let id = snapshot.resolve(rev).await?;
+                let info = snapshot.commit(&id).await?;
+                let file = snapshot
+                    .conflict_file(&id, &repo_path)
+                    .await?
+                    .ok_or_else(|| {
+                        ApiError::not_found(
+                            "path_not_conflicted",
+                            format!(
+                                "{rev} has no conflict at {:?}",
+                                repo_path.as_internal_file_string()
+                            ),
+                        )
+                    })?;
+                Ok::<_, ApiError>(ConflictDetail {
+                    op_seq: saturating_i64(snapshot.op_seq()),
+                    rev: rev.to_owned(),
+                    commit: CommitSummary::from(&info),
+                    file: file.into(),
+                })
+            },
+        )
         .await
 }
 
@@ -1265,39 +1123,36 @@ pub struct FlakeView {
     pub problems: Vec<String>,
 }
 
-/// A file of a flake: absent, present but unreadable (a problem says why), or its text.
+/// A file of a flake: absent, present but unreadable (the problem, naming the file), or its
+/// text.
 enum FlakeFile {
     Missing,
-    Unreadable,
+    Unreadable(String),
     Text(String),
 }
 
-/// The text of `name` in the root directory of `id`, or a problem.
-async fn flake_file(
-    snapshot: &Snapshot,
-    id: &CommitId,
-    name: &str,
-    problems: &mut Vec<String>,
-) -> ApiResult<FlakeFile> {
+/// The text of `name` in the root directory of `id`, or its problem.
+async fn flake_file(snapshot: &Snapshot, id: &CommitId, name: &str) -> ApiResult<FlakeFile> {
     let problem = match snapshot
         .read_path(id, &repo_path(name)?, Some(MAX_FLAKE_FILE))
         .await?
     {
         PathRead::Missing => return Ok(FlakeFile::Missing),
-        PathRead::Directory { .. } => "is a directory",
+        PathRead::Directory { .. } => "is a directory".to_owned(),
         PathRead::File(data) => match data.kind {
-            files::EntryKind::Conflict => "is conflicted, so it is not read",
-            files::EntryKind::Symlink => "is a symbolic link, which is not followed",
-            files::EntryKind::Submodule | files::EntryKind::Directory => "is not a file",
-            files::EntryKind::File if data.truncated => "is larger than 1 MiB, so it is not read",
-            files::EntryKind::File => match files::text(&data.bytes, false) {
+            files::EntryKind::Conflict => "is conflicted, so it is not read".to_owned(),
+            files::EntryKind::Symlink => "is a symbolic link, which is not followed".to_owned(),
+            files::EntryKind::Submodule | files::EntryKind::Directory => "is not a file".to_owned(),
+            files::EntryKind::File if data.truncated => {
+                format!("is larger than {MAX_FLAKE_FILE} bytes, so it is not read")
+            }
+            files::EntryKind::File => match files::text(&data.bytes) {
                 Some(text) => return Ok(FlakeFile::Text(text.to_owned())),
-                None => "is binary, not UTF-8 text",
+                None => "is binary, not UTF-8 text".to_owned(),
             },
         },
     };
-    problems.push(format!("{name} {problem}"));
-    Ok(FlakeFile::Unreadable)
+    Ok(FlakeFile::Unreadable(format!("{name} {problem}")))
 }
 
 /// The flake of the one commit `rev` (default [`DEFAULT_FILES_REV`]) names; `None` when its root
@@ -1314,56 +1169,59 @@ pub async fn flake(
     let memoized = Memoized::of(state, path).await?;
     memoized
         .read("flake", &(rev,), async {
-            let snapshot = state.registry.snapshot(path, None).await?;
+            let snapshot = state.registry.snapshot(path).await?;
             let id = snapshot.resolve(rev).await?;
-            let mut problems = Vec::new();
-            let nix_file = flake_file(&snapshot, &id, "flake.nix", &mut problems).await?;
-            let lock_file = flake_file(&snapshot, &id, "flake.lock", &mut problems).await?;
+            let nix_file = flake_file(&snapshot, &id, "flake.nix").await?;
+            let lock_file = flake_file(&snapshot, &id, "flake.lock").await?;
             if matches!(
                 (&nix_file, &lock_file),
                 (FlakeFile::Missing, FlakeFile::Missing)
             ) {
                 return Ok(None);
             }
+            let mut problems = Vec::new();
             if matches!(nix_file, FlakeFile::Missing) {
                 problems.push("flake.lock has no flake.nix beside it".to_owned());
             }
-            let text = |file: FlakeFile| match file {
+            let mut text = |file: FlakeFile| match file {
                 FlakeFile::Text(text) => Some(text),
-                FlakeFile::Missing | FlakeFile::Unreadable => None,
+                FlakeFile::Unreadable(problem) => {
+                    problems.push(problem);
+                    None
+                }
+                FlakeFile::Missing => None,
             };
             let (nix_text, lock_text) = (text(nix_file), text(lock_file));
-            let project = state.registry.get(path).await?;
+            let project = snapshot.project();
             let timeout = project.limits().revset_timeout;
-            let (nix, lock, found) =
-                crate::server::repo::job::run(&project, Some(timeout), move || {
-                    let mut found = Vec::new();
-                    let nix = nix_text.map(|text| {
-                        let (nix, problems) = flake::parse_nix(&text);
+            let (nix, lock, found) = job::run(project, Some(timeout), move || {
+                let mut found = Vec::new();
+                let nix = nix_text.map(|text| {
+                    let (nix, problems) = flake::parse_nix(&text);
+                    found.extend(
+                        problems
+                            .into_iter()
+                            .map(|problem| format!("flake.nix {problem}")),
+                    );
+                    nix
+                });
+                let lock = lock_text.and_then(|text| match flake::parse_lock(&text) {
+                    Ok((lock, problems)) => {
                         found.extend(
                             problems
                                 .into_iter()
-                                .map(|problem| format!("flake.nix {problem}")),
+                                .map(|problem| format!("flake.lock {problem}")),
                         );
-                        nix
-                    });
-                    let lock = lock_text.and_then(|text| match flake::parse_lock(&text) {
-                        Ok((lock, problems)) => {
-                            found.extend(
-                                problems
-                                    .into_iter()
-                                    .map(|problem| format!("flake.lock {problem}")),
-                            );
-                            Some(lock)
-                        }
-                        Err(err) => {
-                            found.push(format!("flake.lock {err}"));
-                            None
-                        }
-                    });
-                    Ok::<_, ApiError>((nix, lock, found))
-                })
-                .await?;
+                        Some(lock)
+                    }
+                    Err(err) => {
+                        found.push(format!("flake.lock {err}"));
+                        None
+                    }
+                });
+                Ok::<_, ApiError>((nix, lock, found))
+            })
+            .await?;
             problems.extend(found);
             let info = snapshot.commit(&id).await?;
             Ok::<_, ApiError>(Some(FlakeView {
@@ -1420,12 +1278,12 @@ pub async fn project_log(
     _signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     revset: Option<String>,
-    offset: Option<i64>,
-    limit: Option<i64>,
+    offset: Option<u32>,
+    limit: Option<u32>,
 ) -> ApiResult<LogPage> {
     dev_read_delay().await;
-    let offset = count(offset, "offset")?.unwrap_or(0);
-    let limit = count(limit, "limit")?;
+    let offset = offset.map_or(0, |offset| offset as usize);
+    let limit = limit.map(|limit| limit as usize);
     log(
         state,
         &project_path(&path)?,
@@ -1447,12 +1305,12 @@ pub async fn file_log(
     path: String,
     revset: Option<String>,
     file: String,
-    offset: Option<i64>,
-    limit: Option<i64>,
+    offset: Option<u32>,
+    limit: Option<u32>,
 ) -> ApiResult<LogPage> {
     dev_read_delay().await;
-    let offset = count(offset, "offset")?.unwrap_or(0);
-    let limit = count(limit, "limit")?;
+    let offset = offset.map_or(0, |offset| offset as usize);
+    let limit = limit.map(|limit| limit as usize);
     path_log(
         state,
         &project_path(&path)?,
@@ -1578,15 +1436,4 @@ pub async fn flake_info(
 ) -> ApiResult<Option<FlakeView>> {
     dev_read_delay().await;
     flake(state, &project_path(&path)?, rev.as_deref()).await
-}
-
-/// A non-negative count parameter.
-pub fn count(value: Option<i64>, name: &str) -> ApiResult<Option<usize>> {
-    value
-        .map(|value| {
-            usize::try_from(value).map_err(|_| {
-                ApiError::bad_request("bad_parameter", format!("{name} must not be negative"))
-            })
-        })
-        .transpose()
 }

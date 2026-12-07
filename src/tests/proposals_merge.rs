@@ -430,8 +430,7 @@ impl Fixture {
     async fn commit(&self, hex: &str) -> CommitFacts {
         let snapshot = self
             .state
-            .registry
-            .snapshot(&self.project_path(), None)
+            .registry.snapshot(&self.project_path())
             .await
             .unwrap();
         let id = CommitId::try_from_hex(hex).unwrap();

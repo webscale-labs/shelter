@@ -169,7 +169,7 @@ async fn first_commit(
     author: &user::Model,
     files: Vec<(&'static str, String)>,
 ) -> ApiResult<()> {
-    let snapshot = state.registry.snapshot(path, None).await?;
+    let snapshot = state.registry.snapshot(path).await?;
     let project = snapshot.project().clone();
     let repo = snapshot.repo().clone();
     let signature = signature(author);
@@ -387,7 +387,7 @@ mod tests {
         ];
         first_commit(&state, &path, &alice(), files).await.unwrap();
 
-        let snapshot = state.registry.snapshot(&path, None).await.unwrap();
+        let snapshot = state.registry.snapshot(&path).await.unwrap();
         let trunk = snapshot.resolve("main").await.unwrap();
         let commit = snapshot.commit(&trunk).await.unwrap();
         assert_eq!(commit.description, "Initial commit\n");

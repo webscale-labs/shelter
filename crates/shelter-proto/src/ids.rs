@@ -53,6 +53,11 @@ pub fn short_hex(id: &[u8]) -> String {
     hex::encode(&id[..id.len().min(6)])
 }
 
+/// Whether `text` is all lower-case hex digits, as object, pack and commit IDs are written.
+pub fn is_lower_hex(text: &str) -> bool {
+    text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Whether `n` terms can form a jj merge (a conflicted tree or ref target):
 /// one more added term than removed terms, so an odd number.
 pub fn is_valid_term_count(n: usize) -> bool {

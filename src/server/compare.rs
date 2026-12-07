@@ -9,7 +9,7 @@
 //! listed parents, stopping at the group's base (older groups first; a commit keeps the first
 //! group that reaches it). The line counts come from one stats job ([`Snapshot::diff_stats`]).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use jj_lib::backend::{CommitId, SecureSig};
@@ -27,6 +27,7 @@ use crate::server::proposals::rows::project_id;
 use crate::server::proposals::service::usernames;
 use crate::server::reads::{CommitSummary, project_path};
 use crate::server::repo::jj_repo::backend_err;
+use crate::server::repo::job;
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
 use crate::server::signing::KeyRing;
 use crate::server::storage::ProjectPath;
@@ -123,7 +124,7 @@ pub async fn changes(
     from: &str,
     to: &str,
 ) -> ApiResult<CompareChanges> {
-    let snapshot = state.registry.snapshot(path, None).await?;
+    let snapshot = state.registry.snapshot(path).await?;
     let from_id = snapshot.resolve(from).await?;
     let to_id = snapshot.resolve(to).await?;
     let from_info = snapshot.commit(&from_id).await?;
@@ -134,11 +135,10 @@ pub async fn changes(
 
     let ids: Vec<CommitId> = commits.iter().map(|info| info.id.clone()).collect();
     let stats = snapshot.diff_stats(&ids, &from_id, &to_id).await?;
-    let [from_signer, to_signer]: [Option<String>; 2] =
-        signers(state, &snapshot, &[&from_info, &to_info])
-            .await?
-            .try_into()
-            .map_err(|_| ApiError::internal("one signer per end"))?;
+    let mut ends = signers(state, &snapshot, &[&from_info, &to_info])
+        .await?
+        .into_iter();
+    let (from_signer, to_signer) = (ends.next().flatten(), ends.next().flatten());
 
     let mut groups = landed(state, &snapshot, &commits).await?;
     let owners = owners(&commits, &groups);
@@ -197,10 +197,9 @@ pub async fn changes(
                 author.name.clone()
             }
         })
-        .collect::<BTreeSet<String>>()
-        .into_iter()
         .collect();
-    contributors.sort_by_cached_key(|name| name.to_lowercase());
+    contributors.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+    contributors.dedup();
 
     let compare = &stats.compare;
     Ok(CompareChanges {
@@ -238,8 +237,9 @@ pub(crate) async fn signers(
     if signed.is_empty() {
         return Ok(vec![None; commits.len()]);
     }
-    let sigs: HashMap<CommitId, Option<SecureSig>> = snapshot
-        .with_repo(move |repo| {
+    let repo = snapshot.repo().clone();
+    let sigs: HashMap<CommitId, Option<SecureSig>> =
+        job::run(snapshot.project(), None, move || {
             futures::executor::block_on(async {
                 let mut sigs = HashMap::new();
                 for id in signed {
@@ -253,7 +253,7 @@ pub(crate) async fn signers(
                 Ok::<_, ApiError>(sigs)
             })
         })
-        .await??;
+        .await?;
     let keys = KeyRing::load(&state.db).await?;
     Ok(commits
         .iter()

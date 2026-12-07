@@ -671,7 +671,7 @@ fn raw_content_type(name: &str, bytes: &[u8]) -> &'static str {
         Some("avif") => "image/avif",
         Some("ico") => "image/x-icon",
         Some("svg") => "image/svg+xml",
-        _ if files::text(bytes, false).is_some() => "text/plain; charset=utf-8",
+        _ if files::text(bytes).is_some() => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }

@@ -9,7 +9,7 @@ Status: P and M0–M5 are implemented (`src/server/repo/`: `ShelterBackend`, the
 | jj semantics | The server depends on `jj-lib` (`=0.44.0`, the CLI's pin). Diffs, tree merges, conflict materialization, revsets, change-ID resolution, and rebases come from jj itself, not from ports. The proposal design needs `jj-lib` too. |
 | Flake data | F1 only: a static read of `flake.lock` and the literal parts of `flake.nix`. Evaluation (F2) waits for the planned sandbox. |
 | HTTP surface | The protocol moves from `/api/v1` to `/api/shelter/v1`, and the JSON REST API takes `/api/v1`. The protocol and the REST API version separately. |
-| Reads at an older operation | Supported by the internal API (`at_op`). They are not exposed through RPCs, REST, or the UI yet. |
+| Reads at an older operation | Only in tests (`Registry::snapshot_at`). Not exposed through RPCs, REST, or the UI. |
 | Rename detection | Later. Until then a move shows as a deletion plus an addition. |
 
 ## What exists today
@@ -66,8 +66,11 @@ The API the rest of Shelter uses. A snapshot pins one Shelter operation, so ever
 
 ```rust
 impl Registry {
-    /// `at_op: None` is the current operation. Older operations are internal-only for now.
-    pub async fn snapshot(&self, path: &ProjectPath, at_op: Option<u64>) -> ApiResult<Snapshot>;
+    /// The current operation.
+    pub async fn snapshot(&self, path: &ProjectPath) -> ApiResult<Snapshot>;
+    /// The operation `seq`; test-only.
+    #[cfg(test)]
+    pub async fn snapshot_at(&self, path: &ProjectPath, seq: u64) -> ApiResult<Snapshot>;
 }
 
 impl Snapshot {
@@ -165,7 +168,7 @@ Only the new-issue routes import `create-issue-dialog.tsx`; they pass the list a
   - Errors use one JSON body (`{ "code", "message" }`). The protocol's protobuf `Error` and its `protobuf_errors` layer cover only `/api/shelter/`.
   - Proposals (`proposals`, `proposals/{n}`, and the proposal writes) share the routing and the error body; [proposals.md](proposals.md) (P4) lists them.
   - Access: projects have no visibility setting, so every signed-in user (RPCs) and every API caller (REST: `ApiCaller`, a cookie session or a bearer token) may read every project; the guards are the whole check. Per-project read permissions will add one check shared by both surfaces when projects get visibility.
-- No RPC or REST endpoint takes `at_op`.
+- No RPC or REST endpoint reads an older operation.
 - Development only: `SHELTER_DEV_READ_DELAY_MS=<ms>` in a debug build delays `project_log`, `file_log`, `browse_files`, `project_readme`, and `flake_info` by that much, to see the sections' loading states. Release builds ignore it.
 
 ## Protocol prefix move
@@ -196,7 +199,7 @@ The protocol is a special-purpose sync interface; the general JSON API belongs a
 
 - `shelter_proto::git` encoders: round trips through the decoders, and in `crates/shelter-cli/tests` the IDs of commits and trees written by jj's `GitBackend` against our encodings of the same `backend::Commit`/`Tree`.
 - `ShelterBackend`: the same commits and trees read through it and through jj's `GitBackend` must be equal.
-- `src/tests/`: snapshots on `TestStore` with pushed fixtures, including conflicted commits, divergent changes, conflicted bookmarks, merge commits, a prune that drops commits, and `at_op` reads of an older operation.
+- `src/tests/`: snapshots on `TestStore` with pushed fixtures, including conflicted commits, divergent changes, conflicted bookmarks, merge commits, a prune that drops commits, and reads of an older operation (`snapshot_at`).
 - `npm run check` for the generated RPC types.
 
 ## Risks
