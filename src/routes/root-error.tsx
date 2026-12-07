@@ -1,3 +1,5 @@
+import { siteLinks } from "@/components/shell/links";
+
 import type { RootErrorProps } from "./$types";
 
 import "./layout.css";
@@ -18,7 +20,7 @@ export default function RootError({ error }: RootErrorProps) {
           Error <span className="select-all">{error.digest}</span>
         </p>
       )}
-      <a href="/" className="pt-2 text-label font-bold text-accent hover:text-accent-hover">
+      <a href={siteLinks.home} className="pt-2 text-label font-bold text-accent hover:text-accent-hover">
         Go to your projects
       </a>
     </main>

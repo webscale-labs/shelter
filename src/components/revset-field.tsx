@@ -15,15 +15,7 @@ import {
   ComboboxList,
   ComboboxTrigger,
 } from "@/components/ui/combobox";
-import { isBareSymbol } from "@/lib/project-route";
-
-/** The refs a revset field suggests: the project's bookmarks and tags, and its default bookmark. */
-export type RevsetRefs = {
-  bookmarks: readonly string[];
-  tags: readonly string[];
-  /** The default bookmark, which `trunk()` names. */
-  trunk: string;
-};
+import { isBareSymbol, type RevsetRefs } from "@/lib/revset";
 
 type Suggestion = { label: string; value: string };
 type SuggestionGroup = { value: string; items: Suggestion[] };

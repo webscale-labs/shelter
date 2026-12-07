@@ -1,4 +1,4 @@
-//! Route middleware for `/admin/invites`: requires a signed-in server admin.
+//! Requires a signed-in server admin.
 
 use treat::axum::extract::Request;
 use treat::axum::middleware::Next;

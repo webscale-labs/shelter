@@ -12,8 +12,7 @@ use crate::server::api::QueryPairs;
 use crate::server::auth::ProtocolCaller;
 use crate::server::error::ApiResult;
 
-/// `POST /api/shelter/v1/projects/{owner}/{name}[/{endpoint}]`: project creation, fetch, `has`,
-/// pack uploads, and push, by the authenticated caller.
+/// Project creation, fetch, `has`, pack uploads, and push, by the authenticated caller.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
     caller: Extract<ProtocolCaller>,

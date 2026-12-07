@@ -51,7 +51,6 @@ const SITE_SECTIONS: Partial<Record<string, SiteSection>> = {
  * layout whenever the project page changes, and the section nav would lose its slide.
  */
 export default async function Layout({ request, children }: LayoutProps) {
-  // Signing in has no header, and project pages render their own shell.
   const page =
     isProjectRoute(request.routeId) || request.routeId === "/sign-in"
       ? children

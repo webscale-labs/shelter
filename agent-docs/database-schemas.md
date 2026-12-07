@@ -11,9 +11,9 @@ Shelter models its forge domain (users, their SSH signing keys, server invites, 
 
 ## Supporting Conventions
 
-### Typed Jetify TypeIDs (`src/server/typeid.rs`, `src/lib/typeid.ts`)
+### Typed Jetify TypeIDs (`src/server/typeid.rs`)
 
-Single-column entity primary keys store canonical Jetify TypeID v0.3.0 strings (`<prefix>_<26-char Crockford base32>`, backed by UUIDv7) directly in the database via `#[derive(DeriveValueType)]` and `#[sea_orm(value_type = "String")]`, with manual `TryFromU64` implementations so they satisfy `PrimaryKeyTrait::ValueType`. Every way in validates the prefix and suffix: `parse`/`FromStr`, database reads (the string `DeriveValueType` goes through `FromStr`), serde (`#[serde(try_from = "String")]`), and Treat schema fields (`#[schema(as = String)]`). `src/lib/typeid.ts` provides matching TypeScript encoding/decoding for the same 19 prefixes (`user`, `project`, `project_collaborator`, `work_item`, `issue`, `label`, `proposal`, `proposal_review`, `proposal_merge_group`, `proposal_revision`, `proposal_event`, `proposal_diff_thread`, `proposal_diff_comment`, `thread_comment`, `thread_comment_revision`, `issue_type`, `server_invite`, `signing_key`, `release`).
+Single-column entity primary keys store canonical Jetify TypeID v0.3.0 strings (`<prefix>_<26-char Crockford base32>`, backed by UUIDv7) directly in the database via `#[derive(DeriveValueType)]` and `#[sea_orm(value_type = "String")]`, with manual `TryFromU64` implementations so they satisfy `PrimaryKeyTrait::ValueType`. Every way in validates the prefix and suffix: `parse`/`FromStr`, database reads (the string `DeriveValueType` goes through `FromStr`), serde (`#[serde(try_from = "String")]`), and Treat schema fields (`#[schema(as = String)]`). There are 19 prefixes (`user`, `project`, `project_collaborator`, `work_item`, `issue`, `label`, `proposal`, `proposal_review`, `proposal_merge_group`, `proposal_revision`, `proposal_event`, `proposal_diff_thread`, `proposal_diff_comment`, `thread_comment`, `thread_comment_revision`, `issue_type`, `server_invite`, `signing_key`, `release`).
 
 Commit IDs and change IDs are not TypeIDs: they are stored as lower-case hex `String`s, change IDs in jj's reverse hex (as `reads.rs` presents them).
 

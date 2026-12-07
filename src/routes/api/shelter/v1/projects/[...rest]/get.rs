@@ -12,8 +12,8 @@ use crate::server::api::QueryPairs;
 use crate::server::auth::ProtocolCaller;
 use crate::server::error::ApiResult;
 
-/// `GET /api/shelter/v1/projects/{owner}/{name}[/{endpoint}]`: project info, the view, the
-/// operation log, objects, and clone snapshots. Needs an authenticated caller.
+/// Project info, the view, the operation log, objects, and clone snapshots. Needs an
+/// authenticated caller.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
     _caller: Extract<ProtocolCaller>,

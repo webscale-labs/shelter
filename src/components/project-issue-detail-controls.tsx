@@ -8,9 +8,10 @@ import MoreHorizontalIcon from "@hugeicons/core-free-icons/MoreHorizontalIcon";
 import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
 import Tick02Icon from "@hugeicons/core-free-icons/Tick02Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { FormErrors, useField, useForm } from "@treatjs/react";
+import { FormErrors, useForm } from "@treatjs/react";
 import type { ProposalState } from "$/enums";
 import { changeIssueState, deleteIssue, updateIssueDetail, type IssueChange } from "$/issues";
+import { HiddenFields } from "@/components/hidden-fields";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -19,6 +20,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLinkIt
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { copyWithToast } from "@/components/shell/clone";
+import { initial } from "@/lib/format";
 import { projectHref } from "@/lib/project-route";
 import { PROPOSAL_STATES } from "@/lib/proposal-states";
 import { cn } from "@/lib/utils";
@@ -58,7 +60,6 @@ export function IssueDetailPicker({
   kind,
   items,
   viewer,
-  mobile = false,
   children,
 }: {
   path: string;
@@ -66,7 +67,6 @@ export function IssueDetailPicker({
   kind: PickerKind;
   items: IssueDetailPickerItem[];
   viewer?: string;
-  mobile?: boolean;
   children?: React.ReactNode;
 }) {
   const [open, setOpen] = React.useState(false);
@@ -87,10 +87,7 @@ export function IssueDetailPicker({
             type="button"
             variant="ghost"
             size="sm"
-            className={cn(
-              "h-auto shrink-0 rounded-sm px-0 py-0 text-caption font-normal text-muted-foreground hover:bg-transparent hover:text-foreground",
-              mobile && "px-0",
-            )}
+            className="h-auto shrink-0 rounded-sm px-0 py-0 text-caption font-normal text-muted-foreground hover:bg-transparent hover:text-foreground"
           />
         }
       >
@@ -165,20 +162,11 @@ function PickerRow({
     key: `${formKey}#${item.selected ? "on" : "off"}`,
     initial: { path, number, kind, target: item.value, enabled: !item.selected },
   });
-  const pathField = useField(form.fields.path);
-  const numberField = useField(form.fields.number);
-  const kindField = useField(form.fields.kind);
-  const target = useField(form.fields.target);
-  const enabled = useField(form.fields.enabled);
   const stateBadge = item.state ? PROPOSAL_STATES[item.state] : undefined;
   return (
     <form {...form.props} className="w-full">
       {form.hidden}
-      <input {...pathField.input({ type: "hidden" })} />
-      <input {...numberField.input({ type: "hidden" })} />
-      <input {...kindField.input({ type: "hidden" })} />
-      <input {...target.input({ type: "hidden" })} />
-      <input {...enabled.checkbox()} hidden />
+      <HiddenFields fields={[form.fields.path, form.fields.number, form.fields.kind, form.fields.target]} checks={[form.fields.enabled]} />
       <button
         type="submit"
         aria-pressed={item.selected}
@@ -193,7 +181,7 @@ function PickerRow({
           <>
             <Avatar size="sm">
               {item.avatarUrl && <AvatarImage src={item.avatarUrl} alt="" />}
-              <AvatarFallback>{item.value.slice(0, 1)}</AvatarFallback>
+              <AvatarFallback>{initial(item.value)}</AvatarFallback>
             </Avatar>
             <span className={cn("min-w-0 flex-1 truncate", emphasize ? "font-bold" : "font-normal")}>{item.label}</span>
             {item.detail && <span className="shrink-0 text-caption text-muted-foreground">{item.detail}</span>}
@@ -243,7 +231,6 @@ function PickerCheck({ checked, glyph = false, className }: { checked: boolean; 
   );
 }
 
-/** Issue actions shown on both desktop and mobile. */
 export function IssueDetailActions({
   path,
   number,
@@ -263,22 +250,15 @@ export function IssueDetailActions({
     key: `issue-actions#${path}#${number}#${uid}#${closed ? "closed" : "open"}`,
     initial: { path, number, closed: !closed },
   });
-  const pathField = useField(form.fields.path);
-  const numberField = useField(form.fields.number);
-  const closedField = useField(form.fields.closed);
   const deletion = useForm(deleteIssue, {
     key: `issue-delete#${path}#${number}#${uid}`,
     initial: { path, number },
   });
-  const deletePath = useField(deletion.fields.path);
-  const deleteNumber = useField(deletion.fields.number);
   return (
     <>
       <form {...form.props} hidden>
         {form.hidden}
-        <input {...pathField.input({ type: "hidden" })} />
-        <input {...numberField.input({ type: "hidden" })} />
-        <input {...closedField.checkbox()} hidden />
+        <HiddenFields fields={[form.fields.path, form.fields.number]} checks={[form.fields.closed]} />
       </form>
       <DropdownMenu>
         <DropdownMenuTrigger render={<Button type="button" variant="secondary" size={mobile ? "icon-lg" : "icon"} aria-label="Issue actions" className={mobile ? undefined : "h-9 w-auto px-3.5"} />}>
@@ -307,8 +287,7 @@ export function IssueDetailActions({
           <AlertDialogContent>
             <form {...deletion.props} className="flex flex-col gap-3.5">
               {deletion.hidden}
-              <input {...deletePath.input({ type: "hidden" })} />
-              <input {...deleteNumber.input({ type: "hidden" })} />
+              <HiddenFields fields={[deletion.fields.path, deletion.fields.number]} />
               <AlertDialogHeader>
                 <AlertDialogTitle>Delete issue #{number}?</AlertDialogTitle>
                 <AlertDialogDescription>This permanently removes the issue and its discussion. This cannot be undone.</AlertDialogDescription>
@@ -336,14 +315,12 @@ export function IssueCommentActions({
   commentId,
   answerId,
   canMarkAnswer,
-  mobile = false,
 }: {
   path: string;
   number: number;
   commentId: string;
   answerId: string | null;
   canMarkAnswer: boolean;
-  mobile?: boolean;
 }) {
   const isAnswer = answerId === commentId;
   const uid = React.useId();
@@ -351,24 +328,15 @@ export function IssueCommentActions({
     key: `${path}#${number}#answer#${commentId}#${uid}#${isAnswer ? "marked" : "plain"}`,
     initial: { path, number, kind: "answer", target: commentId, enabled: !isAnswer },
   });
-  const pathField = useField(form.fields.path);
-  const numberField = useField(form.fields.number);
-  const kindField = useField(form.fields.kind);
-  const target = useField(form.fields.target);
-  const enabled = useField(form.fields.enabled);
   return (
     <>
       <form {...form.props} hidden>
         {form.hidden}
-        <input {...pathField.input({ type: "hidden" })} />
-        <input {...numberField.input({ type: "hidden" })} />
-        <input {...kindField.input({ type: "hidden" })} />
-        <input {...target.input({ type: "hidden" })} />
-        <input {...enabled.checkbox()} hidden />
+        <HiddenFields fields={[form.fields.path, form.fields.number, form.fields.kind, form.fields.target]} checks={[form.fields.enabled]} />
       </form>
       <DropdownMenu>
         <DropdownMenuTrigger
-          render={<Button type="button" variant="ghost" size={mobile ? "icon" : "icon-sm"} aria-label="Reply actions" className="text-muted-foreground" />}
+          render={<Button type="button" variant="ghost" size="icon-sm" aria-label="Reply actions" className="text-muted-foreground" />}
         >
           <HugeiconsIcon icon={MoreHorizontalIcon} strokeWidth={2} />
         </DropdownMenuTrigger>

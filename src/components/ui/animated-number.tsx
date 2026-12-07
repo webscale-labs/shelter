@@ -1,8 +1,9 @@
 "use client"
 
 import * as React from "react"
-import { AnimatePresence, motion, useReducedMotion } from "motion/react"
+import { AnimatePresence, motion } from "motion/react"
 
+import { usePrefersReducedMotion } from "@/lib/motion"
 import { cn, duration } from "@/lib/utils"
 
 type RollState = { dir: 1 | -1; still: boolean }
@@ -51,7 +52,7 @@ function AnimatedNumber({
   /** Swap digits instantly instead of rolling them. */
   still?: boolean
 }) {
-  const reduceMotion = useReducedMotion() ?? false
+  const reduceMotion = usePrefersReducedMotion()
   const digitsRef = React.useRef<HTMLSpanElement>(null)
   const [digitWidth, setDigitWidth] = React.useState<number>()
   const [previous, setPrevious] = React.useState(value)

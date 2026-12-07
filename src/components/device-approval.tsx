@@ -1,8 +1,9 @@
 "use client";
 
 import { TreatServerError } from "@treatjs/client";
-import { FormErrors, useField, useForm } from "@treatjs/react";
+import { FormErrors, useForm } from "@treatjs/react";
 import { approveDevice, denyDevice } from "$/device";
+import { HiddenFields } from "@/components/hidden-fields";
 import { Button } from "@/components/ui/button";
 
 /** The text of a failed approval or denial, for the codes treat-auth gives. */
@@ -24,8 +25,6 @@ function decisionError(error: Error): string | undefined {
 export function DeviceDecisionForms({ userCode }: { readonly userCode: string }) {
   const approve = useForm(approveDevice, { initial: { userCode } });
   const deny = useForm(denyDevice, { initial: { userCode } });
-  const approveCode = useField(approve.fields.userCode);
-  const denyCode = useField(deny.fields.userCode);
   const pending = approve.pending || deny.pending;
 
   return (
@@ -35,14 +34,14 @@ export function DeviceDecisionForms({ userCode }: { readonly userCode: string })
       <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
         <form {...deny.props}>
           {deny.hidden}
-          <input {...denyCode.input({ type: "hidden" })} />
+          <HiddenFields fields={[deny.fields.userCode]} />
           <Button type="submit" variant="secondary" size="lg" className="w-full" disabled={pending}>
             Deny
           </Button>
         </form>
         <form {...approve.props}>
           {approve.hidden}
-          <input {...approveCode.input({ type: "hidden" })} />
+          <HiddenFields fields={[approve.fields.userCode]} />
           <Button type="submit" variant="primary" size="lg" className="w-full" disabled={pending}>
             Approve
           </Button>

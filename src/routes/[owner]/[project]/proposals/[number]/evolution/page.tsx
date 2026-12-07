@@ -3,7 +3,6 @@ import { projectPath } from "@/lib/project-route";
 
 import type { PageProps } from "./$types";
 
-/** How a proposal changed between its revisions. */
 export default function ProposalEvolutionPage({ request, response }: PageProps) {
   return ProjectProposal({
     path: projectPath(request.params),

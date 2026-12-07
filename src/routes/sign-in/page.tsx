@@ -1,17 +1,14 @@
 import { githubAuthEnabled, visitorUser } from "$/auth";
 import { GitHubSignInForm } from "@/components/github-sign-in-form";
+import { siteLinks } from "@/components/shell/links";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
+import { localPath } from "@/lib/project-route";
 import type { PageProps } from "./$types";
 
-/** `raw` when it is a local path (one leading `/`, not `//` or `/\`), else `/`. */
-function localNext(raw: string | null): string {
-  const next = raw?.replace(/[\t\r\n]/g, "") ?? "";
-  return next.startsWith("/") && next[1] !== "/" && next[1] !== "\\" ? next : "/";
-}
-
 export default async function SignInPage({ request, response }: PageProps) {
-  const next = localNext(request.searchParams.get("next"));
+  // Browsers drop tabs and line breaks from a URL, so `/\t/host` would lead off the site.
+  const next = localPath(request.searchParams.get("next")?.replace(/[\t\r\n]/g, "") ?? "") ?? siteLinks.home;
   const [user, enabled] = await Promise.all([visitorUser(), githubAuthEnabled()]);
   if (user) {
     return response.redirectLocal(next);

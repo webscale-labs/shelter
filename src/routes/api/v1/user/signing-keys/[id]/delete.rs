@@ -8,8 +8,7 @@ use crate::AppState;
 use crate::server::auth::ApiCaller;
 use crate::server::signing_keys;
 
-/// `DELETE /api/v1/user/signing-keys/{id}`: removes the caller's SSH signing key `id`, for a
-/// browser session or a bearer token.
+/// Removes the caller's SSH signing key `id`, for a browser session or a bearer token.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
     caller: Extract<ApiCaller>,

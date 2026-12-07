@@ -9,7 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { CopyRawButton } from "@/components/copy-raw-button";
 import { formatSize } from "@/lib/format";
-import { codeHref, rawHref } from "@/lib/project-route";
+import { codeHref, rawHref, type SearchParams } from "@/lib/project-route";
 
 /** The icon of `entry` (see `entryIcons`); a conflict gets the merge glyph. */
 function EntryIcon({ entry }: { entry: TreeEntry }) {
@@ -26,7 +26,7 @@ const IMAGE = /\.(png|jpe?g|gif|webp|avif|ico|svg)$/i;
  * The entries of the directory `view`, each a link to its path at the same revision with the
  * query `search` (the Changes rail's), when there is one.
  */
-export function Entries({ path, view, search }: { path: string; view: PathView; search?: { toString(): string } }) {
+export function Entries({ path, view, search }: { path: string; view: PathView; search?: SearchParams }) {
   const entries = view.entries ?? [];
   if (entries.length === 0) {
     return <EmptyState title="Empty directory">This revision has no files here.</EmptyState>;
@@ -76,7 +76,7 @@ export function FileContent({
   path: string;
   view: PathView;
   file: File;
-  search?: { toString(): string };
+  search?: SearchParams;
 }) {
   const raw = rawHref(path, view.commit.commitId, view.path);
   const parts = view.path.split("/");

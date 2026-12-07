@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { FormErrors, useField, useFieldArray, useForm, type ValueFields } from "@treatjs/react";
+import { FormErrors, useField, useFieldArray, useForm } from "@treatjs/react";
 import {
   type ReleaseBuild,
   type ReleasePackage,
@@ -10,6 +10,7 @@ import {
   saveRelease,
 } from "$/releases";
 import { FieldIssues } from "@/components/field-issues";
+import { HiddenFields } from "@/components/hidden-fields";
 import { errorMessage } from "@/components/problem";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -17,6 +18,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { shortId } from "@/lib/format";
 import { projectHref } from "@/lib/project-route";
 
 /** The commit a revision named when the page was rendered. */
@@ -24,6 +26,7 @@ export type RevisionPreview = {
   revision: string;
   changeId: string;
   changePrefixLen: number;
+  /** The first line of its description (see `firstLine`). */
   description: string;
   conflicted: boolean;
 };
@@ -60,8 +63,6 @@ export function ReleaseForm({
       publish: true,
     },
   });
-  const pathField = useField(form.fields.path);
-  const draftField = useField(form.fields.draft);
   const tag = useField(form.fields.tag);
   const revision = useField(form.fields.revision);
   const title = useField(form.fields.title);
@@ -145,10 +146,8 @@ export function ReleaseForm({
       className="flex min-w-0 flex-col"
     >
       {form.hidden}
-      <input {...pathField.input({ type: "hidden" })} />
-      <input {...draftField.input({ type: "hidden" })} />
-      <input {...publish.checkbox()} hidden />
-      {packages.items.map((item) => <PackageInputs key={item.key} fields={item.fields} />)}
+      <HiddenFields fields={[form.fields.path, form.fields.draft]} checks={[form.fields.publish]} />
+      {packages.items.map((item) => <HiddenFields key={item.key} fields={[item.fields.attr, item.fields.system]} />)}
       <Card className="gap-4 p-[18px]">
         <div className="grid min-w-0 gap-4 md:grid-cols-2">
           <div className="flex min-w-0 flex-col gap-1.5">
@@ -184,8 +183,8 @@ export function ReleaseForm({
             <p id="release-revision-preview" className="min-w-0 truncate text-caption text-muted-foreground">
               {shown ? (
                 <>
-                  <span className="font-mono text-foreground">{shown.changeId.slice(0, 8)}</span> ·{" "}
-                  {shown.description || "(no description set)"}
+                  <span className="font-mono text-foreground">{shortId(shown.changeId)}</span> ·{" "}
+                  {shown.description}
                   {shown.conflicted && <span className="text-destructive"> · ✕ conflicted</span>}
                 </>
               ) : (
@@ -298,17 +297,5 @@ export function ReleaseForm({
         </div>
       </Card>
     </form>
-  );
-}
-
-/** The hidden inputs of a selected package, which a submission without JavaScript sends. */
-function PackageInputs({ fields }: { fields: ValueFields<ReleasePackage> }) {
-  const attr = useField(fields.attr);
-  const system = useField(fields.system);
-  return (
-    <>
-      <input {...attr.input({ type: "hidden" })} />
-      <input {...system.input({ type: "hidden" })} />
-    </>
   );
 }

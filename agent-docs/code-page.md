@@ -8,22 +8,13 @@ The Code section replaced the Files and Commits sections. Design: Figma page `30
 | --- | --- |
 | `/{owner}/{project}/code[?revset=&offset=]` | the root directory of `trunk()` |
 | `/{owner}/{project}/code/{rev}[/{path…}][?revset=&offset=&tab=history]` | a directory or a file of `rev` |
-| `/{owner}/{project}/changes/{rev…}` | one change and its diff (the former `commits/{rev}`); `rev` may span segments (`feature/x`) |
+| `/{owner}/{project}/changes/{rev…}` | one change and its diff; `rev` may span segments (`feature/x`) |
 
 Nav: one item, **Code** (section id `code`); it is also active on `/changes/…`, whose section is `changes`. The palette's "Go to" follows the nav.
 
 Route helpers (`src/lib/project-route.ts`): `codeHref(path, rev, file?, search?)`, `changeHref(path, commitId)` (pinned with `commit_id(…)`), `withSearch(url, search)`.
 
-### Redirects
-
-The old URLs answer with `response.redirectLocal` (temporary), the query kept:
-
-| From | To |
-| --- | --- |
-| `/files` | `/code` |
-| `/files/{rev}[/{path…}]` | `/code/{rev}[/{path…}]` |
-| `/commits` | `/code` (the log is the rail now; `revset` and `offset` mean the same there) |
-| `/commits/{rev…}` | `/changes/{rev…}` |
+The old `/files…` and `/commits…` URLs are gone: they answer with the project's 404.
 
 ## Layout and contract (`src/components/project-code.tsx`)
 

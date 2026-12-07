@@ -9,8 +9,8 @@ use crate::AppState;
 use crate::server::auth::ApiCaller;
 use crate::server::signing_keys;
 
-/// `POST /api/v1/user/signing-keys`: registers an SSH signing key for the caller, from a JSON
-/// body `{"title"?, "public_key"}`, for a browser session or a bearer token.
+/// Registers an SSH signing key for the caller from a JSON body `{"title"?, "public_key"}`, for a
+/// browser session or a bearer token.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
     caller: Extract<ApiCaller>,

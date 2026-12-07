@@ -11,7 +11,7 @@ use crate::server::api::QueryPairs;
 use crate::server::auth::ProtocolCaller;
 use crate::server::error::ApiResult;
 
-/// `DELETE /api/shelter/v1/projects/{path}[?project_id=HEX]`: deletes a project with its history.
+/// Deletes a project with its history; `?project_id=HEX` guards that it is still that project.
 /// Needs a caller who maintains the project.
 pub async fn handler(
     State(state): State<Arc<AppState>>,

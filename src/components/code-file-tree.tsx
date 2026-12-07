@@ -8,11 +8,11 @@ import { browseFiles, type TreeEntry } from "$/reads";
 import type * as FileIconModule from "@/components/file-icon";
 import type { FileIconName } from "@/components/file-icons.generated";
 import { errorMessage } from "@/components/problem";
-import { codeHref } from "@/lib/project-route";
+import { codeHref, parentDirs } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 /** An entry of the tree with the names of its icons; `icon` is `null` for a conflict. */
-export type TreeItem = { name: string; kind: TreeEntry["kind"]; icon: FileIconName | null; open: FileIconName | null };
+type TreeItem = { name: string; kind: TreeEntry["kind"]; icon: FileIconName | null; open: FileIconName | null };
 
 /** A directory of the tree: its entries, or its failed read as a message. */
 export type TreeDir = { items: TreeItem[]; truncated: boolean } | { failed: string };
@@ -27,12 +27,6 @@ const loadIcons = () => (iconModule ??= import("@/components/file-icon"));
 
 /** The `top` of the Code page's sticky header and sidebars (`top-3`). */
 const STICKY_TOP = 12;
-
-/** The directories above `file`, from the root (`""`). */
-function ancestors(file: string): string[] {
-  const parts = file.split("/").filter(Boolean);
-  return parts.map((_, index) => parts.slice(0, index).join("/"));
-}
 
 /**
  * The file tree beside a file of the Code page. The directories above the file start open, and
@@ -65,7 +59,8 @@ export function CodeFileTree({
   icons: Partial<Record<FileIconName, React.ReactNode>>;
 }) {
   const [fetched, setFetched] = React.useState<Partial<Record<string, TreeDir | "loading">>>({});
-  const [open, setOpen] = React.useState(() => new Set(ancestors(current)));
+  const [open, setOpen] = React.useState(() => new Set(parentDirs(current)));
+  const query = React.useMemo(() => new URLSearchParams(search), [search]);
   const [module, setModule] = React.useState<typeof FileIconModule | null>(null);
   // Each page's server read covers only the directories above its file, so the tree keeps the
   // directories and icons of earlier pages: a directory opened then stays filled in.
@@ -77,7 +72,7 @@ export function CodeFileTree({
       dirs: { ...previous.dirs, ...dirs },
       icons: { ...previous.icons, ...icons },
     }));
-    if (served.current !== current) setOpen((previous) => new Set([...previous, ...ancestors(current)]));
+    if (served.current !== current) setOpen((previous) => new Set([...previous, ...parentDirs(current)]));
   }
 
   const dirOf = (dir: string): TreeDir | "loading" | undefined => dirs[dir] ?? served.dirs[dir] ?? fetched[dir];
@@ -93,10 +88,7 @@ export function CodeFileTree({
     Promise.all([browseFiles(path, read, dir), loadIcons()]).then(
       ([view, icons]) => {
         setModule(() => icons);
-        const items = (view.entries ?? []).map((entry) => {
-          const names = icons.entryIcons(entry);
-          return { name: entry.name, kind: entry.kind, icon: names?.icon ?? null, open: names?.open ?? null };
-        });
+        const items = (view.entries ?? []).map(icons.treeItem);
         setFetched((previous) => ({ ...previous, [dir]: { items, truncated: view.entriesTruncated } }));
       },
       (error: unknown) => setFetched((previous) => ({ ...previous, [dir]: { failed: errorMessage(error) } })),
@@ -168,7 +160,7 @@ export function CodeFileTree({
             return (
               <li key={item.name} role="treeitem" aria-selected={here}>
                 <a
-                  href={codeHref(path, rev, child, search)}
+                  href={codeHref(path, rev, child, query)}
                   aria-current={here ? "page" : undefined}
                   className={cn(row, here && "bg-accent-subtle text-accent hover:bg-accent-subtle")}
                   style={indent}

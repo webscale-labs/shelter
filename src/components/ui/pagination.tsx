@@ -10,6 +10,7 @@ import { AnimatePresence, LayoutGroup, motion, useIsPresent, useReducedMotion } 
 
 import { buttonVariants } from "@/components/ui/button"
 import { Highlight } from "@/components/ui/highlight"
+import { usePrefersReducedMotion } from "@/lib/motion"
 import { cn, duration } from "@/lib/utils"
 
 const ease = [0.23, 1, 0.32, 1] as const
@@ -55,7 +56,7 @@ function PaginationContent({ className, children, ...props }: React.ComponentPro
 
 // Key items by page. Leaving pages turn inert, and reduced motion keeps transitions to fades.
 function PaginationItem({ ref, onLayoutAnimationComplete, ...props }: React.ComponentProps<typeof motion.li>) {
-  const reduceMotion = useReducedMotion() ?? false
+  const reduceMotion = usePrefersReducedMotion()
   const isPresent = useIsPresent()
   const itemRef = React.useRef<HTMLLIElement>(null)
   React.useImperativeHandle(ref, () => itemRef.current as HTMLLIElement, [])

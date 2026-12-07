@@ -69,3 +69,9 @@ export function FileIcon({ icon, className }: { icon: FileIconName; className?: 
     />
   );
 }
+
+/** `entry` as the file tree lists it: its name, its kind, and the names of its icons (see `entryIcons`). */
+export function treeItem(entry: TreeEntry) {
+  const icons = entryIcons(entry);
+  return { name: entry.name, kind: entry.kind, icon: icons?.icon ?? null, open: icons?.open ?? null };
+}

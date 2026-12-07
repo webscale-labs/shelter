@@ -1,4 +1,5 @@
 import { deviceSessionFresh, pendingDevice } from "$/device";
+import { href } from "$routes";
 import { DeviceDecisionForms } from "@/components/device-approval";
 import { GitHubSignInForm } from "@/components/github-sign-in-form";
 import { siteLinks } from "@/components/shell/links";
@@ -7,6 +8,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Snippet } from "@/components/ui/snippet";
+import { plural } from "@/lib/format";
+import { withSearch } from "@/lib/project-route";
 import type { PageProps } from "./$types";
 
 /** What each scope of a device client lets it do. */
@@ -28,7 +31,7 @@ export default async function DevicePage({ request }: PageProps) {
   if (decision === "approved" || decision === "denied") {
     content = <DecisionCard approved={decision === "approved"} />;
   } else if (!(await deviceSessionFresh())) {
-    const next = userCode ? `/device?user_code=${encodeURIComponent(userCode)}` : "/device";
+    const next = withSearch(href("/device"), userCode ? new URLSearchParams({ user_code: userCode }) : undefined);
     content = (
       <Card className="w-full gap-3.5 rounded-lg p-6">
         <CardHeader className="p-0">
@@ -98,7 +101,7 @@ export default async function DevicePage({ request }: PageProps) {
               new one.
             </p>
           )}
-          <form method="get" action="/device" className="flex flex-col gap-2.5">
+          <form method="get" action={href("/device")} className="flex flex-col gap-2.5">
             <label htmlFor="device-user-code" className="text-caption font-semibold text-foreground">
               Code
             </label>
@@ -158,5 +161,5 @@ function DecisionCard({ approved }: { readonly approved: boolean }) {
 function relativeExpiry(expiresAt: string): string {
   const minutes = Math.max(0, Math.round((new Date(expiresAt).getTime() - Date.now()) / 60_000));
   if (minutes === 0) return "in less than a minute";
-  return `in ${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+  return `in ${minutes} ${plural(minutes, "minute")}`;
 }

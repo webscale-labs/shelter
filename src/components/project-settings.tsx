@@ -1,10 +1,11 @@
-import { dangerSettings, generalSettings, issueTypeSettings, type IssueTypeSettings } from "$/settings";
+import type { ReactNode } from "react";
+import type { DangerSettings, GeneralSettings, IssueTypeSettings } from "$/settings";
 import { DangerSettingsSection, GeneralSettingsForm } from "@/components/project-settings-controls";
 import { SettingsNav, SettingsSection } from "@/components/settings-nav";
-import { IssueTypeEditor } from "@/components/project-settings-issue-type";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { plural } from "@/lib/format";
 import { projectHref } from "@/lib/project-route";
 
 const sections = [
@@ -15,44 +16,40 @@ const sections = [
 ] as const;
 
 /**
- * The settings of the project at `path`: every section in one panel, or the editor of
- * `issueType` (an issue type's key, or `new`) when given.
+ * The settings page of the project at `path` around `children`: the panel of every section, or
+ * the editor of one issue type (`editingIssueType`), which marks Issue types in the nav.
  */
-export async function ProjectSettings({ path, issueType, notFound }: {
+export function ProjectSettings({ path, editingIssueType = false, children }: {
   path: string;
-  issueType?: string;
-  notFound: () => React.ReactNode;
+  editingIssueType?: boolean;
+  children: ReactNode;
 }) {
-  const base = projectHref(path, "/settings");
-  let content: React.ReactNode;
-  if (issueType) {
-    const settings = await issueTypeSettings(path);
-    if (!settings) return notFound();
-    const template = settings.types.find((item) => item.key === issueType);
-    if (!template && issueType !== "new") return notFound();
-    content = <IssueTypeEditor key={`${settings.projectId}:${issueType}`} path={path} projectId={settings.projectId}
-      template={template} availableLabels={[...new Set([...settings.labels, ...settings.types.flatMap((item) => item.labels)])].sort()} />;
-  } else {
-    const [general, issueTypes, danger] = await Promise.all([generalSettings(path), issueTypeSettings(path), dangerSettings(path)]);
-    if (!general || !issueTypes || !danger) return notFound();
-    content = (
-      <Card className="min-w-0 gap-0 divide-y p-0">
-        <GeneralSettingsForm key={general.id} path={path} settings={general} />
-        <IssueTypesSection path={path} settings={issueTypes} />
-        <DangerSettingsSection key={danger.deleteAt ?? danger.projectId} path={path} settings={danger} />
-      </Card>
-    );
-  }
   return (
     <section aria-labelledby="project-settings-title" className="flex min-w-0 flex-col gap-4 md:gap-5">
       <header>
         <h1 id="project-settings-title" className="font-display text-tab">Project settings</h1>
       </header>
       <div className="grid min-w-0 items-start gap-4 md:grid-cols-[11rem_minmax(0,1fr)] lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-6">
-        <SettingsNav label="Project settings sections" base={base} sections={sections} inPage={!issueType} active={issueType ? "issue-types" : undefined} />
-        <div className="min-w-0">{content}</div>
+        <SettingsNav label="Project settings sections" base={projectHref(path, "/settings")} sections={sections}
+          inPage={!editingIssueType} active={editingIssueType ? "issue-types" : undefined} />
+        <div className="min-w-0">{children}</div>
       </div>
     </section>
+  );
+}
+
+export function SettingsPanel({ path, general, issueTypes, danger }: {
+  path: string;
+  general: GeneralSettings;
+  issueTypes: IssueTypeSettings;
+  danger: DangerSettings;
+}) {
+  return (
+    <Card className="min-w-0 gap-0 divide-y p-0">
+      <GeneralSettingsForm key={general.id} path={path} settings={general} />
+      <IssueTypesSection path={path} settings={issueTypes} />
+      <DangerSettingsSection key={danger.deleteAt ?? danger.projectId} path={path} settings={danger} />
+    </Card>
   );
 }
 
@@ -73,7 +70,7 @@ function IssueTypesSection({ path, settings }: { path: string; settings: IssueTy
                 <p className="break-words text-caption text-muted-foreground">{item.description}</p>
               </div>
               <span className="row-start-2 text-caption text-muted-foreground sm:col-start-2 sm:row-start-1 sm:text-label sm:text-foreground">
-                {item.fields.length + 1} {item.fields.length ? "fields" : "field"}
+                {item.fields.length + 1} {plural(item.fields.length + 1, "field")}
               </span>
               <div className="col-start-1 row-start-3 flex flex-wrap gap-1 empty:hidden sm:col-start-3 sm:row-start-1">
                 {item.labels.map((label) => <Badge key={label} size="sm" className="max-w-full">{label}</Badge>)}

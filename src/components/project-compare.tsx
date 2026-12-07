@@ -1,17 +1,19 @@
 import { type ComponentProps, type ReactNode, Suspense } from "react";
 
 import { type CompareChange, type CompareChanges, type CompareSection, compareChanges } from "$/compare";
-import { type DiffView as Diff, type ProjectRefs, compareRevisions, projectRefs, resolveRevision } from "$/reads";
-import { Problem, errorMessage } from "@/components/problem";
+import { type ProjectRefs, compareRevisions, projectRefs, resolveRevision } from "$/reads";
+import { EmptyState } from "@/components/empty-state";
+import { Problem, errorMessage, settle } from "@/components/problem";
 import { DiffFiles } from "@/components/project-commits";
-import { RevsetField, type RevsetRefs } from "@/components/revset-field";
+import { RevsetField } from "@/components/revset-field";
 import { Button } from "@/components/ui/button";
 import { Card, CardTitle } from "@/components/ui/card";
 import { ChangeId } from "@/components/ui/change-id";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { SkeletonBox, SkeletonSuspense } from "@/components/ui/skeleton";
-import { changeHref, commitRev, compareHref, isRangeOperand, projectHref, revsetRefs } from "@/lib/project-route";
+import { firstLine, plural } from "@/lib/format";
+import { changeHref, commitRev, compareHref, projectHref, type SearchParams } from "@/lib/project-route";
+import { isRangeOperand, revsetRefs } from "@/lib/revset";
 import { cn } from "@/lib/utils";
 
 /** The rows of a section shown before its `⋯ N more changes` row. */
@@ -34,7 +36,7 @@ export type CompareQuery = {
 /** The comparison of a URL with both pins: the commits every read of the page names. */
 type Pinned = { fromId: string; toId: string };
 
-export function compareQuery(searchParams: { get(name: string): string | null }): CompareQuery {
+export function compareQuery(searchParams: SearchParams): CompareQuery {
   const pin = (name: string) => {
     const value = searchParams.get(name)?.trim().toLowerCase() ?? "";
     return /^[0-9a-f]{40,128}$/.test(value) ? value : null;
@@ -115,14 +117,9 @@ export function ProjectCompare({
       ) : (
         <CompareLayout
           main={
-            <Empty className="border border-dashed border-border bg-card">
-              <EmptyHeader>
-                <EmptyTitle>Pick two revisions</EmptyTitle>
-                <EmptyDescription>
-                  Choose where to start and where to end, such as two tags, to see the changes and files between them.
-                </EmptyDescription>
-              </EmptyHeader>
-            </Empty>
+            <EmptyState title="Pick two revisions">
+              Choose where to start and where to end, such as two tags, to see the changes and files between them.
+            </EmptyState>
           }
         />
       )}
@@ -252,16 +249,11 @@ async function LoadedCompare({
   labels: { from: string; to: string };
   refs: Promise<ProjectRefs | null>;
 }) {
-  let data: CompareChanges;
-  let loadedRefs: ProjectRefs | null;
-  try {
-    [data, loadedRefs] = await Promise.all([
-      compareChanges(path, commitRev(pinned.fromId), commitRev(pinned.toId)),
-      refs,
-    ]);
-  } catch (error) {
-    return <CompareLayout main={<Problem message={errorMessage(error)} />} />;
-  }
+  const [data, loadedRefs] = await Promise.all([
+    settle(compareChanges(path, commitRev(pinned.fromId), commitRev(pinned.toId))),
+    refs,
+  ]);
+  if ("failed" in data) return <CompareLayout main={<Problem message={data.failed} />} />;
   const tags = new Set(loadedRefs?.tags.map((tag) => tag.name));
   return (
     <CompareBody
@@ -280,12 +272,8 @@ async function LoadedCompare({
 }
 
 async function LoadedFiles({ path, pinned }: { path: string; pinned: Pinned }) {
-  let diff: Diff;
-  try {
-    diff = await compareRevisions(path, commitRev(pinned.fromId), commitRev(pinned.toId));
-  } catch (error) {
-    return <Problem message={errorMessage(error)} />;
-  }
+  const diff = await settle(compareRevisions(path, commitRev(pinned.fromId), commitRev(pinned.toId)));
+  if ("failed" in diff) return <Problem message={diff.failed} />;
   return <DiffFiles diff={diff} empty="Both revisions have the same files." />;
 }
 
@@ -301,9 +289,7 @@ function CompareBody({
   query: CompareQuery;
   labels: { from: string; to: string };
   data: CompareChanges;
-  /** Both sides are tags. */
   releases: boolean;
-  /** The Files tab's content. */
   files: ReactNode;
 }) {
   return (
@@ -345,10 +331,6 @@ const numbers = new Intl.NumberFormat("en-US");
 
 function count(value: number): string {
   return numbers.format(value);
-}
-
-function plural(value: number, noun: string): string {
-  return value === 1 ? noun : `${noun}s`;
 }
 
 /** `12 changes · 3 proposals · 41 files · +1,204 −388 · both ends signed`. */
@@ -422,15 +404,10 @@ function ChangeSections({
 }) {
   if (data.sections.length === 0) {
     return (
-      <Empty className="border border-dashed border-border bg-card">
-        <EmptyHeader>
-          <EmptyTitle>No changes</EmptyTitle>
-          <EmptyDescription>
-            <span className="font-mono">{labels.to}</span> has no changes that{" "}
-            <span className="font-mono">{labels.from}</span> lacks.
-          </EmptyDescription>
-        </EmptyHeader>
-      </Empty>
+      <EmptyState title="No changes">
+        <span className="font-mono">{labels.to}</span> has no changes that{" "}
+        <span className="font-mono">{labels.from}</span> lacks.
+      </EmptyState>
     );
   }
   // A proposal whose groups landed in several sections numbers each one.
@@ -545,7 +522,7 @@ function SectionCard({
 
 function ChangeRow({ path, change }: { path: string; change: CompareChange }) {
   const { commit } = change;
-  const title = commit.description.split("\n")[0] || "(no description set)";
+  const title = firstLine(commit);
   return (
     <li>
       <a href={changeHref(path, commit.commitId)} className="flex items-center gap-3 px-3.5 py-2.5 hover:bg-secondary/50">

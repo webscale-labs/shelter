@@ -1,9 +1,9 @@
 import { type DiffView as Diff, resolveRevision, revisionDiff } from "$/reads";
-import { Problem, errorMessage } from "@/components/problem";
+import { EmptyState } from "@/components/empty-state";
+import { Problem, settle } from "@/components/problem";
 import { CommitLine } from "@/components/commit-line";
 import { Card } from "@/components/ui/card";
 import { DiffView } from "@/components/ui/diff-view";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { toDiffFile } from "@/lib/diff-files";
 import { plural, shortId } from "@/lib/format";
 import { changeHref, codeHref, commitRev, compareHref } from "@/lib/project-route";
@@ -13,14 +13,10 @@ import { changeHref, codeHref, commitRev, compareHref } from "@/lib/project-rout
  * against its parents. The log of changes is the Code section's Changes rail.
  */
 export async function CommitDiff({ path, rev }: { path: string; rev: string }) {
-  let diff: Diff;
   // Trunk only decides whether "Compare with trunk" shows; a failed read leaves it out.
   const trunk = resolveRevision(path, "trunk()").catch(() => null);
-  try {
-    diff = await revisionDiff(path, rev);
-  } catch (error) {
-    return <Problem message={errorMessage(error)} />;
-  }
+  const diff = await settle(revisionDiff(path, rev));
+  if ("failed" in diff) return <Problem message={diff.failed} />;
   const { commit } = diff;
   const trunkId = (await trunk)?.commit.commitId;
   const body = commit.description.split("\n").slice(1).join("\n").trim();
@@ -89,12 +85,7 @@ export function DiffFiles({ diff, changeId, empty }: { diff: Diff; changeId?: st
         )
       )}
       {diff.files.length === 0 ? (
-        <Empty className="border border-dashed border-border bg-card">
-          <EmptyHeader>
-            <EmptyTitle>No changes</EmptyTitle>
-            <EmptyDescription>{empty}</EmptyDescription>
-          </EmptyHeader>
-        </Empty>
+        <EmptyState title="No changes">{empty}</EmptyState>
       ) : (
         <DiffView files={diff.files.map((file) => toDiffFile(file, changeId))} />
       )}

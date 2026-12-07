@@ -3,6 +3,7 @@
 import { useField, useForm, FormErrors } from "@treatjs/react";
 import { createProject } from "$/new_project";
 import { FieldIssues } from "@/components/field-issues";
+import { HiddenFields } from "@/components/hidden-fields";
 import { useProjectAddress } from "@/components/shell/clone";
 import { siteLinks } from "@/components/shell/links";
 import { Button } from "@/components/ui/button";
@@ -41,9 +42,8 @@ export function NewProjectForm({ owner }: { owner: string }) {
       <div className="flex flex-col items-start gap-4 max-sm:pb-16 lg:flex-row">
         <form {...form.props} className="w-full min-w-0 flex-1">
           {form.hidden}
-          <input {...ownerField.input({ type: "hidden" })} />
           {/* Outside the labels, which would otherwise toggle them instead of the visible checkboxes. */}
-          {starters.map(({ field }) => <input key={field.id} {...field.checkbox()} hidden />)}
+          <HiddenFields fields={[form.fields.owner]} checks={[form.fields.trunk, form.fields.flake, form.fields.readme]} />
           <Card className="gap-4 p-4 sm:p-5">
             <div className="flex items-end gap-2.5">
               <div className="flex w-[90px] shrink-0 flex-col gap-1.5 sm:w-[200px]">

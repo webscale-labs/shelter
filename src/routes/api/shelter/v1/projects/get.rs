@@ -12,8 +12,8 @@ use crate::server::api::QueryPairs;
 use crate::server::auth::ProtocolCaller;
 use crate::server::error::ApiResult;
 
-/// `GET /api/shelter/v1/projects?prefix=P&after=A&limit=N`: one page of the projects, sorted by
-/// path. Needs an authenticated caller.
+/// One page of the projects (`?prefix=P&after=A&limit=N`), sorted by path. Needs an
+/// authenticated caller.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
     _caller: Extract<ProtocolCaller>,

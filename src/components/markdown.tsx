@@ -227,7 +227,6 @@ function inline(node: SyntaxNode, context: Context, start = node.from): React.Re
   return output;
 }
 
-/* The inline content of `node` between `from` and `to`. */
 function inlineRange(node: SyntaxNode, context: Context, from: number, to: number): React.ReactNode[] {
   const output: React.ReactNode[] = [];
   let at = from;

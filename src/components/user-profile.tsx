@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Time } from "@/components/time";
-import { plural } from "@/lib/format";
+import { initial, plural } from "@/lib/format";
 import { projectHref } from "@/lib/project-route";
 import { PROPOSAL_STATES } from "@/lib/proposal-states";
 
@@ -34,7 +34,7 @@ export function UserProfile({ profile, section }: { profile: Profile; section: P
         <div className="flex items-center gap-3.5 md:flex-col md:items-start md:gap-3">
           <Avatar aria-hidden className="size-16 md:size-24">
             {profile.avatarUrl && <AvatarImage src={profile.avatarUrl} alt="" />}
-            <AvatarFallback className="font-display text-[28px]/9 font-normal md:text-title">{name[Symbol.iterator]().next().value}</AvatarFallback>
+            <AvatarFallback className="font-display text-[28px]/9 font-normal md:text-title">{initial(name)}</AvatarFallback>
           </Avatar>
           <div className="min-w-0 md:grid md:gap-2">
             <h1 id="profile-name" className="wrap-anywhere font-display text-lead font-normal">{name}</h1>

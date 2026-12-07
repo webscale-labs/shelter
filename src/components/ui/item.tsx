@@ -6,11 +6,11 @@ import { useRender } from "@base-ui/react/use-render"
 import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon"
 import { HugeiconsIcon } from "@hugeicons/react"
 import { cva, type VariantProps } from "class-variance-authority"
-import { useReducedMotion } from "motion/react"
 
 import { CollapsibleChevron } from "@/components/ui/collapsible"
 import { Highlight } from "@/components/ui/highlight"
 import { lineStats, plainText, textHeight, useContentWidth, useFontsVersion, useTextStyle } from "@/lib/text-layout"
+import { usePrefersReducedMotion } from "@/lib/motion"
 import { cn } from "@/lib/utils"
 
 /*
@@ -215,7 +215,7 @@ function ExpandableItemDescription({ className, children, id, ...props }: React.
   const textRef = React.useRef<HTMLParagraphElement>(null)
   const generatedId = React.useId()
   const textId = id ?? generatedId
-  const reduceMotion = useReducedMotion() ?? false
+  const reduceMotion = usePrefersReducedMotion()
   const fontsVersion = useFontsVersion()
   const style = useTextStyle(textRef)
   const text = plainText(children)

@@ -1,5 +1,3 @@
-//! Native `GET /sign-in/github/callback` route for GitHub OAuth2.
-
 use std::sync::Arc;
 
 use treat::axum::extract::{Query, State};

@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { type FlakeEvaluation, type FlakeOutput, evaluateFlake, flakeEvaluation } from "$/ci_automation";
+import { errorMessage } from "@/components/problem";
 import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -142,10 +143,6 @@ export function FlakeOutputs({
   React.useEffect(() => {
     let cancelled = false;
     let timer: number | undefined;
-    // A result for an earlier revision must never show under this revision's commit.
-    setEvaluation(null);
-    setAbsent(false);
-    setFailure(null);
     const load = async () => {
       try {
         const result = evaluate ? await evaluateFlake(path, commit) : await flakeEvaluation(path, commit);
@@ -161,7 +158,7 @@ export function FlakeOutputs({
         }
       } catch (error) {
         if (cancelled) return;
-        setFailure(error instanceof Error ? error.message : String(error));
+        setFailure(errorMessage(error));
       }
     };
     void load();
@@ -198,7 +195,10 @@ export function FlakeOutputs({
             size="sm"
             variant="ghost"
             className="ms-auto"
-            onClick={() => setAttempt((value) => value + 1)}
+            onClick={() => {
+              setFailure(null);
+              setAttempt((value) => value + 1);
+            }}
           >
             Try again
           </Button>

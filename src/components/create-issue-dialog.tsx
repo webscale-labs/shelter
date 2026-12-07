@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { navigate } from "@treatjs/client";
 import { FormErrors, useField, useFieldArray, useForm, type ValueFields } from "@treatjs/react";
 import { createIssue, relatedIssues, type IssueAnswerInput, type IssueField, type IssueTemplate, type RelatedIssue } from "$/issues";
+import { HiddenFields } from "@/components/hidden-fields";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogEyebrow, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -28,7 +29,6 @@ export function CreateIssueDialog({ path, templates, initial, back }: { path: st
   const [open, setOpen] = useState(true);
   const first = selected ?? templates[0];
   const form = useForm(createIssue, { initial: { path, template: first.key, title: "", body: "", answers: emptyAnswers(first) } });
-  const pathField = useField(form.fields.path);
   const type = useField(form.fields.template);
   const title = useField(form.fields.title);
   const body = useField(form.fields.body);
@@ -69,11 +69,11 @@ export function CreateIssueDialog({ path, templates, initial, back }: { path: st
           form.props.onSubmit(event);
         }} className="flex flex-col gap-5">
           {form.hidden}
-          <input {...pathField.input({ type: "hidden" })} />
-          <input {...type.input({ type: "hidden" })} />
-          {answers.items.map((item) => <AnswerInputs key={item.key} fields={item.fields} />)}
+          <HiddenFields fields={[form.fields.path, form.fields.template, form.fields.body]} />
+          {answers.items.map((item) => (
+            <HiddenFields key={item.key} fields={[item.fields.order, item.fields.text]} checks={[item.fields.checked]} />
+          ))}
           {step !== 2 && <input {...title.input({ type: "hidden" })} />}
-          <input {...body.input({ type: "hidden" })} />
           <DialogHeader>
             <DialogEyebrow>Step {step} of 3</DialogEyebrow>
             <DialogTitle>{step === 1 ? "Create an issue" : step === 2 ? template.formTitle : "Review your issue"}</DialogTitle>
@@ -147,20 +147,6 @@ export function CreateIssueDialog({ path, templates, initial, back }: { path: st
 }
 
 type AnswerFields = ValueFields<IssueAnswerInput>;
-
-/** The hidden inputs of an answer, which a submission without JavaScript sends. */
-function AnswerInputs({ fields }: { fields: AnswerFields }) {
-  const order = useField(fields.order);
-  const text = useField(fields.text);
-  const checked = useField(fields.checked);
-  return (
-    <>
-      <input {...order.input({ type: "hidden" })} />
-      <input {...text.input({ type: "hidden" })} />
-      <input {...checked.checkbox()} hidden />
-    </>
-  );
-}
 
 /** The control of the answer to `field`, which reports each change to `onAnswer`. */
 function AnswerControl({ fields, field, onAnswer }: { fields: AnswerFields; field: IssueField; onAnswer: (value: Answer) => void }) {

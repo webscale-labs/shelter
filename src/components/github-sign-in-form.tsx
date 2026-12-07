@@ -1,7 +1,8 @@
 "use client";
 
-import { FormErrors, useField, useForm } from "@treatjs/react";
+import { FormErrors, useForm } from "@treatjs/react";
 import { startGithubSignIn } from "$/auth";
+import { HiddenFields } from "@/components/hidden-fields";
 import { Button } from "@/components/ui/button";
 
 export function GitHubSignInForm({
@@ -12,12 +13,11 @@ export function GitHubSignInForm({
   readonly disabled?: boolean;
 }) {
   const form = useForm(startGithubSignIn, { initial: { next } });
-  const nextField = useField(form.fields.next);
 
   return (
     <form {...form.props} className="flex flex-col gap-3">
       {form.hidden}
-      <input {...nextField.input({ type: "hidden" })} />
+      <HiddenFields fields={[form.fields.next]} />
       <FormErrors form={form} />
       <Button type="submit" variant="primary" size="lg" disabled={disabled} className="w-full">
         Sign in with GitHub

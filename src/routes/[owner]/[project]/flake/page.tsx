@@ -4,7 +4,6 @@ import { projectPath } from "@/lib/project-route";
 
 import type { PageProps } from "./$types";
 
-/** The flake of the default bookmark. */
 export default function FlakePage({ request }: PageProps) {
   return (
     <>

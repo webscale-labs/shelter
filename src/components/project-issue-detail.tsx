@@ -1,44 +1,32 @@
 import { Fragment, type ReactNode } from "react";
-import type { IssueDetail, IssuePerson } from "$/issues";
+import type { ArticleKind, IssueDetail, IssuePerson } from "$/issues";
 import { Markdown } from "@/components/markdown";
 import { IssueCommentForm, IssueVote } from "@/components/project-issue-controls";
 import { IssueCommentActions, IssueDetailActions, IssueDetailPicker } from "@/components/project-issue-detail-controls";
 import { SearchArea } from "@/components/shell/command-palette";
 import { BottomBar } from "@/components/shell/frame";
 import { siteLinks } from "@/components/shell/links";
+import { BackLink } from "@/components/text-links";
+import { Time } from "@/components/time";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { projectHref } from "@/lib/project-route";
+import { initial, plural } from "@/lib/format";
+import { localPath, projectHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 import { PROPOSAL_STATES } from "@/lib/proposal-states";
-
-const absoluteDate = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" });
-const relativeDate = new Intl.RelativeTimeFormat("en", { numeric: "always" });
-const ageUnits = [[604800, "week"], [86400, "day"], [3600, "hour"], [60, "minute"]] as const;
-
-function IssueTime({ value, now }: { value: string; now: number }) {
-  const date = new Date(value);
-  const seconds = Math.max(0, Math.floor((now - date.getTime()) / 1000));
-  const unit = ageUnits.find(([length]) => seconds >= length);
-  return (
-    <time dateTime={value} title={absoluteDate.format(date)}>
-      {unit ? relativeDate.format(-Math.floor(seconds / unit[0]), unit[1]) : "just now"}
-    </time>
-  );
-}
 
 function PersonAvatar({ person, named = false, className }: { person: Pick<IssuePerson, "username" | "avatarUrl">; named?: boolean; className?: string }) {
   return (
     <Avatar size="sm" title={named ? person.username : undefined} aria-hidden={!named || undefined} className={className}>
       {person.avatarUrl && <AvatarImage src={person.avatarUrl} alt={named ? person.username : ""} />}
-      <AvatarFallback aria-label={named ? person.username : undefined}>{person.username.slice(0, 1)}</AvatarFallback>
+      <AvatarFallback aria-label={named ? person.username : undefined}>{initial(person.username)}</AvatarFallback>
     </Avatar>
   );
 }
 
-const typeStyles = {
+const typeStyles: Record<ArticleKind, { label: string | null; posted: string; opened: string; body: string }> = {
   bug: { label: "Bug", posted: "reported a bug", opened: "opened", body: "Additional context" },
   feature: { label: "Feature idea", posted: "suggested a feature", opened: "opened", body: "Additional context" },
   question: { label: "Question", posted: "asked a question", opened: "asked", body: "Question" },
@@ -68,9 +56,9 @@ export function ProjectIssueDetail({ path, detail }: { path: string; detail: Iss
       <SearchArea />
       <section aria-label={`Issue ${issue.number}`} className="flex min-w-0 flex-col gap-3.5 md:gap-5">
         <header className="flex min-w-0 flex-col gap-3">
-          <a href={listHref} className="w-fit rounded-sm text-label font-bold text-muted-foreground focus-ring hover:text-foreground md:text-caption">
+          <BackLink href={listHref} className="max-md:text-label">
             <span className="md:hidden">‹ Issues</span><span className="max-md:hidden">← All issues</span>
-          </a>
+          </BackLink>
           <div className="flex min-w-0 items-center gap-4">
             <div className="max-md:hidden">
               <IssueVote path={path} item={issue} formKey="heading" className="[&_button]:h-[57px] [&_button]:w-[60px] [&_[data-slot=upvote-count]]:text-body [&_[data-slot=upvote-count]]:font-bold" />
@@ -85,9 +73,9 @@ export function ProjectIssueDetail({ path, detail }: { path: string; detail: Iss
                 </Badge>
                 {typeName && <Badge size="sm" className="font-normal">{typeName}</Badge>}
                 {labels.map(({ name }) => <Badge key={name} size="sm" className={cn("font-normal", kind === "feature" && "max-md:hidden")}>{name}</Badge>)}
-                <span className="md:hidden">#{issue.number} · <a className="hover:underline" href={siteLinks.profile(issue.author)}>{issue.author}</a> · <IssueTime value={issue.createdAt} now={now} /></span>
+                <span className="md:hidden">#{issue.number} · <a className="hover:underline" href={siteLinks.profile(issue.author)}>{issue.author}</a> · <Time value={issue.createdAt} now={now} /></span>
                 <span className="max-md:hidden">
-                  {style.opened} <IssueTime value={issue.createdAt} now={now} /> by <a className="hover:underline" href={siteLinks.profile(issue.author)}>{issue.author}</a> · {issue.replies} {issue.replies === 1 ? "reply" : "replies"} · {issue.votes} {issue.votes === 1 ? "upvote" : "upvotes"}
+                  {style.opened} <Time value={issue.createdAt} now={now} /> by <a className="hover:underline" href={siteLinks.profile(issue.author)}>{issue.author}</a> · {issue.replies} {plural(issue.replies, "reply", "replies")} · {issue.votes} {plural(issue.votes, "upvote")}
                 </span>
               </div>
             </div>
@@ -100,7 +88,7 @@ export function ProjectIssueDetail({ path, detail }: { path: string; detail: Iss
             <div className="flex items-center gap-2.5 border-b bg-muted px-4 py-3 max-md:hidden">
               <PersonAvatar person={author} />
               <a href={siteLinks.profile(issue.author)} className="font-bold hover:underline">{issue.author}</a>
-              <span className="text-caption text-muted-foreground">{style.posted} · <IssueTime value={issue.createdAt} now={now} /></span>
+              <span className="text-caption text-muted-foreground">{style.posted} · <Time value={issue.createdAt} now={now} /></span>
             </div>
             <IssueReport detail={detail} bodyLabel={style.body} />
           </Card>
@@ -279,7 +267,7 @@ function IssueDiscussion({ path, detail, now }: { path: string; detail: IssueDet
           <a href={siteLinks.profile(comment.author)} className="font-bold hover:underline">{comment.author}</a>
           {comment.isMaintainer && <Badge tone="accent" size="sm" className="font-normal">Maintainer</Badge>}
           {comment.id === answerId && <Badge tone="success" size="sm" className="font-normal">✓ Answer</Badge>}
-          <span className="text-caption text-muted-foreground"><IssueTime value={comment.createdAt} now={now} /></span>
+          <span className="text-caption text-muted-foreground"><Time value={comment.createdAt} now={now} /></span>
           <div className={cn("ml-auto", index !== comments.length - 1 && comment.id !== answerId && "opacity-0 group-focus-within/reply:opacity-100 group-hover/reply:opacity-100 max-md:opacity-100")}>
             <IssueCommentActions path={path} number={issue.number} commentId={comment.id} canMarkAnswer={canChangeState && detail.articleKind === "question"} answerId={answerId} />
           </div>
@@ -292,20 +280,20 @@ function IssueDiscussion({ path, detail, now }: { path: string; detail: IssueDet
   for (const proposal of detail.proposals) {
     if (proposal.linkedAt) activity.push({
       key: `proposal-${proposal.number}`, time: proposal.linkedAt,
-      node: <ActivityLine symbol="↗">Linked proposal <a className="hover:underline" href={projectHref(path, "/proposals/[number]", { number: proposal.number })}>“{proposal.title}”</a> · <IssueTime value={proposal.linkedAt} now={now} /></ActivityLine>,
+      node: <ActivityLine symbol="↗">Linked proposal <a className="hover:underline" href={projectHref(path, "/proposals/[number]", { number: proposal.number })}>“{proposal.title}”</a> · <Time value={proposal.linkedAt} now={now} /></ActivityLine>,
     });
   }
   // Labels the issue was created with are part of the report, not later activity.
   for (const label of detail.projectLabels) {
     if (label.linkedAt && Date.parse(label.linkedAt) !== Date.parse(issue.createdAt)) activity.push({
       key: `label-${label.name}`, time: label.linkedAt,
-      node: <div className={detail.articleKind === "feature" ? "max-md:hidden" : undefined}><ActivityLine symbol="#">Added the {label.name} label · <IssueTime value={label.linkedAt} now={now} /></ActivityLine></div>,
+      node: <div className={detail.articleKind === "feature" ? "max-md:hidden" : undefined}><ActivityLine symbol="#">Added the {label.name} label · <Time value={label.linkedAt} now={now} /></ActivityLine></div>,
     });
   }
   if (issue.votes > 0) {
     activity.push({
       key: "votes", time: issue.createdAt,
-      node: <ActivityLine symbol="▲">{issue.votes} {issue.votes === 1 ? "person upvoted" : "people upvoted"} {detail.articleKind === "question" ? "this question" : "this issue"}</ActivityLine>,
+      node: <ActivityLine symbol="▲">{issue.votes} {plural(issue.votes, "person", "people")} upvoted {detail.articleKind === "question" ? "this question" : "this issue"}</ActivityLine>,
     });
   }
   const middle = rows.slice(1, -1);
@@ -315,8 +303,8 @@ function IssueDiscussion({ path, detail, now }: { path: string; detail: IssueDet
       key: "middle-replies", time: middle[0].time,
       node: <details className="group/replies flex flex-col">
         <summary className="list-none cursor-pointer rounded-lg bg-muted px-3 py-2 text-center text-caption font-bold text-foreground hover:bg-secondary-hover max-md:rounded-none max-md:bg-transparent max-md:px-0 max-md:text-left">
-          <span className="group-open/replies:hidden">Show {middle.length} more {middle.length === 1 ? "reply" : "replies"}</span>
-          <span className="hidden group-open/replies:inline">Hide {middle.length} {middle.length === 1 ? "reply" : "replies"}</span>
+          <span className="group-open/replies:hidden">Show {middle.length} more {plural(middle.length, "reply", "replies")}</span>
+          <span className="hidden group-open/replies:inline">Hide {middle.length} {plural(middle.length, "reply", "replies")}</span>
         </summary>
         <div className="mt-3.5 flex flex-col gap-3.5">{middle.map(({ key, node }) => <Fragment key={key}>{node}</Fragment>)}</div>
       </details>,
@@ -334,12 +322,10 @@ function ActivityLine({ symbol, children }: { symbol: string; children: ReactNod
   );
 }
 
-const resolveLocal = (url: string) => url.startsWith("/") && !/^[/][\\/]/.test(url) ? url : null;
-
 function IssueMarkdown({ text }: { text: string }) {
   return (
     <div className="text-label [&_[data-slot=typography-list]]:text-label [&_[data-slot=typography-p]]:text-label [&_[data-slot=typography-p]:not(:first-child)]:mt-2">
-      <Markdown text={text} resolveLink={resolveLocal} resolveImage={resolveLocal} />
+      <Markdown text={text} resolveLink={localPath} resolveImage={localPath} />
     </div>
   );
 }

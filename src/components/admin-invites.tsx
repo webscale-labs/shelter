@@ -2,6 +2,7 @@
 
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import { createInvite, revokeInvite, type ContributorAdmin, type ServerInviteSummary } from "$/auth";
+import { HiddenFields } from "@/components/hidden-fields";
 import { FieldIssues } from "@/components/field-issues";
 import { siteLinks } from "@/components/shell/links";
 import { Time } from "@/components/time";
@@ -12,6 +13,7 @@ import { Card } from "@/components/ui/card";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuLinkItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { initial } from "@/lib/format";
 
 const muted = "text-caption text-muted-foreground";
 const headings = `${muted} hidden items-center gap-4 pb-2 uppercase md:grid`;
@@ -51,7 +53,7 @@ export function AdminInvites({ pendingInvites, people }: ContributorAdmin) {
                   <div className="flex min-w-0 items-center gap-2.5">
                     <Avatar aria-hidden>
                       {avatarUrl && <AvatarImage src={avatarUrl} alt="" />}
-                      <AvatarFallback className="font-display font-normal">{name[Symbol.iterator]().next().value}</AvatarFallback>
+                      <AvatarFallback className="font-display font-normal">{initial(name)}</AvatarFallback>
                     </Avatar>
                     <div className="min-w-0">
                       <a href={profile} className="focus-ring wrap-anywhere rounded-sm text-label font-bold hover:underline">{name}</a>
@@ -114,7 +116,6 @@ function InviteContributor() {
 function PendingInvite({ invite }: { invite: ServerInviteSummary }) {
   const { id, githubLogin, invitedBy, createdAt } = invite;
   const form = useForm(revokeInvite, { key: id, initial: { inviteId: id } });
-  const idField = useField(form.fields.inviteId);
   const inviter = invitedBy ? (
     <a href={siteLinks.profile(invitedBy)} className="focus-ring wrap-anywhere rounded-sm hover:underline">@{invitedBy}</a>
   ) : "Unknown";
@@ -132,7 +133,7 @@ function PendingInvite({ invite }: { invite: ServerInviteSummary }) {
       </div>
       <form {...form.props} className="mt-1 md:mt-0">
         {form.hidden}
-        <input {...idField.input({ type: "hidden" })} />
+        <HiddenFields fields={[form.fields.inviteId]} />
         <Button type="submit" variant="secondary" className="w-full text-destructive" aria-label={`Revoke invite for @${githubLogin}`} disabled={form.pending}>
           Revoke
         </Button>

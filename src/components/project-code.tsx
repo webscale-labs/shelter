@@ -16,12 +16,12 @@ import {
 } from "$/reads";
 import { type Failed, Problem, errorMessage, settle } from "@/components/problem";
 import { CodeFileTree, type TreeDir } from "@/components/code-file-tree";
-import { FileIcon, entryIcons } from "@/components/file-icon";
+import { FileIcon, treeItem } from "@/components/file-icon";
 import type { FileIconName } from "@/components/file-icons.generated";
 import { CommitLine } from "@/components/commit-line";
 import { Entries, FileContent } from "@/components/project-files";
 import { Time } from "@/components/time";
-import { RevsetField, type RevsetRefs } from "@/components/revset-field";
+import { RevsetField } from "@/components/revset-field";
 import { Badge } from "@/components/ui/badge";
 import {
   Breadcrumb,
@@ -43,13 +43,14 @@ import {
   codeHref,
   commitRev,
   compareHref,
-  projectHref,
-  rangeSides,
-  revsetRefs,
-  withSearch,
   pageOffset,
+  parentDirs,
+  projectHref,
+  withSearch,
+  type SearchParams,
 } from "@/lib/project-route";
 import { commitAuthor, firstLine } from "@/lib/format";
+import { rangeSides, revsetRefs, type RevsetRefs } from "@/lib/revset";
 import { cn } from "@/lib/utils";
 
 /** Changes of a page of the rail and of the History tab. */
@@ -70,7 +71,7 @@ type Tab = "symbols" | "history";
  */
 type RailState = { revset: string; offset: number; tab: Tab };
 
-function railState(searchParams: { get(name: string): string | null }): RailState {
+function railState(searchParams: SearchParams): RailState {
   const revset = searchParams.get("revset")?.trim() ?? "";
   return {
     revset: revset === DEFAULT_LINE ? "" : revset,
@@ -79,12 +80,10 @@ function railState(searchParams: { get(name: string): string | null }): RailStat
   };
 }
 
-/** The revset of the line the rail lists. */
 function lineOf(state: RailState): string {
   return state.revset || DEFAULT_LINE;
 }
 
-/** The query of `state`, without its defaults. */
 function railSearch(state: RailState): URLSearchParams {
   const search = new URLSearchParams();
   if (state.revset) search.set("revset", state.revset);
@@ -149,7 +148,7 @@ export async function ProjectCode({
   path: string;
   rev: string | null;
   file: string;
-  searchParams: { get(name: string): string | null };
+  searchParams: SearchParams;
 }) {
   const state = railState(searchParams);
   // The page itself, without the rail's page; `offset` and `tab` belong to the rail.
@@ -171,7 +170,6 @@ export async function ProjectCode({
         breadcrumb={<CodeBreadcrumb path={path} rev={rev ?? DEFAULT_REV} file={file} search={pathSearch} />}
         aside={<ChangesRail path={path} here={here} file={file} state={state} rail={rail} selected={selected} />}
       >
-        {/* The message, not the error: a server component's props are serialized in development. */}
         <Problem message={errorMessage(error)} />
       </CodeLayout>
     );
@@ -284,8 +282,7 @@ type InitialTree = { dirs: Record<string, TreeDir>; icons: Partial<Record<FileIc
  * the icon table stays on the server unless the reader opens another directory.
  */
 async function loadTree(path: string, view: PathView): Promise<InitialTree> {
-  const parts = view.path.split("/").filter(Boolean);
-  const dirs = parts.map((_, index) => parts.slice(0, index).join("/"));
+  const dirs = parentDirs(view.path);
   const rev = commitRev(view.commit.commitId);
   const reads = await Promise.all(dirs.map((dir) => settle(browseFiles(path, rev, dir))));
   const names = new Set<FileIconName>();
@@ -296,12 +293,11 @@ async function loadTree(path: string, view: PathView): Promise<InitialTree> {
       tree[dir] = read;
       return;
     }
-    const items = (read.entries ?? []).map((entry) => {
-      const icons = entryIcons(entry);
-      if (icons) names.add(icons.icon);
-      if (icons?.open) names.add(icons.open);
-      return { name: entry.name, kind: entry.kind, icon: icons?.icon ?? null, open: icons?.open ?? null };
-    });
+    const items = (read.entries ?? []).map(treeItem);
+    for (const item of items) {
+      if (item.icon) names.add(item.icon);
+      if (item.open) names.add(item.open);
+    }
     tree[dir] = { items, truncated: read.entriesTruncated };
   });
   return { dirs: tree, icons: Object.fromEntries([...names].map((name) => [name, <FileIcon key={name} icon={name} />])) };
@@ -387,7 +383,6 @@ function CodeBreadcrumb({
   );
 }
 
-/** The Changes rail beside a directory: the history of its line. */
 function ChangesRail({
   path,
   here,
@@ -720,19 +715,6 @@ const SYMBOL_GROUPS: { label: string; kinds: SymbolKind[] }[] = [
   { label: "Constants", kinds: ["const"] },
 ];
 
-const KIND_LABELS: Record<SymbolKind, string> = {
-  module: "mod",
-  struct: "struct",
-  class: "class",
-  enum: "enum",
-  trait: "trait",
-  interface: "interface",
-  type: "type",
-  impl: "impl",
-  fn: "fn",
-  const: "const",
-};
-
 const NO_OUTLINE: Record<NoOutline, string> = {
   language: "Symbols are listed for Rust, TypeScript, JavaScript, Python, and Go files.",
   binary: "This file is binary, so it has no symbols.",
@@ -741,7 +723,6 @@ const NO_OUTLINE: Record<NoOutline, string> = {
   not_file: "Symbolic links and submodules have no symbols.",
 };
 
-/** The declarations of the file, each a link to its line in the code view. */
 function SymbolList({ outline }: { outline: FileSymbols | Failed }) {
   const note = (text: string) => <p className="px-3 text-caption text-muted-foreground">{text}</p>;
   if ("failed" in outline) return note(`Symbols are unavailable: ${outline.failed}`);
@@ -762,7 +743,7 @@ function SymbolList({ outline }: { outline: FileSymbols | Failed }) {
                     href={`#L${symbol.line}`}
                     className="flex min-w-0 items-baseline gap-2 px-3 py-0.5 font-mono text-caption text-foreground hover:bg-secondary/50"
                   >
-                    <span className="shrink-0 text-muted-foreground">{KIND_LABELS[symbol.kind]}</span>
+                    <span className="shrink-0 text-muted-foreground">{symbol.kind === "module" ? "mod" : symbol.kind}</span>
                     <span className="min-w-0 flex-1 truncate">{symbol.name}</span>
                     <span className="shrink-0 text-muted-foreground tabular-nums">{symbol.line}</span>
                   </a>

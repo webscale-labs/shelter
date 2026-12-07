@@ -5,6 +5,7 @@ import { refresh, TreatServerError } from "@treatjs/client";
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import { addSigningKey, removeSigningKey, type SigningKeySummary } from "$/signing_keys";
 import { type ApiTokenSummary, type CreatedApiToken, createApiToken, revokeApiToken } from "$/tokens";
+import { HiddenFields } from "@/components/hidden-fields";
 import { EmptyNote } from "@/components/empty-state";
 import { FieldIssues } from "@/components/field-issues";
 import { GitHubSignInForm } from "@/components/github-sign-in-form";
@@ -290,12 +291,11 @@ export function SigningKeysSection({
 
 function RemoveSigningKeyButton({ id, title }: { readonly id: string; readonly title: string }) {
   const form = useForm(removeSigningKey, { initial: { id } });
-  const idField = useField(form.fields.id);
 
   return (
     <form {...form.props} className="flex flex-col items-end gap-1">
       {form.hidden}
-      <input {...idField.input({ type: "hidden" })} />
+      <HiddenFields fields={[form.fields.id]} />
       <Button type="submit" variant="secondary" size="sm" disabled={form.pending} aria-label={`Remove ${title}`}>
         Remove
       </Button>

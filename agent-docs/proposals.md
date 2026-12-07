@@ -86,7 +86,7 @@ The stack base is the target bookmark (`--to`, else the project's default bookma
 
 ## 3. SeaORM Database Schema
 
-Follows all conventions in [database-schemas.md](database-schemas.md): `#[sea_orm::model]` under `src/server/entities/`, Jetify TypeID newtypes in `src/server/typeid.rs` + `src/lib/typeid.ts`, and `DeriveActiveEnum` (`String`) in `src/server/enums.rs`.
+Follows all conventions in [database-schemas.md](database-schemas.md): `#[sea_orm::model]` under `src/server/entities/`, Jetify TypeID newtypes in `src/server/typeid.rs`, and `DeriveActiveEnum` (`String`) in `src/server/enums.rs`.
 
 ### New TypeID prefixes
 - `proposal_merge_group` (`ProposalMergeGroupId`)

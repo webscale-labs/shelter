@@ -1,7 +1,8 @@
 "use client";
 
-import { FormErrors, useField, useForm } from "@treatjs/react";
+import { FormErrors, useForm } from "@treatjs/react";
 import { signOutBrowserSession, type BrowserSessionSummary } from "$/browser_sessions";
+import { HiddenFields } from "@/components/hidden-fields";
 import { EmptyNote } from "@/components/empty-state";
 import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
@@ -26,7 +27,6 @@ export function BrowserSessionsSection({ sessions }: { readonly sessions: Browse
 
 function BrowserSessionRow({ session }: { readonly session: BrowserSessionSummary }) {
   const form = useForm(signOutBrowserSession, { key: session.key, initial: { sessionKey: session.key } });
-  const sessionKey = useField(form.fields.sessionKey);
   const name = browserName(session.userAgent);
   const keyPrefix = session.key.slice(0, 12);
   return (
@@ -40,7 +40,7 @@ function BrowserSessionRow({ session }: { readonly session: BrowserSessionSummar
         }}
       >
         {form.hidden}
-        <input {...sessionKey.input({ type: "hidden" })} />
+        <HiddenFields fields={[form.fields.sessionKey]} />
         <div className="flex items-center gap-3">
           <div className="flex min-w-0 flex-1 flex-col gap-1 lg:flex-row lg:items-center lg:justify-between lg:gap-3">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-label">

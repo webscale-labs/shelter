@@ -10,8 +10,8 @@ use crate::server::api;
 use crate::server::auth::ProtocolCaller;
 use crate::server::error::ApiResult;
 
-/// `PATCH /api/shelter/v1/projects/{path}`: edits the description or default bookmark of a project, or
-/// moves it to another path. Needs a caller who maintains the project.
+/// Edits the description or default bookmark of a project, or moves it to another path. Needs a
+/// caller who maintains the project.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
     caller: Extract<ProtocolCaller>,

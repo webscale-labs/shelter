@@ -3,16 +3,11 @@
 import Folder01Icon from "@hugeicons/core-free-icons/Folder01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import type { ProjectSummary } from "$/projects";
+import { EmptyState } from "@/components/empty-state";
+import { siteLinks } from "@/components/shell/links";
+import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Empty,
-  EmptyContent,
-  EmptyDescription,
-  EmptyHeader,
-  EmptyMedia,
-  EmptyTitle,
-} from "@/components/ui/empty";
 import {
   Item,
   ItemActions,
@@ -24,42 +19,31 @@ import {
 import { Snippet } from "@/components/ui/snippet";
 import { projectHref } from "@/lib/project-route";
 
-/**
- * The hosted projects listed from the server's SeaORM `projects` table, or those that match
- * `query` when the search bar filters them.
- */
+/** The projects, or a message when none match `query`. */
 export function ProjectList({ projects, query }: { projects: ProjectSummary[]; query: string }) {
   if (projects.length === 0 && query) {
     return (
-      <Empty className="border border-dashed border-border bg-card">
-        <EmptyHeader>
-          <EmptyTitle>No matching projects</EmptyTitle>
-          <EmptyDescription>No project has “{query}” in its name or description.</EmptyDescription>
-        </EmptyHeader>
-        <EmptyContent>
-          <Button size="sm" variant="secondary" render={<a href="/" />}>Clear search</Button>
-        </EmptyContent>
-      </Empty>
+      <EmptyState
+        title="No matching projects"
+        action={<Button size="sm" variant="secondary" render={<a href={siteLinks.home} />}>Clear search</Button>}
+      >
+        No project has “{query}” in its name or description.
+      </EmptyState>
     );
   }
   if (projects.length === 0) {
     return (
-      <Empty className="border border-dashed border-border bg-card">
-        <EmptyHeader>
-          <EmptyMedia variant="icon">
-            <HugeiconsIcon icon={Folder01Icon} strokeWidth={1.8} />
-          </EmptyMedia>
-          <EmptyTitle>No projects yet</EmptyTitle>
-          <EmptyDescription>
-            Publish a Jujutsu repository from a local workspace using the Shelter CLI.
-          </EmptyDescription>
-        </EmptyHeader>
-        <EmptyContent>
+      <EmptyState
+        title="No projects yet"
+        icon={<HugeiconsIcon icon={Folder01Icon} strokeWidth={1.8} />}
+        action={
           <Snippet prompt className="w-full">
             {"shl project create <owner>/<name>"}
           </Snippet>
-        </EmptyContent>
-      </Empty>
+        }
+      >
+        Publish a Jujutsu repository from a local workspace using the Shelter CLI.
+      </EmptyState>
     );
   }
 
@@ -76,13 +60,7 @@ export function ProjectList({ projects, query }: { projects: ProjectSummary[]; q
               <span className="font-mono">{project.defaultBookmark}</span>
             </Badge>
             <span className="font-mono text-caption text-muted-foreground">op #{project.opSeq}</span>
-            <time
-              dateTime={project.updatedAt}
-              className="text-caption text-muted-foreground"
-              suppressHydrationWarning
-            >
-              {new Date(project.updatedAt).toLocaleString()}
-            </time>
+            <Time value={project.updatedAt} format="dateTime" className="text-caption text-muted-foreground" />
           </ItemActions>
         </Item>
       ))}

@@ -1,9 +1,16 @@
-import { ProjectSettings } from "@/components/project-settings";
+import { dangerSettings, generalSettings, issueTypeSettings } from "$/settings";
+import { ProjectSettings, SettingsPanel } from "@/components/project-settings";
 import { projectPath } from "@/lib/project-route";
 
 import type { PageProps } from "./$types";
 
-/** The settings of a project, every section on one page. */
-export default function SettingsPage({ request, response }: PageProps) {
-  return ProjectSettings({ path: projectPath(request.params), notFound: () => response.notFound() });
+export default async function SettingsPage({ request, response }: PageProps) {
+  const path = projectPath(request.params);
+  const [general, issueTypes, danger] = await Promise.all([generalSettings(path), issueTypeSettings(path), dangerSettings(path)]);
+  if (!general || !issueTypes || !danger) return response.notFound();
+  return (
+    <ProjectSettings path={path}>
+      <SettingsPanel path={path} general={general} issueTypes={issueTypes} danger={danger} />
+    </ProjectSettings>
+  );
 }

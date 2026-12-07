@@ -11,9 +11,8 @@ use crate::server::api::QueryPairs;
 use crate::server::auth::ApiCaller;
 use crate::server::rest;
 
-/// `POST /api/v1/projects/{owner}/{name}/{resource}`: the REST API's project writes with a JSON
-/// body (and query parameters such as a merge's `dry_run`), for a browser session or a bearer
-/// token.
+/// The REST API's project writes with a JSON body (and query parameters such as a merge's
+/// `dry_run`), for a browser session or a bearer token.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
     caller: Extract<ApiCaller>,

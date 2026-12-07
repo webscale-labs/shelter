@@ -30,3 +30,8 @@ export function firstLine(commit: { readonly description: string }): string {
 export function commitAuthor(commit: { readonly author: { readonly name: string; readonly email: string } }): string {
   return commit.author.name || commit.author.email;
 }
+
+/** The first character of `name` for an avatar's fallback: a whole code point, never half a surrogate pair. */
+export function initial(name: string): string {
+  return Array.from(name)[0] ?? "";
+}

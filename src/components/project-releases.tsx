@@ -1,9 +1,11 @@
 import Download01Icon from "@hugeicons/core-free-icons/Download01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { resolveRevision } from "$/reads";
-import { type ReleaseList, type ReleaseView, projectRelease, projectReleases } from "$/releases";
+import { type ReleaseView, projectRelease, projectReleases } from "$/releases";
+import { EmptyState } from "@/components/empty-state";
 import { Markdown } from "@/components/markdown";
-import { Problem, errorMessage } from "@/components/problem";
+import { Problem, settle } from "@/components/problem";
+import { ACCENT_LINK, BackLink } from "@/components/text-links";
 import { Time } from "@/components/time";
 import { ReleaseForm, type RevisionPreview } from "@/components/release-form";
 import { NixInstall } from "@/components/release-install";
@@ -12,13 +14,22 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ChangeId } from "@/components/ui/change-id";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { SearchArea } from "@/components/shell/command-palette";
-import { formatSize } from "@/lib/format";
-import { changeHref, compareHref, projectCacheHref, projectHref, releaseDownloadHref, releaseHref } from "@/lib/project-route";
+import { firstLine, formatSize, plural, shortId } from "@/lib/format";
+import {
+  changeHref,
+  compareHref,
+  projectCacheHref,
+  projectHref,
+  releaseDownloadHref,
+  releaseHref,
+  withSearch,
+} from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
-const LINK = "font-bold text-accent hover:text-accent-hover";
+function draftHref(path: string, tag: string): string {
+  return withSearch(projectHref(path, "/releases/new"), new URLSearchParams({ draft: tag }));
+}
 
 /** Release notes link out only to absolute URLs, and show no images of the repository. */
 const noRelative = () => null;
@@ -28,12 +39,8 @@ const noRelative = () => null;
  * drafts. `query` (`?q=`) keeps the releases whose tag, title, or notes contain it.
  */
 export async function ProjectReleases({ path, query }: { path: string; query: string }) {
-  let list: ReleaseList;
-  try {
-    list = await projectReleases(path);
-  } catch (error) {
-    return <Problem message={errorMessage(error)} />;
-  }
+  const list = await settle(projectReleases(path));
+  if ("failed" in list) return <Problem message={list.failed} />;
   const needle = query.trim().toLowerCase();
   const matches = needle
     ? list.releases.filter((release) =>
@@ -43,7 +50,6 @@ export async function ProjectReleases({ path, query }: { path: string; query: st
   const latest = list.releases[0];
   const [first, ...older] = matches;
   const newRelease = projectHref(path, "/releases/new");
-  // A phone puts the heading above the search and the New release button at the bottom.
   return (
     <section aria-label="Releases" className="flex min-w-0 flex-col gap-5">
       <header className="flex min-w-0 items-start gap-3">
@@ -54,7 +60,7 @@ export async function ProjectReleases({ path, query }: { path: string; query: st
           </p>
           {latest?.publishedAt && (
             <p className="text-caption text-muted-foreground">
-              {list.total === 1 ? "1 release" : `${list.total} releases`} ·{" "}
+              {list.total} {plural(list.total, "release")} ·{" "}
               <Time value={latest.publishedAt} format="narrow" prefix="latest" />
             </p>
           )}
@@ -71,26 +77,22 @@ export async function ProjectReleases({ path, query }: { path: string; query: st
       />
       {list.drafts.length > 0 && <Drafts path={path} drafts={list.drafts} />}
       {list.releases.length === 0 ? (
-        <Empty className="border border-dashed border-border bg-card">
-          <EmptyHeader>
-            <EmptyTitle>No releases yet</EmptyTitle>
-            <EmptyDescription>
-              {list.canMaintain
-                ? "Publish a release to tag a change on trunk and offer its source archive for download."
-                : "Releases appear here once a maintainer publishes one."}
-            </EmptyDescription>
-          </EmptyHeader>
-        </Empty>
+        <EmptyState title="No releases yet">
+          {list.canMaintain
+            ? "Publish a release to tag a change on trunk and offer its source archive for download."
+            : "Releases appear here once a maintainer publishes one."}
+        </EmptyState>
       ) : first === undefined ? (
-        <Empty className="border border-dashed border-border bg-card">
-          <EmptyHeader>
-            <EmptyTitle>No matching releases</EmptyTitle>
-            <EmptyDescription>No release has “{query.trim()}” in its tag, title, or notes.</EmptyDescription>
-          </EmptyHeader>
-          <Button size="sm" variant="secondary" render={<a href={projectHref(path, "/releases")} />}>
-            Clear search
-          </Button>
-        </Empty>
+        <EmptyState
+          title="No matching releases"
+          action={
+            <Button size="sm" variant="secondary" render={<a href={projectHref(path, "/releases")} />}>
+              Clear search
+            </Button>
+          }
+        >
+          No release has “{query.trim()}” in its tag, title, or notes.
+        </EmptyState>
       ) : (
         <div className="flex min-w-0 flex-col gap-3.5">
           <ReleaseCard path={path} release={first} latest={first.id === latest?.id} />
@@ -134,10 +136,10 @@ export function ReleaseCard({ path, release, latest }: { path: string; release: 
         {commit && (
           <>
             <span aria-hidden>→</span>
-            <span className="font-mono">{commit.changeId.slice(0, 8)}</span>
+            <span className="font-mono">{shortId(commit.changeId)}</span>
             <span aria-hidden>·</span>
             <a href={changeHref(path, commit.commitId)} className="font-mono hover:text-foreground hover:underline">
-              {commit.commitId.slice(0, 7)}
+              {shortId(commit.commitId)}
             </a>
           </>
         )}
@@ -160,7 +162,7 @@ export function ReleaseCard({ path, release, latest }: { path: string; release: 
           {release.previous.changes !== null && (
             <span className="text-muted-foreground">
               · {release.previous.changes}
-              {release.previous.more ? "+" : ""} {release.previous.changes === 1 ? "change" : "changes"} since{" "}
+              {release.previous.more ? "+" : ""} {plural(release.previous.changes, "change")} since{" "}
               {release.previous.tag}
             </span>
           )}
@@ -171,7 +173,7 @@ export function ReleaseCard({ path, release, latest }: { path: string; release: 
               fromId: release.previous.commitId,
               toId: commit.commitId,
             })}
-            className={LINK}
+            className={ACCENT_LINK}
           >
             Compare with {release.previous.tag} →
           </a>
@@ -289,7 +291,6 @@ function Downloads({ path, release }: { path: string; release: ReleaseView }) {
   );
 }
 
-/** The releases before the first shown, each folded into a row that opens to its card. */
 function OlderReleases({ path, releases }: { path: string; releases: ReleaseView[] }) {
   return (
     <Card className="gap-0 overflow-hidden p-0">
@@ -333,7 +334,6 @@ function OlderReleases({ path, releases }: { path: string; releases: ReleaseView
   );
 }
 
-/** A maintainer's drafts, each opening in the release form. */
 function Drafts({ path, drafts }: { path: string; drafts: ReleaseView[] }) {
   return (
     <Card className="gap-0 overflow-hidden p-0">
@@ -342,7 +342,7 @@ function Drafts({ path, drafts }: { path: string; drafts: ReleaseView[] }) {
         {drafts.map((draft) => (
           <li key={draft.id}>
             <a
-              href={`${projectHref(path, "/releases/new")}?${new URLSearchParams({ draft: draft.tag })}`}
+              href={draftHref(path, draft.tag)}
               className="flex min-w-0 items-center gap-3 px-3.5 py-2.5 hover:bg-secondary/50 focus-ring"
             >
               <Badge size="sm">Draft</Badge>
@@ -359,40 +359,25 @@ function Drafts({ path, drafts }: { path: string; drafts: ReleaseView[] }) {
   );
 }
 
-/** One release on its own page: `/{owner}/{project}/releases/{tag}`. */
 export async function ProjectRelease({ path, tag }: { path: string; tag: string }) {
-  let release: ReleaseView | null;
-  try {
-    release = await projectRelease(path, tag);
-  } catch (error) {
-    return <Problem message={errorMessage(error)} />;
-  }
+  const release = await settle(projectRelease(path, tag));
+  if (release !== null && "failed" in release) return <Problem message={release.failed} />;
   return (
     <section aria-label={`Release ${tag}`} className="flex min-w-0 flex-col gap-2.5">
-      <a href={projectHref(path, "/releases")} className="w-fit text-caption font-bold text-muted-foreground hover:text-foreground">
-        ← Releases
-      </a>
+      <BackLink href={projectHref(path, "/releases")}>← Releases</BackLink>
       {release === null ? (
-        <Empty className="border border-dashed border-border bg-card">
-          <EmptyHeader>
-            <EmptyTitle>No release {tag}</EmptyTitle>
-            <EmptyDescription>This project has no published release with that tag.</EmptyDescription>
-          </EmptyHeader>
-        </Empty>
+        <EmptyState title={`No release ${tag}`}>This project has no published release with that tag.</EmptyState>
       ) : release.state === "draft" ? (
-        <Empty className="border border-dashed border-border bg-card">
-          <EmptyHeader>
-            <EmptyTitle>{release.tag} is a draft</EmptyTitle>
-            <EmptyDescription>It has no tag or downloads until it is published.</EmptyDescription>
-          </EmptyHeader>
-          <Button
-            size="sm"
-            variant="secondary"
-            render={<a href={`${projectHref(path, "/releases/new")}?${new URLSearchParams({ draft: release.tag })}`} />}
-          >
-            Edit the draft
-          </Button>
-        </Empty>
+        <EmptyState
+          title={`${release.tag} is a draft`}
+          action={
+            <Button size="sm" variant="secondary" render={<a href={draftHref(path, release.tag)} />}>
+              Edit the draft
+            </Button>
+          }
+        >
+          It has no tag or downloads until it is published.
+        </EmptyState>
       ) : (
         <ReleaseCard path={path} release={release} latest={false} />
       )}
@@ -408,7 +393,7 @@ async function preview(path: string, revision: string): Promise<RevisionPreview 
       revision,
       changeId: commit.changeId,
       changePrefixLen: commit.changePrefixLen,
-      description: commit.description.split("\n")[0] ?? "",
+      description: firstLine(commit),
       conflicted: commit.conflicted,
     };
   } catch {
@@ -418,32 +403,17 @@ async function preview(path: string, revision: string): Promise<RevisionPreview 
 
 /** The New release page, or the form of the draft `draftTag`. Only maintainers write releases. */
 export async function NewRelease({ path, draftTag }: { path: string; draftTag: string | null }) {
-  let list: ReleaseList;
-  try {
-    list = await projectReleases(path);
-  } catch (error) {
-    return <Problem message={errorMessage(error)} />;
-  }
+  const list = await settle(projectReleases(path));
+  if ("failed" in list) return <Problem message={list.failed} />;
   const draft = draftTag === null ? null : (list.drafts.find((item) => item.tag === draftTag) ?? null);
-  const back = (
-    <a href={projectHref(path, "/releases")} className="w-fit text-caption font-bold text-muted-foreground hover:text-foreground">
-      ← Releases
-    </a>
-  );
+  const back = <BackLink href={projectHref(path, "/releases")}>← Releases</BackLink>;
   if (!list.canMaintain || (draftTag !== null && draft === null)) {
     return (
       <section aria-label="New release" className="flex min-w-0 flex-col gap-2.5">
         {back}
-        <Empty className="border border-dashed border-border bg-card">
-          <EmptyHeader>
-            <EmptyTitle>{list.canMaintain ? `No draft ${draftTag}` : "Only maintainers publish releases"}</EmptyTitle>
-            <EmptyDescription>
-              {list.canMaintain
-                ? "The draft was published or deleted."
-                : "Ask a maintainer of this project to publish a release."}
-            </EmptyDescription>
-          </EmptyHeader>
-        </Empty>
+        <EmptyState title={list.canMaintain ? `No draft ${draftTag}` : "Only maintainers publish releases"}>
+          {list.canMaintain ? "The draft was published or deleted." : "Ask a maintainer of this project to publish a release."}
+        </EmptyState>
       </section>
     );
   }

@@ -1,7 +1,7 @@
 import type { FlakeLock, LockNode, NixAttr, NixInput, NixOutputs, NixValue } from "$/flake";
-import { type FlakeView, flakeInfo, resolveRevision } from "$/reads";
+import { flakeInfo, resolveRevision } from "$/reads";
 import { EmptyState } from "@/components/empty-state";
-import { errorMessage, Problem } from "@/components/problem";
+import { Problem, settle } from "@/components/problem";
 import { FlakeOutputs } from "@/components/project-flake-outputs";
 import { FlakeBinaryCache, UseFlake } from "@/components/project-flake-use";
 import { Time } from "@/components/time";
@@ -22,12 +22,8 @@ import { codeHref } from "@/lib/project-route";
  * static read.
  */
 export async function ProjectFlake({ path, rev }: { path: string; rev: string | null }) {
-  let view: FlakeView | null;
-  try {
-    view = await flakeInfo(path, rev);
-  } catch (error) {
-    return <Problem message={errorMessage(error)} />;
-  }
+  const view = await settle(flakeInfo(path, rev));
+  if (view !== null && "failed" in view) return <Problem message={view.failed} />;
   if (view === null) {
     // A trunk push that removes flake.nix still has an output diff.
     const commit = await resolveRevision(path, rev || "trunk()").catch(() => null);
@@ -138,7 +134,6 @@ function trunkLabel(rev: string): string {
   return rev === "trunk()" ? "trunk" : rev;
 }
 
-/** A heading above a section of the flake.nix details. */
 function SectionTitle({ children }: { children: React.ReactNode }) {
   return <h2 className="text-label font-bold text-foreground">{children}</h2>;
 }
@@ -231,7 +226,11 @@ function Value({ value }: { value: NixValue }) {
   if (value.boolean !== null) return <>{String(value.boolean)}</>;
   if (value.integer !== null) return <>{value.integer}</>;
   if (value.strings !== null) return <>[ {value.strings.map((item) => JSON.stringify(item)).join(" ")} ]</>;
-  const source = value.dynamic ?? "";
+  return <Dynamic source={value.dynamic ?? ""} />;
+}
+
+/** A value that only evaluation knows: a badge with its source. */
+function Dynamic({ source }: { source: string }) {
   return (
     <span className="inline-flex max-w-full items-center gap-2" title={source}>
       <Badge tone="warning" size="sm">
@@ -242,7 +241,6 @@ function Value({ value }: { value: NixValue }) {
   );
 }
 
-/** Attributes with dotted names and their values. */
 function Attrs({ title, attrs }: { title: string; attrs: NixAttr[] }) {
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
@@ -267,7 +265,7 @@ function Attrs({ title, attrs }: { title: string; attrs: NixAttr[] }) {
 function Outputs({ outputs }: { outputs: NixOutputs }) {
   let body: React.ReactNode;
   if (outputs.dynamic !== null) {
-    body = <Value value={{ string: null, boolean: null, integer: null, strings: null, dynamic: outputs.dynamic }} />;
+    body = <Dynamic source={outputs.dynamic} />;
   } else {
     const names = [...outputs.args, ...(outputs.ellipsis ? ["..."] : [])];
     const pattern = names.length > 0 || outputs.binding === null ? `{ ${names.join(", ")} }` : null;

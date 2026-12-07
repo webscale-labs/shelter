@@ -4,9 +4,10 @@ import * as React from "react"
 import MoreHorizontalIcon from "@hugeicons/core-free-icons/MoreHorizontalIcon"
 import { HugeiconsIcon } from "@hugeicons/react"
 import { useRender } from "@base-ui/react/use-render"
-import { AnimatePresence, motion, useReducedMotion } from "motion/react"
+import { AnimatePresence, motion } from "motion/react"
 
 import { naturalWidth, textStyleOf, useFontsVersion } from "@/lib/text-layout"
+import { usePrefersReducedMotion } from "@/lib/motion"
 import { cn, duration } from "@/lib/utils"
 
 function Breadcrumb({ ...props }: React.ComponentProps<"nav">) {
@@ -175,7 +176,7 @@ function BreadcrumbCollapsible({
 }) {
   const [uncontrolledExpanded, setUncontrolledExpanded] = React.useState(defaultExpanded)
   const expanded = expandedProp ?? uncontrolledExpanded
-  const reduceMotion = useReducedMotion() ?? false
+  const reduceMotion = usePrefersReducedMotion()
   const listRef = React.useRef<HTMLOListElement>(null)
   const focusOnExpand = React.useRef(false)
 

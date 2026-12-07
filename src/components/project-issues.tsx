@@ -1,30 +1,20 @@
 import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
-import { issueDetail, projectIssues, type IssueLabel, type IssueQuery, type IssueSummary, type IssueTemplate } from "$/issues";
-import { ProjectIssueDetail } from "@/components/project-issue-detail";
+import { projectIssues, type IssueLabel, type IssueQuery, type IssueSummary, type IssueTemplate } from "$/issues";
+import { EmptyState } from "@/components/empty-state";
+import { IssueStateNav } from "@/components/issue-lists";
+import { PageLinks } from "@/components/page-links";
 import { IssueFilters, IssueVote } from "@/components/project-issue-controls";
 import { SearchArea } from "@/components/shell/command-palette";
-import { SectionNav } from "@/components/shell/section-nav";
 import { SearchHighlight } from "@/components/search-highlight";
+import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
-import { projectHref, scopedNumber } from "@/lib/project-route";
+import { plural } from "@/lib/format";
+import { pageOffset, projectHref, type SearchParams } from "@/lib/project-route";
 
 const PAGE_SIZE = 25;
-
-/** One issue of the project at `path`, by its number `number` as the route gives it. */
-export async function ProjectIssue({ path, number, notFound }: {
-  path: string;
-  number: string;
-  notFound: () => React.ReactNode;
-}) {
-  const scoped = scopedNumber(number);
-  if (scoped === null) return notFound();
-  const detail = await issueDetail(path, scoped);
-  return detail ? <ProjectIssueDetail path={path} detail={detail} /> : notFound();
-}
 
 /**
  * The issues of the project at `path`. The new-issue routes also render a dialog over the list.
@@ -32,7 +22,7 @@ export async function ProjectIssue({ path, number, notFound }: {
  */
 export async function ProjectIssues({ path, searchParams, renderDialog }: {
   path: string;
-  searchParams: Pick<URLSearchParams, "get" | "getAll">;
+  searchParams: SearchParams;
   renderDialog?: (templates: IssueTemplate[], back: string) => React.ReactNode;
 }) {
   const selectedSort = searchParams.get("sort");
@@ -47,7 +37,7 @@ export async function ProjectIssues({ path, searchParams, renderDialog }: {
     labels: searchParams.getAll("label").filter(Boolean),
     author: searchParams.get("author") ?? "",
     sort,
-    offset: Math.min(2147483647, Math.max(0, Number.parseInt(searchParams.get("offset") ?? "0", 10) || 0)),
+    offset: pageOffset(searchParams),
   };
   const filtered = Boolean(query.search || query.labels.length || query.author);
   const base = projectHref(path, "/issues");
@@ -80,18 +70,11 @@ export async function ProjectIssues({ path, searchParams, renderDialog }: {
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <SectionNav
-          label="Issue state"
-          size="lg"
-          plainCounts
-          className="max-sm:w-full"
-          listClassName="max-sm:w-full"
-          linkClassName="max-sm:grow max-sm:basis-0"
+        <IssueStateNav
           active={query.state}
-          items={[
-            { id: "open", label: "Open", href: `${base}${params({ state: "open", offset: 0 })}`, count: page.open, countLabel: "open issues" },
-            { id: "closed", label: "Closed", href: `${base}${params({ state: "closed", offset: 0 })}`, count: page.closed, countLabel: "closed issues" },
-          ]}
+          open={page.open}
+          closed={page.closed}
+          href={(state) => `${base}${params({ state, offset: 0 })}`}
         />
         <IssueFilters key={base} base={base} query={query} labels={page.labels} authors={page.authors} />
       </div>
@@ -105,22 +88,20 @@ export async function ProjectIssues({ path, searchParams, renderDialog }: {
               </ul>
             </Card>
           ) : (
-            <Empty className="border border-dashed border-border bg-card">
-              <EmptyHeader>
-                <EmptyTitle>{filtered ? "No matching issues" : `No ${query.state} issues`}</EmptyTitle>
-                <EmptyDescription>{filtered ? "Try a different search or clear your filters." : "Choose an issue type above to start a conversation."}</EmptyDescription>
-              </EmptyHeader>
-              {filtered && (
+            <EmptyState
+              title={filtered ? "No matching issues" : `No ${query.state} issues`}
+              action={filtered && (
                 <Button size="sm" variant="secondary" render={<a href={`${base}${params({ search: "", labels: [], author: "", offset: 0 })}`} />}>Clear filters</Button>
               )}
-            </Empty>
+            >
+              {filtered ? "Try a different search or clear your filters." : "Choose an issue type above to start a conversation."}
+            </EmptyState>
           )}
-          {(query.offset > 0 || page.more) && (
-            <nav aria-label="Issue pages" className="flex gap-2">
-              {query.offset > 0 && <Button size="sm" variant="secondary" render={<a href={`${base}${params({ offset: Math.max(0, query.offset - PAGE_SIZE) })}`} />}>Previous</Button>}
-              {page.more && <Button size="sm" variant="secondary" render={<a href={`${base}${params({ offset: query.offset + PAGE_SIZE })}`} />}>Next</Button>}
-            </nav>
-          )}
+          <PageLinks
+            label="Issue pages"
+            previous={query.offset > 0 ? `${base}${params({ offset: Math.max(0, query.offset - PAGE_SIZE) })}` : null}
+            next={page.more ? `${base}${params({ offset: query.offset + PAGE_SIZE })}` : null}
+          />
         </div>
         <aside className="flex min-w-0 flex-col gap-3">
           <Card size="sm" className="gap-2 p-4">
@@ -181,10 +162,6 @@ function LabelBadge({ label }: { label: IssueLabel }) {
   );
 }
 
-function IssueDate({ value }: { value: string }) {
-  return <time dateTime={value}>{new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" }).format(new Date(value))}</time>;
-}
-
 function IssueRow({ path, item }: { path: string; item: IssueSummary }) {
   const href = projectHref(path, "/issues/[number]", { number: item.number });
   return (
@@ -205,12 +182,12 @@ function IssueRow({ path, item }: { path: string; item: IssueSummary }) {
           </p>
         )}
         <p className="text-caption text-muted-foreground">
-          <span className="font-mono">#{item.number}</span> · opened <IssueDate value={item.createdAt} /> by {item.author}
-          {item.linkedProposals > 0 && ` · linked to ${item.linkedProposals} ${item.linkedProposals === 1 ? "proposal" : "proposals"}`}
+          <span className="font-mono">#{item.number}</span> · opened <Time value={item.createdAt} format="date" /> by {item.author}
+          {item.linkedProposals > 0 && ` · linked to ${item.linkedProposals} ${plural(item.linkedProposals, "proposal")}`}
         </p>
       </div>
       <a href={`${href}#discussion`} className="relative z-10 max-sm:hidden shrink-0 text-caption text-muted-foreground hover:underline">
-        {item.replies === 0 ? "No replies" : `${item.replies} ${item.replies === 1 ? "reply" : "replies"}`}
+        {item.replies === 0 ? "No replies" : `${item.replies} ${plural(item.replies, "reply", "replies")}`}
       </a>
     </li>
   );

@@ -1,6 +1,7 @@
-import type { ProjectRefs } from "$/reads";
-import { href, type HrefValues, type Routes } from "$routes";
-import type { RevsetRefs } from "@/components/revset-field";
+import { href, type DeclaredSearchParams, type HrefValues, type Routes } from "$routes";
+
+/** A read-only URL query: a page request's search params, or a `URLSearchParams` built for a link. */
+export type SearchParams = DeclaredSearchParams<string>;
 
 /** The route of a project's overview. Each page of the project is a route below it. */
 const PROJECT_ROUTE = "/[owner]/[project]";
@@ -21,7 +22,6 @@ const SECTIONS = ["issues", "code", "changes", "proposals", "flake", "releases",
 
 export type ProjectSection = "overview" | (typeof SECTIONS)[number];
 
-/** The project path `owner/project` of the params of a project route. */
 export function projectPath(params: { readonly owner: string; readonly project: string }): string {
   return `${params.owner}/${params.project}`;
 }
@@ -58,7 +58,7 @@ export function projectHref(path: string, route = "", params: object = {}): stri
  * The URL of `file` (a `/`-separated path, `""` for the root) of the revision `rev` in the Code
  * section, with the query `search` (the Changes rail's `revset` and `offset`) when it has any.
  */
-export function codeHref(path: string, rev: string, file = "", search?: Query): string {
+export function codeHref(path: string, rev: string, file = "", search?: SearchParams): string {
   const parts = file.split("/").filter(Boolean);
   const url =
     parts.length > 0
@@ -67,16 +67,12 @@ export function codeHref(path: string, rev: string, file = "", search?: Query): 
   return withSearch(url, search);
 }
 
-/** The URL of the change of the commit `commitId`: the commit and its diff. */
 export function changeHref(path: string, commitId: string): string {
   return projectHref(path, "/changes/[...rev]", { rev: [commitRev(commitId)] });
 }
 
-/** A URL query: `URLSearchParams`, or the search params of a page's request. */
-type Query = { toString(): string };
-
 /** `url` with the query `search`, when it has any. */
-export function withSearch(url: string, search?: Query): string {
+export function withSearch(url: string, search?: SearchParams): string {
   const query = search?.toString();
   return query ? `${url}?${query}` : url;
 }
@@ -91,7 +87,7 @@ export function scopedNumber(value: string): number | null {
 }
 
 /** The `?offset=` of a paged list: a whole number from 0 to `MAX_I32`, 0 when absent or malformed. */
-export function pageOffset(searchParams: { get(name: string): string | null }): number {
+export function pageOffset(searchParams: Pick<SearchParams, "get">): number {
   return Math.min(MAX_I32, Math.max(0, Number.parseInt(searchParams.get("offset") ?? "0", 10) || 0));
 }
 
@@ -103,24 +99,20 @@ export function commitRev(commitId: string): string {
   return `commit_id(${commitId})`;
 }
 
-/** The URL of the bytes of `file` (a `/`-separated path) in the commit `commitId`. */
 export function rawHref(path: string, commitId: string, file: string): string {
   return href("/api/v1/projects/[...rest]", {
     rest: [...path.split("/"), "raw", commitRev(commitId), ...file.split("/")],
   });
 }
 
-/** The URL of the page of the release `tag`. */
 export function releaseHref(path: string, tag: string): string {
   return projectHref(path, "/releases/[...tag]", { tag: tag.split("/") });
 }
 
-/** The URL of the file `name` of the release `tag`. */
 export function releaseDownloadHref(path: string, tag: string, name: string): string {
   return href("/api/v1/projects/[...rest]", { rest: [...path.split("/"), "releases", tag, name] });
 }
 
-/** The URL of the project's Nix binary cache, a substituter in nix.conf. */
 export function projectCacheHref(path: string): string {
   return href("/api/v1/projects/[...rest]", { rest: [...path.split("/"), "nix-cache"] });
 }
@@ -149,56 +141,15 @@ export function compareHref(
   return withSearch(projectHref(path, "/compare"), search);
 }
 
-/**
- * Whether `text` is one jj symbol, such as `v0.4.1`, `main@origin`, or `feat/x`, that a range or
- * a suggestion may use as it is. A trailing `-` or `+` would be an operator, and `..` a range.
- */
-export function isBareSymbol(text: string): boolean {
-  return /^[\w@](?:[\w./@+-]*[\w@])?$/.test(text) && !text.includes("..");
+/** `url` when it is a path on this site (one leading `/`, not `//` or `/\`), else `null`. */
+export function localPath(url: string): string | null {
+  return url.startsWith("/") && url[1] !== "/" && url[1] !== "\\" ? url : null;
 }
 
-/**
- * Whether `text` can stand on a side of a `..` range without parentheses: a bare symbol, or a
- * call without arguments such as `trunk()`.
- */
-export function isRangeOperand(text: string): boolean {
-  return isBareSymbol(text) || /^[A-Za-z_]\w*\(\)$/.test(text);
-}
-
-/** What a revset field suggests of `refs`: the names of its bookmarks and tags, and the default bookmark. */
-export function revsetRefs(refs: ProjectRefs | null): RevsetRefs | null {
-  if (!refs) return null;
-  return {
-    bookmarks: refs.bookmarks.map((ref) => ref.name),
-    tags: refs.tags.map((ref) => ref.name),
-    trunk: refs.defaultBookmark,
-  };
-}
-
-/**
- * The sides of `revset` when it is one range `from..to` whose sides are each a range operand or
- * one parenthesized revset, such as `v0.4.1..trunk()` or `(trunk()-)..main`; else `null`. A
- * parenthesized side comes without its parentheses: `trunk()-`.
- */
-export function rangeSides(revset: string): { from: string; to: string } | null {
-  const parts = revset.split("..");
-  if (parts.length !== 2) return null;
-  const [from, to] = parts.map(rangeSide) as [string | null, string | null];
-  return from && to ? { from, to } : null;
-}
-
-/** A side of a range: a range operand as it is, or the revset inside parentheses whose first `(` closes at the end. */
-function rangeSide(text: string): string | null {
-  const side = text.trim();
-  if (isRangeOperand(side)) return side;
-  if (side.length < 3 || !side.startsWith("(") || !side.endsWith(")")) return null;
-  let depth = 0;
-  for (let i = 0; i < side.length; i++) {
-    if (side[i] === "(") depth++;
-    else if (side[i] === ")") depth--;
-    if (depth === 0 && i < side.length - 1) return null;
-  }
-  return depth === 0 ? side.slice(1, -1).trim() || null : null;
+/** The directories above `file` (a `/`-separated repository path), from the root (`""`). */
+export function parentDirs(file: string): string[] {
+  const parts = file.split("/").filter(Boolean);
+  return parts.map((_, index) => parts.slice(0, index).join("/"));
 }
 
 /**

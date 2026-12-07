@@ -2,7 +2,10 @@
 
 import { useEffect, useId, useRef } from "react";
 import { FormErrors, useField, useForm } from "@treatjs/react";
+import type { AssignedIssueQuery } from "$/assigned_issues";
 import { changeIssueState, commentOnIssue, voteOnIssue, type IssueLabel, type IssueQuery, type IssueSummary } from "$/issues";
+import { HiddenFields } from "@/components/hidden-fields";
+import { ISSUE_SORT_ITEMS } from "@/components/issue-lists";
 import { ListFilters, optionalFilterItems } from "@/components/list-filters";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -16,13 +19,19 @@ export function IssueFilters({ base, query, labels, authors }: { base: string; q
     { name: "author", label: "Filter by author", value: query.author, items: optionalFilterItems("Author", query.author, authors) },
     { name: "sort", label: "Sort issues", value: query.sort, items: [
       ...(query.search ? [{ value: "relevance", label: "Sort: Relevance" }] : []),
-      { value: "votes", label: "Sort: Most votes" },
-      { value: "newest", label: "Sort: Newest" },
-      { value: "oldest", label: "Sort: Oldest" },
+      ...ISSUE_SORT_ITEMS,
       { value: "replies", label: "Sort: Most replies" },
     ] },
   ];
   return <ListFilters base={base} fields={{ state: query.state === "closed" ? "closed" : "", q: query.search }} filters={filters} />;
+}
+
+export function AssignmentFilters({ base, query, projects }: { base: string; query: AssignedIssueQuery; projects: string[] }) {
+  const filters = [
+    { name: "project", label: "Filter by project", value: query.project, items: optionalFilterItems("Project", query.project, projects) },
+    { name: "sort", label: "Sort assigned issues", value: query.sort, items: ISSUE_SORT_ITEMS },
+  ];
+  return <ListFilters base={base} fields={{ state: query.state === "closed" ? "closed" : "" }} filters={filters} />;
 }
 
 export function IssueVote({
@@ -43,15 +52,10 @@ export function IssueVote({
     key: `${path}#${item.number}#${formKey ?? uid}#${item.voted ? "voted" : "plain"}`,
     initial: { path, number: item.number, voted: !item.voted },
   });
-  const pathField = useField(form.fields.path);
-  const number = useField(form.fields.number);
-  const voted = useField(form.fields.voted);
   return (
     <form {...form.props} className="shrink-0" aria-label={`Vote on issue ${item.number}`}>
       {form.hidden}
-      <input {...pathField.input({ type: "hidden" })} />
-      <input {...number.input({ type: "hidden" })} />
-      <input {...voted.checkbox()} hidden />
+      <HiddenFields fields={[form.fields.path, form.fields.number]} checks={[form.fields.voted]} />
       <span className={cn("contents", className)}>
         <Upvote type="button" pressed={item.voted} count={item.votes - Number(item.voted)} disabled={form.pending}
           size={size}
@@ -78,15 +82,10 @@ export function IssueStateButton({
     key: `${formKey ?? uid}#${closed ? "closed" : "open"}`,
     initial: { path, number, closed: !closed },
   });
-  const pathField = useField(form.fields.path);
-  const numberField = useField(form.fields.number);
-  const closedField = useField(form.fields.closed);
   return (
     <form {...form.props} className="shrink-0">
       {form.hidden}
-      <input {...pathField.input({ type: "hidden" })} />
-      <input {...numberField.input({ type: "hidden" })} />
-      <input {...closedField.checkbox()} hidden />
+      <HiddenFields fields={[form.fields.path, form.fields.number]} checks={[form.fields.closed]} />
       <Button type="submit" className="h-9 px-3.5" variant="secondary" disabled={form.pending}>{closed ? "Reopen" : "Close issue"}</Button>
       <FormErrors form={form} />
     </form>
@@ -102,13 +101,11 @@ export function IssueCommentForm({
   number,
   closed,
   canChangeState,
-  mobile = false,
 }: {
   path: string;
   number: number;
   closed: boolean;
   canChangeState: boolean;
-  mobile?: boolean;
 }) {
   const form = useForm(commentOnIssue, { initial: { path, number, body: "" } });
   const textarea = useRef<HTMLTextAreaElement>(null);
@@ -120,15 +117,13 @@ export function IssueCommentForm({
     window.addEventListener("hashchange", focus);
     return () => window.removeEventListener("hashchange", focus);
   }, []);
-  const pathField = useField(form.fields.path);
-  const numberField = useField(form.fields.number);
   const body = useField(form.fields.body);
   const reply = (
     <Button
       type="submit"
       form="reply"
       variant="primary"
-      className={cn("h-9 px-3.5 disabled:bg-primary/75 disabled:text-primary-foreground", mobile && "flex-1")}
+      className="h-9 px-3.5 disabled:bg-primary/75 disabled:text-primary-foreground"
       disabled={form.pending || !body.value.trim()}
     >
       Reply
@@ -138,8 +133,7 @@ export function IssueCommentForm({
     <div className="flex flex-col gap-2.5 rounded-md border border-border bg-card p-4">
       <form {...form.props} id="reply" className="flex scroll-mt-24 flex-col gap-2.5">
         {form.hidden}
-        <input {...pathField.input({ type: "hidden" })} />
-        <input {...numberField.input({ type: "hidden" })} />
+        <HiddenFields fields={[form.fields.path, form.fields.number]} />
         <Textarea
           {...body.textarea()}
           ref={textarea}

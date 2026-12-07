@@ -29,12 +29,11 @@ import {
   rawHref,
   releaseHref,
   resolveRepoPath,
+  withSearch,
 } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
-/** Root entries the Files card lists before "View all files". */
 const FILES_SHOWN = 6;
-/** Flake inputs the Flake card lists before "View flake.nix". */
 const INPUTS_SHOWN = 6;
 
 /**
@@ -49,7 +48,6 @@ export async function ProjectOverview({ path }: { path: string }) {
     projectRefs(path),
     browseFiles(path, null, ""),
     latestRelease(path),
-    // The message of a failed read, not the error: a server component's props are serialized in development.
     settle(flakeInfo(path, null)),
   ]);
   const conflicted = refs.bookmarks.filter((bookmark) => bookmark.conflicted);
@@ -361,7 +359,7 @@ function FlakeSummary({ flake, inputs }: { flake: FlakeView; inputs: FlakeInputS
 /** Bookmarks whose targets conflict, each linking to the Changes rail with the log of its targets. */
 function ConflictedBookmarks({ path, bookmarks }: { path: string; bookmarks: RefSummary[] }) {
   const logHref = (name: string) =>
-    `${projectHref(path, "/code")}?${new URLSearchParams({ revset: `bookmarks(exact:${JSON.stringify(name)})` })}`;
+    withSearch(projectHref(path, "/code"), new URLSearchParams({ revset: `bookmarks(exact:${JSON.stringify(name)})` }));
   return (
     <Alert tone="warning">
       <AlertTitle>{bookmarks.length === 1 ? "A bookmark is conflicted" : "Some bookmarks are conflicted"}</AlertTitle>

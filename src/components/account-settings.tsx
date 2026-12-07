@@ -33,7 +33,6 @@ export async function AccountSettings() {
       </header>
       <div className="grid min-w-0 items-start gap-4 md:grid-cols-[11rem_minmax(0,1fr)] lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-6">
         <SettingsNav label="Settings sections" base={siteLinks.settings} sections={sections} />
-        {/* Each section is its own card, as on the separate pages before. */}
         <div className="flex min-w-0 flex-col gap-4">
           <Card className="min-w-0 gap-0 p-0">
             <ProfileSettingsForm user={user} />

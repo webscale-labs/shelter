@@ -4,12 +4,14 @@ import { useState } from "react";
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import { changeProjectDeletion, saveProjectSettings, type DangerSettings, type GeneralSettings } from "$/settings";
 import { FieldIssues } from "@/components/field-issues";
+import { HiddenFields } from "@/components/hidden-fields";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SettingsSection } from "@/components/settings-nav";
+import { Time } from "@/components/time";
 
 const roleItems = { admin: "Admins", maintainer: "Maintainers", contributor: "Contributors" };
 const approvalCounts = Array.from({ length: 10 }, (_, i) => String(i + 1));
@@ -24,8 +26,6 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
       checks: settings.checks, signed: settings.signed, noConflicts: settings.noConflicts, adminPush: settings.adminPush,
     }
   });
-  const pathField = useField(form.fields.path);
-  const id = useField(form.fields.projectId);
   const description = useField(form.fields.description);
   const bookmark = useField(form.fields.defaultBookmark);
   const role = useField(form.fields.role);
@@ -52,13 +52,11 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
         void form.submit().then((outcome) => setSaved(outcome.type === "success"));
       }}>
       {form.hidden}
-      <input {...pathField.input({ type: "hidden" })} />
-      <input {...id.input({ type: "hidden" })} />
-      <input {...bookmark.input({ type: "hidden" })} />
-      <input {...role.input({ type: "hidden" })} />
-      <input {...approvals.input({ type: "hidden" })} />
       {/* Outside the labels, which would otherwise toggle them instead of the visible checkboxes. */}
-      {[requireApprovals, checks, signed, noConflicts, adminPush].map((field) => <input key={field.id} {...field.checkbox()} hidden />)}
+      <HiddenFields
+        fields={[form.fields.path, form.fields.projectId, form.fields.defaultBookmark, form.fields.role, form.fields.approvals]}
+        checks={[form.fields.requireApprovals, form.fields.checks, form.fields.signed, form.fields.noConflicts, form.fields.adminPush]}
+      />
       <SettingsSection id="general" title="General">
         <label className="flex flex-col gap-1.5 text-caption font-semibold" htmlFor={description.id}>
           Description
@@ -137,10 +135,7 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
 export function DangerSettingsSection({ path, settings }: { path: string; settings: DangerSettings }) {
   const pending = settings.deleteAt !== null;
   const form = useForm(changeProjectDeletion, { initial: { path, projectId: settings.projectId, confirmation: "", cancel: pending } });
-  const pathField = useField(form.fields.path);
-  const projectId = useField(form.fields.projectId);
   const confirmation = useField(form.fields.confirmation);
-  const cancel = useField(form.fields.cancel);
 
   return (
     <SettingsSection id="danger-zone" title="Danger zone">
@@ -148,7 +143,7 @@ export function DangerSettingsSection({ path, settings }: { path: string; settin
       <div>
         <h3 className="font-semibold">Delete permanently</h3>
         {settings.deleteAt ? (
-          <p className="text-caption text-muted-foreground">Deletion is scheduled for <time dateTime={settings.deleteAt}>{new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" }).format(new Date(settings.deleteAt))} UTC</time>.</p>
+          <p className="text-caption text-muted-foreground">Deletion is scheduled for <Time value={settings.deleteAt} format="dateTime" />.</p>
         ) : (
           <p className="text-caption text-muted-foreground">Deletion waits 7 days, then permanently removes the repository and its project data. Download a backup first.</p>
         )}
@@ -156,10 +151,7 @@ export function DangerSettingsSection({ path, settings }: { path: string; settin
       {pending ? (
         <form {...form.props}>
           {form.hidden}
-          <input {...pathField.input({ type: "hidden" })} />
-          <input {...projectId.input({ type: "hidden" })} />
-          <input {...confirmation.input({ type: "hidden" })} />
-          <input {...cancel.checkbox()} hidden />
+          <HiddenFields fields={[form.fields.path, form.fields.projectId, form.fields.confirmation]} checks={[form.fields.cancel]} />
           <Button type="submit" variant="secondary" disabled={form.pending}>Cancel deletion</Button>
           <FormErrors form={form} />
         </form>
@@ -169,9 +161,7 @@ export function DangerSettingsSection({ path, settings }: { path: string; settin
           <AlertDialogContent>
             <form {...form.props} className="flex flex-col gap-3.5">
               {form.hidden}
-              <input {...pathField.input({ type: "hidden" })} />
-              <input {...projectId.input({ type: "hidden" })} />
-              <input {...cancel.checkbox()} hidden />
+              <HiddenFields fields={[form.fields.path, form.fields.projectId]} checks={[form.fields.cancel]} />
               <AlertDialogHeader>
                 <AlertDialogTitle>Schedule permanent deletion</AlertDialogTitle>
                 <AlertDialogDescription>The repository, its issues, and its other project data will be removed after 7 days. You can cancel before then.</AlertDialogDescription>

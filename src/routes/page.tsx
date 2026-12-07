@@ -1,7 +1,9 @@
 import { overview } from "$/overview";
 import { allProjects } from "$/projects";
+import { href } from "$routes";
 import { ProjectList } from "@/components/project-list";
 import { SearchArea } from "@/components/shell/command-palette";
+import { siteLinks } from "@/components/shell/links";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
 import { ThemeSwitcher } from "@/components/ui/theme-switcher";
@@ -18,7 +20,7 @@ export default async function Home({ request }: PageProps) {
 
   return (
     <>
-      <SearchArea list={{ noun: "projects", base: "/", value: query, fields: {}, placeholder: "Filter projects by name or description…", maxLength: 128 }} />
+      <SearchArea list={{ noun: "projects", base: siteLinks.home, value: query, fields: {}, placeholder: "Filter projects by name or description…", maxLength: 128 }} />
 
       <div className="flex flex-col items-start gap-4 lg:flex-row">
         <section className="flex w-full min-w-0 flex-1 flex-col gap-3">
@@ -59,7 +61,7 @@ export default async function Home({ request }: PageProps) {
               <div className="flex items-center justify-between gap-2">
                 <span className="text-muted-foreground">Protocol</span>
                 <a
-                  href="/api/shelter/v1/info"
+                  href={href("/api/shelter/v1/info")}
                   className="font-mono text-accent underline decoration-accent/40 underline-offset-4 hover:decoration-accent"
                 >
                   /api/shelter/v1/info

@@ -3,7 +3,6 @@ import { projectPath } from "@/lib/project-route";
 
 import type { PageProps } from "./$types";
 
-/** The conversation of a proposal. */
 export default function ProposalPage({ request, response }: PageProps) {
   return ProjectProposal({
     path: projectPath(request.params),

@@ -6,6 +6,7 @@ import type { FormFieldType } from "$/enums";
 import { saveProjectIssueType } from "$/settings";
 import type { IssueFieldInput, SettingsIssueType } from "$/settings_issue_types";
 import { FieldIssues } from "@/components/field-issues";
+import { HiddenFields } from "@/components/hidden-fields";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -13,6 +14,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { BackLink } from "@/components/text-links";
 import { projectHref } from "@/lib/project-route";
 import fieldDots from "./settings-field-dots.svg?url";
 
@@ -43,9 +45,6 @@ export function IssueTypeEditor({ path, projectId, template, availableLabels }: 
       labels: template?.labels ?? [],
     }
   });
-  const pathField = useField(form.fields.path);
-  const project = useField(form.fields.projectId);
-  const keyField = useField(form.fields.key);
   const name = useField(form.fields.name);
   const description = useField(form.fields.description);
   const title = useField(form.fields.formTitle);
@@ -74,12 +73,10 @@ export function IssueTypeEditor({ path, projectId, template, availableLabels }: 
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
-      <Button variant="link" className="self-start" render={<a href={back} />}>‹ Issue types</Button>
+      <BackLink href={back}>← Issue types</BackLink>
       <form {...form.props} className="flex min-w-0 flex-col gap-4">
         {form.hidden}
-        <input {...pathField.input({ type: "hidden" })} />
-        <input {...project.input({ type: "hidden" })} />
-        <input {...keyField.input({ type: "hidden" })} />
+        <HiddenFields fields={[form.fields.path, form.fields.projectId, form.fields.key]} />
         <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(17rem,340px)]">
           <div className="flex min-w-0 flex-col gap-4">
             <Card className="gap-3.5 p-4 lg:p-[18px]">
@@ -274,7 +271,7 @@ function FieldRow({ item, index, fields, dragging, details, onToggleDetails }: {
           )}
         </div>
       )}
-      {!select && options.items.map((option) => <HiddenOption key={option.key} item={option} />)}
+      {!select && options.items.map((option) => <HiddenFields key={option.key} fields={[option.fields]} />)}
     </>
   );
 }
@@ -290,11 +287,6 @@ function OptionInput({ item, position, onRemove }: { item: ListItem<string, stri
       <FieldIssues field={option} />
     </div>
   );
-}
-
-function HiddenOption({ item }: { item: ListItem<string, string> }) {
-  const option = useField(item.fields);
-  return <input {...option.input({ type: "hidden" })} />;
 }
 
 function PreviewField({ item }: { item: ListItem<IssueFieldInput, IssueFieldInput> }) {

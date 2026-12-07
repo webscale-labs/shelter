@@ -10,8 +10,8 @@ use crate::server::api::QueryPairs;
 use crate::server::auth::ReadCaller;
 use crate::server::rest;
 
-/// `GET /api/v1/projects/{owner}/{name}/{resource}`: the REST API's project reads, for a browser
-/// session, a bearer token, or an API token as the HTTP Basic password.
+/// The REST API's project reads, for a browser session, a bearer token, or an API token as the
+/// HTTP Basic password.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
     caller: Extract<ReadCaller>,

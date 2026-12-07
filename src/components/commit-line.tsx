@@ -4,7 +4,7 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { ChangeId } from "@/components/ui/change-id";
-import { commitAuthor, firstLine } from "@/lib/format";
+import { commitAuthor, firstLine, initial } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 /**
@@ -24,7 +24,7 @@ export function CommitLine({ commit, href }: { commit: CommitSummary; href?: str
       )}
     >
       <Avatar size="sm" className="max-sm:hidden">
-        <AvatarFallback>{author.slice(0, 1)}</AvatarFallback>
+        <AvatarFallback>{initial(author)}</AvatarFallback>
       </Avatar>
       <span className="shrink-0 font-bold text-foreground max-sm:hidden">{author}</span>
       <ChangeId id={commit.changeId} prefixLength={commit.changePrefixLen} className="relative z-10 shrink-0" />

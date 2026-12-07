@@ -3,9 +3,10 @@
 import * as React from "react"
 import ArrowUp02Icon from "@hugeicons/core-free-icons/ArrowUp02Icon"
 import { HugeiconsIcon } from "@hugeicons/react"
-import { motion, useReducedMotion } from "motion/react"
+import { motion } from "motion/react"
 
 import { Highlight } from "@/components/ui/highlight"
+import { usePrefersReducedMotion } from "@/lib/motion"
 import { cn, duration } from "@/lib/utils"
 
 const ease = [0.23, 1, 0.32, 1] as const
@@ -83,7 +84,7 @@ function TableSortRow({
   onLayoutAnimationComplete,
   ...props
 }: React.ComponentProps<typeof motion.tr>) {
-  const reduceMotion = useReducedMotion() ?? false
+  const reduceMotion = usePrefersReducedMotion()
   const containerRef = React.use(TableContainerContext)
 
   return (
