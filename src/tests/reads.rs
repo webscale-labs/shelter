@@ -28,15 +28,14 @@ use jj_lib::repo_path::RepoPathComponentBuf;
 use prost::Message as _;
 use shelter_proto::ObjectKind;
 use shelter_proto::git;
-use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
 use shelter_proto::pb::ref_update_result::Outcome;
 use treat::axum::Router;
 use treat::axum::http::StatusCode;
 
-use super::TestStore;
-use super::api::call;
-use super::api::create_project;
+use super::objects::{Objects, ROOT, change, git_format};
+
+use super::{TestStore, call, create_project, noise};
 use crate::AppState;
 use crate::server::error::ApiError;
 use crate::server::project::Limits;
@@ -51,9 +50,8 @@ use crate::server::storage::now_millis;
 
 const PATH: &str = "alice/reads";
 const PROJECT: &str = "/api/shelter/v1/projects/alice/reads";
-const ROOT: [u8; 20] = [0; 20];
 
-/// A server process on a fresh store with an empty project.
+
 struct Fixture {
     store: TestStore,
     state: AppState,
@@ -69,7 +67,7 @@ impl Fixture {
         let store = TestStore::new().await;
         let state = store.state(limits).await;
         let app = super::router(state.clone());
-        create_project(&app, PROJECT).await;
+        create_project(&app, PATH).await;
         // The reads under test include conflicted commits on `main`.
         let rules = super::TrunkRules {
             admin_push: true,
@@ -173,80 +171,8 @@ impl Fixture {
     }
 }
 
-/// jj's reverse-hex encoding of change IDs.
-fn reverse_hex(bytes: &[u8]) -> String {
-    git::encode_reverse_hex(bytes)
-}
-
 fn commit_id(id: &Bytes) -> CommitId {
     CommitId::from_bytes(id)
-}
-
-/// Builds packs of raw Git objects with their real IDs, and remembers them.
-struct Objects {
-    writer: PackWriter,
-    written: Vec<(ObjectKind, Vec<u8>)>,
-}
-
-impl Objects {
-    fn new() -> Self {
-        Self {
-            writer: PackWriter::new(),
-            written: Vec::new(),
-        }
-    }
-
-    fn raw(&mut self, kind: ObjectKind, payload: &[u8]) -> Bytes {
-        let id = Bytes::from(git::object_id(kind, payload, 20).unwrap());
-        self.writer
-            .push_object(kind, &id, payload, None, 3)
-            .unwrap();
-        self.written.push((kind, payload.to_vec()));
-        id
-    }
-
-    /// A tree of one regular file.
-    fn tree(&mut self, name: &str, content: &[u8]) -> Bytes {
-        let file = self.raw(ObjectKind::File, content);
-        let mut payload = format!("100644 {name}\0").into_bytes();
-        payload.extend_from_slice(&file);
-        self.raw(ObjectKind::Tree, &payload)
-    }
-
-    /// A commit with the change ID `[seed; 16]`.
-    fn commit(&mut self, seed: u8, parent: &[u8], tree: &[u8], description: &str) -> Bytes {
-        let parents: &[&[u8]] = if parent == ROOT { &[] } else { &[parent] };
-        self.commit_with(seed, parents, tree, 1_700_000_000, "", description)
-    }
-
-    /// A commit with the change ID `[seed; 16]`, committed at `seconds`, with `headers` (whole
-    /// lines) after the `change-id` header.
-    fn commit_with(
-        &mut self,
-        seed: u8,
-        parents: &[&[u8]],
-        tree: &[u8],
-        seconds: i64,
-        headers: &str,
-        description: &str,
-    ) -> Bytes {
-        let mut body = format!("tree {}\n", hex::encode(tree));
-        for parent in parents {
-            body.push_str(&format!("parent {}\n", hex::encode(parent)));
-        }
-        body.push_str("author Alice <alice@example.com> 1700000000 +0100\n");
-        body.push_str(&format!(
-            "committer Alice <alice@example.com> {seconds} +0100\n"
-        ));
-        body.push_str(&format!("change-id {}\n", reverse_hex(&[seed; 16])));
-        body.push_str(headers);
-        body.push_str(&format!("\n{description}\n"));
-        self.raw(ObjectKind::Commit, body.as_bytes())
-    }
-
-    fn finish(self) -> Vec<u8> {
-        self.writer.finish_to_vec().0
-    }
 }
 
 /// Runs jj work as a job, where jj's store may wait for the backend.
@@ -261,9 +187,9 @@ async fn with_repo<T: Send + 'static>(
 async fn resolves_refs_prefixes_and_trunk() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let tree = objects.tree("a.txt", b"a\n");
-    let a = objects.commit(1, &ROOT, &tree, "first");
-    let b = objects.commit(2, &a, &tree, "second");
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
+    let a = objects.commit(1, &[], &tree, "first");
+    let b = objects.commit(2, &[&a], &tree, "second");
     fixture
         .push(objects, &[("main", &b), ("topic", &a)], &[("v1", &a)])
         .await;
@@ -286,7 +212,7 @@ async fn resolves_refs_prefixes_and_trunk() {
         commit_id(&a)
     );
     assert_eq!(
-        snapshot.resolve(&reverse_hex(&[2; 16])[..8]).await.unwrap(),
+        snapshot.resolve(&change(2)[..8]).await.unwrap(),
         commit_id(&b)
     );
 
@@ -334,15 +260,15 @@ async fn resolves_refs_prefixes_and_trunk() {
 async fn ambiguous_prefixes_and_divergent_changes() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let tree = objects.tree("a.txt", b"a\n");
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
     // Change IDs `[0x10; 16]` and `[0x11; 16]` both start with `y` in reverse hex.
-    let first = objects.commit(0x10, &ROOT, &tree, "first");
-    let second = objects.commit(0x11, &ROOT, &tree, "second");
+    let first = objects.commit(0x10, &[], &tree, "first");
+    let second = objects.commit(0x11, &[], &tree, "second");
     // Commits until two commit IDs share their first hex digit.
     let mut commits: Vec<Bytes> = vec![first.clone(), second.clone()];
     let mut seed = 0x20;
     let shared = loop {
-        let id = objects.commit(seed, &ROOT, &tree, "filler");
+        let id = objects.commit(seed, &[], &tree, "filler");
         seed += 1;
         let digit = hex::encode(&id)[..1].to_owned();
         let clash = commits.iter().any(|other| hex::encode(other)[..1] == digit);
@@ -352,8 +278,8 @@ async fn ambiguous_prefixes_and_divergent_changes() {
         }
     };
     // Two commits of change `[0x40; 16]`, both visible.
-    let left = objects.commit(0x40, &ROOT, &tree, "left");
-    let right = objects.commit(0x40, &ROOT, &tree, "right");
+    let left = objects.commit(0x40, &[], &tree, "left");
+    let right = objects.commit(0x40, &[], &tree, "right");
     let names: Vec<String> = (0..commits.len()).map(|i| format!("c{i}")).collect();
     let mut bookmarks: Vec<(&str, &Bytes)> = names
         .iter()
@@ -373,7 +299,7 @@ async fn ambiguous_prefixes_and_divergent_changes() {
         snapshot.resolve("y").await,
         Err(ResolveError::Ambiguous(prefix)) if prefix == "y"
     ));
-    let change = reverse_hex(&[0x40; 16]);
+    let change = change(0x40);
     match snapshot.resolve(&change).await {
         Err(ResolveError::Divergent {
             symbol,
@@ -400,10 +326,10 @@ async fn ambiguous_prefixes_and_divergent_changes() {
 async fn conflicted_bookmarks_are_kept_as_merges() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let tree = objects.tree("a.txt", b"a\n");
-    let base = objects.commit(1, &ROOT, &tree, "base");
-    let left = objects.commit(2, &base, &tree, "left");
-    let right = objects.commit(3, &base, &tree, "right");
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
+    let base = objects.commit(1, &[], &tree, "base");
+    let left = objects.commit(2, &[&base], &tree, "left");
+    let right = objects.commit(3, &[&base], &tree, "right");
     fixture
         .push(objects, &[("main", &left), ("other", &right)], &[])
         .await;
@@ -473,10 +399,10 @@ async fn conflicted_bookmarks_are_kept_as_merges() {
 async fn evaluate_pages_through_ancestors() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let tree = objects.tree("a.txt", b"a\n");
-    let a = objects.commit(1, &ROOT, &tree, "a");
-    let b = objects.commit(2, &a, &tree, "b");
-    let c = objects.commit(3, &b, &tree, "c");
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
+    let a = objects.commit(1, &[], &tree, "a");
+    let b = objects.commit(2, &[&a], &tree, "b");
+    let c = objects.commit(3, &[&b], &tree, "c");
     fixture.push(objects, &[("main", &c)], &[]).await;
 
     let snapshot = fixture.snapshot().await;
@@ -512,10 +438,10 @@ async fn evaluate_pages_through_ancestors() {
 async fn conflicted_commits_read_through_the_backend() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let side1 = objects.tree("a.txt", b"left\n");
-    let base_tree = objects.tree("a.txt", b"base\n");
-    let side2 = objects.tree("a.txt", b"right\n");
-    let parent = objects.commit(1, &ROOT, &base_tree, "base");
+    let side1 = objects.tree(&[("a.txt", b"left\n")]);
+    let base_tree = objects.tree(&[("a.txt", b"base\n")]);
+    let side2 = objects.tree(&[("a.txt", b"right\n")]);
+    let parent = objects.commit(1, &[], &base_tree, "base");
     let signature = pb::Signature {
         name: "Alice".into(),
         email: "alice@example.com".into(),
@@ -534,7 +460,7 @@ async fn conflicted_commits_read_through_the_backend() {
         ..Default::default()
     };
     let first = git::decode_tree(&tree_payload("a.txt", b"left\n"), 20).unwrap();
-    let encoded = git::encode_commit(&commit, &fixture_format(), Some(&first)).unwrap();
+    let encoded = git::encode_commit(&commit, &git_format(), Some(&first)).unwrap();
     for (kind, payload) in &encoded.extra_objects {
         if !payload.is_empty() {
             objects.raw(*kind, payload);
@@ -578,25 +504,12 @@ fn tree_payload(name: &str, content: &[u8]) -> Vec<u8> {
     payload
 }
 
-fn fixture_format() -> pb::ObjectFormat {
-    pb::ObjectFormat {
-        name: "git".into(),
-        object_id_length: 20,
-        change_id_length: 16,
-        root_commit_id: Bytes::from_static(&ROOT),
-        root_change_id: Bytes::from(vec![0; 16]),
-        empty_tree_id: Bytes::from(
-            hex::decode("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap(),
-        ),
-    }
-}
-
 #[tokio::test]
 async fn older_operations_keep_their_view() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let tree = objects.tree("a.txt", b"a\n");
-    let a = objects.commit(1, &ROOT, &tree, "a");
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
+    let a = objects.commit(1, &[], &tree, "a");
     let first = fixture.push(objects, &[("main", &a)], &[]).await;
     assert_eq!(
         fixture.snapshot().await.resolve("main").await.unwrap(),
@@ -604,7 +517,7 @@ async fn older_operations_keep_their_view() {
     );
 
     let mut objects = Objects::new();
-    let b = objects.commit(2, &a, &tree, "b");
+    let b = objects.commit(2, &[&a], &tree, "b");
     let second = fixture.push(objects, &[("main", &b)], &[]).await;
     assert!(second > first);
 
@@ -656,10 +569,10 @@ fn signature(millis: i64) -> Signature {
 async fn backend_writes_round_trip_through_the_scratch_store() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let side1 = objects.tree("a.txt", b"left\n");
-    let base_tree = objects.tree("a.txt", b"base\n");
-    let side2 = objects.tree("a.txt", b"right\n");
-    let parent = objects.commit(1, &ROOT, &base_tree, "base");
+    let side1 = objects.tree(&[("a.txt", b"left\n")]);
+    let base_tree = objects.tree(&[("a.txt", b"base\n")]);
+    let side2 = objects.tree(&[("a.txt", b"right\n")]);
+    let parent = objects.commit(1, &[], &base_tree, "base");
     fixture.push(objects, &[("main", &parent)], &[]).await;
 
     let snapshot = fixture.snapshot().await;
@@ -754,12 +667,12 @@ async fn backend_writes_round_trip_through_the_scratch_store() {
 async fn pruned_commits_rebuild_the_cache() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let tree = objects.tree("a.txt", b"a\n");
-    let a = objects.commit(1, &ROOT, &tree, "dropped");
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
+    let a = objects.commit(1, &[], &tree, "dropped");
     fixture.push(objects, &[("main", &a)], &[]).await;
     fixture.snapshot().await;
     let mut objects = Objects::new();
-    let b = objects.commit(2, &ROOT, &tree, "kept");
+    let b = objects.commit(2, &[], &tree, "kept");
     fixture.push(objects, &[("main", &b)], &[]).await;
     let snapshot = fixture.snapshot().await;
     let a_hex = hex::encode(&a);
@@ -799,12 +712,12 @@ const GPGSIG: &str =
 async fn backend_reads_equal_jj_git_backend_reads() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let left_tree = objects.tree("a.txt", b"left\n");
-    let right_tree = objects.tree("b.txt", b"right\n");
-    let base_tree = objects.tree("a.txt", b"base\n");
-    let base = objects.commit(1, &ROOT, &left_tree, "base");
-    let left = objects.commit(2, &base, &left_tree, "left");
-    let right = objects.commit(3, &base, &right_tree, "right");
+    let left_tree = objects.tree(&[("a.txt", b"left\n")]);
+    let right_tree = objects.tree(&[("b.txt", b"right\n")]);
+    let base_tree = objects.tree(&[("a.txt", b"base\n")]);
+    let base = objects.commit(1, &[], &left_tree, "base");
+    let left = objects.commit(2, &[&base], &left_tree, "left");
+    let right = objects.commit(3, &[&base], &right_tree, "right");
     let merge = objects.commit_with(4, &[&left, &right], &right_tree, 1_700_000_100, "", "merge");
     let signed = objects.commit_with(5, &[&merge], &right_tree, 1_700_000_200, GPGSIG, "signed");
     // A conflicted commit, as jj writes it.
@@ -825,14 +738,14 @@ async fn backend_reads_equal_jj_git_backend_reads() {
         ..Default::default()
     };
     let first = git::decode_tree(&tree_payload("a.txt", b"left\n"), 20).unwrap();
-    let encoded = git::encode_commit(&conflict, &fixture_format(), Some(&first)).unwrap();
+    let encoded = git::encode_commit(&conflict, &git_format(), Some(&first)).unwrap();
     for (kind, payload) in &encoded.extra_objects {
         if !payload.is_empty() {
             objects.raw(*kind, payload);
         }
     }
     let conflicted = objects.raw(ObjectKind::Commit, &encoded.payload);
-    let written = objects.written.clone();
+    let written = objects.written().to_vec();
     fixture.push(objects, &[("main", &conflicted)], &[]).await;
 
     let snapshot = fixture.snapshot().await;
@@ -913,7 +826,7 @@ async fn backend_reads_equal_jj_git_backend_reads() {
 async fn trunk_falls_back_to_root_and_takes_the_latest_term() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let tree = objects.tree("a.txt", b"a\n");
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
     let older = objects.commit_with(1, &[], &tree, 1_700_000_100, "", "older");
     let newer = objects.commit_with(2, &[], &tree, 1_700_000_200, "", "newer");
     fixture
@@ -973,11 +886,11 @@ async fn trunk_falls_back_to_root_and_takes_the_latest_term() {
 async fn removed_terms_and_unreferenced_commits_are_hidden() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let tree = objects.tree("a.txt", b"a\n");
-    let base = objects.commit(1, &ROOT, &tree, "base");
-    let left = objects.commit(2, &ROOT, &tree, "left");
-    let right = objects.commit(3, &ROOT, &tree, "right");
-    let dropped = objects.commit(4, &ROOT, &tree, "dropped");
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
+    let base = objects.commit(1, &[], &tree, "base");
+    let left = objects.commit(2, &[], &tree, "left");
+    let right = objects.commit(3, &[], &tree, "right");
+    let dropped = objects.commit(4, &[], &tree, "dropped");
     // Before any read, `tmp` points at `dropped`, then moves away.
     fixture.push(objects, &[("tmp", &dropped)], &[]).await;
     fixture.push(Objects::new(), &[("tmp", &left)], &[]).await;
@@ -1012,11 +925,11 @@ async fn removed_terms_and_unreferenced_commits_are_hidden() {
 async fn unknown_commits_and_pruned_operations_are_not_found() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let tree = objects.tree("a.txt", b"a\n");
-    let a = objects.commit(1, &ROOT, &tree, "dropped");
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
+    let a = objects.commit(1, &[], &tree, "dropped");
     let first = fixture.push(objects, &[("main", &a)], &[]).await;
     let mut objects = Objects::new();
-    let b = objects.commit(2, &ROOT, &tree, "kept");
+    let b = objects.commit(2, &[], &tree, "kept");
     fixture.push(objects, &[("main", &b)], &[]).await;
 
     let snapshot = fixture.snapshot().await;
@@ -1064,8 +977,8 @@ async fn timed_out_and_abandoned_jobs_stop_and_free_their_permits() {
     };
     let fixture = Fixture::with_limits(limits.clone()).await;
     let mut objects = Objects::new();
-    let tree = objects.tree("a.txt", b"a\n");
-    let a = objects.commit(1, &ROOT, &tree, "a");
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
+    let a = objects.commit(1, &[], &tree, "a");
     fixture.push(objects, &[("main", &a)], &[]).await;
     let snapshot = fixture.snapshot().await;
     let project = fixture.project().await;
@@ -1140,8 +1053,8 @@ async fn scratch_writes_stay_within_one_budget_and_end_with_the_job() {
     };
     let fixture = Fixture::with_limits(limits).await;
     let mut objects = Objects::new();
-    let tree = objects.tree("a.txt", b"a\n");
-    let a = objects.commit(1, &ROOT, &tree, "a");
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
+    let a = objects.commit(1, &[], &tree, "a");
     fixture.push(objects, &[("main", &a)], &[]).await;
     let snapshot = fixture.snapshot().await;
     let project = fixture.project().await;
@@ -1209,35 +1122,7 @@ async fn rest_read(
     segments: &[String],
     query: &crate::server::api::QueryPairs,
 ) -> treat::axum::response::Response {
-    use crate::server::entities::user;
-    use sea_orm::ActiveModelTrait as _;
-    use sea_orm::ActiveValue::Set;
-    use sea_orm::ColumnTrait as _;
-    use sea_orm::EntityTrait as _;
-    use sea_orm::QueryFilter as _;
-
-    let found = user::Entity::find()
-        .filter(user::Column::Username.eq("viewer"))
-        .one(&state.db)
-        .await
-        .unwrap();
-    let viewer = match found {
-        Some(viewer) => viewer,
-        None => user::ActiveModel {
-            id: Set(crate::server::typeid::UserId::new()),
-            display_name: Set("viewer".to_owned()),
-            username: Set("viewer".to_owned()),
-            email: Set("viewer@example.test".to_owned()),
-            bio: Set(String::new()),
-            avatar_url: Set(None),
-            is_admin: Set(false),
-            created_at: Set(chrono::Utc::now()),
-            ..Default::default()
-        }
-        .insert(&state.db)
-        .await
-        .unwrap(),
-    };
+    let viewer = super::user_with_token(state, "viewer", false).await;
     crate::server::rest::project_get(state, &viewer, segments, query).await
 }
 
@@ -1273,9 +1158,9 @@ async fn reads_serve_refs_revisions_logs_and_commits() {
 
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let tree = objects.tree("a.txt", b"a\n");
-    let a = objects.commit(1, &ROOT, &tree, "a");
-    let b = objects.commit(2, &a, &tree, "b");
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
+    let a = objects.commit(1, &[], &tree, "a");
+    let b = objects.commit(2, &[&a], &tree, "b");
     let seq = fixture.push(objects, &[("main", &b)], &[("v1", &a)]).await;
     fixture
         .set_conflicted_bookmark("split", vec![a.clone(), ROOT.to_vec().into(), b.clone()])
@@ -1299,7 +1184,7 @@ async fn reads_serve_refs_revisions_logs_and_commits() {
     let view = reads::resolve(&fixture.state, &path, "main").await.unwrap();
     let commit = &view.commit;
     assert_eq!(commit.commit_id, hex::encode(&b));
-    assert_eq!(commit.change_id, reverse_hex(&[2; 16]));
+    assert_eq!(commit.change_id, change(2));
     assert_eq!(commit.parents, [hex::encode(&a)]);
     assert_eq!(commit.description, "b\n");
     assert_eq!(commit.author.email, "alice@example.com");
@@ -1370,17 +1255,16 @@ async fn file_logs_follow_one_path_and_logs_count_their_revsets() {
     let mut objects = Objects::new();
     let lib_a: &[u8] = b"pub fn old() {}\n";
     let lib_c: &[u8] = b"//! Lib.\n\npub struct Store;\n\nimpl Store {\n    pub fn put(&self) {}\n}\n";
-    let tree_a = files_tree(&mut objects, &[("a.txt", b"1\n"), ("lib.rs", lib_a)]);
-    let tree_b = files_tree(&mut objects, &[("a.txt", b"2\n"), ("lib.rs", lib_a)]);
-    let tree_c = files_tree(&mut objects, &[("a.txt", b"2\n"), ("lib.rs", lib_c)]);
-    let tree_d = files_tree(
-        &mut objects,
+    let tree_a = objects.tree(&[("a.txt", b"1\n"), ("lib.rs", lib_a)]);
+    let tree_b = objects.tree(&[("a.txt", b"2\n"), ("lib.rs", lib_a)]);
+    let tree_c = objects.tree(&[("a.txt", b"2\n"), ("lib.rs", lib_c)]);
+    let tree_d = objects.tree(
         &[("a.txt", b"3\n"), ("bin.rs", b"\0\x01fn x() {}"), ("lib.rs", lib_c)],
     );
-    let a = objects.commit(1, &ROOT, &tree_a, "add a.txt and lib.rs");
-    let b = objects.commit(2, &a, &tree_b, "change a.txt");
-    let c = objects.commit(3, &b, &tree_c, "change lib.rs");
-    let d = objects.commit(4, &c, &tree_d, "change a.txt, add bin.rs");
+    let a = objects.commit(1, &[], &tree_a, "add a.txt and lib.rs");
+    let b = objects.commit(2, &[&a], &tree_b, "change a.txt");
+    let c = objects.commit(3, &[&b], &tree_c, "change lib.rs");
+    let d = objects.commit(4, &[&c], &tree_d, "change a.txt, add bin.rs");
     fixture.push(objects, &[("main", &d)], &[]).await;
     let path = Fixture::path();
     let state = &fixture.state;
@@ -1459,9 +1343,9 @@ async fn file_logs_follow_one_path_and_logs_count_their_revsets() {
 async fn rest_serves_json_and_json_errors() {
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let tree = objects.tree("a.txt", b"a\n");
-    let a = objects.commit(1, &ROOT, &tree, "a");
-    let b = objects.commit(2, &a, &tree, "b");
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
+    let a = objects.commit(1, &[], &tree, "a");
+    let b = objects.commit(2, &[&a], &tree, "b");
     fixture.push(objects, &[("feature/x", &b)], &[]).await;
 
     let (status, refs) = rest_get(&fixture, "refs", &[]).await;
@@ -1568,7 +1452,7 @@ async fn files_list_directories_and_read_files_readmes_and_raw_bytes() {
     })
     .unwrap();
     let root = objects.raw(ObjectKind::Tree, &root);
-    let a = objects.commit(1, &ROOT, &root, "a");
+    let a = objects.commit(1, &[], &root, "a");
     fixture
         .push(objects, &[("main", &a), ("feature/x", &a)], &[])
         .await;
@@ -1711,10 +1595,10 @@ async fn conflicted_paths_list_and_read_as_conflicts() {
 /// A commit whose `a.txt` is a 3-way conflict (`left` and `right` from `base`, with labels), on
 /// a parent with `a.txt` = `base`.
 fn conflicted_commit(objects: &mut Objects) -> Bytes {
-    let side1 = objects.tree("a.txt", b"left\n");
-    let base = objects.tree("a.txt", b"base\n");
-    let side2 = objects.tree("a.txt", b"right\n");
-    let parent = objects.commit(1, &ROOT, &base, "base");
+    let side1 = objects.tree(&[("a.txt", b"left\n")]);
+    let base = objects.tree(&[("a.txt", b"base\n")]);
+    let side2 = objects.tree(&[("a.txt", b"right\n")]);
+    let parent = objects.commit(1, &[], &base, "base");
     let signature = pb::Signature {
         name: "Alice".into(),
         email: "alice@example.com".into(),
@@ -1732,31 +1616,13 @@ fn conflicted_commit(objects: &mut Objects) -> Bytes {
         ..Default::default()
     };
     let first = git::decode_tree(&tree_payload("a.txt", b"left\n"), 20).unwrap();
-    let encoded = git::encode_commit(&commit, &fixture_format(), Some(&first)).unwrap();
+    let encoded = git::encode_commit(&commit, &git_format(), Some(&first)).unwrap();
     for (kind, payload) in &encoded.extra_objects {
         if !payload.is_empty() {
             objects.raw(*kind, payload);
         }
     }
     objects.raw(ObjectKind::Commit, &encoded.payload)
-}
-
-/// A flat tree of regular files.
-fn files_tree(objects: &mut Objects, files: &[(&str, &[u8])]) -> Bytes {
-    use shelter_proto::pb::tree_entry::Value;
-
-    let entries = files
-        .iter()
-        .map(|(name, content)| pb::TreeEntry {
-            name: (*name).to_owned(),
-            value: Some(Value::File(pb::File {
-                id: objects.raw(ObjectKind::File, content),
-                executable: false,
-            })),
-        })
-        .collect();
-    let payload = git::encode_tree(&pb::Tree { entries }).unwrap();
-    objects.raw(ObjectKind::Tree, &payload)
 }
 
 #[tokio::test]
@@ -1766,24 +1632,21 @@ async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
 
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let tree_a = files_tree(
-        &mut objects,
+    let tree_a = objects.tree(
         &[
             ("a.txt", b"one\ntwo\n"),
             ("bin", b"\0\x01"),
             ("gone.txt", b"bye\n"),
         ],
     );
-    let tree_b = files_tree(
-        &mut objects,
+    let tree_b = objects.tree(
         &[
             ("a.txt", b"one\nTWO\n"),
             ("bin", b"\0\x02"),
             ("new.txt", b"new"),
         ],
     );
-    let tree_c = files_tree(
-        &mut objects,
+    let tree_c = objects.tree(
         &[
             ("a.txt", b"one\ntwo\n"),
             ("bin", b"\0\x01"),
@@ -1791,8 +1654,7 @@ async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
             ("gone.txt", b"bye\n"),
         ],
     );
-    let tree_m = files_tree(
-        &mut objects,
+    let tree_m = objects.tree(
         &[
             ("a.txt", b"one\nTWO\n"),
             ("bin", b"\0\x02"),
@@ -1800,9 +1662,9 @@ async fn diffs_show_commits_against_merged_parents_and_compare_trees() {
             ("new.txt", b"new"),
         ],
     );
-    let a = objects.commit(1, &ROOT, &tree_a, "a");
-    let b = objects.commit(2, &a, &tree_b, "b");
-    let c = objects.commit(3, &a, &tree_c, "c");
+    let a = objects.commit(1, &[], &tree_a, "a");
+    let b = objects.commit(2, &[&a], &tree_b, "b");
+    let c = objects.commit(3, &[&a], &tree_c, "c");
     let m = objects.commit_with(4, &[&b, &c], &tree_m, 1_700_000_000, "", "merge");
     let conflicted = conflicted_commit(&mut objects);
     fixture
@@ -1945,7 +1807,7 @@ fn merge_commit(
         committer: Some(signature),
         ..Default::default()
     };
-    let encoded = git::encode_commit(&commit, &fixture_format(), Some(&trees[0].1)).unwrap();
+    let encoded = git::encode_commit(&commit, &git_format(), Some(&trees[0].1)).unwrap();
     for (kind, payload) in &encoded.extra_objects {
         if !payload.is_empty() {
             objects.raw(*kind, payload);
@@ -2008,7 +1870,7 @@ async fn conflicts_are_classified_by_what_their_terms_disagree_about() {
             ("tool.sh", Entry::File(b"same\n")),
         ],
     );
-    let parent = objects.commit(1, &ROOT, &base.0, "base");
+    let parent = objects.commit(1, &[], &base.0, "base");
     let merged = merge_commit(
         &mut objects,
         5,
@@ -2183,7 +2045,7 @@ async fn content_conflicts_read_as_regions_and_conflicted_commits_are_found() {
     let base = file(&mut objects, b"one\ntwo\nthree\nfour\nfive\n");
     let left = file(&mut objects, b"one\ntwo\nTHREE-left\nfour\nfive\n");
     let right = file(&mut objects, b"one\ntwo\nthree-right\r\nfour\nfive\n");
-    let parent = objects.commit(1, &ROOT, &base.0, "base");
+    let parent = objects.commit(1, &[], &base.0, "base");
     let three = merge_commit(
         &mut objects,
         5,
@@ -2356,13 +2218,12 @@ async fn flakes_read_from_the_root_of_a_revision() {
     );
 
     let mut objects = Objects::new();
-    let tree = files_tree(
-        &mut objects,
+    let tree = objects.tree(
         &[("flake.lock", FLAKE_LOCK), ("flake.nix", FLAKE_NIX)],
     );
-    let with_flake = objects.commit(1, &ROOT, &tree, "flake");
-    let plain = objects.tree("README.md", b"# No flake\n");
-    let without = objects.commit(2, &ROOT, &plain, "no flake");
+    let with_flake = objects.commit(1, &[], &tree, "flake");
+    let plain = objects.tree(&[("README.md", b"# No flake\n")]);
+    let without = objects.commit(2, &[], &plain, "no flake");
     fixture
         .push(objects, &[("main", &with_flake), ("plain", &without)], &[])
         .await;
@@ -2456,10 +2317,9 @@ async fn conflicted_and_unreadable_flake_files_are_problems() {
     let base = tree(&mut objects, FLAKE_LOCK);
     let left = tree(&mut objects, b"{\"version\": 7, \"root\": \"left\"}\n");
     let right = tree(&mut objects, b"{\"version\": 7, \"root\": \"right\"}\n");
-    let parent = objects.commit(1, &ROOT, &base.0, "base");
+    let parent = objects.commit(1, &[], &base.0, "base");
     let conflicted = merge_commit(&mut objects, 5, &parent, &[&left, &base, &right], &[]);
-    let broken = files_tree(
-        &mut objects,
+    let broken = objects.tree(
         &[
             (
                 "flake.lock",
@@ -2468,9 +2328,9 @@ async fn conflicted_and_unreadable_flake_files_are_problems() {
             ("flake.nix", b"\x7fELF\0\0"),
         ],
     );
-    let broken = objects.commit(2, &ROOT, &broken, "broken");
-    let lock_only = objects.tree("flake.lock", FLAKE_LOCK);
-    let lock_only = objects.commit(3, &ROOT, &lock_only, "lock only");
+    let broken = objects.commit(2, &[], &broken, "broken");
+    let lock_only = objects.tree(&[("flake.lock", FLAKE_LOCK)]);
+    let lock_only = objects.commit(3, &[], &lock_only, "lock only");
     fixture
         .push(
             objects,
@@ -2527,27 +2387,14 @@ fn text_of(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// `len` bytes that do not compress (xorshift).
-fn noise(len: usize) -> Vec<u8> {
-    let mut state = 0x2545_f491_4f6c_dd1d_u64;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect()
-}
-
 #[tokio::test]
 async fn deep_revsets_are_refused_before_jj_parses_them() {
     use crate::server::reads;
 
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
-    let tree = objects.tree("a.txt", b"a\n");
-    let a = objects.commit(1, &ROOT, &tree, "a");
+    let tree = objects.tree(&[("a.txt", b"a\n")]);
+    let a = objects.commit(1, &[], &tree, "a");
     fixture.push(objects, &[("main", &a)], &[]).await;
     let path = Fixture::path();
     let snapshot = fixture.snapshot().await;
@@ -2612,9 +2459,9 @@ async fn large_files_are_decoded_only_up_to_the_cap() {
     let fixture = Fixture::with_limits(limits.clone()).await;
     let mut objects = Objects::new();
     let text = text_of(8 << 20);
-    let noise = noise(2 << 20);
-    let root = files_tree(&mut objects, &[("big.txt", &text), ("noise.bin", &noise)]);
-    let a = objects.commit(1, &ROOT, &root, "a");
+    let noise = noise(2 << 20, 0x2545_f491_4f6c_dd1d);
+    let root = objects.tree(&[("big.txt", &text), ("noise.bin", &noise)]);
+    let a = objects.commit(1, &[], &root, "a");
     fixture.push(objects, &[("main", &a)], &[]).await;
 
     // A new server process, whose caches hold nothing.
@@ -2664,24 +2511,22 @@ async fn diffs_stop_at_their_limits_and_quote_paths_as_git_does() {
     let mut big_new = big_old.clone();
     big_new[5] = b'!';
     let odd = "we\"ird\nname.txt";
-    let tree_a = files_tree(
-        &mut objects,
+    let tree_a = objects.tree(
         &[
             ("big.txt", &big_old),
             ("p.txt", old.as_bytes()),
             (odd, b"x\n"),
         ],
     );
-    let tree_b = files_tree(
-        &mut objects,
+    let tree_b = objects.tree(
         &[
             ("big.txt", &big_new),
             ("p.txt", new.as_bytes()),
             (odd, b"y\n"),
         ],
     );
-    let a = objects.commit(1, &ROOT, &tree_a, "a");
-    let b = objects.commit(2, &a, &tree_b, "b");
+    let a = objects.commit(1, &[], &tree_a, "a");
+    let b = objects.commit(2, &[&a], &tree_b, "b");
     fixture.push(objects, &[("main", &b)], &[]).await;
 
     let state = fixture.store.state(limits).await;
@@ -2762,7 +2607,7 @@ async fn conflicts_listings_and_kind_conflicts_stay_within_their_limits() {
             ("t", Entry::Link("target")),
         ],
     );
-    let parent = objects.commit(1, &ROOT, &base.0, "base");
+    let parent = objects.commit(1, &[], &base.0, "base");
     let merged = merge_commit(
         &mut objects,
         5,
@@ -2851,13 +2696,12 @@ async fn conflicts_listings_and_kind_conflicts_stay_within_their_limits() {
 #[tokio::test]
 async fn rest_takes_decoded_segments_guards_callers_and_sandboxes_raw_files() {
     use crate::server::auth::ApiCaller;
-    use treat::extract::FromTreatRequest as _;
 
     let fixture = Fixture::new().await;
     let mut objects = Objects::new();
     let svg: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
-    let tree = files_tree(&mut objects, &[("logo.svg", svg)]);
-    let a = objects.commit(1, &ROOT, &tree, "a");
+    let tree = objects.tree(&[("logo.svg", svg)]);
+    let a = objects.commit(1, &[], &tree, "a");
     fixture.push(objects, &[("feature/x", &a)], &[]).await;
 
     // Treat decodes each segment of `/api/v1/projects/[...rest]` on its own, so `feature%2Fx`
@@ -2893,19 +2737,17 @@ async fn rest_takes_decoded_segments_guards_callers_and_sandboxes_raw_files() {
     assert!(headers.get("content-disposition").is_none());
     assert_eq!(&body_bytes(response).await[..], svg);
 
-    // The route's guard refuses an API caller whose token is not valid. (A request without
-    // credentials gets the sign-in redirect here: the test context is not a native route's,
-    // where it is 401 too.)
-    let mut request = treat::axum::http::Request::builder()
-        .uri("http://localhost:7070/api/v1/projects/alice/reads/refs")
+    // The route's guard refuses an API caller whose token is not valid.
+    let (parts, ()) = treat::axum::http::Request::builder()
+        .uri("/api/v1/projects/alice/reads/refs")
         .header("authorization", "Bearer not-a-token")
         .body(())
-        .unwrap();
-    request.extensions_mut().insert(fixture.state.auth.clone());
-    let context = treat::RequestContext::for_test(request);
-    let Err(err) = ApiCaller::from_treat_request(&context, &fixture.state).await else {
-        panic!("a request with a bad token passed the guard");
-    };
+        .unwrap()
+        .into_parts();
+    let err = super::extract::<ApiCaller>(&fixture.state, &parts)
+        .await
+        .err()
+        .expect("bad token refused");
     assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
 }
 
@@ -2932,14 +2774,13 @@ async fn crafted_flakes_are_problems_not_crashes() {
         inputs.join(",")
     );
     let mut objects = Objects::new();
-    let tree = files_tree(
-        &mut objects,
+    let tree = objects.tree(
         &[
             ("flake.lock", lock.as_bytes()),
             ("flake.nix", nix.as_bytes()),
         ],
     );
-    let commit = objects.commit(1, &ROOT, &tree, "crafted flake");
+    let commit = objects.commit(1, &[], &tree, "crafted flake");
     fixture.push(objects, &[("main", &commit)], &[]).await;
 
     let started = std::time::Instant::now();

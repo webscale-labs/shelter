@@ -4,86 +4,54 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use shelter_proto::pb;
-use treat::axum::body::Body;
 use treat::axum::http::StatusCode;
 
-use super::proposals_merge::{Fixture, Objects, body_bytes, hex_of, update};
-use crate::server::entities::user;
-use crate::server::auth::ReadCaller;
-use crate::server::rest;
-
-#[tokio::test]
-async fn rest_reads_take_an_api_token_as_the_basic_password() {
-    let store = super::TestStore::new().await;
-    let state = store
-        .state(crate::server::project::Limits::default())
-        .await;
-    let nix = super::user_with_token(&state, "nix", false).await;
-    let parts = |authorization: &str| {
-        treat::axum::http::Request::builder()
-            .uri("/api/v1/projects/alice/tool/releases/v1/tool-1.tar.gz")
-            .header(treat::axum::http::header::AUTHORIZATION, authorization)
-            .body(())
-            .unwrap()
-            .into_parts()
-            .0
-    };
-    for authorization in [nix.basic(), nix.bearer()] {
-        let caller = super::extract::<ReadCaller>(&state, &parts(&authorization))
-            .await
-            .unwrap();
-        assert_eq!(caller.0.id, nix.user.id);
-    }
-    let wrong = format!("Basic {}", super::base64("nix:wrong"));
-    let err = super::extract::<ReadCaller>(&state, &parts(&wrong))
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
-}
+use super::fixture::ProjectFixture as Fixture;
+use super::objects::Objects;
+use super::{TestUser, update};
+use crate::server::nix_cache;
+use crate::server::nix_store;
+use crate::server::storage::{BuildArtifact, now_millis};
 
 const PATH: &str = "alice/tool";
 
-/// A REST call on the project; gives the status and the body's bytes.
+/// A REST request by `caller` for `resource` of the project; gives the status and the body.
 async fn call(
     f: &Fixture,
-    caller: &user::Model,
+    caller: &TestUser,
     method: &str,
     resource: &str,
     body: Option<Value>,
 ) -> (StatusCode, Bytes) {
-    let segments: Vec<String> = PATH
-        .split('/')
-        .chain(resource.split('/'))
-        .map(str::to_owned)
-        .collect();
-    let body = Body::from(body.map(|body| body.to_string()).unwrap_or_default());
-    let state = &f.state;
-    let response = match method {
-        "GET" => rest::project_get(state, caller, &segments, &Vec::new()).await,
-        "POST" => rest::project_post(state, caller, &segments, &Vec::new(), body).await,
-        "PATCH" => rest::project_patch(state, caller, &segments, body).await,
-        "DELETE" => rest::project_delete(state, caller, &segments).await,
-        _ => unreachable!("{method}"),
-    };
-    let status = response.status();
-    (status, body_bytes(response).await)
+    let reply = f.rest_reply(caller, method, resource, &[], body).await;
+    (reply.status, reply.body)
 }
 
 async fn json_call(
     f: &Fixture,
-    caller: &user::Model,
+    caller: &TestUser,
     method: &str,
     resource: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let (status, bytes) = call(f, caller, method, resource, body).await;
-    let value = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    (status, value)
+    let reply = f.rest_reply(caller, method, resource, &[], body).await;
+    (reply.status, reply.json())
+}
+
+/// The body of a release `tag` of `commit` that selects the package `tool` of each of
+/// `systems`.
+fn release(tag: &str, commit: &Bytes, title: &str, systems: &[&str], publish: bool) -> Value {
+    let packages: Vec<Value> = systems
+        .iter()
+        .map(|system| json!({ "attr": "tool", "system": system }))
+        .collect();
+    json!({
+        "tag": tag,
+        "revision": format!("commit_id({})", hex::encode(commit)),
+        "title": title,
+        "packages": packages,
+        "publish": publish,
+    })
 }
 
 fn gunzip(bytes: &[u8]) -> Vec<u8> {
@@ -121,14 +89,14 @@ fn untar(tar: &[u8]) -> Vec<(String, u8, u32, Vec<u8>)> {
 async fn project() -> (Fixture, Bytes, Bytes) {
     let f = Fixture::new(PATH).await;
     let mut objects = Objects::new();
-    let first = objects.commit(1, &[], "first", &[("a.txt", "a\n")]);
-    let second = objects.commit(
+    let first = objects.commit_files(1, &[], "first", &[("a.txt", "a\n")]);
+    let second = objects.commit_files(
         2,
         &[&first],
         "second",
         &[("a.txt", "a\nb\n"), ("flake.nix", "{ outputs = _: { }; }\n")],
     );
-    f.push_bookmarks(objects, vec![update("main", None, Some(&second))])
+    f.push(objects, vec![update("main", None, Some(&second))])
         .await;
     (f, first, second)
 }
@@ -138,7 +106,7 @@ async fn publishing_tags_the_commit_and_stores_its_source_archive() {
     let (f, first, second) = project().await;
     let body = json!({
         "tag": "v0.1.0",
-        "revision": format!("commit_id({})", hex_of(&first)),
+        "revision": format!("commit_id({})", hex::encode(&first)),
         "title": "First",
         "notes": "- one\n",
         "publish": true,
@@ -146,7 +114,7 @@ async fn publishing_tags_the_commit_and_stores_its_source_archive() {
     let (status, first_release) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
     assert_eq!(status, StatusCode::CREATED, "{first_release}");
     assert_eq!(first_release["state"], "published");
-    assert_eq!(first_release["commit"]["commitId"], hex_of(&first));
+    assert_eq!(first_release["commit"]["commitId"], hex::encode(&first));
     assert_eq!(first_release["author"], "alice");
     assert_eq!(first_release["previous"], Value::Null);
     assert_eq!(first_release["hasFlake"], false);
@@ -175,10 +143,10 @@ async fn publishing_tags_the_commit_and_stores_its_source_archive() {
     assert_eq!(status, StatusCode::OK, "{release}");
     assert_eq!(release["state"], "published");
     assert_eq!(release["hasFlake"], true);
-    assert_eq!(release["commit"]["commitId"], hex_of(&second));
+    assert_eq!(release["commit"]["commitId"], hex::encode(&second));
     assert_eq!(
         release["previous"],
-        json!({ "tag": "v0.1.0", "commitId": hex_of(&first), "changes": 1, "more": false })
+        json!({ "tag": "v0.1.0", "commitId": hex::encode(&first), "changes": 1, "more": false })
     );
     assert_eq!(
         f.target(pb::RefKind::Tag, "v0.2.0").await,
@@ -276,23 +244,12 @@ async fn drafts_are_for_maintainers_and_tags_are_not_moved() {
     assert_eq!(body["code"], "release_exists");
 
     // A tag pushed at another commit is not moved.
-    let request_tag = update("v2", None, Some(&first));
     let request = pb::PushRequest {
-        pack: Bytes::new(),
-        tags: vec![request_tag],
+        tags: vec![update("v2", None, Some(&first))],
         client: "test".into(),
         ..Default::default()
     };
-    let response = crate::server::api::project_post(
-        &f.state,
-        &format!("{PATH}/push"),
-        Vec::new(),
-        Body::from(prost::Message::encode_to_vec(&request)),
-        &f.alice,
-    )
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    f.push_as(&f.alice, request).await;
     let body = json!({ "tag": "v2", "title": "Two", "publish": true });
     let (status, body) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -306,7 +263,7 @@ async fn drafts_are_for_maintainers_and_tags_are_not_moved() {
     });
     let (status, body) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    assert_eq!(body["commit"]["commitId"], hex_of(&first));
+    assert_eq!(body["commit"]["commitId"], hex::encode(&first));
 
     let (status, _) = call(&f, &f.alice, "DELETE", "releases/v1", None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -322,22 +279,20 @@ async fn drafts_are_for_maintainers_and_tags_are_not_moved() {
 
 /// Seeds a build of `commit` for `attr`/`system` with the NAR `nar` published to the cache.
 async fn seed_build(f: &Fixture, commit: &Bytes, attr: &str, system: &str, nar: &[u8]) -> String {
-    use crate::server::storage::BuildArtifact;
-    let key = crate::server::storage::ProjectPath::parse(PATH).unwrap();
-    let project = f.state.registry.get(&key).await.unwrap();
-    let store_path = format!("/nix/store/{}-{attr}", "0".repeat(32));
-    let nar_hash = crate::server::nix_cache::nar_hash(nar);
-    let nar_sha256 = hex::encode(sha2::Sha256::digest(nar));
+    let project = f.project().await;
+    let path_hash = "0".repeat(nix_store::HASH_LEN);
+    let store_path = format!("{}/{path_hash}-{attr}", nix_store::STORE_DIR);
+    let nar_hash = nix_cache::nar_hash(nar);
     let narinfo = format!("StorePath: {store_path}\nNarSize: {}\n", nar.len());
     project
         .storage
         .put_nar(
             project.id,
-            &store_path[11..43],
+            &path_hash,
             &nar_hash,
             &narinfo,
             nar,
-            crate::server::storage::now_millis(),
+            now_millis(),
         )
         .await
         .unwrap();
@@ -345,17 +300,17 @@ async fn seed_build(f: &Fixture, commit: &Bytes, attr: &str, system: &str, nar: 
         .storage
         .record_builds(
             project.id,
-            &hex_of(commit),
+            &hex::encode(commit),
             &[BuildArtifact {
                 kind: "packages".into(),
                 attr: attr.into(),
                 system: system.into(),
                 store_path: store_path.clone(),
                 nar_hash,
-                nar_sha256,
+                nar_sha256: hex::encode(sha2::Sha256::digest(nar)),
                 nar_size: nar.len() as i64,
             }],
-            crate::server::storage::now_millis(),
+            now_millis(),
         )
         .await
         .unwrap();
@@ -366,13 +321,7 @@ async fn seed_build(f: &Fixture, commit: &Bytes, attr: &str, system: &str, nar: 
 async fn a_selected_package_needs_a_build_of_the_exact_commit_and_pins_it() {
     let (f, first, second) = project().await;
     // A package selected on a draft whose commit has no build can't publish.
-    let body = json!({
-        "tag": "v1",
-        "revision": format!("commit_id({})", hex_of(&first)),
-        "title": "One",
-        "packages": [{ "attr": "tool", "system": "x86_64-linux" }],
-        "publish": true,
-    });
+    let body = release("v1", &first, "One", &["x86_64-linux"], true);
     let (status, body) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "build_not_ready");
@@ -380,17 +329,11 @@ async fn a_selected_package_needs_a_build_of_the_exact_commit_and_pins_it() {
     // A build of the exact commit is pinned, and its NAR is downloadable with the recorded hash.
     let nar = b"a NAR of the tool output";
     let store_path = seed_build(&f, &second, "tool", "x86_64-linux", nar).await;
-    let body = json!({
-        "tag": "v1",
-        "revision": format!("commit_id({})", hex_of(&second)),
-        "title": "One",
-        "packages": [{ "attr": "tool", "system": "x86_64-linux" }],
-        "publish": true,
-    });
-    let (status, release) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "{release}");
-    let downloads = release["downloads"].as_array().unwrap();
-    assert_eq!(downloads.len(), 2, "{release}");
+    let body = release("v1", &second, "One", &["x86_64-linux"], true);
+    let (status, release_view) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{release_view}");
+    let downloads = release_view["downloads"].as_array().unwrap();
+    assert_eq!(downloads.len(), 2, "{release_view}");
     let package = downloads
         .iter()
         .find(|d| d["system"] == "x86_64-linux")
@@ -407,13 +350,7 @@ async fn a_selected_package_needs_a_build_of_the_exact_commit_and_pins_it() {
 
     // A build of another commit never attaches: the release of `first` still fails, even now
     // that `second` has a build.
-    let body = json!({
-        "tag": "v2",
-        "revision": format!("commit_id({})", hex_of(&first)),
-        "title": "Two",
-        "packages": [{ "attr": "tool", "system": "x86_64-linux" }],
-        "publish": true,
-    });
+    let body = release("v2", &first, "Two", &["x86_64-linux"], true);
     let (status, body) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "build_not_ready");
@@ -423,15 +360,7 @@ async fn a_selected_package_needs_a_build_of_the_exact_commit_and_pins_it() {
 async fn a_draft_shows_which_selected_packages_have_a_build() {
     let (f, _first, second) = project().await;
     seed_build(&f, &second, "tool", "x86_64-linux", b"a NAR").await;
-    let body = json!({
-        "tag": "v1",
-        "revision": format!("commit_id({})", hex_of(&second)),
-        "title": "One",
-        "packages": [
-            { "attr": "tool", "system": "x86_64-linux" },
-            { "attr": "tool", "system": "aarch64-linux" },
-        ],
-    });
+    let body = release("v1", &second, "One", &["x86_64-linux", "aarch64-linux"], false);
     let (status, draft) = json_call(&f, &f.alice, "POST", "releases", Some(body)).await;
     assert_eq!(status, StatusCode::CREATED, "{draft}");
     let builds = draft["builds"].as_array().unwrap();

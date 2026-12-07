@@ -2,25 +2,15 @@
 
 use treat::axum::http::StatusCode;
 
-use super::proposals_merge::Fixture;
+use super::fixture::ProjectFixture as Fixture;
 use crate::server::nix_cache::{self, Entry, Export};
-use crate::server::rest;
 
 const PATH: &str = "alice/tool";
 
-/// A REST GET on the project's cache path; gives the status and body's bytes.
+/// A REST GET by alice of the project's cache path; gives the status and the body.
 async fn get(f: &Fixture, resource: &str) -> (StatusCode, Vec<u8>) {
-    let segments: Vec<String> = PATH
-        .split('/')
-        .chain(resource.split('/'))
-        .map(str::to_owned)
-        .collect();
-    let response = rest::project_get(&f.state, &f.alice, &segments, &Vec::new()).await;
-    let status = response.status();
-    let bytes = treat::axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (status, bytes.to_vec())
+    let reply = f.rest_reply(&f.alice, "GET", resource, &[], None).await;
+    (reply.status, reply.body.to_vec())
 }
 
 #[tokio::test]
@@ -32,7 +22,6 @@ async fn serves_cache_info_narinfo_and_nar_for_a_published_entry() {
     assert!(info.contains("StoreDir: /nix/store"));
     assert!(info.contains("WantMassQuery: 1"));
 
-    // Publish a real NAR and read it back through the protocol's three reads.
     let nar = b"a NAR body for the cache".to_vec();
     let hash = nix_cache::nar_hash(&nar);
     let store_path = format!("/nix/store/754mnxiiif3q5jm5qvczm0a0d50bp9zf-demo-{hash}");
@@ -43,12 +32,7 @@ async fn serves_cache_info_narinfo_and_nar_for_a_published_entry() {
         references: vec![],
         deriver: None,
     };
-    let project = f
-        .state
-        .registry
-        .get(&crate::server::reads::project_path(PATH).unwrap())
-        .await
-        .unwrap();
+    let project = f.project().await;
     let path_hash = export.path_hash().to_owned();
     let entry = Entry::new(export, nar.clone()).unwrap();
     nix_cache::publish(&project.storage, &f.state.nix_cache, project.id, &entry)

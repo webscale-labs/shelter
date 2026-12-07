@@ -17,7 +17,7 @@ use treat::axum::body::Body;
 use treat::axum::http::{Request, StatusCode, header};
 use uuid::{Uuid, Version};
 
-use super::{TestStore, prune, router};
+use super::{TestStore, router};
 use crate::AppState;
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
@@ -298,7 +298,7 @@ async fn users_and_projects_reconcile_and_foreign_keys() {
     );
 
     // Create project via HTTP POST and check ERD defaults.
-    let storage_project_id: StorageProjectId = prune::create(&app).await;
+    let storage_project_id: StorageProjectId = super::storage_id(&super::create_project(&app, "alice/demo").await);
     let project_id = ProjectId::from_uuid(storage_project_id.uuid());
 
     let created = project::Entity::find_by_id(project_id.clone())

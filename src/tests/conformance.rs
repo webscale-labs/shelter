@@ -7,24 +7,21 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use bytes::Bytes;
-use http_body_util::BodyExt as _;
 use prost::Message;
 use serde_json::Value;
 use serde_json::json;
 use shelter_proto::pb;
 use shelter_proto::pb::ref_update_result::Outcome;
-use tower::ServiceExt as _;
 use treat::axum::Router;
-use treat::axum::body::Body;
-use treat::axum::http::Request;
 
-use super::TestStore;
+use super::objects::git_format;
+use super::{TestStore, error_code, send};
 use crate::server::project::Limits;
 
 /// Every case runs against a fresh project at this path.
-pub const PROJECT_PATH: &str = "alice/demo";
+const PROJECT_PATH: &str = "alice/demo";
 
-pub fn load(file: &str) -> Vec<Value> {
+fn load(file: &str) -> Vec<Value> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("conformance")
         .join(file);
@@ -46,25 +43,18 @@ pub fn load(file: &str) -> Vec<Value> {
     cases
 }
 
+/// The status, body, and `shelter-error-code` header (if any) of a request.
 async fn call(
     app: &Router,
     method: &str,
     uri: &str,
     body: Vec<u8>,
 ) -> (u16, Bytes, Option<String>) {
-    let request = Request::builder()
-        .method(method)
-        .uri(uri)
-        .body(Body::from(body))
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    let status = response.status().as_u16();
-    let code_header = response
-        .headers()
-        .get("shelter-error-code")
-        .map(|value| value.to_str().unwrap().to_owned());
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    (status, body, code_header)
+    let reply = send(app, method, uri, &[], body).await;
+    let code = Some(error_code(&reply.headers))
+        .filter(|code| !code.is_empty())
+        .map(str::to_owned);
+    (reply.status.as_u16(), reply.body, code)
 }
 
 fn hex_bytes(value: &Value) -> Result<Bytes, String> {
@@ -316,31 +306,16 @@ async fn run_step(
     }
 }
 
-/// Runs one case on a fresh server; returns the first failing step.
-pub async fn run_case(case: &Value) -> Result<(), String> {
+async fn run_case(case: &Value) -> Result<(), String> {
     let store = TestStore::new().await;
     let state = store.state(Limits::default()).await;
     let app = super::router(state.clone());
     let create = pb::CreateProjectRequest {
-        object_format: Some(pb::ObjectFormat {
-            name: "git".into(),
-            object_id_length: 20,
-            change_id_length: 16,
-            root_commit_id: Bytes::from(vec![0; 20]),
-            root_change_id: Bytes::from(vec![0; 16]),
-            empty_tree_id: Bytes::from(
-                hex::decode("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap(),
-            ),
-        }),
+        object_format: Some(git_format()),
         ..Default::default()
     };
-    let (status, body, _) = call(
-        &app,
-        "POST",
-        &format!("/api/shelter/v1/projects/{PROJECT_PATH}"),
-        create.encode_to_vec(),
-    )
-    .await;
+    let uri = super::project_uri(PROJECT_PATH);
+    let (status, body, _) = call(&app, "POST", &uri, create.encode_to_vec()).await;
     if status != 201 {
         return Err(format!("creating the project failed: {status} {body:?}"));
     }
@@ -353,18 +328,13 @@ pub async fn run_case(case: &Value) -> Result<(), String> {
     };
     super::set_trunk_rules(&state, PROJECT_PATH, rules).await;
     let mut saved = HashMap::new();
-    let steps = case["setup"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|step| ("setup", step))
-        .chain(
-            case["steps"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|step| ("steps", step)),
-        );
+    let steps = ["setup", "steps"].into_iter().flat_map(|section| {
+        case[section]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(move |step| (section, step))
+    });
     for (index, (section, step)) in steps.enumerate() {
         run_step(&app, step, &mut saved)
             .await

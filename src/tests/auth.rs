@@ -21,6 +21,8 @@ use tokio::net::TcpListener;
 use tower::ServiceExt as _;
 use treat::RequestContext;
 use treat::axum::body::Body;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use treat::axum::extract::{Path, State};
 use treat::axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use treat::axum::routing::{get, post};
@@ -28,12 +30,12 @@ use treat::axum::{Form, Json, Router};
 use treat::extract::{Extract, FromTreatRequest};
 use treat_auth::{Callback, NativeResponse, SqlStore};
 
-use super::api::create_project;
-use super::{TestStore, router, temp_project};
+
+use super::{TestStore, create_project, router, temp_project};
 use crate::AppState;
 use crate::server::auth::{
-    Admin, AuthConfig, GITHUB_PROVIDER, GitHubEndpoints, SignedIn, parse_github_logins,
-    sync_github_profile,
+    Admin, AuthConfig, GITHUB_PROVIDER, GitHubEndpoints, ReadCaller, SignedIn,
+    parse_github_logins, sync_github_profile,
 };
 use crate::server::entities::{project, project_collaborator, server_invite, user};
 use crate::server::enums::ProjectRole;
@@ -410,12 +412,42 @@ async fn github_oauth_admin_invites_email_fallback_and_guards() {
             .await
             .is_err()
     );
+}
 
-    // Sanity check helper for admin login parsing.
+#[test]
+fn github_logins_are_trimmed_unprefixed_and_lowercased() {
     assert_eq!(
         parse_github_logins(" @Alice , bob, , "),
         BTreeSet::from(["alice".to_owned(), "bob".to_owned()])
     );
+}
+
+#[tokio::test]
+async fn rest_reads_take_an_api_token_as_the_basic_password() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let nix = super::user_with_token(&state, "nix", false).await;
+    let parts = |authorization: &str| {
+        Request::builder()
+            .uri("/api/v1/projects/alice/tool/releases/v1/tool-1.tar.gz")
+            .header(header::AUTHORIZATION, authorization)
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0
+    };
+    for authorization in [nix.basic(), nix.bearer()] {
+        let caller = super::extract::<ReadCaller>(&state, &parts(&authorization))
+            .await
+            .unwrap();
+        assert_eq!(caller.0.id, nix.user.id);
+    }
+    let wrong = format!("Basic {}", BASE64.encode("nix:wrong"));
+    let err = super::extract::<ReadCaller>(&state, &parts(&wrong))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
 }
 
 /// Sends `body` to `uri` through the test API, with `Authorization: Bearer <token>` when
@@ -512,7 +544,7 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
     assert_eq!(names, ["ci", "laptop"]);
 
     let app = router(state.clone());
-    create_project(&app, "/api/shelter/v1/projects/alice/demo").await;
+    create_project(&app, "alice/demo").await;
     let has = pb::HasRequest::default().encode_to_vec();
     let has_uri = "/api/shelter/v1/projects/alice/demo/has";
 
@@ -537,7 +569,7 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
             .uri(has_uri)
             .header(
                 header::AUTHORIZATION,
-                format!("Basic {}", super::base64(&credentials)),
+                format!("Basic {}", BASE64.encode(&credentials)),
             )
             .body(Body::from(has.clone()))
             .unwrap();

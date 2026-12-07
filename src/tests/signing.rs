@@ -2,9 +2,7 @@
 //! [`crate::server::signing_keys`]): signatures made the way Git and jj make them, the REST
 //! key API, and the merge gate's need for verified signatures.
 
-use chrono::Utc;
 use jj_lib::backend::{ChangeId, CommitId, SecureSig};
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait as _};
 use serde_json::{Value, json};
 use ssh_key::private::{Ed25519Keypair, KeypairData};
 use ssh_key::{HashAlg, LineEnding, PrivateKey};
@@ -12,7 +10,8 @@ use treat::axum::body::Body;
 use treat::axum::http::StatusCode;
 use treat::axum::response::Response;
 
-use super::TestStore;
+use super::objects::{COMMIT_TIME, change, commit_body, git_format};
+use super::{TestStore, body_bytes, insert_user};
 use crate::AppState;
 use crate::server::entities::user;
 use crate::server::enums::ProjectRole;
@@ -20,30 +19,20 @@ use crate::server::project::Limits;
 use crate::server::proposals::stack::{self, GroupStatus, MergeSettings, Stack, StackCommit};
 use crate::server::signing::{CommitSignature, KeyRing};
 use crate::server::signing_keys;
-use crate::server::typeid::UserId;
 
-/// The Ed25519 key with the seed `[seed; 32]`, commented `comment`.
 fn key(seed: u8, comment: &str) -> PrivateKey {
     let keypair = Ed25519Keypair::from_seed(&[seed; 32]);
     PrivateKey::new(KeypairData::from(keypair), comment).unwrap()
 }
 
-/// The OpenSSH public key line of `key`, with its comment.
 fn public_line(key: &PrivateKey) -> String {
     key.public_key().to_openssh().unwrap()
 }
 
-/// A commit object without a signature.
 fn unsigned_commit(message: &str) -> Vec<u8> {
-    format!(
-        "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
-         author Alice <alice@example.com> 1700000000 +0100\n\
-         committer Alice <alice@example.com> 1700000000 +0100\n\
-         change-id zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n\
-         \n\
-         {message}\n"
-    )
-    .into_bytes()
+    let tree = git_format().empty_tree_id;
+    let headers = format!("change-id {}\n", change(0));
+    commit_body(&tree, &[], COMMIT_TIME, &headers, &format!("{message}\n"))
 }
 
 /// `unsigned` with the armored signature `armor` as its `gpgsig` header, placed after the
@@ -75,29 +64,8 @@ fn sign(unsigned: &[u8], key: &PrivateKey, namespace: &str) -> Vec<u8> {
     with_gpgsig(unsigned, &armor)
 }
 
-async fn insert_user(state: &AppState, name: &str) -> user::Model {
-    user::ActiveModel {
-        id: Set(UserId::new()),
-        display_name: Set(name.to_owned()),
-        username: Set(name.to_owned()),
-        email: Set(format!("{name}@example.test")),
-        bio: Set(String::new()),
-        avatar_url: Set(None),
-        is_admin: Set(false),
-        created_at: Set(Utc::now()),
-        ..Default::default()
-    }
-    .insert(&state.db)
-    .await
-    .unwrap()
-}
-
 async fn json_body(response: Response) -> Value {
-    let bytes = http_body_util::BodyExt::collect(response.into_body())
-        .await
-        .unwrap()
-        .to_bytes();
-    serde_json::from_slice(&bytes).unwrap()
+    serde_json::from_slice(&body_bytes(response).await).unwrap()
 }
 
 async fn rest_add(state: &AppState, caller: &user::Model, body: Value) -> Response {
@@ -108,7 +76,7 @@ async fn rest_add(state: &AppState, caller: &user::Model, body: Value) -> Respon
 async fn signatures_verify_only_with_registered_keys_of_active_users() {
     let store = TestStore::new().await;
     let state = store.state(Limits::default()).await;
-    let alice = insert_user(&state, "alice").await;
+    let alice = insert_user(&state, "alice", false).await;
     let registered = key(1, "alice@laptop");
     let stranger = key(2, "");
     let added = signing_keys::add(&state.db, &alice, "", &public_line(&registered))
@@ -164,31 +132,18 @@ async fn signatures_verify_only_with_registered_keys_of_active_users() {
     );
     assert_eq!(keys.verify_payload(&garbage), CommitSignature::Unverified);
 
-    // A ban (treat-auth's account mark) takes the user's keys out of the ring.
-    store_ban(&state, &alice).await;
+    // A ban takes the user's keys out of the ring.
+    state.auth.ban(&alice.id).await.unwrap();
     let keys = KeyRing::load(&state.db).await.unwrap();
     assert_eq!(keys.verify_payload(&signed), CommitSignature::Unverified);
-}
-
-/// Marks `user` banned in treat-auth's account table.
-async fn store_ban(state: &AppState, user: &user::Model) {
-    state
-        .db
-        .execute_unprepared(&format!(
-            "INSERT INTO treat_auth_accounts (user_id, email, session_version, email_verified, banned)
-             VALUES ('{}', NULL, x'00', TRUE, TRUE)",
-            user.id
-        ))
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
 async fn rest_adds_lists_and_deletes_signing_keys() {
     let store = TestStore::new().await;
     let state = store.state(Limits::default()).await;
-    let alice = insert_user(&state, "alice").await;
-    let bob = insert_user(&state, "bob").await;
+    let alice = insert_user(&state, "alice", false).await;
+    let bob = insert_user(&state, "bob", false).await;
     let laptop = key(1, "alice@laptop");
 
     let response = rest_add(
@@ -276,7 +231,7 @@ async fn rest_adds_lists_and_deletes_signing_keys() {
 async fn signature_gate_needs_verified_signatures() {
     let store = TestStore::new().await;
     let state = store.state(Limits::default()).await;
-    let alice = insert_user(&state, "alice").await;
+    let alice = insert_user(&state, "alice", false).await;
     let registered = key(1, "");
     signing_keys::add(&state.db, &alice, "", &public_line(&registered))
         .await

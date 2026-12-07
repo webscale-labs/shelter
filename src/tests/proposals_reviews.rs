@@ -2,268 +2,75 @@
 //! [`crate::server::proposals::evolution`]): reviews and approvals, `Viewed` and reviewed marks,
 //! the timeline, the Evolution matrix, and interdiffs.
 
-use bytes::Bytes;
+use std::ops::Deref;
+
+
 use chrono::Utc;
-use jj_lib::backend::ChangeId;
-use prost::Message as _;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{Value, json};
-use shelter_proto::ObjectKind;
-use shelter_proto::git;
-use shelter_proto::pack::PackWriter;
-use shelter_proto::pb;
-use treat::axum::body::Body;
 use treat::axum::http::StatusCode;
 
-use super::TestStore;
-use super::api::create_project;
-use crate::AppState;
-use crate::server::api;
+use super::fixture::ProjectFixture;
+use super::objects::{Objects, change};
+use super::{TestUser, code, update};
 use crate::server::entities::{
-    project_collaborator, proposal_diff_comment, proposal_diff_thread, proposal_merge_group,
-    proposal_revision, thread_comment, user,
+    proposal_diff_comment, proposal_diff_thread, proposal_merge_group, proposal_review,
+    proposal_revision, thread_comment,
 };
 use crate::server::enums::{DiffSide, ProjectRole, ProposalGroupState, ProposalMergeStrategy};
-use crate::server::project::Limits;
-use crate::server::proposals::rows;
-use crate::server::rest;
-use crate::server::storage::ProjectPath;
+
 use crate::server::typeid::{
-    ProjectCollaboratorId, ProposalDiffCommentId, ProposalDiffThreadId, ProposalMergeGroupId,
-    ThreadCommentId, UserId,
+    ProposalDiffCommentId, ProposalDiffThreadId, ProposalMergeGroupId, ThreadCommentId,
 };
 
 const PATH: &str = "alice/reviews";
-const PROJECT: &str = "/api/shelter/v1/projects/alice/reviews";
 
-/// Raw Git objects of one pack.
-struct Objects {
-    writer: PackWriter,
-}
-
-impl Objects {
-    fn new() -> Self {
-        Self {
-            writer: PackWriter::new(),
-        }
-    }
-
-    fn raw(&mut self, kind: ObjectKind, payload: &[u8]) -> Bytes {
-        let id = Bytes::from(git::object_id(kind, payload, 20).unwrap());
-        self.writer
-            .push_object(kind, &id, payload, None, 3)
-            .unwrap();
-        id
-    }
-
-    /// A tree of files, given in name order.
-    fn tree(&mut self, files: &[(&str, &str)]) -> Bytes {
-        let mut payload = Vec::new();
-        for (name, content) in files {
-            let blob = self.raw(ObjectKind::File, content.as_bytes());
-            payload.extend_from_slice(format!("100644 {name}\0").as_bytes());
-            payload.extend_from_slice(&blob);
-        }
-        self.raw(ObjectKind::Tree, &payload)
-    }
-
-    /// A commit with the change ID `[seed; 16]`.
-    fn commit(
-        &mut self,
-        seed: u8,
-        parents: &[&Bytes],
-        files: &[(&str, &str)],
-        description: &str,
-    ) -> Bytes {
-        let tree = self.tree(files);
-        let mut body = format!("tree {}\n", hex::encode(&tree));
-        for parent in parents {
-            body.push_str(&format!("parent {}\n", hex::encode(parent)));
-        }
-        body.push_str("author Alice <alice@example.com> 1700000000 +0100\n");
-        body.push_str("committer Alice <alice@example.com> 1700000000 +0100\n");
-        body.push_str(&format!(
-            "change-id {}\n",
-            git::encode_reverse_hex(&[seed; 16])
-        ));
-        body.push_str(&format!("\n{description}\n"));
-        self.raw(ObjectKind::Commit, body.as_bytes())
-    }
-
-    fn finish(self) -> Bytes {
-        Bytes::from(self.writer.finish_to_vec().0)
-    }
-}
-
-/// The reverse-hex change ID `[seed; 16]`.
-fn change(seed: u8) -> String {
-    ChangeId::new(vec![seed; 16]).reverse_hex()
-}
-
-fn update(name: &str, expected: Option<&Bytes>, new: Option<&Bytes>) -> pb::RefUpdate {
-    pb::RefUpdate {
-        name: name.into(),
-        expected: expected.map(|id| pb::RefTarget::normal(id.clone())),
-        new_target: new.map(|id| pb::RefTarget::normal(id.clone())),
-        force: false,
-    }
-}
-
-async fn insert_user(state: &AppState, name: &str) -> user::Model {
-    user::ActiveModel {
-        id: Set(UserId::new()),
-        display_name: Set(name.to_owned()),
-        username: Set(name.to_owned()),
-        email: Set(format!("{name}@example.test")),
-        bio: Set(String::new()),
-        avatar_url: Set(None),
-        is_admin: Set(false),
-        created_at: Set(Utc::now()),
-        ..Default::default()
-    }
-    .insert(&state.db)
-    .await
-    .unwrap()
-}
-
+/// A project that bob and carol maintain.
 struct Fixture {
-    _store: TestStore,
-    state: AppState,
-    alice: user::Model,
-    /// A maintainer.
-    bob: user::Model,
-    /// A maintainer.
-    carol: user::Model,
+    project: ProjectFixture,
     /// Neither author nor maintainer.
-    dave: user::Model,
+    erin: TestUser,
+}
+
+impl Deref for Fixture {
+    type Target = ProjectFixture;
+
+    fn deref(&self) -> &ProjectFixture {
+        &self.project
+    }
 }
 
 impl Fixture {
     async fn new() -> Self {
-        let store = TestStore::new().await;
-        let state = store.state(Limits::default()).await;
-        let app = super::router(state.clone());
-        create_project(&app, PROJECT).await;
-        let alice = insert_user(&state, "alice").await;
-        let bob = insert_user(&state, "bob").await;
-        let carol = insert_user(&state, "carol").await;
-        let dave = insert_user(&state, "dave").await;
-        // Alice owns the project, so her pushes may move its default bookmark.
-        super::set_owner(&state, PATH, &alice).await;
-        let project_id = rows::project_id(
-            &state
-                .registry
-                .get(&ProjectPath::parse(PATH).unwrap())
-                .await
-                .unwrap(),
-        );
-        for maintainer in [&bob, &carol] {
-            project_collaborator::ActiveModel {
-                id: Set(ProjectCollaboratorId::new()),
-                project_id: Set(project_id.clone()),
-                user_id: Set(maintainer.id.clone()),
-                role: Set(ProjectRole::Maintainer),
-                pending_invite: Set(false),
-                created_at: Set(Utc::now()),
-            }
-            .insert(&state.db)
-            .await
-            .unwrap();
+        let project = ProjectFixture::new(PATH).await;
+        for maintainer in [&project.bob, &project.carol] {
+            project
+                .collaborate(maintainer, ProjectRole::Maintainer, false)
+                .await;
         }
-        Self {
-            _store: store,
-            state,
-            alice,
-            bob,
-            carol,
-            dave,
-        }
-    }
-
-    /// Pushes `objects` and bookmark updates as alice; the push must be accepted.
-    async fn push(&self, objects: Objects, bookmarks: Vec<pb::RefUpdate>) {
-        let request = pb::PushRequest {
-            pack: objects.finish(),
-            bookmarks,
-            client: "test".into(),
-            ..Default::default()
-        };
-        let response = api::project_post(
-            &self.state,
-            &format!("{PATH}/push"),
-            Vec::new(),
-            Body::from(request.encode_to_vec()),
-            &self.alice,
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = http_body_util::BodyExt::collect(response.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        let response = pb::PushResponse::decode(bytes).unwrap();
-        assert!(response.accepted, "{response:?}");
-    }
-
-    async fn rest(
-        &self,
-        caller: &user::Model,
-        method: &str,
-        resource: &str,
-        query: &[(&str, &str)],
-        body: Option<Value>,
-    ) -> (StatusCode, Value) {
-        let segments: Vec<String> = PATH
-            .split('/')
-            .chain(resource.split('/'))
-            .map(str::to_owned)
-            .collect();
-        let query: Vec<(String, String)> = query
-            .iter()
-            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-            .collect();
-        let body = Body::from(body.map(|body| body.to_string()).unwrap_or_default());
-        let state = &self.state;
-        let response = match method {
-            "GET" => rest::project_get(state, caller, &segments, &query).await,
-            "POST" => rest::project_post(state, caller, &segments, &query, body).await,
-            "PATCH" => rest::project_patch(state, caller, &segments, body).await,
-            "PUT" => rest::project_put(state, caller, &segments, body).await,
-            "DELETE" => rest::project_delete(state, caller, &segments).await,
-            _ => unreachable!("{method}"),
-        };
-        let status = response.status();
-        let bytes = http_body_util::BodyExt::collect(response.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        (status, serde_json::from_slice(&bytes).unwrap())
+        let erin = super::user_with_token(&project.state, "erin", false).await;
+        Self { project, erin }
     }
 
     /// A successful GET of `resource` by `caller`.
-    async fn get(&self, caller: &user::Model, resource: &str, query: &[(&str, &str)]) -> Value {
+    async fn get(&self, caller: &TestUser, resource: &str, query: &[(&str, &str)]) -> Value {
         let (status, body) = self.rest(caller, "GET", resource, query, None).await;
         assert_eq!(status, StatusCode::OK, "{resource}: {body}");
         body
     }
 
     /// A review by `caller`; gives the status and body.
-    async fn review(&self, caller: &user::Model, body: Value) -> (StatusCode, Value) {
+    async fn review(&self, caller: &TestUser, body: Value) -> (StatusCode, Value) {
         self.rest(caller, "POST", "proposals/1/reviews", &[], Some(body))
             .await
     }
 
     /// A mark by `caller`; must succeed and gives the progress.
-    async fn mark(&self, caller: &user::Model, method: &str, resource: &str) -> Value {
+    async fn mark(&self, caller: &TestUser, method: &str, resource: &str) -> Value {
         let (status, body) = self.rest(caller, method, resource, &[], None).await;
         assert_eq!(status, StatusCode::OK, "{method} {resource}: {body}");
         body
     }
-}
-
-fn code(body: &Value) -> &str {
-    body["code"].as_str().unwrap()
 }
 
 /// The approval counts of the groups of a detail.
@@ -289,15 +96,14 @@ fn transitions(row: &Value) -> Vec<Value> {
 #[tokio::test]
 async fn reviews_marks_timeline_evolution_and_interdiffs() {
     let f = Fixture::new().await;
-    // Revision 1: change 10 edits a.txt, change 11 edits b.txt.
     let mut objects = Objects::new();
-    let t1 = objects.commit(1, &[], &[("a.txt", "a\n"), ("b.txt", "b\n")], "trunk");
-    let c1 = objects.commit(10, &[&t1], &[("a.txt", "a1\n"), ("b.txt", "b\n")], "edit a");
-    let c2 = objects.commit(
+    let t1 = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let c1 = objects.commit_files(10, &[&t1], "edit a", &[("a.txt", "a1\n"), ("b.txt", "b\n")]);
+    let c2 = objects.commit_files(
         11,
         &[&c1],
-        &[("a.txt", "a1\n"), ("b.txt", "b1\n")],
         "edit b",
+        &[("a.txt", "a1\n"), ("b.txt", "b1\n")],
     );
     f.push(
         objects,
@@ -369,40 +175,35 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
     assert_eq!(approvals(&detail), [1, 0]);
     assert_eq!(detail["groups"][0]["approved_by"], json!(["bob"]));
 
-    // A conversation comment between the reviews.
-    let row = rows::by_number(
-        &f.state.db,
-        &rows::project_id(
-            &f.state
-                .registry
-                .get(&ProjectPath::parse(PATH).unwrap())
-                .await
-                .unwrap(),
-        ),
-        1,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    thread_comment::ActiveModel {
-        id: Set(ThreadCommentId::new()),
-        work_item_id: Set(row.proposal.work_item_id.clone()),
-        author_id: Set(f.carol.id.clone()),
-        content: Set("Looks good so far".into()),
-        created_at: Set(Utc::now()),
-        updated_at: Set(Utc::now()),
-    }
-    .insert(&f.state.db)
-    .await
-    .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-
     let (status, carol_review) = f.review(&f.carol, json!({ "state": "approved" })).await;
     assert_eq!(status, StatusCode::CREATED, "{carol_review}");
     assert_eq!(carol_review["group_id"], Value::Null);
     assert_eq!(carol_review["commits"].as_array().unwrap().len(), 2);
     let detail = f.get(&f.alice, "proposals/1", &[]).await;
     assert_eq!(approvals(&detail), [2, 1]);
+
+    // A conversation comment just before carol's review.
+    let row = f.row(1).await.unwrap();
+    let carol_reviewed = proposal_review::Entity::find()
+        .filter(proposal_review::Column::ProposalId.eq(row.proposal.id.clone()))
+        .filter(proposal_review::Column::UserId.eq(f.carol.id.clone()))
+        .one(&f.state.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .created_at;
+    let commented = carol_reviewed - chrono::TimeDelta::microseconds(1);
+    thread_comment::ActiveModel {
+        id: Set(ThreadCommentId::new()),
+        work_item_id: Set(row.proposal.work_item_id.clone()),
+        author_id: Set(f.carol.id.clone()),
+        content: Set("Looks good so far".into()),
+        created_at: Set(commented),
+        updated_at: Set(commented),
+    }
+    .insert(&f.state.db)
+    .await
+    .unwrap();
 
     // A pending diff comment of bob's is submitted with his next review.
     let thread = proposal_diff_thread::ActiveModel {
@@ -460,7 +261,6 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
         .collect();
     assert_eq!(states, ["commented", "approved", "approved", "commented"]);
 
-    // Bob marks both files viewed and both changes reviewed.
     let (status, body) = f
         .rest(&f.bob, "PUT", "proposals/1/files/viewed/z.txt", &[], None)
         .await;
@@ -515,20 +315,9 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
     let progress = f.get(&f.alice, "proposals/1/progress", &[]).await;
     assert_eq!(progress["files_viewed"], 0);
 
-    // Revision 2 rewrites change 11 (b.txt) and adds change 12 (c.txt).
     let mut objects = Objects::new();
-    let c2b = objects.commit(
-        11,
-        &[&c1],
-        &[("a.txt", "a1\n"), ("b.txt", "b2\n")],
-        "edit b",
-    );
-    let c3 = objects.commit(
-        12,
-        &[&c2b],
-        &[("a.txt", "a1\n"), ("b.txt", "b2\n"), ("c.txt", "c\n")],
-        "add c",
-    );
+    let c2b = objects.commit_files(11, &[&c1], "edit b", &[("a.txt", "a1\n"), ("b.txt", "b2\n")]);
+    let c3 = objects.commit_files(12, &[&c2b], "add c", &[("a.txt", "a1\n"), ("b.txt", "b2\n"), ("c.txt", "c\n")]);
     f.push(objects, vec![update("feature", Some(&c2), Some(&c3))])
         .await;
     let progress = f.get(&f.bob, "proposals/1/progress", &[]).await;
@@ -540,7 +329,6 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
     let detail = f.get(&f.alice, "proposals/1", &[]).await;
     assert_eq!(detail["proposal"]["revision"], 2);
     assert_eq!(approvals(&detail), [2, 0]);
-    // Unmarking.
     let progress = f
         .mark(
             &f.bob,
@@ -556,28 +344,16 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
     f.mark(&f.bob, "PUT", "proposals/1/files/viewed/b.txt")
         .await;
 
-    // Revision 3 rewrites change 10 (a.txt); changes 11 and 12 only rebase.
     let mut objects = Objects::new();
-    let c1c = objects.commit(10, &[&t1], &[("a.txt", "a2\n"), ("b.txt", "b\n")], "edit a");
-    let c2c = objects.commit(
-        11,
-        &[&c1c],
-        &[("a.txt", "a2\n"), ("b.txt", "b2\n")],
-        "edit b",
-    );
-    let c3c = objects.commit(
-        12,
-        &[&c2c],
-        &[("a.txt", "a2\n"), ("b.txt", "b2\n"), ("c.txt", "c\n")],
-        "add c",
-    );
+    let c1c = objects.commit_files(10, &[&t1], "edit a", &[("a.txt", "a2\n"), ("b.txt", "b\n")]);
+    let c2c = objects.commit_files(11, &[&c1c], "edit b", &[("a.txt", "a2\n"), ("b.txt", "b2\n")]);
+    let c3c = objects.commit_files(12, &[&c2c], "add c", &[("a.txt", "a2\n"), ("b.txt", "b2\n"), ("c.txt", "c\n")]);
     f.push(objects, vec![update("feature", Some(&c3), Some(&c3c))])
         .await;
     // b.txt's combined diff is unchanged, so it stays viewed.
     let progress = f.get(&f.bob, "proposals/1/progress", &[]).await;
     assert_eq!(progress["viewed_files"], json!(["b.txt"]));
 
-    // Evolution.
     let evolution = f.get(&f.bob, "proposals/1/evolution", &[]).await;
     let versions: Vec<i64> = evolution["revisions"]
         .as_array()
@@ -616,7 +392,6 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
     assert_eq!(rows[2]["cells"][0]["commit_id"], Value::Null);
     assert_eq!(rows[2]["description"], "add c");
 
-    // Interdiffs.
     let statuses = |interdiff: &Value| -> Vec<(String, String)> {
         interdiff["changes"]
             .as_array()
@@ -689,7 +464,6 @@ async fn reviews_marks_timeline_evolution_and_interdiffs() {
         (StatusCode::NOT_FOUND, "revision_not_found")
     );
 
-    // The timeline, oldest first.
     let timeline = f.get(&f.bob, "proposals/1/timeline", &[]).await;
     let items = timeline.as_array().unwrap();
     let times: Vec<&str> = items
@@ -765,26 +539,12 @@ async fn create_proposal(f: &Fixture) {
     assert_eq!(status, StatusCode::CREATED, "{detail}");
 }
 
-/// Proposal #1's row.
-async fn proposal_row(f: &Fixture) -> rows::Row {
-    let project = f
-        .state
-        .registry
-        .get(&ProjectPath::parse(PATH).unwrap())
-        .await
-        .unwrap();
-    rows::by_number(&f.state.db, &rows::project_id(&project), 1)
-        .await
-        .unwrap()
-        .unwrap()
-}
-
 #[tokio::test]
 async fn reviews_check_the_head_and_count_only_maintainer_approvals() {
     let f = Fixture::new().await;
     let mut objects = Objects::new();
-    let t1 = objects.commit(1, &[], &[("a.txt", "a\n")], "trunk");
-    let c1 = objects.commit(10, &[&t1], &[("a.txt", "a1\n")], "edit a");
+    let t1 = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+    let c1 = objects.commit_files(10, &[&t1], "edit a", &[("a.txt", "a1\n")]);
     f.push(
         objects,
         vec![
@@ -796,7 +556,7 @@ async fn reviews_check_the_head_and_count_only_maintainer_approvals() {
     create_proposal(&f).await;
 
     // A non-maintainer's approval is recorded and shown, but does not count.
-    let (status, review) = f.review(&f.dave, json!({ "state": "approved" })).await;
+    let (status, review) = f.review(&f.erin, json!({ "state": "approved" })).await;
     assert_eq!(status, StatusCode::CREATED, "{review}");
     assert_eq!(review["counts"], false);
     let (status, review) = f
@@ -819,11 +579,11 @@ async fn reviews_check_the_head_and_count_only_maintainer_approvals() {
             )
         })
         .collect();
-    assert_eq!(counts, [("dave", false), ("bob", true)]);
+    assert_eq!(counts, [("erin", false), ("bob", true)]);
 
     // A push moves the head: a review of the head the reviewer saw is stale, and not recorded.
     let mut objects = Objects::new();
-    let c2 = objects.commit(10, &[&t1], &[("a.txt", "a2\n")], "edit a");
+    let c2 = objects.commit_files(10, &[&t1], "edit a", &[("a.txt", "a2\n")]);
     f.push(objects, vec![update("feature", Some(&c1), Some(&c2))])
         .await;
     let (status, body) = f
@@ -858,8 +618,8 @@ async fn reviews_check_the_head_and_count_only_maintainer_approvals() {
 async fn a_review_racing_a_close_never_lands_on_the_closed_proposal() {
     let f = Fixture::new().await;
     let mut objects = Objects::new();
-    let t1 = objects.commit(1, &[], &[("a.txt", "a\n")], "trunk");
-    let c1 = objects.commit(10, &[&t1], &[("a.txt", "a1\n")], "edit a");
+    let t1 = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+    let c1 = objects.commit_files(10, &[&t1], "edit a", &[("a.txt", "a1\n")]);
     f.push(
         objects,
         vec![
@@ -897,7 +657,7 @@ async fn a_review_racing_a_close_never_lands_on_the_closed_proposal() {
         assert_eq!(closed, StatusCode::OK, "{close_body}");
         match reviewed {
             StatusCode::CREATED => {
-                let closed_at = proposal_row(&f).await.proposal.closed_at.unwrap();
+                let closed_at = f.row(1).await.unwrap().proposal.closed_at.unwrap();
                 let created = chrono::DateTime::parse_from_rfc3339(
                     review_body["created_at"].as_str().unwrap(),
                 )
@@ -920,9 +680,9 @@ async fn evolution_classifies_a_missing_change_by_the_merges_of_its_time() {
     let f = Fixture::new().await;
     // Revision 1: changes 10 and 11; revision 2 abandons 10; revision 3 restores it.
     let mut objects = Objects::new();
-    let t1 = objects.commit(1, &[], &[("a.txt", "a\n"), ("b.txt", "b\n")], "trunk");
-    let a = objects.commit(10, &[&t1], &[("a.txt", "a1\n"), ("b.txt", "b\n")], "edit a");
-    let b = objects.commit(11, &[&a], &[("a.txt", "a1\n"), ("b.txt", "b1\n")], "edit b");
+    let t1 = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let a = objects.commit_files(10, &[&t1], "edit a", &[("a.txt", "a1\n"), ("b.txt", "b\n")]);
+    let b = objects.commit_files(11, &[&a], "edit b", &[("a.txt", "a1\n"), ("b.txt", "b1\n")]);
     f.push(
         objects,
         vec![
@@ -933,12 +693,12 @@ async fn evolution_classifies_a_missing_change_by_the_merges_of_its_time() {
     .await;
     create_proposal(&f).await;
     let mut objects = Objects::new();
-    let b2 = objects.commit(11, &[&t1], &[("a.txt", "a\n"), ("b.txt", "b1\n")], "edit b");
+    let b2 = objects.commit_files(11, &[&t1], "edit b", &[("a.txt", "a\n"), ("b.txt", "b1\n")]);
     f.push(objects, vec![update("feature", Some(&b), Some(&b2))])
         .await;
     f.push(Objects::new(), vec![update("feature", Some(&b2), Some(&b))])
         .await;
-    let row = proposal_row(&f).await;
+    let row = f.row(1).await.unwrap();
     let revisions = proposal_revision::Entity::find()
         .filter(proposal_revision::Column::ProposalId.eq(row.proposal.id.clone()))
         .all(&f.state.db)

@@ -5,121 +5,22 @@
 //! fetches, `push`, `fsck`) under both Protocol v1 and Protocol v2.
 
 use std::path::Path;
-use std::process::Command;
 
 use bytes::Bytes;
-use http_body_util::BodyExt as _;
 use prost::Message as _;
 use shelter_proto::ObjectKind;
-use shelter_proto::git::object_id;
-use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
-use tower::ServiceExt as _;
+use std::process::Command;
 use treat::axum::Router;
-use treat::axum::body::Body;
-use treat::axum::http::Request;
 use treat::axum::http::StatusCode;
 
-use super::TestStore;
+use super::objects::{COMMIT_TIME, Objects, commit_body, git_format};
+use super::{
+    TestStore, call, create_project, create_project_with, error_code, project_uri, send, update,
+};
 use crate::server::project::Limits;
 
-const ROOT: [u8; 20] = [0; 20];
-const EMPTY_TREE_HEX: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
-fn git_format() -> pb::ObjectFormat {
-    pb::ObjectFormat {
-        name: "git".into(),
-        object_id_length: 20,
-        change_id_length: 16,
-        root_commit_id: Bytes::from_static(&ROOT),
-        root_change_id: Bytes::from(vec![0; 16]),
-        empty_tree_id: Bytes::from(hex::decode(EMPTY_TREE_HEX).unwrap()),
-    }
-}
-
-fn raw_tree(entries: &[(&str, &str, &[u8])]) -> Vec<u8> {
-    let mut sorted: Vec<_> = entries.to_vec();
-    sorted.sort_by(|a, b| {
-        shelter_proto::git::git_name_cmp(
-            a.1.as_bytes(),
-            a.0 == "40000",
-            b.1.as_bytes(),
-            b.0 == "40000",
-        )
-    });
-    let mut out = Vec::new();
-    for (mode, name, id) in sorted {
-        out.extend_from_slice(format!("{mode} {name}\0").as_bytes());
-        out.extend_from_slice(id);
-    }
-    out
-}
-
-fn commit_body(tree: &[u8], parent: &[u8], extra_headers: &str, message: &str) -> Vec<u8> {
-    let mut body = format!("tree {}\n", hex::encode(tree));
-    if parent != ROOT {
-        body.push_str(&format!("parent {}\n", hex::encode(parent)));
-    }
-    body.push_str("author Alice <alice@example.com> 1700000000 +0000\n");
-    body.push_str("committer Alice <alice@example.com> 1700000000 +0000\n");
-    body.push_str(extra_headers);
-    body.push('\n');
-    body.push_str(message);
-    body.into_bytes()
-}
-
-struct PackBuilder {
-    writer: PackWriter,
-}
-
-impl PackBuilder {
-    fn new() -> Self {
-        Self {
-            writer: PackWriter::new(),
-        }
-    }
-
-    fn put(&mut self, kind: ObjectKind, payload: &[u8]) -> Bytes {
-        let id = Bytes::from(object_id(kind, payload, 20).unwrap());
-        self.writer
-            .push_object(kind, &id, payload, None, 3)
-            .unwrap();
-        id
-    }
-
-    fn finish(self) -> Bytes {
-        Bytes::from(self.writer.finish_to_vec().0)
-    }
-}
-
-async fn api_post(app: &Router, uri: &str, body: Vec<u8>) -> (StatusCode, Bytes) {
-    let req = Request::builder()
-        .method("POST")
-        .uri(uri)
-        .body(Body::from(body))
-        .unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    (status, bytes)
-}
-
-async fn create_project(app: &Router, path: &str, default_bookmark: &str) -> pb::ProjectInfo {
-    let req = pb::CreateProjectRequest {
-        object_format: Some(git_format()),
-        default_bookmark: default_bookmark.into(),
-        description: String::new(),
-    };
-    let (status, body) = api_post(
-        app,
-        &format!("/api/shelter/v1/projects/{path}"),
-        req.encode_to_vec(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body:?}");
-    pb::ProjectInfo::decode(body).unwrap()
-}
-
+/// Pushes `pack` inline with `bookmarks` and `tags`; the push must be accepted.
 async fn push_inline(
     app: &Router,
     path: &str,
@@ -127,38 +28,13 @@ async fn push_inline(
     bookmarks: Vec<pb::RefUpdate>,
     tags: Vec<pb::RefUpdate>,
 ) -> pb::PushResponse {
-    let req = pb::PushRequest {
-        pack,
-        bookmarks,
+    let request = pb::PushRequest {
         tags,
-        description: "test push".into(),
-        client: "test".into(),
-        ..Default::default()
+        ..super::push_request(pack, bookmarks)
     };
-    let (status, body) = api_post(
-        app,
-        &format!("/api/shelter/v1/projects/{path}/push"),
-        req.encode_to_vec(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
-    let resp = pb::PushResponse::decode(body).unwrap();
-    assert!(resp.accepted, "push rejected: {}", resp.message);
-    resp
-}
-
-fn ref_update(name: &str, old: Option<&Bytes>, new: Option<&Bytes>) -> pb::RefUpdate {
-    let target = |id: Option<&Bytes>| {
-        id.map(|id| pb::RefTarget {
-            terms: vec![id.clone()],
-        })
-    };
-    pb::RefUpdate {
-        name: name.into(),
-        expected: target(old),
-        new_target: target(new),
-        force: false,
-    }
+    let response = super::push(app, path, request).await;
+    assert!(response.accepted, "push rejected: {}", response.message);
+    response
 }
 
 /// Spawns `app` on an ephemeral localhost port and returns `http://127.0.0.1:<port>`.
@@ -172,20 +48,16 @@ async fn spawn_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
 }
 
 async fn git_cmd(cwd: &Path, args: &[&str]) -> std::process::Output {
-    let cwd = cwd.to_path_buf();
-    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    tokio::task::spawn_blocking(move || {
-        Command::new("git")
-            .current_dir(&cwd)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(&args)
-            .output()
-            .expect("failed to execute git")
-    })
-    .await
-    .unwrap()
+    let mut command = Command::new("git");
+    command
+        .current_dir(cwd)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args);
+    tokio::task::spawn_blocking(move || command.output().expect("failed to execute git"))
+        .await
+        .unwrap()
 }
 
 async fn run_git(cwd: &Path, args: &[&str]) -> String {
@@ -203,97 +75,39 @@ async fn run_git(cwd: &Path, args: &[&str]) -> String {
 async fn git_http_status_codes_and_api_isolation() {
     let store = TestStore::new().await;
     let app = store.app(Limits::default()).await;
-    create_project(&app, "alice/demo", "main").await;
+    create_project(&app, "alice/demo").await;
+    let get = |uri: &'static str| send(&app, "GET", uri, &[], Bytes::new());
 
     // Missing project returns 404 plain text (not protobuf).
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/alice/missing.git/info/refs?service=git-upload-pack")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    assert!(resp.headers().get("shelter-error-code").is_none());
+    let reply = get("/alice/missing.git/info/refs?service=git-upload-pack").await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&reply.headers), "");
 
     // git-receive-pack is forbidden on both GET info/refs and POST git-receive-pack.
-    for (method, uri, ct) in [
-        (
-            "GET",
-            "/alice/demo.git/info/refs?service=git-receive-pack",
-            None,
-        ),
-        (
-            "GET",
-            "/alice/demo/info/refs?service=git-receive-pack",
-            None,
-        ),
-        (
-            "POST",
-            "/alice/demo.git/git-receive-pack",
-            Some("application/x-git-receive-pack-request"),
-        ),
-        (
-            "POST",
-            "/alice/demo/git-receive-pack",
-            Some("application/x-git-receive-pack-request"),
-        ),
+    let receive_pack = [("content-type", "application/x-git-receive-pack-request")];
+    for (method, uri, headers) in [
+        ("GET", "/alice/demo.git/info/refs?service=git-receive-pack", &[][..]),
+        ("GET", "/alice/demo/info/refs?service=git-receive-pack", &[]),
+        ("POST", "/alice/demo.git/git-receive-pack", &receive_pack),
+        ("POST", "/alice/demo/git-receive-pack", &receive_pack),
     ] {
-        let mut builder = Request::builder().method(method).uri(uri);
-        if let Some(ct) = ct {
-            builder = builder.header("content-type", ct);
-        }
-        let resp = app
-            .clone()
-            .oneshot(builder.body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+        let reply = send(&app, method, uri, headers, Bytes::new()).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{method} {uri}");
     }
 
     // Dumb HTTP (missing ?service=) on .git/info/refs is forbidden.
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/alice/demo.git/info/refs")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let reply = get("/alice/demo.git/info/refs").await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
 
     // Shelter protocol routes remain untouched and return protobuf errors.
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/shelter/v1/info/refs?service=git-upload-pack")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    assert_eq!(resp.headers()["content-type"], "application/x-protobuf");
+    let reply = get("/api/shelter/v1/info/refs?service=git-upload-pack").await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(reply.headers["content-type"], "application/x-protobuf");
 
     // The rest of `/api/` is not the protocol's: no protobuf error body there.
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/info")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    assert!(!resp.headers().contains_key("shelter-error-code"));
+    let reply = get("/api/v1/info").await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&reply.headers), "");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -301,78 +115,62 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
     let store = TestStore::new().await;
     let app = store.app(Limits::default()).await;
 
-    // Create a project with a custom default bookmark `trunk`.
-    create_project(&app, "acme/demo", "trunk").await;
+    let trunk = pb::CreateProjectRequest {
+        default_bookmark: "trunk".into(),
+        ..Default::default()
+    };
+    create_project_with(&app, "acme/demo", trunk).await;
 
     // Commit 1: empty tree (exercises empty-tree inclusion in Git packfiles).
-    let empty_tree = Bytes::from(hex::decode(EMPTY_TREE_HEX).unwrap());
-    let mut pack1 = PackBuilder::new();
-    let c1 = pack1.put(
+    let empty_tree = git_format().empty_tree_id;
+    let mut pack1 = Objects::new();
+    let c1 = pack1.raw(
         ObjectKind::Commit,
-        &commit_body(&empty_tree, &ROOT, "", "empty root\n"),
+        &commit_body(&empty_tree, &[], COMMIT_TIME, "", "empty root\n"),
     );
 
     // Commit 2: regular file, executable file, and a symlink whose target equals the regular
     // file's content (exercises File/Symlink blob deduplication in Git packfiles).
     let shared_content = b"same-bytes\n";
-    let file_id = pack1.put(ObjectKind::File, shared_content);
-    let symlink_id = pack1.put(ObjectKind::Symlink, shared_content);
+    let file_id = pack1.raw(ObjectKind::File, shared_content);
+    let symlink_id = pack1.raw(ObjectKind::Symlink, shared_content);
     assert_eq!(file_id, symlink_id);
-    let exec_id = pack1.put(ObjectKind::File, b"#!/bin/sh\necho hi\n");
-    let sub_tree = pack1.put(ObjectKind::Tree, &raw_tree(&[]));
-    assert_eq!(sub_tree, empty_tree); // sanity check
+    let exec_id = pack1.raw(ObjectKind::File, b"#!/bin/sh\necho hi\n");
+    assert_eq!(pack1.tree_entries(&[]), empty_tree);
 
-    let bin_tree = pack1.put(
-        ObjectKind::Tree,
-        &raw_tree(&[("100755", "run.sh", &exec_id)]),
-    );
-    let root_tree_2 = pack1.put(
-        ObjectKind::Tree,
-        &raw_tree(&[
-            ("40000", "bin", &bin_tree),
-            ("100644", "file.txt", &file_id),
-            ("120000", "link.txt", &symlink_id),
-        ]),
-    );
-    let c2 = pack1.put(
+    let bin_tree = pack1.tree_entries(&[("100755", "run.sh", &exec_id)]);
+    let root_tree_2 = pack1.tree_entries(&[
+        ("40000", "bin", &bin_tree),
+        ("100644", "file.txt", &file_id),
+        ("120000", "link.txt", &symlink_id),
+    ]);
+    let c2 = pack1.raw(
         ObjectKind::Commit,
-        &commit_body(&root_tree_2, &c1, "", "add files and symlink\n"),
+        &commit_body(&root_tree_2, &[&c1], COMMIT_TIME, "", "add files and symlink\n"),
     );
 
     // Commit 3 on a feature branch: jj conflicted commit with `jj:trees` + synthesized tree.
-    let base_blob = pack1.put(ObjectKind::File, b"base\n");
-    let side1_blob = pack1.put(ObjectKind::File, b"side1\n");
-    let side2_blob = pack1.put(ObjectKind::File, b"side2\n");
-    let t_base = pack1.put(
-        ObjectKind::Tree,
-        &raw_tree(&[("100644", "c.txt", &base_blob)]),
-    );
-    let t_side1 = pack1.put(
-        ObjectKind::Tree,
-        &raw_tree(&[("100644", "c.txt", &side1_blob)]),
-    );
-    let t_side2 = pack1.put(
-        ObjectKind::Tree,
-        &raw_tree(&[("100644", "c.txt", &side2_blob)]),
-    );
-    let synth_tree = pack1.put(
-        ObjectKind::Tree,
-        &raw_tree(&[
-            ("40000", ".jjconflict-base-0", &t_base),
-            ("40000", ".jjconflict-side-0", &t_side1),
-            ("40000", ".jjconflict-side-1", &t_side2),
-            ("100644", "c.txt", &side1_blob),
-        ]),
-    );
+    let base_blob = pack1.raw(ObjectKind::File, b"base\n");
+    let side1_blob = pack1.raw(ObjectKind::File, b"side1\n");
+    let side2_blob = pack1.raw(ObjectKind::File, b"side2\n");
+    let t_base = pack1.tree_entries(&[("100644", "c.txt", &base_blob)]);
+    let t_side1 = pack1.tree_entries(&[("100644", "c.txt", &side1_blob)]);
+    let t_side2 = pack1.tree_entries(&[("100644", "c.txt", &side2_blob)]);
+    let synth_tree = pack1.tree_entries(&[
+        ("40000", ".jjconflict-base-0", &t_base),
+        ("40000", ".jjconflict-side-0", &t_side1),
+        ("40000", ".jjconflict-side-1", &t_side2),
+        ("100644", "c.txt", &side1_blob),
+    ]);
     let jj_trees_header = format!(
         "jj:trees {} {} {}\n",
         hex::encode(&t_side1),
         hex::encode(&t_base),
         hex::encode(&t_side2)
     );
-    let c3 = pack1.put(
+    let c3 = pack1.raw(
         ObjectKind::Commit,
-        &commit_body(&synth_tree, &c2, &jj_trees_header, "conflicted commit\n"),
+        &commit_body(&synth_tree, &[&c2], COMMIT_TIME, &jj_trees_header, "conflicted commit\n"),
     );
 
     push_inline(
@@ -380,20 +178,18 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
         "acme/demo",
         pack1.finish(),
         vec![
-            ref_update("trunk", None, Some(&c2)),
-            ref_update("conflict", None, Some(&c3)),
+            update("trunk", None, Some(&c2)),
+            update("conflict", None, Some(&c3)),
         ],
-        vec![ref_update("v0.1", None, Some(&c1))],
+        vec![update("v0.1", None, Some(&c1))],
     )
     .await;
 
-    // Also create an empty project to test empty-repo clones.
-    create_project(&app, "alice/empty", "main").await;
+    create_project(&app, "alice/empty").await;
 
     let (base_url, server_handle) = spawn_server(app.clone()).await;
     let tmp = tempfile::tempdir().unwrap();
 
-    // Test both protocol.version=1 and protocol.version=2, and both `.git` and non-`.git` URLs.
     for (proto, suffix, dir_name) in [
         ("1", ".git", "clone-v1-dotgit"),
         ("2", ".git", "clone-v2-dotgit"),
@@ -479,28 +275,23 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
         run_git(&repo, &["fsck", "--full", "--strict"]).await;
     }
 
-    // Push a new commit c4 onto `trunk` and tag `v0.2` via Shelter API, then run incremental
-    // `git fetch` in BOTH the v1 and v2 clones.
-    let mut pack2 = PackBuilder::new();
-    let updated_blob = pack2.put(ObjectKind::File, b"updated\n");
-    let root_tree_4 = pack2.put(
-        ObjectKind::Tree,
-        &raw_tree(&[
-            ("40000", "bin", &bin_tree),
-            ("100644", "file.txt", &updated_blob),
-            ("120000", "link.txt", &symlink_id),
-        ]),
-    );
-    let c4 = pack2.put(
+    let mut pack2 = Objects::new();
+    let updated_blob = pack2.raw(ObjectKind::File, b"updated\n");
+    let root_tree_4 = pack2.tree_entries(&[
+        ("40000", "bin", &bin_tree),
+        ("100644", "file.txt", &updated_blob),
+        ("120000", "link.txt", &symlink_id),
+    ]);
+    let c4 = pack2.raw(
         ObjectKind::Commit,
-        &commit_body(&root_tree_4, &c2, "", "update file.txt\n"),
+        &commit_body(&root_tree_4, &[&c2], COMMIT_TIME, "", "update file.txt\n"),
     );
     let push2 = push_inline(
         &app,
         "acme/demo",
         pack2.finish(),
-        vec![ref_update("trunk", Some(&c2), Some(&c4))],
-        vec![ref_update("v0.2", None, Some(&c4))],
+        vec![update("trunk", Some(&c2), Some(&c4))],
+        vec![update("v0.2", None, Some(&c4))],
     )
     .await;
     let op_seq_before_git_push = push2.op_seq;
@@ -536,21 +327,10 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
         !push_out.status.success(),
         "git push unexpectedly succeeded"
     );
-    let (_, info_body) = {
-        let req = Request::builder()
-            .uri("/api/shelter/v1/projects/acme/demo")
-            .body(Body::empty())
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
-        (
-            resp.status(),
-            resp.into_body().collect().await.unwrap().to_bytes(),
-        )
-    };
+    let (_, info_body) = call(&app, "GET", &project_uri("acme/demo"), Bytes::new()).await;
     let info = pb::ProjectInfo::decode(info_body).unwrap();
     assert_eq!(info.op_seq, op_seq_before_git_push);
 
-    // Cloning an empty project works under both v1 and v2.
     for (proto, dir_name) in [("1", "empty-v1"), ("2", "empty-v2")] {
         let url = format!("{base_url}/alice/empty.git");
         run_git(
@@ -575,23 +355,14 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
     let (gz_slice, code) = zlib_rs::compress_slice(&mut gz_buf, ls_refs_body, gz_config);
     assert_eq!(code, zlib_rs::ReturnCode::Ok);
     let gz_bytes = gz_slice.to_vec();
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/acme/demo.git/git-upload-pack")
-                .header("content-type", "application/x-git-upload-pack-request")
-                .header("content-encoding", "gzip")
-                .header("git-protocol", "version=2")
-                .body(Body::from(gz_bytes))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let resp_bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let resp_str = String::from_utf8_lossy(&resp_bytes);
+    let headers = [
+        ("content-type", "application/x-git-upload-pack-request"),
+        ("content-encoding", "gzip"),
+        ("git-protocol", "version=2"),
+    ];
+    let reply = send(&app, "POST", "/acme/demo.git/git-upload-pack", &headers, gz_bytes).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let resp_str = String::from_utf8_lossy(&reply.body);
     assert!(
         resp_str.contains(&format!(
             "{} HEAD symref-target:refs/heads/trunk\n",
@@ -606,6 +377,7 @@ async fn real_git_clone_fetch_and_push_rejection_v1_and_v2() {
 /// A linear history where every commit edits one line of a large file, so
 /// packs carry deltas: against earlier entries in clones, and against
 /// objects the client has in incremental fetches (thin packs).
+#[derive(Default)]
 struct History {
     commits: Vec<Bytes>,
 }
@@ -626,15 +398,15 @@ fn big_file(version: usize) -> Vec<u8> {
 impl History {
     /// Pushes commits `from..to` on top of the current `main`.
     async fn push(&mut self, app: &Router, path: &str, from: usize, to: usize) {
-        let mut pack = PackBuilder::new();
+        let mut pack = Objects::new();
         let old = self.commits.last().cloned();
         for version in from..to {
-            let blob = pack.put(ObjectKind::File, &big_file(version));
-            let tree = pack.put(ObjectKind::Tree, &raw_tree(&[("100644", "big.txt", &blob)]));
-            let parent = self.commits.last().map_or(&ROOT[..], |c| &c[..]);
-            let commit = pack.put(
+            let blob = pack.raw(ObjectKind::File, &big_file(version));
+            let tree = pack.tree_entries(&[("100644", "big.txt", &blob)]);
+            let parents: Vec<&Bytes> = self.commits.last().into_iter().collect();
+            let commit = pack.raw(
                 ObjectKind::Commit,
-                &commit_body(&tree, parent, "", &format!("version {version}\n")),
+                &commit_body(&tree, &parents, COMMIT_TIME, "", &format!("version {version}\n")),
             );
             self.commits.push(commit);
         }
@@ -643,14 +415,14 @@ impl History {
             app,
             path,
             pack.finish(),
-            vec![ref_update("main", old.as_ref(), Some(new))],
+            vec![update("main", old.as_ref(), Some(new))],
             vec![],
         )
         .await;
     }
 }
 
-fn count_commits(output: &str) -> usize {
+fn parse_count(output: &str) -> usize {
     output.trim().parse().unwrap()
 }
 
@@ -658,10 +430,8 @@ fn count_commits(output: &str) -> usize {
 async fn real_git_shallow_deltas_and_cached_clones_v1_and_v2() {
     let store = TestStore::new().await;
     let app = store.app(Limits::default()).await;
-    create_project(&app, "alice/history", "main").await;
-    let mut history = History {
-        commits: Vec::new(),
-    };
+    create_project(&app, "alice/history").await;
+    let mut history = History::default();
     history.push(&app, "alice/history", 0, 5).await;
 
     let (base_url, server_handle) = spawn_server(app.clone()).await;
@@ -678,7 +448,7 @@ async fn real_git_shallow_deltas_and_cached_clones_v1_and_v2() {
         .await;
         let repo = tmp.path().join(&dir);
         assert_eq!(
-            count_commits(&run_git(&repo, &["rev-list", "--count", "HEAD"]).await),
+            parse_count(&run_git(&repo, &["rev-list", "--count", "HEAD"]).await),
             1
         );
         assert_eq!(std::fs::read(repo.join("big.txt")).unwrap(), big_file(4));
@@ -686,13 +456,13 @@ async fn real_git_shallow_deltas_and_cached_clones_v1_and_v2() {
 
         run_git(&repo, &["-c", &version, "fetch", "--depth", "3"]).await;
         assert_eq!(
-            count_commits(&run_git(&repo, &["rev-list", "--count", "origin/main"]).await),
+            parse_count(&run_git(&repo, &["rev-list", "--count", "origin/main"]).await),
             3
         );
 
         run_git(&repo, &["-c", &version, "fetch", "--unshallow"]).await;
         assert_eq!(
-            count_commits(&run_git(&repo, &["rev-list", "--count", "origin/main"]).await),
+            parse_count(&run_git(&repo, &["rev-list", "--count", "origin/main"]).await),
             5
         );
         assert_eq!(
@@ -773,16 +543,16 @@ async fn git_authenticates_with_an_api_token_as_basic_password() {
     let store = TestStore::new().await;
     let state = store.state(Limits::default()).await;
     let app = super::router(state.clone());
-    create_project(&app, "alice/demo", "main").await;
-    let mut pack = PackBuilder::new();
-    let file = pack.put(ObjectKind::File, b"hello\n");
-    let tree = pack.put(ObjectKind::Tree, &raw_tree(&[("100644", "a.txt", &file)]));
-    let commit = pack.put(ObjectKind::Commit, &commit_body(&tree, &ROOT, "", "one\n"));
+    create_project(&app, "alice/demo").await;
+    let mut pack = Objects::new();
+    let file = pack.raw(ObjectKind::File, b"hello\n");
+    let tree = pack.tree_entries(&[("100644", "a.txt", &file)]);
+    let commit = pack.raw(ObjectKind::Commit, &commit_body(&tree, &[], COMMIT_TIME, "", "one\n"));
     push_inline(
         &app,
         "alice/demo",
         pack.finish(),
-        vec![ref_update("main", None, Some(&commit))],
+        vec![update("main", None, Some(&commit))],
         vec![],
     )
     .await;

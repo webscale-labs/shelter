@@ -1,22 +1,18 @@
-//! Tests of the protocol endpoints against a temporary store: a SQLite database and an asset
-//! directory in a temporary directory.
+//! Tests of the server against a temporary store: a SQLite database and an asset directory in a
+//! temporary directory.
 //!
-//! The tests drive [`router`]: the routes of `src/routes/api/shelter/v1` and `src/routes/healthz`
-//! on a plain Axum router with the API layer of `main.rs`, so they run without the Bun artifact
-//! that the Treat application needs to start.
-//!
-//! Every protocol and Git Smart HTTP request needs an API token. [`router`] sends the token of
-//! the server admin [`DEFAULT_CALLER`] on requests without an `Authorization` header; a test
-//! acts as someone else with [`user_with_token`] (`TestUser::bearer`, `TestUser::basic`), or
-//! anonymously with the [`ANONYMOUS`] header.
+//! The tests drive [`router`], which serves the native routes of `src/routes` without the Bun
+//! artifact that the Treat application needs to start.
 
 mod api;
 mod auth;
 mod conformance;
 mod crud;
 mod entities;
+mod fixture;
 mod git_http;
 mod nix_cache;
+mod objects;
 mod projects;
 mod proposals;
 mod proposals_merge;
@@ -29,53 +25,89 @@ mod releases;
 mod rest_wire;
 mod signing;
 
+use std::collections::BTreeSet;
+use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
+use http_body_util::BodyExt as _;
+use percent_encoding::NON_ALPHANUMERIC;
+use percent_encoding::percent_decode_str;
+use percent_encoding::utf8_percent_encode;
 use prost::Message as _;
+use sea_orm::ActiveModelTrait as _;
+use sea_orm::ActiveValue::Set;
+use sea_orm::ColumnTrait as _;
+use sea_orm::EntityTrait as _;
+use sea_orm::IntoActiveModel as _;
+use sea_orm::QueryFilter as _;
+use serde_json::Value;
 use sha2::Digest as _;
+use shelter_proto::ObjectKind;
+use shelter_proto::pack::PackReader;
 use shelter_proto::pb;
 use tempfile::TempDir;
+use tokio::sync::OnceCell;
+use tower::ServiceExt as _;
 use treat::RequestContext;
 use treat::assets::sqlx;
 use treat::axum::Router;
-use treat::axum::extract::Path;
+use treat::axum::body::Body;
 use treat::axum::extract::Query;
 use treat::axum::extract::Request;
 use treat::axum::extract::State;
+use treat::axum::http::HeaderMap;
 use treat::axum::http::HeaderValue;
 use treat::axum::http::StatusCode;
 use treat::axum::http::header;
 use treat::axum::http::request::Parts;
 use treat::axum::middleware::Next;
+use treat::axum::middleware::from_fn;
+use treat::axum::middleware::from_fn_with_state;
 use treat::axum::response::IntoResponse;
 use treat::axum::response::Response;
-use treat::axum::routing::get;
-use treat::axum::routing::post;
+use treat::axum::routing;
+use treat::extract::Context;
+use treat::extract::Extract;
 use treat::extract::FromTreatRequest;
+use treat_auth::AuthStore as _;
 
+use self::objects::git_format;
 use crate::AppState;
 use crate::server::api::QueryPairs;
-use crate::server::api::info;
-use crate::server::api::list_projects;
-use crate::server::api::project_delete;
-use crate::server::api::project_get;
-use crate::server::api::project_patch;
-use crate::server::api::project_post;
 use crate::server::api::protobuf_errors;
 use crate::server::auth::ApiCaller;
-use crate::server::auth::ProtocolCaller;
+use crate::server::auth::AuthConfig;
+use crate::server::auth::GitHubEndpoints;
+
+use crate::server::auth::ReadCaller;
+use crate::server::auth::ShelterUsers;
+use crate::server::auth::build_auth;
+use crate::server::db;
+use crate::server::entities::project;
 use crate::server::entities::user;
+use crate::server::nix_cache::Cache;
 use crate::server::project::Limits;
 use crate::server::project::Registry;
 use crate::server::project::STORAGE_VERSION;
-use crate::server::rest;
 use crate::server::storage::Blobs;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
 use crate::server::storage::Storage;
+use crate::server::tokens;
 use crate::server::typeid::UserId;
+use crate::server::work_item_search::WorkItemSearch;
+
+// Treat names the module of a route after the hash of its route path.
+use crate::routes::middleware_24c4b8ddbcb25a03 as project_pages;
+use crate::routes::route_02809f5bc2684887 as protocol_projects;
+use crate::routes::route_0b521e4c124e7ff6 as protocol_project;
+use crate::routes::route_3dc8cb06b4760635 as protocol_info;
+use crate::routes::route_9ae973036ae869cc as rest_project;
+use crate::routes::route_f0511d686b7de4b2 as healthz;
 
 /// A temporary store. Every app built on it shares it, like server processes sharing a database
 /// and a bucket.
@@ -102,44 +134,24 @@ impl TestStore {
 
     /// The state of a new server process on this store.
     pub async fn state(&self, limits: Limits) -> AppState {
-        self.state_with_auth(
-            limits,
-            crate::server::auth::AuthConfig {
-                origin: "http://localhost:7070".to_owned(),
-                auth_key: vec![0x42; 32],
-                github_client_id: None,
-                github_client_secret: None,
-                admin_github_logins: std::collections::BTreeSet::new(),
-                github_endpoints: crate::server::auth::GitHubEndpoints::default(),
-            },
-        )
-        .await
+        self.state_with_auth(limits, auth_config()).await
     }
 
-    /// The state of a new server process on this store with custom [`AuthConfig`].
-    pub async fn state_with_auth(
-        &self,
-        limits: Limits,
-        auth_config: crate::server::auth::AuthConfig,
-    ) -> AppState {
-        let db = crate::server::db::connect_sqlite(self.storage.pool().clone());
-        crate::server::db::sync_schema(&db).await.unwrap();
-        let work_item_search =
-            crate::server::work_item_search::WorkItemSearch::open(self.storage.pool())
-                .await
-                .unwrap();
-        treat_auth::Auth::<crate::server::auth::ShelterUsers>::migrate(self.storage.pool())
+    pub async fn state_with_auth(&self, limits: Limits, auth_config: AuthConfig) -> AppState {
+        let db = db::connect_sqlite(self.storage.pool().clone());
+        db::sync_schema(&db).await.unwrap();
+        let work_item_search = WorkItemSearch::open(self.storage.pool()).await.unwrap();
+        treat_auth::Auth::<ShelterUsers>::migrate(self.storage.pool())
             .await
             .unwrap();
         let (auth, auth_runtime) =
-            crate::server::auth::build_auth(db.clone(), self.storage.pool().clone(), auth_config)
-                .unwrap();
+            build_auth(db.clone(), self.storage.pool().clone(), auth_config).unwrap();
         let state = AppState {
             registry: Arc::new(Registry::new(self.storage.clone(), limits)),
             db,
             work_item_search,
             ci: None,
-            nix_cache: Arc::new(crate::server::nix_cache::Cache::from_seed([9u8; 32])),
+            nix_cache: Arc::new(Cache::from_seed([9u8; 32])),
             auth,
             auth_runtime,
         };
@@ -147,7 +159,6 @@ impl TestStore {
         state
     }
 
-    /// The API of a new server process on this store.
     pub async fn app(&self, limits: Limits) -> Router {
         router(self.state(limits).await)
     }
@@ -189,7 +200,19 @@ impl TestStore {
     }
 }
 
-/// Creates an empty project directly in storage.
+/// The auth configuration of a server without GitHub sign-in.
+pub(crate) fn auth_config() -> AuthConfig {
+    AuthConfig {
+        origin: "http://localhost:7070".to_owned(),
+        auth_key: vec![0x42; 32],
+        github_client_id: None,
+        github_client_secret: None,
+        admin_github_logins: BTreeSet::new(),
+        github_endpoints: GitHubEndpoints::default(),
+    }
+}
+
+/// Creates an empty project directly in storage, bypassing the API.
 pub(crate) async fn temp_project(storage: &Storage, path: &str) -> ProjectId {
     let id = [7; 16];
     let config = pb::ProjectConfig {
@@ -208,6 +231,10 @@ pub(crate) async fn temp_project(storage: &Storage, path: &str) -> ProjectId {
 /// The request context of a request with the method, URI, and headers of `parts`, as a route
 /// behind the auth layer of `main.rs` gets it.
 fn request_context(state: &AppState, parts: &Parts) -> Arc<RequestContext> {
+    RequestContext::for_test(request_head(state, parts))
+}
+
+fn request_head(state: &AppState, parts: &Parts) -> treat::axum::http::Request<()> {
     let mut request = treat::axum::http::Request::builder()
         .method(parts.method.clone())
         .uri(parts.uri.clone())
@@ -215,7 +242,7 @@ fn request_context(state: &AppState, parts: &Parts) -> Arc<RequestContext> {
         .unwrap();
     *request.headers_mut() = parts.headers.clone();
     request.extensions_mut().insert(state.auth.clone());
-    RequestContext::for_test(request)
+    request
 }
 
 /// Runs the Treat extractor `T` on a request with the method, URI, and headers of `parts`, as a
@@ -227,42 +254,37 @@ async fn extract<T: FromTreatRequest<AppState, Rejection = treat::Error>>(
     T::from_treat_request(&request_context(state, parts), state).await
 }
 
-/// The Git Smart HTTP adapter, as the route middleware of the project pages runs it.
-async fn git_http_middleware(
-    State(state): State<AppState>,
+/// The `Extract<T>` that the route tree gives a native handler of the request of `parts`, or the
+/// response of its rejection.
+async fn caller<T: FromTreatRequest<AppState, Rejection = treat::Error>>(
+    state: &AppState,
+    parts: &Parts,
+) -> Result<Extract<T>, Response> {
+    extract::<T>(state, parts)
+        .await
+        .map(Extract::for_test)
+        .map_err(IntoResponse::into_response)
+}
+
+/// The segments of the catch-all param of a request to `{prefix}/...`, each percent-decoded on
+/// its own, as the route tree gives them.
+fn catch_all(parts: &Parts, prefix: &str) -> Vec<String> {
+    let rest = parts.uri.path().strip_prefix(prefix).unwrap_or_default();
+    rest.split('/')
+        .map(|segment| percent_decode_str(segment).decode_utf8_lossy().into_owned())
+        .collect()
+}
+
+/// The route middleware of the project pages, with the request context of the route tree.
+async fn project_pages_middleware(
+    State(state): State<Arc<AppState>>,
     request: Request,
     next: Next,
 ) -> Response {
     let (parts, body) = request.into_parts();
-    let context = request_context(&state, &parts);
-    crate::server::git_http::serve(&state, &context, Request::from_parts(parts, body), next).await
-}
-
-/// The REST write `write` by the caller of `request`, as the routes of `src/routes/api/v1` run it.
-async fn rest_write(state: AppState, rest: String, request: Request, write: RestWrite) -> Response {
-    let (parts, body) = request.into_parts();
-    let caller = match extract::<ApiCaller>(&state, &parts).await {
-        Ok(caller) => caller.0.into_user(),
-        Err(err) => return err.into_response(),
-    };
-    let segments: Vec<String> = rest.split('/').map(str::to_owned).collect();
-    match write {
-        RestWrite::Post => {
-            let query = Query::<QueryPairs>::try_from_uri(&parts.uri)
-                .map(|Query(query)| query)
-                .unwrap_or_default();
-            rest::project_post(&state, &caller, &segments, &query, body).await
-        }
-        RestWrite::Patch => rest::project_patch(&state, &caller, &segments, body).await,
-        RestWrite::Delete => rest::project_delete(&state, &caller, &segments).await,
-    }
-}
-
-#[derive(Clone, Copy)]
-enum RestWrite {
-    Post,
-    Patch,
-    Delete,
+    let context = Context::for_test(request_head(&state, &parts));
+    project_pages::git_smart_http(State(state), context, Request::from_parts(parts, body), next)
+        .await
 }
 
 /// The header that sends a test request to the protocol or Git Smart HTTP without credentials:
@@ -280,7 +302,6 @@ pub(crate) struct TestUser {
 }
 
 impl TestUser {
-    /// The `Authorization` header value `Bearer <token>`.
     pub fn bearer(&self) -> String {
         format!("Bearer {}", self.token)
     }
@@ -288,40 +309,55 @@ impl TestUser {
     /// The `Authorization` header value of HTTP Basic with the token as password, as `git`
     /// sends it.
     pub fn basic(&self) -> String {
-        format!("Basic {}", base64(&format!("git:{}", self.token)))
+        format!("Basic {}", BASE64.encode(format!("git:{}", self.token)))
     }
 }
 
-/// Standard base64 with padding, for HTTP Basic credentials.
-pub(crate) fn base64(text: &str) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in text.as_bytes().chunks(3) {
-        let bytes = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
-            } else {
-                out.push('=');
-            }
-        }
+impl Deref for TestUser {
+    type Target = user::Model;
+
+    fn deref(&self) -> &user::Model {
+        &self.user
     }
-    out
 }
 
-/// The user `username` (`is_admin`: a server admin), created with a `treat-auth` account unless
-/// it exists, with a new API token.
+/// Inserts the user `username` (`is_admin`: a server admin) with a verified `treat-auth`
+/// account.
+pub(crate) async fn insert_user(state: &AppState, username: &str, is_admin: bool) -> user::Model {
+    let user = user::ActiveModel {
+        id: Set(UserId::new()),
+        display_name: Set(username.to_owned()),
+        username: Set(username.to_owned()),
+        email: Set(format!("{username}@example.test")),
+        bio: Set(String::new()),
+        avatar_url: Set(None),
+        is_admin: Set(is_admin),
+        created_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let email = treat_auth::NormalEmail::new(&user.email);
+    let added = state
+        .auth_runtime
+        .tokens
+        .add_account(treat_auth::NewAccount {
+            user: user.id.as_ref(),
+            email: &email,
+            verified: true,
+            password_hash: None,
+            password_signup: None,
+            session_version: treat_auth::SessionVersion([7; 16]),
+        })
+        .await
+        .unwrap();
+    assert_eq!(added, treat_auth::AddAccount::Added);
+    user
+}
+
+/// The user `username`, inserted unless it exists, with a new API token.
 pub(crate) async fn user_with_token(state: &AppState, username: &str, is_admin: bool) -> TestUser {
-    use sea_orm::QueryFilter as _;
-    use sea_orm::{ActiveModelTrait as _, ActiveValue::Set, ColumnTrait as _, EntityTrait as _};
-    use treat_auth::AuthStore as _;
-
-    let store = &state.auth_runtime.tokens;
     let existing = user::Entity::find()
         .filter(user::Column::Username.eq(username))
         .one(&state.db)
@@ -329,49 +365,27 @@ pub(crate) async fn user_with_token(state: &AppState, username: &str, is_admin: 
         .unwrap();
     let user = match existing {
         Some(user) => user,
-        None => user::ActiveModel {
-            id: Set(UserId::new()),
-            display_name: Set(username.to_owned()),
-            username: Set(username.to_owned()),
-            email: Set(format!("{username}@example.test")),
-            bio: Set(String::new()),
-            avatar_url: Set(None),
-            is_admin: Set(is_admin),
-            created_at: Set(chrono::Utc::now()),
-            ..Default::default()
-        }
-        .insert(&state.db)
-        .await
-        .unwrap(),
+        None => insert_user(state, username, is_admin).await,
     };
-    if store
-        .session_version(user.id.as_ref())
-        .await
-        .unwrap()
-        .is_none()
-    {
-        let email = treat_auth::NormalEmail::new(&user.email);
-        let added = store
-            .add_account(treat_auth::NewAccount {
-                user: user.id.as_ref(),
-                email: &email,
-                verified: true,
-                password_hash: None,
-                password_signup: None,
-                session_version: treat_auth::SessionVersion([7; 16]),
-            })
-            .await
-            .unwrap();
-        assert_eq!(added, treat_auth::AddAccount::Added);
-    }
     let now = chrono::Utc::now().timestamp().try_into().unwrap();
-    let issued = crate::server::tokens::issue(store, &user, "test", now)
+    let issued = tokens::issue(&state.auth_runtime.tokens, &user, "test", now)
         .await
         .unwrap();
     TestUser {
         user,
         token: issued.token,
     }
+}
+
+/// The row of the project at `path`.
+async fn project_row(state: &AppState, path: &str) -> project::ActiveModel {
+    project::Entity::find()
+        .filter(project::Column::Path.eq(path))
+        .one(&state.db)
+        .await
+        .unwrap()
+        .expect("the project has its row")
+        .into_active_model()
 }
 
 /// The Trunk rules of a project that bind direct pushes to its default bookmark.
@@ -382,63 +396,25 @@ pub(crate) struct TrunkRules {
     pub no_conflicts: bool,
 }
 
-/// Sets the Trunk rules of the project at `path` (`trunk_moved_by_admin_push`,
-/// `trunk_merge_changes_signed`, `trunk_merge_no_conflicts`).
 pub(crate) async fn set_trunk_rules(state: &AppState, path: &str, rules: TrunkRules) {
-    use crate::server::entities::project;
-    use sea_orm::{
-        ActiveModelTrait as _, ActiveValue::Set, ColumnTrait as _, EntityTrait as _,
-        IntoActiveModel as _, QueryFilter as _,
-    };
-
-    let mut row = project::Entity::find()
-        .filter(project::Column::Path.eq(path))
-        .one(&state.db)
-        .await
-        .unwrap()
-        .expect("the project has its row")
-        .into_active_model();
+    let mut row = project_row(state, path).await;
     row.trunk_moved_by_admin_push = Set(rules.admin_push);
     row.trunk_merge_changes_signed = Set(rules.signed);
     row.trunk_merge_no_conflicts = Set(rules.no_conflicts);
     row.update(&state.db).await.unwrap();
 }
 
-/// Makes `owner` the owner of the project at `path` (its `owner_id`).
 pub(crate) async fn set_owner(state: &AppState, path: &str, owner: &user::Model) {
-    use sea_orm::{ActiveModelTrait as _, ActiveValue::Set, IntoActiveModel as _};
-
-    let project = state
-        .registry
-        .get(&ProjectPath::parse(path).unwrap())
-        .await
-        .unwrap();
-    let id = crate::server::proposals::rows::project_id(&project);
-    let mut row =
-        <crate::server::entities::project::Entity as sea_orm::EntityTrait>::find_by_id(id)
-            .one(&state.db)
-            .await
-            .unwrap()
-            .expect("the project has its row")
-            .into_active_model();
+    let mut row = project_row(state, path).await;
     row.owner_id = Set(Some(owner.id.clone()));
     row.update(&state.db).await.unwrap();
 }
 
-/// The caller of a protocol request, or the response of its authentication failure.
-async fn protocol_caller(state: &AppState, parts: &Parts) -> Result<user::Model, Response> {
-    extract::<ProtocolCaller>(state, parts)
-        .await
-        .map(|caller| caller.0)
-        .map_err(IntoResponse::into_response)
-}
-
 /// Gives every protocol and Git Smart HTTP request without an `Authorization` header the API
-/// token of the default caller [`DEFAULT_CALLER`] (created on first use), unless it has the
-/// [`ANONYMOUS`] header, which is removed. REST requests (`/api/` outside `/api/shelter/`) pass
-/// unchanged.
+/// token of the default caller (created on first use), unless it has the [`ANONYMOUS`] header,
+/// which is removed. REST requests (`/api/` outside `/api/shelter/`) pass unchanged.
 async fn default_caller(
-    State((state, token)): State<(AppState, Arc<tokio::sync::OnceCell<String>>)>,
+    State((state, token)): State<(Arc<AppState>, Arc<OnceCell<String>>)>,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -457,121 +433,435 @@ async fn default_caller(
     next.run(request).await
 }
 
-/// The API of `state`. Protocol and Git Smart HTTP requests are made by the server admin
-/// [`DEFAULT_CALLER`] unless they send their own `Authorization` header or [`ANONYMOUS`].
+const PROTOCOL_PROJECTS: &str = "/api/shelter/v1/projects/";
+const REST_PROJECTS: &str = "/api/v1/projects/";
+
+/// The protocol and REST routes of `src/routes` and the route middleware of the project pages
+/// on `state`, behind the API layer of `main.rs`. Protocol and Git Smart HTTP requests are made
+/// by the server admin [`DEFAULT_CALLER`] unless they send their own `Authorization` header or
+/// [`ANONYMOUS`].
 fn router(state: AppState) -> Router {
-    let default_token = Arc::new(tokio::sync::OnceCell::new());
+    let state = Arc::new(state);
+    let default_token = Arc::new(OnceCell::new());
     Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", routing::get(healthz::get::handler))
         .route(
             "/api/shelter/v1/info",
-            get(
-                |State(state): State<AppState>, request: Request| async move {
-                    let (parts, _) = request.into_parts();
-                    match protocol_caller(&state, &parts).await {
-                        Ok(_) => info(&state.registry).into_response(),
-                        Err(response) => response,
-                    }
-                },
-            ),
+            routing::get(|State(state): State<Arc<AppState>>, request: Request| async move {
+                let (parts, _) = request.into_parts();
+                let caller = caller(&state, &parts).await?;
+                Ok::<_, Response>(protocol_info::get::handler(State(state), caller).await)
+            }),
         )
         .route(
             "/api/shelter/v1/projects",
-            get(
-                |State(state): State<AppState>,
-                 Query(query): Query<QueryPairs>,
+            routing::get(
+                |State(state): State<Arc<AppState>>,
+                 query: Query<QueryPairs>,
                  request: Request| async move {
                     let (parts, _) = request.into_parts();
-                    match protocol_caller(&state, &parts).await {
-                        Ok(_) => list_projects(&state.registry, &query).await.into_response(),
-                        Err(response) => response,
-                    }
+                    let caller = caller(&state, &parts).await?;
+                    Ok::<_, Response>(
+                        protocol_projects::get::handler(State(state), caller, query).await,
+                    )
                 },
             ),
         )
         .route(
             "/api/shelter/v1/projects/{*rest}",
-            get(
-                |State(state): State<AppState>,
-                 Path(rest): Path<String>,
-                 Query(query): Query<QueryPairs>,
+            routing::get(
+                |State(state): State<Arc<AppState>>,
+                 query: Query<QueryPairs>,
                  request: Request| async move {
                     let (parts, _) = request.into_parts();
-                    match protocol_caller(&state, &parts).await {
-                        Ok(_) => project_get(&state.registry, &rest, &query, &parts.headers)
-                            .await
-                            .into_response(),
-                        Err(response) => response,
-                    }
+                    let caller = caller(&state, &parts).await?;
+                    let params = protocol_project::Params {
+                        rest: catch_all(&parts, PROTOCOL_PROJECTS),
+                    };
+                    let headers = parts.headers;
+                    Ok::<_, Response>(
+                        protocol_project::get::handler(State(state), caller, params, query, headers)
+                            .await,
+                    )
                 },
             )
             .post(
-                |State(state): State<AppState>,
-                 Path(rest): Path<String>,
-                 Query(query): Query<QueryPairs>,
+                |State(state): State<Arc<AppState>>,
+                 query: Query<QueryPairs>,
                  request: Request| async move {
                     let (parts, body) = request.into_parts();
-                    match protocol_caller(&state, &parts).await {
-                        Ok(caller) => project_post(&state, &rest, query, body, &caller)
-                            .await
-                            .into_response(),
-                        Err(response) => response,
-                    }
+                    let caller = caller(&state, &parts).await?;
+                    let params = protocol_project::Params {
+                        rest: catch_all(&parts, PROTOCOL_PROJECTS),
+                    };
+                    Ok::<_, Response>(
+                        protocol_project::post::handler(State(state), caller, params, query, body)
+                            .await,
+                    )
                 },
             )
             .patch(
-                |State(state): State<AppState>, Path(rest): Path<String>, request: Request| async move {
+                |State(state): State<Arc<AppState>>, request: Request| async move {
                     let (parts, body) = request.into_parts();
-                    match protocol_caller(&state, &parts).await {
-                        Ok(caller) => project_patch(&state, &rest, body, &caller)
-                            .await
-                            .into_response(),
-                        Err(response) => response,
-                    }
+                    let caller = caller(&state, &parts).await?;
+                    let params = protocol_project::Params {
+                        rest: catch_all(&parts, PROTOCOL_PROJECTS),
+                    };
+                    Ok::<_, Response>(
+                        protocol_project::patch::handler(State(state), caller, params, body).await,
+                    )
                 },
             )
             .delete(
-                |State(state): State<AppState>,
-                 Path(rest): Path<String>,
-                 Query(query): Query<QueryPairs>,
+                |State(state): State<Arc<AppState>>,
+                 query: Query<QueryPairs>,
                  request: Request| async move {
                     let (parts, _) = request.into_parts();
-                    match protocol_caller(&state, &parts).await {
-                        Ok(caller) => project_delete(&state, &rest, &query, &caller)
-                            .await
-                            .into_response(),
-                        Err(response) => response,
-                    }
+                    let caller = caller(&state, &parts).await?;
+                    let params = protocol_project::Params {
+                        rest: catch_all(&parts, PROTOCOL_PROJECTS),
+                    };
+                    Ok::<_, Response>(
+                        protocol_project::delete::handler(State(state), caller, params, query)
+                            .await,
+                    )
                 },
             ),
         )
         .route(
             "/api/v1/projects/{*rest}",
-            post(
-                |State(state): State<AppState>, Path(rest): Path<String>, request: Request| {
-                    rest_write(state, rest, request, RestWrite::Post)
+            routing::get(
+                |State(state): State<Arc<AppState>>,
+                 query: Query<QueryPairs>,
+                 request: Request| async move {
+                    let (parts, _) = request.into_parts();
+                    let caller = caller::<ReadCaller>(&state, &parts).await?;
+                    let params = rest_project::Params {
+                        rest: catch_all(&parts, REST_PROJECTS),
+                    };
+                    Ok::<_, Response>(
+                        rest_project::get::handler(State(state), caller, params, query).await,
+                    )
+                },
+            )
+            .post(
+                |State(state): State<Arc<AppState>>,
+                 query: Query<QueryPairs>,
+                 request: Request| async move {
+                    let (parts, body) = request.into_parts();
+                    let caller = caller::<ApiCaller>(&state, &parts).await?;
+                    let params = rest_project::Params {
+                        rest: catch_all(&parts, REST_PROJECTS),
+                    };
+                    Ok::<_, Response>(
+                        rest_project::post::handler(State(state), caller, params, query, body)
+                            .await,
+                    )
+                },
+            )
+            .put(
+                |State(state): State<Arc<AppState>>, request: Request| async move {
+                    let (parts, body) = request.into_parts();
+                    let caller = caller::<ApiCaller>(&state, &parts).await?;
+                    let params = rest_project::Params {
+                        rest: catch_all(&parts, REST_PROJECTS),
+                    };
+                    Ok::<_, Response>(
+                        rest_project::put::handler(State(state), caller, params, body).await,
+                    )
                 },
             )
             .patch(
-                |State(state): State<AppState>, Path(rest): Path<String>, request: Request| {
-                    rest_write(state, rest, request, RestWrite::Patch)
+                |State(state): State<Arc<AppState>>, request: Request| async move {
+                    let (parts, body) = request.into_parts();
+                    let caller = caller::<ApiCaller>(&state, &parts).await?;
+                    let params = rest_project::Params {
+                        rest: catch_all(&parts, REST_PROJECTS),
+                    };
+                    Ok::<_, Response>(
+                        rest_project::patch::handler(State(state), caller, params, body).await,
+                    )
                 },
             )
             .delete(
-                |State(state): State<AppState>, Path(rest): Path<String>, request: Request| {
-                    rest_write(state, rest, request, RestWrite::Delete)
+                |State(state): State<Arc<AppState>>, request: Request| async move {
+                    let (parts, _) = request.into_parts();
+                    let caller = caller::<ApiCaller>(&state, &parts).await?;
+                    let params = rest_project::Params {
+                        rest: catch_all(&parts, REST_PROJECTS),
+                    };
+                    Ok::<_, Response>(
+                        rest_project::delete::handler(State(state), caller, params).await,
+                    )
                 },
             ),
         )
         .fallback(|| async { StatusCode::NOT_FOUND })
-        .layer(treat::axum::middleware::from_fn_with_state(
-            state.clone(),
-            git_http_middleware,
-        ))
-        .layer(treat::axum::middleware::from_fn(protobuf_errors))
-        .layer(treat::axum::middleware::from_fn_with_state(
+        .layer(from_fn_with_state(state.clone(), project_pages_middleware))
+        .layer(from_fn(protobuf_errors))
+        .layer(from_fn_with_state(
             (state.clone(), default_token),
             default_caller,
         ))
         .with_state(state)
+}
+
+/// A response of the test API.
+pub(crate) struct Reply {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+impl Reply {
+    /// The JSON body, or `null` for an empty one.
+    pub fn json(&self) -> Value {
+        if self.body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&self.body).unwrap()
+        }
+    }
+}
+
+pub(crate) async fn body_bytes(response: Response) -> Bytes {
+    response.into_body().collect().await.unwrap().to_bytes()
+}
+
+/// Sends a request with `headers` (name, value) to `app`.
+pub(crate) async fn send(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: impl Into<Body>,
+) -> Reply {
+    let mut request = treat::axum::http::Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(body.into()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    Reply {
+        status,
+        headers,
+        body: body_bytes(response).await,
+    }
+}
+
+/// Sends a request with the `Authorization` header `authorization`, or without credentials
+/// (`None`).
+pub(crate) async fn send_as(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    authorization: Option<&str>,
+    body: impl Into<Body>,
+) -> Reply {
+    let header = match authorization {
+        Some(value) => (header::AUTHORIZATION.as_str(), value),
+        None => (ANONYMOUS, "1"),
+    };
+    send(app, method, uri, &[header], body).await
+}
+
+/// The `shelter-error-code` header of a protocol error response, or `""`.
+pub(crate) fn error_code(headers: &HeaderMap) -> &str {
+    headers
+        .get("shelter-error-code")
+        .map_or("", |code| code.to_str().unwrap())
+}
+
+/// Sends a request as the default caller, and follows a (relative) redirect with a `GET`, like
+/// HTTP clients do.
+pub(crate) async fn call(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: impl Into<Body>,
+) -> (StatusCode, Bytes) {
+    let reply = send(app, method, uri, &[], body).await;
+    if reply.status == StatusCode::SEE_OTHER {
+        let location = reply.headers[header::LOCATION].to_str().unwrap();
+        let base = &uri[..uri.rfind('/').unwrap() + 1];
+        return Box::pin(call(app, "GET", &format!("{base}{location}"), Body::empty())).await;
+    }
+    (reply.status, reply.body)
+}
+
+/// Sends a request and decodes the protobuf error it must fail with.
+pub(crate) async fn call_err(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: impl Into<Body>,
+) -> (StatusCode, pb::Error) {
+    let reply = send(app, method, uri, &[], body).await;
+    assert!(!reply.status.is_success(), "{uri} unexpectedly succeeded");
+    assert_eq!(
+        reply.headers[header::CONTENT_TYPE],
+        "application/x-protobuf",
+        "{uri}"
+    );
+    let error = pb::Error::decode(reply.body.clone()).unwrap();
+    assert_eq!(error.code, error_code(&reply.headers));
+    (reply.status, error)
+}
+
+/// The `code` of a JSON error body.
+pub(crate) fn code(body: &Value) -> &str {
+    body["code"].as_str().unwrap()
+}
+
+/// The protocol URI of the project at `path`.
+pub(crate) fn project_uri(path: &str) -> String {
+    format!("{PROTOCOL_PROJECTS}{path}")
+}
+
+pub(crate) async fn create_project(app: &Router, path: &str) -> pb::ProjectInfo {
+    create_project_with(app, path, pb::CreateProjectRequest::default()).await
+}
+
+/// Creates the project at `path` with `request` in the Git object format.
+pub(crate) async fn create_project_with(
+    app: &Router,
+    path: &str,
+    request: pb::CreateProjectRequest,
+) -> pb::ProjectInfo {
+    let request = pb::CreateProjectRequest {
+        object_format: Some(git_format()),
+        ..request
+    };
+    let (status, body) = call(app, "POST", &project_uri(path), request.encode_to_vec()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+    pb::ProjectInfo::decode(body).unwrap()
+}
+
+/// The storage ID of a created project.
+pub(crate) fn storage_id(info: &pb::ProjectInfo) -> ProjectId {
+    ProjectId::from_bytes(&info.project_id).unwrap()
+}
+
+/// A successful protocol `GET` of `endpoint` of the project at `path`.
+pub(crate) async fn get(app: &Router, path: &str, endpoint: &str) -> Bytes {
+    let uri = format!("{}/{endpoint}", project_uri(path));
+    let (status, body) = call(app, "GET", &uri, Body::empty()).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    body
+}
+
+pub(crate) async fn view(app: &Router, path: &str) -> pb::View {
+    pb::View::decode(get(app, path, "view").await).unwrap()
+}
+
+/// The update of the bookmark or tag `name` from `expected` to `new` (`None`: absent).
+pub(crate) fn update(name: &str, expected: Option<&Bytes>, new: Option<&Bytes>) -> pb::RefUpdate {
+    pb::RefUpdate {
+        name: name.into(),
+        expected: expected.map(|id| pb::RefTarget::normal(id.clone())),
+        new_target: new.map(|id| pb::RefTarget::normal(id.clone())),
+        force: false,
+    }
+}
+
+/// The forced move of the bookmark or tag `name` to `new`, wherever it was.
+pub(crate) fn force(name: &str, new: &Bytes) -> pb::RefUpdate {
+    pb::RefUpdate {
+        force: true,
+        ..update(name, None, Some(new))
+    }
+}
+
+/// A push by the default caller to the project at `path`; it must get a response.
+pub(crate) async fn push(app: &Router, path: &str, request: pb::PushRequest) -> pb::PushResponse {
+    let uri = format!("{}/push", project_uri(path));
+    let (status, body) = call(app, "POST", &uri, request.encode_to_vec()).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    pb::PushResponse::decode(body).unwrap()
+}
+
+/// Pushes `pack` inline with the bookmark updates `bookmarks`; the push must be accepted.
+pub(crate) async fn push_pack(
+    app: &Router,
+    path: &str,
+    pack: Bytes,
+    bookmarks: Vec<pb::RefUpdate>,
+) -> pb::PushResponse {
+    let response = push(app, path, push_request(pack, bookmarks)).await;
+    assert!(response.accepted, "{response:?}");
+    response
+}
+
+pub(crate) fn push_request(pack: Bytes, bookmarks: Vec<pb::RefUpdate>) -> pb::PushRequest {
+    pb::PushRequest {
+        pack,
+        bookmarks,
+        client: "test".into(),
+        ..Default::default()
+    }
+}
+
+/// A REST request by `caller` for `resource` (percent-encoded segments) of the project at
+/// `path`, with the query `query`.
+pub(crate) async fn rest(
+    app: &Router,
+    caller: &TestUser,
+    method: &str,
+    path: &str,
+    resource: &str,
+    query: &[(&str, &str)],
+    body: Option<Value>,
+) -> Reply {
+    let mut uri = format!("{REST_PROJECTS}{path}/{resource}");
+    for (index, (key, value)) in query.iter().enumerate() {
+        let separator = if index == 0 { '?' } else { '&' };
+        let value = utf8_percent_encode(value, NON_ALPHANUMERIC);
+        uri.push_str(&format!("{separator}{key}={value}"));
+    }
+    let body = body.map(|body| body.to_string()).unwrap_or_default();
+    send_as(
+        app,
+        method,
+        &uri,
+        Some(&caller.bearer()),
+        body,
+    )
+    .await
+}
+
+/// Decodes a fetch response into its header and the frames' (kind, id).
+pub(crate) fn parse_fetch(body: &[u8]) -> (pb::FetchResponseHeader, Vec<(ObjectKind, Bytes)>) {
+    let mut buf = body;
+    let header = pb::FetchResponseHeader::decode_length_delimited(&mut buf).unwrap();
+    let mut reader = PackReader::new(buf).unwrap();
+    let mut objects = Vec::new();
+    while let Some(located) = reader.next_frame().unwrap() {
+        objects.push((located.frame.kind, Bytes::copy_from_slice(located.frame.id)));
+    }
+    (header, objects)
+}
+
+pub(crate) fn commit_count(objects: &[(ObjectKind, Bytes)]) -> usize {
+    objects
+        .iter()
+        .filter(|(kind, _)| *kind == ObjectKind::Commit)
+        .count()
+}
+
+/// `len` pseudo-random bytes from `seed` (xorshift), which do not compress.
+pub(crate) fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
 }

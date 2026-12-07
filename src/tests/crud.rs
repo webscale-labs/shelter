@@ -6,27 +6,18 @@ use shelter_proto::pb;
 use treat::axum::Router;
 use treat::axum::http::StatusCode;
 
-use super::TestStore;
-use super::api::call;
-use super::api::call_err;
-use super::api::commit_count;
-use super::api::create_project;
-use super::api::parse_fetch;
-use super::prune::Commit;
+use super::objects::git_commit;
+use super::{
+    TestStore, call, call_err, commit_count, create_project, get, parse_fetch, project_uri,
+    push_pack, push_request, storage_id, update, view,
+};
 use crate::server::ingest;
 use crate::server::project::Limits;
 use crate::server::push;
-use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
 
-const API: &str = "/api/shelter/v1/projects";
-
-fn uri(path: &str) -> String {
-    format!("{API}/{path}")
-}
-
 async fn patch(app: &Router, path: &str, request: pb::UpdateProjectRequest) -> pb::ProjectInfo {
-    let (status, body) = call(app, "PATCH", &uri(path), request.encode_to_vec()).await;
+    let (status, body) = call(app, "PATCH", &project_uri(path), request.encode_to_vec()).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     pb::ProjectInfo::decode(body).unwrap()
 }
@@ -36,18 +27,19 @@ async fn patch_err(
     path: &str,
     request: pb::UpdateProjectRequest,
 ) -> (StatusCode, String) {
-    let (status, error) = call_err(app, "PATCH", &uri(path), request.encode_to_vec()).await;
+    let (status, error) =
+        call_err(app, "PATCH", &project_uri(path), request.encode_to_vec()).await;
     (status, error.code)
 }
 
 async fn info(app: &Router, path: &str) -> pb::ProjectInfo {
-    let (status, body) = call(app, "GET", &uri(path), vec![]).await;
+    let (status, body) = call(app, "GET", &project_uri(path), Vec::new()).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     pb::ProjectInfo::decode(body).unwrap()
 }
 
 async fn not_found(app: &Router, path: &str) {
-    let (status, error) = call_err(app, "GET", &uri(path), vec![]).await;
+    let (status, error) = call_err(app, "GET", &project_uri(path), Vec::new()).await;
     assert_eq!(
         (status, error.code.as_str()),
         (StatusCode::NOT_FOUND, "project_not_found")
@@ -55,47 +47,13 @@ async fn not_found(app: &Router, path: &str) {
 }
 
 async fn list(app: &Router) -> Vec<String> {
-    let (status, body) = call(app, "GET", API, vec![]).await;
+    let (status, body) = call(app, "GET", "/api/shelter/v1/projects", Vec::new()).await;
     assert_eq!(status, StatusCode::OK);
     let list = pb::ProjectList::decode(body).unwrap();
     list.projects
         .into_iter()
         .map(|project| project.path)
         .collect()
-}
-
-async fn get(app: &Router, path: &str, endpoint: &str) -> Bytes {
-    let (status, body) = call(app, "GET", &format!("{}/{endpoint}", uri(path)), vec![]).await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
-    body
-}
-
-async fn view(app: &Router, path: &str) -> pb::View {
-    pb::View::decode(get(app, path, "view").await).unwrap()
-}
-
-fn push_request(bookmark: &str, pack: Vec<u8>, new: &Bytes) -> pb::PushRequest {
-    pb::PushRequest {
-        bookmarks: vec![pb::RefUpdate {
-            name: bookmark.into(),
-            expected: None,
-            new_target: Some(pb::RefTarget::normal(new.clone())),
-            force: false,
-        }],
-        client: "test".into(),
-        pack: pack.into(),
-        ..Default::default()
-    }
-}
-
-/// Pushes `pack` inline and creates `bookmark` at `new`.
-async fn push_to(app: &Router, path: &str, bookmark: &str, pack: Vec<u8>, new: &Bytes) {
-    let request = push_request(bookmark, pack, new);
-    let uri = format!("{}/push", uri(path));
-    let (status, body) = call(app, "POST", &uri, request.encode_to_vec()).await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
-    let response = pb::PushResponse::decode(body).unwrap();
-    assert!(response.accepted, "{response:?}");
 }
 
 /// Fetches the given haves (none: a full clone, which follows the redirect to its snapshot) and
@@ -105,14 +63,10 @@ async fn fetch_commits(app: &Router, path: &str, haves: Vec<Bytes>) -> usize {
         haves,
         ..Default::default()
     };
-    let uri = format!("{}/fetch", uri(path));
+    let uri = format!("{}/fetch", project_uri(path));
     let (status, body) = call(app, "POST", &uri, request.encode_to_vec()).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     commit_count(&parse_fetch(&body).1)
-}
-
-fn id_of(info: &pb::ProjectInfo) -> ProjectId {
-    ProjectId::from_bytes(&info.project_id).unwrap()
 }
 
 /// The operation log at `path`, newest first: `(seq, description)`.
@@ -131,7 +85,7 @@ async fn ops(app: &Router, path: &str) -> Vec<(u64, String)> {
 async fn edits_description_and_default_bookmark() {
     let store = TestStore::new().await;
     let app = store.app(Limits::default()).await;
-    let created = create_project(&app, &uri("alice/demo")).await;
+    let created = create_project(&app, "alice/demo").await;
 
     let edited = patch(
         &app,
@@ -247,9 +201,9 @@ async fn pushes_in_flight_continue_after_an_edit_and_fail_after_a_move() {
     let store = TestStore::new().await;
     let state = store.state(Limits::default()).await;
     let app = super::router(state.clone());
-    create_project(&app, &uri("alice/demo")).await;
-    let (pack, first) = Commit::new("first").file("a.txt", b"a\n", None).pack();
-    push_to(&app, "alice/demo", "main", pack, &first).await;
+    create_project(&app, "alice/demo").await;
+    let (pack, first) = git_commit("first", &[], &[("a.txt", b"a\n", None)]);
+    push_pack(&app, "alice/demo", pack, vec![update("main", None, Some(&first))]).await;
     let key = ProjectPath::parse("alice/demo").unwrap();
 
     // A push through the state loaded before an edit lands after the edit's operation.
@@ -259,10 +213,10 @@ async fn pushes_in_flight_continue_after_an_edit_and_fail_after_a_move() {
         ..Default::default()
     };
     assert_eq!(patch(&app, "alice/demo", request).await.op_seq, 2);
-    let (pack, second) = Commit::new("second").file("b.txt", b"b\n", None).pack();
+    let (pack, second) = git_commit("second", &[], &[("b.txt", b"b\n", None)]);
     let response = push::push(
         &project,
-        push_request("second", pack, &second),
+        push_request(pack, vec![update("second", None, Some(&second))]),
         &Default::default(),
     )
     .await
@@ -280,10 +234,10 @@ async fn pushes_in_flight_continue_after_an_edit_and_fail_after_a_move() {
         ..Default::default()
     };
     assert_eq!(patch(&app, "alice/demo", request).await.op_seq, 4);
-    let (pack, third) = Commit::new("third").file("c.txt", b"c\n", None).pack();
+    let (pack, third) = git_commit("third", &[], &[("c.txt", b"c\n", None)]);
     let err = push::push(
         &project,
-        push_request("third", pack.clone(), &third),
+        push_request(pack.clone(), vec![update("third", None, Some(&third))]),
         &Default::default(),
     )
     .await
@@ -292,14 +246,14 @@ async fn pushes_in_flight_continue_after_an_edit_and_fail_after_a_move() {
         (err.status, err.code),
         (StatusCode::NOT_FOUND, "project_not_found")
     );
-    let uri = format!("{}/push", uri("alice/demo"));
-    let request = push_request("third", pack.clone(), &third).encode_to_vec();
+    let uri = format!("{}/push", project_uri("alice/demo"));
+    let request = push_request(pack.clone(), vec![update("third", None, Some(&third))]).encode_to_vec();
     let (status, error) = call_err(&app, "POST", &uri, request).await;
     assert_eq!(
         (status, error.code.as_str()),
         (StatusCode::NOT_FOUND, "project_not_found")
     );
-    push_to(&app, "alice/moved", "third", pack, &third).await;
+    push_pack(&app, "alice/moved", pack, vec![update("third", None, Some(&third))]).await;
     assert_eq!(view(&app, "alice/moved").await.op_seq, 5);
 }
 
@@ -307,14 +261,14 @@ async fn pushes_in_flight_continue_after_an_edit_and_fail_after_a_move() {
 async fn moves_keep_the_project() {
     let store = TestStore::new().await;
     let app = store.app(Limits::default()).await;
-    let created = create_project(&app, &uri("alice/demo")).await;
-    let (pack, first) = Commit::new("first").file("a.txt", b"a\n", None).pack();
-    push_to(&app, "alice/demo", "main", pack, &first).await;
+    let created = create_project(&app, "alice/demo").await;
+    let (pack, first) = git_commit("first", &[], &[("a.txt", b"a\n", None)]);
+    push_pack(&app, "alice/demo", pack, vec![update("main", None, Some(&first))]).await;
     // A clone snapshot of the view, which the moved project keeps serving.
     assert_eq!(fetch_commits(&app, "alice/demo", vec![]).await, 1);
     let view_before = view(&app, "alice/demo").await;
     let ops_before = ops(&app, "alice/demo").await;
-    create_project(&app, &uri("bob/tools")).await;
+    create_project(&app, "bob/tools").await;
 
     // Moving onto the own path, or onto an invalid one, changes nothing.
     let same = patch(
@@ -374,8 +328,8 @@ async fn moves_keep_the_project() {
 
     // Push, fetch and clone work at the new path.
     assert_eq!(fetch_commits(&app, "carol/renamed", vec![]).await, 1);
-    let (pack, second) = Commit::new("second").file("b.txt", b"b\n", None).pack();
-    push_to(&app, "carol/renamed", "next", pack, &second).await;
+    let (pack, second) = git_commit("second", &[], &[("b.txt", b"b\n", None)]);
+    push_pack(&app, "carol/renamed", pack, vec![update("next", None, Some(&second))]).await;
     assert_eq!(view(&app, "carol/renamed").await.op_seq, 3);
     assert_eq!(
         fetch_commits(&app, "carol/renamed", vec![first.clone()]).await,
@@ -384,7 +338,7 @@ async fn moves_keep_the_project() {
     assert_eq!(fetch_commits(&app, "carol/renamed", vec![]).await, 2);
 
     // The old path is free again.
-    let recreated = create_project(&app, &uri("alice/demo")).await;
+    let recreated = create_project(&app, "alice/demo").await;
     assert_ne!(recreated.project_id, created.project_id);
 }
 
@@ -392,7 +346,7 @@ async fn moves_keep_the_project() {
 async fn guards_protect_updates_and_deletes() {
     let store = TestStore::new().await;
     let app = store.app(Limits::default()).await;
-    let created = create_project(&app, &uri("alice/demo")).await;
+    let created = create_project(&app, "alice/demo").await;
     let other = Bytes::from(vec![9; 16]);
 
     let request = pb::UpdateProjectRequest {
@@ -414,7 +368,7 @@ async fn guards_protect_updates_and_deletes() {
         (StatusCode::BAD_REQUEST, "bad_project_id".into())
     );
 
-    let delete = |query: String| format!("{}{query}", uri("alice/demo"));
+    let delete = |query: String| format!("{}{query}", project_uri("alice/demo"));
     let (status, error) = call_err(
         &app,
         "DELETE",
@@ -448,7 +402,7 @@ async fn guards_protect_updates_and_deletes() {
     let (status, error) = call_err(
         &app,
         "DELETE",
-        &format!("{}?project_id=zz", uri("alice/missing")),
+        &format!("{}?project_id=zz", project_uri("alice/missing")),
         vec![],
     )
     .await;
@@ -506,15 +460,15 @@ async fn guards_protect_updates_and_deletes() {
 async fn deletes_release_everything_and_free_the_path() {
     let store = TestStore::new().await;
     let app = store.app(Limits::default()).await;
-    let created = create_project(&app, &uri("alice/demo")).await;
-    create_project(&app, &uri("bob/tools")).await;
-    let project = id_of(&created);
-    let (pack, first) = Commit::new("first").file("a.txt", b"a\n", None).pack();
-    push_to(&app, "alice/demo", "main", pack, &first).await;
+    let created = create_project(&app, "alice/demo").await;
+    create_project(&app, "bob/tools").await;
+    let project = storage_id(&created);
+    let (pack, first) = git_commit("first", &[], &[("a.txt", b"a\n", None)]);
+    push_pack(&app, "alice/demo", pack, vec![update("main", None, Some(&first))]).await;
     assert_eq!(fetch_commits(&app, "alice/demo", vec![]).await, 1);
     // An upload that no push published yet.
-    let (pending, _) = Commit::new("pending").file("p.txt", b"p\n", None).pack();
-    let packs_uri = format!("{}/packs", uri("alice/demo"));
+    let (pending, _) = git_commit("pending", &[], &[("p.txt", b"p\n", None)]);
+    let packs_uri = format!("{}/packs", project_uri("alice/demo"));
     let (status, body) = call(&app, "POST", &packs_uri, pending).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     let packs = store.pack_ids(project).await;
@@ -528,11 +482,11 @@ async fn deletes_release_everything_and_free_the_path() {
     .await
     .unwrap();
 
-    let (status, body) = call(&app, "DELETE", &uri("alice/demo"), vec![]).await;
+    let (status, body) = call(&app, "DELETE", &project_uri("alice/demo"), vec![]).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert!(body.is_empty());
     not_found(&app, "alice/demo").await;
-    let (status, error) = call_err(&app, "DELETE", &uri("alice/demo"), vec![]).await;
+    let (status, error) = call_err(&app, "DELETE", &project_uri("alice/demo"), vec![]).await;
     assert_eq!(
         (status, error.code.as_str()),
         (StatusCode::NOT_FOUND, "project_not_found")
@@ -558,7 +512,7 @@ async fn deletes_release_everything_and_free_the_path() {
     }
 
     // A project created at the path is a new one.
-    let recreated = create_project(&app, &uri("alice/demo")).await;
+    let recreated = create_project(&app, "alice/demo").await;
     assert_ne!(recreated.project_id, created.project_id);
     assert_eq!(recreated.op_seq, 0);
     let view = view(&app, "alice/demo").await;
@@ -570,11 +524,11 @@ async fn requests_in_flight_on_a_deleted_project_fail_with_project_not_found() {
     let store = TestStore::new().await;
     let state = store.state(Limits::default()).await;
     let app = super::router(state.clone());
-    create_project(&app, &uri("alice/demo")).await;
-    let (pack, first) = Commit::new("first").file("a.txt", b"a\n", None).pack();
-    push_to(&app, "alice/demo", "main", pack, &first).await;
-    let (uploaded, second) = Commit::new("second").file("b.txt", b"b\n", None).pack();
-    let packs_uri = format!("{}/packs", uri("alice/demo"));
+    create_project(&app, "alice/demo").await;
+    let (pack, first) = git_commit("first", &[], &[("a.txt", b"a\n", None)]);
+    push_pack(&app, "alice/demo", pack, vec![update("main", None, Some(&first))]).await;
+    let (uploaded, second) = git_commit("second", &[], &[("b.txt", b"b\n", None)]);
+    let packs_uri = format!("{}/packs", project_uri("alice/demo"));
     let (status, body) = call(&app, "POST", &packs_uri, uploaded).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     let uploaded = pb::PackUploadResponse::decode(body).unwrap().pack_id;
@@ -584,19 +538,19 @@ async fn requests_in_flight_on_a_deleted_project_fail_with_project_not_found() {
         .await
         .unwrap();
 
-    let (status, _) = call(&app, "DELETE", &uri("alice/demo"), vec![]).await;
+    let (status, _) = call(&app, "DELETE", &project_uri("alice/demo"), vec![]).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    let (pack, third) = Commit::new("third").file("c.txt", b"c\n", None).pack();
+    let (pack, third) = git_commit("third", &[], &[("c.txt", b"c\n", None)]);
     let upload = ingest::ingest_pack(&project, pack.clone().into(), &[]).await;
     let no_proposals = push::PushContext::default();
-    let inline = push::push(&project, push_request("third", pack, &third), &no_proposals).await;
-    let mut listed = push_request("second", Vec::new(), &second);
+    let inline = push::push(&project, push_request(pack, vec![update("third", None, Some(&third))]), &no_proposals).await;
+    let mut listed = push_request(Bytes::new(), vec![update("second", None, Some(&second))]);
     listed.packs = vec![uploaded];
     let listed = push::push(&project, listed, &no_proposals).await;
     let moved = push::push(
         &project,
-        push_request("again", Vec::new(), &first),
+        push_request(Bytes::new(), vec![update("again", None, Some(&first))]),
         &no_proposals,
     )
     .await;
@@ -619,7 +573,7 @@ async fn requests_in_flight_on_a_deleted_project_fail_with_project_not_found() {
 async fn patch_and_delete_only_apply_to_projects() {
     let store = TestStore::new().await;
     let app = store.app(Limits::default()).await;
-    create_project(&app, &uri("alice/demo")).await;
+    create_project(&app, "alice/demo").await;
     for method in ["PATCH", "DELETE"] {
         for (endpoint, status, code) in [
             ("view", StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
@@ -630,7 +584,7 @@ async fn patch_and_delete_only_apply_to_projects() {
             ),
             ("bogus", StatusCode::NOT_FOUND, "not_found"),
         ] {
-            let uri = format!("{}/{endpoint}", uri("alice/demo"));
+            let uri = format!("{}/{endpoint}", project_uri("alice/demo"));
             let (actual, error) = call_err(&app, method, &uri, vec![]).await;
             assert_eq!(
                 (actual, error.code.as_str()),
@@ -638,7 +592,7 @@ async fn patch_and_delete_only_apply_to_projects() {
                 "{method} {uri}"
             );
         }
-        let (status, error) = call_err(&app, method, &uri("solo"), vec![]).await;
+        let (status, error) = call_err(&app, method, &project_uri("solo"), vec![]).await;
         assert_eq!(
             (status, error.code.as_str()),
             (StatusCode::BAD_REQUEST, "bad_project_path")
