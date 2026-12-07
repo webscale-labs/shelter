@@ -22,6 +22,7 @@ const robotoSlab = fontsource("@fontsource-variable/roboto-slab", {
   subsets: ["cyrillic-ext", "cyrillic", "greek-ext", "greek", "vietnamese", "latin-ext", "latin"],
   fallback: "serif",
   variable: "--shelter-font-roboto-slab",
+  preload: ["latin"],
 });
 
 const robotoMono = fontsource("@fontsource-variable/roboto-mono", {
@@ -63,7 +64,10 @@ export default async function Layout({ request, children }: LayoutProps) {
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <title>Shelter</title>
-        <FontPreload fonts={[bodyFontPreload]} />
+        {/* The display font sets the light project and site name, whose fallback face runs about
+            3.5% narrower; from `xl` the name's grid column sizes to it, so a late swap would push
+            the section nav. */}
+        <FontPreload fonts={[bodyFontPreload, robotoSlab]} />
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body className="min-h-dvh">
