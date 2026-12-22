@@ -92,6 +92,10 @@ pub(super) mod guest {
             anyhow::bail!("Sandbox CI requires x86_64 Linux")
         }
 
+        pub(in crate::server) fn image_id(&self) -> &str {
+            match *self {}
+        }
+
         pub(in crate::server) fn collect_caches(&self, _: &HashSet<String>) -> anyhow::Result<()> {
             match *self {}
         }
@@ -150,23 +154,26 @@ struct LiveCheck {
     updates: tokio::sync::watch::Receiver<Arc<CheckRun>>,
 }
 
-/// Runs recorded before candidate identity and structured reports existed stay advisory: their
-/// base_commit_id is null, so the checks gate treats them as not covering the candidate.
-async fn add_missing_columns(db: &DatabaseConnection) -> Result<(), DbErr> {
+/// Adds the `columns` that `table` of an older database lacks, as nullable text.
+pub(super) async fn add_missing_columns(
+    db: &DatabaseConnection,
+    table: &str,
+    columns: &[&str],
+) -> Result<(), DbErr> {
     #[derive(FromQueryResult)]
     struct Column {
         name: String,
     }
     let present = Column::find_by_statement(statement(
-        "SELECT name FROM pragma_table_info('proposal_ci_runs')",
-        [],
+        "SELECT name FROM pragma_table_info(?)",
+        [table.into()],
     ))
     .all(db)
     .await?;
-    for column in ["base_commit_id", "report"] {
-        if !present.iter().any(|present| present.name == column) {
+    for column in columns {
+        if !present.iter().any(|present| present.name == *column) {
             db.execute_raw(statement(
-                &format!("ALTER TABLE proposal_ci_runs ADD COLUMN {column} TEXT"),
+                &format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"),
                 [],
             ))
             .await?;
@@ -190,7 +197,9 @@ pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         [],
     ))
     .await?;
-    add_missing_columns(db).await?;
+    // Runs recorded before candidate identity and structured reports existed stay advisory: their
+    // base_commit_id is null, so the checks gate treats them as not covering the candidate.
+    add_missing_columns(db, "proposal_ci_runs", &["base_commit_id", "report"]).await?;
     // The single active slot is global, not per project. SQLite enforces it across requests.
     db.execute_raw(statement(
         "CREATE UNIQUE INDEX IF NOT EXISTS proposal_ci_one_active ON proposal_ci_runs (status) WHERE status = 'running'",

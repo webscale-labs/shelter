@@ -50,10 +50,12 @@ pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              manifest TEXT,
              changes TEXT,
              log TEXT,
+             image_id TEXT,
              UNIQUE (project_id, kind, job_key)
          )",
         [],
     )).await?;
+    ci::add_missing_columns(db, "sandbox_jobs", &["image_id"]).await?;
     for index in [
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_queued ON sandbox_jobs (kind, id) WHERE status = 'queued'",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_commit ON sandbox_jobs (project_id, commit_id, kind, id)",
@@ -437,15 +439,22 @@ async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr>
     if result.log.len() > ci::MAX_LOG_BYTES {
         ci::prefix_tail(&mut result.log, ci::TRUNCATED);
     }
+    // The image a manifest came from; the other columns do not depend on it.
+    let image = result
+        .manifest
+        .is_some()
+        .then(|| runner.machine.image_id().to_owned());
     state
         .db
         .execute_raw(statement(
-            "UPDATE sandbox_jobs SET status = ?, manifest = ?, changes = ?, log = ? WHERE id = ?",
+            "UPDATE sandbox_jobs SET status = ?, manifest = ?, changes = ?, log = ?, image_id = ?
+             WHERE id = ?",
             [
                 sea_orm::ActiveEnum::to_value(&result.status).into(),
                 result.manifest.into(),
                 result.changes.into(),
                 result.log.into(),
+                image.into(),
                 job.id.into(),
             ],
         ))
@@ -510,7 +519,7 @@ async fn run_flake(
 ) -> anyhow::Result<Outcome> {
     let trunk = job.kind == JobKind::Trunk;
     let (before, mut log) = match job.before_commit.as_deref() {
-        Some(commit) => match evaluate_baseline(state, runner, path, commit).await {
+        Some(commit) => match previous_manifest(state, runner, path, job, commit).await {
             Ok(manifest) => (Some(manifest), String::new()),
             Err(error) => (
                 None,
@@ -761,6 +770,44 @@ fn has_flake(source: &std::path::Path) -> anyhow::Result<bool> {
     }
 }
 
+/// The manifest a finished job of `project` saved for `commit` under the guest image `image`. It
+/// depends on nothing else, so it equals what a new evaluation would give, whether or not the
+/// job's builds then passed. A job that ended in an error may have had a broken guest, so its
+/// manifest does not count.
+async fn saved_manifest(
+    db: &DatabaseConnection,
+    project: &str,
+    commit: &str,
+    image: &str,
+) -> Result<Option<String>, DbErr> {
+    db.query_one_raw(statement(
+        "SELECT manifest FROM sandbox_jobs
+         WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'eval')
+         AND status IN ('passed', 'failed', 'timed_out') AND image_id = ? AND manifest IS NOT NULL
+         ORDER BY id DESC LIMIT 1",
+        [project.into(), commit.into(), image.into()],
+    ))
+    .await?
+    .map(|row| row.try_get_by_index(0))
+    .transpose()
+}
+
+/// The manifest of `commit`, the revision before the one `job` builds: the saved one if there is
+/// one, else a new evaluation.
+async fn previous_manifest(
+    state: &AppState,
+    runner: &Runner,
+    path: &ProjectPath,
+    job: &Job,
+    commit: &str,
+) -> anyhow::Result<Manifest> {
+    let image = runner.machine.image_id();
+    match saved_manifest(&state.db, &job.project_id, commit, image).await? {
+        Some(saved) => serde_json::from_str(&saved).context("Could not read the saved evaluation"),
+        None => evaluate_baseline(state, runner, path, commit).await,
+    }
+}
+
 async fn evaluate_baseline(
     state: &AppState,
     runner: &Runner,
@@ -983,6 +1030,105 @@ mod tests {
         assert_eq!(
             manifest.outputs[0].fingerprint.as_deref(),
             Some("/nix/store/00000000000000000000000000000000-demo/bin/demo")
+        );
+    }
+
+    /// The tables other rows of `sandbox_jobs` refer to.
+    async fn database() -> DatabaseConnection {
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        db.execute_unprepared(
+            "CREATE TABLE projects (id TEXT PRIMARY KEY);
+             CREATE TABLE proposals (id TEXT PRIMARY KEY);
+             INSERT INTO projects VALUES ('one'), ('two')",
+        )
+        .await
+        .unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn only_a_finished_evaluation_by_the_same_image_is_reused() {
+        let db = database().await;
+        ci::sync_schema(&db).await.unwrap();
+        let saved = async |project: &str, commit: &str, image: &str| {
+            saved_manifest(&db, project, commit, image).await.unwrap()
+        };
+        // The kind and status of a job, its image, and its manifest: whether it counts.
+        for (index, (kind, status, image, manifest, counts)) in [
+            ("trunk", "passed", Some("image"), Some("m"), true),
+            ("trunk", "failed", Some("image"), Some("m"), true),
+            ("trunk", "timed_out", Some("image"), Some("m"), true),
+            ("eval", "passed", Some("image"), Some("m"), true),
+            ("trunk", "passed", Some("other"), Some("m"), false),
+            ("trunk", "passed", None, Some("m"), false),
+            ("trunk", "failed", None, None, false),
+            ("eval", "timed_out", Some("image"), None, false),
+            ("trunk", "error", Some("image"), Some("m"), false),
+            ("trunk", "queued", Some("image"), Some("m"), false),
+            ("trunk", "running", Some("image"), Some("m"), false),
+            ("proposal", "passed", Some("image"), Some("m"), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let commit = format!("commit-{index}");
+            db.execute_raw(statement(
+                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status, image_id, manifest)
+                 VALUES ('one', ?1, ?2, ?2, ?3, ?4, ?5)",
+                [
+                    kind.into(),
+                    commit.as_str().into(),
+                    status.into(),
+                    image.into(),
+                    manifest.into(),
+                ],
+            ))
+            .await
+            .unwrap();
+            let expected = counts.then(|| "m".to_owned());
+            assert_eq!(saved("one", &commit, "image").await, expected, "{index}");
+            assert_eq!(saved("two", &commit, "image").await, None, "{index}");
+        }
+        assert_eq!(saved("one", "commit", "image").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_database_from_before_image_ids_keeps_its_jobs() {
+        let db = database().await;
+        db.execute_unprepared(
+            "CREATE TABLE sandbox_jobs (
+                 id INTEGER PRIMARY KEY,
+                 project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+                 kind TEXT NOT NULL CHECK (kind IN ('trunk', 'proposal', 'eval')),
+                 job_key TEXT NOT NULL,
+                 commit_id TEXT NOT NULL,
+                 before_commit TEXT,
+                 proposal_id TEXT REFERENCES proposals (id) ON DELETE CASCADE,
+                 proposal_number INTEGER,
+                 status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'passed', 'failed', 'timed_out', 'error')),
+                 manifest TEXT,
+                 changes TEXT,
+                 log TEXT,
+                 UNIQUE (project_id, kind, job_key)
+             );
+             INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status, manifest)
+             VALUES ('one', 'trunk', '1', 'commit', 'passed', 'old')",
+        )
+        .await
+        .unwrap();
+        // Twice, as on every later start.
+        ci::sync_schema(&db).await.unwrap();
+        ci::sync_schema(&db).await.unwrap();
+        let row = db
+            .query_one_raw(statement("SELECT manifest, image_id FROM sandbox_jobs", []))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.try_get_by_index::<String>(0).unwrap(), "old");
+        assert_eq!(row.try_get_by_index::<Option<String>>(1).unwrap(), None);
+        assert_eq!(
+            saved_manifest(&db, "one", "commit", "image").await.unwrap(),
+            None
         );
     }
 

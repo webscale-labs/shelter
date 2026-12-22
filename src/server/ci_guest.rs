@@ -62,6 +62,11 @@ impl Machine {
         })
     }
 
+    /// The identity of the guest image: a manifest one image evaluated may differ in another.
+    pub(super) fn image_id(&self) -> &str {
+        self.nix.image_id()
+    }
+
     /// Shrinks the dependency caches to their limits and deletes the build caches of projects not
     /// in `projects`. No job may be running.
     pub(super) fn collect_caches(&self, projects: &HashSet<String>) -> anyhow::Result<()> {

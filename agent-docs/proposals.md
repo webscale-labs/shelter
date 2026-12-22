@@ -270,8 +270,10 @@ Opening or pushing a new revision of an open or draft proposal automatically que
 check` for its exact tip. The **Checks** tab opens on that tip; maintainers can also manually
 rerun checks or select a different merge-group boundary. Results do not transfer to a new commit.
 
-A push or merge that moves the default bookmark queues a separate job: Nix evaluates the old and
-new trees, builds added or changed `x86_64-linux` package derivations, and runs flake checks.
+A push or merge that moves the default bookmark queues a separate job: Nix evaluates the new tree,
+builds added or changed `x86_64-linux` package derivations, and runs flake checks. The old tree's
+manifest comes from the finished job that evaluated it with the same guest image
+(`sandbox_jobs.image_id`); without one, Nix evaluates the old tree too.
 See the evaluated outputs, change list and build log on the [Flake page](flake-page.md).
 
 [ROM](https://github.com/manic-systems/rom) monitors Nix in the jailed workload VM. Evaluation
