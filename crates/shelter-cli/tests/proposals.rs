@@ -389,6 +389,17 @@ impl ServerState {
                 serde_json::json!({"code": "proposal_not_found", "message": "no such proposal"}),
             )
         };
+        // Like the server, it names the project that has the proposal, in the
+        // answer about its links too: `pr view` asks for both at once.
+        let elsewhere = self.elsewhere.clone();
+        let missing = |n: &str| {
+            let (status, mut error) = not_found();
+            if let Some(path) = n.parse().ok().and_then(|n| elsewhere.get(&n)) {
+                let message = format!("proposal #{n} is in {path}, not in {PROJECT}");
+                error["message"] = message.into();
+            }
+            (status, error)
+        };
         let segments: Vec<&str> = resource.split('/').collect();
         let find = |n: &str| n.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
         match (method, segments.as_slice()) {
@@ -431,18 +442,11 @@ impl ServerState {
             }
             ("GET", ["proposals", n]) => match find(n).and_then(|i| self.rest.get(i)) {
                 Some(proposal) => ("200 OK", self.detail(proposal)),
-                None => {
-                    let (status, mut error) = not_found();
-                    if let Some(path) = n.parse().ok().and_then(|n| self.elsewhere.get(&n)) {
-                        let message = format!("proposal #{n} is in {path}, not in {PROJECT}");
-                        error["message"] = message.into();
-                    }
-                    (status, error)
-                }
+                None => missing(n),
             },
             ("GET" | "POST", ["proposals", n, "links"]) => {
                 let Some(index) = find(n).filter(|i| *i < self.rest.len()) else {
-                    return not_found();
+                    return missing(n);
                 };
                 let end = (PROJECT.to_owned(), index as u64 + 1);
                 if method == "POST" {
