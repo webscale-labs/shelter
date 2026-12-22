@@ -546,7 +546,8 @@ impl Backend for ShelterBackend {
     }
 
     /// Encodes the commit like jj's Git backend and keeps it, with the objects the encoding
-    /// needs, in the job's scratch session.
+    /// needs, in the job's scratch session. While [`job::sign_with`] is in effect, the commit is
+    /// signed with the server's key.
     ///
     /// Returns the commit as it reads back, which differs from what jj's Git backend returns in
     /// two ways: `predecessors` is empty (this backend keeps no metadata beside the Git object,
@@ -566,7 +567,7 @@ impl Backend for ShelterBackend {
         if sign_with.is_some() {
             // Shelter's settings configure no signing backend, so jj never asks for this.
             return Err(BackendError::Unsupported(
-                "The Shelter backend doesn't sign commits".to_owned(),
+                "The Shelter backend signs commits only with the server's key".to_owned(),
             ));
         }
         fn ids<'a>(ids: impl Iterator<Item = &'a [u8]>) -> Vec<Bytes> {
@@ -597,11 +598,20 @@ impl Backend for ShelterBackend {
         for (kind, payload) in encoded.extra_objects {
             self.keep(kind, payload)?;
         }
-        let payload = encoded.payload;
+        let mut payload = encoded.payload;
+        let mut secure_sig = None;
+        if let Some(signer) = job::current().and_then(|job| job.signer()) {
+            let sig = signer
+                .sign(&payload)
+                .map_err(|err| write_err(ObjectKind::Commit, err))?;
+            payload = git::add_commit_signature(&payload, &sig)
+                .map_err(|err| write_err(ObjectKind::Commit, err))?;
+            secure_sig = signature_of(&payload)?;
+        }
         let id = self.keep(ObjectKind::Commit, payload.clone())?;
         let reread = git::decode_commit(&id, &payload, &self.format)
             .map_err(|err| write_err(ObjectKind::Commit, err))?;
-        Ok((CommitId::new(id), self.to_commit(&reread, None)))
+        Ok((CommitId::new(id), self.to_commit(&reread, secure_sig)))
     }
 
     fn get_copy_records(

@@ -247,6 +247,7 @@ pub fn from_info(info: &pb::ProjectInfo, updated_at_millis: i64) -> Option<proje
         // Merging with checks required needs a CI server; new projects opt in explicitly.
         trunk_merge_checks_pass: false,
         trunk_merge_changes_signed: false,
+        trunk_merge_server_signed: true,
         trunk_merge_no_conflicts: true,
         trunk_moved_by_admin_push: true,
         op_seq: i64::try_from(info.op_seq).ok()?,

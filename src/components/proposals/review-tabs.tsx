@@ -24,6 +24,7 @@ import { commitRev, projectHref, withSearch } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 import { ProposalReview } from "./conversation-controls";
+import { CommitSignature } from "./signature";
 import {
   AddressedThreads,
   ChangeKeyboard,
@@ -358,9 +359,7 @@ function ChangeRow({
         <span className="text-caption text-foreground">{commit.description}</span>
         <span className="flex items-center gap-2 text-caption text-muted-foreground">
           <span className="font-mono">{shortId(commit.commit_id)}</span>
-          {commit.verified_signer
-            ? <span className="text-success">✓ signed by {commit.verified_signer}</span>
-            : commit.signed && <span className="text-warning">unverified signature</span>}
+          <CommitSignature commit={commit} />
           {commit.conflicted && <span className="text-destructive">conflicted</span>}
         </span>
       </a>
@@ -536,9 +535,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
                   <span className="text-caption text-muted-foreground">commit</span>
                   <ChangeId id={selectedCommit.commit_id} prefixLength={0} aria-label="Copy commit ID" className="text-caption" />
                   {selectedGroup && <span className="text-caption text-muted-foreground">· <LiningFigures>{groupLabel(detail, selectedGroup)}</LiningFigures></span>}
-                  {selectedCommit.verified_signer
-                    ? <span className="text-caption text-success">✓ signed by {selectedCommit.verified_signer}</span>
-                    : selectedCommit.signed && <span className="text-caption text-warning">unverified signature</span>}
+                  <CommitSignature commit={selectedCommit} className="text-caption" originals />
                   {selectedCommit.conflicted && (
                     <Badge tone="danger" size="sm">
                       Conflicted

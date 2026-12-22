@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import { changeProjectDeletion, saveProjectSettings, type DangerSettings, type GeneralSettings } from "$/settings";
 import { FieldIssues } from "@/components/field-issues";
@@ -23,7 +23,7 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
     initial: {
       path, projectId: settings.id, description: settings.description, defaultBookmark: settings.defaultBookmark,
       role: settings.role, approvals: Math.min(10, Math.max(1, settings.approvals)), requireApprovals: settings.approvals > 0,
-      checks: settings.checks, signed: settings.signed, noConflicts: settings.noConflicts, adminPush: settings.adminPush,
+      checks: settings.checks, signed: settings.signed, serverSigned: settings.serverSigned, noConflicts: settings.noConflicts, adminPush: settings.adminPush,
     }
   });
   const description = useField(form.fields.description);
@@ -33,6 +33,7 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
   const requireApprovals = useField(form.fields.requireApprovals);
   const checks = useField(form.fields.checks);
   const signed = useField(form.fields.signed);
+  const serverSigned = useField(form.fields.serverSigned);
   const noConflicts = useField(form.fields.noConflicts);
   const adminPush = useField(form.fields.adminPush);
   // Maintainers who are not project admins see the trunk values read-only. The hidden inputs
@@ -55,7 +56,7 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
       {/* Outside the labels, which would otherwise toggle them instead of the visible checkboxes. */}
       <HiddenFields
         fields={[form.fields.path, form.fields.projectId, form.fields.defaultBookmark, form.fields.role, form.fields.approvals]}
-        checks={[form.fields.requireApprovals, form.fields.checks, form.fields.signed, form.fields.noConflicts, form.fields.adminPush]}
+        checks={[form.fields.requireApprovals, form.fields.checks, form.fields.signed, form.fields.serverSigned, form.fields.noConflicts, form.fields.adminPush]}
       />
       <SettingsSection id="general" title="General">
         <label className="flex flex-col gap-1.5 text-caption font-semibold" htmlFor={description.id}>
@@ -116,10 +117,24 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
           [noConflicts, "Require no conflicts with trunk"],
           [adminPush, "Let admins move trunk directly with shelter push"],
         ] as const).map(([field, label]) => (
-          <label key={field.id} className="flex items-center gap-2.5 text-label has-data-disabled:text-muted-foreground">
-            <Checkbox checked={field.value} disabled={locked} onCheckedChange={change(field)} />
-            {label}
-          </label>
+          <Fragment key={field.id}>
+            <label className="flex items-center gap-2.5 text-label has-data-disabled:text-muted-foreground">
+              <Checkbox checked={field.value} disabled={locked} onCheckedChange={change(field)} />
+              {label}
+            </label>
+            {field === signed && signed.value && (
+              <div className="flex flex-col gap-1 pl-7">
+                <label className="flex items-center gap-2.5 text-label has-data-disabled:text-muted-foreground">
+                  <Checkbox checked={serverSigned.value} disabled={locked} onCheckedChange={change(serverSigned)} />
+                  Accept Shelter’s signature
+                </label>
+                <p className="text-caption text-muted-foreground">
+                  When a merge rebases or squashes signed changes, Shelter signs the result. Without this, only users’ own
+                  keys count, and those merges are refused.
+                </p>
+              </div>
+            )}
+          </Fragment>
         ))}
         <FormErrors form={form} />
         <div className="flex w-full flex-wrap items-center justify-end gap-3 max-sm:sticky max-sm:bottom-0 max-sm:z-10 max-sm:border-t max-sm:bg-card max-sm:py-3">

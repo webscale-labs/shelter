@@ -1,6 +1,6 @@
 # Shelter SeaORM Database Schemas
 
-Shelter models its forge domain (users, their SSH signing keys, server invites, projects, collaborators, work items, issues, issue templates/forms, labels, comments, change proposals with their merge groups, reviews, diff threads, revisions, and events, and releases) using 28 SeaORM 2.0 (`#[sea_orm::model]`) entities under `src/server/entities/*.rs`.
+Shelter models its forge domain (users, their SSH signing keys, server invites, projects, collaborators, work items, issues, issue templates/forms, labels, comments, change proposals with their merge groups, reviews, diff threads, revisions, and events, and releases) using 30 SeaORM 2.0 (`#[sea_orm::model]`) entities under `src/server/entities/*.rs`.
 
 ## Architecture
 
@@ -30,13 +30,15 @@ Optional structured JSON payloads use `Option<sea_orm::entity::prelude::Json>` d
 - `db::next_work_item_scoped_id` allocates the next sequential `#N` per `project_id` inside a transaction when inserting a `WorkItem`, backed by `UNIQUE (project_id, scoped_id)`.
 - `src/server/projects.rs` mirrors creates, pushes, edits, moves, deletes, and startup reconciliation from VCS storage (`Registry` / `Storage`) into the SeaORM `projects` table. `ProjectSummary` + `all_projects` (`#[treat::rpc]`) expose project metadata to the React frontend (`src/routes/page.tsx`, `src/components/project-list.tsx`). Edits and startup reconciliation update `name` only when `path` changed or `name` is empty, while preserving `owner_id`, custom `name`, and `trunk_merge_*`.
 
-## Entity Inventory (28 Tables)
+## Entity Inventory (30 Tables)
 
 | Table | Module (`src/server/entities/`) | Primary Key | Constraints / Indexes | Foreign Keys & `ON DELETE` | Relations (`#[sea_orm::model]`) |
 |---|---|---|---|---|---|
 | `users` | `user.rs` | `id: UserId` | `UNIQUE(username)`, `UNIQUE(email)` | — | `has_many`: `projects`, `collaborations`, `issues`, `proposals`, `proposal_reviews`, `proposal_diff_comments`, `proposal_file_views`, `proposal_change_reviews`, `thread_comments`, `issue_upvotes`, `issue_assignees` |
 | `server_invites` | `server_invite.rs` | `id: ServerInviteId` | `UNIQUE(github_login)` | `invited_by_user_id -> users.id` (`SetNull`), `accepted_user_id -> users.id` (`SetNull`) | `belongs_to`: `invited_by` (`relation_enum = "InvitedBy"`), `accepted_user` (`relation_enum = "AcceptedUser"`) |
 | `signing_keys` | `signing_key.rs` | `id: SigningKeyId` | `UNIQUE(fingerprint)` (SHA-256, `SHA256:…`: a key belongs to one user), `INDEX(user_id)`; `key_type` (OpenSSH algorithm), `public_key` (`<algorithm> <base64>`, comment stripped), `title` | `user_id -> users.id` (`Cascade`) | `belongs_to`: `user`. Read by `signing::KeyRing` (keys of users without treat-auth's `banned` mark) to verify commit signatures |
+| `server_signing_keys` | `server_signing_key.rs` | `fingerprint: String` (SHA-256, `SHA256:…`) | `public_key` (`<algorithm> <base64>`), `retired_at`, `revoked_at`: the keys the server signs or signed commits with ([`server_signing`](../src/server/server_signing.rs)) | — | — |
+| `server_signatures` | `server_signature.rs` | `(project_id, commit_id)` | `INDEX(user_id)`; `original_signers` (JSON `[username]`): for whom the server signed a commit, and who had signed the ones it replaced | `project_id -> projects.id` (`Cascade`), `user_id -> users.id` (`SetNull`) | `belongs_to`: `project`, `user` |
 | `projects` | `project.rs` | `id: ProjectId` | `UNIQUE(path)`, `INDEX(owner_id)`; `op_seq: i64`, `proposals_op_seq: i64` (default 0, cursor of the proposal operation-log indexer) | `owner_id -> users.id` (`SetNull`) | `belongs_to`: `owner`; `has_many`: `collaborators`, `work_items`, `labels`, `issue_types` |
 | `project_collaborators` | `project_collaborator.rs` | `id: ProjectCollaboratorId` | `UNIQUE(project_id, user_id)`, `INDEX(project_id)`, `INDEX(user_id)` | `project_id -> projects.id` (`Cascade`), `user_id -> users.id` (`Cascade`) | `belongs_to`: `project`, `user` |
 | `work_items` | `work_item.rs` | `id: WorkItemId` | `UNIQUE(project_id, scoped_id)`, `INDEX(project_id)` | `project_id -> projects.id` (`Cascade`) | `belongs_to`: `project`; `has_one`: `issue`, `proposal`; `has_many`: `comments`, `labels` (`via = "work_item_label"`) |

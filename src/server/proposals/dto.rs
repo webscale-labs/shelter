@@ -13,6 +13,7 @@ use crate::server::enums::{
     IssueState, ProposalGroupState, ProposalMergeStrategy, ProposalRevisionTrigger,
     ProposalSourceKind, ProposalState,
 };
+use crate::server::server_signing::ServerSignature;
 use crate::server::typeid::UserId;
 use crate::server::work_item_search::SearchSnippet;
 
@@ -137,8 +138,11 @@ pub struct ProposalCommit {
     /// The commit carries a signature, verified or not.
     pub signed: bool,
     /// The username whose registered SSH key made a valid signature of the commit; `None` when
-    /// the commit is unsigned or its signature does not verify.
+    /// the commit is unsigned, its signature does not verify, or this server signed it.
     pub verified_signer: Option<String>,
+    /// Set when this server signed the commit. Whether that counts as signed is up to the
+    /// project ([`MergeGates`]).
+    pub server_signature: Option<ServerSignature>,
 }
 
 /// A merge group: a frozen merged one, or an unmerged one of the current stack.

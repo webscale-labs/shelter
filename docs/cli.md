@@ -249,7 +249,9 @@ A project can require that commits landing on its default bookmark
 ("trunk") through a direct push are signed with a verified key. A signed
 commit is **verified** when its SSH signature is valid and was made by a
 public key registered to an active Shelter user; it is then attributed to
-that user. The committer's email doesn't matter. Only SSH signatures (jj's
+that user. Commits that Shelter signed itself, such as signed changes that a
+merge rebased, count too, unless the project accepts only users' keys. The
+committer's email doesn't matter. Only SSH signatures (jj's
 `ssh` signing backend) can be verified; OpenPGP and X.509 signatures count
 as unverified.
 

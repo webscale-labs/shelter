@@ -32,9 +32,11 @@ use crate::server::ingest::ingest_pack;
 use crate::server::project::SERVER_CLIENT;
 use crate::server::projects;
 use crate::server::proposals::merge::signature;
+use crate::server::proposals::rows::project_id;
 use crate::server::push::{self, Authority, PushContext};
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
+use crate::server::server_signing;
 use crate::server::storage::ProjectPath;
 
 #[treat::schema]
@@ -156,7 +158,7 @@ fn git_format() -> pb::ObjectFormat {
 }
 
 /// Writes one commit with `files` on the root commit of the new project at `path`, authored by
-/// `author`, and publishes the project's default bookmark at it.
+/// `author` and signed by the server, and publishes the project's default bookmark at it.
 async fn first_commit(
     state: &AppState,
     path: &ProjectPath,
@@ -167,6 +169,7 @@ async fn first_commit(
     let project = snapshot.project().clone();
     let repo = snapshot.repo().clone();
     let signature = signature(author);
+    let signer = state.signer.clone();
     let (commit_id, objects) = job::run(&project, None, move || {
         futures::executor::block_on(async move {
             let store = repo.store().clone();
@@ -189,6 +192,7 @@ async fn first_commit(
             }
             let tree = tree.write_tree().await.map_err(backend_err)?;
             let mut tx = repo.start_transaction();
+            let _signing = job::sign_with(&signer);
             let commit = tx
                 .repo_mut()
                 .new_commit(vec![store.root_commit_id().clone()], tree)
@@ -207,6 +211,11 @@ async fn first_commit(
     })
     .await?;
 
+    let signed = server_signing::Signed {
+        commit_id: commit_id.hex(),
+        original_signers: Vec::new(),
+    };
+    server_signing::record(&state.db, &project_id(&project), &author.id, &[signed]).await?;
     let level = project.limits().compression_level;
     let mut writer = PackWriter::new();
     for (kind, id, payload) in &objects {
@@ -338,29 +347,15 @@ fn nix_string(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::server::project::Limits;
-    use crate::server::typeid::UserId;
-    use crate::tests::TestStore;
-
-    fn alice() -> user::Model {
-        user::Model {
-            id: UserId::new(),
-            username: "alice".into(),
-            display_name: "Alice".into(),
-            email: "alice@example.test".into(),
-            bio: String::new(),
-            avatar_url: None,
-            is_admin: false,
-            created_at: chrono::Utc::now(),
-            profile_customized: false,
-        }
-    }
+    use crate::tests::{TestStore, insert_user};
 
     #[tokio::test]
     async fn first_commit_publishes_the_trunk_with_the_starter_files() {
         let store = TestStore::new().await;
         let state = store.state(Limits::default()).await;
         let path = ProjectPath::parse("alice/paws").unwrap();
-        state
+        let alice = insert_user(&state, "alice", false).await;
+        let project = state
             .registry
             .create(
                 &path,
@@ -371,16 +366,22 @@ mod tests {
             )
             .await
             .unwrap();
+        let row = projects::from_info(&project.info(), project.config.created_at_millis).unwrap();
+        projects::insert(&state, row).await.unwrap();
         let files = vec![
             ("README.md", readme("paws", "Dogs")),
             ("flake.nix", flake("paws", "Dogs")),
         ];
-        first_commit(&state, &path, &alice(), files).await.unwrap();
+        first_commit(&state, &path, &alice, files).await.unwrap();
 
         let snapshot = state.registry.snapshot(&path).await.unwrap();
         let trunk = snapshot.resolve("main").await.unwrap();
         let commit = snapshot.commit(&trunk).await.unwrap();
         assert_eq!(commit.description, "Initial commit\n");
+        let signers = crate::server::compare::signers(&state, &snapshot, &[&commit])
+            .await
+            .unwrap();
+        assert_eq!(signers, [Some("Shelter for alice".to_owned())]);
         let readme = crate::server::reads::raw(&state, &path, "main", "README.md")
             .await
             .unwrap();

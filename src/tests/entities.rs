@@ -92,6 +92,7 @@ fn active_project(
         trunk_merge_approvals_required: Set(1),
         trunk_merge_checks_pass: Set(true),
         trunk_merge_changes_signed: Set(false),
+        trunk_merge_server_signed: Set(true),
         trunk_merge_no_conflicts: Set(true),
         trunk_moved_by_admin_push: Set(true),
         op_seq: Set(0),

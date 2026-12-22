@@ -35,6 +35,8 @@ pub struct AppState {
     pub(crate) ci: Option<Arc<server::ci::Runner>>,
     /// The project binary caches' signing key and metadata.
     pub(crate) nix_cache: Arc<server::nix_cache::Cache>,
+    /// Signs the commits the server writes for users.
+    pub(crate) signer: Arc<server::server_signing::ServerSigner>,
     pub auth: treat_auth::Auth<ShelterUsers>,
     pub auth_runtime: AuthRuntime,
     /// The live stamps of the projects' proposal and issue pages.
@@ -83,6 +85,8 @@ enum Command {
     Unpin(server::prune::UnpinArgs),
     /// Creates, lists, and revokes a user's API tokens (bearer tokens for `shl`).
     Token(server::tokens::TokenArgs),
+    /// Lists, replaces, and revokes the key this server signs commits with.
+    SigningKey(server::server_signing::SigningKeyArgs),
 }
 
 /// Keeps pack files and clone snapshots in an S3 bucket instead of the data
@@ -272,6 +276,9 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::Prune(args)) => server::prune::run(storage, args).await,
         Some(Command::Unpin(args)) => server::prune::run_unpin(storage, args).await,
         Some(Command::Token(args)) => server::tokens::run(storage, args).await,
+        Some(Command::SigningKey(args)) => {
+            server::server_signing::run(storage, &cli.data, args).await
+        }
     }
 }
 
@@ -325,12 +332,18 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
             .context("failed to open the Nix binary cache key")?,
     );
     tracing::info!(key = %nix_cache.public_key(), "Nix binary cache public key");
+    let signer = Arc::new(
+        server::server_signing::ServerSigner::open(data_dir, &db)
+            .await
+            .context("failed to open the commit signing key")?,
+    );
     let state = AppState {
         registry,
         db,
         work_item_search,
         ci,
         nix_cache,
+        signer,
         auth: auth_service,
         auth_runtime,
         live: server::live::Live::new(),

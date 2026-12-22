@@ -103,6 +103,8 @@ pub struct TrunkRules {
     pub may_push: bool,
     /// `trunk_merge_changes_signed`: every landing commit needs a verified signature.
     pub require_signed: bool,
+    /// `trunk_merge_server_signed`: signatures by this server count as verified.
+    pub server_signed: bool,
     /// `trunk_merge_no_conflicts`: no landing commit may be conflicted.
     pub no_conflicts: bool,
     /// The registered signing keys; loaded when `require_signed` and `may_push`.
@@ -456,10 +458,10 @@ async fn check_trunk(
             let payload = project
                 .read_payload(Some(overlay), ObjectKind::Commit, id)
                 .await?;
-            let verified = rules
-                .keys
-                .as_ref()
-                .is_some_and(|keys| keys.verify_payload(&payload).is_verified());
+            let verified = rules.keys.as_ref().is_some_and(|keys| {
+                keys.verify_payload(&payload)
+                    .is_accepted(rules.server_signed)
+            });
             if !verified {
                 unverified.push(hex::encode(id));
             }

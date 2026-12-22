@@ -20,12 +20,12 @@ use crate::server::proposals::stack::{self, GroupStatus, MergeSettings, Stack, S
 use crate::server::signing::{CommitSignature, KeyRing};
 use crate::server::signing_keys;
 
-fn key(seed: u8, comment: &str) -> PrivateKey {
+pub(super) fn key(seed: u8, comment: &str) -> PrivateKey {
     let keypair = Ed25519Keypair::from_seed(&[seed; 32]);
     PrivateKey::new(KeypairData::from(keypair), comment).unwrap()
 }
 
-fn public_line(key: &PrivateKey) -> String {
+pub(super) fn public_line(key: &PrivateKey) -> String {
     key.public_key().to_openssh().unwrap()
 }
 
@@ -55,7 +55,7 @@ fn with_gpgsig(unsigned: &[u8], armor: &str) -> Vec<u8> {
 
 /// `unsigned` signed with `key` in the sshsig namespace `namespace`, as `git -c gpg.format=ssh`
 /// and jj's `ssh` backend sign: over the commit without the `gpgsig` header.
-fn sign(unsigned: &[u8], key: &PrivateKey, namespace: &str) -> Vec<u8> {
+pub(super) fn sign(unsigned: &[u8], key: &PrivateKey, namespace: &str) -> Vec<u8> {
     let armor = key
         .sign(namespace, HashAlg::Sha512, unsigned)
         .unwrap()
@@ -105,7 +105,7 @@ async fn signatures_verify_only_with_registered_keys_of_active_users() {
         .unwrap()
         .unwrap();
     assert_eq!(data, unsigned);
-    assert!(keys.verify(&data, &sig).is_verified());
+    assert_eq!(keys.verify(&data, &sig).signer(), Some("alice"));
 
     assert_eq!(keys.verify_payload(&unsigned), CommitSignature::Unsigned);
     assert_eq!(
@@ -253,6 +253,7 @@ async fn signature_gate_needs_verified_signatures() {
             signed: true,
             secure_sig: Some(SecureSig { data, sig }),
             verified_signer: None,
+            server_signed: false,
         }
     };
     let mut stack = Stack::new(
@@ -277,6 +278,7 @@ async fn signature_gate_needs_verified_signatures() {
         checks_pass: false,
         no_conflicts: true,
         changes_signed: true,
+        server_signed: true,
     };
     let reports = stack::gates(
         &stack,

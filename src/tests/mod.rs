@@ -23,6 +23,7 @@ mod prune;
 mod reads;
 mod releases;
 mod rest_wire;
+mod server_signing;
 mod signing;
 
 use std::collections::BTreeSet;
@@ -93,6 +94,7 @@ use crate::server::nix_cache::Cache;
 use crate::server::project::Limits;
 use crate::server::project::Registry;
 use crate::server::project::STORAGE_VERSION;
+use crate::server::server_signing::ServerSigner;
 use crate::server::storage::Blobs;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
@@ -146,12 +148,15 @@ impl TestStore {
             .unwrap();
         let (auth, auth_runtime) =
             build_auth(db.clone(), self.storage.pool().clone(), auth_config).unwrap();
+        let signer = ServerSigner::from_seed([8u8; 32]);
+        signer.register(&db).await.unwrap();
         let state = AppState {
             registry: Arc::new(Registry::new(self.storage.clone(), limits)),
             db,
             work_item_search,
             ci: None,
             nix_cache: Arc::new(Cache::from_seed([9u8; 32])),
+            signer: Arc::new(signer),
             auth,
             auth_runtime,
             live: crate::server::live::Live::new(),

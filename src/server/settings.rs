@@ -30,6 +30,7 @@ pub struct GeneralSettings {
     pub approvals: i32,
     pub checks: bool,
     pub signed: bool,
+    pub server_signed: bool,
     pub no_conflicts: bool,
     pub admin_push: bool,
     /// Whether the viewer is a project admin, who alone can change the trunk bookmark and the
@@ -117,6 +118,7 @@ pub async fn general_settings(
         approvals: project.trunk_merge_approvals_required,
         checks: project.trunk_merge_checks_pass,
         signed: project.trunk_merge_changes_signed,
+        server_signed: project.trunk_merge_server_signed,
         no_conflicts: project.trunk_merge_no_conflicts,
         admin_push: project.trunk_moved_by_admin_push,
         can_edit_trunk,
@@ -137,6 +139,8 @@ pub struct SaveProjectSettings {
     pub require_approvals: bool,
     pub checks: bool,
     pub signed: bool,
+    /// Commits this server signed count as signed.
+    pub server_signed: bool,
     pub no_conflicts: bool,
     pub admin_push: bool,
 }
@@ -171,6 +175,7 @@ async fn apply_settings(
         || approvals != project.trunk_merge_approvals_required
         || form.checks != project.trunk_merge_checks_pass
         || form.signed != project.trunk_merge_changes_signed
+        || form.server_signed != project.trunk_merge_server_signed
         || form.no_conflicts != project.trunk_merge_no_conflicts
         || form.admin_push != project.trunk_moved_by_admin_push;
     if trunk_changed
@@ -232,6 +237,7 @@ async fn apply_settings(
         trunk_merge_approvals_required: Set(approvals),
         trunk_merge_checks_pass: Set(form.checks),
         trunk_merge_changes_signed: Set(form.signed),
+        trunk_merge_server_signed: Set(form.server_signed),
         trunk_merge_no_conflicts: Set(form.no_conflicts),
         trunk_moved_by_admin_push: Set(form.admin_push),
         ..Default::default()
@@ -424,6 +430,7 @@ mod tests {
                 require_approvals: true,
                 checks: false,
                 signed: true,
+                server_signed: false,
                 no_conflicts: true,
                 admin_push: false,
             },
@@ -439,6 +446,7 @@ mod tests {
         assert_eq!(updated.trunk_merge_role, ProjectRole::Maintainer);
         assert_eq!(updated.trunk_merge_approvals_required, 3);
         assert!(updated.trunk_merge_changes_signed);
+        assert!(!updated.trunk_merge_server_signed);
         let project_id = updated.id.to_string();
         apply_settings(
             &restarted,
@@ -454,6 +462,7 @@ mod tests {
                 require_approvals: false,
                 checks: true,
                 signed: true,
+                server_signed: true,
                 no_conflicts: true,
                 admin_push: false,
             },
@@ -528,6 +537,7 @@ mod tests {
             require_approvals: row.trunk_merge_approvals_required > 0,
             checks: row.trunk_merge_checks_pass,
             signed: row.trunk_merge_changes_signed,
+            server_signed: row.trunk_merge_server_signed,
             no_conflicts: row.trunk_merge_no_conflicts,
             admin_push: row.trunk_moved_by_admin_push,
         };

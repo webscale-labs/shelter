@@ -1003,6 +1003,20 @@ pub fn commit_signature(
     Ok(Some((data, header.value.to_vec())))
 }
 
+/// The unsigned raw commit `payload` with the armored signature `sig` in a `gpgsig` header after
+/// its other headers, where Git and jj put it. [`commit_signature`] of the result gives
+/// `payload` back.
+pub fn add_commit_signature(payload: &[u8], sig: &str) -> Result<Vec<u8>, DecodeCommitError> {
+    let (headers, _) = split_commit(payload)?;
+    let end = headers.last().map_or(0, |header| header.range.end);
+    let header = format!("gpgsig {}\n", sig.trim_end().replace('\n', "\n "));
+    let mut signed = Vec::with_capacity(payload.len() + header.len());
+    signed.extend_from_slice(&payload[..end]);
+    signed.extend_from_slice(header.as_bytes());
+    signed.extend_from_slice(&payload[end..]);
+    Ok(signed)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

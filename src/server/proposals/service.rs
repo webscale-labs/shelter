@@ -82,6 +82,7 @@ use crate::server::projects::can_maintain;
 use crate::server::push;
 use crate::server::push::{Authority, PushContext};
 use crate::server::repo::snapshot::Snapshot;
+use crate::server::server_signing;
 use crate::server::signing::KeyRing;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{
@@ -634,6 +635,7 @@ async fn overlay_stack(
             // Commits of uploaded packs are not in jj's store yet; nothing gates on these.
             secure_sig: None,
             verified_signer: None,
+            server_signed: false,
         };
         let mut commits = Vec::with_capacity(server.len() + new.len());
         for node in server {
@@ -1338,7 +1340,7 @@ pub(super) struct Inputs {
     pub(super) role: Option<ProjectRole>,
     pub(super) snapshot: Snapshot,
     pub(super) view: pb::View,
-    keys: KeyRing,
+    pub(super) keys: KeyRing,
 }
 
 impl Inputs {
@@ -2039,6 +2041,12 @@ pub async fn detail(
             })
             .await?
     };
+    let server_signed = shown
+        .iter()
+        .filter(|commit| commit.server_signed)
+        .map(|commit| commit.commit_id.hex())
+        .collect();
+    let signatures = server_signing::signatures(&state.db, &target.row.id, server_signed).await?;
     let commits: Vec<ProposalCommit> = shown
         .iter()
         .zip(descriptions)
@@ -2050,6 +2058,12 @@ pub async fn detail(
             conflicted: commit.conflicted,
             signed: commit.signed,
             verified_signer: commit.verified_signer.clone(),
+            server_signature: commit.server_signed.then(|| {
+                signatures
+                    .get(&commit.commit_id.hex())
+                    .cloned()
+                    .unwrap_or_default()
+            }),
         })
         .collect();
 

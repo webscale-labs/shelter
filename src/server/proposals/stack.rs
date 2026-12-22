@@ -71,7 +71,7 @@ use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::jj_repo::jj_err;
 use crate::server::repo::job;
 use crate::server::repo::snapshot::Snapshot;
-use crate::server::signing::KeyRing;
+use crate::server::signing::{CommitSignature, KeyRing};
 
 /// Most commits a stack may hold; [`load`] refuses a larger one with `stack_too_large`.
 pub const MAX_STACK_COMMITS: usize = 1000;
@@ -91,8 +91,19 @@ pub struct StackCommit {
     /// unsigned or was not read through jj.
     pub secure_sig: Option<SecureSig>,
     /// The user whose registered key made a valid signature of the commit, once
-    /// [`Stack::verify_signatures`] ran. The signature gate needs one.
+    /// [`Stack::verify_signatures`] ran.
     pub verified_signer: Option<String>,
+    /// A key of this server made a valid signature of the commit, once
+    /// [`Stack::verify_signatures`] ran.
+    pub server_signed: bool,
+}
+
+impl StackCommit {
+    /// Whether the commit counts as signed in a project that accepts the server's signatures
+    /// (`server_signed`) or only those of users.
+    pub fn is_verified(&self, server_signed: bool) -> bool {
+        self.verified_signer.is_some() || (server_signed && self.server_signed)
+    }
 }
 
 /// The commits of `base..head`, parents first, with their choke points.
@@ -190,13 +201,12 @@ impl Stack {
     }
 
     /// Verifies the signature of every commit with `keys`, setting each
-    /// [`StackCommit::verified_signer`].
+    /// [`StackCommit::verified_signer`] and [`StackCommit::server_signed`].
     pub fn verify_signatures(&mut self, keys: &KeyRing) {
         for commit in &mut self.commits {
-            commit.verified_signer = keys
-                .verify_secure_sig(commit.secure_sig.as_ref())
-                .signer()
-                .map(str::to_owned);
+            let signature = keys.verify_secure_sig(commit.secure_sig.as_ref());
+            commit.verified_signer = signature.signer().map(str::to_owned);
+            commit.server_signed = signature == CommitSignature::Server;
         }
     }
 
@@ -378,6 +388,7 @@ pub async fn load(snapshot: &Snapshot, base: &CommitId, head: &CommitId) -> ApiR
                     signed: commit.is_signed(),
                     secure_sig: commit.store_commit().secure_sig.clone(),
                     verified_signer: None,
+                    server_signed: false,
                     commit_id: id,
                 });
             }
@@ -534,6 +545,8 @@ pub struct MergeSettings {
     pub checks_pass: bool,
     pub no_conflicts: bool,
     pub changes_signed: bool,
+    /// Signatures by this server count.
+    pub server_signed: bool,
 }
 
 impl MergeSettings {
@@ -544,6 +557,7 @@ impl MergeSettings {
             checks_pass: project.trunk_merge_checks_pass,
             no_conflicts: project.trunk_merge_no_conflicts,
             changes_signed: project.trunk_merge_changes_signed,
+            server_signed: project.trunk_merge_server_signed,
         }
     }
 }
@@ -724,7 +738,7 @@ pub fn gates(
     for (index, (group, status)) in groups.iter().zip(statuses).enumerate() {
         let checks = checks.get(index).copied().unwrap_or(fallback);
         let commits = stack.group_commits(group);
-        let changes = |keep: fn(&StackCommit) -> bool| -> Vec<String> {
+        let changes = |keep: &dyn Fn(&StackCommit) -> bool| -> Vec<String> {
             commits
                 .iter()
                 .filter(|commit| keep(commit))
@@ -737,13 +751,13 @@ pub fn gates(
             required: i64::from(settings.approvals_required),
             satisfied: status.approvals >= settings.approvals_required as usize,
         };
-        let conflicted_change_ids = changes(|commit| commit.conflicted);
+        let conflicted_change_ids = changes(&|commit| commit.conflicted);
         let conflicts = ConflictGate {
             enforced: settings.no_conflicts,
             satisfied: !settings.no_conflicts || conflicted_change_ids.is_empty(),
             conflicted_change_ids,
         };
-        let unverified_change_ids = changes(|commit| commit.verified_signer.is_none());
+        let unverified_change_ids = changes(&|commit| !commit.is_verified(settings.server_signed));
         let signatures = SignatureGate {
             required: settings.changes_signed,
             satisfied: !settings.changes_signed || unverified_change_ids.is_empty(),
@@ -800,6 +814,7 @@ mod tests {
                 signed: true,
                 secure_sig: None,
                 verified_signer: Some("alice".to_owned()),
+                server_signed: false,
             })
             .collect();
         let head = commits
@@ -1093,6 +1108,7 @@ mod tests {
             checks_pass: true,
             no_conflicts: true,
             changes_signed: false,
+            server_signed: true,
         }
     }
 

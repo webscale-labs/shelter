@@ -75,6 +75,33 @@ Project URLs may include a path prefix
 under one. The CLI finds the prefix by probing `/api/shelter/v1/info`, which
 needs a token too.
 
+### Commit signing key
+
+Shelter signs the commits it writes for users (the first commit of a new
+project, and signed changes that a merge rebases or squashes) with the
+ed25519 key in `commit-signing.key` in the data directory, created on the
+first start. Back the file up with the database, and keep it secret: whoever
+has it can make commits that count as signed by Shelter.
+
+To replace the key, stop the server, run one of these, and start it again:
+
+```sh
+shelter-server signing-key rotate            # old signatures stay valid
+shelter-server signing-key rotate --revoke   # after a leak: they no longer count
+```
+
+`signing-key list` prints the current and the replaced keys, and
+`signing-key revoke SHA256:…` revokes one that was replaced before.
+
+The public keys that aren't revoked are an `allowed_signers` file for
+checking the commits with Git or jj:
+
+```sh
+curl -H "Authorization: Bearer $SHELTER_TOKEN" \
+  https://shelter.example.com/api/v1/server-signing-keys > shelter-signers
+git -c gpg.ssh.allowedSignersFile=shelter-signers verify-commit <commit>
+```
+
 ## Crawlers, CI and heavy read traffic
 
 Read requests never make the server compress anything, so their cost is

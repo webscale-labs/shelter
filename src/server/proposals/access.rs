@@ -20,7 +20,7 @@ use crate::server::typeid::ProjectId;
 /// - `trunk`: the rules of the default bookmark: the caller may create, move, or delete it only
 ///   when `trunk_moved_by_admin_push` is set and the caller is a project admin
 ///   ([`project_admin`]); the commits a move lands must follow `trunk_merge_changes_signed`
-///   (with the [`KeyRing`] of the registered signing keys, loaded only then) and
+///   and `trunk_merge_server_signed` (with the [`KeyRing`], loaded only then) and
 ///   `trunk_merge_no_conflicts`. A project without its row yet (mirrored after the next
 ///   push or start) has the defaults of a new row.
 pub async fn push_context<C: ConnectionTrait>(
@@ -57,6 +57,7 @@ pub async fn push_context<C: ConnectionTrait>(
     let settings = settings.as_ref();
     let admin_push = settings.is_none_or(|row| row.trunk_moved_by_admin_push);
     let require_signed = settings.is_some_and(|row| row.trunk_merge_changes_signed);
+    let server_signed = settings.is_none_or(|row| row.trunk_merge_server_signed);
     let no_conflicts = settings.is_none_or(|row| row.trunk_merge_no_conflicts);
     let may_push = admin_push && project_admin(db, project_id, caller).await?;
     let keys = if may_push && require_signed {
@@ -67,6 +68,7 @@ pub async fn push_context<C: ConnectionTrait>(
     context.trunk = Some(TrunkRules {
         may_push,
         require_signed,
+        server_signed,
         no_conflicts,
         keys,
     });

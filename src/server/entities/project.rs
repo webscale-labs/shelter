@@ -25,6 +25,10 @@ pub struct Model {
     pub trunk_merge_checks_pass: bool,
     #[sea_orm(default_value = false)]
     pub trunk_merge_changes_signed: bool,
+    /// Commits this server signed count as signed. Without it, only signatures by users' own
+    /// keys do.
+    #[sea_orm(default_value = true)]
+    pub trunk_merge_server_signed: bool,
     #[sea_orm(default_value = true)]
     pub trunk_merge_no_conflicts: bool,
     #[sea_orm(default_value = true)]

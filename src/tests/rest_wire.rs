@@ -92,6 +92,7 @@ fn responses_read_as_the_client_types() {
             conflicted: false,
             signed: false,
             verified_signer: None,
+            server_signature: None,
         }],
         groups: vec![ProposalGroup {
             id: "group_01".into(),

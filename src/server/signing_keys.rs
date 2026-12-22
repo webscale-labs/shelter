@@ -18,8 +18,9 @@
 //! A key is one OpenSSH public key line, `<algorithm> <base64> [comment]`, of the algorithms
 //! [`ALLOWED_ALGORITHMS`] (RSA of 2048 to 4096 bits, the sizes the verifier accepts). It is
 //! stored without its comment, and its title defaults to the comment, else the algorithm. A key
-//! belongs to one user: its SHA-256 fingerprint is unique across the server (`key_exists`). A
-//! user has at most [`MAX_KEYS_PER_USER`] keys.
+//! belongs to one user: its SHA-256 fingerprint is unique across the server (`key_exists`), and
+//! nobody can register a key that the server signs with. A user has at most
+//! [`MAX_KEYS_PER_USER`] keys.
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
@@ -43,6 +44,7 @@ use crate::server::auth::SignedIn;
 use crate::server::entities::{signing_key, user};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::rest;
+use crate::server::server_signing;
 use crate::server::typeid::SigningKeyId;
 
 const MAX_KEYS_PER_USER: u64 = 50;
@@ -240,6 +242,12 @@ async fn insert(
         return Err(ApiError::conflict(
             "too_many_keys",
             format!("a user has at most {MAX_KEYS_PER_USER} signing keys"),
+        ));
+    }
+    if server_signing::is_server_key(db, &key.fingerprint).await? {
+        return Err(ApiError::conflict(
+            error_code::KEY_EXISTS,
+            format!("the key {} belongs to this server", key.fingerprint),
         ));
     }
     let inserted = signing_key::ActiveModel {

@@ -1531,7 +1531,9 @@ commit). With `trunk_merge_changes_signed`, every landing commit must carry a
 verified signature: an SSH signature (jj's `ssh` signing backend; the Git
 `gpgsig` header with an `-----BEGIN SSH SIGNATURE-----` block, namespace
 `git`) that is cryptographically valid and made by a public key registered to
-an active Shelter user. OpenPGP and X.509 signatures count as unverified.
+an active Shelter user or, when the project accepts it
+(`trunk_merge_server_signed`), by a signing key of the server that is not
+revoked. OpenPGP and X.509 signatures count as unverified.
 With `trunk_merge_no_conflicts`, no landing commit may be conflicted. A
 violation fails the whole push with `409 unsigned_commits` when a landing
 commit is unsigned, else with `409 trunk_rule`, message

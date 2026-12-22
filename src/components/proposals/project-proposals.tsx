@@ -25,6 +25,7 @@ import { CutPoint, GroupReadiness, MergeProposalControls, ProposalCheckout, Prop
 import { PersonAvatar } from "./person-avatar";
 import { groupNumber, isActiveState, pendingCommentCount, unmergedGroups } from "./review-data";
 import { ProposalChanges, ProposalEvolution, ProposalFiles } from "./review-tabs";
+import { CommitSignature } from "./signature";
 
 type Query = { get(name: string): string | null };
 const tabs = [["conversation", "Conversation"], ["files", "Files"], ["changes", "Changes"], ["evolution", "Evolution"], ["checks", "Checks"]] as const;
@@ -223,13 +224,11 @@ function MergeStack({ path, detail, hrefs }: { path: string; detail: ProposalDet
             {commits.map((commit) => {
               const id = commit.change_id;
               return <div key={commit.commit_id}>
-                <a href={withSearch(hrefs.changes, new URLSearchParams({ change: id }))} className="flex items-center gap-2.5 border-t px-4 py-2.5 hover:bg-secondary/60">
+                <a href={withSearch(hrefs.changes, new URLSearchParams({ change: id }))} className="flex items-center gap-x-2.5 gap-y-1 border-t px-4 py-2.5 hover:bg-secondary/60 max-sm:flex-wrap">
                   <span aria-hidden className="text-muted-foreground">{commit.conflicted ? "×" : "◇"}</span>
                   <code className="shrink-0 text-caption">{shortId(id)}</code>
                   <span className="min-w-0 flex-1 wrap-break-word">{commit.description || "(no description)"}</span>
-                  {commit.verified_signer
-                    ? <span className="shrink-0 text-caption text-success">✓ signed by {commit.verified_signer}</span>
-                    : commit.signed && <span className="shrink-0 text-caption text-warning">unverified signature</span>}
+                  <CommitSignature commit={commit} className="shrink-0 text-caption max-sm:order-last max-sm:basis-full max-sm:pl-6" />
                   {commit.conflicted && <Badge tone="danger" size="sm">Conflict</Badge>}
                 </a>
                 {edits && addableSet.has(id) && <CutPoint path={path} number={item.number} change={id} alternatives={[]} />}
@@ -312,7 +311,7 @@ function MergeStatus({ detail, path, next }: { detail: ProposalDetail; path: str
           <Gate pass={gates.checks.satisfied}>{CHECKS[gates.checks.status].label}</Gate>
           <Gate pass={gates.approvals.satisfied}>{gates.approvals.count}/{gates.approvals.required} required approvals{next.approved_by.length > 0 && ` · ${next.approved_by.join(", ")}`}</Gate>
           <Gate pass={gates.conflicts.conflicted_change_ids.length === 0}>{gates.conflicts.conflicted_change_ids.length ? `${gates.conflicts.conflicted_change_ids.length} conflicted ${plural(gates.conflicts.conflicted_change_ids.length, "change")}${gates.conflicts.enforced ? " (merge blocked)" : " (allowed by policy)"}` : "No conflicts in the stack"}</Gate>
-          <Gate pass={gates.signatures.unverified_change_ids.length === 0}>{gates.signatures.unverified_change_ids.length ? `${gates.signatures.unverified_change_ids.length} ${plural(gates.signatures.unverified_change_ids.length, "change")} without a verified signature${gates.signatures.required ? " (signatures required)" : " (signatures optional)"}` : "All changes have verified signatures"}</Gate>
+          <Gate pass={gates.signatures.unverified_change_ids.length === 0}>{gates.signatures.unverified_change_ids.length ? `${gates.signatures.unverified_change_ids.length} ${plural(gates.signatures.unverified_change_ids.length, "change")} without an accepted signature${gates.signatures.required ? " (signatures required)" : " (signatures optional)"}` : "All changes have accepted signatures"}</Gate>
         </ul>
         {item.state === "open" && <MergeProposalControls path={path} detail={detail} />}
         {!gates.role.satisfied && <p className={caption}>Only {gates.role.required}s or users with a higher project role can merge.</p>}

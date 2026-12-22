@@ -106,7 +106,7 @@ pub struct ReleaseView {
     /// The tagged commit of a published release; `None` for a draft, or a commit the server
     /// can't read.
     pub commit: Option<CommitSummary>,
-    /// Username of the commit's verified signer (registered signing keys).
+    /// The commit's verified signer (see [`compare::signers`]).
     pub signer: Option<String>,
     /// The published release before this one.
     pub previous: Option<PreviousRelease>,

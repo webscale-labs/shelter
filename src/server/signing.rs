@@ -1,5 +1,6 @@
 //! Verification of commit signatures against the SSH keys users register
-//! ([`signing_keys`](crate::server::signing_keys)).
+//! ([`signing_keys`](crate::server::signing_keys)) and the keys this server signs with
+//! ([`server_signing`](crate::server::server_signing)).
 //!
 //! Only SSH signatures verify: jj's `ssh` signing backend and `git -c gpg.format=ssh` put an
 //! armored sshsig (`-----BEGIN SSH SIGNATURE-----`, namespace `git`) in the commit's `gpgsig`
@@ -7,22 +8,28 @@
 //! [`CommitSignature::Verified`] when it is cryptographically valid for the commit and the key
 //! inside it is registered to a user who is not banned; that user is the signer. The committer's
 //! name and email play no part. OpenPGP and X.509 signatures, malformed ones, other namespaces,
-//! and keys nobody (active) registered are [`CommitSignature::Unverified`].
+//! and keys nobody (active) registered are [`CommitSignature::Unverified`]. A valid signature by
+//! a key of this server that is not revoked is [`CommitSignature::Server`], which a project may
+//! accept or not (`trunk_merge_server_signed`).
 //!
 //! A [`KeyRing`] is a snapshot of the registered keys, loaded once per request
 //! ([`KeyRing::load`]) and then used for any number of commits. Bans live in treat-auth's
 //! `treat_auth_accounts.banned` (not on `users`): the keys of a banned user are left out, so a
 //! ban turns that user's signatures unverified until an unban.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use sea_orm::{ConnectionTrait, DbErr, FromQueryResult, Statement};
+use sea_orm::{
+    ColumnTrait as _, ConnectionTrait, DbErr, EntityTrait as _, FromQueryResult, QueryFilter as _,
+    QuerySelect as _, Statement,
+};
 use ssh_key::{HashAlg, PublicKey, SshSig};
 
+use crate::server::entities::server_signing_key;
 use crate::server::typeid::{SigningKeyId, UserId};
 
 /// The sshsig namespace of Git (and jj) commit signatures.
-const GIT_NAMESPACE: &str = "git";
+pub(crate) const GIT_NAMESPACE: &str = "git";
 
 const SSH_ARMOR: &str = "-----BEGIN SSH SIGNATURE-----";
 
@@ -36,18 +43,26 @@ pub enum CommitSignature {
     Unverified,
     /// A valid signature by a registered key.
     Verified(Signer),
+    /// A valid signature by a key of this server.
+    Server,
 }
 
 impl CommitSignature {
-    pub fn is_verified(&self) -> bool {
-        matches!(self, Self::Verified(_))
+    /// Whether the signature counts as verified in a project that accepts the server's
+    /// signatures (`server_signed`) or only those of users.
+    pub fn is_accepted(&self, server_signed: bool) -> bool {
+        match self {
+            Self::Verified(_) => true,
+            Self::Server => server_signed,
+            Self::Unsigned | Self::Unverified => false,
+        }
     }
 
-    /// The username of the signer of a verified signature.
+    /// The username of the user whose key made the signature.
     pub fn signer(&self) -> Option<&str> {
         match self {
             Self::Verified(signer) => Some(&signer.username),
-            Self::Unsigned | Self::Unverified => None,
+            Self::Unsigned | Self::Unverified | Self::Server => None,
         }
     }
 }
@@ -60,10 +75,12 @@ pub struct Signer {
     pub username: String,
 }
 
-/// The signing keys of active (not banned) users, by SHA-256 fingerprint (`SHA256:...`).
+/// The signing keys of active (not banned) users and of this server, by SHA-256 fingerprint
+/// (`SHA256:...`).
 #[derive(Clone, Debug, Default)]
 pub struct KeyRing {
     keys: HashMap<String, Signer>,
+    server_keys: HashSet<String>,
 }
 
 #[derive(FromQueryResult)]
@@ -75,7 +92,8 @@ struct KeyRow {
 }
 
 impl KeyRing {
-    /// The registered keys of every user without a ban.
+    /// The registered keys of every user without a ban, and the server's keys that are not
+    /// revoked.
     pub async fn load<C: ConnectionTrait>(db: &C) -> Result<KeyRing, DbErr> {
         let rows = KeyRow::find_by_statement(Statement::from_string(
             db.get_database_backend(),
@@ -100,20 +118,33 @@ impl KeyRing {
                 )
             })
             .collect();
-        Ok(KeyRing { keys })
+        let server_keys = server_signing_key::Entity::find()
+            .select_only()
+            .column(server_signing_key::Column::Fingerprint)
+            .filter(server_signing_key::Column::RevokedAt.is_null())
+            .into_tuple::<String>()
+            .all(db)
+            .await?
+            .into_iter()
+            .collect();
+        Ok(KeyRing { keys, server_keys })
+    }
+
+    /// Whether signatures of the server's key `fingerprint` verify.
+    pub fn trusts_server_key(&self, fingerprint: &str) -> bool {
+        self.server_keys.contains(fingerprint)
     }
 
     /// Verifies the signature `sig` (the `gpgsig` header's value) over `data` (the commit
     /// without that header), as [`shelter_proto::git::commit_signature`] splits a commit and
     /// jj's `SecureSig` holds them.
     pub fn verify(&self, data: &[u8], sig: &[u8]) -> CommitSignature {
-        self.signer(data, sig)
-            .map_or(CommitSignature::Unverified, |signer| {
-                CommitSignature::Verified(signer.clone())
-            })
+        self.known_signature(data, sig)
+            .unwrap_or(CommitSignature::Unverified)
     }
 
-    fn signer(&self, data: &[u8], sig: &[u8]) -> Option<&Signer> {
+    /// The signature `sig` over `data` if it is valid and a key of the ring made it.
+    fn known_signature(&self, data: &[u8], sig: &[u8]) -> Option<CommitSignature> {
         let text = std::str::from_utf8(sig).ok()?.trim();
         if !text.starts_with(SSH_ARMOR) {
             return None;
@@ -124,13 +155,16 @@ impl KeyRing {
         }
         let key = signature.public_key();
         // Unknown keys need no cryptography.
-        let signer = self
-            .keys
-            .get(&key.fingerprint(HashAlg::Sha256).to_string())?;
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let known = if self.server_keys.contains(&fingerprint) {
+            CommitSignature::Server
+        } else {
+            CommitSignature::Verified(self.keys.get(&fingerprint)?.clone())
+        };
         PublicKey::new(key.clone(), "")
             .verify(GIT_NAMESPACE, data, &signature)
             .ok()?;
-        Some(signer)
+        Some(known)
     }
 
     /// Verifies the signature of the raw Git commit object `payload` (as

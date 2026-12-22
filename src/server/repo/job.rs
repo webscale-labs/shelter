@@ -13,6 +13,7 @@
 //!   for the process ([`Limits::jj_scratch_bytes`]);
 //! * a cache of commit signatures that the job prefetched in batches (see
 //!   [`prefetch_signatures`]);
+//! * while [`sign_with`] is in effect, the key that signs the commits jj writes;
 //! * the tracing span of the caller.
 //!
 //! The job is reachable from the backend through a thread-local ([`current`]).
@@ -40,6 +41,7 @@ use treat::axum::http::StatusCode;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::project::Project;
+use crate::server::server_signing::ServerSigner;
 
 /// Commits whose signatures are read in one batch.
 const SIGNATURE_BATCH: usize = 512;
@@ -185,6 +187,7 @@ pub struct Job {
     cancelled: Arc<AtomicBool>,
     scratch: Session,
     signatures: Mutex<HashMap<Bytes, Option<SecureSig>>>,
+    signer: Mutex<Option<Arc<ServerSigner>>>,
 }
 
 impl Job {
@@ -212,6 +215,11 @@ impl Job {
         self.signatures.lock().get(id).cloned()
     }
 
+    /// The key that signs a commit written now, if any.
+    pub fn signer(&self) -> Option<Arc<ServerSigner>> {
+        self.signer.lock().clone()
+    }
+
     /// Forgets the prefetched signatures.
     pub fn clear_signatures(&self) {
         self.signatures.lock().clear();
@@ -231,6 +239,28 @@ pub fn current() -> Option<Arc<Job>> {
 /// outside a job never stops.
 pub fn check() -> Result<(), Cancelled> {
     current().map_or(Ok(()), |job| job.check())
+}
+
+/// Ends [`sign_with`] when it is dropped.
+pub struct Signing(Arc<Job>);
+
+impl Drop for Signing {
+    fn drop(&mut self) {
+        *self.0.signer.lock() = None;
+    }
+}
+
+/// Signs the commits that the job running on this thread writes with `signer`, until the result
+/// is dropped. `None` outside a job, where jj can't write commits.
+///
+/// jj can only sign with its own signing backends, and a signature is part of the commit ID that
+/// the next commit names as its parent, so
+/// [`ShelterBackend`](crate::server::repo::backend::ShelterBackend) signs each commit as it
+/// writes it.
+pub fn sign_with(signer: &Arc<ServerSigner>) -> Option<Signing> {
+    let job = current()?;
+    *job.signer.lock() = Some(signer.clone());
+    Some(Signing(job))
 }
 
 /// Sets the job of this thread until it is dropped.
@@ -286,6 +316,7 @@ where
         cancelled: cancelled.clone(),
         scratch: Session::new(project.caches().scratch.clone()),
         signatures: Mutex::new(HashMap::new()),
+        signer: Mutex::new(None),
     });
     let span = tracing::Span::current();
     let running = job.clone();

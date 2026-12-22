@@ -29,7 +29,8 @@ use crate::server::reads::{CommitSummary, project_path};
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
-use crate::server::signing::KeyRing;
+use crate::server::server_signing::{self, ServerSignature};
+use crate::server::signing::{CommitSignature, KeyRing};
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{ProposalId, UserId};
 
@@ -43,8 +44,7 @@ pub struct CompareChanges {
     pub op_seq: i64,
     pub from: CommitSummary,
     pub to: CommitSummary,
-    /// Username of the verified signer of each end (registered signing keys), `None` when
-    /// unsigned or unverified.
+    /// The verified signer of each end (see [`signers`]), `None` when unsigned or unverified.
     pub from_signer: Option<String>,
     pub to_signer: Option<String>,
     /// The revset evaluated: `commit_id(F)..commit_id(T)`.
@@ -222,8 +222,9 @@ pub async fn changes(
     })
 }
 
-/// The username of the verified signer (registered signing keys) of each of `commits`, in order;
-/// `None` for one that is unsigned or whose signature does not verify.
+/// Who made the verified signature of each of `commits`, in order, to follow "signed by": the
+/// username whose registered key it was, or [`ServerSignature::label`] for a commit this server
+/// signed. `None` for one that is unsigned or whose signature does not verify.
 pub(crate) async fn signers(
     state: &AppState,
     snapshot: &Snapshot,
@@ -255,11 +256,29 @@ pub(crate) async fn signers(
         })
         .await?;
     let keys = KeyRing::load(&state.db).await?;
+    let verified: HashMap<CommitId, CommitSignature> = sigs
+        .into_iter()
+        .map(|(id, sig)| (id, keys.verify_secure_sig(sig.as_ref())))
+        .collect();
+    let server_signed = verified
+        .iter()
+        .filter(|(_, signature)| **signature == CommitSignature::Server)
+        .map(|(id, _)| id.hex())
+        .collect();
+    let by_server =
+        server_signing::signatures(&state.db, &project_id(snapshot.project()), server_signed)
+            .await?;
     Ok(commits
         .iter()
-        .map(|info| {
-            let sig = sigs.get(&info.id)?.as_ref();
-            keys.verify_secure_sig(sig).signer().map(str::to_owned)
+        .map(|info| match verified.get(&info.id)? {
+            CommitSignature::Server => {
+                let signature = by_server.get(&info.id.hex());
+                Some(signature.map_or_else(
+                    || ServerSignature::default().label(),
+                    ServerSignature::label,
+                ))
+            }
+            signature => signature.signer().map(str::to_owned),
         })
         .collect())
 }

@@ -27,10 +27,13 @@
 //!    request's `message` or the titles of its changes, authored by its first change's author.
 //!    The rest of the stack is rebased onto the new target; this always succeeds, recording per
 //!    commit whether it came out conflicted. Rewritten commits name the merging user as
-//!    committer and are never signed (G8). With `trunk_merge_no_conflicts`, a conflicted landed
-//!    commit is `409 merge_conflict` (`details.paths`); with `trunk_merge_changes_signed`, a
-//!    merge that rewrites a landed commit is `409 signature_required`. The job's scratch session
-//!    ends with it, so the job hands back the objects it wrote.
+//!    committer. The server signs one ([`crate::server::server_signing`]) when every commit it
+//!    replaces counted as signed in the project, so a merge never turns unsigned work into
+//!    signed work. With `trunk_merge_no_conflicts`, a conflicted landed commit is
+//!    `409 merge_conflict` (`details.paths`); with `trunk_merge_changes_signed` but not
+//!    `trunk_merge_server_signed`, a merge that rewrites a landed commit is
+//!    `409 signature_required`. The job's scratch session ends with it, so the job hands back
+//!    the objects it wrote.
 //! 3. **Publish**: the objects are packed and ingested, the intent is stored in
 //!    `proposals.pending_merge` ([`PendingMerge`], G5), and one operation is published with
 //!    [`Authority::Server`]: the target bookmark moves (compare-and-swap) to the new target; the
@@ -59,7 +62,8 @@
 //!    first), also for `squash`; `merged_op_seq` is the merge's operation.
 //!
 //! A preview ([`preview`]) plans the same way (the job runs, gates and conflicts are checked)
-//! and returns the [`MergeResult`] without publishing.
+//! and returns the [`MergeResult`] without signing or publishing, so the IDs it gives rewritten
+//! commits are not those of the merge.
 //!
 //! [`recover`] finishes an intent that a crash or a failed publish left behind, whatever state
 //! its proposal is in now, before every merge and every indexer run (so also at startup): if
@@ -71,11 +75,13 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use chrono::Utc;
 use jj_lib::backend::{CommitId, Signature, Timestamp};
 use jj_lib::commit::Commit;
+use jj_lib::commit_builder::CommitBuilder;
 use jj_lib::merge::Merge;
 use jj_lib::merged_tree::MergedTree;
 use jj_lib::object_id::ObjectId as _;
@@ -118,6 +124,7 @@ use crate::server::push::{Authority, PushContext};
 use crate::server::repo::jj_repo::{backend_err, jj_err};
 use crate::server::repo::job;
 use crate::server::repo::snapshot::Snapshot;
+use crate::server::server_signing::{self, ServerSigner};
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{ProjectId, ProposalId, ProposalMergeGroupId, UserId};
 
@@ -394,7 +401,7 @@ pub async fn preview(
     let pending = {
         let _guard = indexer::lock(&target.row.id).await;
         indexer::index_locked(state, &target.project, &target.row.id, None).await?;
-        plan(state, caller, &target, number, &request)
+        plan(state, caller, &target, number, &request, None)
             .await?
             .pending
     };
@@ -420,7 +427,8 @@ pub async fn merge(
             // Indexing first (which also finishes leftover intents) reconciles the cuts of every
             // push the plan is about to see.
             indexer::index_locked(state, &target.project, &project_id, None).await?;
-            let plan = plan(state, caller, &target, number, &request).await?;
+            let signer = Some(&state.signer);
+            let plan = plan(state, caller, &target, number, &request, signer).await?;
             match publish(state, &target.project, &project_id, &plan).await? {
                 Published::Done(seq) => {
                     let mut pending = plan.pending;
@@ -513,6 +521,8 @@ struct Plan {
     updates: Vec<(pb::RefKind, pb::RefUpdate)>,
     pins: Vec<Bytes>,
     context: PushContext,
+    /// The rewritten commits that the server signed.
+    signed: Vec<server_signing::Signed>,
 }
 
 fn bytes_of(id: &CommitId) -> Bytes {
@@ -523,13 +533,14 @@ fn normal(id: &CommitId) -> Option<pb::RefTarget> {
     Some(pb::RefTarget::normal(bytes_of(id)))
 }
 
-/// Pre-flight and rewrite (steps 1 and 2).
+/// Pre-flight and rewrite (steps 1 and 2). Without a `signer`, rewritten commits stay unsigned.
 async fn plan(
     state: &AppState,
     caller: &user::Model,
     target: &service::Target,
     number: i32,
     request: &MergeRequest,
+    signer: Option<&Arc<ServerSigner>>,
 ) -> ApiResult<Plan> {
     let strategy = request.strategy();
     let project = &target.project;
@@ -615,6 +626,22 @@ async fn plan(
         ensure_deletable(state, target, row.number, &proposal.source_ref).await?;
     }
 
+    let settings = MergeSettings::of(&target.row);
+    if let Some(signer) = signer
+        && !inputs.keys.trusts_server_key(&signer.fingerprint())
+    {
+        return Err(ApiError::internal(
+            "the commit signing key of this server was revoked; restart it to load the new one",
+        ));
+    }
+    let signing = signer.map(|signer| SigningPlan {
+        signer: signer.clone(),
+        verified: stack
+            .commits()
+            .iter()
+            .map(|commit| commit.is_verified(settings.server_signed))
+            .collect(),
+    });
     let rewritten = rewrite(
         snapshot,
         stack,
@@ -622,9 +649,9 @@ async fn plan(
         strategy,
         request.message.clone(),
         signature(caller),
+        signing,
     )
     .await?;
-    let settings = MergeSettings::of(&target.row);
     if settings.no_conflicts && !rewritten.conflicts.is_empty() {
         return Err(ApiError::conflict(
             "merge_conflict",
@@ -638,16 +665,17 @@ async fn plan(
             "truncated": rewritten.conflicts_truncated,
         })));
     }
-    if settings.changes_signed && rewritten.rewrote_landed {
+    if settings.changes_signed && !settings.server_signed && rewritten.rewrote_landed {
         return Err(ApiError::conflict(
             "signature_required",
             format!(
-                "the project requires signed changes, and merging proposal #{number} would \
-                 rewrite them; rebase it onto {} and push it again",
+                "the project requires changes signed with users' own keys, and merging proposal \
+                 #{number} would rewrite them; rebase it onto {} and push it again",
                 proposal.to_bookmark
             ),
         ));
     }
+    let signed = signed_commits(state, &target.row.id, stack, &rewritten.signed).await?;
 
     let merged_before = groups
         .iter()
@@ -757,7 +785,43 @@ async fn plan(
         updates,
         pins,
         context,
+        signed,
     })
+}
+
+/// The records of the commits that the server signed: `signed` holds each with the commits of
+/// `stack` it replaces. A replaced commit that the server had signed passes on its original
+/// signers.
+async fn signed_commits(
+    state: &AppState,
+    project_id: &ProjectId,
+    stack: &Stack,
+    signed: &[(CommitId, Range<usize>)],
+) -> ApiResult<Vec<server_signing::Signed>> {
+    let originals = |range: &Range<usize>| &stack.commits()[range.clone()];
+    let server_signed = signed
+        .iter()
+        .flat_map(|(_, range)| originals(range))
+        .filter(|commit| commit.server_signed)
+        .map(|commit| commit.commit_id.hex())
+        .collect();
+    let earlier = server_signing::signatures(&state.db, project_id, server_signed).await?;
+    Ok(signed
+        .iter()
+        .map(|(id, range)| {
+            let mut signers = BTreeSet::new();
+            for commit in originals(range) {
+                signers.extend(commit.verified_signer.clone());
+                if let Some(earlier) = earlier.get(&commit.commit_id.hex()) {
+                    signers.extend(earlier.original_signers.iter().cloned());
+                }
+            }
+            server_signing::Signed {
+                commit_id: id.hex(),
+                original_signers: signers.into_iter().collect(),
+            }
+        })
+        .collect())
 }
 
 /// Fails unless a final merge may delete the source bookmark `bookmark` of proposal
@@ -859,6 +923,23 @@ struct LandedGroup {
     fast_forward: bool,
 }
 
+/// How a merge signs the commits it rewrites.
+struct SigningPlan {
+    signer: Arc<ServerSigner>,
+    /// Whether each commit of the stack counts as signed in the project.
+    verified: Vec<bool>,
+}
+
+impl SigningPlan {
+    /// The key for a commit that replaces the commits `replaced` of the stack.
+    fn signer(&self, replaced: Range<usize>) -> Option<&Arc<ServerSigner>> {
+        self.verified[replaced]
+            .iter()
+            .all(|&verified| verified)
+            .then_some(&self.signer)
+    }
+}
+
 /// What the rewrite job did.
 struct Rewritten {
     groups: Vec<LandedGroup>,
@@ -871,6 +952,8 @@ struct Rewritten {
     conflicts_truncated: bool,
     /// A landed commit was rewritten (not fast-forwarded).
     rewrote_landed: bool,
+    /// The commits the server signed, each with the commits of the stack it replaces.
+    signed: Vec<(CommitId, Range<usize>)>,
     /// The objects the job wrote: `(kind, id, payload)`.
     objects: Vec<(ObjectKind, Bytes, Bytes)>,
 }
@@ -893,6 +976,7 @@ async fn rewrite(
     strategy: ProposalMergeStrategy,
     message: Option<String>,
     committer: Signature,
+    signing: Option<SigningPlan>,
 ) -> ApiResult<Rewritten> {
     let project = snapshot.project().clone();
     let repo = snapshot.repo().clone();
@@ -915,6 +999,8 @@ async fn rewrite(
             let mut target = base;
             let mut groups = Vec::with_capacity(ranges.len());
             let mut landed_new: Vec<Commit> = Vec::new();
+            let mut signed: Vec<(CommitId, Range<usize>)> = Vec::new();
+            let signer_of = |replaced: Range<usize>| signing.as_ref()?.signer(replaced);
             for range in &ranges {
                 let group_base = target.clone();
                 let mut old_commits = Vec::with_capacity(range.len());
@@ -925,13 +1011,24 @@ async fn rewrite(
                 let mut fast_forward = true;
                 match strategy {
                     ProposalMergeStrategy::Rebase => {
-                        for old in &old_commits {
-                            let new =
-                                rebase(mut_repo, old, &group_base, &in_stack, &mapping, &committer)
-                                    .await?;
+                        for (index, old) in range.clone().zip(&old_commits) {
+                            let signer = signer_of(index..index + 1);
+                            let new = rebase(
+                                mut_repo,
+                                old,
+                                &group_base,
+                                &in_stack,
+                                &mapping,
+                                &committer,
+                                signer,
+                            )
+                            .await?;
                             match new {
                                 Some(new) => {
                                     fast_forward = false;
+                                    if signer.is_some() {
+                                        signed.push((new.id().clone(), index..index + 1));
+                                    }
                                     commits.push(pending_commit(old, &new));
                                     mapping.insert(old.id().clone(), new.id().clone());
                                     landed_new.push(new);
@@ -943,17 +1040,22 @@ async fn rewrite(
                         target = mapping.get(tip).unwrap_or(tip).clone();
                     }
                     ProposalMergeStrategy::Squash => {
+                        let signer = signer_of(range.clone());
                         let new = squash(
                             mut_repo,
                             &old_commits,
                             &group_base,
                             message.as_deref(),
                             &committer,
+                            signer,
                         )
                         .await?;
                         match new {
                             Some(new) => {
                                 fast_forward = false;
+                                if signer.is_some() {
+                                    signed.push((new.id().clone(), range.clone()));
+                                }
                                 for old in &old_commits {
                                     commits.push(pending_commit(old, &new));
                                     mapping.insert(old.id().clone(), new.id().clone());
@@ -982,11 +1084,18 @@ async fn rewrite(
 
             let end = ranges.last().map_or(0, |range| range.end);
             let mut remaining = Vec::with_capacity(ids.len() - end);
-            for id in &ids[end..] {
+            for (index, id) in ids.iter().enumerate().skip(end) {
                 let old = store.get_commit_async(id).await.map_err(backend_err)?;
-                let new = rebase(mut_repo, &old, &target, &in_stack, &mapping, &committer).await?;
+                let signer = signer_of(index..index + 1);
+                let new = rebase(
+                    mut_repo, &old, &target, &in_stack, &mapping, &committer, signer,
+                )
+                .await?;
                 match new {
                     Some(new) => {
+                        if signer.is_some() {
+                            signed.push((new.id().clone(), index..index + 1));
+                        }
                         remaining.push(pending_commit(&old, &new));
                         mapping.insert(old.id().clone(), new.id().clone());
                     }
@@ -1020,6 +1129,7 @@ async fn rewrite(
                 new_head,
                 conflicts: paths.into_iter().collect(),
                 conflicts_truncated: truncated,
+                signed,
                 objects,
             })
         })
@@ -1059,6 +1169,7 @@ pub(super) async fn preview_conflicts(snapshot: &Snapshot, stack: &Stack) -> Api
                     &in_stack,
                     &mapping,
                     old.committer(),
+                    None,
                 )
                 .await?
                 {
@@ -1078,7 +1189,7 @@ pub(super) async fn preview_conflicts(snapshot: &Snapshot, stack: &Stack) -> Api
 /// `onto` when it has no parent in the stack; parents outside the stack stay, unless they are
 /// ancestors of the others. `None` when its parents stay the same, so it is kept as it is; also
 /// for a root that already has `onto` among its parents (its other parents are outside the
-/// stack, so ancestors of `onto`): it already sits on the target.
+/// stack, so ancestors of `onto`): it already sits on the target. `signer` signs the result.
 async fn rebase(
     mut_repo: &mut MutableRepo,
     old: &Commit,
@@ -1086,6 +1197,7 @@ async fn rebase(
     in_stack: &HashSet<&CommitId>,
     mapping: &HashMap<CommitId, CommitId>,
     committer: &Signature,
+    signer: Option<&Arc<ServerSigner>>,
 ) -> ApiResult<Option<Commit>> {
     let parents = old.parent_ids();
     let mut new_parents: Vec<CommitId> = Vec::with_capacity(parents.len());
@@ -1111,26 +1223,37 @@ async fn rebase(
     if !rewriter.parents_changed() {
         return Ok(None);
     }
-    let commit = rewriter
+    let builder = rewriter
         .rebase()
         .await
         .map_err(backend_err)?
-        .set_committer(committer.clone())
+        .set_committer(committer.clone());
+    Ok(Some(write(builder, signer).await?))
+}
+
+/// Writes a rewritten commit without the signature of the commit it replaces, signed by
+/// `signer` if there is one.
+async fn write(
+    builder: CommitBuilder<'_>,
+    signer: Option<&Arc<ServerSigner>>,
+) -> ApiResult<Commit> {
+    let _signing = signer.and_then(job::sign_with);
+    builder
         .set_sign_behavior(SignBehavior::Drop)
         .write()
         .await
-        .map_err(backend_err)?;
-    Ok(Some(commit))
+        .map_err(backend_err)
 }
 
 /// Squashes a group (`commits`, parents first) into one commit on `onto`; `None` when the group
-/// is one commit already on `onto` that keeps its description.
+/// is one commit already on `onto` that keeps its description. `signer` signs the result.
 async fn squash(
     mut_repo: &mut MutableRepo,
     commits: &[Commit],
     onto: &CommitId,
     message: Option<&str>,
     committer: &Signature,
+    signer: Option<&Arc<ServerSigner>>,
 ) -> ApiResult<Option<Commit>> {
     let (Some(first), Some(tip)) = (commits.first(), commits.last()) else {
         return Err(ApiError::internal("a merge group without commits"));
@@ -1176,16 +1299,12 @@ async fn squash(
         Some(message) => message.to_owned(),
         None => default_message(commits),
     };
-    let commit = mut_repo
+    let builder = mut_repo
         .new_commit(vec![onto.clone()], tree)
         .set_description(description)
         .set_author(first.author().clone())
-        .set_committer(committer.clone())
-        .set_sign_behavior(SignBehavior::Drop)
-        .write()
-        .await
-        .map_err(backend_err)?;
-    Ok(Some(commit))
+        .set_committer(committer.clone());
+    Ok(Some(write(builder, signer).await?))
 }
 
 /// The description of a squashed group: a single change's own, else the titles of its changes,
@@ -1237,6 +1356,7 @@ async fn publish(
             vec![pack_id]
         }
     };
+    server_signing::record(&state.db, project_id, &plan.pending.actor, &plan.signed).await?;
     set_pending(state, &plan.proposal_id, Some(plan.pending.to_json()?)).await?;
     #[cfg(test)]
     hooks::before_publish(project.key.as_str()).await;
