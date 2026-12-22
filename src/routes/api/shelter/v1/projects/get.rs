@@ -16,8 +16,8 @@ use crate::server::error::ApiResult;
 /// authenticated caller.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
-    _caller: Extract<ProtocolCaller>,
+    caller: Extract<ProtocolCaller>,
     Query(query): Query<QueryPairs>,
 ) -> ApiResult<Proto<pb::ProjectList>> {
-    api::list_projects(&state.registry, &query).await
+    api::list_projects(&state, &query, &caller.0.0).await
 }

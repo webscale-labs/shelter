@@ -27,6 +27,7 @@ use treat::schema::issue;
 use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::entities::user;
+use crate::server::enums::ProjectVisibility;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::ingest::ingest_pack;
 use crate::server::project::SERVER_CLIENT;
@@ -125,6 +126,7 @@ pub async fn create_project(
     let mut row = projects::from_info(&project.info(), project.config.created_at_millis)
         .ok_or_else(|| treat::Error::internal(format!("project {path} has a bad record")))?;
     row.owner_id = Some(viewer.id.clone());
+    row.visibility = ProjectVisibility::Members;
     projects::insert(state, row).await.map_err(ApiError::from)?;
 
     if form.trunk {

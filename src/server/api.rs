@@ -46,7 +46,9 @@ use treat::axum::response::IntoResponse;
 use treat::axum::response::Response;
 
 use crate::AppState;
+use crate::server::access;
 use crate::server::entities::{project, user};
+use crate::server::enums::ProjectVisibility;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::fetch;
@@ -288,19 +290,35 @@ fn number_param(params: &QueryPairs, name: &str) -> ApiResult<Option<u64>> {
         .transpose()
 }
 
-/// `GET /api/shelter/v1/projects?prefix=P&after=A&limit=N` (§5.2). Subprojects are left out.
+/// `GET /api/shelter/v1/projects?prefix=P&after=A&limit=N` (§5.2). Subprojects and projects that
+/// `caller` may not read are left out. `next_after` names a listed project, never a hidden one.
 pub async fn list_projects(
-    registry: &Registry,
+    state: &AppState,
     params: &QueryPairs,
+    caller: &user::Model,
 ) -> ApiResult<Proto<pb::ProjectList>> {
     let prefix = param(params, "prefix").unwrap_or_default();
     let after = param(params, "after").unwrap_or_default();
     let limit = number_param(params, "limit")?.map_or(DEFAULT_LIST_LIMIT, |limit| {
         (limit as usize).clamp(1, MAX_LIST_LIMIT)
     });
-    let (projects, next_after) = registry
-        .list(Listing::Projects, prefix, after, limit)
-        .await?;
+    let mut projects = Vec::new();
+    let mut from = after.to_owned();
+    let next_after = loop {
+        let (page, next) = state
+            .registry
+            .list(Listing::Projects, prefix, &from, limit)
+            .await?;
+        projects.extend(access::readable_infos(&state.db, &caller.id, page).await?);
+        if projects.len() > limit || (projects.len() == limit && !next.is_empty()) {
+            projects.truncate(limit);
+            break projects[limit - 1].path.clone();
+        }
+        if next.is_empty() {
+            break next;
+        }
+        from = next;
+    };
     Ok(Proto(pb::ProjectList {
         projects,
         next_after,
@@ -381,25 +399,41 @@ fn no_endpoint(method: &Method, endpoint: &str) -> ApiError {
 /// `GET /api/shelter/v1/projects/{rest}`, where `rest` is the decoded path after
 /// `/api/shelter/v1/projects/`.
 pub async fn project_get(
-    registry: &Registry,
+    state: &AppState,
     rest: &str,
     params: &QueryPairs,
     headers: &HeaderMap,
+    caller: &user::Model,
 ) -> ApiResult<Response> {
     let (key, endpoint) = split_project_path(rest)?;
     match Endpoint::parse(endpoint) {
         Some(Endpoint::Project) => {
-            let project = registry.get(&key).await?;
+            let project = access::project(state, &caller.id, &key).await?;
             project.refresh().await?;
             Ok(Proto(project.info()).into_response())
         }
-        Some(Endpoint::View) => view(registry.get(&key).await?, headers).await,
-        Some(Endpoint::Ops) => ops(registry.get(&key).await?, params).await,
+        Some(Endpoint::View) => {
+            view(access::project(state, &caller.id, &key).await?, headers).await
+        }
+        Some(Endpoint::Ops) => ops(access::project(state, &caller.id, &key).await?, params).await,
         Some(Endpoint::Clones(hash)) => {
-            fetch::clone_body(registry.get(&key).await?, hash, headers).await
+            fetch::clone_body(
+                access::project(state, &caller.id, &key).await?,
+                hash,
+                headers,
+            )
+            .await
         }
         Some(Endpoint::Objects(rest)) => match rest.split_once('/') {
-            Some((kind, id)) => object(registry.get(&key).await?, kind, id, headers).await,
+            Some((kind, id)) => {
+                object(
+                    access::project(state, &caller.id, &key).await?,
+                    kind,
+                    id,
+                    headers,
+                )
+                .await
+            }
             None => Err(no_endpoint(&Method::GET, endpoint)),
         },
         _ => Err(no_endpoint(&Method::GET, endpoint)),
@@ -436,6 +470,7 @@ pub async fn project_post(
                 project.config.created_at_millis,
                 async |state: &AppState, mut row: project::Model| {
                     row.owner_id = Some(caller.id.clone());
+                    row.visibility = ProjectVisibility::Members;
                     projects::insert(state, row).await
                 },
             )
@@ -444,11 +479,11 @@ pub async fn project_post(
         }
         Some(Endpoint::Fetch) => {
             let request: pb::FetchRequest = decode(read_body(body, inline_limit).await?)?;
-            fetch::fetch(registry.get(&key).await?, request).await
+            fetch::fetch(access::project(state, &caller.id, &key).await?, request).await
         }
         Some(Endpoint::Has) => {
             let request: pb::HasRequest = decode(read_body(body, inline_limit).await?)?;
-            let project = registry.get(&key).await?;
+            let project = access::project(state, &caller.id, &key).await?;
             Ok(Proto(has(&project, request).await?).into_response())
         }
         Some(Endpoint::Packs) => {
@@ -458,13 +493,13 @@ pub async fn project_post(
                 .filter(|(name, _)| name == "base")
                 .map(|(_, value)| value)
                 .collect();
-            let project = registry.get(&key).await?;
+            let project = access::project(state, &caller.id, &key).await?;
             let ingested = ingest::ingest_pack(&project, body, &bases).await?;
             Ok(Proto(ingested.response).into_response())
         }
         Some(Endpoint::Push) => {
             let request: pb::PushRequest = decode(read_body(body, inline_limit).await?)?;
-            let project = registry.get(&key).await?;
+            let project = access::project(state, &caller.id, &key).await?;
             let response = push(state, project.clone(), request, caller).await?;
             if response.accepted {
                 let updated_at = project.current_op().timestamp_millis;
@@ -507,7 +542,7 @@ async fn check_maintainer(
     key: &ProjectPath,
     caller: &user::Model,
 ) -> ApiResult<Arc<Project>> {
-    let project = state.registry.get(key).await?;
+    let project = access::project(state, &caller.id, key).await?;
     let project_id = proposals::rows::project_id(&project);
     let maintains = projects::can_maintain(&state.db, &project_id, caller).await?;
     if maintains {

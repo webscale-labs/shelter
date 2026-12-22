@@ -25,10 +25,10 @@ use super::threads::{DeletedComment, DiffThread, DiffThreads, RangeThreads, Thre
 use super::web_index;
 use super::web_index::{ProposalIndexData, ProposalPreview};
 use crate::AppState;
+use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::enums::{ProposalLinkKind, ProposalReviewState, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::reads;
 
 /// `err` as an issue of the form field at `field`.
 fn issue_at<T>(err: ApiError, field: FieldPath<T>) -> ActionError {
@@ -69,7 +69,7 @@ pub async fn project_proposals(
         offset: offset.unwrap_or(0),
         limit,
     };
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     service::list(state, signed_in.user(), &path, filter).await
 }
 
@@ -81,7 +81,7 @@ pub async fn proposal_index(
     signed_in: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<ProposalIndexData> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     web_index::index(state, signed_in.user(), &path).await
 }
 
@@ -90,12 +90,12 @@ pub async fn proposal_index(
 #[treat::rpc]
 pub async fn proposal_preview(
     state: &AppState,
-    _signed_in: Extract<SignedIn>,
+    signed_in: Extract<SignedIn>,
     path: String,
     bookmark: String,
     to_bookmark: Option<String>,
 ) -> ApiResult<ProposalPreview> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     web_index::preview(state, &path, &bookmark, to_bookmark).await
 }
 
@@ -107,7 +107,7 @@ pub async fn proposal_detail(
     path: String,
     number: i32,
 ) -> ApiResult<ProposalDetail> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     service::detail(state, signed_in.user(), &path, number).await
 }
 
@@ -136,7 +136,7 @@ pub async fn create_proposal(
     form: ValidatedForm<NewProposalForm>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
-    let path = reads::project_path(&form.path)?;
+    let path = access::project_path(state, &signed_in.user().id, &form.path).await?;
     let input = CreateProposal {
         title: form.title,
         body: form.body.trim().to_owned(),
@@ -186,7 +186,7 @@ pub async fn edit_proposal(
     form: ValidatedForm<EditProposalForm>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
-    let path = reads::project_path(&form.path)?;
+    let path = access::project_path(state, &signed_in.user().id, &form.path).await?;
     let patch = ProposalPatch {
         title: Some(form.title),
         body: Some(form.body),
@@ -213,7 +213,7 @@ pub async fn set_proposal_state(
     number: i32,
     proposal_state: ProposalState,
 ) -> ApiResult<ProposalDetail> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     let patch = ProposalPatch {
         state: Some(proposal_state),
         ..ProposalPatch::default()
@@ -232,7 +232,7 @@ pub async fn add_proposal_cut(
     number: i32,
     change_id: String,
 ) -> ApiResult<ProposalDetail> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     let detail = service::set_cut(state, signed_in.user(), &path, number, &change_id, None).await?;
     state.live.touch(path.as_str()).await;
     Ok(detail)
@@ -248,7 +248,7 @@ pub async fn move_proposal_cut(
     from: String,
     to: String,
 ) -> ApiResult<ProposalDetail> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     let detail = service::set_cut(state, signed_in.user(), &path, number, &to, Some(&from)).await?;
     state.live.touch(path.as_str()).await;
     Ok(detail)
@@ -263,7 +263,7 @@ pub async fn remove_proposal_cut(
     number: i32,
     change_id: String,
 ) -> ApiResult<ProposalDetail> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     let detail = service::remove_cut(state, signed_in.user(), &path, number, &change_id).await?;
     state.live.touch(path.as_str()).await;
     Ok(detail)
@@ -279,7 +279,7 @@ pub async fn set_proposal_group_draft(
     group_id: String,
     draft: bool,
 ) -> ApiResult<()> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     service::set_group_draft(state, signed_in.user(), &path, number, &group_id, draft).await?;
     state.live.touch(path.as_str()).await;
     Ok(())
@@ -289,11 +289,11 @@ pub async fn set_proposal_group_draft(
 #[treat::rpc]
 pub async fn proposal_links(
     state: &AppState,
-    _signed_in: Extract<SignedIn>,
+    signed_in: Extract<SignedIn>,
     path: String,
     number: i32,
 ) -> ApiResult<ProposalLinks> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     links::list(state, &path, number).await
 }
 
@@ -307,7 +307,7 @@ pub async fn add_proposal_link(
     to: String,
     kind: ProposalLinkKind,
 ) -> ApiResult<ProposalLinks> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     let input = AddProposalLink { to, kind };
     links::add(state, signed_in.user(), &path, number, input).await
 }
@@ -321,7 +321,7 @@ pub async fn remove_proposal_link(
     number: i32,
     to: String,
 ) -> ApiResult<ProposalLinks> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     let to = Reference::parse(&to, &path)?;
     links::remove(state, signed_in.user(), &path, number, &to).await
 }
@@ -350,7 +350,7 @@ pub async fn submit_proposal_review(
     form: ValidatedForm<ProposalReviewForm>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
-    let path = reads::project_path(&form.path)?;
+    let path = access::project_path(state, &signed_in.user().id, &form.path).await?;
     let input = SubmitReview {
         state: form.review_state,
         body: Some(form.body),
@@ -370,11 +370,11 @@ pub async fn submit_proposal_review(
 #[treat::rpc]
 pub async fn proposal_reviews(
     state: &AppState,
-    _signed_in: Extract<SignedIn>,
+    signed_in: Extract<SignedIn>,
     path: String,
     number: i32,
 ) -> ApiResult<Vec<ProposalReviewView>> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     reviews::list(state, &path, number).await
 }
 
@@ -386,7 +386,7 @@ pub async fn proposal_review_progress(
     path: String,
     number: i32,
 ) -> ApiResult<ProposalReviewProgress> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     reviews::progress(state, signed_in.user(), &path, number).await
 }
 
@@ -401,7 +401,7 @@ pub async fn set_proposal_file_viewed(
     file_path: String,
     viewed: bool,
 ) -> ApiResult<ProposalReviewProgress> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     let caller = signed_in.user();
     reviews::set_file_viewed(state, caller, &path, number, &file_path, viewed).await
 }
@@ -417,7 +417,7 @@ pub async fn set_proposal_change_reviewed(
     change_id: String,
     reviewed: bool,
 ) -> ApiResult<ProposalReviewProgress> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     let caller = signed_in.user();
     let progress =
         reviews::set_change_reviewed(state, caller, &path, number, &change_id, reviewed).await?;
@@ -442,7 +442,7 @@ pub async fn comment_on_proposal(
     form: ValidatedForm<ProposalCommentForm>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
-    let path = reads::project_path(&form.path)?;
+    let path = access::project_path(state, &signed_in.user().id, &form.path).await?;
     reviews::add_comment(state, signed_in.user(), &path, form.number, &form.body)
         .await
         .map_err(|err| body_error(err, treat::field!(ProposalCommentForm.body)))?;
@@ -455,11 +455,11 @@ pub async fn comment_on_proposal(
 #[treat::rpc]
 pub async fn proposal_timeline(
     state: &AppState,
-    _signed_in: Extract<SignedIn>,
+    signed_in: Extract<SignedIn>,
     path: String,
     number: i32,
 ) -> ApiResult<Vec<ProposalTimelineItem>> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     reviews::timeline(state, &path, number).await
 }
 
@@ -471,7 +471,7 @@ pub async fn proposal_evolution(
     path: String,
     number: i32,
 ) -> ApiResult<ProposalEvolution> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     evolution::evolution(state, signed_in.user(), &path, number).await
 }
 
@@ -480,14 +480,14 @@ pub async fn proposal_evolution(
 #[treat::rpc]
 pub async fn proposal_interdiff(
     state: &AppState,
-    _signed_in: Extract<SignedIn>,
+    signed_in: Extract<SignedIn>,
     path: String,
     number: i32,
     from: Option<i32>,
     to: Option<i32>,
     hide_rebase_only: bool,
 ) -> ApiResult<ProposalInterdiff> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     evolution::interdiff(state, &path, number, from, to, hide_rebase_only).await
 }
 
@@ -501,7 +501,7 @@ pub async fn proposal_threads(
     number: i32,
     revision: Option<i64>,
 ) -> ApiResult<DiffThreads> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     threads::list(state, signed_in.user(), &path, number, revision).await
 }
 
@@ -515,7 +515,7 @@ pub async fn proposal_range_threads(
     from: String,
     to: String,
 ) -> ApiResult<RangeThreads> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     threads::list_range(state, signed_in.user(), &path, number, &from, &to).await
 }
 
@@ -528,7 +528,7 @@ pub async fn create_proposal_thread(
     number: i32,
     thread: ThreadDraft,
 ) -> ApiResult<DiffThread> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     let created = threads::create(state, signed_in.user(), &path, number, thread.into()).await?;
     state.live.touch(path.as_str()).await;
     Ok(created)
@@ -552,7 +552,7 @@ pub async fn reply_proposal_thread(
     form: ValidatedForm<ThreadReplyForm>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
-    let path = reads::project_path(&form.path)?;
+    let path = access::project_path(state, &signed_in.user().id, &form.path).await?;
     let input = threads::NewComment {
         body: form.body,
         pending: false,
@@ -590,7 +590,7 @@ pub async fn edit_proposal_thread_comment(
     form: ValidatedForm<ThreadCommentEditForm>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
-    let path = reads::project_path(&form.path)?;
+    let path = access::project_path(state, &signed_in.user().id, &form.path).await?;
     let input = threads::CommentEdit { body: form.body };
     let user = signed_in.user();
     threads::edit_comment(
@@ -618,7 +618,7 @@ pub async fn delete_proposal_thread_comment(
     thread_id: String,
     comment_id: String,
 ) -> ApiResult<DeletedComment> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     let user = signed_in.user();
     let deleted =
         threads::delete_comment(state, user, &path, number, &thread_id, &comment_id).await?;
@@ -636,7 +636,7 @@ pub async fn resolve_proposal_thread(
     thread_id: String,
     resolved: bool,
 ) -> ApiResult<DiffThread> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     let thread =
         threads::set_resolved(state, signed_in.user(), &path, number, &thread_id, resolved).await?;
     state.live.touch(path.as_str()).await;
@@ -652,7 +652,7 @@ pub async fn preview_merge(
     number: i32,
     options: MergeOptions,
 ) -> ApiResult<MergeResult> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     merge::preview(state, signed_in.user(), &path, number, options.into()).await
 }
 
@@ -666,7 +666,7 @@ pub async fn merge_proposal(
     number: i32,
     options: MergeOptions,
 ) -> ApiResult<MergeResult> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     merge::merge(state, signed_in.user(), &path, number, options.into()).await
 }
 
@@ -679,7 +679,7 @@ pub async fn plan_merge_set(
     path: String,
     number: i32,
 ) -> ApiResult<MergeSetPlan> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     links::plan(state, signed_in.user(), &path, number).await
 }
 
@@ -693,6 +693,6 @@ pub async fn merge_set(
     number: i32,
     proposals: Vec<ConfirmedMerge>,
 ) -> ApiResult<MergeSetResult> {
-    let path = reads::project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     links::merge_set(state, signed_in.user(), &path, number, proposals).await
 }

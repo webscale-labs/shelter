@@ -700,6 +700,8 @@ async fn can_maintain_is_admin_owner_or_accepted_maintainer() {
     project::ActiveModel {
         id: Unchanged(project.id.clone()),
         owner_id: Set(Some(users["owner"].id.clone())),
+        // Its row came from storage, so it is private.
+        visibility: Set(crate::server::enums::ProjectVisibility::Members),
         ..Default::default()
     }
     .update(&state.db)

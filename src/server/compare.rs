@@ -18,6 +18,7 @@ use jj_lib::repo::Repo as _;
 use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 
 use crate::AppState;
+use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::entities::{
     issue, project, proposal, proposal_issue, proposal_merge_group, work_item,
@@ -28,7 +29,7 @@ use crate::server::num::saturating_i64;
 use crate::server::projects;
 use crate::server::proposals::rows::project_id;
 use crate::server::proposals::service::usernames;
-use crate::server::reads::{CommitSummary, project_path};
+use crate::server::reads::CommitSummary;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
@@ -409,10 +410,16 @@ async fn closed_issues(state: &AppState, proposals: &HashSet<ProposalId>) -> Api
 #[treat::rpc]
 pub async fn compare_changes(
     state: &AppState,
-    _signed_in: treat::extract::Extract<SignedIn>,
+    signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     from: String,
     to: String,
 ) -> ApiResult<CompareChanges> {
-    changes(state, &project_path(&path)?, &from, &to).await
+    changes(
+        state,
+        &access::project_path(state, &signed_in.user().id, &path).await?,
+        &from,
+        &to,
+    )
+    .await
 }

@@ -1,6 +1,6 @@
 use sea_orm::entity::prelude::*;
 
-use crate::server::enums::ProjectRole;
+use crate::server::enums::{ProjectRole, ProjectVisibility};
 use crate::server::typeid::{ProjectId, UserId};
 
 #[sea_orm::model]
@@ -22,6 +22,10 @@ pub struct Model {
     pub description: String,
     #[sea_orm(default_value = "main")]
     pub default_bookmark: String,
+    /// Who can read the project. A subproject follows its parent, and this column of its row
+    /// means nothing ([`crate::server::access`]).
+    #[sea_orm(default_value = "members")]
+    pub visibility: ProjectVisibility,
     pub trunk_merge_role: ProjectRole,
     #[sea_orm(default_value = 1)]
     pub trunk_merge_approvals_required: i32,

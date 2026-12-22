@@ -13,6 +13,7 @@ use treat::schema::issue as field_issue;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::db::next_work_item_scoped_id;
 use crate::server::entities::{
@@ -246,12 +247,6 @@ fn assignable_values(
     ]
 }
 
-async fn find_project(db: &impl ConnectionTrait, path: &str) -> ApiResult<project::Model> {
-    projects::find_by_path(db, path)
-        .await?
-        .ok_or_else(|| ApiError::project_not_found(path))
-}
-
 async fn find_issue(
     db: &impl ConnectionTrait,
     project_id: &ProjectId,
@@ -269,13 +264,14 @@ fn issue_not_found(number: i32) -> ApiError {
     ApiError::not_found("issue_not_found", format!("Issue #{number} not found"))
 }
 
-/// The project at `path` and its issue `number`.
+/// The project at `path`, which `viewer` may read, and its issue `number`.
 async fn require_issue(
     db: &impl ConnectionTrait,
+    viewer: &UserId,
     path: &str,
     number: i32,
 ) -> ApiResult<(project::Model, issue::Model)> {
-    let project = find_project(db, path).await?;
+    let project = access::readable(db, viewer, path).await?;
     let issue = find_issue(db, &project.id, number)
         .await?
         .ok_or_else(|| issue_not_found(number))?;
@@ -507,7 +503,7 @@ pub async fn project_issues(
         ));
     }
     let db = &state.db;
-    let project = find_project(db, &path).await?;
+    let project = access::readable(db, &viewer.user().id, &path).await?;
     let rows = issue_rows(
         db,
         &state.work_item_search,
@@ -826,7 +822,7 @@ pub async fn issue_detail(
 ) -> ApiResult<Option<IssueDetail>> {
     let db = &state.db;
     let viewer = viewer.user();
-    let project = find_project(db, &path).await?;
+    let project = access::readable(db, &viewer.id, &path).await?;
     let Some(issue) = find_issue(db, &project.id, number).await? else {
         return Ok(None);
     };
@@ -983,7 +979,7 @@ async fn can_change_state(
 #[treat::rpc(browser)]
 pub async fn related_issues(
     state: &AppState,
-    _viewer: Extract<SignedIn>,
+    viewer: Extract<SignedIn>,
     path: String,
     title: String,
 ) -> ApiResult<Vec<RelatedIssue>> {
@@ -1001,7 +997,7 @@ pub async fn related_issues(
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    let project = find_project(&state.db, &path).await?;
+    let project = access::readable(&state.db, &viewer.user().id, &path).await?;
     let matches = vec!["instr(lower(i.name), lower(?)) > 0"; terms.len()].join(" OR ");
     let values =
         std::iter::once(project.id.as_str().into()).chain(terms.into_iter().map(Value::from));
@@ -1105,7 +1101,7 @@ async fn insert_issue(
             .at(treat::field!(CreateIssueForm.title))
             .into());
     }
-    let project = find_project(db, &form.path).await?;
+    let project = access::readable(db, viewer, &form.path).await?;
     let template = effective_templates(db, &project.id)
         .await
         .map_err(ApiError::from)?
@@ -1213,7 +1209,7 @@ pub async fn vote_on_issue(
     form: ValidatedForm<IssueVoteForm>,
 ) -> ApiResult<()> {
     let form = form.into_inner();
-    let (_, issue) = require_issue(&state.db, &form.path, form.number).await?;
+    let (_, issue) = require_issue(&state.db, &viewer.user().id, &form.path, form.number).await?;
     set_vote(&state.db, &viewer.user().id, issue.id, form.voted).await?;
     state.live.touch(&form.path).await;
     Ok(())
@@ -1263,7 +1259,7 @@ pub async fn comment_on_issue(
             .at(treat::field!(IssueCommentForm.body))
             .into());
     }
-    let (_, issue) = require_issue(&state.db, &form.path, form.number).await?;
+    let (_, issue) = require_issue(&state.db, &viewer.user().id, &form.path, form.number).await?;
     let now = Utc::now();
     thread_comment::ActiveModel {
         id: Set(ThreadCommentId::new()),
@@ -1330,7 +1326,7 @@ async fn manageable_issue(
     path: &str,
     number: i32,
 ) -> ApiResult<issue::Model> {
-    let (project, issue) = require_issue(db, path, number).await?;
+    let (project, issue) = require_issue(db, &viewer.id, path, number).await?;
     if !can_change_state(db, viewer, &project.id, &issue).await? {
         return Err(ApiError::forbidden(
             "Only the author or a project maintainer can manage this issue",
@@ -1414,7 +1410,7 @@ pub async fn update_issue_detail(
     let form = form.into_inner();
     let db = &state.db;
     let viewer = viewer.user();
-    let (project, issue) = require_issue(db, &form.path, form.number).await?;
+    let (project, issue) = require_issue(db, &viewer.id, &form.path, form.number).await?;
     let manager = can_change_state(db, viewer, &project.id, &issue).await?;
     let managed = match form.kind {
         IssueChange::Assignee => None,

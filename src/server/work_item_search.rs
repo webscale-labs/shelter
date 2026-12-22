@@ -10,9 +10,9 @@ use treat::search::{
 use treat::sqlite::WriteQueue;
 
 use crate::AppState;
+use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::enums::WorkItemKind;
-use crate::server::projects;
 use crate::server::typeid::ProjectId;
 
 const TITLE: &str = "title";
@@ -27,11 +27,11 @@ pub struct PaletteMatch {
     pub title: String,
 }
 
-/// Quick navigation to indexed work items. Project data is available only to signed-in users.
+/// Quick navigation to indexed work items. Empty for a project the viewer may not read.
 #[treat::rpc(browser)]
 pub async fn project_palette_matches(
     state: &AppState,
-    _viewer: Extract<SignedIn>,
+    viewer: Extract<SignedIn>,
     path: String,
     text: String,
 ) -> treat::Result<Vec<PaletteMatch>> {
@@ -39,7 +39,7 @@ pub async fn project_palette_matches(
     if text.len() > 512 || text.chars().take(2).count() < 2 {
         return Ok(Vec::new());
     }
-    let Some(project) = projects::find_by_path(&state.db, &path).await? else {
+    let Some(project) = access::find(&state.db, &viewer.user().id, &path).await? else {
         return Ok(Vec::new());
     };
     state

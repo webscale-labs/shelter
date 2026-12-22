@@ -15,6 +15,7 @@ use treat::extract::Extract;
 use super::ci::guest::{self, PreparedGuest};
 use super::ci::{self, CheckStatus, Runner};
 use crate::AppState;
+use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_cache;
@@ -289,10 +290,11 @@ impl Revision {
 #[treat::rpc(browser)]
 pub async fn flake_evaluation(
     state: &AppState,
-    _viewer: Extract<SignedIn>,
+    viewer: Extract<SignedIn>,
     path: String,
     commit: String,
 ) -> ApiResult<Option<FlakeEvaluation>> {
+    access::readable(&state.db, &viewer.user().id, &path).await?;
     Revision::resolve(state, &path, commit)
         .await?
         .recorded(state)
@@ -304,10 +306,11 @@ pub async fn flake_evaluation(
 #[treat::rpc(browser)]
 pub async fn evaluate_flake(
     state: &AppState,
-    _viewer: Extract<SignedIn>,
+    viewer: Extract<SignedIn>,
     path: String,
     commit: String,
 ) -> ApiResult<FlakeEvaluation> {
+    access::readable(&state.db, &viewer.user().id, &path).await?;
     let revision = Revision::resolve(state, &path, commit).await?;
     if let Some(evaluation) = revision.recorded(state).await? {
         return Ok(evaluation);

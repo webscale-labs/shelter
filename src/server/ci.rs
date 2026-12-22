@@ -19,11 +19,11 @@ use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
 
 use crate::AppState;
+use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects::read_project_header;
 use crate::server::query::statement;
-use crate::server::reads::project_path;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::storage::ProjectPath;
 use crate::server::subprojects::is_wiki;
@@ -338,6 +338,7 @@ pub async fn proposal_check(
     number: i64,
     commit: String,
 ) -> ApiResult<ProposalCheck> {
+    access::readable(&state.db, &viewer.user().id, &path).await?;
     let wiki = is_wiki(&path);
     let enabled = state.ci.is_some() && !wiki;
     let can_run = enabled && can_maintain(state, &viewer.0, &path).await?;
@@ -480,7 +481,7 @@ pub async fn run_proposal_check(
         .clone()
         .ok_or_else(|| ApiError::bad_request("ci_disabled", "Sandbox CI is not enabled"))?;
     let form = form.into_inner();
-    let path = project_path(&form.path)?;
+    let path = access::project_path(state, &viewer.user().id, &form.path).await?;
     if is_wiki(path.as_str()) {
         return Err(ApiError::bad_request("ci_disabled", "A wiki has no sandbox checks").into());
     }

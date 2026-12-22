@@ -1,9 +1,10 @@
-//! Proposals authored or reviewed by the signed-in viewer across projects.
+//! Proposals authored or reviewed by the signed-in viewer across the projects they may read.
 
 use sea_orm::FromQueryResult;
 use treat::extract::Extract;
 
 use crate::AppState;
+use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::enums::ProposalState;
 use crate::server::query::{PAGE_SIZE, Page, statement};
@@ -60,9 +61,12 @@ pub async fn personal_proposals(
     offset: i64,
 ) -> treat::Result<PersonalProposals> {
     let viewer = viewer.user().id.as_str();
+    let readable = access::readable_sql("p", "?1");
     let counts = ProposalWorklistCounts::find_by_statement(statement(
         format!(
-            "WITH scoped AS (SELECT {SCOPE} AS tab FROM proposals q)
+            "WITH scoped AS (SELECT {SCOPE} AS tab FROM proposals q
+                JOIN work_items w ON w.id = q.work_item_id
+                JOIN projects p ON p.id = w.project_id WHERE {readable})
             SELECT count(CASE WHEN tab = 'mine' THEN 1 END) AS mine,
                    count(CASE WHEN tab = 'reviewing' THEN 1 END) AS reviewing,
                    count(CASE WHEN tab = 'merged' THEN 1 END) AS merged FROM scoped"
@@ -85,7 +89,7 @@ pub async fn personal_proposals(
             (SELECT max(r.version) FROM proposal_revisions r WHERE r.proposal_id = q.id) AS revision
         FROM proposals q JOIN work_items w ON w.id = q.work_item_id
         JOIN projects p ON p.id = w.project_id JOIN users u ON u.id = q.author_id
-        WHERE ({SCOPE}) = ?2 ORDER BY q.updated_at DESC, w.id DESC LIMIT ?3 OFFSET ?4"
+        WHERE ({SCOPE}) = ?2 AND {readable} ORDER BY q.updated_at DESC, w.id DESC LIMIT ?3 OFFSET ?4"
     );
     let list = |scope: &str, limit: i64, at: i64| {
         PersonalProposal::find_by_statement(statement(

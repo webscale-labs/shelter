@@ -16,10 +16,17 @@ use crate::server::error::ApiResult;
 /// authenticated caller.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
-    _caller: Extract<ProtocolCaller>,
+    caller: Extract<ProtocolCaller>,
     params: super::Params,
     Query(query): Query<QueryPairs>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    api::project_get(&state.registry, &params.rest.join("/"), &query, &headers).await
+    api::project_get(
+        &state,
+        &params.rest.join("/"),
+        &query,
+        &headers,
+        &caller.0.0,
+    )
+    .await
 }

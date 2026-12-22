@@ -13,9 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use treat::extract::Extract;
 
 use crate::AppState;
+use crate::server::access;
 use crate::server::auth::SignedIn;
-use crate::server::error::{ApiError, ApiResult};
-use crate::server::projects;
+use crate::server::error::ApiResult;
 
 /// The tag of the live stamp of the project at `path`.
 pub fn live_tag(path: &str) -> String {
@@ -81,11 +81,9 @@ impl Default for Live {
 #[treat::rpc(browser, reactive, tags = [live_tag(path)])]
 pub async fn project_live_stamp(
     state: &AppState,
-    _viewer: Extract<SignedIn>,
+    viewer: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<i64> {
-    projects::find_by_path(&state.db, &path)
-        .await?
-        .ok_or_else(|| ApiError::project_not_found(&path))?;
+    access::readable(&state.db, &viewer.user().id, &path).await?;
     Ok(state.live.stamp(&path))
 }

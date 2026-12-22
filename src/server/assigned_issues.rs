@@ -1,18 +1,25 @@
-//! The signed-in viewer's issue assignments across projects.
+//! The signed-in viewer's issue assignments across the projects they may read.
 
 use sea_orm::FromQueryResult;
 use treat::extract::Extract;
 
 use crate::AppState;
+use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::enums::IssueState;
 use crate::server::query::{PAGE_SIZE, Page, statement};
 
-const ASSIGNMENT_SCOPE: &str = "FROM issue_assignees a
-    JOIN issues i ON i.id = a.issue_id
-    JOIN work_items w ON w.id = i.work_item_id
-    JOIN projects p ON p.id = w.project_id
-    WHERE a.user_id = ?";
+/// The assignments of the user `?`, whose ID is its one bind parameter.
+fn assignment_scope() -> String {
+    format!(
+        "FROM issue_assignees a
+        JOIN issues i ON i.id = a.issue_id
+        JOIN work_items w ON w.id = i.work_item_id
+        JOIN projects p ON p.id = w.project_id
+        WHERE a.user_id = ? AND {}",
+        access::readable_sql("p", "a.user_id")
+    )
+}
 
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Copy)]
@@ -67,10 +74,11 @@ pub async fn assigned_issues(
     query: AssignedIssueQuery,
 ) -> treat::Result<AssignedIssuePage> {
     let viewer = signed_in.user().id.as_str();
+    let scope = assignment_scope();
     let projects = ProjectCounts::find_by_statement(statement(
         format!(
             "SELECT p.path, sum(i.state = 'open') AS open, sum(i.state = 'closed') AS closed
-            {ASSIGNMENT_SCOPE} GROUP BY p.path ORDER BY p.path"
+            {scope} GROUP BY p.path ORDER BY p.path"
         ),
         [viewer.into()],
     ))
@@ -114,7 +122,7 @@ pub async fn assigned_issues(
                  WHERE pi.issue_id = i.id AND pr.state IN ('draft', 'open')) AS open_proposals,
                 (SELECT count(*) FROM proposal_issues pi JOIN proposals pr ON pr.id = pi.proposal_id
                  WHERE pi.issue_id = i.id AND pr.state = 'merged') AS merged_proposals
-                {ASSIGNMENT_SCOPE} AND i.state = ?{project}
+                {scope} AND i.state = ?{project}
                 ORDER BY {order}, w.id DESC LIMIT ? OFFSET ?"),
             values,
         ))

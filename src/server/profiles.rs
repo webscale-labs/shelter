@@ -1,4 +1,5 @@
-//! Contributor profiles, visible to signed-in users. Account email and key details stay private.
+//! Contributor profiles, visible to signed-in users. Account email and key details stay private,
+//! and projects, proposals, and activity cover only the projects that the viewer may read.
 
 use std::collections::HashMap;
 
@@ -15,6 +16,7 @@ use treat::form::{ActionResult, ValidatedForm};
 use treat::schema::issue as field_issue;
 
 use crate::AppState;
+use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::entities::{
     issue, project, project_collaborator, proposal, proposal_event, proposal_review, signing_key,
@@ -183,7 +185,8 @@ pub async fn user_profile(
         }
     };
     let id = &person.id;
-    let is_self = viewer.user().id == *id;
+    let viewer = &viewer.user().id;
+    let is_self = viewer == id;
     let administered = project_collaborator::Entity::find()
         .select_only()
         .column(project_collaborator::Column::ProjectId)
@@ -194,12 +197,17 @@ pub async fn user_profile(
         );
     let maintained = project::Entity::find()
         .filter(project::Column::ParentId.is_null())
+        .filter(access::readable_by(viewer))
         .filter(
             Condition::any()
                 .add(project::Column::OwnerId.eq(id.clone()))
                 .add(project::Column::Id.in_subquery(administered.into_query())),
         );
-    let authored = proposal::Entity::find().filter(proposal::Column::AuthorId.eq(id.clone()));
+    let authored = proposal::Entity::find()
+        .filter(proposal::Column::AuthorId.eq(id.clone()))
+        .inner_join(work_item::Entity)
+        .join(JoinType::InnerJoin, work_item::Relation::Project.def())
+        .filter(access::readable_by(viewer));
     let (signing_keys, proposal_count, project_count) = tokio::try_join!(
         signing_key::Entity::find()
             .filter(signing_key::Column::UserId.eq(id.clone()))
@@ -245,8 +253,6 @@ pub async fn user_profile(
             .collect();
     } else if section == ProfileSection::Proposals {
         proposals = authored
-            .inner_join(work_item::Entity)
-            .join(JoinType::InnerJoin, work_item::Relation::Project.def())
             .select_only()
             .column(project::Column::Path)
             .column_as(work_item::Column::ScopedId, "number")
@@ -267,7 +273,7 @@ pub async fn user_profile(
         } else {
             ACTIVITY
         };
-        recent_activity(state, id, limit).await?
+        recent_activity(state, viewer, id, limit).await?
     };
     Ok(Some(Profile {
         username: person.username,
@@ -285,8 +291,10 @@ pub async fn user_profile(
     }))
 }
 
+/// The latest activity of `user_id` in the projects that `viewer` may read.
 async fn recent_activity(
     state: &AppState,
+    viewer: &UserId,
     user_id: &UserId,
     limit: u64,
 ) -> Result<Vec<ProfileActivity>, DbErr> {
@@ -297,6 +305,7 @@ async fn recent_activity(
         issue::Entity::find()
             .filter(issue::Column::AuthorId.eq(user_id.clone()))
             .inner_join(work_item::Entity),
+        viewer,
         issue::Column::Id,
         issue::Column::Name,
         issue::Column::CreatedAt,
@@ -307,6 +316,7 @@ async fn recent_activity(
         proposal::Entity::find()
             .filter(proposal::Column::AuthorId.eq(user_id.clone()))
             .inner_join(work_item::Entity),
+        viewer,
         proposal::Column::Id,
         proposal::Column::Name,
         proposal::Column::CreatedAt,
@@ -319,6 +329,7 @@ async fn recent_activity(
             .filter(proposal_review::Column::State.eq(ProposalReviewState::Approved))
             .inner_join(proposal::Entity)
             .join(JoinType::InnerJoin, proposal::Relation::WorkItem.def()),
+        viewer,
         proposal_review::Column::Id,
         proposal::Column::Name,
         proposal_review::Column::CreatedAt,
@@ -335,6 +346,7 @@ async fn recent_activity(
             )
             .inner_join(proposal::Entity)
             .join(JoinType::InnerJoin, proposal::Relation::WorkItem.def()),
+        viewer,
         proposal_event::Column::Id,
         proposal::Column::Name,
         proposal_event::Column::CreatedAt,
@@ -376,6 +388,7 @@ struct ActivityRow {
 
 fn activity_rows<E: EntityTrait>(
     query: sea_orm::Select<E>,
+    viewer: &UserId,
     id: E::Column,
     title: impl ColumnTrait,
     at: E::Column,
@@ -383,6 +396,7 @@ fn activity_rows<E: EntityTrait>(
 ) -> sea_orm::Selector<sea_orm::SelectModel<ActivityRow>> {
     query
         .join(JoinType::InnerJoin, work_item::Relation::Project.def())
+        .filter(access::readable_by(viewer))
         .select_only()
         .column_as(id, "id")
         .column_as(project::Column::Path, "path")

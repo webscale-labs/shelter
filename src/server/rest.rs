@@ -132,6 +132,7 @@ use treat::axum::response::IntoResponse as _;
 use treat::axum::response::Response;
 
 use crate::AppState;
+use crate::server::access;
 use crate::server::api;
 use crate::server::api::{IMMUTABLE_PRIVATE, QueryPairs, attachment, param};
 use crate::server::compare;
@@ -140,7 +141,6 @@ use crate::server::enums::ProposalState;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::nix_cache;
-use crate::server::projects;
 use crate::server::proposals::evolution;
 use crate::server::proposals::links;
 use crate::server::proposals::links::{AddProposalLink, MergeSetRequest, Reference};
@@ -215,7 +215,7 @@ async fn resource(
     query: &QueryPairs,
 ) -> ApiResult<Response> {
     let (path, resource) = split_resource(segments);
-    let path = reads::project_path(&path.join("/"))?;
+    let path = access::project_path(state, &caller.id, &path.join("/")).await?;
     let parts: Vec<&str> = resource.iter().map(String::as_str).collect();
     match parts.as_slice() {
         ["proposals"] => {
@@ -431,9 +431,7 @@ async fn write(
             ApiError::bad_request("bad_json", format!("invalid JSON body: {err}"))
         })?;
     }
-    let project = projects::find_by_path(&state.db, path.as_str())
-        .await?
-        .ok_or_else(|| ApiError::project_not_found(&path))?;
+    let project = access::readable(&state.db, &caller.id, path.as_str()).await?;
     tracing::info!(
         user = %caller.id,
         project = %project.id,

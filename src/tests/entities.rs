@@ -27,7 +27,7 @@ use crate::server::entities::{
     thread_comment_revision, user, work_item, work_item_label,
 };
 use crate::server::enums::{
-    DiffSide, FormFieldType, IssueState, ProjectRole, ProposalEventKind, ProposalGroupState,
+    DiffSide, FormFieldType, IssueState, ProjectRole, ProjectVisibility, ProposalEventKind, ProposalGroupState,
     ProposalMergeStrategy, ProposalReviewState, ProposalRevisionTrigger, ProposalSourceKind,
     ProposalState, WorkItemKind,
 };
@@ -89,6 +89,7 @@ fn active_project(
         name: Set(name.to_owned()),
         description: Set(String::new()),
         default_bookmark: Set("main".to_owned()),
+        visibility: Set(ProjectVisibility::Members),
         trunk_merge_role: Set(ProjectRole::Admin),
         trunk_merge_approvals_required: Set(1),
         trunk_merge_checks_pass: Set(true),

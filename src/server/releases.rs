@@ -49,6 +49,7 @@ use treat::form::{ActionError, ActionResult, ValidatedForm};
 use treat::schema::issue as field_issue;
 
 use crate::AppState;
+use crate::server::access;
 use crate::server::api::{IMMUTABLE_PRIVATE, attachment};
 use crate::server::auth::SignedIn;
 use crate::server::compare;
@@ -58,7 +59,7 @@ use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
 use crate::server::projects::{self, can_maintain};
 use crate::server::proposals::service::{publish_server, usernames};
-use crate::server::reads::{CommitSummary, project_path};
+use crate::server::reads::CommitSummary;
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
 use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath};
 use crate::server::typeid::{ReleaseId, UserId};
@@ -1070,7 +1071,12 @@ pub async fn project_releases(
     signed_in: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<ReleaseList> {
-    list(state, signed_in.user(), &project_path(&path)?).await
+    list(
+        state,
+        signed_in.user(),
+        &access::project_path(state, &signed_in.user().id, &path).await?,
+    )
+    .await
 }
 
 #[treat::rpc]
@@ -1079,7 +1085,7 @@ pub async fn latest_release(
     signed_in: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<Option<ReleaseView>> {
-    let path = project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     let row = project_row(state, &path).await?;
     let newest = published(&row).one(&state.db).await?;
     match newest {
@@ -1099,7 +1105,14 @@ pub async fn project_release(
     path: String,
     tag: String,
 ) -> ApiResult<Option<ReleaseView>> {
-    match detail(state, signed_in.user(), &project_path(&path)?, &tag).await {
+    match detail(
+        state,
+        signed_in.user(),
+        &access::project_path(state, &signed_in.user().id, &path).await?,
+        &tag,
+    )
+    .await
+    {
         Ok(view) => Ok(Some(view)),
         Err(err) if err.code == "release_not_found" => Ok(None),
         Err(err) => Err(err),
@@ -1115,7 +1128,7 @@ pub async fn release_builds(
     path: String,
     revision: String,
 ) -> ApiResult<Vec<ReleaseBuild>> {
-    let path = project_path(&path)?;
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
     maintained(state, signed_in.user(), &path).await?;
     let project = state.registry.get(&path).await?;
     let snapshot = state.registry.snapshot(&path).await?;
@@ -1166,7 +1179,7 @@ pub async fn save_release(
 ) -> ActionResult<()> {
     let caller = signed_in.user();
     let form = form.into_inner();
-    let path = project_path(&form.path)?;
+    let path = access::project_path(state, &signed_in.user().id, &form.path).await?;
     let row = maintained(state, caller, &path).await?;
     let draft = match &form.draft {
         Some(tag) => Some(
@@ -1210,5 +1223,11 @@ pub async fn delete_release_draft(
     path: String,
     tag: String,
 ) -> ApiResult<()> {
-    delete(state, signed_in.user(), &project_path(&path)?, &tag).await
+    delete(
+        state,
+        signed_in.user(),
+        &access::project_path(state, &signed_in.user().id, &path).await?,
+        &tag,
+    )
+    .await
 }

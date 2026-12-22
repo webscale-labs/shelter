@@ -53,6 +53,7 @@ use treat::axum::response::Response;
 use treat::extract::FromTreatRequest as _;
 
 use crate::AppState;
+use crate::server::access;
 use crate::server::auth::ProtocolCaller;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
@@ -68,9 +69,9 @@ use crate::server::pkt_line;
 use crate::server::pkt_line::Pkt;
 use crate::server::project::Project;
 use crate::server::project::ProjectSource;
-use crate::server::project::Registry;
 use crate::server::storage::CloneKind;
 use crate::server::storage::ProjectPath;
+use crate::server::typeid::UserId;
 
 const SERVICE_UPLOAD_PACK: &str = "git-upload-pack";
 const SERVICE_RECEIVE_PACK: &str = "git-receive-pack";
@@ -125,19 +126,19 @@ pub async fn serve(
     ) else {
         return next.run(request).await;
     };
-    if let Err(err) = ProtocolCaller::from_treat_request(context, state).await {
-        return refused(err);
-    }
+    let caller = match ProtocolCaller::from_treat_request(context, state).await {
+        Ok(caller) => caller.0.id,
+        Err(err) => return refused(err),
+    };
 
-    let registry = &state.registry;
     match route {
         GitRoute::ReceivePack => receive_pack_forbidden(),
         GitRoute::InfoRefs { key, service } => {
-            handle_info_refs(registry, &key, service.as_deref(), request.headers()).await
+            handle_info_refs(state, &caller, &key, service.as_deref(), request.headers()).await
         }
         GitRoute::UploadPack { key } => {
             let (parts, body) = request.into_parts();
-            handle_upload_pack(registry, &key, &parts.headers, body).await
+            handle_upload_pack(state, &caller, &key, &parts.headers, body).await
         }
     }
 }
@@ -274,10 +275,11 @@ fn map_api_error(err: ApiError) -> Response {
 }
 
 async fn load_git_project(
-    registry: &Registry,
+    state: &AppState,
+    caller: &UserId,
     key: &ProjectPath,
 ) -> Result<Arc<Project>, Response> {
-    let project = registry.get(key).await.map_err(|err| {
+    let project = access::project(state, caller, key).await.map_err(|err| {
         if err.status == StatusCode::NOT_FOUND {
             plain_error(StatusCode::NOT_FOUND, "repository not found")
         } else {
@@ -330,7 +332,8 @@ fn collect_refs(project: &Project, view: &pb::View) -> ProjectRefs {
 
 /// `GET /{path}[.git]/info/refs?service=git-upload-pack`.
 async fn handle_info_refs(
-    registry: &Registry,
+    state: &AppState,
+    caller: &UserId,
     key: &ProjectPath,
     service: Option<&str>,
     headers: &HeaderMap,
@@ -352,7 +355,7 @@ async fn handle_info_refs(
         }
     }
 
-    let project = match load_git_project(registry, key).await {
+    let project = match load_git_project(state, caller, key).await {
         Ok(project) => project,
         Err(resp) => return resp,
     };
@@ -419,12 +422,13 @@ async fn handle_info_refs(
 
 /// `POST /{path}[.git]/git-upload-pack`.
 async fn handle_upload_pack(
-    registry: &Registry,
+    state: &AppState,
+    caller: &UserId,
     key: &ProjectPath,
     headers: &HeaderMap,
     body: Body,
 ) -> Response {
-    let project = match load_git_project(registry, key).await {
+    let project = match load_git_project(state, caller, key).await {
         Ok(project) => project,
         Err(resp) => return resp,
     };

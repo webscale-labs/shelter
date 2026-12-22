@@ -12,8 +12,8 @@
 //! (`Fs { cwd, base }`) maps paths relative to a working directory that the server does not
 //! have. A revset that calls such a function stays a `bad_revset`.
 //!
-//! Access: every signed-in user (RPCs, [`SignedIn`]) and every API caller (REST, cookie session
-//! or bearer token) may read every project, as projects have no visibility setting.
+//! Access: the RPCs check that the viewer may read the project ([`access::project_path`]). The
+//! functions below them take a checked path; the REST API checks it once for all of its reads.
 
 use chrono::DateTime;
 use chrono::Utc;
@@ -26,6 +26,7 @@ use jj_lib::repo_path::RepoPathBuf;
 use std::sync::Arc;
 
 use crate::AppState;
+use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::cache;
 use crate::server::error::ApiError;
@@ -1261,21 +1262,30 @@ async fn dev_read_delay() {
 #[treat::rpc]
 pub async fn project_refs(
     state: &AppState,
-    _signed_in: treat::extract::Extract<SignedIn>,
+    signed_in: treat::extract::Extract<SignedIn>,
     path: String,
 ) -> ApiResult<ProjectRefs> {
-    refs(state, &project_path(&path)?).await
+    refs(
+        state,
+        &access::project_path(state, &signed_in.user().id, &path).await?,
+    )
+    .await
 }
 
 /// The one commit that `rev` names in the project at `path`.
 #[treat::rpc]
 pub async fn resolve_revision(
     state: &AppState,
-    _signed_in: treat::extract::Extract<SignedIn>,
+    signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     rev: String,
 ) -> ApiResult<CommitView> {
-    resolve(state, &project_path(&path)?, &rev).await
+    resolve(
+        state,
+        &access::project_path(state, &signed_in.user().id, &path).await?,
+        &rev,
+    )
+    .await
 }
 
 /// One page of the commits of `revset` (default: every visible commit) in the project at
@@ -1283,7 +1293,7 @@ pub async fn resolve_revision(
 #[treat::rpc]
 pub async fn project_log(
     state: &AppState,
-    _signed_in: treat::extract::Extract<SignedIn>,
+    signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     revset: Option<String>,
     offset: Option<u32>,
@@ -1294,7 +1304,7 @@ pub async fn project_log(
     let limit = limit.map(|limit| limit as usize);
     log(
         state,
-        &project_path(&path)?,
+        &access::project_path(state, &signed_in.user().id, &path).await?,
         revset.as_deref(),
         offset,
         limit,
@@ -1309,7 +1319,7 @@ pub async fn project_log(
 #[treat::rpc]
 pub async fn file_log(
     state: &AppState,
-    _signed_in: treat::extract::Extract<SignedIn>,
+    signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     revset: Option<String>,
     file: String,
@@ -1321,7 +1331,7 @@ pub async fn file_log(
     let limit = limit.map(|limit| limit as usize);
     path_log(
         state,
-        &project_path(&path)?,
+        &access::project_path(state, &signed_in.user().id, &path).await?,
         revset.as_deref(),
         &file,
         offset,
@@ -1337,23 +1347,34 @@ pub async fn file_log(
 #[treat::rpc]
 pub async fn file_symbols(
     state: &AppState,
-    _signed_in: treat::extract::Extract<SignedIn>,
+    signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     rev: String,
     file: String,
 ) -> ApiResult<FileSymbols> {
-    file_symbols_at(state, &project_path(&path)?, &rev, &file).await
+    file_symbols_at(
+        state,
+        &access::project_path(state, &signed_in.user().id, &path).await?,
+        &rev,
+        &file,
+    )
+    .await
 }
 
 /// The commit with the full ID `commit_id` in the project at `path`.
 #[treat::rpc]
 pub async fn commit_detail(
     state: &AppState,
-    _signed_in: treat::extract::Extract<SignedIn>,
+    signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     commit_id: String,
 ) -> ApiResult<CommitView> {
-    commit(state, &project_path(&path)?, &commit_id).await
+    commit(
+        state,
+        &access::project_path(state, &signed_in.user().id, &path).await?,
+        &commit_id,
+    )
+    .await
 }
 
 /// The path `file` (`""` for the root) of the revision `rev` (default: the default bookmark) in
@@ -1362,24 +1383,34 @@ pub async fn commit_detail(
 #[treat::rpc(browser)]
 pub async fn browse_files(
     state: &AppState,
-    _signed_in: treat::extract::Extract<SignedIn>,
+    signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     rev: Option<String>,
     file: String,
 ) -> ApiResult<PathView> {
     dev_read_delay().await;
-    browse(state, &project_path(&path)?, rev.as_deref(), &file).await
+    browse(
+        state,
+        &access::project_path(state, &signed_in.user().id, &path).await?,
+        rev.as_deref(),
+        &file,
+    )
+    .await
 }
 
 /// The README of the default bookmark of the project at `path`, if it has a text one.
 #[treat::rpc]
 pub async fn project_readme(
     state: &AppState,
-    _signed_in: treat::extract::Extract<SignedIn>,
+    signed_in: treat::extract::Extract<SignedIn>,
     path: String,
 ) -> ApiResult<Option<ReadmeView>> {
     dev_read_delay().await;
-    readme(state, &project_path(&path)?).await
+    readme(
+        state,
+        &access::project_path(state, &signed_in.user().id, &path).await?,
+    )
+    .await
 }
 
 /// The changes of the one commit `rev` names in the project at `path`, against the merge of its
@@ -1387,11 +1418,16 @@ pub async fn project_readme(
 #[treat::rpc]
 pub async fn revision_diff(
     state: &AppState,
-    _signed_in: treat::extract::Extract<SignedIn>,
+    signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     rev: String,
 ) -> ApiResult<DiffView> {
-    diff(state, &project_path(&path)?, &rev).await
+    diff(
+        state,
+        &access::project_path(state, &signed_in.user().id, &path).await?,
+        &rev,
+    )
+    .await
 }
 
 /// The changes from `from` to `to` in the project at `path`, as `jj diff --from --to` shows
@@ -1399,12 +1435,18 @@ pub async fn revision_diff(
 #[treat::rpc]
 pub async fn compare_revisions(
     state: &AppState,
-    _signed_in: treat::extract::Extract<SignedIn>,
+    signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     from: String,
     to: String,
 ) -> ApiResult<DiffView> {
-    compare(state, &project_path(&path)?, &from, &to).await
+    compare(
+        state,
+        &access::project_path(state, &signed_in.user().id, &path).await?,
+        &from,
+        &to,
+    )
+    .await
 }
 
 /// The conflicted paths of the one commit `rev` names in the project at `path`, with the kind of
@@ -1412,11 +1454,16 @@ pub async fn compare_revisions(
 #[treat::rpc]
 pub async fn commit_conflicts(
     state: &AppState,
-    _signed_in: treat::extract::Extract<SignedIn>,
+    signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     rev: String,
 ) -> ApiResult<CommitConflicts> {
-    conflicts(state, &project_path(&path)?, &rev).await
+    conflicts(
+        state,
+        &access::project_path(state, &signed_in.user().id, &path).await?,
+        &rev,
+    )
+    .await
 }
 
 /// The conflict at `file` of the one commit `rev` names in the project at `path`: its kind and
@@ -1424,12 +1471,18 @@ pub async fn commit_conflicts(
 #[treat::rpc]
 pub async fn conflict_file(
     state: &AppState,
-    _signed_in: treat::extract::Extract<SignedIn>,
+    signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     rev: String,
     file: String,
 ) -> ApiResult<ConflictDetail> {
-    conflict(state, &project_path(&path)?, &rev, &file).await
+    conflict(
+        state,
+        &access::project_path(state, &signed_in.user().id, &path).await?,
+        &rev,
+        &file,
+    )
+    .await
 }
 
 /// The flake of the one commit `rev` names (default: the default bookmark) in the project at
@@ -1438,10 +1491,15 @@ pub async fn conflict_file(
 #[treat::rpc]
 pub async fn flake_info(
     state: &AppState,
-    _signed_in: treat::extract::Extract<SignedIn>,
+    signed_in: treat::extract::Extract<SignedIn>,
     path: String,
     rev: Option<String>,
 ) -> ApiResult<Option<FlakeView>> {
     dev_read_delay().await;
-    flake(state, &project_path(&path)?, rev.as_deref()).await
+    flake(
+        state,
+        &access::project_path(state, &signed_in.user().id, &path).await?,
+        rev.as_deref(),
+    )
+    .await
 }

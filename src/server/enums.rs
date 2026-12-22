@@ -45,6 +45,26 @@ impl PartialOrd for ProjectRole {
     }
 }
 
+/// Who can read a project ([`crate::server::access`]).
+#[treat::schema(rename_all = "snake_case")]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum, EnumString, IntoStaticStr,
+)]
+#[sea_orm(
+    rs_type = "String",
+    db_type = "String(StringLen::None)",
+    rename_all = "snake_case"
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum ProjectVisibility {
+    /// Everyone. Until pages work without an account, that is every signed-in user.
+    Public,
+    /// Every signed-in user.
+    Members,
+    /// Server admins, the owner, and collaborators whose invite is accepted.
+    Private,
+}
+
 /// Discriminator for a [`crate::server::entities::work_item::Model`].
 #[treat::schema(rename_all = "snake_case")]
 #[derive(

@@ -24,9 +24,10 @@ use shelter_proto::http::split_subproject_path;
 use shelter_proto::pb;
 
 use crate::AppState;
+use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::entities::{issue, project, project_collaborator, proposal, user, work_item};
-use crate::server::enums::{IssueState, ProjectRole, ProposalState};
+use crate::server::enums::{IssueState, ProjectRole, ProjectVisibility, ProposalState};
 use crate::server::num::saturating_i64;
 use crate::server::storage::Listing;
 use crate::server::storage::ProjectId as StorageProjectId;
@@ -61,14 +62,16 @@ impl From<project::Model> for ProjectSummary {
     }
 }
 
-/// Every project except subprojects, ordered by path, for the home page and the command palette.
+/// Every project the viewer may read except subprojects, ordered by path, for the home page and
+/// the command palette.
 #[treat::rpc]
 pub async fn all_projects(
     state: &AppState,
-    _signed_in: treat::extract::Extract<SignedIn>,
+    signed_in: treat::extract::Extract<SignedIn>,
 ) -> treat::Result<Vec<ProjectSummary>> {
     let rows = project::Entity::find()
         .filter(project::Column::ParentId.is_null())
+        .filter(access::readable_by(&signed_in.user().id))
         .order_by_asc(project::Column::Path)
         .all(&state.db)
         .await?;
@@ -89,8 +92,8 @@ pub struct ProjectHeader {
     pub can_maintain: bool,
 }
 
-/// The header of the project at `path` for the signed-in viewer, or `None` when no project has
-/// that path.
+/// The header of the project at `path` for the signed-in viewer, or `None` when no project that
+/// they may read has that path.
 #[treat::rpc]
 pub async fn project_header(
     state: &AppState,
@@ -105,7 +108,7 @@ pub async fn read_project_header<C: ConnectionTrait>(
     viewer: &user::Model,
     path: &str,
 ) -> Result<Option<ProjectHeader>, DbErr> {
-    let Some(row) = find_by_path(db, path).await? else {
+    let Some(row) = access::find(db, &viewer.id, path).await? else {
         return Ok(None);
     };
     let open_issues = issue::Entity::find()
@@ -294,7 +297,8 @@ pub async fn role_of<C: ConnectionTrait>(
 }
 
 /// The [`project::Model`] of a [`pb::ProjectInfo`] record: no owner, the default merge policy
-/// (`trunk_merge_*`), and no parent, which the caller sets for a subproject.
+/// (`trunk_merge_*`), and no parent, which the caller sets for a subproject. It is private, as
+/// storage doesn't know the visibility; the code that creates a project sets it.
 pub fn from_info(info: &pb::ProjectInfo, updated_at_millis: i64) -> Option<project::Model> {
     let storage_id = StorageProjectId::from_bytes(&info.project_id)?;
     let name = info
@@ -311,6 +315,7 @@ pub fn from_info(info: &pb::ProjectInfo, updated_at_millis: i64) -> Option<proje
         name,
         description: info.description.clone(),
         default_bookmark: info.default_bookmark.clone(),
+        visibility: ProjectVisibility::Private,
         trunk_merge_role: ProjectRole::Admin,
         trunk_merge_approvals_required: 1,
         // Merging with checks required needs a CI server; new projects opt in explicitly.
@@ -410,8 +415,8 @@ pub async fn edit(state: &AppState, updated: &[(pb::ProjectInfo, i64)]) {
 }
 
 /// `stored` with the storage-owned fields of `row`. It keeps `owner_id`, `parent_id`, a custom
-/// `name` (unless the path changed or the name is empty), and `trunk_merge_*`, and advances
-/// `op_seq` (with `updated_at`) only forward.
+/// `name` (unless the path changed or the name is empty), `visibility`, and `trunk_merge_*`, and
+/// advances `op_seq` (with `updated_at`) only forward.
 fn merged(stored: project::Model, row: project::Model) -> project::ActiveModel {
     let rename = stored.path != row.path || stored.name.is_empty();
     let advance = stored.op_seq < row.op_seq;
