@@ -35,13 +35,17 @@
 //! The walk keeps its state on the heap, so how deep a tree nests never
 //! matters to the stack. A sender and a server that checks a push also
 //! refuse trees that nest deeper than [`MAX_TREE_DEPTH`] folders or hold a
-//! path longer than [`MAX_PATH_BYTES`] ([`Planner::with_tree_limits`]). The
+//! path longer than [`MAX_PATH_BYTES`] ([`Planner::with_push_limits`]). The
 //! walk reads only the new trees, and finds most violations in them:
 //!
 //! * What a base tree has at the same path is not checked again.
 //! * A tree that is skipped at another place than the one it was checked at
 //!   (moved, or planned before) is measured only if it has less room now,
 //!   which reads the trees below it, each at most once per planner.
+//!
+//! They refuse commits with more than [`MAX_PARENTS`] parents or
+//! [`MAX_CONFLICT_SIDES`] conflict sides too ([`check_commit`]), before the
+//! walk reads the parents and trees.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -80,6 +84,10 @@ pub enum WalkError {
     TooDeep { path: String },
     #[error("the path {} is longer than {MAX_PATH_BYTES} bytes", shorten(.path))]
     PathTooLong { path: String },
+    #[error("{parents} parents are more than the {MAX_PARENTS} allowed")]
+    TooManyParents { parents: usize },
+    #[error("a conflict of {sides} sides has more than the {MAX_CONFLICT_SIDES} allowed")]
+    TooManySides { sides: usize },
     #[error(transparent)]
     Other(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -115,6 +123,31 @@ pub const MAX_TREE_DEPTH: u32 = 512;
 
 /// Bytes of the longest path in a commit: `PATH_MAX` on Linux.
 pub const MAX_PATH_BYTES: u32 = 4096;
+
+/// Parents of a commit, where one that is named twice counts twice. The work
+/// of a merge grows with the square of their number: with 1,000 it takes well
+/// under a second, with 10,000 many. The largest merge in the Linux kernel has
+/// 66.
+pub const MAX_PARENTS: usize = 1000;
+
+/// Sides of a conflicted commit, whose root tree has a term for each and one
+/// between each two. As many as a merge of [`MAX_PARENTS`] commits without
+/// conflicts can have, and their number costs the same.
+pub const MAX_CONFLICT_SIDES: usize = MAX_PARENTS;
+
+/// Refuses a commit with more than [`MAX_PARENTS`] parents or
+/// [`MAX_CONFLICT_SIDES`] sides.
+pub fn check_commit(commit: &pb::Commit) -> Result<(), WalkError> {
+    let parents = commit.parents.len();
+    if parents > MAX_PARENTS {
+        return Err(WalkError::TooManyParents { parents });
+    }
+    let sides = commit.root_tree.len().div_ceil(2);
+    if sides > MAX_CONFLICT_SIDES {
+        return Err(WalkError::TooManySides { sides });
+    }
+    Ok(())
+}
 
 /// What fits below a folder: how many more levels of folders, and how many
 /// more bytes of path. Also what a tree needs below it.
@@ -206,7 +239,8 @@ pub struct Planner<'a, S: ?Sized> {
     source: &'a S,
     root_commit_id: Bytes,
     empty_tree_id: Bytes,
-    /// Whether [`MAX_TREE_DEPTH`] and [`MAX_PATH_BYTES`] apply.
+    /// Whether [`MAX_TREE_DEPTH`], [`MAX_PATH_BYTES`] and [`check_commit`]
+    /// apply.
     limited: bool,
     /// The objects planned so far. A tree has the room of the place it was
     /// walked at, so it fits wherever there is as much.
@@ -217,13 +251,19 @@ pub struct Planner<'a, S: ?Sized> {
     /// current commit: its parents' and hints' root-tree terms. A tree with
     /// one of these IDs is skipped at any path, which keeps the
     /// `.jjconflict-*` subtrees of an extra tree from being re-sent.
-    known_roots: Vec<Bytes>,
+    known_roots: Roots,
+    /// The trees of `known_roots`, read on first use: every new root of the
+    /// commit is compared with all of them.
+    known_trees: Option<BaseTrees>,
     /// Root-tree terms and extra trees of the current commit.
-    new_roots: Vec<Bytes>,
+    new_roots: Roots,
     /// Move sources of the current commit, built on first use.
     moves: Option<MoveSources>,
     items: Vec<PlanItem>,
 }
+
+/// The trees at one path of the base roots, without the empty one.
+type BaseTrees = Arc<[Arc<pb::Tree>]>;
 
 /// Tree reads spent per commit on expanding removed trees into
 /// [`MoveSources`].
@@ -296,9 +336,9 @@ impl MoveSources {
 struct Frame {
     id: Bytes,
     tree: Arc<pb::Tree>,
-    /// The trees at the same path of the base roots.
-    bases: Vec<Bytes>,
-    base_trees: Vec<Arc<pb::Tree>>,
+    /// Its delta base: the first of `base_trees`.
+    base: Option<Bytes>,
+    base_trees: BaseTrees,
     room: Room,
     /// Whether it is the Git tree of a conflicted commit.
     conflict: bool,
@@ -370,16 +410,17 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
             limited: false,
             emitted: HashMap::new(),
             needs: HashMap::new(),
-            known_roots: Vec::new(),
-            new_roots: Vec::new(),
+            known_roots: Roots::default(),
+            known_trees: None,
+            new_roots: Roots::default(),
             moves: None,
             items: Vec::new(),
         }
     }
 
     /// Refuses commits that add a folder deeper than [`MAX_TREE_DEPTH`] or a
-    /// path longer than [`MAX_PATH_BYTES`].
-    pub fn with_tree_limits(mut self) -> Self {
+    /// path longer than [`MAX_PATH_BYTES`], or that [`check_commit`] refuses.
+    pub fn with_push_limits(mut self) -> Self {
         self.limited = true;
         self
     }
@@ -408,6 +449,9 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
             return Ok(());
         }
         let commit = self.source.commit(commit_id).await?;
+        if self.limited {
+            check_commit(&commit)?;
+        }
         if !is_valid_term_count(commit.root_tree.len()) {
             return Err(WalkError::Malformed {
                 kind: ObjectKind::Commit,
@@ -415,31 +459,30 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
                 message: format!("root tree has {} terms", commit.root_tree.len()),
             });
         }
-        let mut base_roots: Vec<Bytes> = Vec::new();
+        self.known_roots.clear();
+        self.known_trees = None;
         for parent_id in &commit.parents {
             if *parent_id == self.root_commit_id {
                 continue;
             }
             let parent = self.source.commit(parent_id).await?;
-            push_unique(&mut base_roots, &parent.root_tree);
+            self.known_roots.extend(&parent.root_tree);
         }
         for hint in hints {
             if *hint == self.root_commit_id || hint == commit_id {
                 continue;
             }
             let hinted = self.source.commit(hint).await?;
-            push_unique(&mut base_roots, &hinted.root_tree);
+            self.known_roots.extend(&hinted.root_tree);
         }
-        self.known_roots.clone_from(&base_roots);
         self.new_roots.clear();
-        push_unique(
-            &mut self.new_roots,
-            commit.root_tree.iter().chain(&commit.extra_trees),
-        );
+        self.new_roots.extend(&commit.root_tree);
+        let terms = self.new_roots.ids.len();
+        self.new_roots.extend(&commit.extra_trees);
         self.moves = None;
-        for term in self.new_roots.clone() {
-            let conflict = !commit.root_tree.contains(&term);
-            self.walk_root(term, conflict).await?;
+        for index in 0..self.new_roots.ids.len() {
+            let root = self.new_roots.ids[index].clone();
+            self.walk_root(root, index >= terms).await?;
         }
         let base = commit
             .parents
@@ -464,7 +507,7 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
         kind: ObjectKind,
         id: &Bytes,
     ) -> Result<Option<Room>, WalkError> {
-        if self.known_roots.is_empty() {
+        if self.known_roots.ids.is_empty() {
             return Ok(None);
         }
         let moves = match self.moves.take() {
@@ -483,25 +526,33 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
     /// tree at their path. Trees already planned are diffed too, because the
     /// main walk may have planned them earlier in this commit. Removed trees
     /// are collected unexpanded.
-    async fn find_move_sources(&self) -> Result<MoveSources, WalkError> {
+    async fn find_move_sources(&mut self) -> Result<MoveSources, WalkError> {
         let mut moves = MoveSources {
             objects: HashMap::new(),
             unexpanded: Vec::new(),
             reads_left: MOVE_SOURCE_TREE_READS,
         };
+        let known_trees = self.known_trees().await?;
         let mut visited: HashSet<Bytes> = HashSet::new();
-        let mut stack: Vec<(Bytes, Vec<Bytes>, Room)> = self
+        // `None` for a root, whose bases are the known roots.
+        let mut stack: Vec<(Bytes, Option<Vec<Bytes>>, Room)> = self
             .new_roots
+            .ids
             .iter()
-            .map(|root| (root.clone(), self.known_roots.clone(), Room::ROOT))
+            .map(|root| (root.clone(), None, Room::ROOT))
             .collect();
         while let Some((id, bases, room)) = stack.pop() {
-            if self.base_has_tree(&id, &bases) || !visited.insert(id.clone()) {
+            if self.base_has_tree(&id, bases.as_deref().unwrap_or_default())
+                || !visited.insert(id.clone())
+            {
                 continue;
             }
             let tree = self.source.tree(&id).await?;
-            let base_trees = self.base_trees(&bases).await?;
-            for base_tree in &base_trees {
+            let base_trees = match bases {
+                Some(bases) => self.base_trees(&bases).await?,
+                None => known_trees.clone(),
+            };
+            for base_tree in base_trees.iter() {
                 for base_entry in &base_tree.entries {
                     let Some(base_value) = &base_entry.value else {
                         continue;
@@ -525,7 +576,7 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
                 if let Some(Value::TreeId(tree_id)) = &entry.value {
                     stack.push((
                         tree_id.clone(),
-                        subtrees_named(&base_trees, &entry.name),
+                        Some(subtrees_named(&base_trees, &entry.name)),
                         room.below(&entry.name),
                     ));
                 }
@@ -534,22 +585,30 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
         Ok(moves)
     }
 
+    /// The trees of the known roots.
+    async fn known_trees(&mut self) -> Result<BaseTrees, WalkError> {
+        if let Some(trees) = &self.known_trees {
+            return Ok(trees.clone());
+        }
+        let trees = self.base_trees(&self.known_roots.ids).await?;
+        Ok(self.known_trees.insert(trees).clone())
+    }
+
     /// Reads the trees `bases`, except the empty one.
-    async fn base_trees(&self, bases: &[Bytes]) -> Result<Vec<Arc<pb::Tree>>, WalkError> {
+    async fn base_trees(&self, bases: &[Bytes]) -> Result<BaseTrees, WalkError> {
         let mut trees = Vec::with_capacity(bases.len());
         for base in bases {
             if *base != self.empty_tree_id {
                 trees.push(self.source.tree(base).await?);
             }
         }
-        Ok(trees)
+        Ok(trees.into())
     }
 
     /// Plans the new objects of the root tree or extra tree `id` of the
     /// current commit. `conflict`: it is the Git tree of a conflicted commit.
     async fn walk_root(&mut self, id: Bytes, conflict: bool) -> Result<(), WalkError> {
-        let bases = self.known_roots.clone();
-        if self.base_has_tree(&id, &bases) {
+        if self.base_has_tree(&id, &[]) {
             return Ok(());
         }
         if let Some(fits) = self.emitted.get(&(ObjectKind::Tree, id.clone())) {
@@ -563,16 +622,19 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
             }
             return Ok(());
         }
-        let root = Child {
-            id,
-            bases,
-            room: Room::ROOT,
-        };
         let mut above: Vec<Frame> = Vec::new();
-        let mut frame = self.open(root, conflict).await?;
+        let mut frame = Frame {
+            tree: self.source.tree(&id).await?,
+            base: self.first_base(&self.known_roots.ids),
+            base_trees: self.known_trees().await?,
+            id,
+            room: Room::ROOT,
+            conflict,
+            next: 0,
+        };
         loop {
             if let Some(child) = self.walk_entries(&above, &mut frame).await? {
-                let child = self.open(child, false).await?;
+                let child = self.open(child).await?;
                 above.push(std::mem::replace(&mut frame, child));
                 continue;
             }
@@ -580,9 +642,7 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
                 true => Room::UNKNOWN,
                 false => frame.room,
             };
-            let Frame { id, bases, .. } = frame;
-            let base = bases.into_iter().find(|base| *base != self.empty_tree_id);
-            self.emit(ObjectKind::Tree, id, room, base);
+            self.emit(ObjectKind::Tree, frame.id, room, frame.base);
             match above.pop() {
                 Some(parent) => frame = parent,
                 None => return Ok(()),
@@ -590,16 +650,24 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
         }
     }
 
-    async fn open(&self, child: Child, conflict: bool) -> Result<Frame, WalkError> {
+    async fn open(&self, child: Child) -> Result<Frame, WalkError> {
         Ok(Frame {
             tree: self.source.tree(&child.id).await?,
+            base: self.first_base(&child.bases),
             base_trees: self.base_trees(&child.bases).await?,
             id: child.id,
-            bases: child.bases,
             room: child.room,
-            conflict,
+            conflict: false,
             next: 0,
         })
+    }
+
+    /// The delta base of a tree with the base trees `bases`.
+    fn first_base(&self, bases: &[Bytes]) -> Option<Bytes> {
+        bases
+            .iter()
+            .find(|base| **base != self.empty_tree_id)
+            .cloned()
     }
 
     /// Plans the files and symlinks of `frame`, whose parents are `above`, up
@@ -668,7 +736,7 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
                     }
                     let mut base = None;
                     let mut unchanged = false;
-                    for base_tree in &frame.base_trees {
+                    for base_tree in frame.base_trees.iter() {
                         if let Some(Value::File(base_file)) = find_value(base_tree, name) {
                             if base_file.id == file.id {
                                 unchanged = true;
@@ -691,7 +759,7 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
                     }
                     let mut added = true;
                     let mut unchanged = false;
-                    for base_tree in &frame.base_trees {
+                    for base_tree in frame.base_trees.iter() {
                         if let Some(Value::SymlinkId(base)) = find_value(base_tree, name) {
                             added = false;
                             unchanged |= base == id;
@@ -864,12 +932,29 @@ fn join_path(dir: &str, name: &str) -> String {
     }
 }
 
-/// Appends the `terms` that `roots` does not contain yet.
-fn push_unique<'t>(roots: &mut Vec<Bytes>, terms: impl IntoIterator<Item = &'t Bytes>) {
-    for term in terms {
-        if !roots.contains(term) {
-            roots.push(term.clone());
+/// Distinct root trees, in the order they were added.
+#[derive(Default)]
+struct Roots {
+    ids: Vec<Bytes>,
+    known: HashSet<Bytes>,
+}
+
+impl Roots {
+    fn extend(&mut self, terms: &[Bytes]) {
+        for term in terms {
+            if self.known.insert(term.clone()) {
+                self.ids.push(term.clone());
+            }
         }
+    }
+
+    fn contains(&self, id: &Bytes) -> bool {
+        self.known.contains(id)
+    }
+
+    fn clear(&mut self) {
+        self.ids.clear();
+        self.known.clear();
     }
 }
 
@@ -1398,7 +1483,7 @@ mod tests {
 
     /// Plans `commit` alone with the limits of a push; the message of the error, if any.
     async fn check(store: &MemStore, commit: &Bytes) -> Result<usize, String> {
-        let mut planner = new_planner(store).with_tree_limits();
+        let mut planner = new_planner(store).with_push_limits();
         match planner.add_commit(commit).await {
             Ok(()) => Ok(planner.items().len()),
             Err(err) => Err(err.to_string()),
@@ -1545,7 +1630,7 @@ mod tests {
         // Its Git tree is no conflict for the next commit, also in the same push.
         let tree = store.commit(&commit).await.unwrap().extra_trees[0].clone();
         let next = store.put_commit(Some(&commit), &tree);
-        let mut planner = new_planner(&store).with_tree_limits();
+        let mut planner = new_planner(&store).with_push_limits();
         planner.add_commit(&commit).await.unwrap();
         let error = planner.add_commit(&next).await.unwrap_err().to_string();
         assert!(error.starts_with("the folder .jjconflict-base-0/d/d/"), "{error}");

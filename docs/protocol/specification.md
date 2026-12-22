@@ -705,16 +705,17 @@ encode(payload, base):
 | Decoded object `size` | 512 MiB | 1 GiB |
 | Delta window | 2^27 | 2^27 |
 | Fetch response header | n/a | 256 MiB |
-
 | Folders nested in each other | 512, for what a push adds | 512, for what a push adds |
 | Path of a file, folder, symlink or submodule | 4,096 bytes, for what a push adds | the same |
+| Parents of a commit | 1,000, for what a push adds | the same |
+| Sides of a conflicted commit | 1,000, for what a push adds | the same |
 
 A frame whose `size` exceeds the object limit is rejected before any
 allocation. The server reports it as `400 bad_pack`.
 
-The limits of folders and paths are not limits of the format: a client MUST
-accept deeper trees and longer paths in a fetch. §6.1.5 has the rule and the
-reasons.
+The last four are not limits of the format: a client MUST accept deeper trees,
+longer paths, and commits with more parents or sides in a fetch. §6.1.5 and
+§6.1.6 have the rules and the reasons.
 
 ### 3.10 Abort record
 
@@ -980,6 +981,8 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 400 | `missing_object` | The push is not closed (§5.11.6). |
 | 400 | `tree_too_deep` | A pushed commit adds a folder nested more than 512 folders deep (§5.11.6, §6.1.5). |
 | 400 | `path_too_long` | A pushed commit adds a path longer than 4,096 bytes (§5.11.6, §6.1.5). |
+| 400 | `too_many_parents` | A pushed commit has more than 1,000 parents (§5.11.2, §6.1.6). |
+| 400 | `too_many_sides` | A pushed commit is a conflict of more than 1,000 sides (§5.11.2, §6.1.6). |
 | 400 | `bad_kind` | Unknown kind in the object URL. |
 | 400 | `bad_clone_id` | The clone hash is not 64 lower-case hex characters. |
 | 401 | `unauthorized` | The request needs credentials and carries none (also a read of a project that is missing or not public), or it carries credentials of another scheme, a wrong, expired or revoked token, or an `Authorization` header that isn't visible ASCII (§7.2). |
@@ -1427,6 +1430,10 @@ In a `RefUpdate`, unset `expected` means "the ref must not exist", unset
    a. Reload the latest operation (another process may have written one).
    b. overlay = unpublished packs among `packs` + the inline pack
                                                     → 400 bad_pack_id / unknown_pack
+   b'. Check the parents and sides of the overlay's commits that the server
+       doesn't have (§6.1.6), which no later step may follow before
+                                                    → 400 too_many_parents /
+                                                      too_many_sides
    c. Evaluate every update (§5.11.3).
    d. Check prefix conflicts (§5.11.4).
    e. If any result is STALE or INVALID: reject (§5.11.5).
@@ -1443,6 +1450,13 @@ In a `RefUpdate`, unset `expected` means "the ref must not exist", unset
    i. Publish the overlay packs and return accepted.
 4. → 409 concurrent_push
 ```
+
+The messages of (b') are
+`commit {hex}: {n} parents are more than the 1000 allowed` and
+`commit {hex}: a conflict of {n} sides has more than the 1000 allowed`. No push
+can publish the packs of the overlay then, so the server drops them at once, as
+in §5.11.6. Whatever else reads uploaded packs before they are published, for
+example to open a proposal from them, makes the same check first.
 
 #### 5.11.3 Evaluating one update
 
@@ -1942,6 +1956,26 @@ jj has no limit of its own. 4,096 bytes is Linux's `PATH_MAX`, more than macOS
 opens. Real projects stay far below both.
 Without the path limit, a few hundred folders with very long names make a pack
 of some kilobytes whose paths fill gigabytes of memory.
+
+#### 6.1.6 Parent and conflict limits
+
+A planner whose output becomes a push refuses a commit with
+
+* more than 1,000 parents, where one that is named twice counts twice; or
+* more than 1,000 conflict sides, which is a root tree of more than 1,999 terms
+  (§2.6).
+
+It checks this before it reads the parents or trees of the commit, and a server
+before any of its steps does (§5.11.2). A commit that the server has already is
+not checked, so a project that holds one from before can still be read and
+pushed to. A planner that builds a fetch response has no such limits.
+
+The work to merge parents or to simplify a conflict grows with the square of
+their number, and nothing can interrupt it. With 1,000 parents, the diff of a
+merge takes the server about 0.1 s, and with 10,000 it takes 8 s. The largest
+merge in the history of Linux has 66 parents. A merge of 1,000 commits that all
+change the same line is a conflict of 1,000 sides, so the second limit has the
+same number.
 
 ### 6.2 Fetch negotiation
 
@@ -2473,6 +2507,8 @@ uploaded-at = 1767225600      # Unix seconds
 | Client object size limit | 1 GiB |
 | Nested folders that a push may add | ≤ 512 |
 | Path that a push may add | ≤ 4096 bytes |
+| Parents of a commit that a push may add | ≤ 1000 |
+| Conflict sides of a commit that a push may add | ≤ 1000 |
 | Push attempts on lost race | 5 |
 | Move-source tree reads per commit | 4096 |
 | Hint commits | 10,000 |

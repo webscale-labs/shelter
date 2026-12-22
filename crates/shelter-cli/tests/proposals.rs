@@ -1472,6 +1472,49 @@ fn folders_nested_too_deep_are_not_sent() {
     assert_eq!(server.writes(), before);
 }
 
+/// A merge of more parents than the server takes is refused before anything
+/// is sent, with `shl push` and with `shl pr`.
+#[test]
+fn merges_of_too_many_parents_are_not_sent() {
+    let server = MockServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let repo = published_repo(&shl, &tmp, &server.project_url());
+    let base = shl.show(&repo, "main", "commit_id");
+    let tree = git_ok(&repo, &["rev-parse", &format!("{base}^{{tree}}")]);
+    let object = |kind: &str, body: String| {
+        std::fs::write(tmp.path().join("object"), body).unwrap();
+        let args = ["hash-object", "-w", "-t", kind, "../object"];
+        git_ok(&repo, &args).trim().to_owned()
+    };
+    let commit = |parents: &[String], message: &str| {
+        let mut body = format!("tree {}\n", tree.trim());
+        for parent in parents {
+            body.push_str(&format!("parent {parent}\n"));
+        }
+        let who = "Alice <alice@example.com> 1700000000 +0000";
+        body.push_str(&format!("author {who}\ncommitter {who}\n\n{message}\n"));
+        object("commit", body)
+    };
+    let mut sides = vec![base.clone()];
+    sides.extend((0..1000).map(|n| commit(std::slice::from_ref(&base), &format!("side {n}"))));
+    for (name, parents) in [("limit", 1000), ("wide", 1001)] {
+        let merge = commit(&sides[..parents], name);
+        git_ok(&repo, &["update-ref", &format!("refs/heads/{name}"), &merge]);
+    }
+
+    shl.ok(&repo, &["push", "-b", "limit"]);
+    let before = server.writes();
+    let wide = shl.show(&repo, "wide", "commit_id");
+    for args in [&["push", "-b", "wide"][..], &["pr", "-r", "wide"]] {
+        let stderr = shl.fails(&repo, args);
+        let refusal = format!("Won't push commit {}", &wide[..12]);
+        assert!(stderr.contains(&refusal), "{stderr}");
+        assert!(stderr.contains("1001 parents are more than the 1000 allowed"), "{stderr}");
+        assert_eq!(server.writes(), before);
+    }
+}
+
 /// A create whose answer is lost, or whose local steps fail, leaves a
 /// proposal on the server; `shl pr` tracks it instead of opening another.
 #[test]

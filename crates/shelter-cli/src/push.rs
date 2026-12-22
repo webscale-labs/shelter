@@ -1707,7 +1707,7 @@ async fn plan_push(
         convert::id_bytes(store.root_commit_id()),
         convert::id_bytes(store.empty_tree_id()),
     )
-    .with_tree_limits();
+    .with_push_limits();
     for (id, change_id) in &missing {
         let hints = predecessors
             .get(change_id)

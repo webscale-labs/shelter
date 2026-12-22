@@ -162,16 +162,23 @@ git -c gpg.ssh.allowedSignersFile=shelter-signers verify-commit <commit>
 
 ## Limits of a push
 
-A push is refused, with `400` and a message that names the commit and the
-folder or path, if it adds
+A push is refused, with `400` and a message that names the commit and what is
+wrong with it, if it adds more than
 
 | What | Limit | Error code |
 | --- | --- | --- |
 | Folders nested in each other | 512 | `tree_too_deep` |
 | A path, in bytes | 4,096 | `path_too_long` |
+| Parents of one commit | 1,000 | `too_many_parents` |
+| Sides of the conflicts in one commit | 1,000 | `too_many_sides` |
 
-Both are fixed, and far beyond what real projects have
-([the reasons](protocol/specification.md#615-folder-and-path-limits)). They
+All are fixed, and far beyond what real projects have. Deeper trees and longer
+paths don't work in every client
+([details](protocol/specification.md#615-folder-and-path-limits)). The work to
+merge many parents or to show a conflict of many sides grows with the square of
+their number, so one commit with some thousand would keep the server busy for
+many seconds
+([details](protocol/specification.md#616-parent-and-conflict-limits)). The limits
 hold for every way into a project: `shl push` (which already stops before it
 sends anything), uploads, proposals, merges, and edits on the web. Git over HTTP
 is read-only. A refused push changes nothing, and the server drops its packs.
@@ -180,6 +187,9 @@ A project that has a deeper tree from an older version of the server keeps
 working. It can be cloned, pruned, and pushed to, as long as a push doesn't
 move the tree further down. Pages that would have to read the tree past the limit
 show an error. To get rid of it, delete the folder in a commit.
+
+A commit with more parents or sides from an older version keeps working too, as
+slowly as before, and pushes on top of it are accepted.
 
 ## Wiki search
 

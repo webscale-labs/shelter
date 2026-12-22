@@ -6,6 +6,11 @@
 //!
 //! 1. An inline `pack`, if any, is ingested exactly like `POST .../packs`
 //!    and joins the named `packs`.
+//!    A pushed commit with more than [`MAX_PARENTS`] parents or
+//!    [`MAX_CONFLICT_SIDES`] conflict sides that the server doesn't already
+//!    have ends the push here (`400 too_many_parents` and
+//!    `400 too_many_sides`, [`check_commits`]), before anything follows its
+//!    parents or trees.
 //! 2. Every ref update is evaluated against the current view of its kind
 //!    (bookmarks, tags, proposals), in this order: valid name, not updated
 //!    twice; a bookmark created with a name reserved for proposal refs
@@ -29,8 +34,8 @@
 //!    closure of every commit it knows, which `has` and fetch negotiation
 //!    rely on. The same walk refuses folders that nest too deep and paths
 //!    that are too long (`400 tree_too_deep` and `400 path_too_long`), so
-//!    nothing else sees them. No push can publish the packs with them, so
-//!    they are released at once.
+//!    nothing else sees them. No push can publish the packs with them, or
+//!    with a commit that step 1 refuses, so they are released at once.
 //! 4. The operation's `added_pins` are the commits of the old target of
 //!    every changed proposal ref, of every changed bookmark in
 //!    [`PushContext::source_bookmarks`] or [`PushContext::target_bookmarks`],
@@ -66,6 +71,8 @@
 //!    name, because the indexer may see the operation only after another
 //!    bookmark became trunk.
 //!
+//! [`MAX_CONFLICT_SIDES`]: shelter_proto::walk::MAX_CONFLICT_SIDES
+//! [`MAX_PARENTS`]: shelter_proto::walk::MAX_PARENTS
 //! [`Storage::publish_op_under`]: crate::server::storage::Storage::publish_op_under
 
 use std::collections::BTreeMap;
@@ -86,6 +93,7 @@ use shelter_proto::pb::ref_update_result::Outcome;
 use shelter_proto::refs::is_proposal_ref_name;
 use shelter_proto::refs::is_reserved_bookmark_name;
 use shelter_proto::refs::validate_ref_target;
+use shelter_proto::walk;
 use shelter_proto::walk::Planner;
 use shelter_proto::walk::WalkError;
 
@@ -260,6 +268,7 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
         if let Some((meta, index)) = &inline {
             project.add_loaded_to_overlay(&mut overlay, meta.clone(), index.clone())?;
         }
+        check_commits(project, &overlay).await?;
         for id in &request.pins {
             if !knows_commit(project, &overlay, id) {
                 return Err(ApiError::bad_request(
@@ -376,8 +385,7 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
                 err.code,
                 error_code::TREE_TOO_DEEP | error_code::PATH_TOO_LONG
             ) {
-                let packs = overlay.packs.iter().map(|(meta, _)| meta.id.as_str());
-                project.storage.release_uploads(project.id, packs).await?;
+                release(project, &overlay).await?;
             }
             return Err(err);
         }
@@ -892,6 +900,36 @@ fn check_update(
     (Outcome::Updated, String::new())
 }
 
+/// Releases the packs of `overlay`, which no push can publish.
+async fn release(project: &Project, overlay: &Overlay) -> ApiResult<()> {
+    let packs = overlay.packs.iter().map(|(meta, _)| meta.id.as_str());
+    project.storage.release_uploads(project.id, packs).await
+}
+
+/// The refusal of the pushed commit `id` for `err`, which says what is wrong with it.
+fn refused_commit(id: &Bytes, err: WalkError) -> ApiError {
+    ApiError {
+        message: format!("commit {}: {err}", hex::encode(id)),
+        ..err.into()
+    }
+}
+
+/// Refuses a commit of `overlay` with too many parents or conflict sides
+/// ([`walk::check_commit`]), unless the server has it, and releases the packs. To be called before
+/// any work that follows the parents or trees of the pushed commits.
+pub async fn check_commits(project: &Project, overlay: &Overlay) -> ApiResult<()> {
+    let refused = overlay.commits.iter().find_map(|(id, commit)| {
+        let err = walk::check_commit(commit).err()?;
+        let new = !project.with_graph(|graph| graph.contains(id));
+        new.then(|| refused_commit(id, err))
+    });
+    let Some(err) = refused else {
+        return Ok(());
+    };
+    release(project, overlay).await?;
+    Err(err)
+}
+
 /// Verifies that every new commit in the overlay is closed: its parents are
 /// present and so is every object reachable from its trees. Refuses one that adds
 /// a folder nested deeper than [`MAX_TREE_DEPTH`](shelter_proto::walk::MAX_TREE_DEPTH)
@@ -908,17 +946,17 @@ async fn verify_closure(project: &Project, overlay: &Overlay) -> ApiResult<()> {
         overlay: Some(overlay),
     };
     let mut planner =
-        Planner::new(&source, project.root_commit_id(), project.empty_tree_id()).with_tree_limits();
+        Planner::new(&source, project.root_commit_id(), project.empty_tree_id()).with_push_limits();
     for id in &order {
         planner.add_commit(id).await.map_err(|err| {
-            let commit = hex::encode(id);
             let message = match &err {
-                WalkError::NotFound { .. } => {
-                    format!("push is incomplete: {err} (needed by commit {commit})")
-                }
+                WalkError::NotFound { .. } => format!(
+                    "push is incomplete: {err} (needed by commit {})",
+                    hex::encode(id)
+                ),
                 WalkError::Missing { .. } => format!("push is incomplete: {err}"),
                 WalkError::TooDeep { .. } | WalkError::PathTooLong { .. } => {
-                    format!("commit {commit}: {err}")
+                    return refused_commit(id, err);
                 }
                 _ => return err.into(),
             };

@@ -204,7 +204,12 @@ const TREAT_CODES: &[(&str, ErrorCode)] = &[
     ("thread_not_found", ErrorCode::new("thread-not-found")),
     ("timeout", ErrorCode::new("timeout")),
     ("too_many_keys", ErrorCode::new("too-many-keys")),
+    (
+        error_code::TOO_MANY_PARENTS,
+        ErrorCode::new("too-many-parents"),
+    ),
     ("too_many_revisions", ErrorCode::new("too-many-revisions")),
+    (error_code::TOO_MANY_SIDES, ErrorCode::new("too-many-sides")),
     (error_code::TREE_TOO_DEEP, ErrorCode::new("tree-too-deep")),
     ("unauthorized", ErrorCode::new("unauthorized")),
     ("unknown_commit", ErrorCode::new("unknown-commit")),
@@ -290,6 +295,12 @@ impl From<WalkError> for ApiError {
             }
             WalkError::PathTooLong { .. } => {
                 Self::bad_request(error_code::PATH_TOO_LONG, err.to_string())
+            }
+            WalkError::TooManyParents { .. } => {
+                Self::bad_request(error_code::TOO_MANY_PARENTS, err.to_string())
+            }
+            WalkError::TooManySides { .. } => {
+                Self::bad_request(error_code::TOO_MANY_SIDES, err.to_string())
             }
             WalkError::Malformed { .. } => Self::bad_request("bad_object", err.to_string()),
             WalkError::Other(_) => Self::internal(err),

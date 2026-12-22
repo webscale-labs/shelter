@@ -64,6 +64,10 @@ pub mod error_code {
     pub const PROJECT_ID_MISMATCH: &str = "project_id_mismatch";
     pub const PROJECT_NOT_FOUND: &str = "project_not_found";
     pub const TOO_LARGE: &str = "too_large";
+    /// A push adds a commit with more parents than `walk::MAX_PARENTS`.
+    pub const TOO_MANY_PARENTS: &str = "too_many_parents";
+    /// A push adds a conflicted commit with more sides than `walk::MAX_CONFLICT_SIDES`.
+    pub const TOO_MANY_SIDES: &str = "too_many_sides";
     /// A push adds a folder nested deeper than `walk::MAX_TREE_DEPTH`.
     pub const TREE_TOO_DEEP: &str = "tree_too_deep";
     /// A push lands conflicted commits on a protected bookmark (the default one, or one that a

@@ -415,6 +415,7 @@ anything.
 | A commit has conflicts | Warning. Refused without `--allow-conflicts` when the bookmark is the project's default bookmark | Refused unless `--allow-conflicts` |
 | A commit's jj metadata isn't reproducible from its Git object | Refused | Pushed, metadata lost |
 | A commit adds a folder nested more than 512 folders deep, or a path longer than 4,096 bytes | Refused before anything is sent; the message names the commit and the folder or path | Pushed |
+| A commit has more than 1,000 parents, or a conflict of more than 1,000 sides | Refused before anything is sent; the message names the commit | Pushed |
 | `git.sign-on-push` is set | Your unsigned commits are signed before planning (not on `--dry-run`) | Same |
 | `-c`/`--named` and the push fails or is a dry run | No bookmark is created | Bookmarks may be kept |
 | A bookmark name is reserved for proposal refs (`pr-N` or `pr-N/...`) | Refused with `-b`, `-c` and `--named`; skipped with a warning otherwise (`pr-N@<remote>` refs are skipped silently) | n/a |

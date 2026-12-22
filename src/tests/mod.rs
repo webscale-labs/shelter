@@ -15,6 +15,7 @@ mod git_http;
 mod markdown;
 mod nix_cache;
 mod objects;
+mod parent_limits;
 mod projects;
 mod proposals;
 mod proposals_links;

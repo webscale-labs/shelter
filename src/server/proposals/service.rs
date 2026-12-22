@@ -608,6 +608,7 @@ async fn overlay_stack(
     head: &Bytes,
 ) -> ApiResult<Stack> {
     let overlay = project.load_overlay(packs).await?;
+    push::check_commits(project, &overlay).await?;
     project.with_graph(|graph| {
         let base_node = graph.lookup(base).ok_or_else(|| {
             ApiError::internal(format!(
