@@ -54,6 +54,14 @@ pub struct NewProjectForm {
     pub readme: bool,
 }
 
+/// The issue of a project name that [`is_valid_project_segment`] refuses.
+pub(crate) fn bad_project_name() -> treat::schema::Issue {
+    issue(
+        "bad_name",
+        "Use up to 100 letters, digits, '.', '_' or '-', not starting with '.' or ending in '.git'",
+    )
+}
+
 #[treat::rpc(browser)]
 pub async fn create_project(
     state: &AppState,
@@ -75,14 +83,7 @@ pub async fn create_project(
         );
     }
     if !is_valid_project_segment(name) {
-        issues.push(
-            issue(
-                "bad_name",
-                "Use up to 100 letters, digits, '.', '_' or '-', not starting with '.' or ending \
-                 in '.git'",
-            )
-            .at(treat::field!(NewProjectForm.name)),
-        );
+        issues.push(bad_project_name().at(treat::field!(NewProjectForm.name)));
     }
     if !form.trunk && (form.flake || form.readme) {
         issues.push(

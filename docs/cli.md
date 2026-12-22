@@ -182,6 +182,8 @@ shl project delete old --yes                # `old` is a remote name
   refuses with `project_id_mismatch` if another project has taken the path
   since. Given a project reference instead, they first read the project's ID
   from the server, and send no ID if the path reads as absent.
+* Only the project's owner or a server admin can move it. A rename under the
+  same owner is also in the project's settings on the web.
 * A move keeps the project's ID, refs and operation log. Afterwards, every
   Shelter remote of the current workspace that recorded the project at its
   old path and ID points to the new path, keeping its remote-tracking

@@ -972,7 +972,7 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 400 | `bad_kind` | Unknown kind in the object URL. |
 | 400 | `bad_clone_id` | The clone hash is not 64 lower-case hex characters. |
 | 401 | `unauthorized` | The request carries no credentials, credentials of another scheme, a wrong, expired or revoked token, or an `Authorization` header that isn't visible ASCII (§7.2). |
-| 403 | `forbidden` | The token is valid but its user is refused (banned), or the caller may not make the request: a create under another owner, a `PATCH` or `DELETE` by a non-maintainer, a `PATCH` that changes the default bookmark by a caller who isn't a project admin, or a move under another owner (§7.2, §5.13.1). |
+| 403 | `forbidden` | The token is valid but its user is refused (banned), or the caller may not make the request: a create under another owner, a `PATCH` or `DELETE` by a non-maintainer, a `PATCH` that changes the default bookmark by a caller who isn't a project admin, a move by a caller who is neither the owner nor a server administrator, or a move under another owner (§7.2, §5.13.1). |
 | 403 | `trunk_push_forbidden` | A push creates, moves or deletes the default bookmark without the right to (§5.11.6b). |
 | 404 | `not_found` | Unknown route or endpoint. |
 | 404 | `project_not_found` | The project doesn't exist, was moved away or deleted (§5.13, §5.14), or is still being moved to this path. |
@@ -1611,7 +1611,8 @@ Request: `UpdateProjectRequest`. Response: `200` with the updated
 | The project exists | `404 project_not_found` |
 | The caller maintains the project (a server administrator, its owner, or an accepted `admin` or `maintainer` collaborator) | `403 forbidden` |
 | `default_bookmark`, if set (`""` → `main`) and not the current default bookmark, is changed by a project admin (a server administrator, its owner, or an accepted `admin` collaborator; §5.11.6b), message `only project admins can change the default bookmark of {path}` | `403 forbidden` |
-| `path`, if set, has the first segment of `{path}` or the caller's username, or the caller is a server administrator | `403 forbidden` |
+| If `path` is set and not `{path}`, the caller is the project's owner or a server administrator, message `only the owner of {path} or a server admin can rename or move it` | `403 forbidden` |
+| `path`, if set and not `{path}`, has the first segment of `{path}` or the caller's username, or the caller is a server administrator | `403 forbidden` |
 | `project_id` is empty or 16 bytes | `400 bad_project_id` |
 | `project_id` is empty or the project's ID | `409 project_id_mismatch` |
 | `path`, if set, is valid (§2.9) | `400 bad_project_path` |
@@ -1965,7 +1966,8 @@ wins.
 * Authorization: reads (`GET`, fetch, `has`, uploads, Git) need any
   authenticated user. A create needs the owner segment of the path to be the
   caller's username, or a server administrator (§5.4). `PATCH` and `DELETE`
-  need a project maintainer (§5.13.1, §5.14). Bookmark and tag pushes are
+  need a project maintainer, and a `PATCH` that moves the project its owner or
+  a server administrator (§5.13.1, §5.14). Bookmark and tag pushes are
   open to every authenticated user, except the default bookmark (§5.11.6b);
   proposal ref updates need the proposal's author or a maintainer (§5.11.3,
   step 2e).

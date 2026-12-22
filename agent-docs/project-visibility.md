@@ -23,7 +23,7 @@ Status: the column, the read check, and the filtered lists are implemented (`src
 
 A caller who can't read a project gets the same answer as for a project that doesn't exist: `404 project_not_found`. From V2 on, a caller without credentials gets `401` from Git, the protocol, and REST, and the sign-in page on the web, for private and missing projects alike.
 
-Creating a project at a taken path, or moving one there, still fails with `project_exists`, because paths are unique. That confirms a guessed path of a private project to the few who may write there: a user whose name is the owner segment, also when the project has no owner or another one, and the maintainers of another project under the same owner segment, who may rename that one.
+Creating a project at a taken path, or moving one there, still fails with `project_exists`, because paths are unique. That confirms a guessed path of a private project to the few who may write there: a user whose name is the owner segment, also when the project has no owner or another one, and the owner of another project under that segment. Only a project's owner or a server admin may rename or move it (`projects::can_move`), so its collaborators can't guess paths that way.
 
 ### Entry points
 

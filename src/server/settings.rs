@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
+use shelter_proto::http::{error_code, is_valid_project_segment};
 use shelter_proto::pb;
 use treat::FailureStatus;
 use treat::IntoError as _;
@@ -16,6 +17,7 @@ use crate::server::auth::SignedIn;
 use crate::server::entities::{label, project, user};
 use crate::server::enums::ProjectRole;
 use crate::server::error::ApiError;
+use crate::server::new_project::bad_project_name;
 use crate::server::projects::{self, MergeRules, can_maintain};
 use crate::server::settings_deletion::{cancel_deletion, deletion_due, schedule_deletion};
 use crate::server::settings_issue_types::{self, IssueFieldInput, SettingsIssueType};
@@ -51,6 +53,9 @@ pub struct IssueTypeSettings {
 #[treat::schema]
 pub struct DangerSettings {
     pub project_id: String,
+    /// The viewer may rename the project ([`projects::can_move`]). A subproject has no name of
+    /// its own to change.
+    pub can_rename: bool,
     pub delete_at: Option<DateTime<Utc>>,
 }
 
@@ -331,12 +336,81 @@ pub async fn danger_settings(
     let Some(project) = authorized_project(state, viewer.user(), &path).await? else {
         return Ok(None);
     };
+    let can_rename = project.parent_id.is_none()
+        && projects::can_move(&state.db, &project.id, viewer.user()).await?;
     Ok(Some(DangerSettings {
+        can_rename,
         delete_at: deletion_due(state, &project)
             .await
             .map_err(ApiError::into_error)?,
         project_id: project.id.into_string(),
     }))
+}
+
+#[treat::schema]
+pub struct RenameProjectForm {
+    pub path: String,
+    pub project_id: String,
+    /// The new last segment of the path. A move to another owner needs the CLI.
+    #[check(non_empty)]
+    pub name: String,
+}
+
+/// Renames a project under its owner, with its subprojects, and goes to its settings there.
+#[treat::rpc(browser)]
+pub async fn rename_project(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    form: ValidatedForm<RenameProjectForm>,
+) -> ActionResult<()> {
+    let form = form.into_inner();
+    let viewer = viewer.user();
+    let project = writable_project(state, viewer, &form.path, &form.project_id).await?;
+    if !projects::can_move(&state.db, &project.id, viewer)
+        .await
+        .map_err(ApiError::from)?
+    {
+        return Err(ApiError::forbidden(
+            "Only the project's owner or a server admin can rename it",
+        )
+        .into());
+    }
+    let at = treat::field!(RenameProjectForm.name);
+    let name = form.name.trim();
+    if !is_valid_project_segment(name) {
+        return Err(bad_project_name().at(at).into());
+    }
+    let from = projects::storage_path(&project)?;
+    let to = format!("{}/{name}", from.owner());
+    let request = pb::UpdateProjectRequest {
+        path: Some(to.clone()),
+        ..Default::default()
+    };
+    let renamed = state
+        .registry
+        .update(
+            &from,
+            Ok(Some(projects::storage_id(&project))),
+            request,
+            async |updated: &[(pb::ProjectInfo, i64)]| projects::edit(state, updated).await,
+        )
+        .await;
+    match renamed {
+        Ok(_) => {}
+        Err(err) if err.code == error_code::PROJECT_EXISTS => {
+            return Err(field_issue(err.code, format!("{to} already exists"))
+                .at(at)
+                .into());
+        }
+        Err(err) => return Err(err.into()),
+    }
+    tracing::info!(project = %from, %to, user = %viewer.id, "renamed project");
+    let href = treat::href!(
+        "/[owner]/[project]/settings",
+        owner = from.owner(),
+        project = name
+    )?;
+    Err(treat::redirect_local(href).into())
 }
 
 #[treat::schema]

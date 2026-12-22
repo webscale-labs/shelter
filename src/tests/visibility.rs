@@ -24,7 +24,10 @@ use super::{
 use crate::AppState;
 use crate::server::assigned_issues::{AssignedIssueQuery, AssignedSort, assigned_issues};
 use crate::server::auth::SignedIn;
-use crate::server::entities::{issue, issue_assignee, project, user, work_item};
+use crate::server::entities::project_collaborator::Entity as ProjectCollaborator;
+use crate::server::entities::{
+    issue, issue_assignee, project, project_collaborator, user, work_item,
+};
 use crate::server::enums::{
     DiffSide, IssueState, ProjectRole, ProjectVisibility, ProposalLinkKind, ProposalMergeStrategy,
     ProposalReviewState, ProposalState, WorkItemKind,
@@ -42,8 +45,9 @@ use crate::server::proposals::rpc::{
 };
 use crate::server::proposals::threads::ThreadDraft;
 use crate::server::releases::ReleaseForm;
+use crate::server::settings::{self, RenameProjectForm};
 use crate::server::storage::ProjectPath;
-use crate::server::typeid::{IssueId, ProjectId, UserId, WorkItemId};
+use crate::server::typeid::{IssueId, ProjectCollaboratorId, ProjectId, UserId, WorkItemId};
 use crate::server::viewer::shell_viewer;
 use crate::server::{ci, ci_automation, compare, live, reads, releases, work_item_search};
 
@@ -144,6 +148,45 @@ async fn a_private_project_answers_like_a_missing_one() {
     // Reading doesn't let a contributor delete.
     let delete = ("DELETE", "/api/shelter/v1/projects/{}", &b""[..]);
     assert_eq!(answer(app, &erin, SECRET, delete).await.0, StatusCode::FORBIDDEN);
+}
+
+/// A move to a taken path fails with `project_exists`, so only the owner and server admins get
+/// to try one: collaborators learn nothing about a private project at the new path.
+#[tokio::test]
+async fn only_the_owner_and_server_admins_rename_a_project() {
+    let fixture = ProjectFixture::new("alice/tool").await;
+    let (state, app) = (&fixture.state, &fixture.app);
+    create_project(app, SECRET).await;
+    set_owner(state, SECRET, &fixture.alice).await;
+    set_visibility(state, SECRET, ProjectVisibility::Private).await;
+    fixture.collaborate(&fixture.bob, ProjectRole::Maintainer, false).await;
+    fixture.collaborate(&fixture.carol, ProjectRole::Admin, false).await;
+
+    let patch = async |caller: &TestUser, from: &str, to: &str| {
+        let request = pb::UpdateProjectRequest {
+            path: Some(to.into()),
+            description: Some(format!("By {}", caller.username)),
+            ..Default::default()
+        };
+        let request = request.encode_to_vec();
+        answer(app, caller, from, ("PATCH", "/api/shelter/v1/projects/{}", &request)).await
+    };
+    for collaborator in [&fixture.bob, &fixture.carol] {
+        let free = patch(collaborator, "alice/tool", MISSING).await;
+        assert_eq!(free.0, StatusCode::FORBIDDEN, "{free:?}");
+        assert!(free.1.contains("only the owner"), "{free:?}");
+        assert_eq!(patch(collaborator, "alice/tool", SECRET).await, free);
+        assert_eq!(patch(collaborator, "alice/tool", "bob/tool").await, free);
+        // The current path is no move.
+        let edit = patch(collaborator, "alice/tool", "alice/tool").await;
+        assert_eq!(edit.0, StatusCode::OK, "{edit:?}");
+    }
+    let taken = patch(&fixture.alice, "alice/tool", SECRET).await;
+    assert_eq!(taken.0, StatusCode::CONFLICT, "{taken:?}");
+    let renamed = patch(&fixture.alice, "alice/tool", "alice/tools").await;
+    assert_eq!(renamed.0, StatusCode::OK, "{renamed:?}");
+    let moved = patch(&fixture.dave, "alice/tools", "erin/tools").await;
+    assert_eq!(moved.0, StatusCode::OK, "{moved:?}");
 }
 
 /// A row can be missing after a lost write, until the next start.
@@ -639,4 +682,69 @@ async fn an_upgrade_keeps_projects_open_and_a_rebuilt_row_is_private() {
     let app = super::router(store.state(Limits::default()).await);
     assert!(!can_view(&app, &bob, SECRET).await);
     assert!(can_view(&app, &dave, SECRET).await);
+}
+
+#[tokio::test]
+async fn the_settings_form_renames_a_project_for_its_owner_only() {
+    let store = TestStore::new().await;
+    let (state, leah, context) = signed_in_member(&store).await;
+    let app = super::router(state.clone());
+    for path in ["leah/tool", "leah/taken"] {
+        create_project(&app, path).await;
+    }
+    create_wiki(&state, "leah/tool").await;
+    let id = projects::find_by_path(&state.db, "leah/tool").await.unwrap().unwrap().id;
+    let viewer =
+        async || Extract::for_test(SignedIn::from_treat_request(&context, &state).await.unwrap());
+    // A successful rename redirects, which is an error value too.
+    let rename = async |name: &str| {
+        let form = RenameProjectForm {
+            path: "leah/tool".into(),
+            project_id: id.to_string(),
+            name: name.into(),
+        };
+        let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
+        let result = settings::rename_project(&state, viewer().await, form).await;
+        format!("{:?}", result.unwrap_err())
+    };
+    let can_rename = async |path: &str| {
+        let danger = settings::danger_settings(&state, viewer().await, path.into()).await;
+        danger.unwrap().unwrap().can_rename
+    };
+
+    ProjectCollaborator::insert(project_collaborator::ActiveModel {
+        id: Set(ProjectCollaboratorId::new()),
+        project_id: Set(id.clone()),
+        user_id: Set(leah.id.clone()),
+        role: Set(ProjectRole::Admin),
+        pending_invite: Set(false),
+        created_at: Set(chrono::Utc::now()),
+    })
+    .exec(&state.db)
+    .await
+    .unwrap();
+    assert!(!can_rename("leah/tool").await);
+    let refused = rename("renamed").await;
+    assert!(refused.contains("Only the project's owner"), "{refused}");
+
+    let mut row = project_row(&state, "leah/tool").await;
+    row.owner_id = Set(Some(leah.id.clone()));
+    row.update(&state.db).await.unwrap();
+    assert!(can_rename("leah/tool").await);
+    assert!(!can_rename("leah/tool+wiki").await);
+    for (name, code) in [("taken", "project_exists"), ("a/b", "bad_name"), ("x+wiki", "bad_name")] {
+        let refused = rename(name).await;
+        assert!(refused.contains(code), "{name}: {refused}");
+    }
+    let renamed = rename(" renamed ").await;
+    assert!(renamed.contains("/leah/renamed/settings"), "{renamed}");
+    for (path, exists) in [
+        ("leah/tool", false),
+        ("leah/tool+wiki", false),
+        ("leah/renamed", true),
+        ("leah/renamed+wiki", true),
+    ] {
+        let row = projects::find_by_path(&state.db, path).await.unwrap();
+        assert_eq!(row.is_some(), exists, "{path}");
+    }
 }

@@ -2,7 +2,7 @@
 
 import { Fragment, useState } from "react";
 import { FormErrors, useField, useForm } from "@treatjs/react";
-import { changeProjectDeletion, saveProjectSettings, type DangerSettings, type GeneralSettings } from "$/settings";
+import { changeProjectDeletion, renameProject, saveProjectSettings, type DangerSettings, type GeneralSettings } from "$/settings";
 import { FieldIssues } from "@/components/field-issues";
 import { HiddenFields } from "@/components/hidden-fields";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
@@ -151,7 +151,49 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
   );
 }
 
-/** The Danger zone section: schedule or cancel the project's deletion. */
+function RenameProject({ path, projectId }: { path: string; projectId: string }) {
+  const [owner = "", current = ""] = path.split("/");
+  const form = useForm(renameProject, { initial: { path, projectId, name: current } });
+  const name = useField(form.fields.name);
+  const next = name.value.trim();
+
+  return (
+    <div className="flex flex-col items-start justify-between gap-3 rounded-md border border-destructive p-3.5 md:flex-row md:items-center">
+      <div>
+        <h3 className="font-semibold">Rename</h3>
+        <p className="text-caption text-muted-foreground">Issues, proposals, and history stay. Links and clone URLs with the old name stop working.</p>
+      </div>
+      <AlertDialog>
+        <AlertDialogTrigger render={<Button size="sm" variant="secondary" />}>Rename…</AlertDialogTrigger>
+        <AlertDialogContent>
+          <form {...form.props} className="flex flex-col gap-3.5">
+            {form.hidden}
+            <HiddenFields fields={[form.fields.path, form.fields.projectId]} />
+            <AlertDialogHeader>
+              <AlertDialogTitle>Rename project</AlertDialogTitle>
+              <AlertDialogDescription>
+                Links to <code className="font-mono break-all">{path}</code> stop working, and each clone needs its remote changed to the new URL. The old name becomes free for a new project.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <label htmlFor={name.id} className="flex flex-col gap-1.5 text-caption">
+              <span>New name</span>
+              <Input {...name.input({ autoComplete: "off", autoCapitalize: "none", spellCheck: false })} className="font-mono" />
+              <FieldIssues field={name} />
+            </label>
+            <p className="text-caption text-muted-foreground">New path: <code className="font-mono break-all">{owner}/{next || "name"}</code></p>
+            <FormErrors form={form} />
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={form.pending}>Cancel</AlertDialogCancel>
+              <AlertDialogAction type="submit" variant="primary" disabled={form.pending || next === "" || next === current}>Rename</AlertDialogAction>
+            </AlertDialogFooter>
+          </form>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  );
+}
+
+/** The Danger zone section: rename the project, and schedule or cancel its deletion. */
 export function DangerSettingsSection({ path, settings }: { path: string; settings: DangerSettings }) {
   const pending = settings.deleteAt !== null;
   const form = useForm(changeProjectDeletion, { initial: { path, projectId: settings.projectId, confirmation: "", cancel: pending } });
@@ -159,6 +201,8 @@ export function DangerSettingsSection({ path, settings }: { path: string; settin
 
   return (
     <SettingsSection id="danger-zone" title="Danger zone">
+    {/* The key closes the dialog when a rename lands on this page again, at the new path. */}
+    {settings.canRename && <RenameProject key={path} path={path} projectId={settings.projectId} />}
     <div className="flex flex-col items-start justify-between gap-3 rounded-md border border-destructive p-3.5 md:flex-row md:items-center">
       <div>
         <h3 className="font-semibold">Delete permanently</h3>

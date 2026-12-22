@@ -550,8 +550,9 @@ async fn check_maintainer(
 
 /// `PATCH /api/shelter/v1/projects/{rest}`: edits the project, or moves it to another path with
 /// its subprojects. The caller must maintain the project; a change of the default bookmark
-/// (trunk) needs a project admin ([`projects::project_admin`]), and a move to another owner
-/// segment also follows the create rule for the destination.
+/// (trunk) needs a project admin ([`projects::project_admin`]), and a move needs the project's
+/// owner or a server admin ([`projects::can_move`]). A move to another owner segment also follows
+/// the create rule for the destination.
 pub async fn project_patch(
     state: &AppState,
     rest: &str,
@@ -585,7 +586,15 @@ pub async fn project_patch(
             }
         }
     }
-    if let Some(path) = &request.path {
+    if let Some(path) = &request.path
+        && path != key.as_str()
+    {
+        let project_id = proposals::rows::project_id(&project);
+        if !projects::can_move(&state.db, &project_id, caller).await? {
+            return Err(ApiError::forbidden(format!(
+                "only the owner of {key} or a server admin can rename or move it"
+            )));
+        }
         let to_owner = path.split('/').next().unwrap_or_default();
         if to_owner != key.owner() && !caller.is_admin && to_owner != caller.username {
             return Err(ApiError::forbidden(format!(

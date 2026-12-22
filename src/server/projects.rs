@@ -271,6 +271,25 @@ pub async fn project_admin<C: ConnectionTrait>(
     Ok(role_of(db, project_id, user).await? == Some(ProjectRole::Admin))
 }
 
+/// Whether `user` may rename or move the project `project_id`: a server admin, or its owner, for
+/// a subproject that of its parent. No collaborator may, whatever their role.
+pub async fn can_move<C: ConnectionTrait>(
+    db: &C,
+    project_id: &ProjectId,
+    user: &user::Model,
+) -> Result<bool, DbErr> {
+    if user.is_admin {
+        return Ok(true);
+    }
+    let Some(project) = project::Entity::find_by_id(project_id.clone())
+        .one(db)
+        .await?
+    else {
+        return Ok(false);
+    };
+    Ok(governing(db, &project).await?.owner_id.as_ref() == Some(&user.id))
+}
+
 /// The role of `user` in the project `project_id`: `admin` for a server admin or the project's
 /// owner, else the role of an accepted collaborator invite. A subproject has the owner and the
 /// collaborators of its parent ([`governing`]).

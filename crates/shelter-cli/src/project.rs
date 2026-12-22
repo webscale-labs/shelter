@@ -91,7 +91,8 @@ pub enum ProjectCommand {
         #[arg(long)]
         default_bookmark: Option<String>,
         /// Move the project to this path on the same server (`owner/name`);
-        /// its ID, bookmarks and history are kept
+        /// its ID, bookmarks and history are kept. Only its owner or a
+        /// server admin can do this
         #[arg(long, value_name = "NEW_PATH")]
         path: Option<String>,
     },
