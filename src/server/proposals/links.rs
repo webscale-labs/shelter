@@ -17,18 +17,27 @@
 //!   write transaction: of two opposite links added at once, the second sees the first.
 //! - Each write records `link_added` or `link_removed` on the `from` proposal's timeline (payload
 //!   `kind`, `path`, `number`) and touches the live stamps of both projects.
+//! - A `depends_on` link blocks every merge group of its `from` proposal until the whole `to`
+//!   proposal has merged ([`unmerged_dependencies`], for
+//!   [`stack::DependencyGate`](super::stack::DependencyGate)). A closed one keeps blocking until
+//!   the link is removed. What changes the state of a proposal calls [`touch_dependents`] after
+//!   its commit.
+
+use std::collections::HashMap;
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DbErr, EntityTrait, FromQueryResult,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
+    FromQueryResult, JoinType, QueryFilter, QuerySelect, RelationTrait,
 };
 use serde::Deserialize;
 use serde_json::json;
 
 use super::rows;
 use super::service;
+use super::stack::UnmergedDependency;
 use crate::AppState;
-use crate::server::entities::{proposal_link, user};
+use crate::server::entities::{project, proposal, proposal_link, user, work_item};
 use crate::server::enums::{ProposalEventKind, ProposalLinkKind, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects;
@@ -275,6 +284,82 @@ async fn depends_on<C: ConnectionTrait>(
         ))
         .await?;
     Ok(found.is_some())
+}
+
+/// The unmerged proposals that each draft or open one of `proposals` depends on, by project and
+/// number, in one query. The others merge no more, so they are left out.
+pub(super) async fn unmerged_dependencies<'a, C: ConnectionTrait>(
+    db: &C,
+    proposals: impl IntoIterator<Item = &'a proposal::Model>,
+) -> Result<HashMap<ProposalId, Vec<UnmergedDependency>>, DbErr> {
+    #[derive(FromQueryResult)]
+    struct Found {
+        from_id: ProposalId,
+        #[sea_orm(nested)]
+        dependency: UnmergedDependency,
+    }
+    let ids: Vec<&str> = proposals
+        .into_iter()
+        .filter(|proposal| rows::ACTIVE.contains(&proposal.state))
+        .map(|proposal| proposal.id.as_str())
+        .collect();
+    let mut unmerged: HashMap<ProposalId, Vec<UnmergedDependency>> = HashMap::new();
+    if ids.is_empty() {
+        return Ok(unmerged);
+    }
+    let found = Found::find_by_statement(statement(
+        "SELECT l.from_proposal_id AS from_id, p.path, w.scoped_id AS number, q.name AS title,
+             q.state, (SELECT count(*) FROM proposal_merge_groups g
+                 WHERE g.proposal_id = q.id AND g.state = 'merged') AS merged_groups
+         FROM json_each(?) dependent
+         CROSS JOIN proposal_links l ON l.from_proposal_id = dependent.value
+         JOIN proposals q ON q.id = l.to_proposal_id
+         JOIN work_items w ON w.id = q.work_item_id JOIN projects p ON p.id = w.project_id
+         WHERE l.kind = 'depends_on' AND q.state <> 'merged' ORDER BY p.path, w.scoped_id",
+        [json!(ids).to_string().into()],
+    ))
+    .all(db)
+    .await?;
+    for Found {
+        from_id,
+        dependency,
+    } in found
+    {
+        unmerged.entry(from_id).or_default().push(dependency);
+    }
+    Ok(unmerged)
+}
+
+/// Touches the live stamps of the projects with a proposal that depends on `proposal_id`, whose
+/// merge gates show its state. Call after the commit that changed the state; a failure is
+/// logged, since that change is done.
+pub(super) async fn touch_dependents(state: &AppState, proposal_id: &ProposalId) {
+    let paths = proposal_link::Entity::find()
+        .select_only()
+        .column(project::Column::Path)
+        .distinct()
+        .join(
+            JoinType::InnerJoin,
+            proposal_link::Relation::FromProposal.def(),
+        )
+        .join(JoinType::InnerJoin, proposal::Relation::WorkItem.def())
+        .join(JoinType::InnerJoin, work_item::Relation::Project.def())
+        .filter(proposal_link::Column::ToProposalId.eq(proposal_id.clone()))
+        .filter(proposal_link::Column::Kind.eq(ProposalLinkKind::DependsOn))
+        .into_tuple::<String>()
+        .all(&state.db)
+        .await;
+    match paths {
+        Ok(paths) => {
+            for path in paths {
+                state.live.touch(&path).await;
+            }
+        }
+        Err(err) => tracing::warn!(
+            proposal = %proposal_id,
+            "the pages of dependent proposals missed an update: {err}"
+        ),
+    }
 }
 
 /// Records a change of the link to `to` on the timeline of the proposal `from_id`.

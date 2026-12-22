@@ -1,5 +1,6 @@
 //! The live stamp of each project: a reactive value that changes at each committed change to the
-//! project's proposals or issues, so that open proposal and issue pages render again.
+//! project's proposals or issues, or to the state of a proposal that one of them depends on, so
+//! that open proposal and issue pages render again.
 //!
 //! Shelter runs on SQLite with one process, so [`Live::touch`] invalidates the tag in this
 //! process through [`treat::Cache::invalidate`]; there is no invalidation bus.
@@ -59,7 +60,8 @@ impl Live {
             .unwrap_or_else(|| self.0.next.load(Ordering::Relaxed))
     }
 
-    /// Call after the commit of a change to the proposals or issues of the project at `path`.
+    /// Call after the commit of a change to the proposals or issues of the project at `path`, or
+    /// to what they show of other projects.
     pub async fn touch(&self, path: &str) {
         let value = self.0.next.fetch_add(1, Ordering::Relaxed) + 1;
         (self.0.stamps.lock().unwrap_or_else(|e| e.into_inner())).insert(path.to_owned(), value);

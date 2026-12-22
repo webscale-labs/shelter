@@ -1,6 +1,6 @@
 # Linked Proposals
 
-Status: Links are implemented on the server, with REST calls and RPCs. The rest is design, and checking a set together is still an experiment. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). Linked proposals connect work that spans repositories, such as an API change and the clients that need it. They work between any two projects on one Shelter instance. A wiki edit that goes with a code change ([embedded-subprojects.md](embedded-subprojects.md)) is one use of them.
+Status: Links and the merge gate are implemented on the server, with REST calls and RPCs. The rest is design, and checking a set together is still an experiment. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). Linked proposals connect work that spans repositories, such as an API change and the clients that need it. They work between any two projects on one Shelter instance. A wiki edit that goes with a code change ([embedded-subprojects.md](embedded-subprojects.md)) is one use of them.
 
 ## Links
 
@@ -15,7 +15,8 @@ Status: Links are implemented on the server, with REST calls and RPCs. The rest 
 - If a dependency closes without merging, the dependent proposal stays blocked and says why. Its author removes the link or points it at a replacement.
 - A merged or closed proposal keeps its links as they are. Others can still link to it.
 - Deleting a project removes the links of its proposals, in both directions.
-- Links are to whole proposals. A dependency counts as merged when its final merge group lands.
+- Links are to whole proposals. A dependency counts as merged when its final merge group lands. Until then it blocks every merge group of the dependent proposal.
+- The merge gates list the dependencies that still block, each with its state and the number of its groups that landed. A refused merge (`409 not_mergeable`) gives the same report, and the list filter "Ready to merge" leaves the proposal out.
 
 References are written `owner/name#41`, or `#41` within one project and its subprojects.
 

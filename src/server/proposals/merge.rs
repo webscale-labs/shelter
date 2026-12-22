@@ -12,10 +12,10 @@
 //!    `409 target_missing` / `source_missing`, an unreadable stack `409 not_mergeable`. The
 //!    stack's head must be the request's `head_commit_id` (the head the caller saw), else
 //!    `409 stale_state`. Each of `G_1..G_m` must be `mergeable` for the caller (approvals count
-//!    only maintainers, [`service::evaluate`]), else `409 not_mergeable` with the gate report of
-//!    those groups as `details.groups`. A final merge with `delete_bookmark` may not delete the
-//!    project's default bookmark or a bookmark another draft or open proposal uses
-//!    (`409 bookmark_in_use`).
+//!    only maintainers, and every proposal this one depends on must have merged,
+//!    [`service::evaluate`]), else `409 not_mergeable` with the gate report of those groups as
+//!    `details.groups`. A final merge with `delete_bookmark` may not delete the project's default
+//!    bookmark or a bookmark another draft or open proposal uses (`409 bookmark_in_use`).
 //! 2. **Rewrite**, a job on the current snapshot under the revset timeout. Commits that already
 //!    sit where they belong are kept: a group whose base is the target is fast-forwarded, so its
 //!    commits (and signatures) stay; so does a root of the stack that has the target among its
@@ -51,8 +51,9 @@
 //!    that rebased without conflicts move to their new commits (`proposal_review_commits`), each
 //!    group records a `group_merged` event, and the final group merges the proposal (`merged_at`,
 //!    `last_op_seq`, a `state_changed` event, and with `close_issues` its linked issues close).
-//!    The intent is cleared. The indexer then runs with the merger as actor and records the
-//!    operation's revision as `group_merged` ([`indexer`]).
+//!    The intent is cleared, and the projects of the proposals that depend on this one have their
+//!    live stamps touched ([`links::touch_dependents`]). The indexer then runs with the merger as
+//!    actor and records the operation's revision as `group_merged` ([`indexer`]).
 //!
 //!    A frozen group's fields mean exactly: `merged_base_commit_id` is the target before the
 //!    group landed, `merged_head_commit_id` the target after it (the group's own tip for a
@@ -102,6 +103,7 @@ use shelter_proto::pb::ref_update_result::Outcome;
 
 use super::dto::{GateError, ProposalDetail};
 use super::indexer;
+use super::links;
 use super::rows;
 use super::service;
 use super::stack::{ChecksStatus, Group, MergeGates, MergeSettings, Stack};
@@ -886,6 +888,28 @@ fn blockers(gates: &MergeGates) -> Vec<Cow<'static, str>> {
     if !gates.signatures.satisfied {
         reasons.push("has changes without a verified signature".into());
     }
+    if !gates.dependencies.satisfied {
+        let unmerged: Vec<String> = gates
+            .dependencies
+            .unmerged
+            .iter()
+            .map(|dependency| {
+                format!(
+                    "{}#{} ({})",
+                    dependency.path,
+                    dependency.number,
+                    dependency.state.as_str()
+                )
+            })
+            .collect();
+        reasons.push(
+            format!(
+                "depends on proposals that have not merged: {}",
+                unmerged.join(", ")
+            )
+            .into(),
+        );
+    }
     if gates.draft {
         reasons.push("is a draft".into());
     }
@@ -1581,6 +1605,7 @@ pub(super) async fn finalize(
     }
     edit.update(&txn).await?;
     txn.commit().await?;
+    links::touch_dependents(state, proposal_id).await;
     Ok(())
 }
 

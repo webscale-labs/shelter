@@ -1,6 +1,6 @@
 # Plan: Linked Proposals, Server Signing, Embedded Subprojects, and the Wiki
 
-Status: K1, L1, and S1 are implemented, the rest is planned. It builds [linked-proposals.md](linked-proposals.md) and [embedded-subprojects.md](embedded-subprojects.md), which hold the design and its reasons. Server signing has its design here, in K1. All of it comes after the MVP, which is finished.
+Status: K1, L1, L2, and S1 are implemented, the rest is planned. It builds [linked-proposals.md](linked-proposals.md) and [embedded-subprojects.md](embedded-subprojects.md), which hold the design and its reasons. Server signing has its design here, in K1. All of it comes after the MVP, which is finished.
 
 ## Order
 
@@ -51,6 +51,8 @@ Implemented: `src/server/proposals/links.rs`, with tests in `src/tests/proposals
 **Done when** tests cover both directions, permissions, self-links, duplicates, a cycle of three, two opposite links added concurrently, and deletion of the linked project, which removes the link.
 
 ### L2: Merge gate
+
+Implemented: `stack::DependencyGate`, with tests in `src/tests/proposals_links.rs`.
 
 - `MergeGates` gains `dependencies`: the unmerged `depends_on` targets with their state. Any of them blocks every merge group of the dependent proposal.
 - `service::evaluate` loads the links, so the page, REST, `preview`, and `merge` all apply the same gate. `409 not_mergeable` already carries the gate report.

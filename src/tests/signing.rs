@@ -16,7 +16,7 @@ use crate::AppState;
 use crate::server::entities::user;
 use crate::server::enums::ProjectRole;
 use crate::server::project::Limits;
-use crate::server::proposals::stack::{self, GroupStatus, MergeSettings, Stack, StackCommit};
+use crate::server::proposals::stack::{self, DependencyGate, GroupStatus, MergeSettings, Stack, StackCommit};
 use crate::server::signing::{CommitSignature, KeyRing};
 use crate::server::signing_keys;
 
@@ -287,6 +287,7 @@ async fn signature_gate_needs_verified_signatures() {
         &settings,
         Some(ProjectRole::Admin),
         &[],
+        &DependencyGate::of(Vec::new()),
     );
     assert!(reports[0].signatures.satisfied && reports[0].mergeable);
     assert!(reports[0].signatures.unverified_change_ids.is_empty());

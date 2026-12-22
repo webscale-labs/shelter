@@ -27,7 +27,8 @@
 //!   cut reconciliation, and first settle leftover merge intents ([`merge::recover`]).
 //! - Reads evaluate a proposal on one snapshot and the view of the snapshot's operation
 //!   ([`snapshot_view`]). Only approvals by maintainers ([`can_maintain`]) count toward
-//!   `trunk_merge_approvals_required` (the author's never do); the others are shown.
+//!   `trunk_merge_approvals_required` (the author's never do); the others are shown. A proposal
+//!   it depends on ([`links`]) blocks every group until it has merged.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -54,13 +55,14 @@ use super::dto::{
 };
 use super::indexer;
 use super::indexer::Actor;
+use super::links;
 use super::merge;
 use super::rows;
 use super::rows::Row;
 use super::stack;
 use super::stack::{
-    ChecksGate, ChecksStatus, CutProblem, GroupStatus, MAX_STACK_COMMITS, MergeGates,
-    MergeSettings, Partition, Stack, StackCommit,
+    ChecksGate, ChecksStatus, CutProblem, DependencyGate, GroupStatus, MAX_STACK_COMMITS,
+    MergeGates, MergeSettings, Partition, Stack, StackCommit, UnmergedDependency,
 };
 use super::threads::timed_out;
 use crate::AppState;
@@ -1015,6 +1017,9 @@ pub async fn update(
             .await?;
         }
         txn.commit().await?;
+        if transition.is_some() {
+            links::touch_dependents(state, &proposal.id).await;
+        }
         if reopened {
             index(state, &target.project, &target.row.id, None).await;
             pin_latest(state, &target.project, &proposal.id, number).await;
@@ -1376,9 +1381,34 @@ pub(super) async fn load(
     inputs: &Inputs,
     row: Row,
 ) -> ApiResult<Loaded> {
+    let unmerged = links::unmerged_dependencies(&state.db, [&row.proposal])
+        .await?
+        .remove(&row.proposal.id)
+        .unwrap_or_default();
+    load_with(state, target, inputs, row, unmerged).await
+}
+
+/// [`load`] for a caller that read the proposal's `unmerged` dependencies
+/// ([`links::unmerged_dependencies`]).
+async fn load_with(
+    state: &AppState,
+    target: &Target,
+    inputs: &Inputs,
+    row: Row,
+    unmerged: Vec<UnmergedDependency>,
+) -> ApiResult<Loaded> {
     let latest = rows::latest_revision(&state.db, &row.proposal.id).await?;
     let groups = rows::groups(&state.db, &row.proposal.id).await?;
-    let evaluation = evaluate(state, inputs, &target.row, &row, latest.as_ref(), &groups).await?;
+    let evaluation = evaluate(
+        state,
+        inputs,
+        &target.row,
+        &row,
+        latest.as_ref(),
+        &groups,
+        unmerged,
+    )
+    .await?;
     Ok(Loaded {
         row,
         latest,
@@ -1446,6 +1476,7 @@ async fn evaluate(
     row: &Row,
     latest: Option<&proposal_revision::Model>,
     groups: &[proposal_merge_group::Model],
+    unmerged: Vec<UnmergedDependency>,
 ) -> ApiResult<Evaluation> {
     let proposal = &row.proposal;
     let active = row.is_active();
@@ -1544,6 +1575,7 @@ async fn evaluate(
                 &settings,
                 inputs.role,
                 &checks,
+                &DependencyGate::of(unmerged),
             );
         }
     }
@@ -1913,6 +1945,11 @@ pub async fn list(
     let mut more = false;
     'pages: loop {
         let count = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
+        let mut unmerged = links::unmerged_dependencies(
+            &state.db,
+            candidates.iter().map(|(proposal, _)| proposal),
+        )
+        .await?;
         for (proposal, item) in candidates {
             let Some(item) = item else { continue };
             if !filter.ready_only && found.len() == limit {
@@ -1923,7 +1960,8 @@ pub async fn list(
                 proposal,
                 number: item.scoped_id,
             };
-            let loaded = load(state, &target, &inputs, row).await?;
+            let unmerged = unmerged.remove(&row.proposal.id).unwrap_or_default();
+            let loaded = load_with(state, &target, &inputs, row, unmerged).await?;
             if filter.ready_only {
                 if !loaded.evaluation.next_mergeable() {
                     continue;

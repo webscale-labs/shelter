@@ -11,14 +11,16 @@ use serde_json::{Value, json};
 use treat::axum::http::StatusCode;
 
 use super::fixture::ProjectFixture;
-use super::objects::Objects;
+use super::objects::{Objects, change};
 use super::{TestUser, call, code, project_uri, update};
 use crate::server::db;
 use crate::server::entities::{project, proposal_link, user};
 use crate::server::enums::{ProjectRole, ProposalLinkKind};
 use crate::server::projects;
 use crate::server::proposals::merge::hooks;
+use crate::server::proposals::service::{self, ProposalFilter, ProposalSort};
 use crate::server::query::statement;
+use crate::server::storage::ProjectPath;
 
 const WEB: &str = "alice/web";
 const API: &str = "bob/api";
@@ -26,7 +28,8 @@ const API: &str = "bob/api";
 const BOOKMARKS: u8 = 6;
 
 /// Two projects on one server that merge without approvals: `web` of alice and `api` of bob.
-/// Each has the bookmarks `p1`, `p2`, …, with one change each, on `main`.
+/// Each has the bookmarks `p1`, `p2`, …, with one change each, and `stack` with the changes 21
+/// and 22, on `main`.
 struct Fixture {
     web: ProjectFixture,
     api: &'static str,
@@ -66,6 +69,11 @@ impl Fixture {
                 let head = objects.commit_files(10 + n, &[&trunk], "p", &files);
                 updates.push(update(&format!("p{n}"), None, Some(&head)));
             }
+            let files = [("a.txt", "a\n"), ("s.txt", "1\n")];
+            let first = objects.commit_files(21, &[&trunk], "s1", &files);
+            let files = [("a.txt", "a\n"), ("s.txt", "2\n")];
+            let second = objects.commit_files(22, &[&first], "s2", &files);
+            updates.push(update("stack", None, Some(&second)));
             super::push_pack(&web.app, path, objects.finish(), updates).await;
         }
         Self { web, api }
@@ -89,6 +97,19 @@ impl Fixture {
         let (status, detail) = self.at(path, author, "POST", "proposals", Some(body)).await;
         assert_eq!(status, StatusCode::CREATED, "{detail}");
         assert_eq!(detail["proposal"]["number"], n);
+    }
+
+    /// Opens a proposal of `stack` in the project at `path` by `author`, with a merge group for
+    /// each of its two changes.
+    async fn open_stack(&self, path: &str, author: &TestUser) {
+        let body = json!({
+            "title": format!("Stack of {path}"),
+            "source": { "bookmark": "stack" },
+            "cuts": [change(21)],
+        });
+        let (status, detail) = self.at(path, author, "POST", "proposals", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{detail}");
+        assert_eq!(detail["groups"].as_array().unwrap().len(), 2);
     }
 
     /// Links proposal `#number` of the project at `path` to `to` as `caller`.
@@ -152,11 +173,69 @@ impl Fixture {
 
     /// Merges the next group of proposal `#number` as dave.
     async fn merge(&self, path: &str, number: u8) -> (StatusCode, Value) {
+        self.merge_groups(path, number, 1, false).await
+    }
+
+    /// Merges the next `groups` groups of proposal `#number` as dave, or plans to (`dry_run`).
+    async fn merge_groups(
+        &self,
+        path: &str,
+        number: u8,
+        groups: u8,
+        dry_run: bool,
+    ) -> (StatusCode, Value) {
         let head = self.detail(path, number).await["proposal"]["head_commit_id"].clone();
         let resource = format!("proposals/{number}/merge");
-        let body = json!({ "head_commit_id": head });
-        self.at(path, &self.dave, "POST", &resource, Some(body))
-            .await
+        let query: &[_] = if dry_run { &[("dry_run", "true")] } else { &[] };
+        let body = json!({ "head_commit_id": head, "groups": groups });
+        let reply = super::rest(
+            &self.app,
+            &self.dave,
+            "POST",
+            path,
+            &resource,
+            query,
+            Some(body),
+        )
+        .await;
+        (reply.status, reply.json())
+    }
+
+    /// Merges the next group of proposal `#number`, which must work.
+    async fn merged(&self, path: &str, number: u8) {
+        let (status, body) = self.merge(path, number).await;
+        assert_eq!(status, StatusCode::OK, "{path}#{number}: {body}");
+    }
+
+    /// Asserts that a merge and a preview of proposal `#number` are refused for the unmerged
+    /// dependencies `unmerged`, as is the first group the detail shows.
+    async fn assert_blocked(&self, path: &str, number: u8, unmerged: &Value) {
+        for dry_run in [true, false] {
+            let (status, body) = self.merge_groups(path, number, 1, dry_run).await;
+            assert_eq!(
+                (status, code(&body)),
+                (StatusCode::CONFLICT, "not_mergeable"),
+                "{body}"
+            );
+            let gate = &body["details"]["groups"][0]["dependencies"];
+            assert_eq!(gate["satisfied"], false);
+            assert_eq!(gate["unmerged"], *unmerged);
+            for dependency in unmerged.as_array().unwrap() {
+                let named = format!(
+                    "{}#{} ({})",
+                    dependency["path"].as_str().unwrap(),
+                    dependency["number"],
+                    dependency["state"].as_str().unwrap()
+                );
+                let message = body["message"].as_str().unwrap();
+                assert!(message.contains(&named), "{message}");
+            }
+        }
+        let detail = self.detail(path, number).await;
+        assert_eq!(detail["proposal"]["next_group_mergeable"], false);
+        let gates = &detail["groups"][0]["gates"];
+        assert_eq!(gates["mergeable"], false);
+        assert_eq!(gates["dependencies"]["unmerged"], *unmerged);
     }
 
     /// The `(kind, payload, actor)` of the link events on a proposal's timeline.
@@ -525,4 +604,176 @@ async fn a_database_from_before_the_links_gets_their_table() {
     );
     f.linked(WEB, 1, "bob/api#1", "depends_on").await;
     assert_eq!(f.links(API, 1).await.1, ["depends_on alice/web#1"]);
+}
+
+#[tokio::test]
+async fn a_proposal_merges_only_after_its_dependencies() {
+    let f = Fixture::new(WEB, API).await;
+    f.open(WEB, &f.alice, 1).await;
+    f.open(API, &f.bob, 1).await;
+    f.open(API, &f.bob, 2).await;
+    f.linked(WEB, 1, "bob/api#1", "depends_on").await;
+    // Only for context, so it blocks nothing.
+    f.linked(WEB, 1, "bob/api#2", "related").await;
+
+    let unmerged = |state: &str| {
+        json!([{
+            "path": API,
+            "number": 1,
+            "title": "P1 of bob/api",
+            "state": state,
+            "merged_groups": 0,
+        }])
+    };
+    f.assert_blocked(WEB, 1, &unmerged("open")).await;
+    f.set_state(API, 1, "draft").await;
+    f.assert_blocked(WEB, 1, &unmerged("draft")).await;
+    // Closing it lands nothing.
+    f.set_state(API, 1, "closed").await;
+    f.assert_blocked(WEB, 1, &unmerged("closed")).await;
+    f.set_state(API, 1, "open").await;
+
+    // The dependency itself does not wait for its dependent.
+    f.merged(API, 1).await;
+    let detail = f.detail(WEB, 1).await;
+    assert_eq!(detail["proposal"]["next_group_mergeable"], true);
+    assert_eq!(
+        detail["groups"][0]["gates"]["dependencies"],
+        json!({ "unmerged": [], "satisfied": true })
+    );
+    f.merged(WEB, 1).await;
+}
+
+#[tokio::test]
+async fn a_link_added_after_a_preview_blocks_until_it_is_removed() {
+    let f = Fixture::new(WEB, API).await;
+    f.open(WEB, &f.alice, 1).await;
+    f.open(API, &f.bob, 1).await;
+    f.open(API, &f.bob, 2).await;
+    f.set_state(API, 2, "closed").await;
+    let (status, plan) = f.merge_groups(WEB, 1, 1, true).await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+
+    f.linked(WEB, 1, "bob/api#2", "depends_on").await;
+    f.linked(WEB, 1, "bob/api#1", "depends_on").await;
+    let unmerged = |number: u8, state: &str| {
+        json!({
+            "path": API,
+            "number": number,
+            "title": format!("P{number} of bob/api"),
+            "state": state,
+            "merged_groups": 0,
+        })
+    };
+    let (open, closed) = (unmerged(1, "open"), unmerged(2, "closed"));
+    f.assert_blocked(WEB, 1, &json!([open, closed])).await;
+    let (status, body) = f.unlink(WEB, &f.alice, 1, "bob/api/1").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    f.assert_blocked(WEB, 1, &json!([closed])).await;
+    let (status, body) = f.unlink(WEB, &f.alice, 1, "bob/api/2").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    f.merged(WEB, 1).await;
+}
+
+#[tokio::test]
+async fn a_dependency_blocks_every_group_until_its_last_one_lands() {
+    let f = Fixture::new(WEB, API).await;
+    f.open_stack(WEB, &f.alice).await;
+    f.open_stack(API, &f.bob).await;
+    f.linked(WEB, 1, "bob/api#1", "depends_on").await;
+
+    for landed in 0..2 {
+        let unmerged = json!([{
+            "path": API,
+            "number": 1,
+            "title": "Stack of bob/api",
+            "state": "open",
+            "merged_groups": landed,
+        }]);
+        f.assert_blocked(WEB, 1, &unmerged).await;
+        let detail = f.detail(WEB, 1).await;
+        for group in detail["groups"].as_array().unwrap() {
+            assert_eq!(group["gates"]["mergeable"], false);
+            assert_eq!(group["gates"]["dependencies"]["unmerged"], unmerged);
+        }
+        // The dependencies block the second group themselves, not through the first one.
+        assert_eq!(detail["groups"][1]["gates"]["blocked_above"], false);
+        let (status, body) = f.merge_groups(WEB, 1, 2, false).await;
+        assert_refused((status, body), StatusCode::CONFLICT, "not_mergeable");
+        f.merged(API, 1).await;
+    }
+    assert_eq!(f.detail(API, 1).await["proposal"]["state"], "merged");
+    let (status, body) = f.merge_groups(WEB, 1, 2, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn ready_to_merge_leaves_out_blocked_proposals_and_pages_the_rest() {
+    let f = Fixture::new(WEB, API).await;
+    for n in 1..=6 {
+        f.open(WEB, &f.alice, n).await;
+    }
+    f.open(API, &f.bob, 1).await;
+    f.open(API, &f.bob, 2).await;
+    f.merged(API, 2).await;
+    f.linked(WEB, 2, "bob/api#1", "depends_on").await;
+    f.linked(WEB, 5, "bob/api#1", "depends_on").await;
+    f.linked(WEB, 4, "bob/api#2", "depends_on").await;
+    f.linked(WEB, 6, "bob/api#1", "related").await;
+
+    let path = ProjectPath::parse(WEB).unwrap();
+    let list = async |ready_only, offset, limit| {
+        let filter = ProposalFilter {
+            sort: ProposalSort::Oldest,
+            ready_only,
+            offset,
+            limit: Some(limit),
+            ..ProposalFilter::default()
+        };
+        let page = service::list(&f.state, &f.dave, &path, filter)
+            .await
+            .unwrap();
+        let ready: Vec<(i64, bool)> = (page.proposals.iter())
+            .map(|proposal| (proposal.number, proposal.next_group_mergeable))
+            .collect();
+        (ready, page.more)
+    };
+    // Without the filter, each proposal of the page still has its own gate.
+    let all = [(1, true), (2, false), (3, true), (4, true), (5, false), (6, true)];
+    assert_eq!(list(false, 0, 10).await, (all.to_vec(), false));
+    assert_eq!(list(false, 4, 2).await, (all[4..].to_vec(), false));
+
+    assert_eq!(list(true, 0, 2).await, (vec![(1, true), (3, true)], true));
+    assert_eq!(list(true, 2, 2).await, (vec![(4, true), (6, true)], false));
+    f.merged(API, 1).await;
+    assert_eq!(list(true, 4, 2).await, (vec![(5, true), (6, true)], false));
+}
+
+#[tokio::test]
+async fn dependents_refresh_when_a_dependency_lands_or_closes() {
+    let f = Fixture::new(WEB, API).await;
+    f.open(WEB, &f.alice, 1).await;
+    for n in 1..=3 {
+        f.open(API, &f.bob, n).await;
+        f.linked(WEB, 1, &format!("bob/api#{n}"), "depends_on").await;
+    }
+    let stamp = || f.state.live.stamp(WEB);
+    // Reads touch nothing, so each change below shows by itself.
+    let before = stamp();
+    f.detail(WEB, 1).await;
+    assert_eq!(stamp(), before);
+
+    f.set_state(API, 1, "closed").await;
+    let closed = stamp();
+    assert!(closed > before);
+    f.merged(API, 2).await;
+    let merged = stamp();
+    assert!(merged > closed);
+    // A push that deletes the source bookmark closes the proposal through the indexer.
+    let head = f.detail(API, 3).await["proposal"]["head_commit_id"].clone();
+    let head = hex::decode(head.as_str().unwrap()).unwrap().into();
+    let deletion = vec![update("p3", Some(&head), None)];
+    super::push_pack(&f.app, API, Objects::new().finish(), deletion).await;
+    assert_eq!(f.detail(API, 3).await["proposal"]["state"], "closed");
+    assert!(stamp() > merged);
 }

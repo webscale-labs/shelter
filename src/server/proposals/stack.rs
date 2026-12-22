@@ -23,7 +23,8 @@
 //! - [`gates`] → [`MergeGates`] per group: role, approvals, checks ([`ChecksGate`]: passed,
 //!   failed, pending, or missing for the exact candidate; enforced when required and CI exists),
 //!   conflicts, verified signatures (after
-//!   [`Stack::verify_signatures`]), next in line, and drafts above. The gate types are wire DTOs
+//!   [`Stack::verify_signatures`]), the dependencies of the whole proposal
+//!   ([`DependencyGate`]), next in line, and drafts above. The gate types are wire DTOs
 //!   with snake_case names.
 //!
 //! # Choke points
@@ -59,11 +60,13 @@ use jj_lib::backend::SecureSig;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::revset::ResolvedRevsetExpression;
+use sea_orm::FromQueryResult;
 use treat::axum::http::StatusCode;
 
 use crate::server::entities::project;
 use crate::server::enums::ProjectRole;
 use crate::server::enums::ProposalReviewState;
+use crate::server::enums::ProposalState;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::num::saturating_i64;
@@ -683,6 +686,38 @@ pub struct SignatureGate {
     pub satisfied: bool,
 }
 
+/// A proposal that has not merged yet, though another one depends on it.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq, FromQueryResult)]
+pub struct UnmergedDependency {
+    /// The path of its project.
+    pub path: String,
+    pub number: i64,
+    pub title: String,
+    /// `draft`, `open`, or `closed`.
+    pub state: ProposalState,
+    /// How many of its merge groups landed already.
+    pub merged_groups: i64,
+}
+
+/// The proposals this one depends on ([`super::links`]). Each must have merged as a whole.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DependencyGate {
+    /// The dependencies that block the merge, by project and number.
+    pub unmerged: Vec<UnmergedDependency>,
+    pub satisfied: bool,
+}
+
+impl DependencyGate {
+    pub fn of(unmerged: Vec<UnmergedDependency>) -> Self {
+        Self {
+            satisfied: unmerged.is_empty(),
+            unmerged,
+        }
+    }
+}
+
 /// The merge gates of one unmerged group.
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -692,6 +727,8 @@ pub struct MergeGates {
     pub checks: ChecksGate,
     pub conflicts: ConflictGate,
     pub signatures: SignatureGate,
+    /// The same for every group: a dependency blocks the whole proposal.
+    pub dependencies: DependencyGate,
     /// The group is the first unmerged one.
     pub is_next: bool,
     pub draft: bool,
@@ -713,7 +750,7 @@ fn meets(caller: Option<ProjectRole>, required: ProjectRole) -> bool {
 /// The merge gates of each group of `stack` (Section 4, step 6), for a caller with the role
 /// `caller` (see [`meets`]). `statuses` lines up with `groups`, which are in merge order;
 /// `checks` does too, holding each group's checks gate when the project's checks run here (empty
-/// otherwise).
+/// otherwise). `dependencies` holds for every group.
 pub fn gates(
     stack: &Stack,
     groups: &[Group],
@@ -721,6 +758,7 @@ pub fn gates(
     settings: &MergeSettings,
     caller: Option<ProjectRole>,
     checks: &[ChecksGate],
+    dependencies: &DependencyGate,
 ) -> Vec<MergeGates> {
     debug_assert_eq!(groups.len(), statuses.len());
     let role = RoleGate {
@@ -767,6 +805,7 @@ pub fn gates(
             approvals.satisfied && checks.satisfied && conflicts.satisfied && signatures.satisfied;
         reports.push(MergeGates {
             mergeable: role.satisfied
+                && dependencies.satisfied
                 && ready
                 && !status.draft
                 && !draft_above
@@ -777,6 +816,7 @@ pub fn gates(
             checks,
             conflicts,
             signatures,
+            dependencies: dependencies.clone(),
             is_next: index == 0,
             draft: status.draft,
             draft_above,
@@ -1146,6 +1186,7 @@ mod tests {
                 ChecksGate::of(ChecksStatus::Passed),
                 ChecksGate::not_configured(),
             ],
+            &DependencyGate::of(Vec::new()),
         );
 
         let first = &reports[0];
@@ -1204,6 +1245,7 @@ mod tests {
             checks_pass: false,
             ..settings()
         };
+        let no_dependencies = DependencyGate::of(Vec::new());
 
         let reports = gates(
             &stack,
@@ -1212,6 +1254,7 @@ mod tests {
             &settings,
             Some(ProjectRole::Contributor),
             &[],
+            &no_dependencies,
         );
         assert!(!reports[0].role.satisfied && !reports[0].approvals.satisfied);
         assert!(!reports[0].signatures.satisfied);
@@ -1219,7 +1262,15 @@ mod tests {
         assert!(reports[1].approvals.satisfied && reports[1].signatures.satisfied);
         assert!(reports[1].blocked_above && !reports[1].mergeable);
 
-        let anonymous = gates(&stack, &groups, &statuses, &settings, None, &[]);
+        let anonymous = gates(
+            &stack,
+            &groups,
+            &statuses,
+            &settings,
+            None,
+            &[],
+            &no_dependencies,
+        );
         assert!(!anonymous[1].role.satisfied);
         let maintainer = gates(
             &stack,
@@ -1228,6 +1279,7 @@ mod tests {
             &settings,
             Some(ProjectRole::Maintainer),
             &[],
+            &no_dependencies,
         );
         assert!(maintainer[0].mergeable);
     }
