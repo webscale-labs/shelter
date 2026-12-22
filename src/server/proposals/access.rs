@@ -17,7 +17,8 @@ use crate::server::typeid::ProjectId;
 ///   them when the caller maintains the project.
 /// - `source_bookmarks`: the source bookmarks of bookmark proposals.
 /// - `target_bookmarks`: the target bookmarks of all of them.
-/// - `trunk`: the rules of the default bookmark ([`merge_rules`]): the caller may create, move, or
+/// - `trunk`: the rules of the default bookmark and, in a wiki, of the bookmarks that releases pin,
+///   which the push itself reads ([`merge_rules`]): the caller may create, move, or
 ///   delete it only when `trunk_moved_by_admin_push` is set and the caller is a project admin
 ///   ([`project_admin`]); the commits a move lands must follow `trunk_merge_changes_signed`
 ///   and `trunk_merge_server_signed` (with the [`KeyRing`], loaded only then) and

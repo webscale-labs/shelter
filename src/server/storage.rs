@@ -31,6 +31,7 @@
 //! in the same statement, and a move or a deletion of the parent takes its subprojects along in
 //! one transaction.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::Path;
@@ -66,6 +67,7 @@ use crate::server::num::saturating_i64;
 use crate::server::pack_file::PackFile;
 use crate::server::project::MOVE_PREFIX;
 use crate::server::project::SERVER_CLIENT;
+use crate::server::typeid;
 
 pub const PACKS: &str = "packs";
 pub const CLONES: &str = "clones";
@@ -360,6 +362,10 @@ pub struct Updated {
     /// The operation that records the update.
     pub op: pb::StoredOperation,
 }
+
+/// The bookmarks of a subproject that releases of its parent pin
+/// ([`release_pins`](crate::server::release_pins)), each with the tags of those releases.
+pub type PinnedBookmarks = BTreeMap<String, Vec<String>>;
 
 /// What [`Storage::release_expired`] released.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -868,8 +874,30 @@ impl Storage {
         project: ProjectId,
         op: &pb::StoredOperation,
     ) -> ApiResult<bool> {
+        self.publish_op_under(project, op, None).await
+    }
+
+    /// The bookmarks of `project` that releases pin.
+    pub async fn pinned_bookmarks(&self, project: ProjectId) -> ApiResult<PinnedBookmarks> {
+        read_pinned_bookmarks(&mut *self.pool.acquire().await?, project).await
+    }
+
+    /// [`Storage::publish_op`] of an operation that was checked against the release pins
+    /// `pinned`: when a release has set or dropped one since, it also returns `false` and
+    /// publishes nothing, so that the caller checks again.
+    pub async fn publish_op_under(
+        &self,
+        project: ProjectId,
+        op: &pb::StoredOperation,
+        pinned: Option<&PinnedBookmarks>,
+    ) -> ApiResult<bool> {
         let mut tx = self.queue.begin().await?;
         if !insert_op(&mut *tx, project, op).await? {
+            return Ok(false);
+        }
+        if let Some(pinned) = pinned
+            && read_pinned_bookmarks(&mut *tx, project).await? != *pinned
+        {
             return Ok(false);
         }
         for pack_id in &op.packs {
@@ -1371,6 +1399,25 @@ async fn read_latest_op(
     .fetch_optional(conn)
     .await?;
     bytes.map(|bytes| decode_op(&bytes)).transpose()
+}
+
+async fn read_pinned_bookmarks(
+    conn: &mut sqlx::SqliteConnection,
+    project: ProjectId,
+) -> ApiResult<PinnedBookmarks> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT p.bookmark, r.tag FROM release_subproject_pins p \
+         JOIN releases r ON r.id = p.release_id \
+         WHERE p.subproject_id = ? AND p.bookmark IS NOT NULL ORDER BY p.bookmark, r.tag",
+    )
+    .bind(typeid::ProjectId::from_uuid(project.uuid()).into_string())
+    .fetch_all(conn)
+    .await?;
+    let mut pinned = PinnedBookmarks::new();
+    for (bookmark, tag) in rows {
+        pinned.entry(bookmark).or_default().push(tag);
+    }
+    Ok(pinned)
 }
 
 /// Inserts an operation and applies its pin deltas to `shelter_pins`. Returns `false` (and

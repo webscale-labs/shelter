@@ -411,8 +411,9 @@ anything.
 | `git.sign-on-push` is set | Your unsigned commits are signed before planning (not on `--dry-run`) | Same |
 | `-c`/`--named` and the push fails or is a dry run | No bookmark is created | Bookmarks may be kept |
 | A bookmark name is reserved for proposal refs (`pr-N` or `pr-N/...`) | Refused with `-b`, `-c` and `--named`; skipped with a warning otherwise (`pr-N@<remote>` refs are skipped silently) | n/a |
-| The push creates, moves or deletes the default bookmark, and the project disallows direct pushes to it or you are not a project admin | Server refuses (`403 trunk_push_forbidden`); the message is shown with a hint to use `shl proposal` | n/a |
-| A commit landing on the default bookmark is not signed with a verified key, or is conflicted, under the project's trunk rules | Server refuses (`409 unsigned_commits` when a commit isn't signed with a verified key, else `409 trunk_rule`; the message names the commits); for signatures, a hint shows the jj signing setup and `shl key add` ([Signing](#signing)) | n/a |
+| The push creates, moves or deletes the default bookmark or, in a wiki, a bookmark that a release pins, and the project disallows direct pushes to it or you are not a project admin | Server refuses (`403 trunk_push_forbidden`); the message is shown with a hint to use `shl proposal` | n/a |
+| The push deletes a bookmark that a release pins | Server refuses for everyone (`409 bookmark_pinned`); the message names the releases. A maintainer can give them another wiki version first | n/a |
+| A commit landing on such a bookmark is not signed with a verified key, or is conflicted, under the project's trunk rules | Server refuses (`409 unsigned_commits` when a commit isn't signed with a verified key, else `409 trunk_rule`; the message names the commits); for signatures, a hint shows the jj signing setup and `shl key add` ([Signing](#signing)) | n/a |
 
 Rewriting a pushed commit and pushing again is allowed, because the lease
 still matches. This is the normal jj workflow.

@@ -973,7 +973,7 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 400 | `bad_clone_id` | The clone hash is not 64 lower-case hex characters. |
 | 401 | `unauthorized` | The request carries no credentials, credentials of another scheme, a wrong, expired or revoked token, or an `Authorization` header that isn't visible ASCII (§7.2). |
 | 403 | `forbidden` | The token is valid but its user is refused (banned), or the caller may not make the request: a create under another owner, a `PATCH` or `DELETE` by a non-maintainer, a `PATCH` that changes the default bookmark by a caller who isn't a project admin, a move by a caller who is neither the owner nor a server administrator, or a move under another owner (§7.2, §5.13.1). |
-| 403 | `trunk_push_forbidden` | A push creates, moves or deletes the default bookmark without the right to (§5.11.6b). |
+| 403 | `trunk_push_forbidden` | A push creates, moves or deletes a protected bookmark without the right to (§5.11.6b). |
 | 404 | `not_found` | Unknown route or endpoint. |
 | 404 | `project_not_found` | The project doesn't exist, was moved away or deleted (§5.13, §5.14), or is still being moved to this path. |
 | 404 | `unknown_commit` | `FetchRequest.wants` names a commit the server lacks. |
@@ -983,8 +983,9 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 409 | `project_exists` | Creation of an existing project, or a move onto one. |
 | 409 | `project_id_mismatch` | The project at the path doesn't have the `project_id` a `PATCH` or `DELETE` names. |
 | 409 | `concurrent_push` | The push, or a `PATCH` or `DELETE`, lost the race for the next operation 5 times. |
-| 409 | `unsigned_commits` | A push moves the default bookmark to a landing commit without a verified signature (§5.11.6b). The message names the bookmark and the commits, also any conflicted ones. |
-| 409 | `trunk_rule` | A push moves the default bookmark to conflicted commits, all of them signed if the project requires it (§5.11.6b). The message names the bookmark and the commits. |
+| 409 | `bookmark_pinned` | A push deletes a bookmark that a release pins (§5.11.6b). The message names the bookmark and the releases. |
+| 409 | `unsigned_commits` | A push moves a protected bookmark to a landing commit without a verified signature (§5.11.6b). The message names the bookmark and the commits, also any conflicted ones. |
+| 409 | `trunk_rule` | A push moves a protected bookmark to conflicted commits, all of them signed if the project requires it (§5.11.6b). The message names the bookmark and the commits. |
 | 413 | `too_large` | A body exceeds its limit (§4.6), or a `has` request lists more than 50,000 IDs. |
 | 429 | `rate_limited` | Too many authentication attempts; retry after the `Retry-After` header. |
 | 500 | `internal` | Storage failure or another server-side fault. |
@@ -1411,10 +1412,13 @@ In a `RefUpdate`, unset `expected` means "the ref must not exist", unset
    e. If any result is STALE or INVALID: reject (§5.11.5).
    f. If no result is UPDATED: accept without writing (§5.11.5).
    g. Verify closure (§5.11.6)                       → 400 missing_object
-   g'. Apply the default bookmark rules (§5.11.6b)  → 403 trunk_push_forbidden /
-                                                      409 unsigned_commits / trunk_rule
-   h. Write operation seq+1 only if absent: exactly one writer creates a
-      given sequence number. If it already exists, continue at (a).
+   g'. Apply the rules of protected bookmarks (§5.11.6b)
+                                                    → 403 trunk_push_forbidden /
+                                                      409 bookmark_pinned /
+                                                      unsigned_commits / trunk_rule
+   h. Write operation seq+1 only if absent, and only if the bookmarks that
+      releases pin are still those of (g'): exactly one writer creates a
+      given sequence number. Otherwise continue at (a).
    i. Publish the overlay packs and return accepted.
 4. → 409 concurrent_push
 ```
@@ -1527,25 +1531,38 @@ fast-forward pins nothing, since the old target stays reachable from the new
 one. Pushes pin whoever the caller is. Only commits not
 pinned yet are recorded.
 
-Server-side operations (opening, closing and merging proposals) may pin
-further commits. Operations store only these deltas; the pin set is kept
+Server-side operations (opening, closing and merging proposals, publishing a
+release, and setting the wiki version of one) may pin further commits. Operations store only these deltas; the pin set is kept
 beside the operation log and survives compaction, prune, edits and moves. Pins
 last forever unless an operator removes them with `shelter-server unpin`
 (recorded as the operation's `removed_pins`), after which a prune can remove
 the commits (see `docs/storage.md`).
 
-#### 5.11.6b The default bookmark *(reference behavior)*
+#### 5.11.6b Protected bookmarks *(reference behavior)*
 
-Direct pushes to the project's default bookmark ("trunk") follow the
-project's settings. An update of the default bookmark that the evaluation
+The protected bookmarks of a project are its default bookmark ("trunk") and,
+in a project's wiki (§2.9), every bookmark that a published release of the
+project **pins** as its version of the wiki. Direct pushes to them follow the
+project's settings; a wiki has those of its parent. Pushes to any other
+bookmark are open to every user who can read the project.
+
+An update of a protected bookmark that the evaluation
 found `UPDATED` (a create, move or delete) is allowed only when the project
 allows direct admin pushes (`trunk_moved_by_admin_push`) **and** the caller is
 a project admin: a server administrator, the project's owner, or a
 collaborator with the accepted role `admin`. Otherwise the whole push fails
 with `403 trunk_push_forbidden`, message
-`pushing the default bookmark {name} needs a project admin, with direct admin pushes allowed in the project settings; open a proposal instead`.
+`pushing {bookmark} needs a project admin, with direct admin pushes allowed in the project settings; open a proposal instead`,
+where `{bookmark}` is `the default bookmark {name}` or
+`the bookmark {name}, pinned by the release {tag},`.
 
-When an allowed push creates or moves the default bookmark, its **landing
+Nobody can delete a pinned bookmark, whether or not it is the default one:
+the whole push fails with `409 bookmark_pinned`, whoever the caller is. A
+maintainer can give the release another version, or none, through the REST API
+or the web. A bookmark is protected from the moment that the first release
+pins it until the last one no longer does.
+
+When an allowed push creates or moves a protected bookmark, its **landing
 commits** are those reachable from the new target and not from the old one
 (for a create, every commit reachable from the new target except the root
 commit). With `trunk_merge_changes_signed`, every landing commit must carry a
@@ -1561,12 +1578,13 @@ unverified.
 With `trunk_merge_no_conflicts`, no landing commit may be conflicted. A
 violation fails the whole push with `409 unsigned_commits` when a landing
 commit has no verified signature, else with `409 trunk_rule`, message
-`the default bookmark {name} only takes commits that follow its rules; not signed with a verified key: {hex}, …; conflicted: {hex}, …`
+`{bookmark} only takes commits that follow its rules; not signed with a verified key: {hex}, …; conflicted: {hex}, …`
 (each part only when it applies). A delete lands nothing. Nothing is written
 on either error, so a client can fix the commits and push again.
 
-Proposal merges are not pushes: the server moves the default bookmark itself,
-after the proposal's own merge gates.
+Proposal merges are not pushes: the server moves the target bookmark itself,
+after the proposal's own merge gates, also when it is protected. A merge
+never deletes a pinned bookmark, and never moves one that is its source.
 
 Which bookmark is the default, and these rules, are themselves changed only by
 a project admin: a `PATCH` that changes `default_bookmark` needs one

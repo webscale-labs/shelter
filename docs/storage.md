@@ -58,7 +58,7 @@ number**. Each `StoredOperation` holds:
   operation (for the audit log and for incremental reloads);
 * `added_pins` and `removed_pins`: the commits the operation pins for
   proposal history (§5.11.6a of the
-  [specification](protocol/specification.md)) or unpins (`shelter-server
+  [specification](protocol/specification.md)) or for a release, or unpins (`shelter-server
   unpin`);
 * `timestamp_millis`, `description`, `client`.
 
@@ -76,7 +76,10 @@ fast-forward pins nothing.
 writer can create a given sequence number. A writer that loses the race
 reloads the new operation, re-validates its push against it, and tries
 again. The same transaction marks the packs the operation lists as
-published and applies its pin deltas.
+published and applies its pin deltas. For a push or a merge that changes
+bookmarks of a wiki, it also checks that the bookmarks that releases pin are
+still the ones the change was checked against, and otherwise the writer starts
+over as well.
 
 **Refreshing.** When a newer operation only adds packs, the server loads the
 indexes of the added packs into its in-memory state. When the new
@@ -215,10 +218,12 @@ If every object is reachable, prune writes nothing. `--dry-run` reports the
 counts without writing anything. A running server rebuilds the project's
 index when it sees the operation.
 
-**Pinned commits.** Proposal history is pinned forever: a force-push that
-replaces a proposal head, or a non-fast-forward move of an open proposal's
-source or target bookmark, pins the old head, and prune keeps it. A secret
-that reached such a ref is therefore not removed by prune alone. Unpin it
+**Pinned commits.** The commit of a release is pinned, and so is a commit of
+the wiki that a release shows as a fixed change, also after the release shows
+another one. Proposal history is pinned forever: a force-push that replaces a
+proposal head, or a non-fast-forward move of an open proposal's source or
+target bookmark, pins the old head, and prune keeps it. A secret that reached
+such a ref is therefore not removed by prune alone. Unpin it
 first, then prune:
 
 ```sh

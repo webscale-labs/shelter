@@ -113,8 +113,14 @@
 //! | Write | Body | Effect |
 //! | --- | --- | --- |
 //! | `POST releases` | [`ReleaseBody`](crate::server::releases::ReleaseBody) | saves a draft, or publishes with `publish` (`201`) |
-//! | `PATCH releases/{tag}` | [`ReleasePatch`](crate::server::releases::ReleasePatch) | edits a draft, and publishes it with `publish` |
+//! | `PATCH releases/{tag}` | [`ReleasePatch`](crate::server::releases::ReleasePatch) | edits a draft, and publishes it with `publish`; with only `wiki`, sets the wiki version of a published release |
 //! | `DELETE releases/{tag}` | — | deletes a draft (`204`) |
+//!
+//! The `wiki` of a release ([`WikiVersion`](crate::server::release_pins::WikiVersion)) is
+//! `{ "kind": "tag" }` (the default), `{ "kind": "bookmark", "name": "v1" }`,
+//! `{ "kind": "change", "name": "kxqpzsnm" }`, or `{ "kind": "none" }`. A version that can't be
+//! pinned is `400 bad_wiki_version`, `404 wiki_not_found` or `wiki_version_not_found`, or `409`
+//! `wiki_version_required` or `wiki_conflicted` ([`release_pins`](crate::server::release_pins)).
 //!
 //! Other writes answer `404 not_found`.
 //!

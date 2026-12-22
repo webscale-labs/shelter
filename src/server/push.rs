@@ -35,16 +35,28 @@
 //!    fast-forward keeps the old target reachable), plus the publisher's
 //!    extra pins; only commits not pinned yet. Prune keeps pinned commits
 //!    ([`Project::pinned_commits`]), so proposal history stays readable.
-//! 5. A protocol push that changes the project's default bookmark (trunk)
-//!    follows [`PushContext::trunk`] ([`check_trunk`]): without the right to
-//!    push it, the whole request fails with `403 trunk_push_forbidden`; a move
-//!    whose landing commits (reachable from the new target, not from the old)
-//!    break `trunk_merge_changes_signed` fails with `409 unsigned_commits`, and
-//!    one that only breaks `trunk_merge_no_conflicts` with `409 trunk_rule`.
-//!    Server publishes are exempt.
+//! 5. The protected bookmarks are the project's default bookmark (trunk) and,
+//!    in a wiki, each bookmark that a release pins
+//!    ([`release_pins`](crate::server::release_pins)). [`check_protected`]
+//!    refuses a change of one that isn't allowed:
+//!    - Nobody deletes a pinned bookmark (`409 bookmark_pinned`), neither with
+//!      a push nor with a merge.
+//!    - A protocol push that changes a protected bookmark follows
+//!      [`PushContext::trunk`]: without the right to push it, the whole
+//!      request fails with `403 trunk_push_forbidden`; a move whose landing
+//!      commits (reachable from the new target, not from the old) break
+//!      `trunk_merge_changes_signed` fails with `409 unsigned_commits`, and
+//!      one that only breaks `trunk_merge_no_conflicts` with `409 trunk_rule`.
+//!    - The server itself moves a pinned bookmark only as the target of a
+//!      merge ([`PushContext::target_bookmarks`]), whose gates checked it.
+//!      Its other changes of trunk are exempt.
 //! 6. A new operation `seq + 1` is written with create-if-absent. If another
-//!    server process won the race, the push is re-evaluated against the new
-//!    state and retried.
+//!    server process won the race, or a release set or dropped a pin since
+//!    step 5 read them ([`Storage::publish_op_under`]), the push is
+//!    re-evaluated against the new state and retried. So a pin protects its
+//!    bookmark from the moment that it is stored.
+//!
+//! [`Storage::publish_op_under`]: crate::server::storage::Storage::publish_op_under
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -57,6 +69,7 @@ use bytes::Bytes;
 use shelter_proto::ObjectKind;
 use shelter_proto::http::error_code;
 use shelter_proto::http::is_valid_ref_name;
+use shelter_proto::http::split_subproject_path;
 use shelter_proto::pb;
 use shelter_proto::pb::RefKind;
 use shelter_proto::pb::ref_update_result::Outcome;
@@ -81,6 +94,7 @@ use crate::server::proposals::rows;
 use crate::server::server_signing;
 use crate::server::signing::KeyRing;
 use crate::server::storage::MAX_PUBLISH_ATTEMPTS;
+use crate::server::storage::PinnedBookmarks;
 use crate::server::storage::now_millis;
 
 /// Facts from the database that a push needs, gathered before the write lock.
@@ -92,16 +106,17 @@ pub struct PushContext {
     pub source_bookmarks: HashSet<String>,
     /// Bookmarks that are an open proposal's `to_bookmark`: their old target is pinned on a non-fast-forward move.
     pub target_bookmarks: HashSet<String>,
-    /// The rules of protocol pushes to the default bookmark, which
+    /// The rules of protocol pushes to the protected bookmarks, which
     /// [`proposals::access::push_context`](crate::server::proposals::access::push_context)
     /// always sets for a protocol push. `None` applies none: server publishes, which
     /// [`Authority::Server`] exempts anyway, and tests of the push logic alone.
     pub trunk: Option<TrunkRules>,
 }
 
-/// The rules of a protocol push to the project's default bookmark (trunk).
+/// The rules of a protocol push to the project's default bookmark (trunk), and to the bookmarks
+/// that releases pin.
 pub struct TrunkRules {
-    /// Whether the caller may create, move, or delete the default bookmark:
+    /// Whether the caller may create, move, or delete such a bookmark:
     /// `trunk_moved_by_admin_push` is set and the caller is a project admin.
     pub may_push: bool,
     /// `trunk_merge_server_signed`: signatures by this server count as verified.
@@ -347,11 +362,8 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
         }
 
         verify_closure(project, &overlay).await?;
-        if request.authority == Authority::Protocol
-            && let Some(rules) = &request.context.trunk
-        {
-            check_trunk(project, &overlay, rules, &changes).await?;
-        }
+        let pinned = pinned_bookmarks(project, &changes).await?;
+        check_protected(project, &overlay, &request, pinned.as_ref(), &changes).await?;
 
         let [bookmarks, tags, proposals] = refs;
         let seq = current.seq + 1;
@@ -384,7 +396,11 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
             added_pins: added_pins.into_iter().collect(),
             removed_pins: Vec::new(),
         };
-        if !project.storage.publish_op(project.id, &op).await? {
+        let published = project
+            .storage
+            .publish_op_under(project.id, &op, pinned.as_ref())
+            .await?;
+        if !published {
             tracing::info!(project = %project.key, seq, "lost race for operation; retrying push");
             continue;
         }
@@ -405,8 +421,94 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
     ))
 }
 
-/// Applies the trunk `rules` to the change of the project's default bookmark
-/// among `changes`, if any:
+/// The pinned bookmarks of the project, for a push whose `changes` include a
+/// bookmark. `None` when no pin matters: releases pin only subprojects.
+async fn pinned_bookmarks(
+    project: &Project,
+    changes: &[pb::RefChange],
+) -> ApiResult<Option<PinnedBookmarks>> {
+    let relevant = split_subproject_path(project.key.as_str()).is_some()
+        && changes
+            .iter()
+            .any(|change| change.kind() == RefKind::Bookmark);
+    if !relevant {
+        return Ok(None);
+    }
+    project.storage.pinned_bookmarks(project.id).await.map(Some)
+}
+
+/// `the release v1`, or `the releases v1, v2`.
+fn named_releases(tags: &[String]) -> String {
+    let noun = if tags.len() == 1 {
+        "release"
+    } else {
+        "releases"
+    };
+    format!("the {noun} {}", tags.join(", "))
+}
+
+/// The refusal to delete or move the bookmark `name`, or to rewrite it with a
+/// merge, because the releases `tags` pin it. `why` says what was refused.
+pub fn bookmark_pinned(name: &str, tags: &[String], why: &str) -> ApiError {
+    ApiError::conflict(
+        error_code::BOOKMARK_PINNED,
+        format!(
+            "the bookmark {name} is the wiki version of {}, {why}",
+            named_releases(tags)
+        ),
+    )
+}
+
+/// Checks the changes of protected bookmarks among `changes`, as step 5 of the
+/// module documentation says.
+async fn check_protected(
+    project: &Project,
+    overlay: &Overlay,
+    request: &Publish<'_>,
+    pinned: Option<&PinnedBookmarks>,
+    changes: &[pb::RefChange],
+) -> ApiResult<()> {
+    let trunk = &project.config.default_bookmark;
+    for change in changes
+        .iter()
+        .filter(|change| change.kind() == RefKind::Bookmark)
+    {
+        let name = &change.name;
+        let releases = pinned.and_then(|pinned| pinned.get(name));
+        if let Some(tags) = releases
+            && change.new_target.is_none()
+        {
+            let why = "so nobody can delete it until no release shows it";
+            return Err(bookmark_pinned(name, tags, why));
+        }
+        match request.authority {
+            Authority::Protocol => {
+                let bookmark = match releases {
+                    _ if name == trunk => format!("the default bookmark {name}"),
+                    Some(tags) => {
+                        format!("the bookmark {name}, pinned by {},", named_releases(tags))
+                    }
+                    None => continue,
+                };
+                if let Some(rules) = &request.context.trunk {
+                    check_rules(project, overlay, rules, &bookmark, change).await?;
+                }
+            }
+            Authority::Server => {
+                if let Some(tags) = releases
+                    && !request.context.target_bookmarks.contains(name)
+                {
+                    let why = "so only a merge into it moves it; try again";
+                    return Err(bookmark_pinned(name, tags, why));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applies `rules` to the `change` of the protected bookmark that `bookmark`
+/// describes:
 ///
 /// - without [`TrunkRules::may_push`], creating, moving, or deleting it fails
 ///   with `403 trunk_push_forbidden`;
@@ -415,25 +517,19 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
 ///   `409 unsigned_commits`, and otherwise one that is conflicted (with
 ///   `no_conflicts`) with `409 trunk_rule`; the message names the bookmark and
 ///   the commits of each broken rule.
-async fn check_trunk(
+async fn check_rules(
     project: &Project,
     overlay: &Overlay,
     rules: &TrunkRules,
-    changes: &[pb::RefChange],
+    bookmark: &str,
+    change: &pb::RefChange,
 ) -> ApiResult<()> {
-    let trunk = &project.config.default_bookmark;
-    let Some(change) = changes
-        .iter()
-        .find(|change| change.kind() == RefKind::Bookmark && change.name == *trunk)
-    else {
-        return Ok(());
-    };
     if !rules.may_push {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             error_code::TRUNK_PUSH_FORBIDDEN,
             format!(
-                "pushing the default bookmark {trunk} needs a project admin, with direct admin \
+                "pushing {bookmark} needs a project admin, with direct admin \
                  pushes allowed in the project settings; open a proposal instead"
             ),
         ));
@@ -494,7 +590,7 @@ async fn check_trunk(
     Err(ApiError::conflict(
         code,
         format!(
-            "the default bookmark {trunk} only takes commits that follow its rules; {}",
+            "{bookmark} only takes commits that follow its rules; {}",
             reasons.join("; ")
         ),
     ))
@@ -604,7 +700,7 @@ fn knows_commit(project: &Project, overlay: &Overlay, id: &Bytes) -> bool {
 
 /// Returns a ref in `refs` whose name is a `/`-path prefix of `name`, or of
 /// which `name` is a prefix: the two could not both exist as Git refs.
-fn path_conflict<'a>(refs: &'a BTreeMap<String, pb::RefTarget>, name: &str) -> Option<&'a str> {
+pub(crate) fn path_conflict<'a, T>(refs: &'a BTreeMap<String, T>, name: &str) -> Option<&'a str> {
     for (i, _) in name.match_indices('/') {
         if let Some((other, _)) = refs.get_key_value(&name[..i]) {
             return Some(other);

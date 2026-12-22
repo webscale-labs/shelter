@@ -1,6 +1,6 @@
 # Embedded Subprojects and Wikis (Design)
 
-Status: Paths (S1), the lifecycle (S2), roles and rules (S3), and shared proposals (S4) are implemented: a subproject path is valid everywhere, a subproject moves and goes with its parent, follows the parent's roles and merge rules, and shows its proposals with the parent's. Nothing creates one for users yet. The rest is design. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
+Status: Paths (S1), the lifecycle (S2), roles and rules (S3), shared proposals (S4), and release pins (R1) are implemented: a subproject path is valid everywhere, a subproject moves and goes with its parent, follows the parent's roles and merge rules, shows its proposals with the parent's, and each release of the parent can pin a version of its wiki. Nothing creates a wiki for users yet. The rest is design. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
 
 ## Decisions
 
@@ -28,18 +28,42 @@ Status: Paths (S1), the lifecycle (S2), roles and rules (S3), and shared proposa
 
 ### Release pins
 
-`release_subproject_pins`: `release_id`, `subproject_id`, and either `bookmark` or `change_id` with `commit_id`. `UNIQUE (release_id, subproject_id)`.
+`release_subproject_pins`: `release_id`, `subproject_id`, and either `bookmark` or `change_id` with `commit_id`. The primary key is `(release_id, subproject_id)`, so a release has at most one pin for each subproject. The code is `src/server/release_pins.rs`.
 
 | Pin | Readers see | Use |
 | --- | --- | --- |
 | Bookmark | The bookmark's current target, so docs can still be corrected | Supported releases (default) |
 | Change | The recorded `commit_id` | Releases whose docs are finished |
 
-A change ID alone is not a frozen pin, because rewriting the change gives it a new commit. The pin therefore records the commit, which must also be kept from pruning like other pinned commits.
+A change ID alone is not a frozen pin, because rewriting the change gives it a new commit. The pin therefore records the commit, which the wiki keeps from being pruned like other pinned commits, also after the release gets another pin. Only an operator's `shelter-server unpin` lets it go.
 
-Publishing release `v0.4.2` creates the wiki bookmark `v0.4.2` at the wiki's trunk and pins the release to it. The release form lets a maintainer choose another bookmark or a change. If the bookmark already exists, publishing pins it where it is. The pin of a published release can still change, because releases older than the wiki have none.
+A maintainer names the version (`WikiVersion`, `{ kind, name }`) in the release form, with REST, or on a published release:
 
-The release and the wiki bookmark live in different stores, so they can't share a transaction. Publishing must be safe to retry after a failure between the two.
+| `kind` | `name` | Pins |
+| --- | --- | --- |
+| `tag` (default) | — | The wiki bookmark with the tag's name. It is created at the wiki's trunk if the wiki doesn't have it, and otherwise pinned where it is. |
+| `bookmark` | A bookmark, which must exist | That bookmark |
+| `change` | A change ID, or any revision of the wiki that names one commit | That commit |
+| `none` | — | Nothing |
+
+A draft keeps the choice as JSON in `releases.wiki`, and it is checked when the draft is published. What the default gives depends on the wiki:
+
+| Wiki | Publishing without a choice |
+| --- | --- |
+| No wiki, or a wiki without bookmarks | No pin, since there are no docs |
+| The tag can't be a bookmark: `pr-N` and `pr-N/…`, or `v1/x` when the wiki has `v1` | `409 wiki_version_required`: the maintainer has to choose |
+| The wiki has bookmarks, but no trunk | `409 wiki_version_required` |
+| Trunk, or the bookmark with the tag's name, has conflicts | `409 wiki_conflicted`, as for a conflicted version that is named |
+
+The other refusals are `400 bad_wiki_version`, `404 wiki_not_found`, and `404 wiki_version_not_found`.
+
+**Changing a pin.** The pin is the only part of a published release that can change, because releases older than the wiki have none. Only maintainers of the parent change it. `none` drops it.
+
+**Deletion.** Pins go with their wiki and with their release, which goes only with its project. The releases of a deleted wiki have no version then. A wiki that is created again later is another project, so it starts without pins, also when it has the same bookmarks. A draft keeps its choice, which has to exist in the new wiki. A move of the parent changes nothing.
+
+**Publishing order.** The release and the wiki bookmark live in different stores, so they can't share a transaction. The bookmark is created after everything else but the release row, and the row and the pin are written in one transaction. A failure in between leaves an ordinary bookmark, which a second try pins where it is. The module documentation of `src/server/releases.rs` has all steps.
+
+**Races.** The transaction of the pin reads the wiki's latest operation and refuses a bookmark that has moved or gone since it was looked up (`409 stale_state`). A push or a merge reads the pins, and its operation is written only if they are still the same (`Storage::publish_op_under`). So whichever comes first, a stored pin has its bookmark, and the bookmark is protected. This also holds between several server processes.
 
 ## Proposals
 
@@ -71,7 +95,7 @@ Git, `shl`, and REST addresses of a subproject don't redirect.
 
 Subprojects use the parent's merge role, approval, signature, and conflict rules, and its rule for direct pushes to trunk, with two differences:
 
-- **Pinned bookmarks are protected** (R1, not implemented). Today only the default bookmark restricts direct pushes ([proposals.md](proposals.md), D1). A bookmark that a published release pins needs the same restriction. Otherwise any signed-in user could change published docs without review.
+- **Pinned bookmarks are protected.** Otherwise any signed-in user could change published docs without review. A bookmark that a release pins takes the same direct pushes as trunk: from project admins, if the project allows it, with the parent's signature and conflict rules ([proposals.md](proposals.md), D1). Proposals to it merge with the usual gates. Nobody can delete it, neither with a push nor with a merge (`409 bookmark_pinned`). A merge that lands a pinned bookmark somewhere else leaves the bookmark where it is, and one that lands only a part of it is refused. The protection starts with the first pin and ends when the last one is dropped. Other bookmarks stay open to every user who can read the project.
 - **A wiki doesn't require checks.** It may have no flake, so the parent's required checks could never pass. The server queues no sandbox job for a wiki, neither for its trunk and proposals nor for its Flake page, and nobody can start one.
 
 ## Wiki
@@ -107,10 +131,10 @@ The [wireframe](https://www.figma.com/design/kvt8GNnser5LBXjxyDZHOH/Shelter?node
 
 - File paths lose the `docs/wiki/` prefix, and the note about `docs/wiki/` goes.
 - "Commit straight to trunk" names the bookmark being edited.
-- The New release page gains the wiki version field.
+- The New release page gains the wiki version field, and a release shows its version (both implemented).
 - The proposal list gains the tag and the filter.
 
 ## Open questions
 
-1. Which kinds come after the wiki, and can users define their own? Each kind chooses its page, whether publishing creates a bookmark, and whether checks are required.
+1. Which kinds come after the wiki, and can users define their own? Each kind chooses its page, whether publishing creates a bookmark, and whether checks are required. The table of pins has room for them, but the `wiki` field of a release names only the wiki.
 2. Should a docs fix for an old release offer to propose the same change to trunk?

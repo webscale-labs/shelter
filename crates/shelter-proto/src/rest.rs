@@ -1,6 +1,6 @@
 //! The JSON REST API below [`REST_PREFIX`]: the request bodies a client sends and the response
-//! fields it reads. Names are snake_case on the wire. Responses carry more fields than these
-//! types declare; deserializing ignores the rest.
+//! fields it reads. Names are snake_case on the wire, except in a [`Release`]. Responses carry
+//! more fields than these types declare; deserializing ignores the rest.
 
 use std::fmt;
 use std::ops::Deref;
@@ -233,6 +233,22 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// What a [`WikiVersion`] names.
+    WikiVersionKind ("wiki version kind") {
+        /// The bookmark with the name of the release's tag. A response never has it for a
+        /// published release.
+        Tag => "tag",
+        /// The bookmark `name`, whose current target the release shows.
+        Bookmark => "bookmark",
+        /// The change `name` as it was when the version was set. A request can name it with any
+        /// revision of the wiki.
+        Change => "change",
+        /// No version of the wiki.
+        None => "none",
+    }
+}
+
 /// The body of `POST …/projects/{owner}/{name}/proposals`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateProposal {
@@ -454,6 +470,43 @@ pub struct SetProposal {
 pub struct FailedMerge {
     pub proposal: SetProposal,
     pub error: MergeFailure,
+}
+
+/// The version of a project's wiki that a release shows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WikiVersion {
+    pub kind: WikiVersionKind,
+    /// Only for a bookmark or a change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<Text>,
+}
+
+/// The body of `PATCH …/releases/{tag}` that sets the wiki version of a release, also of a
+/// published one, which takes no other field.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetReleaseWiki {
+    pub wiki: WikiVersion,
+}
+
+/// A release (`…/releases/{tag}`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Release {
+    pub tag: Text,
+    pub title: Text,
+    /// What a draft chose, or what a published release shows; none without a version.
+    pub wiki: Option<WikiVersion>,
+    /// The commit of the wiki that a published release shows now.
+    pub wiki_commit: Option<ReleaseCommit>,
+}
+
+/// A commit of a [`Release`].
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseCommit {
+    pub commit_id: Text,
+    /// Reverse hex.
+    pub change_id: Text,
 }
 
 /// A signing key of the caller (`…/user/signing-keys`).

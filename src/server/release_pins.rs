@@ -1,0 +1,472 @@
+//! Release pins: the version of a project's wiki that each of its published releases shows.
+//!
+//! A pin (`release_subproject_pins`) is one of two kinds:
+//!
+//! - **A bookmark** of the wiki. Readers see its current target, so the docs of a release can
+//!   still be corrected. The bookmark is protected like the wiki's trunk for as long as a release
+//!   pins it, and nobody can delete it ([`push`](crate::server::push)).
+//! - **A fixed change.** Readers see the commit that the change had when the pin was set. The pin
+//!   records that commit, because a rewrite gives the change a new one, and the wiki keeps it from
+//!   being pruned, also after the release gets another pin.
+//!
+//! Maintainers name the version with a [`WikiVersion`]. The default is the wiki bookmark with the
+//! name of the release's tag, which publishing creates at the wiki's trunk. If the bookmark exists
+//! already, it is pinned where it is and never moved.
+//!
+//! Setting a pin takes three steps, so that a failure leaves nothing that a second try can't use:
+//!
+//! 1. [`plan`] finds the commit and refuses a version that can't be pinned. It writes nothing.
+//! 2. [`prepare`] creates the bookmark, or keeps the commit of a fixed change from being pruned.
+//! 3. [`store`] writes the pin, in the transaction of the release row. That transaction holds
+//!    SQLite's write lock and reads the wiki's latest operation, so the pin is stored only if the
+//!    bookmark is still where [`plan`] found it (else `409 stale_state`). A push or a merge that
+//!    looked for pins before is refused by
+//!    [`Storage::publish_op_under`](crate::server::storage::Storage::publish_op_under), and looks
+//!    again.
+//!
+//! What a release without an explicit version gets depends on the wiki:
+//!
+//! | Wiki | Release |
+//! | --- | --- |
+//! | None, or one without bookmarks (no pages yet) | is published without a pin |
+//! | Has the bookmark with the tag's name | pins it where it is |
+//! | Can't have such a bookmark (`pr-N`, or `v1/x` beside `v1`), or has no trunk | needs an explicit version (`409 wiki_version_required`) |
+//! | Has a conflicted trunk | is refused (`409 wiki_conflicted`), as for any conflicted version |
+//!
+//! The pins of a wiki go with it, and those of a release with its project. The releases of a
+//! deleted wiki have no version then, also after the project gets a new wiki, until a maintainer
+//! sets one.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use jj_lib::backend::CommitId;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::op_store::RefTarget;
+use prost::Message as _;
+use sea_orm::{
+    ActiveValue::Set, ColumnTrait as _, DatabaseTransaction, EntityTrait as _, FromQueryResult,
+    QueryFilter as _,
+};
+use serde::{Deserialize, Deserializer};
+use shelter_proto::pb;
+use shelter_proto::refs::is_reserved_bookmark_name;
+
+use crate::AppState;
+use crate::server::entities::{project, release, release_subproject_pin};
+use crate::server::error::{ApiError, ApiResult};
+use crate::server::project::Project;
+use crate::server::projects;
+use crate::server::proposals::rows::{project_id, view_target};
+use crate::server::proposals::service::publish_server;
+use crate::server::push::path_conflict;
+use crate::server::query::statement;
+use crate::server::reads::CommitSummary;
+use crate::server::repo::snapshot::{CommitInfo, ResolveError, Snapshot};
+use crate::server::subprojects;
+use crate::server::typeid::ReleaseId;
+
+/// What a [`WikiVersion`] names.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WikiVersionKind {
+    /// The bookmark with the name of the release's tag, created at the wiki's trunk if the wiki
+    /// doesn't have it.
+    #[default]
+    Tag,
+    /// The bookmark `name`.
+    Bookmark,
+    /// The commit that `name` has now: a change ID, or any other revision of the wiki that names
+    /// one commit.
+    Change,
+    /// No version of the wiki.
+    None,
+}
+
+/// The version of the wiki that a release shows.
+#[treat::schema]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WikiVersion {
+    pub kind: WikiVersionKind,
+    /// Only for a bookmark or a change, which need it.
+    pub name: Option<String>,
+}
+
+/// The `wiki` of a REST body, whose `name` can be left out.
+pub fn from_body<'de, D: Deserializer<'de>>(body: D) -> Result<Option<WikiVersion>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Body {
+        kind: WikiVersionKind,
+        #[serde(default)]
+        name: Option<String>,
+    }
+    let body = Option::<Body>::deserialize(body)?;
+    Ok(body.map(|Body { kind, name }| WikiVersion { kind, name }))
+}
+
+/// A [`WikiVersion`] with the name that its kind needs.
+enum Choice<'a> {
+    Tag,
+    Bookmark(&'a str),
+    Change(&'a str),
+    None,
+}
+
+impl WikiVersion {
+    /// The version that a draft stored in its `wiki` column.
+    pub fn of_draft(draft: &release::Model) -> Self {
+        draft
+            .wiki
+            .as_ref()
+            .and_then(|json| serde_json::from_value(json.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    fn of_pin(pin: &release_subproject_pin::Model) -> Self {
+        let (kind, name) = match &pin.bookmark {
+            Some(bookmark) => (WikiVersionKind::Bookmark, Some(bookmark.clone())),
+            None => (WikiVersionKind::Change, pin.change_id.clone()),
+        };
+        Self { kind, name }
+    }
+
+    /// Fails with `bad_wiki_version` if the name is missing, or given without need.
+    pub fn check(&self) -> ApiResult<()> {
+        self.choice().map(drop)
+    }
+
+    fn choice(&self) -> ApiResult<Choice<'_>> {
+        let name = self.name.as_deref().map(str::trim).unwrap_or_default();
+        match (self.kind, name) {
+            (WikiVersionKind::Tag, "") => Ok(Choice::Tag),
+            (WikiVersionKind::None, "") => Ok(Choice::None),
+            (WikiVersionKind::Tag | WikiVersionKind::None, _) => {
+                Err(bad_version("this kind of wiki version takes no name"))
+            }
+            (WikiVersionKind::Bookmark, "") => Err(bad_version("name a bookmark of the wiki")),
+            (WikiVersionKind::Change, "") => Err(bad_version("name a change of the wiki")),
+            (WikiVersionKind::Bookmark, name) => Ok(Choice::Bookmark(name)),
+            (WikiVersionKind::Change, name) => Ok(Choice::Change(name)),
+        }
+    }
+}
+
+fn bad_version(message: impl Into<String>) -> ApiError {
+    ApiError::bad_request("bad_wiki_version", message)
+}
+
+fn version_not_found(message: String) -> ApiError {
+    ApiError::not_found("wiki_version_not_found", message)
+}
+
+fn version_required(why: &str) -> ApiError {
+    ApiError::conflict(
+        "wiki_version_required",
+        format!("{why}; choose a bookmark or a change of the wiki, or no wiki version"),
+    )
+}
+
+fn conflicted(what: impl std::fmt::Display) -> ApiError {
+    ApiError::conflict(
+        "wiki_conflicted",
+        format!("{what} of the wiki has conflicts; resolve them, or choose another version"),
+    )
+}
+
+/// Whether `err` says that a [`WikiVersion`] can't be pinned.
+pub fn is_version_error(err: &ApiError) -> bool {
+    matches!(
+        err.code,
+        "bad_wiki_version"
+            | "wiki_conflicted"
+            | "wiki_not_found"
+            | "wiki_version_not_found"
+            | "wiki_version_required"
+    )
+}
+
+/// A pin that [`plan`] found possible.
+pub struct Planned {
+    wiki: Arc<Project>,
+    /// The bookmark; `None` for a fixed change.
+    pub bookmark: Option<String>,
+    /// The wiki doesn't have the bookmark yet.
+    pub creates: bool,
+    /// The commit that the release would show now.
+    pub commit: CommitInfo,
+}
+
+impl Planned {
+    fn commit_id(&self) -> Bytes {
+        Bytes::copy_from_slice(self.commit.id.as_bytes())
+    }
+}
+
+/// The pin for the release `tag` of `project` with the version `version`, or `None` for no pin
+/// (see the module documentation). With `required`, a [`WikiVersionKind::Tag`] that the wiki can't
+/// give is an error too, not a release without a pin.
+pub async fn plan(
+    state: &AppState,
+    project: &project::Model,
+    tag: &str,
+    version: &WikiVersion,
+    required: bool,
+) -> ApiResult<Option<Planned>> {
+    let choice = version.choice()?;
+    let Some(wiki) = subprojects::wiki(&state.db, project).await? else {
+        return match choice {
+            Choice::None => Ok(None),
+            Choice::Tag if !required => Ok(None),
+            _ => Err(ApiError::not_found(
+                "wiki_not_found",
+                format!("{} has no wiki", project.path),
+            )),
+        };
+    };
+    if matches!(choice, Choice::None) {
+        return Ok(None);
+    }
+    let snapshot = snapshot(state, &wiki).await?;
+    let bookmarks = bookmarks(&snapshot);
+    let single = |name: &str, target: &RefTarget| {
+        let commit = target.as_normal().cloned();
+        commit.ok_or_else(|| conflicted(format_args!("the bookmark {name}")))
+    };
+    let (bookmark, creates, commit) = match choice {
+        Choice::Change(revision) => {
+            let commit = snapshot
+                .resolve(revision)
+                .await
+                .map_err(|err| unresolved(revision, err))?;
+            (None, false, commit)
+        }
+        Choice::Bookmark(name) if name != tag => {
+            let target = bookmarks
+                .get(name)
+                .ok_or_else(|| version_not_found(format!("the wiki has no bookmark {name}")))?;
+            (Some(name.to_owned()), false, single(name, target)?)
+        }
+        // The release's own bookmark, also when it is named.
+        _ => {
+            let own = Some(tag.to_owned());
+            if let Some(target) = bookmarks.get(tag) {
+                (own, false, single(tag, target)?)
+            } else if bookmarks.is_empty() && matches!(choice, Choice::Tag) && !required {
+                return Ok(None);
+            } else {
+                let refused = |why: String| {
+                    version_required(&format!("the wiki can't have a bookmark {tag}, {why}"))
+                };
+                if is_reserved_bookmark_name(tag) {
+                    let why = "because names like pr-1 belong to proposals";
+                    return Err(refused(why.to_owned()));
+                }
+                if let Some(other) = path_conflict(&bookmarks, tag) {
+                    return Err(refused(format!("because it has the bookmark {other}")));
+                }
+                let trunk = &snapshot.project().config.default_bookmark;
+                let target = bookmarks.get(trunk).ok_or_else(|| {
+                    version_required(&format!(
+                        "the wiki has no bookmark {trunk} to create {tag} from"
+                    ))
+                })?;
+                (own, true, single(trunk, target)?)
+            }
+        }
+    };
+    let commit = snapshot.commit(&commit).await?;
+    if commit.parents.is_empty() {
+        return Err(bad_version("the root commit has no pages"));
+    }
+    if commit.conflicted {
+        return Err(conflicted(format_args!(
+            "the commit {}",
+            &commit.id.hex()[..12]
+        )));
+    }
+    Ok(Some(Planned {
+        wiki: snapshot.project().clone(),
+        bookmark,
+        creates,
+        commit,
+    }))
+}
+
+async fn snapshot(state: &AppState, wiki: &project::Model) -> ApiResult<Snapshot> {
+    let path = projects::storage_path(wiki).map_err(ApiError::internal)?;
+    state.registry.snapshot(&path).await
+}
+
+fn bookmarks(snapshot: &Snapshot) -> BTreeMap<String, RefTarget> {
+    let bookmarks = snapshot.refs().bookmarks.into_iter();
+    bookmarks.map(|found| (found.name, found.target)).collect()
+}
+
+/// Why `revision` names no commit of the wiki.
+fn unresolved(revision: &str, err: ResolveError) -> ApiError {
+    match err {
+        ResolveError::NotFound(_) => {
+            version_not_found(format!("the wiki has no revision {revision}"))
+        }
+        ResolveError::Timeout | ResolveError::Internal(_) => err.into(),
+        _ => bad_version(format!(
+            "{revision} doesn't name one change of the wiki: {err}"
+        )),
+    }
+}
+
+/// Makes the wiki hold what `planned` pins: creates its bookmark, or keeps the commit of a fixed
+/// change from being pruned. It writes nothing for a bookmark that exists.
+pub async fn prepare(state: &AppState, planned: &Planned, tag: &str) -> ApiResult<()> {
+    let commit = planned.commit_id();
+    let (updates, pins) = match &planned.bookmark {
+        Some(_) if !planned.creates => return Ok(()),
+        Some(name) => {
+            let update = pb::RefUpdate {
+                name: name.clone(),
+                expected: None,
+                new_target: Some(pb::RefTarget::normal(commit)),
+                force: false,
+            };
+            (vec![(pb::RefKind::Bookmark, update)], Vec::new())
+        }
+        None => (Vec::new(), vec![commit]),
+    };
+    let description = format!("wiki version of release {tag}");
+    publish_server(state, &planned.wiki, updates, pins, Vec::new(), description).await?;
+    Ok(())
+}
+
+/// Replaces the pin of `release` with `planned`, or drops it for `None`. `txn` must hold SQLite's
+/// write lock from its start ([`projects::write_txn`]). It fails with `409 stale_state` if the
+/// bookmark is no longer where [`plan`] found it, or the wiki is gone.
+pub async fn store(
+    txn: &DatabaseTransaction,
+    release: &ReleaseId,
+    planned: Option<&Planned>,
+) -> ApiResult<()> {
+    release_subproject_pin::Entity::delete_many()
+        .filter(release_subproject_pin::Column::ReleaseId.eq(release.clone()))
+        .exec(txn)
+        .await?;
+    let Some(planned) = planned else {
+        return Ok(());
+    };
+    let stale = || {
+        ApiError::conflict(
+            "stale_state",
+            "the wiki changed in the meantime; look at its version again, and try again",
+        )
+    };
+    let view = latest_view(txn, &planned.wiki).await?.ok_or_else(stale)?;
+    if let Some(name) = &planned.bookmark {
+        let target = view_target(&view, pb::RefKind::Bookmark, name);
+        if target.and_then(pb::RefTarget::as_normal) != Some(&planned.commit_id()) {
+            return Err(stale());
+        }
+    }
+    let fixed = planned.bookmark.is_none().then_some(&planned.commit);
+    release_subproject_pin::Entity::insert(release_subproject_pin::ActiveModel {
+        release_id: Set(release.clone()),
+        subproject_id: Set(project_id(&planned.wiki)),
+        bookmark: Set(planned.bookmark.clone()),
+        change_id: Set(fixed.map(|commit| commit.change_id.reverse_hex())),
+        commit_id: Set(fixed.map(|commit| commit.id.hex())),
+    })
+    .exec_without_returning(txn)
+    .await?;
+    Ok(())
+}
+
+/// The view of the latest operation of `project`, as `txn` sees it; `None` if the project was
+/// deleted.
+async fn latest_view(txn: &DatabaseTransaction, project: &Project) -> ApiResult<Option<pb::View>> {
+    #[derive(FromQueryResult)]
+    struct Latest {
+        operation: Vec<u8>,
+    }
+    let latest = Latest::find_by_statement(statement(
+        "SELECT operation FROM shelter_operations WHERE project_id = ? ORDER BY seq DESC LIMIT 1",
+        [project.id.as_bytes().to_vec().into()],
+    ))
+    .one(txn)
+    .await?;
+    let Some(latest) = latest else {
+        return Ok(None);
+    };
+    let op = pb::StoredOperation::decode(&latest.operation[..]).map_err(ApiError::internal)?;
+    Ok(Some(op.view.unwrap_or_default()))
+}
+
+/// The version of the wiki that a published release shows.
+pub struct Shown {
+    pub version: WikiVersion,
+    /// The commit it shows now; `None` if the server can't read it, such as one that an operator
+    /// unpinned and pruned.
+    pub commit: Option<CommitSummary>,
+}
+
+/// What each of the published `releases` of `project` shows of its wiki; those without a pin are
+/// missing.
+pub async fn shown(
+    state: &AppState,
+    project: &project::Model,
+    releases: &[release::Model],
+) -> ApiResult<HashMap<ReleaseId, Shown>> {
+    let Some(wiki) = subprojects::wiki(&state.db, project).await? else {
+        return Ok(HashMap::new());
+    };
+    let pins = release_subproject_pin::Entity::find()
+        .filter(release_subproject_pin::Column::SubprojectId.eq(wiki.id.clone()))
+        .filter(
+            release_subproject_pin::Column::ReleaseId
+                .is_in(releases.iter().map(|release| release.id.clone())),
+        )
+        .all(&state.db)
+        .await?;
+    if pins.is_empty() {
+        return Ok(HashMap::new());
+    }
+    // A wiki that can't be read, such as one that is being deleted, doesn't hide the releases.
+    let snapshot = match snapshot(state, &wiki).await {
+        Ok(snapshot) => Some(snapshot),
+        Err(err) => {
+            tracing::warn!(
+                project = wiki.path,
+                "releases can't show the wiki: {}",
+                err.message
+            );
+            None
+        }
+    };
+    let bookmarks = snapshot.as_ref().map(bookmarks).unwrap_or_default();
+    let mut shown = HashMap::with_capacity(pins.len());
+    for pin in pins {
+        let commit = match &pin.bookmark {
+            Some(name) => bookmarks
+                .get(name)
+                .and_then(|target| target.as_normal().cloned()),
+            None => pin.commit_id.as_deref().and_then(CommitId::try_from_hex),
+        };
+        let commit = match (&snapshot, commit) {
+            (Some(snapshot), Some(id)) => snapshot.commit(&id).await.ok(),
+            _ => None,
+        };
+        let version = WikiVersion::of_pin(&pin);
+        let commit = commit.as_ref().map(CommitSummary::from);
+        shown.insert(pin.release_id, Shown { version, commit });
+    }
+    Ok(shown)
+}
+
+/// The names of the wiki's bookmarks that a release can pin.
+pub async fn choices(state: &AppState, wiki: &project::Model) -> ApiResult<Vec<String>> {
+    let snapshot = snapshot(state, wiki).await?;
+    Ok(bookmarks(&snapshot)
+        .into_iter()
+        .filter(|(_, target)| target.as_normal().is_some())
+        .map(|(name, _)| name)
+        .collect())
+}

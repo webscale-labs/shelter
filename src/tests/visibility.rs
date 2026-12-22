@@ -44,7 +44,8 @@ use crate::server::proposals::rpc::{
     ThreadCommentEditForm, ThreadReplyForm,
 };
 use crate::server::proposals::threads::ThreadDraft;
-use crate::server::releases::ReleaseForm;
+use crate::server::release_pins::WikiVersion;
+use crate::server::releases::{ReleaseForm, ReleaseWikiForm};
 use crate::server::settings::{self, RenameProjectForm};
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{IssueId, ProjectCollaboratorId, ProjectId, UserId, WorkItemId};
@@ -122,6 +123,7 @@ async fn a_private_project_answers_like_a_missing_one() {
         ("GET", "/api/v1/projects/{}/unknown", b""),
         ("POST", "/api/v1/projects/{}/proposals", b"{}"),
         ("PATCH", "/api/v1/projects/{}/proposals/1", b"{}"),
+        ("PATCH", "/api/v1/projects/{}/releases/v1", b"{\"wiki\":{\"kind\":\"none\"}}"),
         ("DELETE", "/api/v1/projects/{}/releases/v1", b""),
     ];
     for &request in requests {
@@ -320,6 +322,8 @@ async fn rpcs_hide_a_private_project() {
             releases::latest_release(path());
             releases::project_release(path(), "v1".into());
             releases::release_builds(path(), main());
+            releases::release_wiki_bookmarks(path());
+            releases::preview_release_wiki(path(), "v1".into(), WikiVersion::default());
             releases::delete_release_draft(path(), "v1".into());
             rpc::project_proposals(path(), None, None, None, None, None, None, false, None, None);
             rpc::proposal_index(path(), None);
@@ -414,7 +418,13 @@ async fn rpcs_hide_a_private_project() {
                 title: "One".into(),
                 notes: String::new(),
                 packages: Vec::new(),
+                wiki: WikiVersion::default(),
                 publish: false,
+            });
+            releases::save_release_wiki(ReleaseWikiForm {
+                path: path(),
+                tag: "v1".into(),
+                wiki: WikiVersion::default(),
             });
             rpc::create_proposal(NewProposalForm {
                 path: path(),

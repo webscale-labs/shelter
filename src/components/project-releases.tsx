@@ -1,7 +1,7 @@
 import Download01Icon from "@hugeicons/core-free-icons/Download01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { resolveRevision } from "$/reads";
-import { type ReleaseView, projectRelease, projectReleases } from "$/releases";
+import { type ReleaseView, projectRelease, projectReleases, releaseWikiBookmarks } from "$/releases";
 import { EmptyState } from "@/components/empty-state";
 import { Markdown } from "@/components/markdown";
 import { Problem, settle } from "@/components/problem";
@@ -9,6 +9,7 @@ import { ACCENT_LINK, BackLink } from "@/components/text-links";
 import { Time } from "@/components/time";
 import { ReleaseForm, type RevisionPreview } from "@/components/release-form";
 import { NixInstall } from "@/components/release-install";
+import { ChangeWikiVersion } from "@/components/release-wiki";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -39,7 +40,7 @@ const noRelative = () => null;
  * drafts. `query` (`?q=`) keeps the releases whose tag, title, or notes contain it.
  */
 export async function ProjectReleases({ path, query }: { path: string; query: string }) {
-  const list = await settle(projectReleases(path));
+  const [list, wikiBookmarks] = await Promise.all([settle(projectReleases(path)), maintainersWikiBookmarks(path)]);
   if ("failed" in list) return <Problem message={list.failed} />;
   const needle = query.trim().toLowerCase();
   const matches = needle
@@ -95,8 +96,8 @@ export async function ProjectReleases({ path, query }: { path: string; query: st
         </EmptyState>
       ) : (
         <div className="flex min-w-0 flex-col gap-3.5">
-          <ReleaseCard path={path} release={first} latest={first.id === latest?.id} />
-          {older.length > 0 && <OlderReleases path={path} releases={older} />}
+          <ReleaseCard path={path} release={first} latest={first.id === latest?.id} wikiBookmarks={wikiBookmarks} />
+          {older.length > 0 && <OlderReleases path={path} releases={older} wikiBookmarks={wikiBookmarks} />}
         </div>
       )}
       {list.canMaintain && (
@@ -108,8 +109,72 @@ export async function ProjectReleases({ path, query }: { path: string; query: st
   );
 }
 
-/** A published release in full: its tag, title, commit, notes, changes since the one before, and downloads. */
-export function ReleaseCard({ path, release, latest }: { path: string; release: ReleaseView; latest: boolean }) {
+/**
+ * The bookmarks that the wiki version of a release can name, for a maintainer of a project with a
+ * wiki, else `null`. A wiki that can't be read hides only the controls.
+ */
+async function maintainersWikiBookmarks(path: string): Promise<string[] | null> {
+  const bookmarks = await settle(releaseWikiBookmarks(path));
+  return bookmarks !== null && "failed" in bookmarks ? null : bookmarks;
+}
+
+/**
+ * The wiki version that a release shows, with a button to change it for a maintainer
+ * (`bookmarks`). A release without one shows nothing to other readers.
+ */
+function ReleaseWiki({ path, release, bookmarks }: { path: string; release: ReleaseView; bookmarks: string[] | null }) {
+  const { wiki, wikiCommit: commit } = release;
+  if (wiki === null && bookmarks === null) return null;
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-caption">
+      <p className="flex min-w-0 flex-wrap items-baseline gap-x-1 text-muted-foreground">
+        <span>wiki</span>
+        {wiki === null && <span>· no version</span>}
+        {wiki?.kind === "bookmark" && (
+          <>
+            <span className="font-mono break-all text-foreground">{wiki.name}</span>
+            <span aria-hidden>→</span>
+          </>
+        )}
+        {wiki !== null && (
+          <span className="font-mono">
+            {commit ? shortId(commit.changeId) : wiki.kind === "change" && wiki.name ? shortId(wiki.name) : "not found"}
+          </span>
+        )}
+        {commit && (
+          <>
+            <span aria-hidden>·</span>
+            <a
+              href={changeHref(`${path}+wiki`, commit.commitId)}
+              className="font-mono hover:text-foreground hover:underline"
+            >
+              {shortId(commit.commitId)}
+            </a>
+          </>
+        )}
+        {wiki?.kind === "change" && <span>· fixed</span>}
+      </p>
+      {bookmarks && <ChangeWikiVersion path={path} tag={release.tag} wiki={wiki} bookmarks={bookmarks} />}
+    </div>
+  );
+}
+
+/**
+ * A published release in full: its tag, title, commit, notes, changes since the one before, wiki
+ * version, and downloads. With `wikiBookmarks` (see `maintainersWikiBookmarks`), the viewer can
+ * change the wiki version.
+ */
+export function ReleaseCard({
+  path,
+  release,
+  latest,
+  wikiBookmarks,
+}: {
+  path: string;
+  release: ReleaseView;
+  latest: boolean;
+  wikiBookmarks: string[] | null;
+}) {
   const commit = release.commit;
   return (
     <Card className="min-w-0 gap-3 p-[18px]">
@@ -179,6 +244,7 @@ export function ReleaseCard({ path, release, latest }: { path: string; release: 
           </a>
         </p>
       )}
+      <ReleaseWiki path={path} release={release} bookmarks={wikiBookmarks} />
       {release.downloads.length > 0 && <Downloads path={path} release={release} />}
       {release.hasFlake && release.downloads[0] && (
         <NixInstall
@@ -291,7 +357,15 @@ function Downloads({ path, release }: { path: string; release: ReleaseView }) {
   );
 }
 
-function OlderReleases({ path, releases }: { path: string; releases: ReleaseView[] }) {
+function OlderReleases({
+  path,
+  releases,
+  wikiBookmarks,
+}: {
+  path: string;
+  releases: ReleaseView[];
+  wikiBookmarks: string[] | null;
+}) {
   return (
     <Card className="gap-0 overflow-hidden p-0">
       <h2 className="border-b bg-background px-3.5 py-2 text-caption font-bold text-foreground">Older releases</h2>
@@ -323,7 +397,7 @@ function OlderReleases({ path, releases }: { path: string; releases: ReleaseView
               </CollapsibleTrigger>
               <CollapsibleContent>
                 <div className="border-t bg-background p-3">
-                  <ReleaseCard path={path} release={release} latest={false} />
+                  <ReleaseCard path={path} release={release} latest={false} wikiBookmarks={wikiBookmarks} />
                 </div>
               </CollapsibleContent>
             </Collapsible>
@@ -360,7 +434,10 @@ function Drafts({ path, drafts }: { path: string; drafts: ReleaseView[] }) {
 }
 
 export async function ProjectRelease({ path, tag }: { path: string; tag: string }) {
-  const release = await settle(projectRelease(path, tag));
+  const [release, wikiBookmarks] = await Promise.all([
+    settle(projectRelease(path, tag)),
+    maintainersWikiBookmarks(path),
+  ]);
   if (release !== null && "failed" in release) return <Problem message={release.failed} />;
   return (
     <section aria-label={`Release ${tag}`} className="flex min-w-0 flex-col gap-2.5">
@@ -379,7 +456,7 @@ export async function ProjectRelease({ path, tag }: { path: string; tag: string 
           It has no tag or downloads until it is published.
         </EmptyState>
       ) : (
-        <ReleaseCard path={path} release={release} latest={false} />
+        <ReleaseCard path={path} release={release} latest={false} wikiBookmarks={wikiBookmarks} />
       )}
     </section>
   );
@@ -403,8 +480,9 @@ async function preview(path: string, revision: string): Promise<RevisionPreview 
 
 /** The New release page, or the form of the draft `draftTag`. Only maintainers write releases. */
 export async function NewRelease({ path, draftTag }: { path: string; draftTag: string | null }) {
-  const list = await settle(projectReleases(path));
+  const [list, wikiBookmarks] = await Promise.all([settle(projectReleases(path)), settle(releaseWikiBookmarks(path))]);
   if ("failed" in list) return <Problem message={list.failed} />;
+  if (wikiBookmarks !== null && "failed" in wikiBookmarks) return <Problem message={wikiBookmarks.failed} />;
   const draft = draftTag === null ? null : (list.drafts.find((item) => item.tag === draftTag) ?? null);
   const back = <BackLink href={projectHref(path, "/releases")}>← Releases</BackLink>;
   if (!list.canMaintain || (draftTag !== null && draft === null)) {
@@ -431,10 +509,12 @@ export async function NewRelease({ path, draftTag }: { path: string; draftTag: s
             notes: draft.notes,
             revision: draft.revision,
             packages: draft.builds.map((build) => ({ attr: build.attr, system: build.system })),
+            wiki: draft.wiki,
           }
         }
         lastTag={list.releases[0]?.tag ?? null}
         preview={await preview(path, revision)}
+        wikiBookmarks={wikiBookmarks}
       />
     </section>
   );

@@ -17,7 +17,8 @@ Every endpoint checks the caller:
 | Read-only Git Smart HTTP, `/{owner}/{name}.git/…` and `/{owner}/{name}/info/refs` | An API token as the HTTP Basic password (or `Bearer`) |
 
 Within the protocol, any authenticated user may read, upload packs, and push
-bookmarks and tags other than a project's default bookmark. Creating a
+bookmarks and tags other than a project's default bookmark and the bookmarks of
+its wiki that a release pins. Creating a
 project needs the path's owner segment to be the caller's username (or a
 server admin); editing, moving and deleting need a project maintainer (server
 admin, owner, or accepted `admin`/`maintainer` collaborator). Direct pushes
@@ -42,7 +43,9 @@ are deleted with it.
 
 A wiki has the owner, collaborators and Trunk rules of its project, and none of
 its own. Change them in the project; they apply to the wiki at once. A wiki
-never requires checks, and the server runs no sandbox jobs for it.
+never requires checks, and the server runs no sandbox jobs for it. A bookmark of
+the wiki that a release shows (its wiki version) takes direct pushes only under
+the same Trunk rules, and nobody can delete it until no release shows it.
 
 ### API tokens
 

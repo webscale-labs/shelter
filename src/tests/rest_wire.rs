@@ -7,7 +7,7 @@ use shelter_proto::rest;
 
 use crate::server::ci::CheckStatus;
 use crate::server::enums::{
-    ProposalGroupState, ProposalLinkKind, ProposalSourceKind, ProposalState,
+    ProposalGroupState, ProposalLinkKind, ProposalSourceKind, ProposalState, ReleaseState,
 };
 use crate::server::proposals::dto::{
     GateError, ProposalCommit, ProposalDetail, ProposalGroup, ProposalPage, ProposalRepo,
@@ -18,6 +18,9 @@ use crate::server::proposals::links::{
     ProposalLinks, SetProposal,
 };
 use crate::server::proposals::service::{self, ProposalSource};
+use crate::server::reads::{CommitSummary, Person};
+use crate::server::release_pins::{WikiVersion, WikiVersionKind};
+use crate::server::releases::{ReleasePatch, ReleaseView};
 
 /// `value` as JSON read back as `T`.
 fn reread<T: serde::de::DeserializeOwned>(value: &impl serde::Serialize) -> T {
@@ -209,6 +212,78 @@ fn responses_read_as_the_client_types() {
     let failed = result.failed.unwrap();
     assert_eq!((failed.proposal.number, &*failed.error.code), (41, "merge_conflict"));
     assert_eq!(result.not_tried[0].number, 42);
+}
+
+#[test]
+fn a_release_reads_as_the_client_type() {
+    let person = || Person {
+        name: "Alice".into(),
+        email: "alice@example.com".into(),
+        timestamp: Utc::now(),
+        tz_offset_minutes: 0,
+    };
+    let version = |kind, name: &str| WikiVersion {
+        kind,
+        name: Some(name.into()),
+    };
+    let view = |wiki: Option<WikiVersion>| ReleaseView {
+        id: "release_01".into(),
+        tag: "v1".into(),
+        title: "One".into(),
+        notes: String::new(),
+        revision: "trunk()".into(),
+        state: ReleaseState::Published,
+        author: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        published_at: Some(Utc::now()),
+        commit: None,
+        signer: None,
+        previous: None,
+        downloads: vec![],
+        builds: vec![],
+        has_flake: false,
+        wiki_commit: wiki.is_some().then(|| CommitSummary {
+            commit_id: "ab".repeat(20),
+            commit_prefix_len: 4,
+            change_id: "z".repeat(32),
+            change_prefix_len: 4,
+            parents: vec![],
+            description: "Docs".into(),
+            author: person(),
+            committer: person(),
+            conflicted: false,
+            divergent: false,
+            signed: false,
+        }),
+        wiki,
+    };
+    let read: rest::Release = reread(&view(Some(version(WikiVersionKind::Bookmark, "v1"))));
+    assert_eq!((&*read.tag, &*read.title), ("v1", "One"));
+    let wiki = read.wiki.unwrap();
+    assert_eq!(wiki.kind, rest::WikiVersionKind::Bookmark);
+    assert_eq!(wiki.name.as_deref(), Some("v1"));
+    let commit = read.wiki_commit.unwrap();
+    assert_eq!(*commit.commit_id, *"ab".repeat(20));
+    assert_eq!(*commit.change_id, *"z".repeat(32));
+    let read: rest::Release = reread(&view(None));
+    assert!(read.wiki.is_none() && read.wiki_commit.is_none());
+
+    // Each kind that a client sends is the one the server reads.
+    for &kind in rest::WikiVersionKind::ALL {
+        let name = matches!(kind, rest::WikiVersionKind::Bookmark | rest::WikiVersionKind::Change);
+        let sent = rest::SetReleaseWiki {
+            wiki: rest::WikiVersion {
+                kind,
+                name: name.then(|| "docs".into()),
+            },
+        };
+        let patch: ReleasePatch = reread(&sent);
+        let wiki = patch.wiki.unwrap();
+        wiki.check().unwrap();
+        assert_eq!(reread::<rest::WikiVersion>(&wiki), sent.wiki);
+        assert!(patch.title.is_none() && !patch.publish);
+    }
 }
 
 #[test]

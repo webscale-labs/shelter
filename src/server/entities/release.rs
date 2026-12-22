@@ -1,7 +1,7 @@
 //! A release names a tag of its project, `UNIQUE (project_id, tag)`. A draft keeps the revision
 //! as typed (`revision`, such as `trunk()`) and has no commit yet; publishing resolves it, tags
-//! the commit, and records the commit and its source archive, after which the row only changes
-//! when the project is deleted ([`crate::server::releases`]).
+//! the commit, and records the commit and its source archive, after which only the pin of the
+//! wiki can change ([`crate::server::releases`], [`super::release_subproject_pin`]).
 
 use sea_orm::entity::prelude::*;
 
@@ -37,6 +37,10 @@ pub struct Model {
     /// The artifact manifest pinned at publish: the selected builds at the release's exact
     /// commit. It never changes, so a moving tag or revision can't attach a different build.
     pub artifacts: Option<Json>,
+    /// The wiki version a draft chose
+    /// ([`WikiVersion`](crate::server::release_pins::WikiVersion)); `None` is the bookmark with
+    /// the tag's name. A published release has a pin instead.
+    pub wiki: Option<Json>,
     /// The commit's root directory has a `flake.nix`; set when published.
     #[sea_orm(default_value = false)]
     pub has_flake: bool,

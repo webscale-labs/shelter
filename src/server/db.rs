@@ -12,8 +12,8 @@ use crate::server::entities::{
     label, project, project_collaborator, proposal, proposal_change_review, proposal_diff_comment,
     proposal_diff_thread, proposal_event, proposal_file_view, proposal_issue, proposal_link,
     proposal_merge_group, proposal_review, proposal_review_commit, proposal_revision, release,
-    server_invite, server_signature, server_signing_key, signing_key, thread_comment,
-    thread_comment_revision, user, work_item, work_item_label,
+    release_subproject_pin, server_invite, server_signature, server_signing_key, signing_key,
+    thread_comment, thread_comment_revision, user, work_item, work_item_label,
 };
 use crate::server::query::statement;
 use crate::server::typeid::{ProjectId, WorkItemId};
@@ -58,6 +58,7 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         .register(proposal_change_review::Entity)
         .register(proposal_revision::Entity)
         .register(release::Entity)
+        .register(release_subproject_pin::Entity)
         .register(proposal_event::Entity)
         .sync(db)
         .await?;

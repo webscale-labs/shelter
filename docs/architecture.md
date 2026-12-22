@@ -109,9 +109,10 @@ from `git`. Tokens are `treat-auth` API tokens, issued by the web UI, the
 CLI's device sign-in, or `shelter-server token`. Authorization is by role:
 any user reads and pushes ordinary bookmarks and tags, creates need the
 caller's own owner segment, edits and deletes a maintainer, and direct pushes
-to the default bookmark follow the project's Trunk rules (admin push, verified
-SSH signatures, no conflicts), checked inside the push's write lock against
-the commits that land. See §7.2 and §5.11.6b of the
+to the default bookmark, or to a bookmark of a wiki that a release pins,
+follow the project's Trunk rules (admin push, verified SSH signatures, no
+conflicts), checked inside the push's write lock against the commits that
+land. See §7.2 and §5.11.6b of the
 [specification](protocol/specification.md) and
 [authentication.md](../agent-docs/authentication.md).
 
@@ -154,8 +155,9 @@ shl push
  │             decode, hash every object, dedupe;
  │             store a full frame per object (+ the uploaded delta);
  │             evaluate updates, verify closure (Planner(ProjectSource)),
- │             apply the default bookmark rules (403 trunk_push_forbidden /
- │             409 unsigned_commits or trunk_rule),
+ │             apply the rules of the default and pinned bookmarks
+ │             (403 trunk_push_forbidden / 409 bookmark_pinned,
+ │             unsigned_commits or trunk_rule),
  │             insert operation (project, seq+1), update the in-memory index
  │             → maybe compact in the background
  └─ refs.lock; jj transaction: set name@origin, export refs/remotes/origin/*;

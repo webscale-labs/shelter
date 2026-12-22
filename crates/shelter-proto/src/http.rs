@@ -51,6 +51,9 @@ pub const DEVICE_TOKEN_PATH: &str = "/api/device/token";
 /// Error codes (`Error.code`, [`ERROR_CODE_HEADER`]) that clients act on; see the protocol
 /// specification's error table for when each is raised.
 pub mod error_code {
+    /// A push or a merge deletes a bookmark that a release pins, or a merge moves one that isn't
+    /// its target.
+    pub const BOOKMARK_PINNED: &str = "bookmark_pinned";
     pub const CLONE_EXPIRED: &str = "clone_expired";
     pub const FORBIDDEN: &str = "forbidden";
     pub const KEY_EXISTS: &str = "key_exists";
@@ -59,12 +62,13 @@ pub mod error_code {
     pub const PROJECT_ID_MISMATCH: &str = "project_id_mismatch";
     pub const PROJECT_NOT_FOUND: &str = "project_not_found";
     pub const TOO_LARGE: &str = "too_large";
-    /// A push lands conflicted commits on the default bookmark against its rules.
+    /// A push lands conflicted commits on a protected bookmark (the default one, or one that a
+    /// release pins) against its rules.
     pub const TRUNK_RULE: &str = "trunk_rule";
-    /// A push creates, moves or deletes the default bookmark without the right to.
+    /// A push creates, moves or deletes a protected bookmark without the right to.
     pub const TRUNK_PUSH_FORBIDDEN: &str = "trunk_push_forbidden";
     pub const UNKNOWN_PACK: &str = "unknown_pack";
-    /// A push lands commits without a verified signature on a default bookmark that requires
+    /// A push lands commits without a verified signature on a protected bookmark that requires
     /// them.
     pub const UNSIGNED_COMMITS: &str = "unsigned_commits";
 }

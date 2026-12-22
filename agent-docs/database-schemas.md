@@ -1,6 +1,6 @@
 # Shelter SeaORM Database Schemas
 
-Shelter models its forge domain (users, their SSH signing keys, server invites, projects, collaborators, work items, issues, issue templates/forms, labels, comments, change proposals with their merge groups, reviews, diff threads, revisions, and events, and releases) using 31 SeaORM 2.0 (`#[sea_orm::model]`) entities under `src/server/entities/*.rs`.
+Shelter models its forge domain (users, their SSH signing keys, server invites, projects, collaborators, work items, issues, issue templates/forms, labels, comments, change proposals with their merge groups, reviews, diff threads, revisions, and events, and releases) using 32 SeaORM 2.0 (`#[sea_orm::model]`) entities under `src/server/entities/*.rs`.
 
 ## Architecture
 
@@ -23,7 +23,7 @@ All 14 domain enums (`ProjectRole`, `WorkItemKind`, `IssueState`, `ProposalState
 
 ### Nullable JSON (`Option<Json>`)
 
-Optional structured JSON payloads use `Option<sea_orm::entity::prelude::Json>` directly (`Issue.form_values`, `IssueTypeFormField.options`, `Proposal.pending_merge`, `ProposalMergeGroup.merged_change_ids`, and `ProposalEvent.payload`).
+Optional structured JSON payloads use `Option<sea_orm::entity::prelude::Json>` directly (`Issue.form_values`, `IssueTypeFormField.options`, `Proposal.pending_merge`, `ProposalMergeGroup.merged_change_ids`, `ProposalEvent.payload`, and `Release.packages`, `artifacts`, and `wiki`).
 
 ### Scoped Work-Item Numbering & Project Reconciliation
 
@@ -31,7 +31,7 @@ Optional structured JSON payloads use `Option<sea_orm::entity::prelude::Json>` d
 - `src/server/projects.rs` mirrors creates, pushes, edits, moves, deletes, and startup reconciliation from VCS storage (`Registry` / `Storage`) into the SeaORM `projects` table. `ProjectSummary` + `all_projects` (`#[treat::rpc]`) expose project metadata to the React frontend (`src/routes/page.tsx`, `src/components/project-list.tsx`). Edits and startup reconciliation update `name` only when `path` changed or `name` is empty, while preserving `owner_id`, custom `name`, and `trunk_merge_*`.
 - `projects.parent_id` is the parent of a subproject and `NULL` for other projects. It always follows from the path (`owner/parent+slug`): `subprojects::create` sets it, and reconciliation corrects it. `all_projects` and profiles filter on `parent_id IS NULL`. `projects::remove` deletes a project's rows and those of its subprojects explicitly, because a `projects` table that is older than the column has no foreign key on it (SQLite can't add one). The `owner_id`, `trunk_merge_*`, and `trunk_moved_by_admin_push` of a subproject's row are never read: `projects::governing` gives the row whose values hold.
 
-## Entity Inventory (31 Tables)
+## Entity Inventory (32 Tables)
 
 | Table | Module (`src/server/entities/`) | Primary Key | Constraints / Indexes | Foreign Keys & `ON DELETE` | Relations (`#[sea_orm::model]`) |
 |---|---|---|---|---|---|
@@ -65,14 +65,15 @@ Optional structured JSON payloads use `Option<sea_orm::entity::prelude::Json>` d
 | `proposal_change_reviews` | `proposal_change_review.rs` | **Composite**: `(proposal_id, user_id, change_id)` | Composite PK index; `commit_id: String`, `reviewed_at` | `proposal_id -> proposals.id` (`Cascade`), `user_id -> users.id` (`Cascade`) | `belongs_to`: `proposal`, `user` |
 | `proposal_revisions` | `proposal_revision.rs` | `id: ProposalRevisionId` | `UNIQUE(proposal_id, version)`; `op_seq: i64`, `head_commit_id`, `base_commit_id`, `trigger: ProposalRevisionTrigger` | `proposal_id -> proposals.id` (`Cascade`), `actor_id -> users.id` (`SetNull`) | `belongs_to`: `proposal`, `actor` |
 | `proposal_events` | `proposal_event.rs` | `id: ProposalEventId` | `INDEX(proposal_id)`; `kind: ProposalEventKind`, `payload: Option<Json>` | `proposal_id -> proposals.id` (`Cascade`), `actor_id -> users.id` (`SetNull`) | `belongs_to`: `proposal`, `actor` |
-| `releases` | `release.rs` | `id: ReleaseId` | `UNIQUE(project_id, tag)`, `INDEX(project_id)`, `INDEX(author_id)`; `state: ReleaseState`, `revision` (as typed); `packages` (a draft's selection) and, when published, `artifacts` (its pinned build manifest), `commit_id`, `change_id`, `archive_sha256`, `archive_size`, `has_flake`, `published_at` | `project_id -> projects.id` (`Cascade`), `author_id -> users.id` (`SetNull`) | `belongs_to`: `project`, `author`. See [releases.md](releases.md) |
+| `releases` | `release.rs` | `id: ReleaseId` | `UNIQUE(project_id, tag)`, `INDEX(project_id)`, `INDEX(author_id)`; `state: ReleaseState`, `revision` (as typed); `packages` (a draft's selection), `wiki` (a draft's choice of a wiki version) and, when published, `artifacts` (its pinned build manifest), `commit_id`, `change_id`, `archive_sha256`, `archive_size`, `has_flake`, `published_at` | `project_id -> projects.id` (`Cascade`), `author_id -> users.id` (`SetNull`) | `belongs_to`: `project`, `author`. See [releases.md](releases.md) |
+| `release_subproject_pins` | `release_subproject_pin.rs` | **Composite**: `(release_id, subproject_id)` | Composite PK index, `INDEX(subproject_id)`; either `bookmark`, or `change_id` with `commit_id`: the version of a subproject that a published release shows. Pushes read it in the transaction of their operation (`Storage::publish_op_under`) | `release_id -> releases.id` (`Cascade`), `subproject_id -> projects.id` (`Cascade`) | `belongs_to`: `release`, `subproject`. See [embedded-subprojects.md](embedded-subprojects.md#release-pins) |
 
 ## Treat-Live Workarounds Removed
 
 All workarounds introduced for Treat Live's earlier table subset have been discarded in the move to SeaORM:
 
 1. **Unified `users` table**: Removed the `User` / `UserPrivate` vertical split; `email` lives directly on `users` with a database `UNIQUE` constraint.
-2. **Real composite primary keys**: `work_item_labels`, `issue_type_labels`, `issue_type_form_fields`, `issue_upvotes`, `issue_assignees`, `proposal_issues`, `proposal_links`, `proposal_review_commits`, `proposal_file_views`, and `proposal_change_reviews` use composite primary keys instead of surrogate `id` columns and manual validator uniqueness queries.
+2. **Real composite primary keys**: `work_item_labels`, `issue_type_labels`, `issue_type_form_fields`, `issue_upvotes`, `issue_assignees`, `proposal_issues`, `proposal_links`, `proposal_review_commits`, `proposal_file_views`, `proposal_change_reviews`, and `release_subproject_pins` use composite primary keys instead of surrogate `id` columns and manual validator uniqueness queries.
 3. **Normalized relations**: Removed denormalized `project_id` scope columns and mirrored `scoped_id` columns on `Issue` and `Proposal`; queries traverse SQL foreign keys / SeaORM relations.
 4. **Native TypeID string columns**: TypeIDs (`user_...`, `project_...`, etc.) are stored directly via validated `DeriveValueType` newtypes instead of raw `Uuid` columns converted only at API boundaries.
 5. **Native enums & nullable JSON**: Database columns use `DeriveActiveEnum` and `Option<Json>` rather than raw `String` columns and `Value::Null` sentinels.

@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { FormErrors, useField, useFieldArray, useForm } from "@treatjs/react";
+import type { WikiVersion } from "$/release_pins";
 import {
   type ReleaseBuild,
   type ReleasePackage,
@@ -12,6 +13,7 @@ import {
 import { FieldIssues } from "@/components/field-issues";
 import { HiddenFields } from "@/components/hidden-fields";
 import { errorMessage } from "@/components/problem";
+import { WikiVersionField } from "@/components/release-wiki";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -31,25 +33,35 @@ export type RevisionPreview = {
   conflicted: boolean;
 };
 
-type Draft = { tag: string; title: string; notes: string; revision: string; packages: ReleasePackage[] };
+type Draft = {
+  tag: string;
+  title: string;
+  notes: string;
+  revision: string;
+  packages: ReleasePackage[];
+  wiki: WikiVersion | null;
+};
 
 const samePackage = (a: ReleasePackage) => (b: ReleasePackage) => a.attr === b.attr && a.system === b.system;
 
 /**
  * The release form: a tag, the revision it tags, a title, and Markdown notes, saved as a draft or
  * published. The preview of the revision holds only while the revision is the one it was resolved
- * for; publishing resolves it again.
+ * for; publishing resolves it again. `wikiBookmarks` are the bookmarks of the project's wiki, or
+ * `null` without one, which hides the wiki version.
  */
 export function ReleaseForm({
   path,
   draft,
   lastTag,
   preview,
+  wikiBookmarks,
 }: {
   path: string;
   draft: Draft | null;
   lastTag: string | null;
   preview: RevisionPreview | null;
+  wikiBookmarks: string[] | null;
 }) {
   const form = useForm(saveRelease, {
     initial: {
@@ -60,6 +72,8 @@ export function ReleaseForm({
       title: draft?.title ?? "",
       notes: draft?.notes ?? "",
       packages: draft?.packages ?? [],
+      // A draft can keep the choice of a wiki that is deleted by now.
+      wiki: (wikiBookmarks && draft?.wiki) || { kind: "tag", name: null },
       publish: true,
     },
   });
@@ -217,6 +231,19 @@ export function ReleaseForm({
           />
           <FieldIssues field={notes} />
         </div>
+
+        {wikiBookmarks ? (
+          <WikiVersionField
+            path={path}
+            tag={tag.value}
+            bookmarks={wikiBookmarks}
+            fields={form.fields.wiki}
+            disabled={busy}
+            action="Publishing"
+          />
+        ) : (
+          <HiddenFields fields={[form.fields.wiki.kind, form.fields.wiki.name]} />
+        )}
 
         <div className="flex min-w-0 flex-col gap-2">
           <span className="text-label font-bold">Downloads</span>

@@ -15,7 +15,10 @@
 //!    only maintainers, and every proposal this one depends on must have merged,
 //!    [`service::evaluate`]), else `409 not_mergeable` with the gate report of those groups as
 //!    `details.groups`. A final merge with `delete_bookmark` may not delete the project's default
-//!    bookmark or a bookmark another draft or open proposal uses (`409 bookmark_in_use`).
+//!    bookmark or a bookmark another draft or open proposal uses (`409 bookmark_in_use`), nor one
+//!    that a release pins (`409 bookmark_pinned`). A merge never moves a pinned source bookmark
+//!    either: a final one leaves it where it is, and a partial one that would rewrite it is
+//!    `409 bookmark_pinned`.
 //! 2. **Rewrite**, a job on the current snapshot under the revset timeout. Commits that already
 //!    sit where they belong are kept: a group whose base is the target is fast-forwarded, so its
 //!    commits (and signatures) stay; so does a root of the stack that has the target among its
@@ -731,6 +734,10 @@ async fn plan_loaded(
         && proposal.source_kind == ProposalSourceKind::Bookmark
     {
         ensure_deletable(state, target, number, &proposal.source_ref).await?;
+        if let Some(tags) = pinned_source(target, proposal).await? {
+            let why = "so merging can't delete it";
+            return Err(push::bookmark_pinned(&proposal.source_ref, &tags, why));
+        }
     }
 
     let settings = &inputs.rules;
@@ -786,10 +793,21 @@ async fn plan_loaded(
     let delete_source = final_merge
         && (proposal.source_kind == ProposalSourceKind::Anonymous || request.delete_bookmark);
     let old_head = stack.head().clone();
-    let new_head = rewritten
+    let mut new_head = rewritten
         .new_head
         .clone()
         .unwrap_or_else(|| rewritten.new_target.clone());
+    if !delete_source
+        && new_head != old_head
+        && let Some(tags) = pinned_source(target, proposal).await?
+    {
+        if !final_merge {
+            let why = "and merging only a part would rewrite it; merge all of it, or propose \
+                       the changes from another bookmark";
+            return Err(push::bookmark_pinned(&proposal.source_ref, &tags, why));
+        }
+        new_head = old_head.clone();
+    }
     let pending = PendingMerge {
         actor: caller.id.clone(),
         strategy,
@@ -910,9 +928,22 @@ fn signed_commits(
         .collect()
 }
 
+/// The tags of the releases that pin the source bookmark of `proposal`, if any do.
+async fn pinned_source(
+    target: &service::Target,
+    proposal: &proposal::Model,
+) -> ApiResult<Option<Vec<String>>> {
+    if proposal.source_kind != ProposalSourceKind::Bookmark {
+        return Ok(None);
+    }
+    let project = &target.project;
+    let mut pinned = project.storage.pinned_bookmarks(project.id).await?;
+    Ok(pinned.remove(&proposal.source_ref))
+}
+
 /// Fails unless a final merge may delete the source bookmark `bookmark` of proposal
 /// `#number`: not the project's default bookmark, and no other draft or open proposal uses it as
-/// its source or target (`409 bookmark_in_use`).
+/// its source or target (`409 bookmark_in_use`). [`plan_loaded`] checks release pins.
 async fn ensure_deletable(
     state: &AppState,
     target: &service::Target,

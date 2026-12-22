@@ -23,6 +23,7 @@ mod proposals_stack;
 mod proposals_threads;
 mod prune;
 mod reads;
+mod release_pins;
 mod releases;
 mod rest_wire;
 mod server_signing;

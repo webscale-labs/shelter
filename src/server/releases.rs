@@ -1,35 +1,48 @@
 //! Releases: a tag of a project with a title, Markdown notes, and downloads.
 //!
 //! A maintainer ([`can_maintain`]) writes a release as a draft or publishes it. A draft keeps the
-//! revision as typed (`trunk()`) and a selection of packages, and nothing else happens.
-//! Publishing a release, from the form or a draft:
+//! revision as typed (`trunk()`), a selection of packages, and the version of the wiki to show,
+//! and nothing else happens. Publishing a release, from the form or a draft:
 //!
-//! 1. resolves the revision to one commit: not the root commit (`409 bad_release_commit`), not
+//! 1. finds the version of the wiki to show ([`release_pins::plan`]);
+//! 2. resolves the revision to one commit: not the root commit (`409 bad_release_commit`), not
 //!    conflicted (`409 release_conflicted`);
-//! 2. checks the tag: absent, or already at that commit (it is adopted as it is); a tag at
+//! 3. checks the tag: absent, or already at that commit (it is adopted as it is); a tag at
 //!    another commit or conflicted is `409 tag_exists`;
-//! 3. builds the source archive of the commit ([`Snapshot::archive`]: `{name}-{version}.tar.gz`
+//! 4. builds the source archive of the commit ([`Snapshot::archive`]: `{name}-{version}.tar.gz`
 //!    with every path under `{name}-{version}/`, where `name` is the project's name and
 //!    `version` the tag without a `v` before a digit);
-//! 4. pins each selected package to the CI build of that exact commit whose NAR is in the
+//! 5. pins each selected package to the CI build of that exact commit whose NAR is in the
 //!    project's Nix cache (`409 build_not_ready` naming those without one);
-//! 5. stores the archive for as long as the project lives
-//!    ([`Storage::put_archive`](crate::server::storage::Storage::put_archive)), then creates the
-//!    tag at the commit and pins the commit, in one server operation, so neither a later tag move
-//!    nor `prune` takes the release's commit away;
-//! 6. records the release as published, with the commit, the archive's SHA-256 and size, and the
-//!    pinned artifacts.
+//! 6. stores the archive for as long as the project lives
+//!    ([`Storage::put_archive`](crate::server::storage::Storage::put_archive));
+//! 7. creates the tag at the commit and pins the commit, in one server operation, so neither a
+//!    later tag move nor `prune` takes the release's commit away;
+//! 8. creates the wiki's bookmark, or keeps the commit of a fixed change from being pruned
+//!    ([`release_pins::prepare`]);
+//! 9. records the release as published, with the commit, the archive's SHA-256 and size, and the
+//!    pinned artifacts, and the pin of the wiki ([`release_pins::store`]), in one transaction.
 //!
-//! Step 6 writes the row after the tag exists. When it fails (a concurrent release took the tag,
-//! `409 release_exists`), the tag and the pin stay without a release; publishing again adopts
-//! the tag (step 2).
+//! The steps up to 5 write nothing. The others write to four places that share no transaction, in
+//! this order, so that a second try succeeds after a failure at any point:
 //!
-//! A published release doesn't change any more. Only drafts can be edited or deleted
-//! (`409 release_published`). Tags are unique per project among releases, drafts included
-//! (`409 release_exists`). Every signed-in user and API caller may read published releases and
-//! download their files: the source archive, and the NAR of each pinned package (also served by
-//! the project's binary cache, so `nix copy --from` fetches it with its dependencies); drafts
-//! are listed to maintainers only. The REST API ([`crate::server::rest`]) serves releases.
+//! - The release row comes last, because it shows everything else. Before it exists, nothing
+//!   refers to what a failed try left: publishing again gives the same archive, adopts the tag
+//!   (step 3), and adopts the bookmark or finds the commit pinned.
+//! - The wiki's bookmark comes right before the row. Until the pin protects it, anyone may move or
+//!   delete it, and a second try adopts it wherever it is, while a tag at another commit is
+//!   refused. If it changes between steps 8 and 9, publishing fails with `409 stale_state`.
+//!
+//! Step 9 also fails when a concurrent release took the tag (`409 release_exists`).
+//!
+//! A published release changes only in the version of the wiki that it shows, which a maintainer
+//! can set, change, and drop at any time, because a release may be older than the wiki
+//! ([`release_pins`]). Every other edit is `409 release_published`, and only drafts can be
+//! deleted. Tags are unique per project among releases, drafts included (`409 release_exists`).
+//! Everyone who may read the project may read its published releases and download their files: the
+//! source archive, and the NAR of each pinned package (also served by the project's binary cache,
+//! so `nix copy --from` fetches it with its dependencies); drafts are listed to maintainers only.
+//! The REST API ([`crate::server::rest`]) serves releases.
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -46,7 +59,7 @@ use treat::axum::http::{HeaderValue, header};
 use treat::axum::response::{IntoResponse as _, Response};
 use treat::extract::Extract;
 use treat::form::{ActionError, ActionResult, ValidatedForm};
-use treat::schema::issue as field_issue;
+use treat::schema::{FieldPath, issue as field_issue};
 
 use crate::AppState;
 use crate::server::access;
@@ -60,8 +73,10 @@ use crate::server::num::saturating_i64;
 use crate::server::projects::{self, can_maintain};
 use crate::server::proposals::service::{publish_server, usernames};
 use crate::server::reads::CommitSummary;
+use crate::server::release_pins::{self, WikiVersion, WikiVersionKind};
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
 use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath};
+use crate::server::subprojects;
 use crate::server::typeid::{ReleaseId, UserId};
 
 pub const MAX_RELEASES: u64 = 100;
@@ -117,6 +132,12 @@ pub struct ReleaseView {
     pub builds: Vec<ReleaseBuild>,
     /// The source archive is a flake (its root has a `flake.nix`), so `nix` can install from it.
     pub has_flake: bool,
+    /// The version of the wiki: what a draft chose, or what a published release shows, which is a
+    /// bookmark or a change, and `None` without one.
+    pub wiki: Option<WikiVersion>,
+    /// The wiki's commit that a published release shows now; `None` without one, or if the server
+    /// can't read it.
+    pub wiki_commit: Option<CommitSummary>,
 }
 
 /// The release before another one, and the changes between them.
@@ -188,12 +209,16 @@ pub struct ReleaseBody {
     /// The package selection; empty publishes the source archive only.
     #[serde(default)]
     pub packages: Vec<ReleasePackage>,
+    /// The version of the wiki to show. The default is the wiki's bookmark with the tag's name.
+    #[serde(default, deserialize_with = "release_pins::from_body")]
+    pub wiki: Option<WikiVersion>,
     /// Publish now instead of saving a draft.
     #[serde(default)]
     pub publish: bool,
 }
 
-/// The body of `PATCH releases/{tag}`: the fields to change, and whether to publish.
+/// The body of `PATCH releases/{tag}`: the fields to change, and whether to publish. A published
+/// release takes only `wiki`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleasePatch {
@@ -203,6 +228,8 @@ pub struct ReleasePatch {
     pub notes: Option<String>,
     /// Replaces the draft's package selection.
     pub packages: Option<Vec<ReleasePackage>>,
+    #[serde(default, deserialize_with = "release_pins::from_body")]
+    pub wiki: Option<WikiVersion>,
     #[serde(default)]
     pub publish: bool,
 }
@@ -214,6 +241,7 @@ struct Fields {
     title: String,
     notes: String,
     packages: Vec<ReleasePackage>,
+    wiki: WikiVersion,
 }
 
 /// The field of a release that [`Fields::check`] refused.
@@ -222,6 +250,7 @@ enum Field {
     Title,
     Notes,
     Packages,
+    Wiki,
 }
 
 /// A refused field of a release, and why.
@@ -245,8 +274,18 @@ impl From<Rejected> for ActionError {
             Field::Title => issue.at(treat::field!(ReleaseForm.title)),
             Field::Notes => issue.at(treat::field!(ReleaseForm.notes)),
             Field::Packages => issue.at(treat::field!(ReleaseForm.packages)),
+            Field::Wiki => issue.at(treat::field!(ReleaseForm.wiki.name)),
         }
         .into()
+    }
+}
+
+/// `err` as an issue of the form field at `field`, if it refuses the version of the wiki.
+fn wiki_error<T>(err: ApiError, field: FieldPath<T>) -> ActionError {
+    if release_pins::is_version_error(&err) {
+        field_issue(err.code, err.message).at(field).into()
+    } else {
+        err.into()
     }
 }
 
@@ -259,11 +298,10 @@ impl Fields {
         };
         let tag = self.tag.trim();
         if !is_valid_ref_name(tag) {
-            return Err(reject(
-                Field::Tag,
-                "bad_tag",
-                format!("{tag:?} is not a valid tag name"),
-            ));
+            return Err(Rejected {
+                field: Field::Tag,
+                error: bad_tag(tag),
+            });
         }
         let title = self.title.trim();
         if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
@@ -288,12 +326,17 @@ impl Fields {
             field: Field::Packages,
             error,
         })?;
+        self.wiki.check().map_err(|error| Rejected {
+            field: Field::Wiki,
+            error,
+        })?;
         Ok(Self {
             tag: tag.to_owned(),
             revision: revision.to_owned(),
             title: title.to_owned(),
             notes: self.notes.trim_end().to_owned(),
             packages,
+            wiki: self.wiki,
         })
     }
 }
@@ -350,6 +393,10 @@ fn valid_system(system: &str) -> bool {
         && system
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.'".contains(&b))
+}
+
+fn bad_tag(tag: &str) -> ApiError {
+    ApiError::bad_request("bad_tag", format!("{tag:?} is not a valid tag name"))
 }
 
 fn not_found(tag: &str) -> ApiError {
@@ -427,7 +474,7 @@ pub async fn list(
         Vec::new()
     } else {
         let snapshot = state.registry.snapshot(path).await?;
-        published_views(state, &snapshot, &rows, MAX_RELEASES as usize).await?
+        published_views(state, &row, &snapshot, &rows, MAX_RELEASES as usize).await?
     };
     let drafts = if maintainer {
         let rows = release::Entity::find()
@@ -486,16 +533,17 @@ async fn view(
     let tag = found.tag.clone();
     let rows: Vec<release::Model> = std::iter::once(found).chain(previous).collect();
     let snapshot = state.registry.snapshot(path).await?;
-    published_views(state, &snapshot, &rows, 1)
+    published_views(state, row, &snapshot, &rows, 1)
         .await?
         .pop()
         .ok_or_else(|| not_found(&tag))
 }
 
-/// The views of the first `shown` of the published releases `rows` (newest first), each with the
-/// row after it as its previous release.
+/// The views of the first `shown` of the published releases `rows` (newest first) of `project`,
+/// each with the row after it as its previous release.
 async fn published_views(
     state: &AppState,
+    project: &project::Model,
     snapshot: &Snapshot,
     rows: &[release::Model],
     shown: usize,
@@ -517,6 +565,7 @@ async fn published_views(
         .map(|info| info.map(|info| (info, signers.next().flatten())))
         .collect();
     let names = usernames(state, rows.iter().filter_map(|row| row.author_id.clone())).await?;
+    let mut wiki = release_pins::shown(state, project, &rows[..shown.min(rows.len())]).await?;
     let path = snapshot.project().key.clone();
     let mut views = Vec::with_capacity(commits.len());
     for (at, (row, commit)) in rows.iter().zip(commits).enumerate() {
@@ -552,11 +601,17 @@ async fn published_views(
                 .into_iter()
                 .map(|artifact| artifact.download()),
         );
+        let (wiki, wiki_commit) = match wiki.remove(&row.id) {
+            Some(shown) => (Some(shown.version), shown.commit),
+            None => (None, None),
+        };
         views.push(ReleaseView {
             commit: info.as_ref().map(CommitSummary::from),
             signer,
             previous,
             downloads,
+            wiki,
+            wiki_commit,
             ..base_view(row, &names)
         });
     }
@@ -577,6 +632,7 @@ async fn draft_views(
     let mut views = Vec::with_capacity(rows.len());
     for row in &rows {
         let mut view = base_view(row, &names);
+        view.wiki = Some(WikiVersion::of_draft(row));
         let selection = parse_packages(row);
         if !selection.is_empty() {
             view.builds = draft_builds(snapshot.as_ref(), project.as_ref(), row, &selection).await;
@@ -643,6 +699,8 @@ fn base_view(
         downloads: Vec::new(),
         builds: Vec::new(),
         has_flake: row.has_flake,
+        wiki: None,
+        wiki_commit: None,
     }
 }
 
@@ -770,12 +828,14 @@ pub async fn create(
         title: body.title,
         notes: body.notes,
         packages: body.packages,
+        wiki: body.wiki.unwrap_or_default(),
     }
     .check()?;
     save(state, caller, path, &row, None, fields, body.publish).await
 }
 
-/// Edits the draft `tag` with `patch`, and publishes it with `patch.publish`.
+/// Edits the draft `tag` with `patch`, and publishes it with `patch.publish`; or gives the
+/// published release `tag` another version of the wiki, if `patch` has nothing else.
 pub async fn update(
     state: &AppState,
     caller: &user::Model,
@@ -787,8 +847,24 @@ pub async fn update(
     let draft = find(state, &row, tag)
         .await?
         .ok_or_else(|| not_found(tag))?;
+    if draft.state == ReleaseState::Published {
+        let ReleasePatch {
+            tag: None,
+            revision: None,
+            title: None,
+            notes: None,
+            packages: None,
+            wiki: Some(version),
+            publish: false,
+        } = &patch
+        else {
+            return Err(already_published(tag));
+        };
+        return set_wiki(state, caller, path, &row, draft, version).await;
+    }
     let fields = Fields {
         packages: patch.packages.unwrap_or_else(|| parse_packages(&draft)),
+        wiki: patch.wiki.unwrap_or_else(|| WikiVersion::of_draft(&draft)),
         tag: patch.tag.unwrap_or_else(|| draft.tag.clone()),
         revision: patch.revision.unwrap_or_else(|| draft.revision.clone()),
         title: patch.title.unwrap_or_else(|| draft.title.clone()),
@@ -805,6 +881,33 @@ pub async fn update(
         patch.publish,
     )
     .await
+}
+
+/// Gives the published release `published` the version `version` of the wiki, or none.
+async fn set_wiki(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    row: &project::Model,
+    published: release::Model,
+    version: &WikiVersion,
+) -> ApiResult<ReleaseView> {
+    let planned = release_pins::plan(state, row, &published.tag, version, true).await?;
+    if let Some(planned) = &planned {
+        release_pins::prepare(state, planned, &published.tag).await?;
+    }
+    let txn = projects::write_txn(state).await?;
+    release_pins::store(&txn, &published.id, planned.as_ref()).await?;
+    let written = release::ActiveModel {
+        id: sea_orm::ActiveValue::Unchanged(published.id),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .update(&txn)
+    .await?;
+    txn.commit().await?;
+    tracing::info!(project = %path, tag = written.tag, user = %caller.id, "set the wiki version of a release");
+    view(state, caller, path, row, written).await
 }
 
 pub async fn delete(
@@ -829,7 +932,7 @@ pub async fn delete(
 fn already_published(tag: &str) -> ApiError {
     ApiError::conflict(
         "release_published",
-        format!("release {tag} is published already"),
+        format!("release {tag} is published already, so only its wiki version can change"),
     )
 }
 
@@ -877,6 +980,7 @@ async fn save(
             archive_size: Set(None),
             packages: Set(None),
             artifacts: Set(None),
+            wiki: Set(None),
             has_flake: Set(false),
             created_at: Set(now),
             published_at: Set(None),
@@ -890,8 +994,17 @@ async fn save(
     model.packages = Set(Some(json_list(&fields.packages)));
     model.author_id = Set(Some(caller.id.clone()));
     model.updated_at = Set(now);
+    let mut planned = None;
     if publish {
+        planned = release_pins::plan(state, row, &fields.tag, &fields.wiki, false).await?;
         let published = publish_tag(state, path, &fields).await?;
+        if let Some(planned) = &planned {
+            release_pins::prepare(state, planned, &fields.tag).await?;
+        }
+        #[cfg(test)]
+        hooks::after(path, hooks::Step::Wiki).await?;
+        // The pin says it from here on.
+        model.wiki = Set(None);
         model.state = Set(ReleaseState::Published);
         model.commit_id = Set(Some(published.commit.hex()));
         model.change_id = Set(Some(published.change.reverse_hex()));
@@ -900,16 +1013,71 @@ async fn save(
         model.artifacts = Set(Some(json_list(&published.artifacts)));
         model.has_flake = Set(published.has_flake);
         model.published_at = Set(Some(now));
+    } else {
+        model.wiki = Set(Some(serde_json::json!(fields.wiki)));
     }
+    let txn = projects::write_txn(state).await?;
     let written = match draft {
-        Some(_) => model.update(&state.db).await,
-        None => model.insert(&state.db).await,
+        Some(draft) => {
+            // Another request may have published or deleted the draft since this one read it.
+            let current = release::Entity::find_by_id(draft.id).one(&txn).await?;
+            match current.map(|current| current.state) {
+                Some(ReleaseState::Draft) => model.update(&txn).await,
+                Some(ReleaseState::Published) => return Err(already_published(&draft.tag)),
+                None => return Err(not_found(&draft.tag)),
+            }
+        }
+        None => model.insert(&txn).await,
     };
     let written = written.map_err(|err| match err.sql_err() {
         Some(SqlErr::UniqueConstraintViolation(_)) => exists(&fields.tag),
         _ => err.into(),
     })?;
+    if publish {
+        #[cfg(test)]
+        hooks::after(path, hooks::Step::Row).await?;
+        release_pins::store(&txn, &written.id, planned.as_ref()).await?;
+    }
+    txn.commit().await?;
     view(state, caller, path, row, written).await
+}
+
+/// Test hooks of publishing.
+#[cfg(test)]
+pub mod hooks {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+
+    use futures::future::BoxFuture;
+
+    use crate::server::error::ApiResult;
+    use crate::server::storage::ProjectPath;
+
+    /// What publishing has just written.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Step {
+        Archive,
+        Tag,
+        /// The bookmark or the pinned commit of the wiki.
+        Wiki,
+        /// The release row, whose transaction is still open.
+        Row,
+    }
+
+    pub type After = Box<dyn FnMut(Step) -> BoxFuture<'static, ApiResult<()>> + Send>;
+
+    /// Runs after each step of publishing a release of the project at the key's path, e.g. to
+    /// push in between, or to fail there.
+    pub static AFTER: LazyLock<parking_lot::Mutex<HashMap<String, After>>> =
+        LazyLock::new(Default::default);
+
+    pub(super) async fn after(path: &ProjectPath, step: Step) -> ApiResult<()> {
+        let future = AFTER.lock().get_mut(path.as_str()).map(|hook| hook(step));
+        match future {
+            Some(future) => future.await,
+            None => Ok(()),
+        }
+    }
 }
 
 struct Published {
@@ -921,7 +1089,7 @@ struct Published {
     has_flake: bool,
 }
 
-/// Steps 1–5 of publishing (see the module documentation).
+/// Steps 2 to 7 of publishing (see the module documentation).
 async fn publish_tag(
     state: &AppState,
     path: &ProjectPath,
@@ -971,6 +1139,8 @@ async fn publish_tag(
         .storage
         .put_archive(project.id, &archive.bytes)
         .await?;
+    #[cfg(test)]
+    hooks::after(path, hooks::Step::Archive).await?;
     let id = Bytes::copy_from_slice(commit.as_bytes());
     let updates = if create {
         vec![(
@@ -987,6 +1157,8 @@ async fn publish_tag(
     };
     let description = format!("release {}", fields.tag);
     publish_server(state, &project, updates, vec![id], Vec::new(), description).await?;
+    #[cfg(test)]
+    hooks::after(path, hooks::Step::Tag).await?;
     Ok(Published {
         commit,
         change: info.change_id,
@@ -1151,6 +1323,88 @@ pub async fn release_builds(
         .collect())
 }
 
+/// The bookmarks of the project's wiki that a release can show, for the maintainers' forms; `None`
+/// without a wiki, or for a viewer who doesn't maintain the project.
+#[treat::rpc]
+pub async fn release_wiki_bookmarks(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+) -> ApiResult<Option<Vec<String>>> {
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
+    let row = project_row(state, &path).await?;
+    if !can_maintain(&state.db, &row.id, signed_in.user()).await? {
+        return Ok(None);
+    }
+    match subprojects::wiki(&state.db, &row).await? {
+        Some(wiki) => release_pins::choices(state, &wiki).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// What a release would show of the wiki.
+#[treat::schema]
+pub struct WikiPreview {
+    /// `None` for a fixed change.
+    pub bookmark: Option<String>,
+    /// The wiki doesn't have the bookmark yet, so publishing creates it at `commit`.
+    pub creates: bool,
+    pub commit: CommitSummary,
+}
+
+/// What the release `tag` would show with the version `wiki`: `None` for nothing. It fails if the
+/// version can't be pinned.
+#[treat::rpc(browser)]
+pub async fn preview_release_wiki(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    tag: String,
+    wiki: WikiVersion,
+) -> ApiResult<Option<WikiPreview>> {
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
+    let row = maintained(state, signed_in.user(), &path).await?;
+    let tag = tag.trim();
+    if wiki.kind == WikiVersionKind::Tag && !is_valid_ref_name(tag) {
+        return Err(bad_tag(tag));
+    }
+    let published = find(state, &row, tag)
+        .await?
+        .is_some_and(|found| found.state == ReleaseState::Published);
+    let planned = release_pins::plan(state, &row, tag, &wiki, published).await?;
+    Ok(planned.map(|planned| WikiPreview {
+        bookmark: planned.bookmark,
+        creates: planned.creates,
+        commit: CommitSummary::from(&planned.commit),
+    }))
+}
+
+/// The form that sets the version of the wiki that the published release `tag` shows.
+#[treat::schema]
+pub struct ReleaseWikiForm {
+    pub path: String,
+    pub tag: String,
+    pub wiki: WikiVersion,
+}
+
+#[treat::rpc(browser)]
+pub async fn save_release_wiki(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    form: ValidatedForm<ReleaseWikiForm>,
+) -> ActionResult<()> {
+    let form = form.into_inner();
+    let path = access::project_path(state, &signed_in.user().id, &form.path).await?;
+    let patch = ReleasePatch {
+        wiki: Some(form.wiki),
+        ..Default::default()
+    };
+    update(state, signed_in.user(), &path, &form.tag, patch)
+        .await
+        .map_err(|err| wiki_error(err, treat::field!(ReleaseWikiForm.wiki.name)))?;
+    Ok(())
+}
+
 /// The release form: a new release or the draft `draft` (its tag), saved as a draft or, with
 /// `publish`, published. The checks repeat [`MAX_TITLE_CHARS`], [`MAX_NOTES_CHARS`], and
 /// [`MAX_PACKAGES`].
@@ -1167,6 +1421,7 @@ pub struct ReleaseForm {
     pub notes: String,
     #[check(max_items(64))]
     pub packages: Vec<ReleasePackage>,
+    pub wiki: WikiVersion,
     pub publish: bool,
 }
 
@@ -1195,9 +1450,12 @@ pub async fn save_release(
         title: form.title,
         notes: form.notes,
         packages: form.packages,
+        wiki: form.wiki,
     }
     .check()?;
-    let saved = save(state, caller, &path, &row, draft, fields, form.publish).await?;
+    let saved = save(state, caller, &path, &row, draft, fields, form.publish)
+        .await
+        .map_err(|err| wiki_error(err, treat::field!(ReleaseForm.wiki.name)))?;
     let (owner, project) = (path.owner(), path.name());
     let href = if form.publish {
         treat::href!(

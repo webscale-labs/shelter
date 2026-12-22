@@ -76,6 +76,18 @@ pub async fn family<C: ConnectionTrait>(
         .await
 }
 
+/// The wiki of `project`, if it has one. A subproject has none.
+pub async fn wiki<C: ConnectionTrait>(
+    db: &C,
+    project: &project::Model,
+) -> Result<Option<project::Model>, DbErr> {
+    let subprojects = project::Entity::find()
+        .filter(project::Column::ParentId.eq(project.id.clone()))
+        .all(db)
+        .await?;
+    Ok(subprojects.into_iter().find(|row| is_wiki(&row.path)))
+}
+
 /// The project of the family of `project` that holds proposal `#number`, which is the only one in
 /// the family with that number.
 pub async fn locate<C: ConnectionTrait>(
