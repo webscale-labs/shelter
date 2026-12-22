@@ -257,6 +257,7 @@ Nothing needs a `gc` command. Each minute the server releases:
 | What | Released after | Measured from |
 | --- | --- | --- |
 | Uploads that no operation published (rejected, abandoned or pending pushes) | 24 hours | the last upload; covers the CLI's pending-pack reuse |
+| Uploads whose push was refused because a folder is nested too deep or a path is too long | at once | no push can publish them |
 | Packs the latest operation stopped listing (compaction, prune) | 10 minutes | the operation that dropped them; covers reads that started earlier |
 | Clone snapshots replaced by a newer view | 10 minutes | the replacement |
 

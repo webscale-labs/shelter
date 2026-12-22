@@ -1706,7 +1706,8 @@ async fn plan_push(
         objects,
         convert::id_bytes(store.root_commit_id()),
         convert::id_bytes(store.empty_tree_id()),
-    );
+    )
+    .with_tree_limits();
     for (id, change_id) in &missing {
         let hints = predecessors
             .get(change_id)
@@ -1715,7 +1716,12 @@ async fn plan_push(
         planner
             .add_commit_with_hints(&convert::id_bytes(id), hints)
             .await
-            .map_err(user_error)?;
+            .map_err(|err| {
+                user_error_with_message(
+                    format!("Won't push commit {}", short_commit_hash(id)),
+                    err,
+                )
+            })?;
     }
     Ok(PushPlan {
         commits: missing.into_iter().map(|(id, _)| id).collect(),

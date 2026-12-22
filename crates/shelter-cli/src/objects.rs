@@ -180,7 +180,7 @@ impl ObjectSource for GitObjects {
         Ok(Arc::new(commit))
     }
 
-    async fn tree(&self, _path: &str, id: &Bytes) -> Result<Arc<pb::Tree>, WalkError> {
+    async fn tree(&self, id: &Bytes) -> Result<Arc<pb::Tree>, WalkError> {
         if let Some(tree) = self.trees.lock().get(id).cloned() {
             return Ok(tree);
         }

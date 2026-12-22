@@ -70,6 +70,8 @@ pub struct Limits {
     /// zstd level for the full frames the server writes when ingesting
     /// objects that were uploaded as deltas.
     pub compression_level: i32,
+    /// Bytes of decoded payloads kept as delta bases while one pack is ingested.
+    pub ingest_cache_bytes: usize,
     /// Packs up to this size are cached whole instead of range-read.
     pub whole_pack_cache_limit: u64,
     /// Total memory budget of the caches shared by all projects.
@@ -132,6 +134,7 @@ impl Default for Limits {
             max_inline_pack_size: 8 << 20,
             max_object_size: 512 << 20,
             compression_level: shelter_proto::pack::DEFAULT_COMPRESSION_LEVEL,
+            ingest_cache_bytes: 256 << 20,
             whole_pack_cache_limit: 32 << 20,
             cache_bytes: 512 << 20,
             compact_min_packs: 32,
@@ -1325,7 +1328,7 @@ impl ObjectSource for ProjectSource<'_> {
             .ok_or_else(|| WalkError::not_found(ObjectKind::Commit, id))
     }
 
-    async fn tree(&self, _path: &str, id: &Bytes) -> Result<Arc<pb::Tree>, WalkError> {
+    async fn tree(&self, id: &Bytes) -> Result<Arc<pb::Tree>, WalkError> {
         if !self
             .project
             .has_object_in(self.overlay, ObjectKind::Tree, id)
@@ -1336,6 +1339,11 @@ impl ObjectSource for ProjectSource<'_> {
             .read_tree(self.overlay, id)
             .await
             .map_err(|err| WalkError::other(err.to_string()))
+    }
+
+    /// Published commits have all their objects, so only an overlay is looked up.
+    fn has_blob(&self, kind: ObjectKind, id: &Bytes) -> bool {
+        self.overlay.is_none() || self.project.has_object_in(self.overlay, kind, id)
     }
 }
 

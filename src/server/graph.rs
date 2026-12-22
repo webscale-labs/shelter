@@ -21,12 +21,16 @@ struct Node {
     id: Bytes,
     parents: Vec<NodeIndex>,
     generation: u32,
+    /// The most merges on one way from here to the root, this commit included.
+    merges: u32,
     commit: Arc<pb::Commit>,
 }
 
 pub struct CommitGraph {
     index: HashMap<Bytes, NodeIndex>,
     nodes: Vec<Node>,
+    /// The largest `merges` of a node.
+    merges: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -46,12 +50,14 @@ impl CommitGraph {
         let mut graph = Self {
             index: HashMap::new(),
             nodes: Vec::new(),
+            merges: 0,
         };
         graph.index.insert(root_commit_id.clone(), 0);
         graph.nodes.push(Node {
             id: root_commit_id,
             parents: vec![],
             generation: 0,
+            merges: 0,
             commit: Arc::new(root),
         });
         graph
@@ -60,6 +66,12 @@ impl CommitGraph {
     /// Commits of the graph, the root commit included.
     pub fn commit_count(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// The most merges on one way through the history. To merge commits whose common ancestors are
+    /// several, jj merges those first, and so on: it recurses at most this deep.
+    pub fn merge_depth(&self) -> u32 {
+        self.merges
     }
 
     pub fn contains(&self, id: &[u8]) -> bool {
@@ -136,12 +148,16 @@ impl CommitGraph {
                     .max()
                     .unwrap_or(0)
                     + 1;
+                let below = parents.iter().map(|&p| self.nodes[p as usize].merges).max();
+                let merges = below.unwrap_or(0) + u32::from(parents.len() > 1);
+                self.merges = self.merges.max(merges);
                 let node = self.nodes.len() as NodeIndex;
                 self.index.insert(id.clone(), node);
                 self.nodes.push(Node {
                     id,
                     parents,
                     generation,
+                    merges,
                     commit,
                 });
             }

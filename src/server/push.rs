@@ -27,7 +27,10 @@
 //!    must exist, and every object the planner would send for the commit
 //!    must exist. This keeps the invariant that the server has the complete
 //!    closure of every commit it knows, which `has` and fetch negotiation
-//!    rely on.
+//!    rely on. The same walk refuses folders that nest too deep and paths
+//!    that are too long (`400 tree_too_deep` and `400 path_too_long`), so
+//!    nothing else sees them. No push can publish the packs with them, so
+//!    they are released at once.
 //! 4. The operation's `added_pins` are the commits of the old target of
 //!    every changed proposal ref, of every changed bookmark in
 //!    [`PushContext::source_bookmarks`] or [`PushContext::target_bookmarks`],
@@ -366,7 +369,16 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
             });
         }
 
-        verify_closure(project, &overlay).await?;
+        if let Err(err) = verify_closure(project, &overlay).await {
+            if matches!(
+                err.code,
+                error_code::TREE_TOO_DEEP | error_code::PATH_TOO_LONG
+            ) {
+                let packs = overlay.packs.iter().map(|(meta, _)| meta.id.as_str());
+                project.storage.release_uploads(project.id, packs).await?;
+            }
+            return Err(err);
+        }
         let pinned = pinned_bookmarks(project, &changes).await?;
         if changes_bookmark(&changes) {
             // After the refresh: a later change makes the operation below lose its race.
@@ -877,7 +889,9 @@ fn check_update(
 }
 
 /// Verifies that every new commit in the overlay is closed: its parents are
-/// present and so is every object reachable from its trees.
+/// present and so is every object reachable from its trees. Refuses one that adds
+/// a folder nested deeper than [`MAX_TREE_DEPTH`](shelter_proto::walk::MAX_TREE_DEPTH)
+/// or a path longer than [`MAX_PATH_BYTES`](shelter_proto::walk::MAX_PATH_BYTES).
 async fn verify_closure(project: &Project, overlay: &Overlay) -> ApiResult<()> {
     let new_commits: HashMap<&Bytes, &Arc<pb::Commit>> = overlay
         .commits
@@ -889,35 +903,26 @@ async fn verify_closure(project: &Project, overlay: &Overlay) -> ApiResult<()> {
         project,
         overlay: Some(overlay),
     };
-    let mut planner = Planner::new(&source, project.root_commit_id(), project.empty_tree_id());
+    let mut planner =
+        Planner::new(&source, project.root_commit_id(), project.empty_tree_id()).with_tree_limits();
     for id in &order {
-        planner.add_commit(id).await.map_err(|err| match err {
-            WalkError::NotFound { .. } => ApiError::bad_request(
-                error_code::MISSING_OBJECT,
-                format!(
-                    "push is incomplete: {err} (needed by commit {})",
-                    hex::encode(id)
-                ),
-            ),
-            err => err.into(),
-        })?;
-    }
-    for item in planner.items() {
-        if !project.has_object_in(Some(overlay), item.kind, &item.id) {
-            let at = if item.path.is_empty() {
-                String::new()
-            } else {
-                format!(" (at {})", item.path)
+        planner.add_commit(id).await.map_err(|err| {
+            let commit = hex::encode(id);
+            let message = match &err {
+                WalkError::NotFound { .. } => {
+                    format!("push is incomplete: {err} (needed by commit {commit})")
+                }
+                WalkError::Missing { .. } => format!("push is incomplete: {err}"),
+                WalkError::TooDeep { .. } | WalkError::PathTooLong { .. } => {
+                    format!("commit {commit}: {err}")
+                }
+                _ => return err.into(),
             };
-            return Err(ApiError::bad_request(
-                error_code::MISSING_OBJECT,
-                format!(
-                    "push is incomplete: {} {}{at} is missing",
-                    item.kind,
-                    hex::encode(&item.id)
-                ),
-            ));
-        }
+            ApiError {
+                message,
+                ..err.into()
+            }
+        })?;
     }
     Ok(())
 }

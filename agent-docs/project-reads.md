@@ -58,7 +58,7 @@ A `jj_lib::backend::Backend` over one `Project`:
 - An operation that drops commits (`prune`) leaves the jj index listing commits the project no longer has. The next read finds them missing and clears and rebuilds the cache directory. Compaction drops no commits.
 - A small per-project LRU of loaded repos, keyed by `op_seq`.
 - `UserSettings` is built in: user name `Shelter`, email `shelter@invalid`, default merge options, no signing.
-- Indexing and revset evaluation are synchronous. They run as jobs on blocking threads (`src/server/repo/job.rs`, not `treat::blocking`, which serves Treat's call wrappers): within a process-wide and a per-project limit, with the caller's tracing span, a deadline and a cancel flag that backend reads and revset rows check, and a scratch session for jj's writes within one process-wide budget.
+- Indexing and revset evaluation are synchronous. They run as jobs on blocking threads (`src/server/repo/job.rs`, not `treat::blocking`, which serves Treat's call wrappers): within a process-wide and a per-project limit, with the caller's tracing span, a deadline and a cancel flag that backend reads and revset rows check, and a scratch session for jj's writes within one process-wide budget. To merge commits, jj recurses over their several common ancestors, so a job of a project with more than 256 merges in a row (`CommitGraph::merge_depth`) runs on a thread whose stack fits that recursion. That work reads nothing between its steps, so the deadline can't stop it.
 
 ### `Snapshot` (`src/server/repo/`)
 

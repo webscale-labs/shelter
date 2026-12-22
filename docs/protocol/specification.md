@@ -706,8 +706,15 @@ encode(payload, base):
 | Delta window | 2^27 | 2^27 |
 | Fetch response header | n/a | 256 MiB |
 
+| Folders nested in each other | 512, for what a push adds | 512, for what a push adds |
+| Path of a file, folder, symlink or submodule | 4,096 bytes, for what a push adds | the same |
+
 A frame whose `size` exceeds the object limit is rejected before any
 allocation. The server reports it as `400 bad_pack`.
+
+The limits of folders and paths are not limits of the format: a client MUST
+accept deeper trees and longer paths in a fetch. §6.1.5 has the rule and the
+reasons.
 
 ### 3.10 Abort record
 
@@ -971,6 +978,8 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 400 | `bad_pack_id` | A pack ID in `PushRequest.packs` or `?base=` is not 64 lower-case hex characters. |
 | 400 | `unknown_pack` | A pack ID was never uploaded to this project. |
 | 400 | `missing_object` | The push is not closed (§5.11.6). |
+| 400 | `tree_too_deep` | A pushed commit adds a folder nested more than 512 folders deep (§5.11.6, §6.1.5). |
+| 400 | `path_too_long` | A pushed commit adds a path longer than 4,096 bytes (§5.11.6, §6.1.5). |
 | 400 | `bad_kind` | Unknown kind in the object URL. |
 | 400 | `bad_clone_id` | The clone hash is not 64 lower-case hex characters. |
 | 401 | `unauthorized` | The request carries no credentials, credentials of another scheme, a wrong, expired or revoked token, or an `Authorization` header that isn't visible ASCII (§7.2). |
@@ -1419,7 +1428,8 @@ In a `RefUpdate`, unset `expected` means "the ref must not exist", unset
    d. Check prefix conflicts (§5.11.4).
    e. If any result is STALE or INVALID: reject (§5.11.5).
    f. If no result is UPDATED: accept without writing (§5.11.5).
-   g. Verify closure (§5.11.6)                       → 400 missing_object
+   g. Verify closure (§5.11.6)                       → 400 missing_object /
+                                                      tree_too_deep / path_too_long
    g'. Apply the rules of protected bookmarks (§5.11.6b)
                                                     → 403 trunk_push_forbidden /
                                                       409 bookmark_pinned /
@@ -1511,6 +1521,14 @@ doesn't already have:
    `400 missing_object`.
 3. Every planned object MUST be published or in the overlay, else
    `400 missing_object` with `push is incomplete: {kind} {hex} (at {path}) is missing`.
+4. No new commit may add a folder that is nested too deep, or a path that is
+   too long (§6.1.5), else `400 tree_too_deep` with
+   `commit {hex}: the folder {path} is nested more than 512 folders deep`, or
+   `400 path_too_long` with
+   `commit {hex}: the path {path} is longer than 4096 bytes`. The middle of a
+   long `{path}` is left out. No push can publish the packs of the overlay
+   then, so the server drops them at once instead of after the upload grace
+   period: naming them again answers `400 unknown_pack`.
 
 By the argument in §6.1.4 this proves the closure invariant for the new
 commits. A client's planner MAY skip more than the server's, for example
@@ -1884,6 +1902,43 @@ bytes are different objects.
 The rule is conservative. A revert, a cherry-pick or a copy that keeps its
 source re-sends content the receiver has elsewhere. Receivers MUST tolerate
 that.
+
+#### 6.1.5 Folder and path limits
+
+A planner whose output becomes a push, in the client and in the closure check
+(§5.11.6), refuses a commit that adds
+
+* a folder nested in more than 511 others: `a/b/f` is a file in two nested
+  folders, and 512 are allowed; or
+* a path of more than 4,096 bytes, counted from the root of the commit with
+  its slashes.
+
+A planner that builds a fetch response has no such limits. No planner may use
+stack in proportion to the depth of a tree, because the depth is the choice of
+whoever pushes it.
+
+Only what a commit *adds* counts:
+
+* A path that a base tree has is not checked again. So a project that holds a
+  deeper tree from before can still be pushed to, and the tree removed.
+* A tree that the walk skips although no base has it at this path (it was
+  moved, or is planned already) can be deeper here than where it was checked.
+  Record how many folders and path bytes were left at that place. If fewer are
+  left here, measure the tree: its deepest folder and longest path, remembered
+  per tree ID, so each tree is read at most once. Trees that stay where they
+  are, or move without getting deeper or longer paths, cost no reads.
+* The `.jjconflict-*` folders at the top of the Git tree of a conflicted
+  commit (§2.6) hold whole root trees, and each counts as a root. Otherwise a
+  conflict between two commits at the limit couldn't be pushed. Where the same
+  Git tree is the root tree of another commit, it is measured like any tree.
+
+512 is the deepest that every common client can read. Git built with MSVC stops
+at 512 levels (`core.maxTreeDepth`; other builds stop at 2,048), and macOS opens
+paths of up to 1,024 bytes, which is 512 folders with names of one character.
+jj has no limit of its own. 4,096 bytes is Linux's `PATH_MAX`, more than macOS
+opens. Real projects stay far below both.
+Without the path limit, a few hundred folders with very long names make a pack
+of some kilobytes whose paths fill gigabytes of memory.
 
 ### 6.2 Fetch negotiation
 
@@ -2410,6 +2465,8 @@ uploaded-at = 1767225600      # Unix seconds
 | Other POST body limit | max(64 MiB, inline + 1 MiB) |
 | Server object size limit | 512 MiB |
 | Client object size limit | 1 GiB |
+| Nested folders that a push may add | ≤ 512 |
+| Path that a push may add | ≤ 4096 bytes |
 | Push attempts on lost race | 5 |
 | Move-source tree reads per commit | 4096 |
 | Hint commits | 10,000 |

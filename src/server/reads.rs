@@ -23,6 +23,8 @@ use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
+use shelter_proto::walk::MAX_PATH_BYTES;
+use shelter_proto::walk::MAX_TREE_DEPTH;
 use std::sync::Arc;
 
 use crate::AppState;
@@ -516,9 +518,21 @@ pub struct RawFile {
 }
 
 /// A repository path from a client: `/`-separated, `""` for the root. `.` and `..` components
-/// are refused: no tree holds them.
+/// are refused: no tree holds them. So is a path beyond the limits of a push: jj makes a nested
+/// map of the path to filter a log by, and drops it recursively.
 pub(crate) fn repo_path(text: &str) -> ApiResult<RepoPathBuf> {
     let trimmed = text.trim_matches('/');
+    if trimmed.len() > MAX_PATH_BYTES as usize
+        || trimmed.split('/').count() > MAX_TREE_DEPTH as usize + 1
+    {
+        return Err(ApiError::bad_request(
+            "bad_path",
+            format!(
+                "the path is longer than {MAX_PATH_BYTES} bytes, or in more than \
+                 {MAX_TREE_DEPTH} folders"
+            ),
+        ));
+    }
     let bad = || ApiError::bad_request("bad_path", format!("invalid path {text:?}"));
     if trimmed
         .split('/')

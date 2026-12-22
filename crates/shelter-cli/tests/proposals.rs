@@ -1446,6 +1446,32 @@ fn reserved_bookmark_names_are_skipped() {
     assert!(!refs.contains("pr-1/fix"), "{refs}");
 }
 
+/// The check of the server runs before anything is sent, and doesn't recurse.
+#[test]
+fn folders_nested_too_deep_are_not_sent() {
+    let server = MockServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let repo = published_repo(&shl, &tmp, &server.project_url());
+    let deep = |folders: usize| {
+        let folder = repo.join("d/".repeat(folders));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("f.txt"), "x\n").unwrap();
+    };
+
+    deep(512);
+    shl.ok(&repo, &["commit", "-m", "at the limit"]);
+    shl.ok(&repo, &["push", "--named", "limit=@-"]);
+
+    deep(1000);
+    shl.ok(&repo, &["commit", "-m", "too deep"]);
+    let before = server.writes();
+    let stderr = shl.fails(&repo, &["push", "--named", "deep=@-"]);
+    assert!(stderr.contains("Won't push commit"), "{stderr}");
+    assert!(stderr.contains("nested more than 512 folders deep"), "{stderr}");
+    assert_eq!(server.writes(), before);
+}
+
 /// A create whose answer is lost, or whose local steps fail, leaves a
 /// proposal on the server; `shl pr` tracks it instead of opening another.
 #[test]

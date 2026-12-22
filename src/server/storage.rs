@@ -13,7 +13,8 @@
 //! A pack file is an Asset whose ID, the SHA-256 of its bytes, is the pack ID. Each project has
 //! its own asset namespace, the hex of its `project_id`. A pack is referenced by the referrer
 //! [`PACKS`] from its upload until [`Storage::release_expired`] releases it: an upload that no
-//! operation published after [`UPLOAD_GRACE`], or a pack that the latest operation stopped
+//! operation published after [`UPLOAD_GRACE`] (or at once, if a push finds that no push can ever
+//! publish it: [`Storage::release_uploads`]), or a pack that the latest operation stopped
 //! listing (compaction, prune) after [`SUPERSEDED_GRACE`]. Clone snapshots work the same way with
 //! the referrer [`CLONES`]; each snapshot has a `kind`, the protocol it answers ([`CloneKind`]). A
 //! release archive is referenced by [`ARCHIVES`], and the NAR bytes of the binary cache by
@@ -1305,6 +1306,34 @@ impl Storage {
         }
         tx.commit().await?;
         Ok(clones.len() as u64)
+    }
+
+    /// Releases those of the packs `ids` of `project` that no operation has published, before
+    /// their grace period ends.
+    pub async fn release_uploads(
+        &self,
+        project: ProjectId,
+        ids: impl Iterator<Item = &str>,
+    ) -> ApiResult<()> {
+        let mut tx = self.queue.begin().await?;
+        for pack_id in ids {
+            let released = sqlx::query(
+                "DELETE FROM shelter_packs WHERE project_id = ? AND pack_id = ? AND published = 0",
+            )
+            .bind(project.as_bytes())
+            .bind(pack_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if released > 0 {
+                let id: AssetId = pack_id.parse().map_err(ApiError::internal)?;
+                self.assets
+                    .unreference(&mut tx, &project.namespace(), &id, PACKS)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Releases the packs and clone snapshots whose grace period ended by `now` (milliseconds

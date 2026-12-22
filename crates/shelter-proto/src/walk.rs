@@ -29,10 +29,23 @@
 //! The same planner is used by the client to build push packs, by the
 //! server to build fetch packs, and by the server to verify that a push is
 //! closed (every planned object must exist).
+//!
+//! # Limits
+//!
+//! The walk keeps its state on the heap, so how deep a tree nests never
+//! matters to the stack. A sender and a server that checks a push also
+//! refuse trees that nest deeper than [`MAX_TREE_DEPTH`] folders or hold a
+//! path longer than [`MAX_PATH_BYTES`] ([`Planner::with_tree_limits`]). The
+//! walk reads only the new trees, and finds most violations in them:
+//!
+//! * What a base tree has at the same path is not checked again.
+//! * A tree that is skipped at another place than the one it was checked at
+//!   (moved, or planned before) is measured only if it has less room now,
+//!   which reads the trees below it, each at most once per planner.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
-use std::future::Future;
-use std::pin::Pin;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -56,8 +69,30 @@ pub enum WalkError {
         id: String,
         message: String,
     },
+    /// The source lacks a file or symlink that a new tree refers to.
+    #[error("{kind} {id} (at {path}) is missing")]
+    Missing {
+        kind: ObjectKind,
+        id: String,
+        path: String,
+    },
+    #[error("the folder {} is nested more than {MAX_TREE_DEPTH} folders deep", shorten(.path))]
+    TooDeep { path: String },
+    #[error("the path {} is longer than {MAX_PATH_BYTES} bytes", shorten(.path))]
+    PathTooLong { path: String },
     #[error(transparent)]
     Other(Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// `path` for a message, with its middle left out if it is long.
+fn shorten(path: &str) -> String {
+    const KEPT: usize = 120;
+    if path.len() <= 3 * KEPT {
+        return path.to_owned();
+    }
+    let start = path.floor_char_boundary(KEPT);
+    let end = path.ceil_char_boundary(path.len() - KEPT);
+    format!("{}…{}", &path[..start], &path[end..])
 }
 
 impl WalkError {
@@ -73,14 +108,87 @@ impl WalkError {
     }
 }
 
+/// Folders that may be nested in each other in a commit: `a/b/f` is a file in
+/// two. More than any file system or client can check out needs: macOS allows
+/// paths of 1,024 bytes, and Git built with MSVC reads 512 levels.
+pub const MAX_TREE_DEPTH: u32 = 512;
+
+/// Bytes of the longest path in a commit: `PATH_MAX` on Linux.
+pub const MAX_PATH_BYTES: u32 = 4096;
+
+/// What fits below a folder: how many more levels of folders, and how many
+/// more bytes of path. Also what a tree needs below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Room {
+    folders: u32,
+    bytes: u32,
+}
+
+impl Room {
+    /// The room in the root of a commit.
+    const ROOT: Self = Self {
+        folders: MAX_TREE_DEPTH,
+        bytes: MAX_PATH_BYTES,
+    };
+
+    /// The room of a tree that was not checked against [`Room::ROOT`].
+    const UNKNOWN: Self = Self {
+        folders: u32::MAX,
+        bytes: u32::MAX,
+    };
+
+    /// What an empty tree needs.
+    const NONE: Self = Self {
+        folders: 0,
+        bytes: 0,
+    };
+
+    /// The room in the folder `name` of a folder with this room.
+    fn below(self, name: &str) -> Self {
+        Self {
+            folders: self.folders.saturating_sub(1),
+            bytes: self.bytes.saturating_sub(name_len(name).saturating_add(1)),
+        }
+    }
+
+    fn covers(self, need: Self) -> bool {
+        self.folders >= need.folders && self.bytes >= need.bytes
+    }
+
+    /// Adds the need of the entry `name`, which is a folder that needs
+    /// `below` if that is set.
+    fn add_need(&mut self, name: &str, below: Option<Self>) {
+        let mut bytes = name_len(name);
+        if let Some(below) = below {
+            self.folders = self.folders.max(below.folders.saturating_add(1));
+            if below.bytes > 0 {
+                bytes = bytes.saturating_add(1).saturating_add(below.bytes);
+            }
+        }
+        self.bytes = self.bytes.max(bytes);
+    }
+}
+
+fn name_len(name: &str) -> u32 {
+    u32::try_from(name.len()).unwrap_or(u32::MAX)
+}
+
+/// The folders at the top of the Git tree of a conflicted commit that hold the
+/// terms of the conflict, each a whole root tree.
+const CONFLICT_TERM_PREFIX: &str = ".jjconflict-";
+
 /// Read access to decoded commits and trees.
 #[async_trait]
 pub trait ObjectSource: Send + Sync {
     async fn commit(&self, id: &Bytes) -> Result<Arc<pb::Commit>, WalkError>;
 
-    /// Reads a tree. `path` is the slash-separated directory path of the tree
-    /// ("" for the root); backends whose IDs are path-independent ignore it.
-    async fn tree(&self, path: &str, id: &Bytes) -> Result<Arc<pb::Tree>, WalkError>;
+    async fn tree(&self, id: &Bytes) -> Result<Arc<pb::Tree>, WalkError>;
+
+    /// False if the source knows that it lacks the file or symlink `id`,
+    /// which ends the walk with [`WalkError::Missing`].
+    fn has_blob(&self, _kind: ObjectKind, _id: &Bytes) -> bool {
+        true
+    }
 }
 
 /// One object the sender has to transmit.
@@ -88,9 +196,6 @@ pub trait ObjectSource: Send + Sync {
 pub struct PlanItem {
     pub kind: ObjectKind,
     pub id: Bytes,
-    /// Path of the object in the commit that introduced it ("" for root
-    /// trees and commits).
-    pub path: String,
     /// Suggested delta base: an object of the same kind that the receiver is
     /// guaranteed to have.
     pub base: Option<Bytes>,
@@ -101,7 +206,13 @@ pub struct Planner<'a, S: ?Sized> {
     source: &'a S,
     root_commit_id: Bytes,
     empty_tree_id: Bytes,
-    emitted: HashSet<(ObjectKind, Bytes)>,
+    /// Whether [`MAX_TREE_DEPTH`] and [`MAX_PATH_BYTES`] apply.
+    limited: bool,
+    /// The objects planned so far. A tree has the room of the place it was
+    /// walked at, so it fits wherever there is as much.
+    emitted: HashMap<(ObjectKind, Bytes), Room>,
+    /// What the trees need that [`Planner::need`] measured.
+    needs: HashMap<Bytes, Room>,
     /// Root trees the receiver has (with their closure) while planning the
     /// current commit: its parents' and hints' root-tree terms. A tree with
     /// one of these IDs is skipped at any path, which keeps the
@@ -122,65 +233,133 @@ const MOVE_SOURCE_TREE_READS: usize = 4096;
 /// trees: what a move or rename takes its content from. The receiver has
 /// all of them, so a pure add with one of these kinds and IDs is skipped.
 struct MoveSources {
-    objects: HashSet<(ObjectKind, Bytes)>,
-    /// Removed trees whose entries are not in `objects` yet, with their
-    /// paths in the base tree.
-    unexpanded: Vec<(String, Bytes)>,
+    /// Each with the room of its folder; for a tree, the room in it.
+    objects: HashMap<(ObjectKind, Bytes), Room>,
+    /// Removed trees whose entries are not in `objects` yet, with the room in
+    /// them.
+    unexpanded: Vec<(Bytes, Room)>,
     reads_left: usize,
 }
 
 impl MoveSources {
-    /// Adds a base-tree value that is not at its path in the new tree.
-    fn add(&mut self, path: String, value: &Value) {
-        match value {
-            Value::TreeId(id) => {
-                if self.objects.insert((ObjectKind::Tree, id.clone())) {
-                    self.unexpanded.push((path, id.clone()));
-                }
+    /// Adds the base-tree entry `name` of a folder with `room` that is not at
+    /// its path in the new tree.
+    fn add(&mut self, name: &str, value: &Value, room: Room) {
+        let (key, room) = match value {
+            Value::TreeId(id) => ((ObjectKind::Tree, id.clone()), room.below(name)),
+            Value::File(file) => ((ObjectKind::File, file.id.clone()), room),
+            Value::SymlinkId(id) => ((ObjectKind::Symlink, id.clone()), room),
+            Value::SubmoduleId(_) => return,
+        };
+        if let Entry::Vacant(entry) = self.objects.entry(key) {
+            if entry.key().0 == ObjectKind::Tree {
+                self.unexpanded.push((entry.key().1.clone(), room));
             }
-            Value::File(file) => {
-                self.objects.insert((ObjectKind::File, file.id.clone()));
-            }
-            Value::SymlinkId(id) => {
-                self.objects.insert((ObjectKind::Symlink, id.clone()));
-            }
-            Value::SubmoduleId(_) => {}
+            entry.insert(room);
         }
     }
 
-    /// True if `key` is a move source. Expands removed trees only until it
-    /// is found or the read budget runs out.
+    /// The room that the move source `key` has, or `None` if it isn't one.
+    /// Expands removed trees only until it is found or the read budget runs
+    /// out.
     async fn find<S: ObjectSource + ?Sized>(
         &mut self,
         source: &S,
         empty_tree_id: &Bytes,
         key: (ObjectKind, Bytes),
-    ) -> Result<bool, WalkError> {
+    ) -> Result<Option<Room>, WalkError> {
         loop {
-            if self.objects.contains(&key) {
-                return Ok(true);
+            if let Some(room) = self.objects.get(&key) {
+                return Ok(Some(*room));
             }
             if self.reads_left == 0 {
-                return Ok(false);
+                return Ok(None);
             }
-            let Some((path, tree_id)) = self.unexpanded.pop() else {
-                return Ok(false);
+            let Some((tree_id, room)) = self.unexpanded.pop() else {
+                return Ok(None);
             };
             if tree_id == *empty_tree_id {
                 continue;
             }
             self.reads_left -= 1;
-            let tree = source.tree(&path, &tree_id).await?;
+            let tree = source.tree(&tree_id).await?;
             for entry in &tree.entries {
                 if let Some(value) = &entry.value {
-                    self.add(join_path(&path, &entry.name), value);
+                    self.add(&entry.name, value, room);
                 }
             }
         }
     }
 }
 
-type WalkFuture<'b> = Pin<Box<dyn Future<Output = Result<(), WalkError>> + Send + 'b>>;
+/// A tree being walked.
+struct Frame {
+    id: Bytes,
+    tree: Arc<pb::Tree>,
+    /// The trees at the same path of the base roots.
+    bases: Vec<Bytes>,
+    base_trees: Vec<Arc<pb::Tree>>,
+    room: Room,
+    /// Whether it is the Git tree of a conflicted commit.
+    conflict: bool,
+    /// Index of the entry to look at next.
+    next: usize,
+}
+
+impl Frame {
+    /// The room in its folder `name`.
+    fn room_below(&self, name: &str) -> Room {
+        if self.conflict && name.starts_with(CONFLICT_TERM_PREFIX) {
+            return Room::ROOT;
+        }
+        self.room.below(name)
+    }
+
+    /// Whether a base has something at the path of its entry `name`.
+    fn base_has(&self, name: &str) -> bool {
+        self.base_trees
+            .iter()
+            .any(|tree| find_entry(tree, name).is_some())
+    }
+}
+
+/// A tree whose need is being measured.
+struct Measure {
+    id: Bytes,
+    tree: Arc<pb::Tree>,
+    /// Index of the entry to add next.
+    next: usize,
+    /// What the entries before it need.
+    need: Room,
+}
+
+impl Measure {
+    async fn new<S: ObjectSource + ?Sized>(source: &S, id: &Bytes) -> Result<Self, WalkError> {
+        Ok(Self {
+            id: id.clone(),
+            tree: source.tree(id).await?,
+            next: 0,
+            need: Room::NONE,
+        })
+    }
+}
+
+/// The path of the entry that `frame` looks at, whose parents are `above`.
+fn entry_path(above: &[Frame], frame: &Frame) -> String {
+    let names: Vec<&str> = above
+        .iter()
+        .chain([frame])
+        .map(|frame| frame.tree.entries[frame.next - 1].name.as_str())
+        .collect();
+    names.join("/")
+}
+
+/// A subtree to walk next.
+struct Child {
+    id: Bytes,
+    bases: Vec<Bytes>,
+    room: Room,
+}
 
 impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
     pub fn new(source: &'a S, root_commit_id: Bytes, empty_tree_id: Bytes) -> Self {
@@ -188,12 +367,21 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
             source,
             root_commit_id,
             empty_tree_id,
-            emitted: HashSet::new(),
+            limited: false,
+            emitted: HashMap::new(),
+            needs: HashMap::new(),
             known_roots: Vec::new(),
             new_roots: Vec::new(),
             moves: None,
             items: Vec::new(),
         }
+    }
+
+    /// Refuses commits that add a folder deeper than [`MAX_TREE_DEPTH`] or a
+    /// path longer than [`MAX_PATH_BYTES`].
+    pub fn with_tree_limits(mut self) -> Self {
+        self.limited = true;
+        self
     }
 
     /// Plans the objects for `commit_id`. Its parents must either be present
@@ -215,7 +403,7 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
         if *commit_id == self.root_commit_id
             || self
                 .emitted
-                .contains(&(ObjectKind::Commit, commit_id.clone()))
+                .contains_key(&(ObjectKind::Commit, commit_id.clone()))
         {
             return Ok(());
         }
@@ -250,15 +438,15 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
         );
         self.moves = None;
         for term in self.new_roots.clone() {
-            self.walk_tree(String::new(), term, base_roots.clone())
-                .await?;
+            let conflict = !commit.root_tree.contains(&term);
+            self.walk_root(term, conflict).await?;
         }
         let base = commit
             .parents
             .first()
             .filter(|parent| **parent != self.root_commit_id)
             .cloned();
-        self.emit(ObjectKind::Commit, commit_id.clone(), String::new(), base);
+        self.emit(ObjectKind::Commit, commit_id.clone(), Room::ROOT, base);
         Ok(())
     }
 
@@ -269,17 +457,15 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
         *id == self.empty_tree_id || bases.contains(id) || self.known_roots.contains(id)
     }
 
-    /// True if the walk does not descend into the tree `id`: the receiver
-    /// has it by the closure of the bases, or it is already planned.
-    fn skips_tree(&self, id: &Bytes, bases: &[Bytes]) -> bool {
-        self.base_has_tree(id, bases) || self.emitted.contains(&(ObjectKind::Tree, id.clone()))
-    }
-
-    /// True if the object is a move source of the current commit. Builds
-    /// the sources on first use.
-    async fn is_move_source(&mut self, kind: ObjectKind, id: &Bytes) -> Result<bool, WalkError> {
+    /// The room that the object had as a move source of the current commit,
+    /// or `None` if it isn't one. Builds the sources on first use.
+    async fn move_source(
+        &mut self,
+        kind: ObjectKind,
+        id: &Bytes,
+    ) -> Result<Option<Room>, WalkError> {
         if self.known_roots.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let moves = match self.moves.take() {
             Some(moves) => moves,
@@ -299,27 +485,22 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
     /// are collected unexpanded.
     async fn find_move_sources(&self) -> Result<MoveSources, WalkError> {
         let mut moves = MoveSources {
-            objects: HashSet::new(),
+            objects: HashMap::new(),
             unexpanded: Vec::new(),
             reads_left: MOVE_SOURCE_TREE_READS,
         };
         let mut visited: HashSet<Bytes> = HashSet::new();
-        let mut stack: Vec<(String, Bytes, Vec<Bytes>)> = self
+        let mut stack: Vec<(Bytes, Vec<Bytes>, Room)> = self
             .new_roots
             .iter()
-            .map(|root| (String::new(), root.clone(), self.known_roots.clone()))
+            .map(|root| (root.clone(), self.known_roots.clone(), Room::ROOT))
             .collect();
-        while let Some((path, id, bases)) = stack.pop() {
+        while let Some((id, bases, room)) = stack.pop() {
             if self.base_has_tree(&id, &bases) || !visited.insert(id.clone()) {
                 continue;
             }
-            let tree = self.source.tree(&path, &id).await?;
-            let mut base_trees = Vec::with_capacity(bases.len());
-            for base in &bases {
-                if *base != self.empty_tree_id {
-                    base_trees.push(self.source.tree(&path, base).await?);
-                }
-            }
+            let tree = self.source.tree(&id).await?;
+            let base_trees = self.base_trees(&bases).await?;
             for base_tree in &base_trees {
                 for base_entry in &base_tree.entries {
                     let Some(base_value) = &base_entry.value else {
@@ -336,16 +517,16 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
                         _ => true,
                     };
                     if moved {
-                        moves.add(join_path(&path, &base_entry.name), base_value);
+                        moves.add(&base_entry.name, base_value, room);
                     }
                 }
             }
             for entry in &tree.entries {
                 if let Some(Value::TreeId(tree_id)) = &entry.value {
                     stack.push((
-                        join_path(&path, &entry.name),
                         tree_id.clone(),
                         subtrees_named(&base_trees, &entry.name),
+                        room.below(&entry.name),
                     ));
                 }
             }
@@ -353,102 +534,274 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
         Ok(moves)
     }
 
-    fn walk_tree(&mut self, path: String, id: Bytes, bases: Vec<Bytes>) -> WalkFuture<'_> {
-        Box::pin(async move {
-            if self.skips_tree(&id, &bases) {
-                return Ok(());
+    /// Reads the trees `bases`, except the empty one.
+    async fn base_trees(&self, bases: &[Bytes]) -> Result<Vec<Arc<pb::Tree>>, WalkError> {
+        let mut trees = Vec::with_capacity(bases.len());
+        for base in bases {
+            if *base != self.empty_tree_id {
+                trees.push(self.source.tree(base).await?);
             }
-            let tree = self.source.tree(&path, &id).await?;
-            let mut base_trees = Vec::with_capacity(bases.len());
-            for base in &bases {
-                if *base != self.empty_tree_id {
-                    base_trees.push(self.source.tree(&path, base).await?);
-                }
+        }
+        Ok(trees)
+    }
+
+    /// Plans the new objects of the root tree or extra tree `id` of the
+    /// current commit. `conflict`: it is the Git tree of a conflicted commit.
+    async fn walk_root(&mut self, id: Bytes, conflict: bool) -> Result<(), WalkError> {
+        let bases = self.known_roots.clone();
+        if self.base_has_tree(&id, &bases) {
+            return Ok(());
+        }
+        if let Some(fits) = self.emitted.get(&(ObjectKind::Tree, id.clone())) {
+            // The Git tree of an earlier conflict may be too deep for a commit without one.
+            if self.limited
+                && !conflict
+                && !Room::ROOT.covers(*fits)
+                && !Room::ROOT.covers(self.need(&id).await?)
+            {
+                return Err(self.misfit(String::new(), id, Room::ROOT).await);
             }
-            for entry in &tree.entries {
-                let Some(value) = &entry.value else {
-                    return Err(WalkError::Malformed {
-                        kind: ObjectKind::Tree,
-                        id: hex::encode(&id),
-                        message: format!("entry {:?} has no value", entry.name),
-                    });
-                };
-                let base_values: Vec<&Value> = base_trees
-                    .iter()
-                    .filter_map(|tree| find_entry(tree, &entry.name))
-                    .filter_map(|entry| entry.value.as_ref())
-                    .collect();
-                let child_path = join_path(&path, &entry.name);
-                match value {
-                    Value::TreeId(tree_id) => {
-                        let sub_bases = subtrees_named(&base_trees, &entry.name);
-                        if self.skips_tree(tree_id, &sub_bases)
-                            || (sub_bases.is_empty()
-                                && self.is_move_source(ObjectKind::Tree, tree_id).await?)
-                        {
-                            continue;
-                        }
-                        self.walk_tree(child_path, tree_id.clone(), sub_bases)
-                            .await?;
-                    }
-                    Value::File(file) => {
-                        if self.emitted.contains(&(ObjectKind::File, file.id.clone())) {
-                            continue;
-                        }
-                        let mut base = None;
-                        let mut unchanged = false;
-                        for value in &base_values {
-                            if let Value::File(base_file) = value {
-                                if base_file.id == file.id {
-                                    unchanged = true;
-                                    break;
-                                }
-                                base.get_or_insert_with(|| base_file.id.clone());
-                            }
-                        }
-                        if unchanged
-                            || (base.is_none()
-                                && self.is_move_source(ObjectKind::File, &file.id).await?)
-                        {
-                            continue;
-                        }
-                        self.emit(ObjectKind::File, file.id.clone(), child_path, base);
-                    }
-                    Value::SymlinkId(symlink_id) => {
-                        let unchanged = base_values
-                            .iter()
-                            .any(|value| matches!(value, Value::SymlinkId(id) if id == symlink_id));
-                        let added = !base_values
-                            .iter()
-                            .any(|value| matches!(value, Value::SymlinkId(_)));
-                        if unchanged
-                            || self
-                                .emitted
-                                .contains(&(ObjectKind::Symlink, symlink_id.clone()))
-                            || (added
-                                && self.is_move_source(ObjectKind::Symlink, symlink_id).await?)
-                        {
-                            continue;
-                        }
-                        self.emit(ObjectKind::Symlink, symlink_id.clone(), child_path, None);
-                    }
-                    Value::SubmoduleId(_) => {}
-                }
+            return Ok(());
+        }
+        let root = Child {
+            id,
+            bases,
+            room: Room::ROOT,
+        };
+        let mut above: Vec<Frame> = Vec::new();
+        let mut frame = self.open(root, conflict).await?;
+        loop {
+            if let Some(child) = self.walk_entries(&above, &mut frame).await? {
+                let child = self.open(child, false).await?;
+                above.push(std::mem::replace(&mut frame, child));
+                continue;
             }
+            let room = match frame.conflict {
+                true => Room::UNKNOWN,
+                false => frame.room,
+            };
+            let Frame { id, bases, .. } = frame;
             let base = bases.into_iter().find(|base| *base != self.empty_tree_id);
-            self.emit(ObjectKind::Tree, id, path, base);
-            Ok(())
+            self.emit(ObjectKind::Tree, id, room, base);
+            match above.pop() {
+                Some(parent) => frame = parent,
+                None => return Ok(()),
+            }
+        }
+    }
+
+    async fn open(&self, child: Child, conflict: bool) -> Result<Frame, WalkError> {
+        Ok(Frame {
+            tree: self.source.tree(&child.id).await?,
+            base_trees: self.base_trees(&child.bases).await?,
+            id: child.id,
+            bases: child.bases,
+            room: child.room,
+            conflict,
+            next: 0,
         })
     }
 
-    fn emit(&mut self, kind: ObjectKind, id: Bytes, path: String, base: Option<Bytes>) {
-        if self.emitted.insert((kind, id.clone())) {
-            self.items.push(PlanItem {
+    /// Plans the files and symlinks of `frame`, whose parents are `above`, up
+    /// to its next new subtree, which it returns; `None` at the end.
+    async fn walk_entries(
+        &mut self,
+        above: &[Frame],
+        frame: &mut Frame,
+    ) -> Result<Option<Child>, WalkError> {
+        let tree = frame.tree.clone();
+        while let Some(entry) = tree.entries.get(frame.next) {
+            frame.next += 1;
+            let name = &entry.name;
+            let Some(value) = &entry.value else {
+                return Err(WalkError::Malformed {
+                    kind: ObjectKind::Tree,
+                    id: hex::encode(&frame.id),
+                    message: format!("entry {name:?} has no value"),
+                });
+            };
+            if self.limited && name_len(name) > frame.room.bytes && !frame.base_has(name) {
+                return Err(WalkError::PathTooLong {
+                    path: entry_path(above, frame),
+                });
+            }
+            match value {
+                Value::TreeId(id) => {
+                    let bases = subtrees_named(&frame.base_trees, name);
+                    if bases.contains(id) {
+                        continue;
+                    }
+                    let room = frame.room_below(name);
+                    if self.limited && frame.room.folders == 0 && bases.is_empty() {
+                        return Err(WalkError::TooDeep {
+                            path: entry_path(above, frame),
+                        });
+                    }
+                    if *id == self.empty_tree_id {
+                        continue;
+                    }
+                    let fits = if self.known_roots.contains(id) {
+                        Some(Room::ROOT)
+                    } else if let Some(room) = self.emitted.get(&(ObjectKind::Tree, id.clone())) {
+                        Some(*room)
+                    } else if bases.is_empty() {
+                        self.move_source(ObjectKind::Tree, id).await?
+                    } else {
+                        None
+                    };
+                    let Some(fits) = fits else {
+                        return Ok(Some(Child {
+                            id: id.clone(),
+                            bases,
+                            room,
+                        }));
+                    };
+                    if self.limited && !room.covers(fits) && !room.covers(self.need(id).await?) {
+                        let path = entry_path(above, frame);
+                        return Err(self.misfit(path, id.clone(), room).await);
+                    }
+                }
+                Value::File(file) => {
+                    let key = (ObjectKind::File, file.id.clone());
+                    if self.emitted.contains_key(&key) {
+                        continue;
+                    }
+                    let mut base = None;
+                    let mut unchanged = false;
+                    for base_tree in &frame.base_trees {
+                        if let Some(Value::File(base_file)) = find_value(base_tree, name) {
+                            if base_file.id == file.id {
+                                unchanged = true;
+                                break;
+                            }
+                            base.get_or_insert_with(|| base_file.id.clone());
+                        }
+                    }
+                    if unchanged
+                        || (base.is_none() && self.move_source(key.0, &key.1).await?.is_some())
+                    {
+                        continue;
+                    }
+                    self.emit_blob(above, frame, key, base)?;
+                }
+                Value::SymlinkId(id) => {
+                    let key = (ObjectKind::Symlink, id.clone());
+                    if self.emitted.contains_key(&key) {
+                        continue;
+                    }
+                    let mut added = true;
+                    let mut unchanged = false;
+                    for base_tree in &frame.base_trees {
+                        if let Some(Value::SymlinkId(base)) = find_value(base_tree, name) {
+                            added = false;
+                            unchanged |= base == id;
+                        }
+                    }
+                    if unchanged || (added && self.move_source(key.0, &key.1).await?.is_some()) {
+                        continue;
+                    }
+                    self.emit_blob(above, frame, key, None)?;
+                }
+                Value::SubmoduleId(_) => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// What the tree `id` needs below it. Reads every tree in it that was not
+    /// measured before.
+    async fn need(&mut self, id: &Bytes) -> Result<Room, WalkError> {
+        if let Some(need) = self.needs.get(id) {
+            return Ok(*need);
+        }
+        let mut above: Vec<Measure> = Vec::new();
+        let mut top = Measure::new(self.source, id).await?;
+        loop {
+            let Some(entry) = top.tree.entries.get(top.next) else {
+                self.needs.insert(top.id, top.need);
+                match above.pop() {
+                    // Its entry of this tree finds the need now.
+                    Some(parent) => top = parent,
+                    None => return Ok(top.need),
+                }
+                continue;
+            };
+            let below = match &entry.value {
+                Some(Value::TreeId(id)) if *id == self.empty_tree_id => Some(Room::NONE),
+                Some(Value::TreeId(id)) => match self.needs.get(id) {
+                    Some(need) => Some(*need),
+                    None => {
+                        let child = Measure::new(self.source, id).await?;
+                        above.push(std::mem::replace(&mut top, child));
+                        continue;
+                    }
+                },
+                _ => None,
+            };
+            top.need.add_need(&entry.name, below);
+            top.next += 1;
+        }
+    }
+
+    /// The error for the measured tree `id` at `path`, which needs more than
+    /// `room`: names the first entry in it that doesn't fit.
+    async fn misfit(&self, mut path: String, mut id: Bytes, mut room: Room) -> WalkError {
+        loop {
+            let tree = match self.source.tree(&id).await {
+                Ok(tree) => tree,
+                Err(err) => return err,
+            };
+            let mut inside = None;
+            for entry in &tree.entries {
+                let too_long = name_len(&entry.name) > room.bytes;
+                let mut too_deep = false;
+                if let Some(Value::TreeId(child)) = &entry.value {
+                    too_deep = room.folders == 0;
+                    let below = room.below(&entry.name);
+                    let need = self.needs.get(child).copied().unwrap_or(Room::NONE);
+                    if !too_deep && !too_long && !below.covers(need) {
+                        inside = Some((entry, child, below));
+                        break;
+                    }
+                }
+                if too_deep || too_long {
+                    let path = join_path(&path, &entry.name);
+                    return match too_deep {
+                        true => WalkError::TooDeep { path },
+                        false => WalkError::PathTooLong { path },
+                    };
+                }
+            }
+            let Some((entry, child, below)) = inside else {
+                return WalkError::other(format!("the tree at {path} was measured wrongly"));
+            };
+            path = join_path(&path, &entry.name);
+            (id, room) = (child.clone(), below);
+        }
+    }
+
+    fn emit_blob(
+        &mut self,
+        above: &[Frame],
+        frame: &Frame,
+        (kind, id): (ObjectKind, Bytes),
+        base: Option<Bytes>,
+    ) -> Result<(), WalkError> {
+        if !self.source.has_blob(kind, &id) {
+            return Err(WalkError::Missing {
                 kind,
-                id,
-                path,
-                base,
+                id: hex::encode(&id),
+                path: entry_path(above, frame),
             });
+        }
+        self.emit(kind, id, frame.room, base);
+        Ok(())
+    }
+
+    fn emit(&mut self, kind: ObjectKind, id: Bytes, room: Room, base: Option<Bytes>) {
+        if let Entry::Vacant(entry) = self.emitted.entry((kind, id.clone())) {
+            entry.insert(room);
+            self.items.push(PlanItem { kind, id, base });
         }
     }
 
@@ -498,13 +851,9 @@ fn find_entry<'t>(tree: &'t pb::Tree, name: &str) -> Option<&'t pb::TreeEntry> {
         .map(|index| &tree.entries[index])
 }
 
-/// Appends the `terms` that `roots` does not contain yet.
-fn push_unique<'t>(roots: &mut Vec<Bytes>, terms: impl IntoIterator<Item = &'t Bytes>) {
-    for term in terms {
-        if !roots.contains(term) {
-            roots.push(term.clone());
-        }
-    }
+/// The value of the entry `name` of a Git-ordered tree.
+fn find_value<'t>(tree: &'t pb::Tree, name: &str) -> Option<&'t Value> {
+    find_entry(tree, name)?.value.as_ref()
 }
 
 fn join_path(dir: &str, name: &str) -> String {
@@ -512,6 +861,15 @@ fn join_path(dir: &str, name: &str) -> String {
         name.to_owned()
     } else {
         format!("{dir}/{name}")
+    }
+}
+
+/// Appends the `terms` that `roots` does not contain yet.
+fn push_unique<'t>(roots: &mut Vec<Bytes>, terms: impl IntoIterator<Item = &'t Bytes>) {
+    for term in terms {
+        if !roots.contains(term) {
+            roots.push(term.clone());
+        }
     }
 }
 
@@ -605,7 +963,7 @@ mod tests {
             }
         }
 
-        async fn tree(&self, _path: &str, id: &Bytes) -> Result<Arc<pb::Tree>, WalkError> {
+        async fn tree(&self, id: &Bytes) -> Result<Arc<pb::Tree>, WalkError> {
             match self.objects.get(id) {
                 Some((ObjectKind::Tree, payload)) => git::decode_tree(payload, 20)
                     .map(Arc::new)
@@ -650,19 +1008,16 @@ mod tests {
         let mut planner = new_planner(&store);
         planner.add_commit(&c2).await.unwrap();
         let items = planner.into_items();
-        let summary: Vec<_> = items
-            .iter()
-            .map(|item| (item.kind, item.path.as_str(), item.base.is_some()))
-            .collect();
         assert_eq!(
-            summary,
-            vec![
-                (ObjectKind::File, "lib/b.rs", true),
-                (ObjectKind::Tree, "lib", true),
-                (ObjectKind::Tree, "", true),
-                (ObjectKind::Commit, "", true),
-            ]
+            with_paths(&store, &c2, &items),
+            summary(&[
+                (ObjectKind::File, "lib/b.rs"),
+                (ObjectKind::Tree, "lib"),
+                (ObjectKind::Tree, ""),
+                (ObjectKind::Commit, ""),
+            ])
         );
+        assert!(items.iter().all(|item| item.base.is_some()));
         let Entry::File(b1_id) = b1 else {
             unreachable!()
         };
@@ -778,15 +1133,44 @@ mod tests {
         assert_eq!(ids.last(), Some(&commit));
     }
 
+    /// The kind of each of `items`, and the first path it has in `commit` ("" for the root tree
+    /// and the commit).
+    fn with_paths(
+        store: &MemStore,
+        commit: &Bytes,
+        items: &[PlanItem],
+    ) -> Vec<(ObjectKind, String)> {
+        let body = &store.objects[commit].1;
+        let root = git::decode_commit(commit, body, &format()).unwrap().root_tree[0].clone();
+        let mut paths = HashMap::from([(commit.clone(), String::new())]);
+        let mut pending = vec![(root, String::new())];
+        while let Some((id, path)) = pending.pop() {
+            for entry in git::decode_tree(&store.objects[&id].1, 20).unwrap().entries {
+                let path = match path.as_str() {
+                    "" => entry.name,
+                    path => format!("{path}/{}", entry.name),
+                };
+                match entry.value.unwrap() {
+                    Value::TreeId(id) => pending.push((id, path)),
+                    Value::File(pb::File { id, .. }) | Value::SymlinkId(id) => {
+                        paths.entry(id).or_insert(path);
+                    }
+                    Value::SubmoduleId(_) => {}
+                }
+            }
+            paths.entry(id).or_insert(path);
+        }
+        items
+            .iter()
+            .map(|item| (item.kind, paths[&item.id].clone()))
+            .collect()
+    }
+
     /// Plans `child` alone and returns `(kind, path)` per item.
     async fn plan_summary(store: &MemStore, child: &Bytes) -> Vec<(ObjectKind, String)> {
         let mut planner = new_planner(store);
         planner.add_commit(child).await.unwrap();
-        planner
-            .into_items()
-            .into_iter()
-            .map(|item| (item.kind, item.path))
-            .collect()
+        with_paths(store, child, planner.items())
     }
 
     fn summary(items: &[(ObjectKind, &str)]) -> Vec<(ObjectKind, String)> {
@@ -993,5 +1377,181 @@ mod tests {
             assert_eq!(find_entry(&big, name).unwrap().name, *name);
         }
         assert!(find_entry(&big, "n500").is_none());
+    }
+
+    impl MemStore {
+        /// Puts `tree` into `folders` folders `name`, each in the next.
+        fn nest(&mut self, mut tree: Bytes, name: &str, folders: usize) -> Bytes {
+            for _ in 0..folders {
+                tree = self.put_tree(vec![(name, Entry::Tree(tree))]);
+            }
+            tree
+        }
+
+        /// A folder with one file, in `folders` - 1 others: as deep as `folders`.
+        fn deep(&mut self, folders: usize, content: &str) -> Bytes {
+            let file = self.file(content);
+            let leaf = self.put_tree(vec![("f", file)]);
+            self.nest(leaf, "d", folders)
+        }
+    }
+
+    /// Plans `commit` alone with the limits of a push; the message of the error, if any.
+    async fn check(store: &MemStore, commit: &Bytes) -> Result<usize, String> {
+        let mut planner = new_planner(store).with_tree_limits();
+        match planner.add_commit(commit).await {
+            Ok(()) => Ok(planner.items().len()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    const TOO_DEEP: &str = "is nested more than 512 folders deep";
+    const TOO_LONG: &str = "is longer than 4096 bytes";
+
+    #[tokio::test]
+    async fn the_depth_of_a_tree_never_reaches_the_stack() {
+        const FOLDERS: usize = 100_000;
+        let mut store = MemStore::default();
+        let root = store.deep(FOLDERS, "x");
+        let commit = store.put_commit(None, &root);
+        let mut planner = new_planner(&store);
+        planner.add_commit(&commit).await.unwrap();
+        // The file, the trees from the inside out, and the commit.
+        let items = planner.into_items();
+        assert_eq!(items.len(), FOLDERS + 3);
+        assert_eq!(items[0].kind, ObjectKind::File);
+        assert_eq!(items[FOLDERS + 1].id, root);
+        assert_eq!(items[FOLDERS + 2].id, commit);
+
+        let error = check(&store, &commit).await.unwrap_err();
+        let start = format!("the folder {}…", "d/".repeat(60));
+        assert!(error.starts_with(&start) && error.ends_with(TOO_DEEP), "{error}");
+
+        // Moved into a folder, the whole tree is measured.
+        let moved = store.nest(root, "e", 1);
+        let moved = store.put_commit(Some(&commit), &moved);
+        assert!(check(&store, &moved).await.unwrap_err().ends_with(TOO_DEEP));
+    }
+
+    #[tokio::test]
+    async fn only_what_a_commit_adds_is_limited() {
+        let limit = MAX_TREE_DEPTH as usize;
+        let mut store = MemStore::default();
+        let small = store.deep(2, "small");
+        let deepest = store.deep(limit, "a");
+        let edited = store.deep(limit, "b");
+        let deeper = store.deep(limit + 1, "a");
+        let base = store.put_commit(None, &deepest);
+        assert_eq!(check(&store, &base).await, Ok(limit + 3));
+
+        // An edit at the bottom, and a folder more there.
+        let commit = store.put_commit(Some(&base), &edited);
+        assert_eq!(check(&store, &commit).await, Ok(limit + 3));
+        let commit = store.put_commit(Some(&base), &deeper);
+        let error = check(&store, &commit).await.unwrap_err();
+        assert!(error.ends_with(TOO_DEEP), "{error}");
+
+        // The deepest tree the receiver has, one folder further down: nothing below it is new.
+        let wrapped = store.nest(deepest.clone(), "e", 1);
+        let commit = store.put_commit(Some(&base), &wrapped);
+        let error = check(&store, &commit).await.unwrap_err();
+        assert!(error.starts_with("the folder e/d/d/"), "{error}");
+
+        // What was too deep before stays as it is, while other files change, but not further down.
+        let readme = store.file("readme");
+        let old = Entry::Tree(deeper.clone());
+        let stored = store.put_tree(vec![("x", old.clone())]);
+        let stored = store.put_commit(None, &stored);
+        let beside = store.put_tree(vec![("README", readme.clone()), ("x", old.clone())]);
+        let beside = store.put_commit(Some(&stored), &beside);
+        assert_eq!(check(&store, &beside).await, Ok(3));
+        let down = store.put_tree(vec![("x", old)]);
+        let down = store.nest(down, "y", 1);
+        let down = store.put_commit(Some(&stored), &down);
+        assert!(check(&store, &down).await.unwrap_err().ends_with(TOO_DEEP));
+
+        // A small tree fits further down than it was, up to the limit.
+        let parent = store.put_tree(vec![("small", Entry::Tree(small.clone()))]);
+        let parent = store.put_commit(None, &parent);
+        let fits = store.nest(small.clone(), "d", limit - 2);
+        let fits = store.put_commit(Some(&parent), &fits);
+        assert_eq!(check(&store, &fits).await, Ok(limit - 1));
+        let too_deep = store.nest(small, "d", limit - 1);
+        let too_deep = store.put_commit(Some(&parent), &too_deep);
+        assert!(check(&store, &too_deep).await.unwrap_err().ends_with(TOO_DEEP));
+
+        // An empty folder counts too, and so does a tree that the same push has at another place.
+        let empty = Bytes::from(hex::decode("4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap());
+        let folder = store.nest(empty, "d", limit + 1);
+        let commit = store.put_commit(None, &folder);
+        assert!(check(&store, &commit).await.unwrap_err().ends_with(TOO_DEEP));
+        let twice = store.deep(limit - 1, "twice");
+        let again = store.nest(twice.clone(), "z", 1);
+        let root = store.put_tree(vec![("a", Entry::Tree(twice)), ("b", Entry::Tree(again))]);
+        let commit = store.put_commit(None, &root);
+        let error = check(&store, &commit).await.unwrap_err();
+        assert!(error.starts_with("the folder b/z/d/d/"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn long_paths_are_limited_wherever_their_names_are() {
+        let mut store = MemStore::default();
+        let name = "n".repeat(255);
+        // 15 folders of 256 bytes with their slash, and a file name that fills the rest.
+        let tree = |store: &mut MemStore, file: usize| {
+            let content = store.file("x");
+            let leaf = store.put_tree(vec![(&"f".repeat(file), content)]);
+            store.nest(leaf, &name, 15)
+        };
+        let fits = tree(&mut store, 256);
+        let base = store.put_commit(None, &fits);
+        assert_eq!(check(&store, &base).await, Ok(18));
+        let longer = tree(&mut store, 257);
+        let longer = store.put_commit(None, &longer);
+        assert!(check(&store, &longer).await.unwrap_err().ends_with(TOO_LONG));
+
+        // Only the name of the folder at the top changes.
+        let renamed = |store: &mut MemStore, name: &str| {
+            let root = git::decode_tree(&store.objects[&fits].1, 20).unwrap();
+            let Some(Value::TreeId(inner)) = root.entries[0].value.clone() else {
+                unreachable!()
+            };
+            let root = store.put_tree(vec![(name, Entry::Tree(inner))]);
+            store.put_commit(Some(&base), &root)
+        };
+        let same = renamed(&mut store, &"m".repeat(255));
+        assert_eq!(check(&store, &same).await, Ok(2));
+        let longer = renamed(&mut store, &"m".repeat(256));
+        assert!(check(&store, &longer).await.unwrap_err().ends_with(TOO_LONG));
+    }
+
+    #[tokio::test]
+    async fn the_terms_of_a_conflict_may_each_be_as_deep_as_a_commit() {
+        let limit = MAX_TREE_DEPTH as usize;
+        let mut store = MemStore::default();
+        let terms = ["a", "b", "c"].map(|content| store.deep(limit, content));
+        let headers = format!("jj:trees {}\n", terms.each_ref().map(hex::encode).join(" "));
+        let conflict = |store: &mut MemStore, folder: &str| {
+            let tree = store.put_tree(vec![
+                (".jjconflict-base-0", Entry::Tree(terms[1].clone())),
+                (".jjconflict-side-0", Entry::Tree(terms[0].clone())),
+                (folder, Entry::Tree(terms[2].clone())),
+            ]);
+            store.put_raw_commit(None, &tree, &headers, "c\n")
+        };
+        let commit = conflict(&mut store, ".jjconflict-side-1");
+        assert_eq!(check(&store, &commit).await, Ok(3 * (limit + 2) + 2));
+
+        // Its Git tree is no conflict for the next commit, also in the same push.
+        let tree = store.commit(&commit).await.unwrap().extra_trees[0].clone();
+        let next = store.put_commit(Some(&commit), &tree);
+        let mut planner = new_planner(&store).with_tree_limits();
+        planner.add_commit(&commit).await.unwrap();
+        let error = planner.add_commit(&next).await.unwrap_err().to_string();
+        assert!(error.starts_with("the folder .jjconflict-base-0/d/d/"), "{error}");
+        assert!(error.ends_with(TOO_DEEP), "{error}");
+
+        let commit = conflict(&mut store, "side-1");
+        assert!(check(&store, &commit).await.unwrap_err().ends_with(TOO_DEEP));
     }
 }

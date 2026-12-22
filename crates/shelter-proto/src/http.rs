@@ -58,10 +58,14 @@ pub mod error_code {
     pub const FORBIDDEN: &str = "forbidden";
     pub const KEY_EXISTS: &str = "key_exists";
     pub const MISSING_OBJECT: &str = "missing_object";
+    /// A push adds a path longer than `walk::MAX_PATH_BYTES`.
+    pub const PATH_TOO_LONG: &str = "path_too_long";
     pub const PROJECT_EXISTS: &str = "project_exists";
     pub const PROJECT_ID_MISMATCH: &str = "project_id_mismatch";
     pub const PROJECT_NOT_FOUND: &str = "project_not_found";
     pub const TOO_LARGE: &str = "too_large";
+    /// A push adds a folder nested deeper than `walk::MAX_TREE_DEPTH`.
+    pub const TREE_TOO_DEEP: &str = "tree_too_deep";
     /// A push lands conflicted commits on a protected bookmark (the default one, or one that a
     /// release pins) against its rules.
     pub const TRUNK_RULE: &str = "trunk_rule";

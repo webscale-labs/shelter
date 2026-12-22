@@ -1103,8 +1103,8 @@ impl ObjectSource for ShallowSource<'_> {
         }))
     }
 
-    async fn tree(&self, path: &str, id: &Bytes) -> Result<Arc<pb::Tree>, WalkError> {
-        self.inner.tree(path, id).await
+    async fn tree(&self, id: &Bytes) -> Result<Arc<pb::Tree>, WalkError> {
+        self.inner.tree(id).await
     }
 }
 

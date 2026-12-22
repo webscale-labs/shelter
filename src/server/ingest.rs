@@ -22,7 +22,6 @@
 //! Uploading a pack does not publish it: that is what `push` does.
 
 use std::collections::HashMap;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -45,9 +44,6 @@ use crate::server::project::Overlay;
 use crate::server::project::PackMeta;
 use crate::server::project::Project;
 
-/// Bytes of decoded payloads kept as delta bases during an ingest.
-const DECODED_CACHE: usize = 256 << 20;
-
 struct LocalObject {
     /// Location of the frame in the *uploaded* pack.
     offset: usize,
@@ -67,15 +63,14 @@ struct Ingest<'a> {
 impl Ingest<'_> {
     /// Returns the payload of a delta base: an earlier object in the
     /// upload, a published object, or an object of a `?base=` pack.
-    fn base_payload(
-        &self,
-        kind: ObjectKind,
-        base_id: &[u8],
-    ) -> Pin<Box<dyn Future<Output = ApiResult<Bytes>> + Send + '_>> {
-        let key: ObjKey = (kind, Bytes::copy_from_slice(base_id));
-        Box::pin(async move {
+    async fn base_payload(&self, kind: ObjectKind, base_id: &[u8]) -> ApiResult<Bytes> {
+        let mut key: ObjKey = (kind, Bytes::copy_from_slice(base_id));
+        // The deltas between the wanted object and the first base at hand, which the upload may
+        // chain without a limit.
+        let mut deltas = Vec::new();
+        let mut payload = loop {
             if let Some(payload) = self.decoded.get(&key) {
-                return Ok(payload);
+                break payload;
             }
             let Some(Some(local)) = self.local.get(&key) else {
                 if !self.project.has_object_in(Some(self.bases), kind, &key.1) {
@@ -84,22 +79,30 @@ impl Ingest<'_> {
                         format!("delta base {kind} {} not found", short_hex(&key.1)),
                     ));
                 }
-                return self
+                break self
                     .project
                     .read_payload(Some(self.bases), kind, &key.1)
-                    .await;
+                    .await?;
             };
             // Evicted from the cache: decode it again from the upload.
             let frame = parse_single_frame(&self.body[local.offset..local.offset + local.len])?;
-            let base = match frame.base {
-                Some(base_id) => Some(self.base_payload(kind, base_id).await?),
-                None => None,
+            let Some(base_id) = frame.base else {
+                break self.decode(key, &frame, None)?;
             };
-            let payload =
-                Bytes::from(frame.decode(base.as_deref(), self.project.limits().max_object_size)?);
-            self.decoded.insert(key, payload.clone());
-            Ok(payload)
-        })
+            let base = (kind, Bytes::copy_from_slice(base_id));
+            deltas.push((std::mem::replace(&mut key, base), frame));
+        };
+        for (key, frame) in deltas.into_iter().rev() {
+            payload = self.decode(key, &frame, Some(&payload[..]))?;
+        }
+        Ok(payload)
+    }
+
+    /// Decodes the frame of the object `key` of the upload, and keeps the payload.
+    fn decode(&self, key: ObjKey, frame: &Frame<'_>, base: Option<&[u8]>) -> ApiResult<Bytes> {
+        let payload = Bytes::from(frame.decode(base, self.project.limits().max_object_size)?);
+        self.decoded.insert(key, payload.clone());
+        Ok(payload)
     }
 }
 
@@ -166,7 +169,7 @@ pub async fn ingest_pack(project: &Project, body: Bytes, bases: &[String]) -> Ap
         body: &body,
         bases: &base_overlay,
         local: HashMap::new(),
-        decoded: ByteLru::new(DECODED_CACHE),
+        decoded: ByteLru::new(limits.ingest_cache_bytes),
     };
     let mut writer = PackWriter::new();
     let mut stored_offset = pack::HEADER_LEN as u64;

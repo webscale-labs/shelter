@@ -59,6 +59,8 @@ use shelter_proto::ObjectKind;
 use shelter_proto::git;
 use shelter_proto::pb;
 use shelter_proto::pb::tree_entry::Value;
+use shelter_proto::walk::MAX_PATH_BYTES;
+use shelter_proto::walk::MAX_TREE_DEPTH;
 
 use crate::server::error::ApiError;
 use crate::server::project::Project;
@@ -443,11 +445,25 @@ impl Backend for ShelterBackend {
         Err(no_copies())
     }
 
-    async fn read_tree(&self, _path: &RepoPath, id: &TreeId) -> BackendResult<Tree> {
+    async fn read_tree(&self, path: &RepoPath, id: &TreeId) -> BackendResult<Tree> {
         if *id == self.empty_tree_id {
             return Ok(Tree::default());
         }
         self.check_id(id.as_bytes(), "tree")?;
+        // A push refuses such trees. One that is stored anyway must not fill the memory with the
+        // whole path that jj keeps for each entry.
+        if path.as_internal_file_string().len() > MAX_PATH_BYTES as usize
+            || path.components().count() > MAX_TREE_DEPTH as usize
+        {
+            return Err(read_err(
+                ObjectKind::Tree,
+                id.as_bytes(),
+                format!(
+                    "its path is longer than {MAX_PATH_BYTES} bytes or has more than \
+                     {MAX_TREE_DEPTH} folders"
+                ),
+            ));
+        }
         let tree = self.read_pb_tree(id.as_bytes()).await?;
         let mut entries = tree
             .entries

@@ -39,7 +39,7 @@ async fn push_inline(
 }
 
 /// Spawns `app` on an ephemeral localhost port and returns `http://127.0.0.1:<port>`.
-async fn spawn_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+pub(super) async fn spawn_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
@@ -48,7 +48,7 @@ async fn spawn_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     (format!("http://{addr}"), handle)
 }
 
-async fn git_cmd(cwd: &Path, args: &[&str]) -> std::process::Output {
+pub(super) async fn git_cmd(cwd: &Path, args: &[&str]) -> std::process::Output {
     let mut command = Command::new("git");
     command
         .current_dir(cwd)
@@ -61,7 +61,7 @@ async fn git_cmd(cwd: &Path, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-async fn run_git(cwd: &Path, args: &[&str]) -> String {
+pub(super) async fn run_git(cwd: &Path, args: &[&str]) -> String {
     let output = git_cmd(cwd, args).await;
     assert!(
         output.status.success(),

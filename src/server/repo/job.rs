@@ -14,7 +14,8 @@
 //! * a cache of commit signatures that the job prefetched in batches (see
 //!   [`prefetch_signatures`]);
 //! * while [`sign_with`] is in effect, the key that signs the commits jj writes;
-//! * the tracing span of the caller.
+//! * the tracing span of the caller;
+//! * stack for the merges of the project's history, over which jj recurses.
 //!
 //! The job is reachable from the backend through a thread-local ([`current`]).
 //!
@@ -42,6 +43,16 @@ use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::project::Project;
 use crate::server::server_signing::ServerSigner;
+
+/// The stack of a job: that of a blocking thread, as Tokio makes them by default.
+const STACK: usize = 2 << 20;
+
+/// Stack per level of jj's recursion over merges (`find_recursive_merge_commits`), which takes under
+/// 1.8 KiB in a debug build.
+const STACK_PER_MERGE: usize = 4 << 10;
+
+/// The levels of that recursion that fit in [`STACK`], with room for the rest of a job.
+const MERGES_ON_STACK: u32 = 256;
 
 /// Commits whose signatures are read in one batch.
 const SIGNATURE_BATCH: usize = 512;
@@ -288,6 +299,28 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Runs `work` with stack for a history with `merges` merges on one way: on this thread, or on one
+/// of its own while this one waits. Fails if the system has no memory for the stack.
+fn with_stack<T: Send>(merges: u32, work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    if merges <= MERGES_ON_STACK {
+        return Ok(work());
+    }
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("jj-job".into())
+            .stack_size(STACK + merges as usize * STACK_PER_MERGE)
+            .spawn_scoped(scope, || {
+                let _runtime = runtime.enter();
+                work()
+            })?;
+        match thread.join() {
+            Ok(done) => Ok(done),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
 /// Runs `body` as a job of `project` on a blocking thread. With a `timeout`, the job is
 /// cancelled when it runs out, and the call fails with [`JobError::TimedOut`] once the job has
 /// stopped. A job that fails after its deadline counts as timed out too. A caller that stops
@@ -320,11 +353,18 @@ where
     });
     let span = tracing::Span::current();
     let running = job.clone();
+    let merges = project.with_graph(|graph| graph.merge_depth());
     let mut handle = tokio::task::spawn_blocking(move || {
         let _permits = (process, local);
-        span.in_scope(|| {
-            let _enter = Enter::new(running);
-            body()
+        let work = || {
+            span.in_scope(|| {
+                let _enter = Enter::new(running);
+                body()
+            })
+        };
+        with_stack(merges, work).unwrap_or_else(|err| {
+            let message = format!("no stack for a history of {merges} merges: {err}");
+            Err(JobError::Failed(message).into())
         })
     });
     let cancel = CancelOnDrop(cancelled.clone());

@@ -180,6 +180,7 @@ const TREAT_CODES: &[(&str, ErrorCode)] = &[
     ("operation_not_found", ErrorCode::new("operation-not-found")),
     ("path_not_conflicted", ErrorCode::new("path-not-conflicted")),
     ("path_not_found", ErrorCode::new("path-not-found")),
+    (error_code::PATH_TOO_LONG, ErrorCode::new("path-too-long")),
     (
         error_code::PROJECT_NOT_FOUND,
         ErrorCode::new("project-not-found"),
@@ -203,6 +204,7 @@ const TREAT_CODES: &[(&str, ErrorCode)] = &[
     ("timeout", ErrorCode::new("timeout")),
     ("too_many_keys", ErrorCode::new("too-many-keys")),
     ("too_many_revisions", ErrorCode::new("too-many-revisions")),
+    (error_code::TREE_TOO_DEEP, ErrorCode::new("tree-too-deep")),
     ("unknown_commit", ErrorCode::new("unknown-commit")),
 ];
 
@@ -273,8 +275,14 @@ impl From<prost::DecodeError> for ApiError {
 impl From<WalkError> for ApiError {
     fn from(err: WalkError) -> Self {
         match err {
-            WalkError::NotFound { .. } => {
+            WalkError::NotFound { .. } | WalkError::Missing { .. } => {
                 Self::bad_request(error_code::MISSING_OBJECT, err.to_string())
+            }
+            WalkError::TooDeep { .. } => {
+                Self::bad_request(error_code::TREE_TOO_DEEP, err.to_string())
+            }
+            WalkError::PathTooLong { .. } => {
+                Self::bad_request(error_code::PATH_TOO_LONG, err.to_string())
             }
             WalkError::Malformed { .. } => Self::bad_request("bad_object", err.to_string()),
             WalkError::Other(_) => Self::internal(err),
