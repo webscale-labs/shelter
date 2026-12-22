@@ -11,6 +11,10 @@ pub struct Model {
     pub id: ProjectId,
     #[sea_orm(indexed)]
     pub owner_id: Option<UserId>,
+    /// The project a subproject belongs to, which its `path` (`owner/parent+slug`) names. `None`
+    /// for an ordinary project. A table older than this column has no foreign key on it.
+    #[sea_orm(indexed)]
+    pub parent_id: Option<ProjectId>,
     #[sea_orm(unique)]
     pub path: String,
     pub name: String,
@@ -42,6 +46,14 @@ pub struct Model {
     pub updated_at: DateTimeUtc,
     #[sea_orm(belongs_to, from = "owner_id", to = "id", on_delete = "SetNull")]
     pub owner: BelongsTo<Option<super::user::Entity>>,
+    #[sea_orm(
+        self_ref,
+        relation_enum = "Parent",
+        from = "parent_id",
+        to = "id",
+        on_delete = "Cascade"
+    )]
+    pub parent: BelongsTo<Option<Entity>>,
     #[sea_orm(has_many)]
     pub collaborators: HasMany<super::project_collaborator::Entity>,
     #[sea_orm(has_many)]

@@ -44,6 +44,7 @@ use crate::server::new_project::{self, NewProjectForm};
 use crate::server::project::Limits;
 use crate::server::projects::{can_maintain, read_project_header};
 use crate::server::rest::MAX_JSON_BODY;
+use crate::server::storage::Listing;
 use crate::server::tokens::{
     CreateApiTokenForm, RevokeApiTokenForm, api_tokens, create_api_token, find_user, issue,
     revoke_api_token,
@@ -524,12 +525,20 @@ async fn state_with_leah(store: &TestStore) -> AppState {
         .await
 }
 
+/// A server, its server admin `leahadmin`, and the context of a request with her session.
+pub(super) async fn signed_in_leah(
+    store: &TestStore,
+) -> (AppState, user::Model, Arc<RequestContext>) {
+    let state = state_with_leah(store).await;
+    let (leah, cookies) = run_github_oauth_flow(&state, "code_leah").await.unwrap();
+    let context = context_with_cookies(&state, &cookies);
+    (state, leah, context)
+}
+
 #[tokio::test]
 async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
     let store = TestStore::new().await;
-    let state = state_with_leah(&store).await;
-    let (leah, cookies) = run_github_oauth_flow(&state, "code_leah").await.unwrap();
-    let context = context_with_cookies(&state, &cookies);
+    let (state, leah, context) = signed_in_leah(&store).await;
     let signed_in = || async {
         Extract::for_test(
             SignedIn::from_treat_request(&context, &state)
@@ -774,9 +783,7 @@ async fn find_user_refuses_ambiguous_logins() {
 #[tokio::test]
 async fn the_new_project_form_refuses_a_subproject_path() {
     let store = TestStore::new().await;
-    let state = state_with_leah(&store).await;
-    let (leah, cookies) = run_github_oauth_flow(&state, "code_leah").await.unwrap();
-    let context = context_with_cookies(&state, &cookies);
+    let (state, leah, context) = signed_in_leah(&store).await;
     let form = NewProjectForm {
         owner: leah.username.clone(),
         name: "tools+wiki".to_owned(),
@@ -793,5 +800,6 @@ async fn the_new_project_form_refuses_a_subproject_path() {
     };
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].code(), "bad_name");
-    assert!(store.storage.list_projects("", "", 10).await.unwrap().is_empty());
+    let stored = store.storage.list_projects(Listing::WithSubprojects, "", "", 10).await;
+    assert!(stored.unwrap().is_empty());
 }

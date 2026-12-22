@@ -95,7 +95,8 @@ into SQLite. Exactly one writer can create a given sequence number, which
 makes pushes atomic and linearizable; the loser reloads, re-validates and
 retries. The same transaction records which packs the operation lists.
 Project edits and moves are operations too, and a move or delete is one
-transaction because storage is keyed by `project_id`, not by path.
+transaction, which includes the project's subprojects, because storage is
+keyed by `project_id`, not by path.
 Everything else is immutable, content-addressed pack data kept as Treat
 Assets, which the server releases once no operation needs it. See
 [storage.md](storage.md).

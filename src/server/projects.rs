@@ -4,15 +4,20 @@
 //! This module keeps the SeaORM `projects` table synchronized on create, push, edit, move, delete,
 //! and server startup while preserving DB-only fields (`owner_id`, custom `name`, and
 //! `trunk_merge_*`).
+//!
+//! The row of a subproject names its parent in `parent_id`, which always follows from its path.
+//! Lists of projects leave these rows out.
 
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr,
-    EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
-    SqliteTransactionMode, TransactionOptions, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait,
+    DatabaseTransaction, DbErr, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, SqliteTransactionMode, TransactionOptions, TransactionTrait,
 };
+use shelter_proto::http::split_subproject_path;
 use shelter_proto::pb;
 
 use crate::AppState;
@@ -20,6 +25,7 @@ use crate::server::auth::SignedIn;
 use crate::server::entities::{issue, project, project_collaborator, proposal, user, work_item};
 use crate::server::enums::{IssueState, ProjectRole, ProposalState};
 use crate::server::num::saturating_i64;
+use crate::server::storage::Listing;
 use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{ProjectId, UserId};
@@ -51,13 +57,14 @@ impl From<project::Model> for ProjectSummary {
     }
 }
 
-/// Every project, ordered by path, for the home page.
+/// Every project except subprojects, ordered by path, for the home page and the command palette.
 #[treat::rpc]
 pub async fn all_projects(
     state: &AppState,
     _signed_in: treat::extract::Extract<SignedIn>,
 ) -> treat::Result<Vec<ProjectSummary>> {
     let rows = project::Entity::find()
+        .filter(project::Column::ParentId.is_null())
         .order_by_asc(project::Column::Path)
         .all(&state.db)
         .await?;
@@ -225,8 +232,8 @@ pub async fn role_of<C: ConnectionTrait>(
     Ok(collaborator.map(|collaborator| collaborator.role))
 }
 
-/// The [`project::Model`] of a [`pb::ProjectInfo`] record: no owner, and the default merge policy
-/// (`trunk_merge_*`).
+/// The [`project::Model`] of a [`pb::ProjectInfo`] record: no owner, the default merge policy
+/// (`trunk_merge_*`), and no parent, which the caller sets for a subproject.
 pub fn from_info(info: &pb::ProjectInfo, updated_at_millis: i64) -> Option<project::Model> {
     let storage_id = StorageProjectId::from_bytes(&info.project_id)?;
     let name = info
@@ -238,6 +245,7 @@ pub fn from_info(info: &pb::ProjectInfo, updated_at_millis: i64) -> Option<proje
     Some(project::Model {
         id: ProjectId::from_uuid(storage_id.uuid()),
         owner_id: None,
+        parent_id: None,
         path: info.path.clone(),
         name,
         description: info.description.clone(),
@@ -257,7 +265,20 @@ pub fn from_info(info: &pb::ProjectInfo, updated_at_millis: i64) -> Option<proje
     })
 }
 
+/// Inserts the row of a new project. The row of a subproject needs the row of its parent, also
+/// in a table without the foreign key.
 pub async fn insert(state: &AppState, row: project::Model) -> Result<(), DbErr> {
+    if let Some(parent) = &row.parent_id
+        && project::Entity::find_by_id(parent.clone())
+            .count(&state.db)
+            .await?
+            == 0
+    {
+        return Err(DbErr::RecordNotFound(format!(
+            "the parent of {} has no row",
+            row.path
+        )));
+    }
     row.into_active_model()
         .reset_all()
         .insert(&state.db)
@@ -278,27 +299,30 @@ pub(crate) async fn write_txn(state: &AppState) -> Result<DatabaseTransaction, D
         .await
 }
 
-/// Writes `merge` of the stored row of `row.id` and `row`, in one write transaction. A missing
-/// row stays missing: a deleted project, or one the next startup catches up.
+/// For each of `rows`, writes `merge` of the stored row of the same ID and it, all in one write
+/// transaction. A missing row stays missing: a deleted project, or one the next startup catches
+/// up.
 async fn update_stored(
     state: &AppState,
-    row: project::Model,
+    rows: Vec<project::Model>,
     merge: fn(project::Model, project::Model) -> Option<project::ActiveModel>,
 ) -> Result<(), DbErr> {
     let txn = write_txn(state).await?;
-    if let Some(stored) = project::Entity::find_by_id(row.id.clone())
-        .one(&txn)
-        .await?
-        && let Some(active) = merge(stored, row)
-    {
-        active.update(&txn).await?;
+    for row in rows {
+        if let Some(stored) = project::Entity::find_by_id(row.id.clone())
+            .one(&txn)
+            .await?
+            && let Some(active) = merge(stored, row)
+        {
+            active.update(&txn).await?;
+        }
     }
     txn.commit().await
 }
 
 /// Moves the row of a project forward to `row.op_seq` after a push; never backwards.
 pub async fn advance(state: &AppState, row: project::Model) -> Result<(), DbErr> {
-    update_stored(state, row, |stored, row| {
+    update_stored(state, vec![row], |stored, row| {
         (stored.op_seq < row.op_seq).then(|| {
             let mut active = stored.into_active_model();
             active.op_seq = Set(row.op_seq);
@@ -309,14 +333,24 @@ pub async fn advance(state: &AppState, row: project::Model) -> Result<(), DbErr>
     .await
 }
 
-/// Writes the path, description, and default bookmark of an edited or moved project.
-pub async fn edit(state: &AppState, row: project::Model) -> Result<(), DbErr> {
-    update_stored(state, row, |stored, row| Some(merged(stored, row))).await
+/// Writes the paths, descriptions, and default bookmarks of the projects that
+/// [`Registry::update`](crate::server::project::Registry::update) edited or moved together, all
+/// or none of them. Their records are already committed, so a failure is only logged, and delays
+/// the rows until the next start.
+pub async fn edit(state: &AppState, updated: &[(pb::ProjectInfo, i64)]) {
+    let rows = updated
+        .iter()
+        .filter_map(|(info, updated_at)| from_info(info, *updated_at))
+        .collect();
+    if let Err(err) = update_stored(state, rows, |stored, row| Some(merged(stored, row))).await {
+        let paths: Vec<_> = updated.iter().map(|(info, _)| &info.path).collect();
+        tracing::warn!(projects = ?paths, "the projects table missed an update: {err}");
+    }
 }
 
-/// `stored` with the storage-owned fields of `row`. It keeps `owner_id`, a custom `name` (unless
-/// the path changed or the name is empty), and `trunk_merge_*`, and advances `op_seq` (with
-/// `updated_at`) only forward.
+/// `stored` with the storage-owned fields of `row`. It keeps `owner_id`, `parent_id`, a custom
+/// `name` (unless the path changed or the name is empty), and `trunk_merge_*`, and advances
+/// `op_seq` (with `updated_at`) only forward.
 fn merged(stored: project::Model, row: project::Model) -> project::ActiveModel {
     let rename = stored.path != row.path || stored.name.is_empty();
     let advance = stored.op_seq < row.op_seq;
@@ -334,20 +368,47 @@ fn merged(stored: project::Model, row: project::Model) -> project::ActiveModel {
     active
 }
 
-pub async fn remove(state: &AppState, id: StorageProjectId) -> Result<(), DbErr> {
-    project::Entity::delete_by_id(ProjectId::from_uuid(id.uuid()))
+/// Deletes the rows of the projects `ids`, which storage deleted together: a project and its
+/// subprojects. A subproject row that missed its own deletion goes with its parent too, also in a
+/// table without the foreign key that cascades. The records are already gone, so a failure is
+/// only logged, and delays the deletion until the next start.
+pub async fn remove(state: &AppState, ids: &[StorageProjectId]) {
+    let ids: Vec<ProjectId> = ids
+        .iter()
+        .map(|id| ProjectId::from_uuid(id.uuid()))
+        .collect();
+    let deleted = project::Entity::delete_many()
+        .filter(
+            Condition::any()
+                .add(project::Column::Id.is_in(ids.clone()))
+                .add(project::Column::ParentId.is_in(ids.clone())),
+        )
         .exec(&state.db)
-        .await?;
-    Ok(())
+        .await;
+    if let Err(err) = deleted {
+        tracing::warn!(projects = ?ids, "the projects table missed a delete: {err}");
+    }
 }
 
-/// Reconciles the SeaORM `projects` table with every project stored in `state.registry`.
+/// Reconciles the SeaORM `projects` table with every project stored in `state.registry`: it
+/// inserts missing rows, brings paths, `parent_id`, and the other storage-owned fields up to
+/// date, and deletes the rows of projects that storage no longer has.
+///
+/// That repairs what a stop between a storage write and its rows leaves behind: the missing row
+/// of a new project or subproject, the old paths of a moved project and its subprojects, and the
+/// rows of a deleted project and its subprojects.
 pub async fn reconcile(state: &AppState) -> anyhow::Result<()> {
-    let mut rows = Vec::new();
+    let mut rows: Vec<project::Model> = Vec::new();
+    // The ID of each stored path. The listing has a parent before its subprojects.
+    let mut ids: HashMap<String, ProjectId> = HashMap::new();
+    let mut kept: HashSet<ProjectId> = HashSet::new();
     let mut after = String::new();
     let storage = state.registry.storage();
     loop {
-        let (page, next) = state.registry.list("", &after, 1000).await?;
+        let (page, next) = state
+            .registry
+            .list(Listing::WithSubprojects, "", &after, 1000)
+            .await?;
         for info in &page {
             let id = StorageProjectId::from_bytes(&info.project_id)
                 .ok_or_else(|| anyhow::anyhow!("project {} has a bad project_id", info.path))?;
@@ -355,7 +416,21 @@ pub async fn reconcile(state: &AppState) -> anyhow::Result<()> {
                 .latest_op(id)
                 .await?
                 .map_or(info.created_at_millis, |op| op.timestamp_millis);
-            rows.extend(from_info(info, updated_at));
+            let Some(mut row) = from_info(info, updated_at) else {
+                continue;
+            };
+            kept.insert(row.id.clone());
+            if let Some((parent, _)) = split_subproject_path(&row.path) {
+                row.parent_id = ids.get(parent).cloned();
+                if row.parent_id.is_none() {
+                    // Only a server version from before subprojects can leave one behind. Without
+                    // a parent it gets no row, and a row it still has keeps its proposals.
+                    tracing::error!(project = %row.path, "a stored subproject has no parent");
+                    continue;
+                }
+            }
+            ids.insert(row.path.clone(), row.id.clone());
+            rows.push(row);
         }
         if next.is_empty() {
             break;
@@ -371,12 +446,48 @@ pub async fn reconcile(state: &AppState) -> anyhow::Result<()> {
         .map(|row| (row.id.clone(), row))
         .collect();
 
+    // A row that missed an update or a deletion may hold a path that another project has by now,
+    // or name a wrong parent. Clear both first, so that no write below runs into a taken path,
+    // and deleting a row cascades to no subproject of another project.
+    let outdated: Vec<ProjectId> = rows
+        .iter()
+        .filter(|row| {
+            stored
+                .get(&row.id)
+                .is_some_and(|old| old.path != row.path || old.parent_id != row.parent_id)
+        })
+        .map(|row| row.id.clone())
+        .collect();
+    if !outdated.is_empty() {
+        project::Entity::update_many()
+            .col_expr(project::Column::Path, Expr::col(project::Column::Id))
+            .col_expr(
+                project::Column::ParentId,
+                Expr::value(Option::<ProjectId>::None),
+            )
+            .filter(project::Column::Id.is_in(outdated))
+            .exec(&txn)
+            .await?;
+    }
+    let deleted: Vec<ProjectId> = stored
+        .keys()
+        .filter(|id| !kept.contains(id))
+        .cloned()
+        .collect();
+    if !deleted.is_empty() {
+        project::Entity::delete_many()
+            .filter(project::Column::Id.is_in(deleted))
+            .exec(&txn)
+            .await?;
+    }
+
     for row in rows {
         let Some(old) = stored.remove(&row.id) else {
             row.into_active_model().reset_all().insert(&txn).await?;
             continue;
         };
         if old.path != row.path
+            || old.parent_id != row.parent_id
             || old.name.is_empty()
             || old.description != row.description
             || old.default_bookmark != row.default_bookmark
@@ -384,17 +495,12 @@ pub async fn reconcile(state: &AppState) -> anyhow::Result<()> {
             || old.op_seq < row.op_seq
         {
             let created_at = row.created_at;
+            let parent_id = row.parent_id.clone();
             let mut active = merged(old, row);
             active.created_at = Set(created_at);
+            active.parent_id = Set(parent_id);
             active.update(&txn).await?;
         }
-    }
-
-    if !stored.is_empty() {
-        project::Entity::delete_many()
-            .filter(project::Column::Id.is_in(stored.into_keys()))
-            .exec(&txn)
-            .await?;
     }
 
     txn.commit().await?;

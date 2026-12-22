@@ -25,6 +25,11 @@
 //! [`MAX_PUBLISH_ATTEMPTS`] times). The insert also records which packs the operation lists, and
 //! applies the operation's `added_pins` and `removed_pins` to `shelter_pins`, in the same
 //! transaction.
+//!
+//! The path of a subproject (`owner/name+slug`) names its parent, and no record says it a second
+//! time. The records never hold a subproject without its parent: creating one requires the parent
+//! in the same statement, and a move or a deletion of the parent takes its subprojects along in
+//! one transaction.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -59,6 +64,7 @@ use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::num::saturating_i64;
 use crate::server::pack_file::PackFile;
+use crate::server::project::MOVE_PREFIX;
 use crate::server::project::SERVER_CLIENT;
 
 pub const PACKS: &str = "packs";
@@ -251,6 +257,12 @@ impl ProjectPath {
     pub fn parent(&self) -> Option<&str> {
         split_subproject_path(&self.0).map(|(parent, _)| parent)
     }
+
+    /// The path of the subproject `slug` of this project. `None` if the slug is invalid, or if
+    /// this path names a subproject itself.
+    pub fn subproject(&self, slug: &str) -> Option<Self> {
+        Self::parse(&format!("{self}+{slug}"))
+    }
 }
 
 impl std::fmt::Display for ProjectPath {
@@ -322,6 +334,25 @@ pub enum Blobs {
         access_key: String,
         secret_key: String,
     },
+}
+
+/// Which projects [`Storage::list_projects`] lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listing {
+    /// Ordinary projects only, as in every list that people and clients get.
+    Projects,
+    /// Subprojects too, each after its parent.
+    WithSubprojects,
+}
+
+/// A project that [`Storage::update_project`] edited or moved.
+pub struct Updated {
+    /// The path before the update.
+    pub from: ProjectPath,
+    pub path: ProjectPath,
+    pub config: pb::ProjectConfig,
+    /// The operation that records the update.
+    pub op: pb::StoredOperation,
 }
 
 /// What [`Storage::release_expired`] released.
@@ -434,7 +465,8 @@ impl Storage {
     }
 
     /// Creates a project with its first operation. Returns `false` if a project with that path
-    /// (or ID) exists.
+    /// (or ID) exists. The insert of a subproject requires its parent in the same statement, so
+    /// it fails with `project_not_found` once the parent is moved or deleted.
     pub async fn create_project(
         &self,
         path: &ProjectPath,
@@ -445,16 +477,30 @@ impl Storage {
         let mut tx = self.queue.begin().await?;
         let created = sqlx::query(
             "INSERT INTO shelter_projects (project_id, path, sort_key, config) \
-             VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+             SELECT ?1, ?2, ?3, ?4 \
+             WHERE ?5 IS NULL OR EXISTS (SELECT 1 FROM shelter_projects WHERE path = ?5) \
+             ON CONFLICT DO NOTHING",
         )
         .bind(id.as_bytes())
         .bind(path.as_str())
         .bind(sort_key(path.as_str()))
         .bind(config.encode_to_vec())
+        .bind(path.parent())
         .execute(&mut *tx)
         .await?
         .rows_affected();
         if created == 0 {
+            if let Some(parent) = path.parent() {
+                let exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM shelter_projects WHERE path = ?)",
+                )
+                .bind(parent)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !exists {
+                    return Err(ApiError::project_not_found(parent));
+                }
+            }
             return Ok(false);
         }
         insert_op(&mut *tx, id, op).await?;
@@ -540,72 +586,112 @@ impl Storage {
             .collect()
     }
 
-    /// Moves a project to `path` and replaces its configuration, and records the change as the
-    /// operation `description` after the latest one, with its view and pack list, in one
-    /// transaction. Returns that operation. Fails with `project_exists` if another project has
-    /// `path`, and with `project_not_found` if the project no longer exists.
+    /// Moves a project to `path` and replaces its configuration, and records the change as an
+    /// operation after the latest one, with its view and pack list: `move project from {old
+    /// path}` for a move, `edit project` otherwise. The subprojects of a moved project move with
+    /// it, each with an operation of its own. All of it is one transaction. Returns the project,
+    /// then its moved subprojects.
+    ///
+    /// Fails with `project_exists`, and moves nothing, if another project has `path` or a new
+    /// path of a subproject, and with `project_not_found` if the project no longer exists.
     ///
     /// The transaction holds the database's write lock from its start, so no other writer can
-    /// take the sequence number; a push that read the earlier operation loses its insert and
+    /// take a sequence number; a push that read an earlier operation loses its insert and
     /// retries on top of this one.
     pub async fn update_project(
         &self,
         project: ProjectId,
         path: &ProjectPath,
         config: &pb::ProjectConfig,
-        description: String,
-    ) -> ApiResult<pb::StoredOperation> {
+    ) -> ApiResult<Vec<Updated>> {
         let mut tx = self.queue.begin().await?;
-        let updated = sqlx::query(
-            "UPDATE shelter_projects SET path = ?, sort_key = ?, config = ? WHERE project_id = ?",
-        )
-        .bind(path.as_str())
-        .bind(sort_key(path.as_str()))
-        .bind(config.encode_to_vec())
-        .bind(project.as_bytes())
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| match err.as_database_error() {
-            Some(db) if db.is_unique_violation() => ApiError::conflict(
-                error_code::PROJECT_EXISTS,
-                format!("project {path} already exists"),
-            ),
-            _ => err.into(),
-        })?
-        .rows_affected();
-        if updated == 0 {
-            return Err(gone(project));
+        let mut members = family(&mut tx, project).await?;
+        match members.first() {
+            None => return Err(gone(project)),
+            // Not a move: the subprojects stay as they are.
+            Some((_, from)) if from == path => members.truncate(1),
+            Some(_) => {}
         }
-        let latest = read_latest_op(&mut tx, project)
-            .await?
-            .ok_or_else(|| ApiError::internal(format!("project {path} has no operation")))?;
-        let op = next_op(&latest, description, SERVER_CLIENT.into());
-        let seq = op.seq;
-        if !insert_op(&mut tx, project, &op).await? {
-            return Err(ApiError::internal(format!(
-                "operation {seq} of project {path} appeared during the update"
-            )));
+        let mut updated = Vec::with_capacity(members.len());
+        for (id, from) in members {
+            let (to, config) = if id == project {
+                (path.clone(), Some(config.encode_to_vec()))
+            } else {
+                let to = split_subproject_path(from.as_str())
+                    .and_then(|(_, slug)| path.subproject(slug))
+                    .ok_or_else(|| {
+                        ApiError::internal(format!("{from} can't follow its parent to {path}"))
+                    })?;
+                (to, None)
+            };
+            let config: Vec<u8> = sqlx::query_scalar(
+                "UPDATE shelter_projects SET path = ?, sort_key = ?, config = coalesce(?, config) \
+                 WHERE project_id = ? RETURNING config",
+            )
+            .bind(to.as_str())
+            .bind(sort_key(to.as_str()))
+            .bind(config)
+            .bind(id.as_bytes())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|err| match err.as_database_error() {
+                Some(db) if db.is_unique_violation() => ApiError::conflict(
+                    error_code::PROJECT_EXISTS,
+                    format!("project {to} already exists"),
+                ),
+                _ => err.into(),
+            })?;
+            let latest = read_latest_op(&mut tx, id)
+                .await?
+                .ok_or_else(|| ApiError::internal(format!("project {to} has no operation")))?;
+            let description = if from == to {
+                "edit project".to_owned()
+            } else {
+                format!("{MOVE_PREFIX}{from}")
+            };
+            let op = next_op(&latest, description, SERVER_CLIENT.into());
+            if !insert_op(&mut tx, id, &op).await? {
+                return Err(ApiError::internal(format!(
+                    "operation {} of project {to} appeared during the update",
+                    op.seq
+                )));
+            }
+            updated.push(Updated {
+                from,
+                path: to,
+                config: decode_config(&config)?,
+                op,
+            });
         }
         tx.commit().await?;
-        Ok(op)
+        Ok(updated)
     }
 
-    /// Deletes a project with everything it has, in one transaction: its clone snapshots and
-    /// packs (published or not) are released, so the asset collection removes their bytes, and
-    /// its operations and record are deleted. Returns `false` if it doesn't exist.
-    pub async fn delete_project(&self, project: ProjectId) -> ApiResult<bool> {
+    /// Deletes a project and its subprojects with everything they have, in one transaction:
+    /// their clone snapshots and packs (published or not) are released, so the asset collection
+    /// removes their bytes, and their operations and records are deleted. Returns what it
+    /// deleted, the project first; empty if the project doesn't exist.
+    pub async fn delete_project(
+        &self,
+        project: ProjectId,
+    ) -> ApiResult<Vec<(ProjectId, ProjectPath)>> {
         let mut tx = self.queue.begin().await?;
-        let deleted = self.delete_records(&mut tx, project).await?;
+        let deleted = self.delete_family(&mut tx, project).await?;
         tx.commit().await?;
         Ok(deleted)
     }
 
-    /// Deletes `project` when its scheduled deletion is due at `now`. The schedule is claimed in
-    /// the same transaction that removes the project, so a cancel that wins the race keeps the
-    /// project, and a cancel that loses it changes nothing. Returns the project's path when it
-    /// deleted the project; `None` when nothing is scheduled, the schedule isn't due, or a cancel
-    /// claimed it first.
-    pub async fn delete_due(&self, project: ProjectId, now: i64) -> ApiResult<Option<ProjectPath>> {
+    /// Deletes `project` and its subprojects when the project's scheduled deletion is due at
+    /// `now`. A subproject's own schedule, or its cancellation, doesn't matter here: it never
+    /// outlives its parent. The schedule is claimed in the same transaction that removes the
+    /// project, so a cancel that wins the race keeps the project, and a cancel that loses it
+    /// changes nothing. Returns what it deleted, the project first; empty when nothing is
+    /// scheduled, the schedule isn't due, or a cancel claimed it first.
+    pub async fn delete_due(
+        &self,
+        project: ProjectId,
+        now: i64,
+    ) -> ApiResult<Vec<(ProjectId, ProjectPath)>> {
         let mut tx = self.queue.begin().await?;
         let due: Option<i64> = sqlx::query_scalar(
             "DELETE FROM shelter_deletions WHERE project_id = ? AND delete_at <= ? \
@@ -616,28 +702,29 @@ impl Storage {
         .fetch_optional(&mut *tx)
         .await?;
         if due.is_none() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        let path: Option<String> =
-            sqlx::query_scalar("SELECT path FROM shelter_projects WHERE project_id = ?")
-                .bind(project.as_bytes())
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some(path) = path else {
-            tx.rollback().await?;
-            return Ok(None);
-        };
-        let path = ProjectPath::parse(&path)
-            .ok_or_else(|| ApiError::internal(format!("stored path {path:?} is invalid")))?;
-        self.delete_records(&mut tx, project).await?;
+        let deleted = self.delete_family(&mut tx, project).await?;
         tx.commit().await?;
-        Ok(Some(path))
+        Ok(deleted)
     }
 
-    /// The body of [`Storage::delete_project`] and [`Storage::delete_due`]: releases the assets
-    /// of `project` and removes its rows, in the open transaction `tx`. Returns `false` if the
-    /// project record was gone.
-    async fn delete_records(&self, tx: &mut WriteTx, project: ProjectId) -> ApiResult<bool> {
+    /// The body of [`Storage::delete_project`] and [`Storage::delete_due`], in the open
+    /// transaction `tx`.
+    async fn delete_family(
+        &self,
+        tx: &mut WriteTx,
+        project: ProjectId,
+    ) -> ApiResult<Vec<(ProjectId, ProjectPath)>> {
+        let members = family(&mut *tx, project).await?;
+        for (id, _) in &members {
+            self.delete_records(tx, *id).await?;
+        }
+        Ok(members)
+    }
+
+    /// Releases the assets of `project` and removes its rows, in the open transaction `tx`.
+    async fn delete_records(&self, tx: &mut WriteTx, project: ProjectId) -> ApiResult<()> {
         let namespace = project.namespace();
         for (referrer, delete) in [
             (
@@ -672,25 +759,22 @@ impl Storage {
             "DELETE FROM shelter_operations WHERE project_id = ?",
             "DELETE FROM shelter_pins WHERE project_id = ?",
             "DELETE FROM shelter_builds WHERE project_id = ?",
+            "DELETE FROM shelter_projects WHERE project_id = ?",
         ] {
             sqlx::query(delete)
                 .bind(project.as_bytes())
                 .execute(&mut **tx)
                 .await?;
         }
-        let deleted = sqlx::query("DELETE FROM shelter_projects WHERE project_id = ?")
-            .bind(project.as_bytes())
-            .execute(&mut **tx)
-            .await?
-            .rows_affected();
-        Ok(deleted == 1)
+        Ok(())
     }
 
-    /// Lists up to `limit` projects whose path starts with `prefix` and sorts after `after`
-    /// ("" = from the start), in segment order, each with the sequence number of its latest
-    /// operation.
+    /// Lists up to `limit` of the projects that `listing` selects, whose path starts with
+    /// `prefix` and sorts after `after` ("" = from the start), in segment order, each with the
+    /// sequence number of its latest operation.
     pub async fn list_projects(
         &self,
+        listing: Listing,
         prefix: &str,
         after: &str,
         limit: usize,
@@ -700,11 +784,13 @@ impl Storage {
                (SELECT MAX(seq) FROM shelter_operations o WHERE o.project_id = p.project_id) \
              FROM shelter_projects p \
              WHERE substr(path, 1, length(?1)) = ?1 AND sort_key > ?2 \
+               AND (?4 OR instr(path, '+') = 0) \
              ORDER BY sort_key LIMIT ?3",
         )
         .bind(prefix)
         .bind(sort_key(after))
         .bind(saturating_i64(limit))
+        .bind(listing == Listing::WithSubprojects)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
@@ -1239,6 +1325,32 @@ async fn project_exists(conn: &mut sqlx::SqliteConnection, project: ProjectId) -
             .fetch_optional(conn)
             .await?;
     Ok(found.is_some())
+}
+
+/// The IDs and paths of `project` and its subprojects, the project first. Empty if the project
+/// doesn't exist.
+async fn family(
+    conn: &mut sqlx::SqliteConnection,
+    project: ProjectId,
+) -> ApiResult<Vec<(ProjectId, ProjectPath)>> {
+    // `,` follows `+`, so the range holds exactly the paths that start with `{path}+`.
+    let rows: Vec<(Vec<u8>, String)> = sqlx::query_as(
+        "SELECT m.project_id, m.path FROM shelter_projects p JOIN shelter_projects m \
+           ON m.path = p.path OR (m.path > p.path || '+' AND m.path < p.path || ',') \
+         WHERE p.project_id = ? ORDER BY m.path",
+    )
+    .bind(project.as_bytes())
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|(id, path)| {
+            let id = ProjectId::from_bytes(&id)
+                .ok_or_else(|| ApiError::internal("stored project_id has the wrong length"))?;
+            let path = ProjectPath::parse(&path)
+                .ok_or_else(|| ApiError::internal(format!("stored path {path:?} is invalid")))?;
+            Ok((id, path))
+        })
+        .collect()
 }
 
 async fn read_latest_op(

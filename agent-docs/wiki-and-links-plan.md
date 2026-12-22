@@ -1,6 +1,6 @@
 # Plan: Linked Proposals, Server Signing, Embedded Subprojects, and the Wiki
 
-Status: K1, L1, L2, L3, and S1 are implemented, the rest is planned. It builds [linked-proposals.md](linked-proposals.md) and [embedded-subprojects.md](embedded-subprojects.md), which hold the design and its reasons. Server signing has its design here, in K1. All of it comes after the MVP, which is finished.
+Status: K1, L1, L2, L3, S1, and S2 are implemented, the rest is planned. It builds [linked-proposals.md](linked-proposals.md) and [embedded-subprojects.md](embedded-subprojects.md), which hold the design and its reasons. Server signing has its design here, in K1. All of it comes after the MVP, which is finished.
 
 ## Order
 
@@ -151,7 +151,7 @@ OpenSSH has a signature format for WebAuthn keys, so a user could approve a web 
 
 ### S3: Roles and rules
 
-- `projects::role_of` and `maintainer_ids` resolve a subproject to its parent. Push, REST, and RPC checks all go through these two.
+- `projects::role_of` and `maintainer_ids` resolve a subproject to its parent. Push, REST, and RPC checks all go through these two. `settings::deletable_project`, which S2 added so that a maintainer of the parent can delete the wiki, then becomes `authorized_project` again.
 - A new `projects::merge_rules` gives the parent's `trunk_merge_*` and `trunk_moved_by_admin_push`, with required checks turned off for a wiki. `MergeSettings::of`, `push_context`, and `web_index` use it instead of reading the row.
 - `queue_trunk` and `queue_proposal` skip wikis.
 

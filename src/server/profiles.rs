@@ -192,11 +192,13 @@ pub async fn user_profile(
         .filter(
             project_collaborator::Column::Role.is_in([ProjectRole::Admin, ProjectRole::Maintainer]),
         );
-    let maintained = project::Entity::find().filter(
-        Condition::any()
-            .add(project::Column::OwnerId.eq(id.clone()))
-            .add(project::Column::Id.in_subquery(administered.into_query())),
-    );
+    let maintained = project::Entity::find()
+        .filter(project::Column::ParentId.is_null())
+        .filter(
+            Condition::any()
+                .add(project::Column::OwnerId.eq(id.clone()))
+                .add(project::Column::Id.in_subquery(administered.into_query())),
+        );
     let authored = proposal::Entity::find().filter(proposal::Column::AuthorId.eq(id.clone()));
     let (signing_keys, proposal_count, project_count) = tokio::try_join!(
         signing_key::Entity::find()

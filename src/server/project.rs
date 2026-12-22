@@ -51,6 +51,7 @@ use crate::server::repo::jj_repo;
 use crate::server::repo::jj_repo::JjCache;
 use crate::server::repo::job;
 use crate::server::repo::job::ScratchBudget;
+use crate::server::storage::Listing;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
 use crate::server::storage::Storage;
@@ -1381,25 +1382,65 @@ impl Registry {
         Ok(project)
     }
 
+    /// Creates the empty subproject `slug` of `parent`, in the parent's object format. Fails with
+    /// `project_not_found` or `project_id_mismatch` if `parent` was moved or deleted since the
+    /// caller loaded it. Like [`Registry::update`], the registry stays locked until `mirror` has
+    /// written the live row, so the parent can't go in between; an error of `mirror` leaves the
+    /// subproject without its row until the next start.
+    pub async fn create_subproject(
+        &self,
+        parent: &Project,
+        slug: &str,
+        mirror: impl AsyncFnOnce(&Project) -> ApiResult<()>,
+    ) -> ApiResult<Arc<Project>> {
+        let key = parent.key.subproject(slug).ok_or_else(|| {
+            ApiError::bad_request(
+                "bad_project_path",
+                format!("{} can't have a subproject {slug:?}", parent.key),
+            )
+        })?;
+        let mut projects = self.projects.lock().await;
+        self.stored(&parent.key, Ok(Some(parent.id))).await?;
+        let project = Project::create(
+            self.storage.clone(),
+            key.clone(),
+            pb::CreateProjectRequest {
+                object_format: parent.config.object_format.clone(),
+                ..Default::default()
+            },
+            self.limits.clone(),
+            self.caches.clone(),
+        )
+        .await?;
+        let project = Arc::new(project);
+        projects.insert(key, project.clone());
+        mirror(&project).await?;
+        Ok(project)
+    }
+
     /// Edits the project at `key` and moves it to `request.path`, if set, and returns its new
     /// info. `guard` is the parsed `project_id` guard; its error, and a mismatch, count only
     /// once the project is known to exist (§5.13.1). Unset fields keep their value; a request
     /// without any change writes nothing. A change is recorded as an operation: `move project
-    /// from {key}` for a move (with or without edits), `edit project` otherwise. Neither a move
-    /// of a subproject by itself nor a move to a subproject path is allowed
-    /// (`bad_project_path`).
+    /// from {key}` for a move (with or without edits), `edit project` otherwise. The subprojects
+    /// of a moved project move along, or nothing moves. Neither a move of a subproject by itself
+    /// nor a move to a subproject path is allowed (`bad_project_path`).
     ///
-    /// The registry stays locked until `mirror` has written the live row (with the info and the
-    /// operation's timestamp), so edits, moves, deletes and creates of this process apply in one
-    /// order. The project's in-memory state is evicted; requests in flight keep using it, which
-    /// stays correct because storage is keyed by `project_id`, and a push through it after a
-    /// move fails (see [`Project::refresh_locked`]).
+    /// The registry stays locked until `mirror` has written the live rows (with the info and the
+    /// operation's timestamp of the project, then of each subproject that moved along), so edits,
+    /// moves, deletes and creates of this process apply in one order. The in-memory state of
+    /// these projects is evicted; requests in flight keep using it, which stays correct because
+    /// storage is keyed by `project_id`, and a push through it after a move fails (see
+    /// [`Project::refresh_locked`]).
+    ///
+    /// If the process stops between the storage write and `mirror`, the rows of all of them keep
+    /// the old paths and fields; `projects::reconcile` brings them up to date at the next start.
     pub async fn update(
         &self,
         key: &ProjectPath,
         guard: ApiResult<Option<ProjectId>>,
         request: pb::UpdateProjectRequest,
-        mirror: impl AsyncFnOnce(&pb::ProjectInfo, i64),
+        mirror: impl AsyncFnOnce(&[(pb::ProjectInfo, i64)]),
     ) -> ApiResult<pb::ProjectInfo> {
         let mut projects = self.projects.lock().await;
         // The stored configuration, not the loaded one: another process may have edited it.
@@ -1439,74 +1480,97 @@ impl Registry {
             let op_seq = self.storage.latest_seq(id).await?.unwrap_or_default();
             return Ok(project_info(key, &config, op_seq));
         }
-        let description = if moved {
-            format!("{MOVE_PREFIX}{key}")
-        } else {
-            "edit project".to_owned()
-        };
-        let op = self
-            .storage
-            .update_project(id, &target, &config, description)
-            .await?;
-        projects.remove(key);
-        projects.remove(&target);
-        if moved {
-            tracing::info!(project = %key, to = %target, op = op.seq, "moved project");
-        } else {
-            tracing::info!(project = %key, op = op.seq, "updated project");
+        let updated = self.storage.update_project(id, &target, &config).await?;
+        for project in &updated {
+            let (from, to, op) = (&project.from, &project.path, project.op.seq);
+            projects.remove(from);
+            projects.remove(to);
+            if moved {
+                tracing::info!(project = %from, %to, op, "moved project");
+            } else {
+                tracing::info!(project = %from, op, "updated project");
+            }
         }
-        let info = project_info(&target, &config, op.seq);
-        mirror(&info, op.timestamp_millis).await;
-        Ok(info)
+        let mut infos: Vec<_> = updated
+            .iter()
+            .map(|project| {
+                let info = project_info(&project.path, &project.config, project.op.seq);
+                (info, project.op.timestamp_millis)
+            })
+            .collect();
+        mirror(&infos).await;
+        Ok(infos.swap_remove(0).0)
     }
 
-    /// Deletes the project at `key` with its operations, packs and clone snapshots. `guard` is
-    /// the parsed `project_id` guard, checked once the project is known to exist (§5.14). Like
-    /// [`Registry::update`], the registry stays locked until `mirror` has removed the live row.
+    /// Deletes the project at `key` and its subprojects, with their operations, packs and clone
+    /// snapshots. `guard` is the parsed `project_id` guard, checked once the project is known to
+    /// exist (§5.14). Like [`Registry::update`], the registry stays locked until `mirror` has
+    /// removed the live rows, whose IDs it gets. If the process stops before that,
+    /// `projects::reconcile` removes them at the next start.
     ///
-    /// Requests in flight on the project keep their [`Project`]: their writes fail with
+    /// Requests in flight on a deleted project keep their [`Project`]: their writes fail with
     /// `project_not_found` (foreign keys), and so do their reads of a released pack.
     pub async fn delete(
         &self,
         key: &ProjectPath,
         guard: ApiResult<Option<ProjectId>>,
-        mirror: impl AsyncFnOnce(ProjectId),
+        mirror: impl AsyncFnOnce(&[ProjectId]),
     ) -> ApiResult<()> {
-        let mut projects = self.projects.lock().await;
+        let projects = self.projects.lock().await;
         let (id, _) = self.stored(key, guard).await?;
-        if !self.storage.delete_project(id).await? {
+        let deleted = self.storage.delete_project(id).await?;
+        if deleted.is_empty() {
             return Err(ApiError::project_not_found(key));
         }
-        projects.remove(key);
-        tracing::info!(project = %key, "deleted project");
-        mirror(id).await;
-        drop(projects);
-        // After the registry is unlocked: the jj cache is derived data, and in-flight reads of
-        // the project may still hold its lock.
-        jj_repo::delete_cache(self.storage.jj_dir(id)).await;
+        self.forget(projects, &deleted, mirror).await;
         Ok(())
     }
 
-    /// Deletes every project whose scheduled permanent deletion is due at `now`, and returns
-    /// their IDs and paths, most overdue first. Each schedule is claimed in the same transaction
-    /// that deletes its project, so a concurrent cancel keeps the project when it wins and
-    /// changes nothing when it loses. The caller removes the live row of each deleted project.
-    pub async fn delete_due(&self, now: i64) -> ApiResult<Vec<(ProjectId, ProjectPath)>> {
-        let mut deleted = Vec::new();
-        for id in self.storage.due_deletions(now).await? {
-            // Hold the registry across the delete, as [`Registry::delete`] does, so a request
-            // that loads the project cannot slip a stale copy in after it is gone.
-            let mut projects = self.projects.lock().await;
-            let Some(path) = self.storage.delete_due(id, now).await? else {
-                continue;
-            };
-            projects.retain(|_, project| project.id != id);
-            drop(projects);
-            tracing::info!(project = %path, "deleted project on schedule");
-            jj_repo::delete_cache(self.storage.jj_dir(id)).await;
-            deleted.push((id, path));
+    /// Deletes the project `id` and its subprojects, as [`Registry::delete`] does, if its
+    /// scheduled permanent deletion is due at `now`, and returns the IDs and paths of what it
+    /// deleted. The schedule is claimed in the same transaction, so a concurrent cancel keeps the
+    /// project when it wins and changes nothing when it loses.
+    pub async fn delete_due(
+        &self,
+        id: ProjectId,
+        now: i64,
+        mirror: impl AsyncFnOnce(&[ProjectId]),
+    ) -> ApiResult<Vec<(ProjectId, ProjectPath)>> {
+        // Hold the registry across the delete, as [`Registry::delete`] does, so a request that
+        // loads the project cannot slip a stale copy in after it is gone.
+        let projects = self.projects.lock().await;
+        let deleted = self.storage.delete_due(id, now).await?;
+        if !deleted.is_empty() {
+            self.forget(projects, &deleted, mirror).await;
         }
         Ok(deleted)
+    }
+
+    /// Clears what the process and the local disk keep of the projects that storage just
+    /// `deleted`: their entries in `projects`, their live rows (with `mirror`), and their jj
+    /// caches.
+    async fn forget(
+        &self,
+        mut projects: tokio::sync::MutexGuard<'_, HashMap<ProjectPath, Arc<Project>>>,
+        deleted: &[(ProjectId, ProjectPath)],
+        mirror: impl AsyncFnOnce(&[ProjectId]),
+    ) {
+        projects.retain(|path, project| {
+            deleted
+                .iter()
+                .all(|(id, gone)| project.id != *id && path != gone)
+        });
+        for (_, path) in deleted {
+            tracing::info!(project = %path, "deleted project");
+        }
+        let ids: Vec<ProjectId> = deleted.iter().map(|(id, _)| *id).collect();
+        mirror(&ids).await;
+        drop(projects);
+        // After the registry is unlocked: the jj cache is derived data, and in-flight reads of
+        // the project may still hold its lock.
+        for id in ids {
+            jj_repo::delete_cache(self.storage.jj_dir(id)).await;
+        }
     }
 
     /// The ID and stored configuration of the project at `key`, which must exist, then have a
@@ -1567,17 +1631,21 @@ impl Registry {
         });
     }
 
-    /// Lists up to `limit` projects whose path starts with `prefix`,
-    /// after `after` (see [`Storage::list_projects`] for the order). Returns
+    /// Lists up to `limit` of the projects that `listing` selects, whose path starts with
+    /// `prefix`, after `after` (see [`Storage::list_projects`] for the order). Returns
     /// the page and the cursor of the next one ("" when done). Listing never
     /// loads a project.
     pub async fn list(
         &self,
+        listing: Listing,
         prefix: &str,
         after: &str,
         limit: usize,
     ) -> ApiResult<(Vec<pb::ProjectInfo>, String)> {
-        let mut projects = self.storage.list_projects(prefix, after, limit + 1).await?;
+        let mut projects = self
+            .storage
+            .list_projects(listing, prefix, after, limit + 1)
+            .await?;
         let next_after = if projects.len() > limit {
             projects.truncate(limit);
             projects

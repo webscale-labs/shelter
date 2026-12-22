@@ -65,18 +65,39 @@ async fn authorized_project(
     Ok(Some(project))
 }
 
+/// The project at `path`, if `viewer` may schedule and cancel its deletion: they maintain it, or
+/// the parent of a subproject, which has no owner or collaborators of its own.
+async fn deletable_project(
+    state: &AppState,
+    viewer: &user::Model,
+    path: &str,
+) -> treat::Result<Option<project::Model>> {
+    let Some(project) = projects::find_by_path(&state.db, path).await? else {
+        return Ok(None);
+    };
+    let maintained = project.parent_id.as_ref().unwrap_or(&project.id);
+    if !can_maintain(&state.db, maintained, viewer).await? {
+        return Ok(None);
+    }
+    Ok(Some(project))
+}
+
 async fn writable_project(
     state: &AppState,
     viewer: &user::Model,
     path: &str,
     id: &str,
 ) -> treat::Result<project::Model> {
-    let project = authorized_project(state, viewer, path)
-        .await?
-        .ok_or_else(|| {
-            treat::Error::public("Only project maintainers can change these settings")
-                .with_status(FailureStatus::FORBIDDEN)
-        })?;
+    require_unchanged(authorized_project(state, viewer, path).await?, id)
+}
+
+/// The project that a form with the project ID `id` may change; `None` is a project that the
+/// viewer doesn't maintain.
+fn require_unchanged(project: Option<project::Model>, id: &str) -> treat::Result<project::Model> {
+    let project = project.ok_or_else(|| {
+        treat::Error::public("Only project maintainers can change these settings")
+            .with_status(FailureStatus::FORBIDDEN)
+    })?;
     if project.id.as_str() != id {
         return Err(
             treat::Error::public("This project has changed. Reload its settings.")
@@ -218,13 +239,7 @@ async fn apply_settings(
                 default_bookmark,
                 ..Default::default()
             },
-            async |info: &pb::ProjectInfo, at| {
-                if let Some(row) = projects::from_info(info, at)
-                    && let Err(error) = projects::edit(state, row).await
-                {
-                    tracing::warn!(project = %path, "the projects table missed a settings edit: {error}");
-                }
-            },
+            async |updated: &[(pb::ProjectInfo, i64)]| projects::edit(state, updated).await,
         )
         .await?;
     if !trunk_changed {
@@ -315,7 +330,7 @@ pub async fn danger_settings(
     viewer: Extract<SignedIn>,
     path: String,
 ) -> treat::Result<Option<DangerSettings>> {
-    let Some(project) = authorized_project(state, viewer.user(), &path).await? else {
+    let Some(project) = deletable_project(state, viewer.user(), &path).await? else {
         return Ok(None);
     };
     Ok(Some(DangerSettings {
@@ -341,7 +356,8 @@ pub async fn change_project_deletion(
     form: ValidatedForm<ProjectDeletionForm>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
-    let project = writable_project(state, viewer.user(), &form.path, &form.project_id).await?;
+    let project = deletable_project(state, viewer.user(), &form.path).await?;
+    let project = require_unchanged(project, &form.project_id)?;
     if form.cancel {
         cancel_deletion(state, &project).await?;
     } else if form.confirmation != project.path {

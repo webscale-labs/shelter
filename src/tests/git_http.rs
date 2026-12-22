@@ -15,7 +15,7 @@ use treat::axum::Router;
 use treat::axum::http::StatusCode;
 
 use super::objects::{COMMIT_TIME, Objects, commit_body, git_commit, git_format};
-use super::subprojects::insert_subproject;
+use super::subprojects::create_wiki;
 use super::{
     TestStore, call, create_project, create_project_with, error_code, project_uri, send, update,
 };
@@ -114,8 +114,10 @@ async fn git_http_status_codes_and_api_isolation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_git_clones_a_subproject_with_both_spellings_of_the_plus() {
     let store = TestStore::new().await;
-    insert_subproject(&store.storage, "nea/shelter+wiki").await;
-    let app = store.app(Limits::default()).await;
+    let state = store.state(Limits::default()).await;
+    let app = super::router(state.clone());
+    super::create_project(&app, "nea/shelter").await;
+    create_wiki(&state, "nea/shelter").await;
     let (pack, commit) = git_commit("first", &[], &[("README.md", b"# Wiki\n", None)]);
     super::push_pack(
         &app,

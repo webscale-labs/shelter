@@ -448,8 +448,11 @@ the project `owner/name`, such as the wiki `alice/tools+wiki`.
   from `[a-z0-9-]` and starts with a letter.
 
 A valid slug need not name a kind of subproject that the server knows; `wiki`
-is the only kind so far. Requests can't create a subproject (§5.4), move one,
-or move a project to a subproject path (§5.13).
+is the only kind so far. Requests can't create a subproject (§5.4), move one by
+itself, or move a project to a subproject path (§5.13).
+
+A subproject always has its parent. It moves with the parent (§5.13) and is
+deleted with it (§5.14). Listings leave subprojects out (§5.2).
 
 In a URL, the `+` may be written `+` or `%2B`. A receiver percent-decodes each
 path segment exactly once, and never reads `+` as a space.
@@ -1096,6 +1099,7 @@ A server lists in `capabilities` every feature it supports (§4.9).
 
 Response: `ProjectList`.
 
+* The listing leaves subprojects (§2.9) out, whatever `prefix` is.
 * `prefix` keeps projects whose path starts with `P`. Default `""`.
 * `after` keeps projects whose path sorts after `A`. Default `""`.
 * `limit` defaults to 100 and is clamped to 1–1000. A non-numeric value
@@ -1628,6 +1632,10 @@ Request: `UpdateProjectRequest`. Response: `200` with the updated
   path. The response is the moved project's `ProjectInfo`. Changes to
   `description` and `default_bookmark` in the same request apply to the
   moved project.
+* **Subprojects** (§2.9) of a moved project move with it: `{path}+slug`
+  becomes `{new path}+slug`, and the rest of this section applies to each of
+  them. If one of the new paths has a project, the request answers
+  `409 project_exists` and nothing moves.
 * **After the response** to a move, `{path}` answers
   `404 project_not_found` on every endpoint and is free: creating a project
   there makes a new project with a new `project_id`. The new path serves the
@@ -1656,9 +1664,10 @@ Request: `UpdateProjectRequest`. Response: `200` with the updated
   `409 project_exists`. Concurrent moves to the same path may all answer
   the moved project.
 * *(reference behavior)* A move is one database transaction that changes
-  the project's path, records the `move project from {old path}` operation
-  and keeps every pack and operation where it is, because storage is keyed
-  by `project_id`. It is atomic: a request sees the project at the old path
+  the paths of the project and its subprojects, records the
+  `move project from {old path}` operation in the log of each, and keeps
+  every pack and operation where it is, because storage is keyed by
+  `project_id`. It is atomic: a request sees the project at the old path
   or at the new one, never at both or neither.
 
 #### 5.13.4 Clients
@@ -1687,6 +1696,8 @@ Other query parameters are ignored. `project_id` is the guard of §5.13.2.
 
 * Deletion removes the project's refs, operation log and stored objects.
   It cannot be undone.
+* Its subprojects (§2.9) are deleted with it. Deleting a subproject leaves its
+  parent as it is.
 * After the response, every endpoint at `{path}` answers
   `404 project_not_found`, and the path is free: creating a project there
   makes a new project with a new `project_id`.
@@ -1694,9 +1705,9 @@ Other query parameters are ignored. `project_id` is the guard of §5.13.2.
   MUST NOT accept a push at `{path}` after the response, and
   requests in flight MAY fail with `404 project_not_found`.
 * *(reference behavior)* Deletion is one database transaction that removes
-  the project's records and releases its packs and clone snapshots; asset
-  collection removes their bytes later. A stopped server leaves the project
-  either intact or deleted.
+  the records of the project and its subprojects and releases their packs and
+  clone snapshots; asset collection removes their bytes later. A stopped
+  server leaves all of them either intact or deleted.
 * Object and clone snapshot responses are cacheable forever by the client
   that fetched them (§5.7, §5.9); clients keep what they already cached.
 

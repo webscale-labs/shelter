@@ -80,6 +80,7 @@ message ProjectInfo {
 }
 
 // Response of `GET /api/shelter/v1/projects?prefix=P&after=A&limit=N`, sorted by path.
+// It leaves subprojects (`owner/name+slug`) out.
 message ProjectList {
   repeated ProjectInfo projects = 1;
   // Pass as `after` to get the next page; empty when there are no more.
@@ -95,7 +96,7 @@ message UpdateProjectRequest {
   // different project that took over the path.
   bytes project_id = 1;
   // Moves the project to this path on the same server. Its `project_id`,
-  // refs and operation log are kept.
+  // refs and operation log are kept, and its subprojects move with it.
   optional string path = 2;
   optional string default_bookmark = 3;
   optional string description = 4;

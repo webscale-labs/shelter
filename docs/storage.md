@@ -26,6 +26,10 @@ Assets               pack files, clone snapshots, and release archives, one name
 * Storage is keyed by the project's 16-byte random `project_id`, not by its
   path, so a move changes one row and a delete removes the project's rows in
   one transaction.
+* A subproject (`owner/name+slug`, such as a wiki) is a project of its own.
+  Only its path names the parent. Creating one requires the parent in the same
+  statement, and a move or a delete of the parent includes its subprojects in
+  the same transaction, so no subproject is ever left without its parent.
 * `ProjectConfig` holds the storage version (2), the object format, the
   default bookmark and description, the creation time and the `project_id`
   reported in `ProjectInfo`.

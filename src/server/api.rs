@@ -56,6 +56,7 @@ use crate::server::project::Registry;
 use crate::server::projects;
 use crate::server::proposals;
 use crate::server::push;
+use crate::server::storage::Listing;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
 
@@ -287,7 +288,7 @@ fn number_param(params: &QueryPairs, name: &str) -> ApiResult<Option<u64>> {
         .transpose()
 }
 
-/// `GET /api/shelter/v1/projects?prefix=P&after=A&limit=N` (§5.2).
+/// `GET /api/shelter/v1/projects?prefix=P&after=A&limit=N` (§5.2). Subprojects are left out.
 pub async fn list_projects(
     registry: &Registry,
     params: &QueryPairs,
@@ -297,7 +298,9 @@ pub async fn list_projects(
     let limit = number_param(params, "limit")?.map_or(DEFAULT_LIST_LIMIT, |limit| {
         (limit as usize).clamp(1, MAX_LIST_LIMIT)
     });
-    let (projects, next_after) = registry.list(prefix, after, limit).await?;
+    let (projects, next_after) = registry
+        .list(Listing::Projects, prefix, after, limit)
+        .await?;
     Ok(Proto(pb::ProjectList {
         projects,
         next_after,
@@ -517,10 +520,10 @@ async fn check_maintainer(
     }
 }
 
-/// `PATCH /api/shelter/v1/projects/{rest}`: edits the project, or moves it to another path. The
-/// caller must maintain the project; a change of the default bookmark (trunk) needs a project
-/// admin ([`projects::project_admin`]), and a move to another owner segment also follows the
-/// create rule for the destination.
+/// `PATCH /api/shelter/v1/projects/{rest}`: edits the project, or moves it to another path with
+/// its subprojects. The caller must maintain the project; a change of the default bookmark
+/// (trunk) needs a project admin ([`projects::project_admin`]), and a move to another owner
+/// segment also follows the create rule for the destination.
 pub async fn project_patch(
     state: &AppState,
     rest: &str,
@@ -567,15 +570,18 @@ pub async fn project_patch(
     let guard = project_id_guard(&std::mem::take(&mut request.project_id));
     let info = state
         .registry
-        .update(&key, guard, request, async |info: &pb::ProjectInfo, at| {
-            mirror(state, info, at, projects::edit).await;
-        })
+        .update(
+            &key,
+            guard,
+            request,
+            async |updated: &[(pb::ProjectInfo, i64)]| projects::edit(state, updated).await,
+        )
         .await?;
     Ok(Proto(info).into_response())
 }
 
-/// `DELETE /api/shelter/v1/projects/{rest}[?project_id=HEX]`: deletes the project. The caller
-/// must maintain it.
+/// `DELETE /api/shelter/v1/projects/{rest}[?project_id=HEX]`: deletes the project and its
+/// subprojects. The caller must maintain it.
 pub async fn project_delete(
     state: &AppState,
     rest: &str,
@@ -597,10 +603,8 @@ pub async fn project_delete(
     };
     state
         .registry
-        .delete(&key, guard, async |id: ProjectId| {
-            if let Err(err) = projects::remove(state, id).await {
-                tracing::warn!(project = %key, "the projects table missed a delete: {err}");
-            }
+        .delete(&key, guard, async |ids: &[ProjectId]| {
+            projects::remove(state, ids).await
         })
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())

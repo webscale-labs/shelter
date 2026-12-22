@@ -7,6 +7,9 @@
 //! linearizable with a cancellation: a cancel that wins keeps the project, and one that loses
 //! finds it already gone.
 //!
+//! The subprojects of a deleted project go with it in that transaction, with or without a
+//! schedule of their own. A subproject can also be scheduled by itself, which leaves its parent.
+//!
 //! [`Storage::delete_due`]: crate::server::storage::Storage::delete_due
 
 use std::time::Duration;
@@ -19,6 +22,8 @@ use crate::AppState;
 use crate::server::entities::project;
 use crate::server::error::ApiResult;
 use crate::server::projects;
+use crate::server::storage::ProjectId;
+use crate::server::storage::ProjectPath;
 use crate::server::storage::now_millis;
 
 /// How long a scheduled deletion waits before the project is permanently deleted.
@@ -64,26 +69,34 @@ pub(crate) async fn cancel_deletion(state: &AppState, project: &project::Model) 
         .await
 }
 
-/// Every minute, permanently deletes the projects whose scheduled deletion is due, and removes
-/// their live rows. The first pass runs at start, so a restart applies the deletions that came
+/// Permanently deletes every project whose scheduled deletion is due at `now`, with its
+/// subprojects and their live rows. Returns the IDs and paths of what it deleted, most overdue
+/// first.
+pub(crate) async fn delete_due(
+    state: &AppState,
+    now: i64,
+) -> ApiResult<Vec<(ProjectId, ProjectPath)>> {
+    let registry = &state.registry;
+    let mut deleted = Vec::new();
+    for id in registry.storage().due_deletions(now).await? {
+        let family = registry.delete_due(id, now, async |ids: &[ProjectId]| {
+            projects::remove(state, ids).await
+        });
+        deleted.extend(family.await?);
+    }
+    Ok(deleted)
+}
+
+/// Every minute, permanently deletes the projects whose scheduled deletion is due
+/// ([`delete_due`]). The first pass runs at start, so a restart applies the deletions that came
 /// due while the server was down.
 pub fn spawn_due_janitor(state: AppState) {
-    let registry = state.registry.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         loop {
             interval.tick().await;
-            let deleted = match registry.delete_due(now_millis()).await {
-                Ok(deleted) => deleted,
-                Err(err) => {
-                    tracing::warn!("deleting projects on schedule failed: {err}");
-                    continue;
-                }
-            };
-            for (id, path) in deleted {
-                if let Err(err) = projects::remove(&state, id).await {
-                    tracing::warn!(project = %path, "the projects table missed a scheduled delete: {err}");
-                }
+            if let Err(err) = delete_due(&state, now_millis()).await {
+                tracing::warn!("deleting projects on schedule failed: {err}");
             }
         }
     });
@@ -97,6 +110,7 @@ mod tests {
 
     use super::DELETION_DELAY;
     use super::cancel_deletion;
+    use super::delete_due;
     use super::deletion_due;
     use super::schedule_deletion;
     use crate::AppState;
@@ -198,11 +212,8 @@ mod tests {
             .unwrap();
         assert!(deletion_due(&state, &row).await.unwrap().is_some());
 
-        let deleted = state.registry.delete_due(now_millis()).await.unwrap();
+        let deleted = delete_due(&state, now_millis()).await.unwrap();
         assert_eq!(deleted, [(id, ProjectPath::parse("alice/demo").unwrap())]);
-        for (id, _) in &deleted {
-            projects::remove(&state, *id).await.unwrap();
-        }
         assert!(!store.storage.project_exists(id).await.unwrap());
         assert!(
             projects::find_by_path(&state.db, "alice/demo")
@@ -212,14 +223,7 @@ mod tests {
         );
 
         // The schedule was claimed, so a second pass deletes nothing.
-        assert!(
-            state
-                .registry
-                .delete_due(now_millis())
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(delete_due(&state, now_millis()).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -257,7 +261,7 @@ mod tests {
         let config = store.storage.project(&old).await.unwrap().unwrap();
         store
             .storage
-            .update_project(id, &new, &config, "move project from alice/demo".into())
+            .update_project(id, &new, &config)
             .await
             .unwrap();
         assert!(deletion_due(&state, &row).await.unwrap().is_some());
@@ -265,7 +269,7 @@ mod tests {
         // A due deletion claims the schedule; a cancel afterwards cannot undo it.
         assert_eq!(
             store.storage.delete_due(id, now_millis()).await.unwrap(),
-            Some(new)
+            [(id, new)]
         );
         let err = cancel_deletion(&state, &row).await.unwrap_err();
         assert_eq!(err.status, treat::axum::http::StatusCode::NOT_FOUND);

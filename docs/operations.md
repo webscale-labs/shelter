@@ -35,7 +35,8 @@ Project settings are available to server admins, the project owner, and
 active project admins and maintainers. Deleting from the web schedules
 permanent deletion in seven days. A maintainer can cancel it in the Danger
 zone before the deadline. This does not change the CLI deletion command,
-which is immediate.
+which is immediate. Either way, the project's subprojects, such as its wiki,
+are deleted with it.
 
 ### API tokens
 

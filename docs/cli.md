@@ -188,9 +188,12 @@ shl project delete old --yes                # `old` is a remote name
   bookmarks. Other clones keep using the old URL, which now answers
   `project_not_found`; `shl remote set-url NAME NEW_PROJECT` re-points them
   without losing bookmarks, because the project ID is unchanged.
+* The project's subprojects, such as its wiki, move with it. Clones of a
+  subproject need `shl remote set-url` too.
 * An edit of the default bookmark is recorded in the matching remotes too.
 * `project delete` asks you to type the project path. Without a terminal it
-  requires `--yes`. The history is gone from the server for everyone.
+  requires `--yes`. The history is gone from the server for everyone, and so
+  are the project's subprojects.
   Remotes pointing at the project are kept and the command lists them;
   remove them with `shl remote remove`. A project created later at the same
   path has a new ID, so `remote set-url` treats it as a different project

@@ -84,6 +84,7 @@ fn active_project(
     project::ActiveModel {
         id: Set(id),
         owner_id: Set(owner_id),
+        parent_id: Set(None),
         path: Set(path.to_owned()),
         name: Set(name.to_owned()),
         description: Set(String::new()),

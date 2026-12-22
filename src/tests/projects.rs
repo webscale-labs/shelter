@@ -147,7 +147,7 @@ async fn the_table_follows_edits_moves_and_deletes_and_reconciles_at_start() {
         rows(&restarted).await,
         [row(PATH, "", "main", 0), row("bob/tools", "", "", 0)]
     );
-    assert!(store.storage.delete_project(gone).await.unwrap());
+    assert_eq!(store.storage.delete_project(gone).await.unwrap().len(), 1);
     let mut config = store
         .storage
         .project(&ProjectPath::parse("bob/tools").unwrap())
@@ -156,11 +156,9 @@ async fn the_table_follows_edits_moves_and_deletes_and_reconciles_at_start() {
         .unwrap();
     config.description = "tools".into();
     let target = ProjectPath::parse("bob/kit").unwrap();
-    let description = "move project from bob/tools".to_owned();
-    let op = store
-        .storage
-        .update_project(kept, &target, &config, description);
-    assert_eq!(op.await.unwrap().seq, 1);
+    let updated = store.storage.update_project(kept, &target, &config).await.unwrap();
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].op.seq, 1);
     assert_eq!(rows(&restarted).await.len(), 2);
     let reconciled = store.state(Limits::default()).await;
     assert_eq!(rows(&reconciled).await, [row("bob/kit", "tools", "", 1)]);

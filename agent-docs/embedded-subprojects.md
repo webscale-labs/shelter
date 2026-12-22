@@ -1,6 +1,6 @@
 # Embedded Subprojects and Wikis (Design)
 
-Status: Paths are implemented (S1): a subproject path is valid everywhere, but nothing creates a subproject yet. The rest is design. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
+Status: Paths (S1) and the lifecycle (S2) are implemented: a subproject path is valid everywhere, and a subproject moves and goes with its parent, but nothing creates one for users yet. The rest is design. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
 
 ## Decisions
 
@@ -15,12 +15,14 @@ Status: Paths are implemented (S1): a subproject path is valid everywhere, but n
 
 ## Data model
 
-- The path says that a project is a subproject and which parent it has. `projects` gains a nullable `parent_id`, derived from the path, because the server rebuilds missing `projects` rows from the stored paths at startup.
-- Moving or renaming a parent must rewrite its subprojects' paths in the same transaction. Deleting a parent must delete their stored repositories in the same transaction. Otherwise startup brings them back as projects without an owner.
+- The path says that a project is a subproject and which parent it has. `projects.parent_id` is derived from the path, because the server rebuilds missing `projects` rows from the stored paths at startup.
+- A subproject never exists without its parent. The storage insert requires the parent in the same statement. Moving or renaming the parent moves its subprojects, and deleting it deletes their stored repositories, in the same transaction, whatever deletion the subproject has scheduled or cancelled itself. The `projects` rows follow in a second transaction; after a stop between the two, `projects::reconcile` repairs them at the next start.
+- `subprojects::create` (`src/server/subprojects.rs`) creates an empty subproject in the parent's object format. It has no route or RPC; "Set up wiki" (W1) will call it.
+- A maintainer of the parent can schedule the deletion of a subproject by itself, with the seven-day delay of a project.
 - The kind follows from the slug while `wiki` is the only one. When a project may have two subprojects of one kind, `ProjectConfig` gains an optional kind that defaults to the slug, so existing wikis need no migration.
 - `is_valid_project_path` (`crates/shelter-proto/src/http.rs`) accepts one `+` with a valid slug after the name, and `SubprojectKind` maps the slug to its kind. `Registry::create` and `Registry::update` refuse to create a project with a `+`, to move one to such a path, and to move a subproject by itself. The path rules are in `docs/protocol/specification.md` §2.9.
 - Role checks (`projects::can_maintain`, `projects::maintainer_ids`) resolve a subproject to its parent first.
-- Project lists leave subprojects out.
+- Project lists (home, command palette, profiles, and the protocol's listing) leave subprojects out in their queries, so pages stay full. Only the listing for `projects::reconcile` has them (`Listing::WithSubprojects`).
 
 ### Release pins
 
