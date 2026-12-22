@@ -254,7 +254,7 @@ pub(super) fn ensure_mutable(row: &Row, active: bool) -> ApiResult<()> {
 /// The write path of proposal `#number`: the project, its [`indexer::lock`] (held while the
 /// guard lives) with leftover merge intents settled ([`merge::recover`]), and the proposal,
 /// which `caller` may edit and which is not merged (with `active`, nor closed).
-async fn lock_writable(
+pub(super) async fn lock_writable(
     state: &AppState,
     caller: &user::Model,
     path: &ProjectPath,

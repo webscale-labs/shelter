@@ -100,7 +100,7 @@ Follows all conventions in [database-schemas.md](database-schemas.md): `#[sea_or
 - `ProposalGroupState`: `open | draft | merged`
 - `ProposalMergeStrategy`: `rebase | squash`
 - `ProposalRevisionTrigger`: `opened | pushed | auto_rebased | group_merged`
-- `ProposalEventKind`: `cut_added | cut_moved | cut_removed | cut_reconciled | group_updated | group_merged | state_changed`
+- `ProposalEventKind`: `cut_added | cut_moved | cut_removed | cut_reconciled | group_updated | group_merged | state_changed | link_added | link_removed`
 - `DiffSide`: `old | new`
 
 ### Entity changes

@@ -33,6 +33,7 @@ const verdictLabels = { approved: "Approved", commented: "Commented", changes_re
 const eventLabels = {
   cut_added: "added a cut point", cut_moved: "moved a cut point", cut_removed: "removed a cut point",
   cut_reconciled: "reconciled the cut points", group_updated: "updated a merge group", group_merged: "merged a group", state_changed: "changed the proposal state",
+  link_added: "linked another proposal", link_removed: "removed a link to another proposal",
 };
 const revisionLabels = { opened: "opened revision", pushed: "pushed revision", auto_rebased: "auto-rebased the stack in revision", group_merged: "recorded a merge in revision" };
 const cutProblems = { not_in_stack: "no longer in the stack", head: "now at the head", not_choke_point: "no longer separates the stack", divergent: "has divergent commits", duplicate: "is a duplicate" };

@@ -7,10 +7,10 @@ use treat::assets::sqlx::SqlitePool;
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
     label, project, project_collaborator, proposal, proposal_change_review, proposal_diff_comment,
-    proposal_diff_thread, proposal_event, proposal_file_view, proposal_issue, proposal_merge_group,
-    proposal_review, proposal_review_commit, proposal_revision, release, server_invite,
-    server_signature, server_signing_key, signing_key, thread_comment, thread_comment_revision,
-    user, work_item, work_item_label,
+    proposal_diff_thread, proposal_event, proposal_file_view, proposal_issue, proposal_link,
+    proposal_merge_group, proposal_review, proposal_review_commit, proposal_revision, release,
+    server_invite, server_signature, server_signing_key, signing_key, thread_comment,
+    thread_comment_revision, user, work_item, work_item_label,
 };
 use crate::server::query::statement;
 use crate::server::typeid::ProjectId;
@@ -48,6 +48,7 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         .register(proposal_review::Entity)
         .register(proposal_review_commit::Entity)
         .register(proposal_issue::Entity)
+        .register(proposal_link::Entity)
         .register(proposal_diff_thread::Entity)
         .register(proposal_diff_comment::Entity)
         .register(proposal_file_view::Entity)

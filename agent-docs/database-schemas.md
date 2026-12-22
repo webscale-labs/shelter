@@ -1,6 +1,6 @@
 # Shelter SeaORM Database Schemas
 
-Shelter models its forge domain (users, their SSH signing keys, server invites, projects, collaborators, work items, issues, issue templates/forms, labels, comments, change proposals with their merge groups, reviews, diff threads, revisions, and events, and releases) using 30 SeaORM 2.0 (`#[sea_orm::model]`) entities under `src/server/entities/*.rs`.
+Shelter models its forge domain (users, their SSH signing keys, server invites, projects, collaborators, work items, issues, issue templates/forms, labels, comments, change proposals with their merge groups, reviews, diff threads, revisions, and events, and releases) using 31 SeaORM 2.0 (`#[sea_orm::model]`) entities under `src/server/entities/*.rs`.
 
 ## Architecture
 
@@ -19,7 +19,7 @@ Commit IDs and change IDs are not TypeIDs: they are stored as lower-case hex `St
 
 ### Native Enums (`src/server/enums.rs`)
 
-All 13 domain enums (`ProjectRole`, `WorkItemKind`, `IssueState`, `ProposalState`, `ProposalReviewState`, `ProposalSourceKind`, `ProposalGroupState`, `ProposalMergeStrategy`, `ProposalRevisionTrigger`, `ProposalEventKind`, `DiffSide`, `FormFieldType`, `ReleaseState`) derive both `#[treat::schema(rename_all = "snake_case")]` (exporting TypeScript union types in `$/enums`) and SeaORM `EnumIter` + `DeriveActiveEnum` (`rs_type = "String", db_type = "String(StringLen::None)", rename_all = "snake_case"`), plus strum's `EnumString` (`FromStr`) and `IntoStaticStr` behind an `as_str` method.
+All 14 domain enums (`ProjectRole`, `WorkItemKind`, `IssueState`, `ProposalState`, `ProposalReviewState`, `ProposalSourceKind`, `ProposalGroupState`, `ProposalMergeStrategy`, `ProposalRevisionTrigger`, `ProposalLinkKind`, `ProposalEventKind`, `DiffSide`, `FormFieldType`, `ReleaseState`) derive both `#[treat::schema(rename_all = "snake_case")]` (exporting TypeScript union types in `$/enums`) and SeaORM `EnumIter` + `DeriveActiveEnum` (`rs_type = "String", db_type = "String(StringLen::None)", rename_all = "snake_case"`), plus strum's `EnumString` (`FromStr`) and `IntoStaticStr` behind an `as_str` method.
 
 ### Nullable JSON (`Option<Json>`)
 
@@ -30,7 +30,7 @@ Optional structured JSON payloads use `Option<sea_orm::entity::prelude::Json>` d
 - `db::next_work_item_scoped_id` allocates the next sequential `#N` per `project_id` inside a transaction when inserting a `WorkItem`, backed by `UNIQUE (project_id, scoped_id)`.
 - `src/server/projects.rs` mirrors creates, pushes, edits, moves, deletes, and startup reconciliation from VCS storage (`Registry` / `Storage`) into the SeaORM `projects` table. `ProjectSummary` + `all_projects` (`#[treat::rpc]`) expose project metadata to the React frontend (`src/routes/page.tsx`, `src/components/project-list.tsx`). Edits and startup reconciliation update `name` only when `path` changed or `name` is empty, while preserving `owner_id`, custom `name`, and `trunk_merge_*`.
 
-## Entity Inventory (30 Tables)
+## Entity Inventory (31 Tables)
 
 | Table | Module (`src/server/entities/`) | Primary Key | Constraints / Indexes | Foreign Keys & `ON DELETE` | Relations (`#[sea_orm::model]`) |
 |---|---|---|---|---|---|
@@ -57,6 +57,7 @@ Optional structured JSON payloads use `Option<sea_orm::entity::prelude::Json>` d
 | `proposal_reviews` | `proposal_review.rs` | `id: ProposalReviewId` | `INDEX(proposal_id)`, `INDEX(user_id)`; `op_seq: i64`, `target_group_id: Option<ProposalMergeGroupId>` | `proposal_id -> proposals.id` (`Cascade`), `user_id -> users.id` (`Cascade`), `target_group_id -> proposal_merge_groups.id` (`SetNull`) | `belongs_to`: `proposal`, `user`, `target_group`; `has_many`: `commits`, `diff_comments` |
 | `proposal_review_commits` | `proposal_review_commit.rs` | **Composite**: `(review_id, change_id)` | Composite PK index; `commit_id: String` | `review_id -> proposal_reviews.id` (`Cascade`) | `belongs_to`: `review` |
 | `proposal_issues` | `proposal_issue.rs` | **Composite**: `(proposal_id, issue_id)` | Composite PK index | `proposal_id -> proposals.id` (`Cascade`), `issue_id -> issues.id` (`Cascade`) | `belongs_to`: `proposal`, `issue` |
+| `proposal_links` | `proposal_link.rs` | **Composite**: `(from_proposal_id, to_proposal_id)` | Composite PK index, `INDEX(to_proposal_id)`; `kind: ProposalLinkKind` (`depends_on`, `related`). See [linked-proposals.md](linked-proposals.md) | `from_proposal_id -> proposals.id` (`Cascade`), `to_proposal_id -> proposals.id` (`Cascade`), `created_by_id -> users.id` (`SetNull`) | `belongs_to`: `from_proposal` (`relation_enum = "FromProposal"`), `to_proposal` (`relation_enum = "ToProposal"`), `created_by` |
 | `proposal_diff_threads` | `proposal_diff_thread.rs` | `id: ProposalDiffThreadId` | `INDEX(proposal_id)`, `INDEX(proposal_id, change_id)` (created by `sync_schema`); `side: DiffSide`, `line: i32`, `original_commit_id`, `original_revision_version: i32` | `proposal_id -> proposals.id` (`Cascade`), `resolved_by_id -> users.id` (`SetNull`) | `belongs_to`: `proposal`, `resolved_by`; `has_many`: `comments` |
 | `proposal_diff_comments` | `proposal_diff_comment.rs` | `id: ProposalDiffCommentId` | `INDEX(thread_id)`; `is_pending: bool` (default `false`) | `thread_id -> proposal_diff_threads.id` (`Cascade`), `author_id -> users.id` (`Cascade`), `review_id -> proposal_reviews.id` (`SetNull`) | `belongs_to`: `thread`, `author`, `review` |
 | `proposal_file_views` | `proposal_file_view.rs` | **Composite**: `(proposal_id, user_id, file_path)` | Composite PK index; `commit_id: String`, `viewed_at` | `proposal_id -> proposals.id` (`Cascade`), `user_id -> users.id` (`Cascade`) | `belongs_to`: `proposal`, `user` |
@@ -70,7 +71,7 @@ Optional structured JSON payloads use `Option<sea_orm::entity::prelude::Json>` d
 All workarounds introduced for Treat Live's earlier table subset have been discarded in the move to SeaORM:
 
 1. **Unified `users` table**: Removed the `User` / `UserPrivate` vertical split; `email` lives directly on `users` with a database `UNIQUE` constraint.
-2. **Real composite primary keys**: `work_item_labels`, `issue_type_labels`, `issue_type_form_fields`, `issue_upvotes`, `issue_assignees`, `proposal_issues`, `proposal_review_commits`, `proposal_file_views`, and `proposal_change_reviews` use composite primary keys instead of surrogate `id` columns and manual validator uniqueness queries.
+2. **Real composite primary keys**: `work_item_labels`, `issue_type_labels`, `issue_type_form_fields`, `issue_upvotes`, `issue_assignees`, `proposal_issues`, `proposal_links`, `proposal_review_commits`, `proposal_file_views`, and `proposal_change_reviews` use composite primary keys instead of surrogate `id` columns and manual validator uniqueness queries.
 3. **Normalized relations**: Removed denormalized `project_id` scope columns and mirrored `scoped_id` columns on `Issue` and `Proposal`; queries traverse SQL foreign keys / SeaORM relations.
 4. **Native TypeID string columns**: TypeIDs (`user_...`, `project_...`, etc.) are stored directly via validated `DeriveValueType` newtypes instead of raw `Uuid` columns converted only at API boundaries.
 5. **Native enums & nullable JSON**: Database columns use `DeriveActiveEnum` and `Option<Json>` rather than raw `String` columns and `Value::Null` sentinels.

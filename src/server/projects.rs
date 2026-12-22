@@ -268,7 +268,7 @@ pub async fn insert(state: &AppState, row: project::Model) -> Result<(), DbErr> 
 /// A transaction that takes SQLite's write lock up front: these read a row, then write it, and a
 /// deferred transaction fails with `database is locked` instead of waiting when another writer
 /// commits between the read and the write.
-async fn write_txn(state: &AppState) -> Result<DatabaseTransaction, DbErr> {
+pub(crate) async fn write_txn(state: &AppState) -> Result<DatabaseTransaction, DbErr> {
     state
         .db
         .begin_with_options(TransactionOptions {

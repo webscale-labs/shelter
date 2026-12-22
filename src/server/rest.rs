@@ -24,6 +24,7 @@
 //! | `flake/{rev}` | [`FlakeView`](crate::server::reads::FlakeView) of the one commit `rev` names; `no_flake` (404) when it has neither `flake.nix` nor `flake.lock` |
 //! | `proposals?state=open\|draft\|merged\|closed&author=U&source_ref=R&offset=N&limit=N` | [`ProposalPage`](crate::server::proposals::dto::ProposalPage), most recently updated first (at most 100 per page); `author=@me` is the caller |
 //! | `proposals/{n}` | [`ProposalDetail`](crate::server::proposals::dto::ProposalDetail) of proposal `#n` (`proposal_not_found`, 404) |
+//! | `proposals/{n}/links` | [`ProposalLinks`](crate::server::proposals::links::ProposalLinks): the links of proposal `#n` to other proposals, and theirs to it |
 //! | `proposals/{n}/threads?revision=V` | [`DiffThreads`](crate::server::proposals::threads::DiffThreads): the diff threads positioned at revision `V` (default: the latest), with per-file counts |
 //! | `proposals/{n}/reviews` | [`ProposalReviewView`](crate::server::proposals::reviews::ProposalReviewView)s of proposal `#n`, oldest first |
 //! | `proposals/{n}/progress` | the caller's [`ProposalReviewProgress`](crate::server::proposals::reviews::ProposalReviewProgress): files viewed and changes reviewed that are still valid |
@@ -64,6 +65,14 @@
 //!
 //! The thread writes answer with the thread or comment instead of a `ProposalDetail` (see
 //! [`threads`](crate::server::proposals::threads)).
+//!
+//! Link writes ([`links`](crate::server::proposals::links)) answer with the proposal's
+//! [`ProposalLinks`](crate::server::proposals::links::ProposalLinks):
+//!
+//! | Write | Body | Effect |
+//! | --- | --- | --- |
+//! | `POST proposals/{n}/links` | [`AddProposalLink`](crate::server::proposals::links::AddProposalLink) (`{ "to": "owner/name#N", "kind": "depends_on" }`) | links proposal `#n` to another one (`201`) |
+//! | `DELETE proposals/{n}/links/{owner}/{name}/{m}` | — | removes its link to proposal `#m` of the project `owner/name` |
 //!
 //! Review writes ([`reviews`](crate::server::proposals::reviews)) answer with their own types:
 //!
@@ -123,6 +132,8 @@ use crate::server::error::ApiResult;
 use crate::server::nix_cache;
 use crate::server::projects;
 use crate::server::proposals::evolution;
+use crate::server::proposals::links;
+use crate::server::proposals::links::{AddProposalLink, Reference};
 use crate::server::proposals::merge;
 use crate::server::proposals::merge::MergeRequest;
 use crate::server::proposals::reviews;
@@ -215,6 +226,10 @@ async fn resource(
         ["proposals", n] => {
             let number = proposal_number(n)?;
             Ok(json(&service::detail(state, caller, &path, number).await?))
+        }
+        ["proposals", n, "links"] => {
+            let number = proposal_number(n)?;
+            Ok(json(&links::list(state, &path, number).await?))
         }
         ["proposals", n, "threads"] => {
             let revision = number(query, "revision")?.map(|version| version as i64);
@@ -456,6 +471,22 @@ async fn write(
             let number = proposal_number(n)?;
             Ok(json(
                 &service::remove_cut(state, caller, &path, number, change).await?,
+            ))
+        }
+        (&Method::POST, ["proposals", n, "links"]) => {
+            let input: AddProposalLink = from_json(&body)?;
+            let number = proposal_number(n)?;
+            let links = links::add(state, caller, &path, number, input).await?;
+            Ok((StatusCode::CREATED, Json(links)).into_response())
+        }
+        (&Method::DELETE, ["proposals", n, "links", owner, name, linked]) => {
+            let number = proposal_number(n)?;
+            let to = Reference {
+                path: reads::project_path(&format!("{owner}/{name}"))?,
+                number: proposal_number(linked)?,
+            };
+            Ok(json(
+                &links::remove(state, caller, &path, number, &to).await?,
             ))
         }
         (&Method::POST, ["proposals", n, "merge"]) => {

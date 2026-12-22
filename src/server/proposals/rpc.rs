@@ -8,6 +8,8 @@ use treat::schema::{FieldPath, issue as field_issue};
 use super::dto::{ProposalDetail, ProposalPage};
 use super::evolution;
 use super::evolution::{ProposalEvolution, ProposalInterdiff};
+use super::links;
+use super::links::{AddProposalLink, ProposalLinks, Reference};
 use super::merge;
 use super::merge::{MergeOptions, MergeResult};
 use super::reviews;
@@ -22,7 +24,7 @@ use super::web_index;
 use super::web_index::{ProposalIndexData, ProposalPreview};
 use crate::AppState;
 use crate::server::auth::SignedIn;
-use crate::server::enums::{ProposalReviewState, ProposalState};
+use crate::server::enums::{ProposalLinkKind, ProposalReviewState, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::reads;
 
@@ -279,6 +281,47 @@ pub async fn set_proposal_group_draft(
     service::set_group_draft(state, signed_in.user(), &path, number, &group_id, draft).await?;
     state.live.touch(path.as_str()).await;
     Ok(())
+}
+
+/// The links of proposal `#number`, in both directions.
+#[treat::rpc]
+pub async fn proposal_links(
+    state: &AppState,
+    _signed_in: Extract<SignedIn>,
+    path: String,
+    number: i32,
+) -> ApiResult<ProposalLinks> {
+    let path = reads::project_path(&path)?;
+    links::list(state, &path, number).await
+}
+
+/// Links proposal `#number` to `to`, which is `owner/name#N`, or `#N` in the same project.
+#[treat::rpc(browser)]
+pub async fn add_proposal_link(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i32,
+    to: String,
+    kind: ProposalLinkKind,
+) -> ApiResult<ProposalLinks> {
+    let path = reads::project_path(&path)?;
+    let input = AddProposalLink { to, kind };
+    links::add(state, signed_in.user(), &path, number, input).await
+}
+
+/// Removes the link from proposal `#number` to `to` (as [`add_proposal_link`] takes it).
+#[treat::rpc(browser)]
+pub async fn remove_proposal_link(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i32,
+    to: String,
+) -> ApiResult<ProposalLinks> {
+    let path = reads::project_path(&path)?;
+    let to = Reference::parse(&to, &path)?;
+    links::remove(state, signed_in.user(), &path, number, &to).await
 }
 
 /// The form that reviews proposal `#number`.

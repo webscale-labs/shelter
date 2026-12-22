@@ -1,6 +1,6 @@
-# Linked Proposals (Design)
+# Linked Proposals
 
-Status: Design, not implemented. Checking a set together is still an experiment. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). Linked proposals connect work that spans repositories, such as an API change and the clients that need it. They work between any two projects on one Shelter instance. A wiki edit that goes with a code change ([embedded-subprojects.md](embedded-subprojects.md)) is one use of them.
+Status: Links are implemented on the server, with REST calls and RPCs. The rest is design, and checking a set together is still an experiment. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). Linked proposals connect work that spans repositories, such as an API change and the clients that need it. They work between any two projects on one Shelter instance. A wiki edit that goes with a code change ([embedded-subprojects.md](embedded-subprojects.md)) is one use of them.
 
 ## Links
 
@@ -9,10 +9,12 @@ Status: Design, not implemented. Checking a set together is still an experiment.
 | `depends_on` | This proposal needs the other one to land first | Blocks this proposal until the other has merged |
 | `related` | For context only | None |
 
-- `proposal_links`: `from_proposal_id`, `to_proposal_id`, `kind`, `created_by_id`, `created_at`. `UNIQUE (from_proposal_id, to_proposal_id)`.
+- `proposal_links`: `from_proposal_id`, `to_proposal_id`, `kind`, `created_by_id`, `created_at`. The primary key is the pair, so there is at most one link from one proposal to another. To change its kind, remove it and add it again.
 - A `depends_on` link that would close a cycle is refused. Projects that need each other's change at the same time must split one of the proposals, for example by adding the new API before removing the old one.
 - The author of the `from` proposal and that project's maintainers can add and remove its links. The other project needs to do nothing, because a link never blocks the proposal it points to.
 - If a dependency closes without merging, the dependent proposal stays blocked and says why. Its author removes the link or points it at a replacement.
+- A merged or closed proposal keeps its links as they are. Others can still link to it.
+- Deleting a project removes the links of its proposals, in both directions.
 - Links are to whole proposals. A dependency counts as merged when its final merge group lands.
 
 References are written `owner/name#41`, or `#41` within one project and its subprojects.
@@ -21,6 +23,16 @@ References are written `owner/name#41`, or `#41` within one project and its subp
 shl pr --depends-on nea/api#41
 shl pr --related nea/docs#12
 ```
+
+The REST calls are relative to `/api/v1/projects/{owner}/{name}`. Each answers with the proposal's `outgoing` links and the `incoming` ones of other proposals, dependencies first. The RPCs `proposal_links`, `add_proposal_link`, and `remove_proposal_link` do the same.
+
+| Call | Effect |
+| --- | --- |
+| `GET proposals/{n}/links` | Lists the links |
+| `POST proposals/{n}/links` with `{ "to": "nea/api#41", "kind": "depends_on" }` | Adds a link |
+| `DELETE proposals/{n}/links/{owner}/{name}/{m}` | Removes the link to `owner/name#m` |
+
+Adding fails with `bad_reference`, `self_link`, `link_exists`, or `link_cycle`, and removing with `link_not_found`.
 
 ## Proposal page
 

@@ -5,10 +5,13 @@ use sea_orm::Iterable as _;
 use serde_json::json;
 use shelter_proto::rest;
 
-use crate::server::enums::{ProposalGroupState, ProposalSourceKind, ProposalState};
+use crate::server::enums::{
+    ProposalGroupState, ProposalLinkKind, ProposalSourceKind, ProposalState,
+};
 use crate::server::proposals::dto::{
     GateError, ProposalCommit, ProposalDetail, ProposalGroup, ProposalPage, ProposalSummary,
 };
+use crate::server::proposals::links::{self, ProposalLink, ProposalLinks};
 use crate::server::proposals::service::{self, ProposalSource};
 
 /// `value` as JSON read back as `T`.
@@ -27,6 +30,9 @@ fn enums_match() {
     }
     for state in ProposalGroupState::iter() {
         assert_eq!(reread::<rest::ProposalGroupState>(&state).as_str(), state.as_str());
+    }
+    for kind in ProposalLinkKind::iter() {
+        assert_eq!(reread::<rest::ProposalLinkKind>(&kind).as_str(), kind.as_str());
     }
     for error in [
         GateError::TargetMissing,
@@ -119,6 +125,26 @@ fn responses_read_as_the_client_types() {
     assert_eq!(&*detail.commits[0].description, "First line");
     assert_eq!(detail.groups[0].state, rest::ProposalGroupState::Open);
     assert_eq!(&*detail.groups[0].approved_by[0], "bob");
+
+    let link = |kind, path: &str, state| ProposalLink {
+        kind,
+        path: path.into(),
+        number: 41,
+        title: "Linked".into(),
+        state,
+    };
+    let links: rest::ProposalLinks = reread(&ProposalLinks {
+        outgoing: vec![link(ProposalLinkKind::DependsOn, "nea/api", ProposalState::Closed)],
+        incoming: vec![link(ProposalLinkKind::Related, "nea/web", ProposalState::Draft)],
+    });
+    let [to] = links.outgoing.as_slice() else {
+        panic!("{links:?}");
+    };
+    assert_eq!(to.kind, rest::ProposalLinkKind::DependsOn);
+    assert_eq!((&*to.path, to.number, &*to.title), ("nea/api", 41, "Linked"));
+    assert_eq!(to.state, rest::ProposalState::Closed);
+    assert_eq!(&*links.incoming[0].path, "nea/web");
+    assert_eq!(links.incoming[0].kind, rest::ProposalLinkKind::Related);
 }
 
 #[test]
@@ -151,4 +177,11 @@ fn requests_read_as_the_server_types() {
     });
     assert_eq!(patch.state, Some(ProposalState::Draft));
     assert_eq!(patch.title, None);
+
+    let link: links::AddProposalLink = reread(&rest::AddProposalLink {
+        to: "nea/api#41".into(),
+        kind: rest::ProposalLinkKind::DependsOn,
+    });
+    assert_eq!(link.to, "nea/api#41");
+    assert_eq!(link.kind, ProposalLinkKind::DependsOn);
 }

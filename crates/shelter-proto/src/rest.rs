@@ -178,6 +178,16 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// What a link from one proposal to another means.
+    ProposalLinkKind ("proposal link kind") {
+        /// The proposal needs the other one to merge first.
+        DependsOn => "depends_on",
+        /// For context only.
+        Related => "related",
+    }
+}
+
 /// The body of `POST …/projects/{owner}/{name}/proposals`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateProposal {
@@ -295,6 +305,34 @@ pub struct ProposalGroup {
     /// Usernames whose latest reviews approve exactly the group's commits.
     pub approved_by: Vec<Text>,
     pub merged_head_commit_id: Option<String>,
+}
+
+/// The body of `POST …/proposals/{n}/links`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AddProposalLink {
+    /// The proposal to link to: `owner/name#N`, or `#N` in the same project.
+    pub to: String,
+    pub kind: ProposalLinkKind,
+}
+
+/// The links of a proposal (`…/proposals/{n}/links`), each list with `depends_on` links first.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProposalLinks {
+    /// The proposal's own links: what it depends on or relates to.
+    pub outgoing: Vec<ProposalLink>,
+    /// The links of other proposals to it: what depends on it or relates to it.
+    pub incoming: Vec<ProposalLink>,
+}
+
+/// A link of a proposal, described by the proposal at its other end.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProposalLink {
+    pub kind: ProposalLinkKind,
+    /// The path of the other proposal's project.
+    pub path: Text,
+    pub number: u64,
+    pub title: Text,
+    pub state: ProposalState,
 }
 
 /// A signing key of the caller (`…/user/signing-keys`).

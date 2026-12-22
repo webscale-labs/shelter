@@ -15,6 +15,7 @@ mod nix_cache;
 mod objects;
 mod projects;
 mod proposals;
+mod proposals_links;
 mod proposals_merge;
 mod proposals_reviews;
 mod proposals_stack;

@@ -180,6 +180,24 @@ pub enum ProposalRevisionTrigger {
     GroupMerged,
 }
 
+/// What a [`crate::server::entities::proposal_link::Model`] says about its two proposals.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum, EnumString, IntoStaticStr,
+)]
+#[sea_orm(
+    rs_type = "String",
+    db_type = "String(StringLen::None)",
+    rename_all = "snake_case"
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum ProposalLinkKind {
+    /// The `from` proposal needs the `to` proposal to merge first.
+    DependsOn,
+    /// For context only.
+    Related,
+}
+
 /// Kind of a [`crate::server::entities::proposal_event::Model`] in a proposal's activity timeline.
 #[treat::schema(rename_all = "snake_case")]
 #[derive(
@@ -199,6 +217,8 @@ pub enum ProposalEventKind {
     GroupUpdated,
     GroupMerged,
     StateChanged,
+    LinkAdded,
+    LinkRemoved,
 }
 
 /// Side of a diff a [`crate::server::entities::proposal_diff_thread::Model`] is anchored to.
@@ -271,6 +291,7 @@ as_str!(
     ProposalGroupState,
     ProposalMergeStrategy,
     ProposalRevisionTrigger,
+    ProposalLinkKind,
     ProposalEventKind,
     DiffSide,
     FormFieldType,
