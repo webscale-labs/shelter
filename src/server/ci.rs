@@ -24,7 +24,9 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::project::Project;
 use crate::server::projects::read_project_header;
+use crate::server::proposals::rows;
 use crate::server::query::statement;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::storage::ProjectPath;
@@ -657,7 +659,11 @@ pub(super) async fn run(
     updates: RunUpdates,
 ) -> CheckStatus {
     let start = Instant::now();
-    let (status, log, report) = match run_isolated(state, runner, &path, &commit, &updates).await {
+    let (status, log, report) = match run_isolated(
+        state, runner, &path, &proposal, &commit, &updates,
+    )
+    .await
+    {
         Ok(outcome) => outcome,
         Err(error) => {
             tracing::warn!(%path, %proposal, %commit, error = format_args!("{error:#}"), "sandbox CI could not run");
@@ -710,17 +716,18 @@ async fn run_isolated(
     state: &AppState,
     runner: &Runner,
     path: &ProjectPath,
+    proposal: &str,
     commit: &str,
     updates: &RunUpdates,
 ) -> anyhow::Result<(CheckStatus, String, Option<CheckReport>)> {
-    let checkout = export_source(state, path, commit).await?;
+    let checkout = export_proposal(state, path, proposal, commit).await?;
     updates.send_replace(Arc::new(CheckRun::running(
         "Preparing locked dependencies…".into(),
     )));
     let guest = guest::start(
         runner,
         &checkout.source(),
-        &checkout.project,
+        &checkout.cache(),
         CacheAccess::Read,
     )
     .await?;
@@ -729,44 +736,81 @@ async fn run_isolated(
     Ok(result)
 }
 
+/// Exports `commit` of the proposal's project. The path was read before the job got its slot, so
+/// it may lead to another project by now.
+async fn export_proposal(
+    state: &AppState,
+    path: &ProjectPath,
+    proposal: &str,
+    commit: &str,
+) -> anyhow::Result<Checkout> {
+    let project: String = state
+        .db
+        .query_one_raw(statement(
+            "SELECT w.project_id FROM proposals p JOIN work_items w ON w.id = p.work_item_id
+             WHERE p.id = ?",
+            [proposal.into()],
+        ))
+        .await?
+        .context("The proposal no longer exists")?
+        .try_get_by_index(0)?;
+    export_source(state, path, &project, commit).await
+}
+
 /// The files of a commit in a temporary directory.
 pub(super) struct Checkout {
     dir: Arc<tempfile::TempDir>,
-    /// The ID of the project the commit was read from.
-    pub(super) project: String,
+    /// The project the commit was read from. Everything a job reads or writes for its project goes
+    /// through this: another project may take the path while the job runs.
+    pub(super) project: Arc<Project>,
 }
 
 impl Checkout {
     pub(super) fn source(&self) -> PathBuf {
         self.dir.path().join("source")
     }
+
+    /// The project's name in the build cache.
+    pub(super) fn cache(&self) -> String {
+        cache_project(self.project.id)
+    }
 }
 
+/// Exports `commit` of the project with the ID `project`, which must still be at `path`.
 pub(super) async fn export_source(
     state: &AppState,
     path: &ProjectPath,
+    project: &str,
     commit: &str,
 ) -> anyhow::Result<Checkout> {
     let temp = Arc::new(tempfile::Builder::new().prefix("shelter-ci-").tempdir()?);
     std::fs::create_dir(temp.path().join("source"))?;
     let id = CommitId::try_from_hex(commit).context("Invalid check commit")?;
-    let project = tokio::time::timeout(EXPORT_TIMEOUT, export(state, path, id, temp.clone()))
-        .await
-        .context("Exporting the selected commit timed out")??;
+    let project = tokio::time::timeout(
+        EXPORT_TIMEOUT,
+        export(state, path, project, id, temp.clone()),
+    )
+    .await
+    .context("Exporting the selected commit timed out")??;
     Ok(Checkout { dir: temp, project })
 }
 
 async fn export(
     state: &AppState,
     path: &ProjectPath,
+    project: &str,
     id: CommitId,
     temp: Arc<tempfile::TempDir>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Arc<Project>> {
     let snapshot = state
         .registry
         .snapshot(path)
         .await
         .context("Could not open the project")?;
+    ensure!(
+        rows::project_id(snapshot.project()).as_str() == project,
+        "Another project took the path {path}"
+    );
     snapshot
         .with_repo(move |repo| {
             futures::executor::block_on(async {
@@ -831,7 +875,7 @@ async fn export(
         })
         .await
         .context("The commit export did not complete")??;
-    Ok(cache_project(snapshot.project().id))
+    Ok(snapshot.project().clone())
 }
 
 #[cfg(test)]
@@ -861,6 +905,42 @@ mod tests {
         )).one(&db).await.unwrap().unwrap().into();
         assert_eq!(previous.status, CheckStatus::Error);
         assert!(previous.log.contains("server stopped"));
+    }
+
+    #[tokio::test]
+    async fn a_proposal_check_never_reads_another_project_at_its_path() {
+        use crate::tests::fixture::ProjectFixture;
+        use crate::tests::objects::Objects;
+        use crate::tests::{create_project, update};
+
+        let f = ProjectFixture::new("alice/props").await;
+        let mut objects = Objects::new();
+        let base = objects.commit_files(1, &[], "base", &[("a.txt", "a\n")]);
+        let tip = objects.commit_files(2, &[&base], "tip", &[("a.txt", "b\n")]);
+        let bookmarks = vec![
+            update("main", None, Some(&base)),
+            update("feature", None, Some(&tip)),
+        ];
+        f.push(objects, bookmarks).await;
+        let tip = hex::encode(tip);
+        let source = serde_json::json!({ "title": "t", "body": "", "cuts": [],
+            "source": { "bookmark": "feature" } });
+        let (status, detail) = f
+            .rest(&f.alice, "POST", "proposals", &[], Some(source))
+            .await;
+        assert_eq!(status, 201, "{detail}");
+        let proposal = f.row(1).await.unwrap().proposal.id;
+        let path = f.project_path();
+        let export = async || export_proposal(&f.state, &path, proposal.as_str(), &tip).await;
+        let checkout = export().await.unwrap();
+        let read = std::fs::read_to_string(checkout.source().join("a.txt")).unwrap();
+        assert_eq!(read, "b\n");
+
+        // Another project takes the path.
+        f.relocate("alice/old").await;
+        create_project(&f.app, f.path).await;
+        let error = export().await.err().unwrap().to_string();
+        assert_eq!(error, "Another project took the path alice/props");
     }
 
     #[test]

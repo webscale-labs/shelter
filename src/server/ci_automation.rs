@@ -20,6 +20,7 @@ use crate::server::auth::SignedIn;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_cache::{self, Bundle};
 use crate::server::nix_store;
+use crate::server::project::Project;
 use crate::server::query::statement;
 use crate::server::reads::project_path;
 use crate::server::repo::files::{EntryKind, PathRead};
@@ -519,7 +520,8 @@ async fn run_flake(
 ) -> anyhow::Result<Outcome> {
     let trunk = job.kind == JobKind::Trunk;
     let (before, mut log) = match job.before_commit.as_deref() {
-        Some(commit) => match previous_manifest(state, runner, path, job, commit).await {
+        Some(commit) => match previous_manifest(state, runner, path, &job.project_id, commit).await
+        {
             Ok(manifest) => (Some(manifest), String::new()),
             Err(error) => (
                 None,
@@ -536,12 +538,7 @@ async fn run_flake(
     } else {
         before.as_ref()
     };
-    let checkout = ci::export_source(state, path, &job.commit_id).await?;
-    // A trunk job writes to the build cache of the checkout's project.
-    ensure!(
-        checkout.project == job.project_id,
-        "Another project took the path {path}"
-    );
+    let checkout = ci::export_source(state, path, &job.project_id, &job.commit_id).await?;
     let source = checkout.source();
     if !has_flake(&source)? {
         return Ok(Outcome {
@@ -558,7 +555,7 @@ async fn run_flake(
     } else {
         CacheAccess::Read
     };
-    let vm = guest::start(runner, &source, &checkout.project, access).await?;
+    let vm = guest::start(runner, &source, &checkout.cache(), access).await?;
     let result = async {
         let manifest = match evaluate(&vm).await {
             Ok((manifest, diagnostic)) => {
@@ -590,10 +587,10 @@ async fn run_flake(
             // of this commit can pin them as package downloads.
             if status == CheckStatus::Passed && !packages.is_empty() {
                 let (cache_log, published) =
-                    publish_cache(state, runner, &vm, path, &packages).await;
+                    publish_cache(state, runner, &vm, &checkout.project, &packages).await;
                 log.push_str(&cache_log);
                 if let Err(error) =
-                    record_published(state, path, &job.commit_id, &manifest, &published).await
+                    record_published(&checkout.project, &job.commit_id, &manifest, &published).await
                 {
                     let _ = write!(
                         log,
@@ -636,7 +633,7 @@ async fn publish_cache(
     state: &AppState,
     runner: &Runner,
     guest: &PreparedGuest,
-    path: &ProjectPath,
+    project: &Project,
     packages: &[&str],
 ) -> (String, Vec<Published>) {
     let mut log = String::new();
@@ -654,13 +651,16 @@ async fn publish_cache(
             return (log, Vec::new());
         }
     };
-    let project = match state.registry.get(path).await {
-        Ok(project) => project,
-        Err(error) => {
-            let _ = writeln!(log, "\nNix binary cache: {error}");
-            return (log, Vec::new());
-        }
-    };
+    publish_bundle(&state.nix_cache, project, bundle).await
+}
+
+/// Publishes the entries of a validated export, as [`publish_cache`] says.
+async fn publish_bundle(
+    cache: &nix_cache::Cache,
+    project: &Project,
+    bundle: Arc<Bundle>,
+) -> (String, Vec<Published>) {
+    let mut log = String::new();
     let mut published = Vec::with_capacity(bundle.len());
     for index in 0..bundle.len() {
         let source = bundle.clone();
@@ -683,7 +683,7 @@ async fn publish_cache(
             );
             continue;
         };
-        match nix_cache::publish(&project.storage, &state.nix_cache, project.id, &entry).await {
+        match nix_cache::publish(&project.storage, cache, project.id, &entry).await {
             Ok(()) => published.push(Published {
                 store_path: export.store_path.clone(),
                 nar_hash: export.nar_hash.clone(),
@@ -721,13 +721,11 @@ async fn blocking<T: Send + 'static>(
 /// manifest output's derivation, so runtime-closure entries (which share no such deriver) are
 /// skipped.
 async fn record_published(
-    state: &AppState,
-    path: &ProjectPath,
+    project: &Project,
     commit: &str,
     manifest: &Manifest,
     published: &[Published],
 ) -> anyhow::Result<()> {
-    let project = state.registry.get(path).await?;
     let builds: Vec<BuildArtifact> = manifest
         .outputs
         .iter()
@@ -792,19 +790,19 @@ async fn saved_manifest(
     .transpose()
 }
 
-/// The manifest of `commit`, the revision before the one `job` builds: the saved one if there is
-/// one, else a new evaluation.
+/// The manifest of `commit` of `project`, the revision before the one a job builds: the saved one if
+/// there is one, else a new evaluation.
 async fn previous_manifest(
     state: &AppState,
     runner: &Runner,
     path: &ProjectPath,
-    job: &Job,
+    project: &str,
     commit: &str,
 ) -> anyhow::Result<Manifest> {
     let image = runner.machine.image_id();
-    match saved_manifest(&state.db, &job.project_id, commit, image).await? {
+    match saved_manifest(&state.db, project, commit, image).await? {
         Some(saved) => serde_json::from_str(&saved).context("Could not read the saved evaluation"),
-        None => evaluate_baseline(state, runner, path, commit).await,
+        None => evaluate_baseline(state, runner, path, project, commit).await,
     }
 }
 
@@ -812,15 +810,16 @@ async fn evaluate_baseline(
     state: &AppState,
     runner: &Runner,
     path: &ProjectPath,
+    project: &str,
     commit: &str,
 ) -> anyhow::Result<Manifest> {
-    let checkout = ci::export_source(state, path, commit).await?;
+    let checkout = ci::export_source(state, path, project, commit).await?;
     let source = checkout.source();
     if !has_flake(&source)? {
         return Ok(Manifest::default());
     }
     // Use the same mount path as the new revision: the path participates in Nix identities.
-    let vm = guest::start(runner, &source, &checkout.project, CacheAccess::Read).await?;
+    let vm = guest::start(runner, &source, &checkout.cache(), CacheAccess::Read).await?;
     let result = evaluate(&vm)
         .await
         .map(|(manifest, _)| manifest)
@@ -962,6 +961,9 @@ fn packages_to_build<'a>(manifest: &'a Manifest, changes: Option<&[FlakeChange]>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::fixture::ProjectFixture;
+    use crate::tests::objects::Objects;
+    use crate::tests::{create_project, update};
 
     fn manifest(packages: &[(&str, &str, &str)]) -> Manifest {
         Manifest {
@@ -1130,6 +1132,85 @@ mod tests {
             saved_manifest(&db, "one", "commit", "image").await.unwrap(),
             None
         );
+    }
+
+    /// An export of one NAR, built by `deriver`.
+    fn bundle(store_path: &str, deriver: &str) -> Arc<Bundle> {
+        use std::io::Write as _;
+        let nar = b"nar";
+        let hash = nix_cache::nar_hash(nar);
+        let manifest = serde_json::json!({ "entries": [{ "nar_hash": hash, "nar_size": nar.len(),
+            "store_path": store_path, "references": [], "deriver": deriver }] })
+        .to_string();
+        let mut tar = tar::Builder::new(tempfile::tempfile().unwrap());
+        for (name, body) in [
+            ("manifest.json".to_owned(), manifest.as_bytes()),
+            (format!("nar/{hash}.nar"), nar),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, name, body).unwrap();
+        }
+        let mut file = tar.into_inner().unwrap();
+        file.flush().unwrap();
+        Arc::new(Bundle::open(file).unwrap())
+    }
+
+    #[tokio::test]
+    async fn builds_are_published_to_the_project_they_were_made_from() {
+        const HASH: &str = "00000000000000000000000000000000";
+        let store_path = format!("/nix/store/{HASH}-tool");
+        let derivation = format!("/nix/store/{HASH}-tool.drv");
+        let manifest = manifest(&[(BUILD_SYSTEM, "tool", &derivation)]);
+        for deleted in [false, true] {
+            let f = ProjectFixture::new("alice/props").await;
+            let mut objects = Objects::new();
+            let commit = objects.commit_files(1, &[], "1", &[("flake.nix", "{ }")]);
+            f.push(objects, vec![update("main", None, Some(&commit))])
+                .await;
+            let commit = hex::encode(commit);
+            let path = f.project_path();
+            let id = crate::server::proposals::rows::project_id(&*f.project().await);
+            let checkout = ci::export_source(&f.state, &path, id.as_str(), &commit)
+                .await
+                .unwrap();
+
+            // While the job runs, its project leaves the path and another one takes it.
+            if deleted {
+                f.delete().await;
+            } else {
+                f.relocate("alice/old").await;
+            }
+            create_project(&f.app, f.path).await;
+            let other = f.project().await;
+            assert_ne!(checkout.project.id, other.id);
+
+            let (log, published) = publish_bundle(
+                &f.state.nix_cache,
+                &checkout.project,
+                bundle(&store_path, &derivation),
+            )
+            .await;
+            record_published(&checkout.project, &commit, &manifest, &published)
+                .await
+                .unwrap();
+            let held = async |project: &Project| {
+                let narinfo = project.storage.read_narinfo(project.id, HASH).await;
+                let builds = project.storage.read_builds(project.id, &commit).await;
+                (narinfo.unwrap().is_some(), builds.unwrap().len())
+            };
+            assert_eq!(held(&other).await, (false, 0), "{log}");
+            let expected = if deleted { (false, 0) } else { (true, 1) };
+            assert_eq!(held(&checkout.project).await, expected, "{log}");
+            assert_eq!(log.contains("could not publish"), deleted, "{log}");
+
+            let error = ci::export_source(&f.state, &path, id.as_str(), &commit).await;
+            assert_eq!(
+                error.err().unwrap().to_string(),
+                "Another project took the path alice/props"
+            );
+        }
     }
 
     #[test]

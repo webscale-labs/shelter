@@ -78,6 +78,17 @@ impl ProjectFixture {
         self.state.registry.get(&self.project_path()).await.unwrap()
     }
 
+    /// Moves the project to `path`, so the fixture's path is free.
+    pub async fn relocate(&self, path: &str) {
+        let request = pb::UpdateProjectRequest {
+            path: Some(path.into()),
+            ..Default::default()
+        };
+        projects::update(&self.state, &self.project_path(), Ok(None), request)
+            .await
+            .unwrap();
+    }
+
     /// Makes `bookmark` the default bookmark.
     pub async fn set_trunk(&self, bookmark: &str) {
         let request = pb::UpdateProjectRequest {
@@ -85,6 +96,13 @@ impl ProjectFixture {
             ..Default::default()
         };
         projects::update(&self.state, &self.project_path(), Ok(None), request)
+            .await
+            .unwrap();
+    }
+
+    /// Deletes the project, so the fixture's path is free.
+    pub async fn delete(&self) {
+        projects::delete(&self.state, &self.project_path(), Ok(None))
             .await
             .unwrap();
     }
