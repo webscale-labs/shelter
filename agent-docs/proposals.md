@@ -291,7 +291,16 @@ kept for all projects, and each VM checks its signatures or content addresses ag
 server shrinks both to their size limits and deletes the build caches of deleted projects and of
 other guest images.
 
-Jobs have bounded fetch, build and log sizes. A check may write a `report.json` into its output path; the guest aggregates those into bounded structured results the Checks tab shows, and never lets a report change the exit-code status.
+Builds and checks also run in the Nix sandbox inside the VM. A build sees only the inputs it
+declares, so one that reads other files fails here even if it passes on a computer without the
+Nix sandbox.
+
+Jobs have bounded fetch, build and log sizes. A check may write a `report.json` into its output
+path: a list of results, or `{"results": [...]}`, each with a `name`, a `status` (`passed`,
+`failed`, `skipped` or `error`) and optionally `duration_ms` and `message`. The guest combines them
+within limits, `ci_guest.rs` checks those again, and `proposalCheck` returns them as the run's
+`report`. The Checks tab does not show them yet, only the status and the log. A report never changes
+the status, and one that is dropped leaves a line in the log.
 
 #### 6. Review Popover, Merge Dialog & Conflict View
 - **Review popover (`306:10934`, `412:3389`):** Shows revision & reviewed-change count, optional **Scope** radio box when >1 group exists (`Group N` vs `All unmerged`), verdict radios (`Comment`, `Approve`, `Request changes`), optional summary textarea, pending inline comment count, and `Submit review`.
