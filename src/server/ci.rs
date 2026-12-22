@@ -30,7 +30,7 @@ use crate::server::proposals::rows;
 use crate::server::query::statement;
 use crate::server::repo::archive::commit_mtime;
 use crate::server::repo::backend::ShelterBackend;
-use crate::server::storage::ProjectPath;
+use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::subprojects::is_wiki;
 use crate::server::typeid::{ProjectId, ProposalId, UserId};
 
@@ -562,15 +562,7 @@ pub async fn run_proposal_check(
     let updates = live_updates(&runner, detail.proposal.id.clone(), &form.commit);
     tokio::spawn(async move {
         let _permit = permit;
-        run(
-            &state,
-            &runner,
-            path,
-            detail.proposal.id,
-            form.commit,
-            updates,
-        )
-        .await;
+        run(&state, &runner, detail.proposal.id, form.commit, updates).await;
         collect_caches(&state, &runner).await;
     });
     Ok(())
@@ -637,20 +629,17 @@ pub(super) async fn claim(
 pub(super) async fn run(
     state: &AppState,
     runner: &Runner,
-    path: ProjectPath,
     proposal: String,
     commit: String,
     updates: RunUpdates,
 ) -> CheckStatus {
     let start = Instant::now();
-    let (status, log, report) = match run_isolated(
-        state, runner, &path, &proposal, &commit, &updates,
-    )
-    .await
+    let (status, log, report) = match run_isolated(state, runner, &proposal, &commit, &updates)
+        .await
     {
         Ok(outcome) => outcome,
         Err(error) => {
-            tracing::warn!(%path, %proposal, %commit, error = format_args!("{error:#}"), "sandbox CI could not run");
+            tracing::warn!(%proposal, %commit, error = format_args!("{error:#}"), "sandbox CI could not run");
             (CheckStatus::Error, format!("{error:#}"), None)
         }
     };
@@ -689,12 +678,11 @@ pub(super) async fn run(
 async fn run_isolated(
     state: &AppState,
     runner: &Runner,
-    path: &ProjectPath,
     proposal: &str,
     commit: &str,
     updates: &RunUpdates,
 ) -> anyhow::Result<(CheckStatus, String, Option<CheckReport>)> {
-    let checkout = export_proposal(state, path, proposal, commit).await?;
+    let checkout = export_proposal(state, proposal, commit).await?;
     updates.send_replace(Arc::new(CheckRun::running(
         "Preparing locked dependencies…".into(),
     )));
@@ -710,15 +698,13 @@ async fn run_isolated(
     Ok(result)
 }
 
-/// Exports `commit` of the proposal's project. The path was read before the job got its slot, so
-/// it may lead to another project by now.
+/// Exports `commit` of the proposal's project.
 async fn export_proposal(
     state: &AppState,
-    path: &ProjectPath,
     proposal: &str,
     commit: &str,
 ) -> anyhow::Result<Checkout> {
-    let project: String = state
+    let project: ProjectId = state
         .db
         .query_one_raw(statement(
             "SELECT w.project_id FROM proposals p JOIN work_items w ON w.id = p.work_item_id
@@ -728,7 +714,7 @@ async fn export_proposal(
         .await?
         .context("The proposal no longer exists")?
         .try_get_by_index(0)?;
-    export_source(state, path, &project, commit).await
+    export_source(state, &project, commit).await
 }
 
 /// The files of a commit in a temporary directory.
@@ -750,41 +736,32 @@ impl Checkout {
     }
 }
 
-/// Exports `commit` of the project with the ID `project`, which must still be at `path`.
+/// Exports `commit` of `project`, which may have moved since the job was queued.
 pub(super) async fn export_source(
     state: &AppState,
-    path: &ProjectPath,
-    project: &str,
+    project: &ProjectId,
     commit: &str,
 ) -> anyhow::Result<Checkout> {
     let temp = Arc::new(tempfile::Builder::new().prefix("shelter-ci-").tempdir()?);
     std::fs::create_dir(temp.path().join("source"))?;
     let id = CommitId::try_from_hex(commit).context("Invalid check commit")?;
-    let project = tokio::time::timeout(
-        EXPORT_TIMEOUT,
-        export(state, path, project, id, temp.clone()),
-    )
-    .await
-    .context("Exporting the selected commit timed out")??;
+    let project = tokio::time::timeout(EXPORT_TIMEOUT, export(state, project, id, temp.clone()))
+        .await
+        .context("Exporting the selected commit timed out")??;
     Ok(Checkout { dir: temp, project })
 }
 
 async fn export(
     state: &AppState,
-    path: &ProjectPath,
-    project: &str,
+    project: &ProjectId,
     id: CommitId,
     temp: Arc<tempfile::TempDir>,
 ) -> anyhow::Result<Arc<Project>> {
     let snapshot = state
         .registry
-        .snapshot(path)
+        .snapshot_by_id(StorageProjectId::new(*project.uuid().as_bytes()))
         .await
         .context("Could not open the project")?;
-    ensure!(
-        rows::project_id(snapshot.project()).as_str() == project,
-        "Another project took the path {path}"
-    );
     snapshot
         .with_repo(move |repo| {
             futures::executor::block_on(async {
@@ -896,7 +873,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_proposal_check_never_reads_another_project_at_its_path() {
+    async fn a_proposal_check_follows_its_project_to_another_path() {
         use crate::tests::fixture::ProjectFixture;
         use crate::tests::objects::Objects;
         use crate::tests::{create_project, update};
@@ -918,17 +895,18 @@ mod tests {
             .await;
         assert_eq!(status, 201, "{detail}");
         let proposal = f.row(1).await.unwrap().proposal.id;
-        let path = f.project_path();
-        let export = async || export_proposal(&f.state, &path, proposal.as_str(), &tip).await;
-        let checkout = export().await.unwrap();
-        let read = std::fs::read_to_string(checkout.source().join("a.txt")).unwrap();
-        assert_eq!(read, "b\n");
-
-        // Another project takes the path.
-        f.relocate("alice/old").await;
-        create_project(&f.app, f.path).await;
-        let error = export().await.err().unwrap().to_string();
-        assert_eq!(error, "Another project took the path alice/props");
+        let id = f.project().await.id;
+        let export = async || export_proposal(&f.state, proposal.as_str(), &tip).await;
+        for moved in [false, true] {
+            if moved {
+                f.relocate("alice/old").await;
+                create_project(&f.app, f.path).await;
+            }
+            let checkout = export().await.unwrap();
+            assert_eq!(checkout.project.id, id, "{moved}");
+            let read = std::fs::read_to_string(checkout.source().join("a.txt")).unwrap();
+            assert_eq!(read, "b\n", "{moved}");
+        }
     }
 
     #[cfg(unix)]
@@ -952,9 +930,7 @@ mod tests {
             .await;
         let id = rows::project_id(&*f.project().await);
         let commit = hex::encode(commit);
-        let checkout = export_source(&f.state, &f.project_path(), id.as_str(), &commit)
-            .await
-            .unwrap();
+        let checkout = export_source(&f.state, &id, &commit).await.unwrap();
         for path in ["", "file", "dir", "dir/run", "dir/link"] {
             let meta = checkout.source().join(path).symlink_metadata().unwrap();
             assert_eq!(meta.mtime(), TIME, "{path:?}");

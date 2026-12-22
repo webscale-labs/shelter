@@ -59,7 +59,7 @@ use crate::server::repo::jj_repo::error_chain;
 use crate::server::repo::jj_repo::jj_err;
 use crate::server::repo::job;
 use crate::server::repo::job::{Cancelled, JobError};
-use crate::server::storage::ProjectPath;
+use crate::server::storage::{ProjectId, ProjectPath};
 
 /// Revset aliases, extensions and the ID prefix index of one jj repository.
 pub struct RevsetContext {
@@ -301,6 +301,23 @@ impl Registry {
         project.refresh().await?;
         let op = project.current_op();
         Snapshot::at(project, &op).await
+    }
+
+    /// A snapshot of the project `id`, at its current operation, wherever it is, also while it
+    /// moves. `project_not_found` once it is deleted.
+    pub async fn snapshot_by_id(&self, id: ProjectId) -> ApiResult<Snapshot> {
+        loop {
+            let path = self.storage().path(id).await?;
+            match self.snapshot(&path).await {
+                Ok(snapshot) if snapshot.project.id == id => return Ok(snapshot),
+                result => {
+                    // Not there any more, or already moved on: the new path is in storage.
+                    if self.storage().path(id).await? == path {
+                        return result;
+                    }
+                }
+            }
+        }
     }
 
     /// A snapshot of the project at `path` at the operation `seq`; one whose commits were

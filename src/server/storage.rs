@@ -884,6 +884,18 @@ impl Storage {
         self.publish_op_under(project, op, None).await
     }
 
+    /// The path of `project` now.
+    pub async fn path(&self, project: ProjectId) -> ApiResult<ProjectPath> {
+        let path: Option<String> =
+            sqlx::query_scalar("SELECT path FROM shelter_projects WHERE project_id = ?")
+                .bind(project.as_bytes())
+                .fetch_optional(&self.pool)
+                .await?;
+        let path = path.ok_or_else(|| gone(project))?;
+        ProjectPath::parse(&path)
+            .ok_or_else(|| ApiError::internal(format!("bad stored project path {path:?}")))
+    }
+
     /// The default bookmark of `project`.
     pub async fn default_bookmark(&self, project: ProjectId) -> ApiResult<String> {
         let config: Option<Vec<u8>> =

@@ -381,9 +381,8 @@ enum JobKind {
 #[derive(FromQueryResult)]
 struct Job {
     id: i64,
-    project_id: String,
+    project_id: ProjectId,
     kind: JobKind,
-    path: String,
     commit_id: String,
     before_commit: Option<String>,
     proposal_id: Option<String>,
@@ -412,8 +411,8 @@ pub(crate) fn spawn(state: &AppState) {
 
 async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr> {
     let Some(job) = Job::find_by_statement(statement(
-        "SELECT s.id, s.project_id, s.kind, p.path, s.commit_id, s.before_commit, s.proposal_id
-         FROM sandbox_jobs s JOIN projects p ON p.id = s.project_id WHERE s.id = coalesce(
+        "SELECT id, project_id, kind, commit_id, before_commit, proposal_id
+         FROM sandbox_jobs WHERE id = coalesce(
              (SELECT min(id) FROM sandbox_jobs WHERE kind IN ('trunk', 'proposal') AND status = 'queued'),
              (SELECT id FROM sandbox_jobs WHERE kind = 'eval' AND status = 'queued' ORDER BY id LIMIT 1)
          )",
@@ -433,7 +432,7 @@ async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr>
         return Ok(true);
     }
     let mut result = execute(state, runner, &job).await.unwrap_or_else(|error| {
-        tracing::warn!(job = job.id, path = %job.path, commit = %job.commit_id, error = format_args!("{error:#}"), "sandbox job failed");
+        tracing::warn!(job = job.id, project = job.project_id.as_str(), commit = %job.commit_id, error = format_args!("{error:#}"), "sandbox job failed");
         Outcome::without_manifest(CheckStatus::Error, format!("{error:#}"))
     });
     if result.log.len() > ci::MAX_LOG_BYTES {
@@ -482,7 +481,6 @@ impl Outcome {
 }
 
 async fn execute(state: &AppState, runner: &Arc<Runner>, job: &Job) -> anyhow::Result<Outcome> {
-    let path = ProjectPath::parse(&job.path).context("Invalid sandbox project path")?;
     if let Some(proposal) = &job.proposal_id {
         let base = job
             .before_commit
@@ -496,7 +494,6 @@ async fn execute(state: &AppState, runner: &Arc<Runner>, job: &Job) -> anyhow::R
         let status = ci::run(
             state,
             runner,
-            path,
             proposal.clone(),
             job.commit_id.clone(),
             updates,
@@ -505,19 +502,13 @@ async fn execute(state: &AppState, runner: &Arc<Runner>, job: &Job) -> anyhow::R
         // Proposal state and its live log are finalized in proposal_ci_runs.
         return Ok(Outcome::without_manifest(status, String::new()));
     }
-    run_flake(state, runner, &path, job).await
+    run_flake(state, runner, job).await
 }
 
-async fn run_flake(
-    state: &AppState,
-    runner: &Runner,
-    path: &ProjectPath,
-    job: &Job,
-) -> anyhow::Result<Outcome> {
+async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Result<Outcome> {
     let trunk = job.kind == JobKind::Trunk;
     let (before, mut log) = match job.before_commit.as_deref() {
-        Some(commit) => match previous_manifest(state, runner, path, &job.project_id, commit).await
-        {
+        Some(commit) => match previous_manifest(state, runner, &job.project_id, commit).await {
             Ok(manifest) => (Some(manifest), String::new()),
             Err(error) => (
                 None,
@@ -534,7 +525,7 @@ async fn run_flake(
     } else {
         before.as_ref()
     };
-    let checkout = ci::export_source(state, path, &job.project_id, &job.commit_id).await?;
+    let checkout = ci::export_source(state, &job.project_id, &job.commit_id).await?;
     let source = checkout.source();
     if !has_flake(&source)? {
         return Ok(Outcome {
@@ -791,25 +782,23 @@ async fn saved_manifest(
 async fn previous_manifest(
     state: &AppState,
     runner: &Runner,
-    path: &ProjectPath,
-    project: &str,
+    project: &ProjectId,
     commit: &str,
 ) -> anyhow::Result<Manifest> {
     let image = runner.machine.image_id();
-    match saved_manifest(&state.db, project, commit, image).await? {
+    match saved_manifest(&state.db, project.as_str(), commit, image).await? {
         Some(saved) => serde_json::from_str(&saved).context("Could not read the saved evaluation"),
-        None => evaluate_baseline(state, runner, path, project, commit).await,
+        None => evaluate_baseline(state, runner, project, commit).await,
     }
 }
 
 async fn evaluate_baseline(
     state: &AppState,
     runner: &Runner,
-    path: &ProjectPath,
-    project: &str,
+    project: &ProjectId,
     commit: &str,
 ) -> anyhow::Result<Manifest> {
-    let checkout = ci::export_source(state, path, project, commit).await?;
+    let checkout = ci::export_source(state, project, commit).await?;
     let source = checkout.source();
     if !has_flake(&source)? {
         return Ok(Manifest::default());
@@ -1166,11 +1155,8 @@ mod tests {
             f.push(objects, vec![update("main", None, Some(&commit))])
                 .await;
             let commit = hex::encode(commit);
-            let path = f.project_path();
             let id = crate::server::proposals::rows::project_id(&*f.project().await);
-            let checkout = ci::export_source(&f.state, &path, id.as_str(), &commit)
-                .await
-                .unwrap();
+            let checkout = ci::export_source(&f.state, &id, &commit).await.unwrap();
 
             // While the job runs, its project leaves the path and another one takes it.
             if deleted {
@@ -1201,12 +1187,31 @@ mod tests {
             assert_eq!(held(&checkout.project).await, expected, "{log}");
             assert_eq!(log.contains("could not publish"), deleted, "{log}");
 
-            let error = ci::export_source(&f.state, &path, id.as_str(), &commit).await;
-            assert_eq!(
-                error.err().unwrap().to_string(),
-                "Another project took the path alice/props"
-            );
+            // A later export of the same job still finds the project, unless it is gone.
+            let again = ci::export_source(&f.state, &id, &commit).await;
+            let found = again.ok().map(|checkout| checkout.project.id);
+            assert_eq!(found, (!deleted).then_some(checkout.project.id));
         }
+    }
+
+    #[tokio::test]
+    async fn a_job_finds_a_project_that_another_process_moved() {
+        let f = ProjectFixture::new("alice/props").await;
+        let mut objects = Objects::new();
+        let commit = objects.commit_files(1, &[], "1", &[("a.txt", "a\n")]);
+        f.push(objects, vec![update("main", None, Some(&commit))])
+            .await;
+        let id = crate::server::proposals::rows::project_id(&*f.project().await);
+        let other = f
+            .store
+            .state(crate::server::project::Limits::default())
+            .await;
+        let commit = hex::encode(commit);
+        ci::export_source(&other, &id, &commit).await.unwrap();
+        f.relocate("alice/old").await;
+        create_project(&f.app, f.path).await;
+        let checkout = ci::export_source(&other, &id, &commit).await.unwrap();
+        assert_eq!(checkout.project.key.as_str(), "alice/old");
     }
 
     #[test]
