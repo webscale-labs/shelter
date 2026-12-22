@@ -269,6 +269,7 @@ image directory, not an ext4 file. Leave both new settings unset to disable runs
 Opening or pushing a new revision of an open or draft proposal automatically queues `nix flake
 check` for its exact tip. The **Checks** tab opens on that tip; maintainers can also manually
 rerun checks or select a different merge-group boundary. Results do not transfer to a new commit.
+A commit without a `flake.nix` at its root has nothing to run, so its check passes and the log says so.
 
 A push or merge that moves the default bookmark queues a separate job: Nix evaluates the new tree,
 builds added or changed `x86_64-linux` package derivations, and runs flake checks. The old tree's

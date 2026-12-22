@@ -1,6 +1,6 @@
 # Combined Checks
 
-Status: Design, from an experiment at commit `666aec3`. Nothing here is implemented. It is step X1 of [wiki-and-links-plan.md](wiki-and-links-plan.md).
+Status: Design, from an experiment at commit `666aec3`. Only [C1](#c1-checks-that-need-nixpkgs) is implemented. It is step X1 of [wiki-and-links-plan.md](wiki-and-links-plan.md).
 
 A proposal of `nea/web` that depends on `nea/api#41` can't pass its own check while `flake.lock` names the old `nea/api`. A **combined check** runs the same flake checks with the proposed `nea/api` in place of the locked one.
 
@@ -205,11 +205,11 @@ The server has one VM slot for everything. In the experiment most checks of `web
 
 ### C1: Checks that need nixpkgs
 
-This is a defect in today's checks and not part of the feature. With the pinned guest (Nix 2.34.8), no check that builds something from the tested nixpkgs passes:
+Implemented: the first two with the move of the runner to Playpen's `playpen-nix`, the third in `src/server/ci.rs` (`Checkout::has_flake`). These were defects in the checks and not part of the feature. With the guest of the experiment (Nix 2.34.8), no check that built something from the tested nixpkgs passed:
 
-- `nix derivation show` writes a new JSON format there. The plan of the build inputs refuses it with `derivation graph is incomplete`, nothing is fetched, and the offline build fails.
-- After that is fixed, `ci_build_plan.rs` refuses the graph with `two derivations claim the same output path`. That is normal in nixpkgs: two derivations can download the same source.
-- A proposal check in a project without a `flake.nix` fails, while its trunk build passes with "no packages or checks to run".
+- `nix derivation show` writes a new JSON format there. The plan of the build inputs refused it with `derivation graph is incomplete`, nothing was fetched, and the offline build failed.
+- After that, the plan refused the graph with `two derivations claim the same output path`. That is normal in nixpkgs: two derivations can download the same source.
+- A proposal check in a project without a `flake.nix` failed, while its trunk build passed with "no packages or checks to run".
 
 **Done when** a proposal check of a flake with a `runCommand` of a current nixpkgs passes in the real sandbox. Tests cover both JSON formats, a source that is only available as a pinned download, two derivations with the same fixed output, and a project without a flake.
 

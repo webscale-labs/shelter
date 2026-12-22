@@ -527,14 +527,14 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
     };
     let checkout = ci::export_source(state, &job.project_id, &job.commit_id).await?;
     let source = checkout.source();
-    if !has_flake(&source)? {
+    if !checkout.has_flake()? {
         return Ok(Outcome {
             status: CheckStatus::Passed,
             manifest: Some(serde_json::to_string(&empty)?),
             changes: baseline
                 .map(|old| serde_json::to_string(&compare(old, &empty)))
                 .transpose()?,
-            log: "No flake.nix at this revision; no packages or checks to run.".into(),
+            log: ci::NO_FLAKE.into(),
         });
     }
     let access = if trunk {
@@ -744,17 +744,6 @@ async fn record_published(
         .context("record the build's outputs")
 }
 
-fn has_flake(source: &std::path::Path) -> anyhow::Result<bool> {
-    match source.join("flake.nix").symlink_metadata() {
-        Ok(meta) => {
-            ensure!(meta.is_file(), "The root flake.nix is not a regular file");
-            Ok(true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
-
 /// The manifest a finished job of `project` saved for `commit` under the guest image `image`. It
 /// depends on nothing else, so it equals what a new evaluation would give, whether or not the
 /// job's builds then passed. A job that ended in an error may have had a broken guest, so its
@@ -800,7 +789,7 @@ async fn evaluate_baseline(
 ) -> anyhow::Result<Manifest> {
     let checkout = ci::export_source(state, project, commit).await?;
     let source = checkout.source();
-    if !has_flake(&source)? {
+    if !checkout.has_flake()? {
         return Ok(Manifest::default());
     }
     // Use the same mount path as the new revision: the path participates in Nix identities.

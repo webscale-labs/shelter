@@ -41,6 +41,8 @@ const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SOURCE_BYTES: usize = 64 << 20;
 const MAX_SOURCE_ENTRIES: usize = 20_000;
 pub(super) const MAX_LOG_BYTES: usize = 64 << 10;
+/// The log of a job for a commit without a flake.
+pub(super) const NO_FLAKE: &str = "No flake.nix at this revision; no packages or checks to run.";
 /// The line that starts a log whose beginning was dropped.
 pub(super) const TRUNCATED: &str = "[Earlier output truncated]\n";
 
@@ -683,6 +685,9 @@ async fn run_isolated(
     updates: &RunUpdates,
 ) -> anyhow::Result<(CheckStatus, String, Option<CheckReport>)> {
     let checkout = export_proposal(state, proposal, commit).await?;
+    if !checkout.has_flake()? {
+        return Ok((CheckStatus::Passed, NO_FLAKE.into(), None));
+    }
     updates.send_replace(Arc::new(CheckRun::running(
         "Preparing locked dependencies…".into(),
     )));
@@ -733,6 +738,19 @@ impl Checkout {
     /// The project's name in the build cache.
     pub(super) fn cache(&self) -> String {
         cache_project(self.project.id)
+    }
+
+    /// Whether the commit has a flake at its root. Without one, a job has nothing to run and passes
+    /// with [`NO_FLAKE`].
+    pub(super) fn has_flake(&self) -> anyhow::Result<bool> {
+        match self.source().join("flake.nix").symlink_metadata() {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "The root flake.nix is not a regular file");
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -906,6 +924,50 @@ mod tests {
             assert_eq!(checkout.project.id, id, "{moved}");
             let read = std::fs::read_to_string(checkout.source().join("a.txt")).unwrap();
             assert_eq!(read, "b\n", "{moved}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_file_at_the_root_is_a_flake() {
+        use crate::tests::fixture::ProjectFixture;
+        use crate::tests::objects::Objects;
+        use shelter_proto::ids::ObjectKind;
+
+        let f = ProjectFixture::new("alice/props").await;
+        let id = rows::project_id(&*f.project().await);
+        for (index, (name, mode, expected)) in [
+            ("a.txt", "100644", Some(false)),
+            ("Flake.nix", "100644", Some(false)),
+            ("flake.nix", "100644", Some(true)),
+            ("flake.nix", "120000", None),
+            ("flake.nix", "40000", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut objects = Objects::new();
+            let entry = match mode {
+                "100644" => objects.raw(ObjectKind::File, b"{ outputs = _: { }; }"),
+                "120000" => objects.raw(ObjectKind::Symlink, b"missing"),
+                _ => {
+                    let file = objects.raw(ObjectKind::File, b"text");
+                    objects.tree_entries(&[("100644", "flake.nix", &file)])
+                }
+            };
+            let tree = objects.tree_entries(&[(mode, name, &entry)]);
+            let seed = u8::try_from(index + 1).unwrap();
+            let commit = objects.commit_with(seed, &[], &tree, 1, "", "1");
+            let bookmark = format!("b{index}");
+            f.push(
+                objects,
+                vec![crate::tests::update(&bookmark, None, Some(&commit))],
+            )
+            .await;
+            let checkout = export_source(&f.state, &id, &hex::encode(commit))
+                .await
+                .unwrap();
+            assert_eq!(checkout.has_flake().ok(), expected, "{name} {mode}");
         }
     }
 
