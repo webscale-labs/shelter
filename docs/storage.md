@@ -63,6 +63,9 @@ number**. Each `StoredOperation` holds:
   proposal history (§5.11.6a of the
   [specification](protocol/specification.md)) or for a release, or unpins (`shelter-server
   unpin`);
+* `default_bookmark`: the project's trunk at that moment, when the operation
+  changes a bookmark. The push was checked against it, so sandbox CI takes only
+  a move of this bookmark for a trunk move, whatever is trunk later;
 * `timestamp_millis`, `description`, `client`.
 
 **Pins** are stored as deltas, not copied into every operation: the

@@ -62,7 +62,9 @@
 //!    bookmark from the moment that it is stored. A change of the default
 //!    bookmark is an operation too, and step 5 reads the one in storage, not
 //!    that of the loaded project: so the bookmark that is trunk when the
-//!    operation is written has the rules of trunk.
+//!    operation is written has the rules of trunk. The operation records its
+//!    name, because the indexer may see the operation only after another
+//!    bookmark became trunk.
 //!
 //! [`Storage::publish_op_under`]: crate::server::storage::Storage::publish_op_under
 
@@ -380,14 +382,15 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
             return Err(err);
         }
         let pinned = pinned_bookmarks(project, &changes).await?;
+        let mut default_bookmark = String::new();
         if changes_bookmark(&changes) {
             // After the refresh: a later change makes the operation below lose its race.
-            let trunk = project.storage.default_bookmark(project.id).await?;
+            default_bookmark = project.storage.default_bookmark(project.id).await?;
             check_protected(
                 project,
                 &overlay,
                 &request,
-                &trunk,
+                &default_bookmark,
                 pinned.as_ref(),
                 &changes,
             )
@@ -424,6 +427,7 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
             added_packs,
             added_pins: added_pins.into_iter().collect(),
             removed_pins: Vec::new(),
+            default_bookmark,
         };
         let published = project
             .storage

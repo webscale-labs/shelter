@@ -50,6 +50,10 @@ message StoredOperation {
   repeated bytes added_pins = 9;
   // Commits this operation unpins (`shelter-server unpin`).
   repeated bytes removed_pins = 10;
+  // The project's default bookmark (trunk) when this operation was written,
+  // set when `changes` has a bookmark: the push was checked with the rules of
+  // trunk for this name. Empty in operations from before this field.
+  string default_bookmark = 11;
 }
 
 // The index of a stored pack. It is stored in front of the pack in the same

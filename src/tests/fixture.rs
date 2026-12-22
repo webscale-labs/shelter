@@ -23,6 +23,7 @@ use crate::AppState;
 use crate::server::entities::{project, project_collaborator, proposal_revision, user};
 use crate::server::enums::ProjectRole;
 use crate::server::project::{Limits, Project};
+use crate::server::projects;
 use crate::server::proposals::rows;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::ProjectCollaboratorId;
@@ -75,6 +76,17 @@ impl ProjectFixture {
 
     pub async fn project(&self) -> Arc<Project> {
         self.state.registry.get(&self.project_path()).await.unwrap()
+    }
+
+    /// Makes `bookmark` the default bookmark.
+    pub async fn set_trunk(&self, bookmark: &str) {
+        let request = pb::UpdateProjectRequest {
+            default_bookmark: Some(bookmark.into()),
+            ..Default::default()
+        };
+        projects::update(&self.state, &self.project_path(), Ok(None), request)
+            .await
+            .unwrap();
     }
 
     /// Makes `user` a collaborator with `role` (an invite still pending with `pending`).

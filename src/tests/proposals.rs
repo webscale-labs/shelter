@@ -2,6 +2,7 @@
 //! ([`crate::server::proposals`]).
 
 use std::ops::Deref;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -19,6 +20,7 @@ use treat::axum::http::StatusCode;
 use super::fixture::ProjectFixture;
 use super::objects::{Objects, change};
 use super::{code, update};
+use crate::AppState;
 use crate::server::entities::{
     issue, project, proposal, proposal_event, proposal_merge_group, proposal_revision, work_item,
 };
@@ -26,7 +28,8 @@ use crate::server::enums::{
     IssueState, ProposalEventKind, ProposalGroupState, ProposalSourceKind, ProposalState,
     WorkItemKind,
 };
-use crate::server::project::Project;
+use crate::server::project::{Limits, Project};
+use crate::server::proposals::access;
 use crate::server::proposals::indexer;
 use crate::server::proposals::rows;
 use crate::server::proposals::service::{self, ProposalFilter};
@@ -728,6 +731,92 @@ async fn sandbox_jobs(f: &Fixture) -> Vec<String> {
     .fetch_all(f.store.storage.pool())
     .await
     .unwrap()
+}
+
+/// Indexes the whole operation log again through `project`, with sandbox CI on.
+async fn index_again(state: &AppState, project: &Arc<Project>) {
+    project::Entity::update_many()
+        .col_expr(project::Column::ProposalsOpSeq, Expr::value(0))
+        .exec(&state.db)
+        .await
+        .unwrap();
+    indexer::index_project_with_automation(state, project, None, true)
+        .await
+        .unwrap();
+}
+
+/// The project was loaded before another bookmark became trunk: by a request that waited, or by
+/// another server process on the same data.
+#[tokio::test]
+async fn a_push_to_the_former_trunk_through_a_stale_project_is_no_trunk_job() {
+    for other_process in [false, true] {
+        let f = Fixture::new().await;
+        let mut objects = Objects::new();
+        let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
+        let bookmarks = ["main", "stable"].map(|name| update(name, None, Some(&t1)));
+        f.push(objects, bookmarks.to_vec()).await;
+        let state = if other_process {
+            f.store.state(Limits::default()).await
+        } else {
+            f.state.clone()
+        };
+        let stale = state.registry.get(&f.project_path()).await.unwrap();
+        f.set_trunk("stable").await;
+        assert_eq!(stale.config.default_bookmark, "main");
+
+        // Anyone may push to `main` now.
+        let mut objects = Objects::new();
+        let evil = objects.commit_files(2, &[&t1], "evil", A_TXT);
+        let context = access::push_context(&state.db, &rows::project_id(&stale), &f.bob.user)
+            .await
+            .unwrap();
+        let request = |objects: Objects, name: &str, new: &Bytes| {
+            super::push_request(objects.finish(), vec![update(name, Some(&t1), Some(new))])
+        };
+        let pushed = push::push(&stale, request(objects, "main", &evil), &context)
+            .await
+            .unwrap();
+        assert!(pushed.accepted, "{pushed:?}");
+        let error = push::push(&stale, request(Objects::new(), "stable", &evil), &context)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "trunk_push_forbidden");
+
+        index_again(&state, &stale).await;
+        let first = format!("trunk|1|{}||", hex::encode(&t1));
+        assert_eq!(sandbox_jobs(&f).await, [first], "{other_process}");
+    }
+}
+
+/// The push is indexed late: an earlier attempt failed, or the server stopped before it.
+#[tokio::test]
+async fn a_push_to_a_later_trunk_is_no_trunk_job() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
+    f.push(objects, vec![update("main", None, Some(&t1))]).await;
+    let mut objects = Objects::new();
+    let docs = objects.commit_files(2, &[&t1], "docs", A_TXT);
+    let request = super::push_request(objects.finish(), vec![update("docs", None, Some(&docs))]);
+    let pushed = f.push_as(&f.bob, request).await;
+    assert!(pushed.accepted, "{pushed:?}");
+    f.set_trunk("docs").await;
+    let mut objects = Objects::new();
+    let next = objects.commit_files(3, &[&docs], "next", A_TXT);
+    let next_op = f
+        .push(objects, vec![update("docs", Some(&docs), Some(&next))])
+        .await
+        .op_seq;
+
+    index_again(&f.state, &f.project().await).await;
+    let [t1, docs, next] = [&t1, &docs, &next].map(hex::encode);
+    assert_eq!(
+        sandbox_jobs(&f).await,
+        [
+            format!("trunk|1|{t1}||"),
+            format!("trunk|{next_op}|{next}|{docs}|"),
+        ]
+    );
 }
 
 #[tokio::test]

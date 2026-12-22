@@ -45,6 +45,11 @@
 //! walks projects without proposals too, so a trunk move is evaluated even when nobody opened a
 //! proposal on the project. A wiki ([`is_wiki`]) queues no jobs.
 //!
+//! The default bookmark is the one that the operation names, which its push was checked against,
+//! never today's: another one may have become trunk since, and a job of a commit that didn't have
+//! to follow the rules of trunk would be saved, signed, and published. An operation from before
+//! operations named it queues no `trunk` job.
+//!
 //! [`reconcile`] runs at startup: it deletes the `pr-N` refs no proposal owns, and the anonymous
 //! proposals whose create crashed between the database rows and the `pr-N` publish (no
 //! revision, `pr-N` absent), then indexes each project.
@@ -162,7 +167,6 @@ async fn index_locked_with(
     let cursor = u64::try_from(row.proposals_op_seq).unwrap_or(0);
     let active = rows::active(&state.db, project_id).await?;
     let mut finished = rows::merged_after(&state.db, project_id, row.proposals_op_seq).await?;
-    let default_bookmark = project.config.default_bookmark.clone();
 
     let mut run = Run {
         state,
@@ -228,10 +232,7 @@ async fn index_locked_with(
             }
         }
         // A trunk move of an accepted operation queues one job with its exact commit IDs.
-        let trunk = run
-            .automation
-            .then(|| trunk_move(&default_bookmark, &op))
-            .flatten();
+        let trunk = run.automation.then(|| trunk_move(&op)).flatten();
         if !steps.is_empty() || trunk.is_some() {
             run.write(project_id, seq, steps, trunk).await?;
         }
@@ -821,11 +822,10 @@ impl Run<'_> {
 /// The default bookmark's move in `op`, as its exact old and new commit IDs, when the operation
 /// changed the bookmark to a resolved commit. A deletion, an unresolved target, or a change of
 /// another ref yields `None`, so only a real move is queued.
-fn trunk_move(bookmark: &str, op: &pb::StoredOperation) -> Option<TrunkMove> {
-    let change = op
-        .changes
-        .iter()
-        .find(|change| change.kind() == pb::RefKind::Bookmark && change.name == bookmark)?;
+fn trunk_move(op: &pb::StoredOperation) -> Option<TrunkMove> {
+    let change = op.changes.iter().find(|change| {
+        change.kind() == pb::RefKind::Bookmark && change.name == op.default_bookmark
+    })?;
     let after = hex::encode(change.new_target.as_ref()?.as_normal()?);
     let before = change
         .old_target
