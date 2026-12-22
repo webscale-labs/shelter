@@ -30,6 +30,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
+use percent_encoding::percent_decode_str;
 use shelter_proto::ObjectKind;
 use shelter_proto::git;
 use shelter_proto::pb;
@@ -161,11 +162,17 @@ fn is_reserved_prefix(path: &str) -> bool {
         || path.starts_with("/assets/")
 }
 
-/// The project of `repo_path`, and whether it had a `.git` suffix.
+/// The project of `repo_path`, two percent-encoded segments of the request path, and whether it
+/// had a `.git` suffix. A `+` stays a plus.
 fn extract_project_path(repo_path: &str) -> Option<(ProjectPath, bool)> {
+    // An encoded slash separates no segments, so the owner and the name need a real one.
+    if !repo_path.contains('/') {
+        return None;
+    }
+    let repo_path = percent_decode_str(repo_path).decode_utf8().ok()?;
     let stripped = repo_path.strip_suffix(".git");
     Some((
-        ProjectPath::parse(stripped.unwrap_or(repo_path))?,
+        ProjectPath::parse(stripped.unwrap_or(&repo_path))?,
         stripped.is_some(),
     ))
 }
@@ -1333,6 +1340,9 @@ mod tests {
             "/assets/app/info/refs",
             "/acme/tools/demo.git/info/refs",
             "/alice/demo.git.git/info/refs",
+            "/alice%2Fdemo.git/info/refs",
+            "/alice/demo%252Bwiki.git/info/refs",
+            "/alice/demo%20wiki.git/info/refs",
         ] {
             assert_eq!(
                 parse_route(&Method::GET, path, Some("service=git-upload-pack"), &empty),

@@ -3,6 +3,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use anyhow::bail;
 use bytes::Bytes;
+use percent_encoding::percent_decode_str;
 use prost::Message;
 use reqwest::Method;
 use reqwest::RequestBuilder;
@@ -262,13 +263,19 @@ pub fn normalize_server_url(url: &str) -> anyhow::Result<String> {
 }
 
 /// Splits a project URL into its server root and project path: the project
-/// path is the last two path segments, the server root everything before.
+/// path is the last two path segments, percent-decoded (`+` stays a plus), the
+/// server root everything before.
 pub fn split_project_url(url: &str) -> anyhow::Result<(String, String)> {
     let (origin, segments) = parse_url(url)?;
     let Some(k) = segments.len().checked_sub(2) else {
         bail!("{url} is not a project URL (expected `<server>/<owner>/<name>`)");
     };
-    let path = segments[k..].join("/");
+    let path = segments[k..]
+        .iter()
+        .map(|segment| percent_decode_str(segment).decode_utf8())
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(|| format!("{url} is not a project URL"))?
+        .join("/");
     if !is_valid_project_path(&path) {
         bail!("{url} is not a project URL: {path:?} is not a valid project path");
     }
@@ -833,6 +840,20 @@ mod tests {
                 "alice/project".to_owned()
             )
         );
+        for url in [
+            "https://host/prefix/nea/shelter+wiki",
+            "https://host/prefix/nea/shelter%2Bwiki",
+            "https://host/prefix/nea/shelter%2bwiki/",
+        ] {
+            assert_eq!(
+                split_project_url(url).unwrap(),
+                (
+                    "https://host/prefix".to_owned(),
+                    "nea/shelter+wiki".to_owned()
+                ),
+                "{url}"
+            );
+        }
     }
 
     #[test]
@@ -845,6 +866,10 @@ mod tests {
         assert!(split_project_url("https://host/alice/project?x=1").is_err());
         assert!(split_project_url("https://host/alice/project#top").is_err());
         assert!(split_project_url("https://host/alice//project").is_err());
+        assert!(split_project_url("https://host/nea/shelter%252Bwiki").is_err());
+        assert!(split_project_url("https://host/nea/shelter%20wiki").is_err());
+        assert!(split_project_url("https://host/nea%2Fshelter").is_err());
+        assert!(split_project_url("https://host/prefix/nea%2Fshelter").is_err());
         assert!(split_project_url("ssh://host/alice/project").is_err());
         assert!(split_project_url("alice/project").is_err());
     }

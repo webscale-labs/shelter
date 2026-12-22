@@ -1355,11 +1355,18 @@ impl Registry {
         Ok(project)
     }
 
+    /// Creates an ordinary project. A subproject path is refused with `bad_project_path`.
     pub async fn create(
         &self,
         key: &ProjectPath,
         request: pb::CreateProjectRequest,
     ) -> ApiResult<Arc<Project>> {
+        if let Some(parent) = key.parent() {
+            return Err(ApiError::bad_request(
+                "bad_project_path",
+                format!("{key} is a subproject path of {parent}; no project can be created there"),
+            ));
+        }
         let mut projects = self.projects.lock().await;
         let project = Project::create(
             self.storage.clone(),
@@ -1378,7 +1385,9 @@ impl Registry {
     /// info. `guard` is the parsed `project_id` guard; its error, and a mismatch, count only
     /// once the project is known to exist (§5.13.1). Unset fields keep their value; a request
     /// without any change writes nothing. A change is recorded as an operation: `move project
-    /// from {key}` for a move (with or without edits), `edit project` otherwise.
+    /// from {key}` for a move (with or without edits), `edit project` otherwise. Neither a move
+    /// of a subproject by itself nor a move to a subproject path is allowed
+    /// (`bad_project_path`).
     ///
     /// The registry stays locked until `mirror` has written the live row (with the info and the
     /// operation's timestamp), so edits, moves, deletes and creates of this process apply in one
@@ -1401,6 +1410,21 @@ impl Registry {
             })?,
             None => key.clone(),
         };
+        let moved = target != *key;
+        if moved {
+            let refusal = if let Some(parent) = key.parent() {
+                Some(format!(
+                    "{key} is a subproject of {parent} and can't be moved by itself"
+                ))
+            } else {
+                target.parent().map(|parent| {
+                    format!("{key} can't be moved to {target}, a subproject path of {parent}")
+                })
+            };
+            if let Some(message) = refusal {
+                return Err(ApiError::bad_request("bad_project_path", message));
+            }
+        }
         let mut edited = false;
         if let Some(bookmark) = request.default_bookmark {
             let bookmark = validate_default_bookmark(bookmark)?;
@@ -1411,7 +1435,6 @@ impl Registry {
             edited |= description != config.description;
             config.description = description;
         }
-        let moved = target != *key;
         if !moved && !edited {
             let op_seq = self.storage.latest_seq(id).await?.unwrap_or_default();
             return Ok(project_info(key, &config, op_seq));

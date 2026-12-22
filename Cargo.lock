@@ -6359,6 +6359,7 @@ dependencies = [
  "jj-lib",
  "lru 0.18.5",
  "parking_lot",
+ "percent-encoding",
  "prost",
  "reqwest",
  "serde",

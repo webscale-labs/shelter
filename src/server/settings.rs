@@ -295,7 +295,18 @@ pub async fn save_project_issue_type(
     let form = form.into_inner();
     let project = writable_project(state, viewer.user(), &form.path, &form.project_id).await?;
     settings_issue_types::save_issue_type(state, &project, &form).await?;
-    Err(treat::redirect_local(format!("/{}/settings#issue-types", project.path)).into())
+    Err(treat::redirect_local(settings_href(&project, "issue-types")?).into())
+}
+
+/// The settings page of `project`, at its part `section`.
+fn settings_href(project: &project::Model, section: &str) -> treat::Result<String> {
+    let path = projects::storage_path(project)?;
+    let page = treat::href!(
+        "/[owner]/[project]/settings",
+        owner = path.owner(),
+        project = path.name()
+    )?;
+    Ok(format!("{page}#{section}"))
 }
 
 #[treat::rpc]
@@ -343,7 +354,7 @@ pub async fn change_project_deletion(
     } else {
         schedule_deletion(state, &project).await?;
     }
-    Err(treat::redirect_local(format!("/{}/settings#danger-zone", project.path)).into())
+    Err(treat::redirect_local(settings_href(&project, "danger-zone")?).into())
 }
 
 #[cfg(test)]

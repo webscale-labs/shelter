@@ -495,5 +495,145 @@
     "kind": "project_path",
     "name": "path_percent",
     "valid": false
+  },
+  {
+    "description": "subproject: + and a slug after the name",
+    "input": "alice/tools+wiki",
+    "kind": "project_path",
+    "name": "subproject_wiki",
+    "valid": true
+  },
+  {
+    "description": "the slug of an unknown subproject kind is still a valid path",
+    "input": "alice/tools+docs",
+    "kind": "project_path",
+    "name": "subproject_unknown_kind",
+    "valid": true
+  },
+  {
+    "description": "a slug has lower-case letters, digits and -",
+    "input": "alice/my-repo.v2+a-1-",
+    "kind": "project_path",
+    "name": "subproject_slug_chars",
+    "valid": true
+  },
+  {
+    "description": "1-character slug",
+    "input": "alice/tools+w",
+    "kind": "project_path",
+    "name": "subproject_slug_1",
+    "valid": true
+  },
+  {
+    "description": "32-character slug",
+    "input": "alice/tools+wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww",
+    "kind": "project_path",
+    "name": "subproject_slug_32",
+    "valid": true
+  },
+  {
+    "description": "the slug doesn't count toward the 100 bytes of the name",
+    "input": "alice/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx+wiki",
+    "kind": "project_path",
+    "name": "subproject_segment_100",
+    "valid": true
+  },
+  {
+    "description": "33-character slug",
+    "input": "alice/tools+wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww",
+    "kind": "project_path",
+    "name": "subproject_slug_33",
+    "valid": false
+  },
+  {
+    "description": "101-byte name before the slug",
+    "input": "alice/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx+wiki",
+    "kind": "project_path",
+    "name": "subproject_segment_101",
+    "valid": false
+  },
+  {
+    "description": "empty slug",
+    "input": "alice/tools+",
+    "kind": "project_path",
+    "name": "subproject_slug_empty",
+    "valid": false
+  },
+  {
+    "description": "slug without a name",
+    "input": "alice/+wiki",
+    "kind": "project_path",
+    "name": "subproject_name_empty",
+    "valid": false
+  },
+  {
+    "description": "a subproject has no subprojects",
+    "input": "alice/tools+wiki+docs",
+    "kind": "project_path",
+    "name": "subproject_two_plus",
+    "valid": false
+  },
+  {
+    "description": "doubled +",
+    "input": "alice/tools++wiki",
+    "kind": "project_path",
+    "name": "subproject_double_plus",
+    "valid": false
+  },
+  {
+    "description": "upper-case letter in a slug",
+    "input": "alice/tools+Wiki",
+    "kind": "project_path",
+    "name": "subproject_slug_uppercase",
+    "valid": false
+  },
+  {
+    "description": "a slug doesn't start with a digit",
+    "input": "alice/tools+1wiki",
+    "kind": "project_path",
+    "name": "subproject_slug_leading_digit",
+    "valid": false
+  },
+  {
+    "description": "a slug doesn't start with -",
+    "input": "alice/tools+-wiki",
+    "kind": "project_path",
+    "name": "subproject_slug_leading_dash",
+    "valid": false
+  },
+  {
+    "description": "_ is not allowed in a slug",
+    "input": "alice/tools+my_wiki",
+    "kind": "project_path",
+    "name": "subproject_slug_underscore",
+    "valid": false
+  },
+  {
+    "description": "a slug has no .git suffix",
+    "input": "alice/tools+wiki.git",
+    "kind": "project_path",
+    "name": "subproject_git_suffix",
+    "valid": false
+  },
+  {
+    "description": "the name before the slug still doesn't end with .git",
+    "input": "alice/tools.git+wiki",
+    "kind": "project_path",
+    "name": "subproject_name_git_suffix",
+    "valid": false
+  },
+  {
+    "description": "+ in the owner",
+    "input": "alice+wiki/tools",
+    "kind": "project_path",
+    "name": "subproject_plus_in_owner",
+    "valid": false
+  },
+  {
+    "description": "paths are compared after percent-decoding, so %2B is not +",
+    "input": "alice/tools%2Bwiki",
+    "kind": "project_path",
+    "name": "subproject_percent_encoded",
+    "valid": false
   }
 ]

@@ -152,7 +152,13 @@ pub async fn create_proposal(
         })?;
     let number = created.proposal.number;
     state.live.touch(path.as_str()).await;
-    Err(treat::redirect_local(format!("/{path}/proposals/{number}")).into())
+    let href = treat::href!(
+        "/[owner]/[project]/proposals/[number]",
+        owner = path.owner(),
+        project = path.name(),
+        number = number
+    )?;
+    Err(treat::redirect_local(href).into())
 }
 
 /// The form that edits the title, description, and closed issues of proposal `#number`.

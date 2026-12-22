@@ -1,13 +1,13 @@
 # Embedded Subprojects and Wikis (Design)
 
-Status: Design, not implemented. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
+Status: Paths are implemented (S1): a subproject path is valid everywhere, but nothing creates a subproject yet. The rest is design. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
 
 ## Decisions
 
 | Topic | Decision |
 | --- | --- |
 | Storage | A subproject is its own repository, not a directory of the parent. Docs of an old release can change without touching the code's history. |
-| Address | `owner/parent+slug`, such as `nea/shelter+wiki`. `+` is not valid in a project name today, so no existing project can clash. A `.` separator would be ambiguous: `nea/foo.js` is a valid project name. |
+| Address | `owner/parent+slug`, such as `nea/shelter+wiki`. `+` is not valid in a project name, so no existing project can clash. A `.` separator would be ambiguous: `nea/foo.js` is a valid project name. |
 | Permissions | Always the parent's. A subproject has no owner or collaborators of its own. |
 | Release pins | A release pins each subproject to a bookmark or to a change. |
 | Proposals | Listed with the parent's proposals under one number sequence, with a system tag for the subproject. |
@@ -18,7 +18,7 @@ Status: Design, not implemented. The steps to build it are in [wiki-and-links-pl
 - The path says that a project is a subproject and which parent it has. `projects` gains a nullable `parent_id`, derived from the path, because the server rebuilds missing `projects` rows from the stored paths at startup.
 - Moving or renaming a parent must rewrite its subprojects' paths in the same transaction. Deleting a parent must delete their stored repositories in the same transaction. Otherwise startup brings them back as projects without an owner.
 - The kind follows from the slug while `wiki` is the only one. When a project may have two subprojects of one kind, `ProjectConfig` gains an optional kind that defaults to the slug, so existing wikis need no migration.
-- `is_valid_project_path` (`crates/shelter-proto/src/http.rs`) accepts one `+` with a valid slug after the name. Creating an ordinary project with a `+` stays an error. The path rules in `docs/protocol/specification.md` change with it.
+- `is_valid_project_path` (`crates/shelter-proto/src/http.rs`) accepts one `+` with a valid slug after the name, and `SubprojectKind` maps the slug to its kind. `Registry::create` and `Registry::update` refuse to create a project with a `+`, to move one to such a path, and to move a subproject by itself. The path rules are in `docs/protocol/specification.md` §2.9.
 - Role checks (`projects::can_maintain`, `projects::maintainer_ids`) resolve a subproject to its parent first.
 - Project lists leave subprojects out.
 

@@ -49,6 +49,16 @@ function buildId(): string | null {
   return typeof id === "string" ? id : null;
 }
 
+/**
+ * `url` without its fragment, with each `+` of the path spelled `%2B` as `href` spells it: a typed
+ * address may hold either spelling of one page.
+ */
+function canonicalUrl(url: URL): string {
+  url.hash = "";
+  url.pathname = url.pathname.replaceAll("+", "%2B");
+  return url.href;
+}
+
 /** The same-origin page URL of `url`, without its fragment; `""` for another origin or a bad URL. */
 function pageUrl(url: string | URL): string {
   let parsed: URL;
@@ -58,8 +68,7 @@ function pageUrl(url: string | URL): string {
     return "";
   }
   if (parsed.origin !== location.origin) return "";
-  parsed.hash = "";
-  return parsed.href;
+  return canonicalUrl(parsed);
 }
 
 /** The page that the Flight request `url` asks for, if it asks for the Flight output of this build. */
@@ -72,8 +81,7 @@ function flightPage(url: string): string | null {
   }
   if (parsed.searchParams.get(BUILD_PARAMETER) !== buildId()) return null;
   parsed.searchParams.delete(BUILD_PARAMETER);
-  parsed.hash = "";
-  return parsed.href;
+  return canonicalUrl(parsed);
 }
 
 /** The Flight request URL of the page `page`. */

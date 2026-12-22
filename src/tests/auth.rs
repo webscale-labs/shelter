@@ -28,7 +28,7 @@ use treat::axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use treat::axum::routing::{get, post};
 use treat::axum::{Form, Json, Router};
 use treat::extract::{Extract, FromTreatRequest};
-use treat::form::ValidatedForm;
+use treat::form::{ActionError, ValidatedForm};
 use treat_auth::{Callback, NativeResponse, SqlStore};
 
 
@@ -40,6 +40,7 @@ use crate::server::auth::{
 };
 use crate::server::entities::{project, project_collaborator, server_invite, user};
 use crate::server::enums::ProjectRole;
+use crate::server::new_project::{self, NewProjectForm};
 use crate::server::project::Limits;
 use crate::server::projects::{can_maintain, read_project_header};
 use crate::server::rest::MAX_JSON_BODY;
@@ -489,8 +490,8 @@ fn rest_code(body: &Bytes) -> String {
     error["code"].as_str().unwrap().to_owned()
 }
 
-#[tokio::test]
-async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
+/// A server whose mock GitHub signs in the server admin `leahadmin` with the code `code_leah`.
+async fn state_with_leah(store: &TestStore) -> AppState {
     let mock_base = spawn_mock_github(vec![(
         "code_leah",
         MockGitHubUser {
@@ -504,8 +505,7 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
         },
     )])
     .await;
-    let store = TestStore::new().await;
-    let state = store
+    store
         .state_with_auth(
             Limits::default(),
             AuthConfig {
@@ -521,7 +521,13 @@ async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
                 },
             },
         )
-        .await;
+        .await
+}
+
+#[tokio::test]
+async fn api_tokens_authenticate_protocol_posts_and_rest_writes() {
+    let store = TestStore::new().await;
+    let state = state_with_leah(&store).await;
     let (leah, cookies) = run_github_oauth_flow(&state, "code_leah").await.unwrap();
     let context = context_with_cookies(&state, &cookies);
     let signed_in = || async {
@@ -763,4 +769,29 @@ async fn find_user_refuses_ambiguous_logins() {
     assert!(err.contains("matches several users"), "{err}");
     let err = find_user(&state.db, "carol").await.unwrap_err().to_string();
     assert!(err.contains("no user carol"), "{err}");
+}
+
+#[tokio::test]
+async fn the_new_project_form_refuses_a_subproject_path() {
+    let store = TestStore::new().await;
+    let state = state_with_leah(&store).await;
+    let (leah, cookies) = run_github_oauth_flow(&state, "code_leah").await.unwrap();
+    let context = context_with_cookies(&state, &cookies);
+    let form = NewProjectForm {
+        owner: leah.username.clone(),
+        name: "tools+wiki".to_owned(),
+        description: String::new(),
+        trunk: false,
+        flake: false,
+        readme: false,
+    };
+    let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
+    let signed_in = SignedIn::from_treat_request(&context, &state).await.unwrap();
+    let refused = new_project::create_project(&state, Extract::for_test(signed_in), form).await;
+    let Err(ActionError::Issues(issues)) = refused else {
+        panic!("the form was accepted");
+    };
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].code(), "bad_name");
+    assert!(store.storage.list_projects("", "", 10).await.unwrap().is_empty());
 }

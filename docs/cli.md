@@ -77,7 +77,10 @@ A **project reference** (`PROJECT`) names a project on a server:
   `work:alice/project`;
 * `PATH` alone, `owner/name`, on the default server.
 
-A project path has exactly two segments, `owner/name`.
+A project path has exactly two segments, `owner/name`. A subproject, such as a
+project's wiki, has the path `owner/name+wiki`; in a URL its `+` may also be
+written `%2B`. You can't create a subproject with `project create`, or move
+one with `project edit --path`.
 
 A `TARGET` is the name of a Shelter remote of the workspace, or a project
 reference. Without one, `project` commands use the workspace's default

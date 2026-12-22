@@ -25,6 +25,7 @@ hex = "0.4"
 itertools = "0.15"
 lru = "0.18"
 parking_lot = "0.12"
+percent-encoding = "2"
 prost = "0.14"
 prost-build = "0.14"
 protox = "0.9"
@@ -84,6 +85,7 @@ http-body-util = "0.1"
 jj-lib.workspace = true
 lru.workspace = true
 parking_lot.workspace = true
+percent-encoding.workspace = true
 prost.workspace = true
 # Renders protobuf responses as JSON for browsers.
 prost-reflect = { version = "0.16", features = ["serde"] }
@@ -132,7 +134,6 @@ playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "aa6fe
 # Tests compare `ShelterBackend` with jj's Git backend on the same objects.
 gix.workspace = true
 jj-lib = { workspace = true, features = ["git"] }
-percent-encoding = "2"
 tower = { version = "0.5", features = ["util"] }
 treat = { package = "treat-rs", path = ".treat-local/source/crates/treat-rs", version = "=0.1.0", features = ["test-util"] }
 

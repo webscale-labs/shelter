@@ -37,6 +37,7 @@ use bytes::Bytes;
 use prost::Message as _;
 use shelter_proto::http::error_code;
 use shelter_proto::http::is_valid_project_path;
+use shelter_proto::http::split_subproject_path;
 use shelter_proto::pb;
 use tokio::io::AsyncReadExt as _;
 use treat::assets::AssetBytes;
@@ -223,7 +224,7 @@ async fn migrate_clone_kind(pool: &SqlitePool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A validated project path (`owner/name`).
+/// A validated project path: `owner/name`, or `owner/name+slug` for a subproject.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProjectPath(String);
 
@@ -244,6 +245,11 @@ impl ProjectPath {
 
     pub fn name(&self) -> &str {
         self.0.rsplit_once('/').map_or(&self.0, |(_, name)| name)
+    }
+
+    /// The path of the parent project, when this path names a subproject.
+    pub fn parent(&self) -> Option<&str> {
+        split_subproject_path(&self.0).map(|(parent, _)| parent)
     }
 }
 

@@ -84,11 +84,50 @@ pub fn is_valid_project_segment(segment: &str) -> bool {
 }
 
 /// Validates a project path: `owner/name`, two valid segments separated by a
-/// single slash.
+/// single slash, or `owner/name+slug` for a subproject of `owner/name`.
+///
+/// A slug is 1-32 characters from `[a-z0-9-]` and starts with a letter. A valid
+/// slug need not name a [`SubprojectKind`].
 pub fn is_valid_project_path(path: &str) -> bool {
-    path.split_once('/').is_some_and(|(owner, name)| {
-        is_valid_project_segment(owner) && is_valid_project_segment(name)
-    })
+    let (project, slug) = match split_subproject_path(path) {
+        Some((parent, slug)) => (parent, Some(slug)),
+        None => (path, None),
+    };
+    slug.is_none_or(is_valid_subproject_slug)
+        && project.split_once('/').is_some_and(|(owner, name)| {
+            is_valid_project_segment(owner) && is_valid_project_segment(name)
+        })
+}
+
+fn is_valid_subproject_slug(slug: &str) -> bool {
+    slug.len() <= 32
+        && slug.starts_with(|c: char| c.is_ascii_lowercase())
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Splits the valid path of a subproject into the path of its parent project
+/// and its slug. `None` for the path of an ordinary project.
+pub fn split_subproject_path(path: &str) -> Option<(&str, &str)> {
+    path.split_once('+')
+}
+
+/// What a subproject is for, named by the slug of its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubprojectKind {
+    Wiki,
+}
+
+impl SubprojectKind {
+    /// The kind that `slug` names. `None` for any other slug, which may still
+    /// be part of a valid path.
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug {
+            "wiki" => Some(Self::Wiki),
+            _ => None,
+        }
+    }
 }
 
 /// Builds the URL of a project endpoint:
@@ -153,6 +192,7 @@ mod tests {
         assert!(!is_valid_project_segment("repo.git"));
         assert!(!is_valid_project_segment("a/b"));
         assert!(!is_valid_project_segment("a b"));
+        assert!(!is_valid_project_segment("shelter+wiki"));
     }
 
     #[test]
@@ -166,6 +206,23 @@ mod tests {
         assert!(!is_valid_project_path("/alice/project"));
         assert!(!is_valid_project_path("alice/project/"));
         assert!(!is_valid_project_path("alice/.repo"));
+    }
+
+    #[test]
+    fn subproject_paths() {
+        assert_eq!(
+            split_subproject_path("nea/shelter+wiki"),
+            Some(("nea/shelter", "wiki"))
+        );
+        assert_eq!(split_subproject_path("nea/shelter"), None);
+        assert_eq!(
+            SubprojectKind::from_slug("wiki"),
+            Some(SubprojectKind::Wiki)
+        );
+        // Valid in a path, but no kind.
+        assert!(is_valid_project_path("nea/shelter+docs"));
+        assert_eq!(SubprojectKind::from_slug("docs"), None);
+        assert_eq!(SubprojectKind::from_slug("Wiki"), None);
     }
 
     #[test]

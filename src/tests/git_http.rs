@@ -14,7 +14,8 @@ use std::process::Command;
 use treat::axum::Router;
 use treat::axum::http::StatusCode;
 
-use super::objects::{COMMIT_TIME, Objects, commit_body, git_format};
+use super::objects::{COMMIT_TIME, Objects, commit_body, git_commit, git_format};
+use super::subprojects::insert_subproject;
 use super::{
     TestStore, call, create_project, create_project_with, error_code, project_uri, send, update,
 };
@@ -108,6 +109,30 @@ async fn git_http_status_codes_and_api_isolation() {
     let reply = get("/api/v1/info").await;
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
     assert_eq!(error_code(&reply.headers), "");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_git_clones_a_subproject_with_both_spellings_of_the_plus() {
+    let store = TestStore::new().await;
+    insert_subproject(&store.storage, "nea/shelter+wiki").await;
+    let app = store.app(Limits::default()).await;
+    let (pack, commit) = git_commit("first", &[], &[("README.md", b"# Wiki\n", None)]);
+    super::push_pack(
+        &app,
+        "nea/shelter+wiki",
+        pack,
+        vec![update("main", None, Some(&commit))],
+    )
+    .await;
+    let (base, server) = spawn_server(app).await;
+    let dir = tempfile::tempdir().unwrap();
+    for (project, checkout) in [("shelter+wiki", "plus"), ("shelter%2Bwiki", "escaped")] {
+        let url = format!("{base}/nea/{project}.git");
+        run_git(dir.path(), &["clone", "-q", &url, checkout]).await;
+        let head = run_git(&dir.path().join(checkout), &["rev-parse", "HEAD"]).await;
+        assert_eq!(head.trim(), hex::encode(&commit), "{url}");
+    }
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

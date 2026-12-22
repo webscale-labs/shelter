@@ -25,6 +25,7 @@ mod releases;
 mod rest_wire;
 mod server_signing;
 mod signing;
+mod subprojects;
 
 use std::collections::BTreeSet;
 use std::ops::Deref;

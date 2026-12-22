@@ -437,11 +437,22 @@ rely on it in three ways:
 
 ### 2.9 Project paths
 
-A project path is `owner/name`.
+A project path is `owner/name`, or `owner/name+slug` for a **subproject** of
+the project `owner/name`, such as the wiki `alice/tools+wiki`.
 
 * Exactly 2 segments, separated by a single `/`. No leading or trailing `/`.
-* A segment is 1 to 100 bytes from `[A-Za-z0-9._-]`.
+* A segment, without the `+slug` of a subproject, is 1 to 100 bytes from
+  `[A-Za-z0-9._-]`.
 * A segment does not start with `.` and does not end with `.git`.
+* At most one `+`, in the second segment. The slug after it is 1 to 32 bytes
+  from `[a-z0-9-]` and starts with a letter.
+
+A valid slug need not name a kind of subproject that the server knows; `wiki`
+is the only kind so far. Requests can't create a subproject (§5.4), move one,
+or move a project to a subproject path (§5.13).
+
+In a URL, the `+` may be written `+` or `%2B`. A receiver percent-decodes each
+path segment exactly once, and never reads `+` as a space.
 
 ### 2.10 Ref names
 
@@ -939,7 +950,7 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | Status | Code | Raised when |
 | --- | --- | --- |
 | 400 | `bad_message` | The body isn't the expected protobuf message, can't be read, or a query parameter is invalid (`invalid limit "x"`). Also the fallback code for other 4xx responses produced outside the handlers. |
-| 400 | `bad_project_path` | The path fails §2.9, or so does `UpdateProjectRequest.path`. |
+| 400 | `bad_project_path` | The path fails §2.9, or so does `UpdateProjectRequest.path`. Also a create at a subproject path, a move to one, and a move of a subproject. |
 | 400 | `bad_project_id` | `UpdateProjectRequest.project_id` is neither empty nor 16 bytes, or the `project_id` query parameter of `DELETE` is not 32 lower-case hex characters. |
 | 400 | `bad_object_format` | `CreateProjectRequest.object_format` is missing or fails §5.4.1. |
 | 400 | `bad_ref_name` | The default bookmark of a new or updated project is invalid, or reserved for proposal refs (§2.10). |
@@ -1114,6 +1125,7 @@ reference server records the caller as the project's owner.
 
 | Check | Error |
 | --- | --- |
+| `{path}` is not a subproject path (§2.9) | `400 bad_project_path` |
 | `object_format` is set | `400 bad_object_format` `missing object format` |
 | `name == "git"` | `bad_object_format` |
 | `object_id_length == 20` | `bad_object_format` |
@@ -1591,6 +1603,7 @@ Request: `UpdateProjectRequest`. Response: `200` with the updated
 | `project_id` is empty or 16 bytes | `400 bad_project_id` |
 | `project_id` is empty or the project's ID | `409 project_id_mismatch` |
 | `path`, if set, is valid (§2.9) | `400 bad_project_path` |
+| If `path` is set and not `{path}`, neither of them is a subproject path | `400 bad_project_path` |
 | `default_bookmark`, if set (`""` → `main`), is a valid ref name | `400 bad_ref_name` |
 | `path`, if set and not `{path}`, has no project | `409 project_exists` |
 
@@ -1901,7 +1914,8 @@ can match its user-visible semantics.
    fragment. Drop one trailing `/`. Refuse empty path segments.
 2. For path segments `s1 … sn` with `n ≥ 2`, the project part is
    `s(n−1)/sn` and the server root is `origin/s1/…/s(n−2)`. The project part
-   MUST be valid (§2.9). There is exactly one candidate.
+   MUST be valid (§2.9) once each segment is percent-decoded. There is
+   exactly one candidate.
 3. A probe is `GET {root}/api/shelter/v1/info`. It succeeds when the status is 2xx,
    the content type is exactly `application/x-protobuf`, the body decodes as
    `ServerInfo`, and `api_versions` contains 1.
@@ -2334,6 +2348,7 @@ uploaded-at = 1767225600      # Unix seconds
 | Protocol version | 1 |
 | Project path segments | 2 |
 | Project segment length | 1–100 |
+| Subproject slug length | 1–32 |
 | Ref name length | 1–255 bytes |
 | Pack magic, version | `SHPK`, 1 |
 | Pack header, trailer | 8 bytes, 32 bytes |
