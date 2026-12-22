@@ -62,9 +62,9 @@
 //!    the target; `merged_change_ids` are the group's original change IDs (reverse hex, oldest
 //!    first), also for `squash`; `merged_op_seq` is the merge's operation.
 //!
-//! A preview ([`preview`]) plans the same way (the job runs, gates and conflicts are checked)
-//! and returns the [`MergeResult`] without signing or publishing, so the IDs it gives rewritten
-//! commits are not those of the merge.
+//! A preview ([`preview`]) plans the same way (the job runs; gates, conflicts, and that the
+//! server still has its current signing key are checked) and returns the [`MergeResult`] without
+//! signing or publishing, so the IDs it gives rewritten commits are not those of the merge.
 //!
 //! [`recover`] finishes an intent that a crash or a failed publish left behind, whatever state
 //! its proposal is in now, before every merge and every indexer run (so also at startup): if
@@ -687,13 +687,7 @@ async fn plan_loaded(
     }
 
     let settings = &inputs.rules;
-    if let Some(signer) = signer
-        && !inputs.keys.trusts_server_key(&signer.fingerprint())
-    {
-        return Err(ApiError::internal(
-            "the commit signing key of this server was revoked; restart it to load the new one",
-        ));
-    }
+    state.signer.ensure_current(&state.db).await?;
     let signing = signer.map(|signer| SigningPlan {
         signer: signer.clone(),
         verified: stack

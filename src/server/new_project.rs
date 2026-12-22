@@ -100,6 +100,10 @@ pub async fn create_project(
         ApiError::bad_request("bad_project_path", format!("invalid project path {name:?}"))
     })?;
 
+    if form.trunk {
+        // For the first commit. Afterwards it would leave a project without its trunk.
+        state.signer.ensure_current(&state.db).await?;
+    }
     let request = pb::CreateProjectRequest {
         object_format: Some(git_format()),
         // The server's default bookmark, `main`.

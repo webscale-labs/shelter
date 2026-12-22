@@ -269,6 +269,15 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let cli = Cli::parse();
+    if let Some(Command::SigningKey(_)) = &cli.command {
+        // Opening the storage would create an empty one, and replacing the key of that says
+        // nothing about the server's.
+        anyhow::ensure!(
+            cli.data.join("shelter.db").is_file(),
+            "{} is not the data directory of a server; name it with --data or SHELTER_DATA",
+            std::path::absolute(&cli.data)?.display()
+        );
+    }
     // Only the serving process removes unreferenced Assets.
     let storage = cli.storage(cli.command.is_none()).await?;
     match cli.command {

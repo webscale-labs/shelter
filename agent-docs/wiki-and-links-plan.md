@@ -120,14 +120,15 @@ Only the server writes records, so a push can't add or change one. Deleting a pr
 **Setting**
 
 - `projects` gains `trunk_merge_server_signed`, on by default for new and existing projects. The form shows it under "Require signed changes" as **Accept Shelter's signature** or **User keys only**.
-- With **User keys only**, Shelter's signature counts as unverified. A merge that rewrites landed commits still returns `409 signature_required`, and the wiki has no web editor.
+- With **User keys only**, Shelter's signature counts as unverified. A merge that rewrites landed commits still returns `409 signature_required`, and the wiki has no web editor. The commits show "signed by Shelter for nea, not accepted here", without a check mark, and the merge card links to the changes that block the merge.
 
 **Key**
 
 - An ed25519 key in the data directory, created on first start with `key_file::load_or_create`, as for the Nix cache.
 - Table `server_signing_keys`: `fingerprint`, `public_key`, `created_at`, `retired_at`, `revoked_at`. A retired key signs nothing new, but its old signatures stay valid. The signatures of a revoked key become unverified.
-- A server command replaces the key, and can revoke the old one after a leak.
-- Users can't register a server key as their own.
+- One key is current, the one that isn't retired. The server retires every other key when it starts. Merges, previews, and the first commit of a project refuse to work with a key that was replaced while the server ran.
+- A server command replaces the key, and can revoke the old one after a leak. It always generates a new key.
+- Users can't register a server key as their own, and the server refuses to start with a key that a user registered.
 - An endpoint and the docs give the public keys, so that people can verify the commits locally. `docs/operations.md` covers backup and replacement.
 
 **Code**

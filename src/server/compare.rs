@@ -19,10 +19,13 @@ use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 
 use crate::AppState;
 use crate::server::auth::SignedIn;
-use crate::server::entities::{issue, proposal, proposal_issue, proposal_merge_group, work_item};
+use crate::server::entities::{
+    issue, project, proposal, proposal_issue, proposal_merge_group, work_item,
+};
 use crate::server::enums::{IssueState, ProposalGroupState};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
+use crate::server::projects;
 use crate::server::proposals::rows::project_id;
 use crate::server::proposals::service::usernames;
 use crate::server::reads::{CommitSummary, project_path};
@@ -224,7 +227,7 @@ pub async fn changes(
 
 /// Who made the verified signature of each of `commits`, in order, to follow "signed by": the
 /// username whose registered key it was, or [`ServerSignature::label`] for a commit this server
-/// signed. `None` for one that is unsigned or whose signature does not verify.
+/// signed. `None` for one that is unsigned or whose signature the project does not accept.
 ///
 /// [`ServerSignature::label`]: server_signing::ServerSignature::label
 pub(crate) async fn signers(
@@ -265,10 +268,20 @@ pub(crate) async fn signers(
     let project_id = project_id(snapshot.project());
     let made = verified.iter_mut().map(|(id, sig)| (id.hex(), sig));
     server_signing::settle(&state.db, &keys, &project_id, made).await?;
+    let server_signed = match project::Entity::find_by_id(project_id)
+        .one(&state.db)
+        .await?
+    {
+        Some(row) => projects::merge_rules(&state.db, &row).await?.server_signed,
+        // A missing row has the defaults of a new one.
+        None => true,
+    };
     Ok(commits
         .iter()
         .map(|info| {
-            let signature = verified.get(&info.id)?;
+            let signature = verified
+                .get(&info.id)
+                .filter(|signature| signature.is_accepted(server_signed))?;
             match signature.by_server() {
                 Some(signed) => Some(signed.names.label()),
                 None => signature.signer().map(str::to_owned),

@@ -137,12 +137,14 @@ pub struct ProposalCommit {
     pub conflicted: bool,
     /// The commit carries a signature, verified or not.
     pub signed: bool,
+    /// The project counts the commit as signed: by a user, or by this server if it accepts that.
+    pub verified: bool,
     /// The username whose registered SSH key made a valid signature of the commit; `None` when
     /// the commit is unsigned, its signature does not verify, or this server signed it.
     pub verified_signer: Option<String>,
     /// Set when this server signed the commit and everyone whose work it is still counts
-    /// ([`settle`](crate::server::server_signing::settle)). Whether the project
-    /// accepts it is up to its settings ([`MergeGates`]).
+    /// ([`settle`](crate::server::server_signing::settle)). A project that takes only users' keys
+    /// doesn't accept it, and `verified` is false there.
     pub server_signature: Option<ServerSignature>,
 }
 

@@ -88,7 +88,9 @@ Shelter signs the commits it writes for users (the first commit of a new
 project, and signed changes that a merge rebases or squashes) with the
 ed25519 key in `commit-signing.key` in the data directory, created on the
 first start. Back the file up with the database, and keep it secret: whoever
-has it can sign commits that verify with Shelter's public key.
+has it can sign commits that verify with Shelter's public key. The server
+doesn't start with a key that was replaced before, or that a user registered
+as their own.
 
 Shelter's signature counts only as long as the people whose work the commit is
 do: those who signed the commits it replaced keep their key registered, and
@@ -102,15 +104,34 @@ Shelter signed but has no record of counts as unverified. **Deleting a project
 deletes its records**: a commit that was rewritten there and proposed to
 another project has to be signed again by a user.
 
-To replace the key, stop the server, run one of these, and start it again:
+To replace the key, stop the server, run one of these with the server's data
+directory, and start it again:
 
 ```sh
-shelter-server signing-key rotate            # old signatures stay valid
-shelter-server signing-key rotate --revoke   # after a leak: they no longer count
+shelter-server signing-key rotate --data /path/to/data            # old signatures stay valid
+shelter-server signing-key rotate --revoke --data /path/to/data   # after a leak: they no longer count
 ```
+
+`--data` goes after `signing-key`. Without it the commands use `SHELTER_DATA`,
+else `./shelter-data`. They print the directory and the keys they retired or
+revoked, and fail when no server has used the directory. A server that still
+runs with a replaced key refuses to merge, and to create a project with a
+first commit, until it is restarted.
 
 `signing-key list` prints the current and the replaced keys, and
 `signing-key revoke SHA256:…` revokes one that was replaced before.
+
+If `rotate --revoke` fails, the old key is not revoked yet:
+
+* Before you start the server, run it again until it succeeds. It prints
+  `Revoked` with the old key.
+* If the server has started since, that retired the old key, and its log names
+  it. Find it with `signing-key list` and revoke it with
+  `signing-key revoke SHA256:…`. Running `rotate --revoke` again would revoke
+  only the key in use now.
+
+The same happens when `commit-signing.key` is lost: the next start creates a
+new key and retires the lost one, which you can then revoke.
 
 The public keys that aren't revoked are an `allowed_signers` file for
 checking the commits with Git or jj:

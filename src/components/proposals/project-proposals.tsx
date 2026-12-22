@@ -3,7 +3,7 @@ import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
 import type { ProposalLinks } from "$/proposals/links";
 import type { ProposalReviewProgress, ProposalTimelineItem } from "$/proposals/reviews";
 import { proposalCheck } from "$/ci";
-import type { UnmergedDependency } from "$/proposals/stack";
+import type { MergeGates, UnmergedDependency } from "$/proposals/stack";
 import { proposalDetail, proposalLinks, proposalReviewProgress, proposalThreads, proposalTimeline } from "$/proposals/rpc";
 import { userAvatars } from "$/profiles";
 import { projectLiveStamp } from "$/live";
@@ -177,7 +177,7 @@ async function Conversation({ path, detail, progress, hrefs, next }: {
         <Card className="p-4"><ProposalComposer path={path} detail={detail} progress={progress} pendingCount={pendingCount} /></Card>
       </div>
       <aside className="grid min-w-0 gap-2.5" aria-label="Proposal information">
-        <MergeStatus detail={detail} path={path} next={next} links={links} />
+        <MergeStatus detail={detail} path={path} next={next} links={links} hrefs={hrefs} />
         <Card className={sidebar}>
           <h2 className="font-semibold">Reviewers</h2>
           {reviews.size === 0 ? <p className={caption}>No reviews yet.</p> : [...reviews.values()].map((review) => {
@@ -299,7 +299,7 @@ function Activity({ path, entry, detail, hrefs, avatars }: {
   );
 }
 
-function MergeStatus({ detail, path, next, links }: { detail: ProposalDetail; path: string; next?: ProposalGroup; links: ProposalLinks }) {
+function MergeStatus({ detail, path, next, links, hrefs }: { detail: ProposalDetail; path: string; next?: ProposalGroup; links: ProposalLinks; hrefs: TabHrefs }) {
   const item = detail.proposal;
   const gates = next?.gates;
   const grouped = detail.groups.length > 1;
@@ -324,7 +324,7 @@ function MergeStatus({ detail, path, next, links }: { detail: ProposalDetail; pa
           <Gate pass={gates.checks.satisfied}>{CHECKS[gates.checks.status].label}</Gate>
           <Gate pass={gates.approvals.satisfied}>{gates.approvals.count}/{gates.approvals.required} required approvals{next.approved_by.length > 0 && ` · ${next.approved_by.join(", ")}`}</Gate>
           <Gate pass={gates.conflicts.conflicted_change_ids.length === 0}>{conflictsLabel(gates)}</Gate>
-          <Gate pass={gates.signatures.unverified_change_ids.length === 0}>{signaturesLabel(gates)}</Gate>
+          <Gate pass={gates.signatures.unverified_change_ids.length === 0}><Signatures gates={gates} hrefs={hrefs} /></Gate>
           {!gates.dependencies.satisfied
             ? <Gate pass={false}><Blocking path={path} dependencies={gates.dependencies.unmerged} canEdit={detail.can_edit} /></Gate>
             : links.outgoing.some((link) => link.kind === "depends_on") && <Gate pass>All dependencies merged</Gate>}
@@ -335,6 +335,23 @@ function MergeStatus({ detail, path, next, links }: { detail: ProposalDetail; pa
       {gates && !gates.role.satisfied && <p className={caption}>Only {gates.role.required}s or users with a higher project role can merge.</p>}
       {gates && grouped && detail.groups.some((group) => group.state !== "merged" && group.id !== next.id) && <p className={caption}>Remaining groups rebase onto {item.to_bookmark}. The proposal stays open until all groups land.</p>}
     </Card>
+  );
+}
+
+/** How many of the blocked changes the merge card names. */
+const NAMED_CHANGES = 5;
+
+/** Whether the changes have accepted signatures. When some block the merge, it links to them. */
+function Signatures({ gates, hrefs }: { gates: MergeGates; hrefs: TabHrefs }) {
+  const { satisfied, unverified_change_ids: changes } = gates.signatures;
+  return (
+    <div className="min-w-0">
+      {signaturesLabel(gates)}
+      {!satisfied && <ul className="mt-1 flex flex-wrap gap-x-2 gap-y-1">
+        {changes.slice(0, NAMED_CHANGES).map((change) => <li key={change}><a className="underline" href={withSearch(hrefs.changes, new URLSearchParams({ change }))}><code>{shortId(change)}</code></a></li>)}
+        {changes.length > NAMED_CHANGES && <li>and {changes.length - NAMED_CHANGES} more</li>}
+      </ul>}
+    </div>
   );
 }
 

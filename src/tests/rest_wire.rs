@@ -104,6 +104,7 @@ fn responses_read_as_the_client_types() {
             description: "First line".into(),
             conflicted: false,
             signed: false,
+            verified: false,
             verified_signer: None,
             server_signature: None,
         }],

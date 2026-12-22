@@ -9,14 +9,16 @@
 //!
 //! The private key is `commit-signing.key` in the data directory, created on the first start.
 //! `server_signing_keys` keeps the public key of every key the server ever used, so replacing
-//! the key leaves old signatures valid unless it is revoked.
+//! the key leaves old signatures valid unless it is revoked. One of them is current, the one that
+//! is not retired: [`ServerSigner::ensure_current`] comes before anything is signed.
 //!
 //! `server_signatures` keeps whose work each commit is ([`Original`]): who signed the commits it
 //! replaced, with which key, and for whom the server had written them. [`settle`] has the rule of
 //! when the server's signature counts, and every reader of signatures goes through it.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -26,7 +28,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait as _, ColumnTrait as _, ConnectionTrait, DatabaseConnection, DbErr,
     EntityTrait as _, FromQueryResult, IntoActiveModel as _, QueryFilter as _, QueryOrder as _,
-    Set,
+    Set, SqliteTransactionMode, TransactionOptions, TransactionTrait as _,
 };
 use serde::{Deserialize, Serialize};
 use ssh_key::private::Ed25519Keypair;
@@ -36,7 +38,7 @@ use treat::axum::response::{IntoResponse as _, Response};
 
 use crate::AppState;
 use crate::server::db;
-use crate::server::entities::{server_signature, server_signing_key};
+use crate::server::entities::{server_signature, server_signing_key, signing_key};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::key_file;
 use crate::server::query::statement;
@@ -56,19 +58,29 @@ pub struct ServerSigner {
 }
 
 impl ServerSigner {
-    /// Loads the key from `dir`, creating it on the first start, and registers its public key.
-    /// Fails for a retired key, which an old copy of the file can bring back.
+    /// Loads the key from `dir`, creating it on the first start, and makes it the current one.
+    /// Fails for a retired key, which an old copy of the file can bring back, and for one that a
+    /// user registered.
+    ///
+    /// Any other key is retired, so one whose file was lost, or whose replacement was interrupted
+    /// ([`rotate`]), is not taken for the current key and can be revoked by itself.
     pub async fn open(dir: &Path, db: &DatabaseConnection) -> anyhow::Result<Self> {
         let path = dir.join(KEY_FILE);
-        let file = key_file::load_or_create(&path)?;
-        let signer = Self::from_seed(file.key);
-        let row = signer.register(db).await?;
-        anyhow::ensure!(
-            row.retired_at.is_none(),
-            "{} holds the retired key {}; run `shelter-server signing-key rotate`",
-            path.display(),
-            row.fingerprint
-        );
+        let signer = Self::from_seed(key_file::load_or_create(&path)?.key);
+        let retired = signer.make_current(db, false).await.with_context(|| {
+            format!(
+                "cannot sign with {}; `shelter-server signing-key rotate` replaces it",
+                path.display()
+            )
+        })?;
+        for key in retired {
+            tracing::warn!(
+                "the commit signing key {key} is not in {} any more. It is retired now, and its \
+                 signatures still count. If it leaked, run `shelter-server signing-key revoke \
+                 {key}`",
+                path.display()
+            );
+        }
         Ok(signer)
     }
 
@@ -82,32 +94,88 @@ impl ServerSigner {
         self.key.fingerprint(HashAlg::Sha256).to_string()
     }
 
-    /// The row of this key, inserted unless it exists.
-    pub(crate) async fn register(
+    /// Makes this the one key that is not retired, in one transaction: registers it if it is new,
+    /// and retires the others, or with `revoke` revokes them too. Gives the fingerprints of those.
+    pub(crate) async fn make_current(
         &self,
         db: &DatabaseConnection,
-    ) -> anyhow::Result<server_signing_key::Model> {
+        revoke: bool,
+    ) -> anyhow::Result<Vec<String>> {
         let fingerprint = self.fingerprint();
-        if let Some(row) = server_signing_key::Entity::find_by_id(fingerprint.clone())
-            .one(db)
-            .await?
+        let now = Utc::now();
+        let txn = db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        let registered = signing_key::Entity::find()
+            .filter(signing_key::Column::Fingerprint.eq(fingerprint.clone()))
+            .one(&txn)
+            .await?;
+        anyhow::ensure!(
+            registered.is_none(),
+            "a user registered the key {fingerprint} as their own"
+        );
+        let mut current = server_signing_key::Entity::find()
+            .filter(server_signing_key::Column::RetiredAt.is_null())
+            .all(&txn)
+            .await?;
+        if let Some(own) = current
+            .iter()
+            .position(|key| key.fingerprint == fingerprint)
         {
-            return Ok(row);
+            current.swap_remove(own);
+        } else {
+            anyhow::ensure!(
+                !is_server_key(&txn, &fingerprint).await?,
+                "the key {fingerprint} is retired"
+            );
+            server_signing_key::ActiveModel {
+                fingerprint: Set(fingerprint),
+                public_key: Set(self
+                    .key
+                    .public_key()
+                    .to_openssh()
+                    .context("cannot encode the server signing key")?
+                    .trim()
+                    .to_owned()),
+                created_at: Set(now),
+                retired_at: Set(None),
+                revoked_at: Set(None),
+            }
+            .insert(&txn)
+            .await?;
         }
-        let row = server_signing_key::ActiveModel {
-            fingerprint: Set(fingerprint),
-            public_key: Set(self
-                .key
-                .public_key()
-                .to_openssh()
-                .context("cannot encode the server signing key")?
-                .trim()
-                .to_owned()),
-            created_at: Set(Utc::now()),
-            retired_at: Set(None),
-            revoked_at: Set(None),
-        };
-        Ok(row.insert(db).await?)
+        let mut replaced = Vec::with_capacity(current.len());
+        for key in current {
+            replaced.push(key.fingerprint.clone());
+            let mut key = key.into_active_model();
+            key.retired_at = Set(Some(now));
+            if revoke {
+                key.revoked_at = Set(Some(now));
+            }
+            key.update(&txn).await?;
+        }
+        txn.commit().await?;
+        Ok(replaced)
+    }
+
+    /// Fails unless this is still the current key: `signing-key rotate` replaces it in the
+    /// database and on disk, and a running server keeps the old one. Call before signing, or
+    /// before promising to.
+    pub async fn ensure_current<C: ConnectionTrait>(&self, db: &C) -> ApiResult<()> {
+        let current = server_signing_key::Entity::find_by_id(self.fingerprint())
+            .filter(server_signing_key::Column::RetiredAt.is_null())
+            .one(db)
+            .await?;
+        if current.is_none() {
+            return Err(ApiError::internal(
+                "the commit signing key of this server was replaced; restart the server to load \
+                 the new one",
+            ));
+        }
+        Ok(())
     }
 
     /// The armored signature of the commit `data` (without a `gpgsig` header).
@@ -419,10 +487,11 @@ pub enum SigningKeyCommand {
     },
 }
 
-/// Runs the `signing-key` subcommand.
+/// Runs the `signing-key` subcommand on the data directory `dir`.
 pub async fn run(storage: Arc<Storage>, dir: &Path, args: SigningKeyArgs) -> anyhow::Result<()> {
     let db = db::connect_sqlite(storage.pool().clone());
     db::sync_schema(&db).await?;
+    println!("Data directory: {}", std::path::absolute(dir)?.display());
     match args.command {
         SigningKeyCommand::List => {
             let keys = server_signing_key::Entity::find()
@@ -439,8 +508,14 @@ pub async fn run(storage: Arc<Storage>, dir: &Path, args: SigningKeyArgs) -> any
             }
         }
         SigningKeyCommand::Rotate { revoke } => {
-            let new = rotate(dir, &db, revoke).await?;
-            println!("Commits are now signed with {}", new.fingerprint());
+            let rotated = rotate(dir, &db, revoke).await?;
+            for key in rotated.replaced {
+                println!("{} {key}", if revoke { "Revoked" } else { "Retired" });
+            }
+            println!(
+                "Commits are now signed with {}",
+                rotated.signer.fingerprint()
+            );
         }
         SigningKeyCommand::Revoke { fingerprint } => {
             revoke_key(&db, &fingerprint).await?;
@@ -450,34 +525,61 @@ pub async fn run(storage: Arc<Storage>, dir: &Path, args: SigningKeyArgs) -> any
     Ok(())
 }
 
-/// Replaces the key file in `dir` with a new key, and retires every other key. The file is
-/// replaced first: when the rows fail, running it again finishes the job.
+/// What [`rotate`] did.
+pub(crate) struct Rotated {
+    pub signer: ServerSigner,
+    /// The keys it retired, or revoked.
+    pub replaced: Vec<String>,
+}
+
+/// Replaces the key file in `dir` with a new key, and retires the current key, or with `revoke`
+/// revokes it, which fails when there is none.
+///
+/// The file is replaced first. When the rows fail, nothing else has changed, and running it again
+/// finishes the job. A server started before that retires the old key ([`ServerSigner::open`]),
+/// and [`revoke_key`] is then what revokes it.
 pub(crate) async fn rotate(
     dir: &Path,
     db: &DatabaseConnection,
     revoke: bool,
-) -> anyhow::Result<ServerSigner> {
+) -> anyhow::Result<Rotated> {
+    if revoke {
+        let current = server_signing_key::Entity::find()
+            .filter(server_signing_key::Column::RetiredAt.is_null())
+            .one(db)
+            .await?;
+        anyhow::ensure!(
+            current.is_some(),
+            "there is no current key to revoke in {}",
+            dir.display()
+        );
+    }
+    let next = dir.join(format!("{KEY_FILE}.new"));
+    // A leftover of an interrupted run may have leaked like the key it was to replace.
+    match std::fs::remove_file(&next) {
+        Err(err) if err.kind() != ErrorKind::NotFound => {
+            return Err(err).with_context(|| format!("failed to remove {}", next.display()));
+        }
+        _ => {}
+    }
+    let file = key_file::load_or_create(&next)?;
+    anyhow::ensure!(
+        file.created,
+        "{} appeared meanwhile; is another rotate running?",
+        next.display()
+    );
+    let signer = ServerSigner::from_seed(file.key);
     let path = dir.join(KEY_FILE);
-    let next: PathBuf = dir.join(format!("{KEY_FILE}.new"));
-    let signer = ServerSigner::from_seed(key_file::load_or_create(&next)?.key);
     std::fs::rename(&next, &path)
         .with_context(|| format!("failed to replace {}", path.display()))?;
-    signer.register(db).await?;
-    let now = Utc::now();
-    let replaced = server_signing_key::Entity::find()
-        .filter(server_signing_key::Column::Fingerprint.ne(signer.fingerprint()))
-        .filter(server_signing_key::Column::RetiredAt.is_null())
-        .all(db)
-        .await?;
-    for key in replaced {
-        let mut key = key.into_active_model();
-        key.retired_at = Set(Some(now));
-        if revoke {
-            key.revoked_at = Set(Some(now));
-        }
-        key.update(db).await?;
-    }
-    Ok(signer)
+    let replaced = signer.make_current(db, revoke).await.with_context(|| {
+        format!(
+            "{} holds a new key, but the old one still counts; run this command again before you \
+             start the server",
+            path.display()
+        )
+    })?;
+    Ok(Rotated { signer, replaced })
 }
 
 /// Revokes the retired key `fingerprint`.

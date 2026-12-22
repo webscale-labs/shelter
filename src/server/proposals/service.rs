@@ -2097,6 +2097,7 @@ pub async fn detail(
             description,
             conflicted: commit.conflicted,
             signed: commit.signed,
+            verified: commit.is_verified(inputs.rules.server_signed),
             verified_signer: commit.signature.signer().map(str::to_owned),
             server_signature: commit
                 .signature

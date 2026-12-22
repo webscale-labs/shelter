@@ -112,6 +112,7 @@ use crate::routes::middleware_24c4b8ddbcb25a03 as project_pages;
 use crate::routes::route_02809f5bc2684887 as protocol_projects;
 use crate::routes::route_0b521e4c124e7ff6 as protocol_project;
 use crate::routes::route_3dc8cb06b4760635 as protocol_info;
+use crate::routes::route_5c9c9d4901ff4309 as server_signing_keys;
 use crate::routes::route_9ae973036ae869cc as rest_project;
 use crate::routes::route_f0511d686b7de4b2 as healthz;
 
@@ -153,7 +154,7 @@ impl TestStore {
         let (auth, auth_runtime) =
             build_auth(db.clone(), self.storage.pool().clone(), auth_config).unwrap();
         let signer = ServerSigner::from_seed([8u8; 32]);
-        signer.register(&db).await.unwrap();
+        signer.make_current(&db, false).await.unwrap();
         let state = AppState {
             registry: Arc::new(Registry::new(self.storage.clone(), limits)),
             db,
@@ -605,6 +606,14 @@ fn router(state: AppState) -> Router {
                     )
                 },
             ),
+        )
+        .route(
+            "/api/v1/server-signing-keys",
+            routing::get(|State(state): State<Arc<AppState>>, request: Request| async move {
+                let (parts, _) = request.into_parts();
+                let caller = caller::<ReadCaller>(&state, &parts).await?;
+                Ok::<_, Response>(server_signing_keys::get::handler(State(state), caller).await)
+            }),
         )
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(from_fn_with_state(state.clone(), project_pages_middleware))

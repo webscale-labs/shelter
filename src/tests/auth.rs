@@ -803,3 +803,29 @@ async fn the_new_project_form_refuses_a_subproject_path() {
     let stored = store.storage.list_projects(Listing::WithSubprojects, "", "", 10).await;
     assert!(stored.unwrap().is_empty());
 }
+
+/// A first commit that the server can't sign leaves no project without its trunk behind.
+#[tokio::test]
+async fn a_server_with_a_replaced_signing_key_creates_no_project() {
+    let store = TestStore::new().await;
+    let state = state_with_leah(&store).await;
+    let (leah, cookies) = run_github_oauth_flow(&state, "code_leah").await.unwrap();
+    let context = context_with_cookies(&state, &cookies);
+    let dir = tempfile::tempdir().unwrap();
+    crate::server::server_signing::rotate(dir.path(), &state.db, false)
+        .await
+        .unwrap();
+    let form = NewProjectForm {
+        owner: leah.username.clone(),
+        name: "tools".to_owned(),
+        description: String::new(),
+        trunk: true,
+        flake: false,
+        readme: true,
+    };
+    let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
+    let signed_in = SignedIn::from_treat_request(&context, &state).await.unwrap();
+    let refused = new_project::create_project(&state, Extract::for_test(signed_in), form).await;
+    assert!(matches!(refused, Err(ActionError::Error(_))), "{refused:?}");
+    assert!(store.storage.list_projects("", "", 10).await.unwrap().is_empty());
+}

@@ -161,11 +161,6 @@ impl KeyRing {
         Ok(KeyRing { keys, server_keys })
     }
 
-    /// Whether signatures of the server's key `fingerprint` verify.
-    pub fn trusts_server_key(&self, fingerprint: &str) -> bool {
-        self.server_keys.contains(fingerprint)
-    }
-
     /// Whether `fingerprint` is a registered key of the user `user_id`, who is not banned.
     pub fn accepts(&self, fingerprint: &str, user_id: &UserId) -> bool {
         self.keys
