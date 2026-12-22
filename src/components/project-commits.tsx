@@ -20,8 +20,9 @@ export async function CommitDiff({ path, rev }: { path: string; rev: string }) {
   const { commit } = diff;
   const trunkId = (await trunk)?.commit.commitId;
   const body = commit.description.split("\n").slice(1).join("\n").trim();
+  // Without the key, files folded in one change would stay folded in its parent.
   return (
-    <div className="flex min-w-0 flex-col gap-3">
+    <div key={commit.commitId} className="flex min-w-0 flex-col gap-3">
       <CommitLine commit={commit} />
       {body && (
         <Card size="sm" className="px-4 py-3">

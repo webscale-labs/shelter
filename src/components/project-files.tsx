@@ -187,7 +187,8 @@ function FileBody({ view, file, raw }: { view: PathView; file: File; raw: string
   }
   return (
     <>
-      <FileView path={view.path} text={file.text} />
+      {/* Without the key, a selected line would stay selected in the next file. */}
+      <FileView key={`${view.commit.commitId}:${view.path}`} path={view.path} text={file.text} />
       {file.truncated && (
         <p className="border-t px-3 py-2 text-caption text-muted-foreground">
           Showing the first {formatSize(file.text.length)} of {formatSize(file.size)}.{" "}

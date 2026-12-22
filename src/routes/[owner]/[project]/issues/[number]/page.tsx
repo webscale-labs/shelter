@@ -1,3 +1,5 @@
+import { Fragment } from "react";
+
 import { issueDetail } from "$/issues";
 import { projectLiveStamp } from "$/live";
 import { LiveRefresh } from "@/components/live-refresh";
@@ -12,10 +14,11 @@ export default async function IssuePage({ request, response }: PageProps) {
   const detail = number === null ? null : await issueDetail(path, number);
   if (detail === null) return response.notFound();
   const live = await projectLiveStamp.reactive(path);
+  // Without the key, the reply form would keep the issue that the viewer came from.
   return (
-    <>
+    <Fragment key={`${path}#${number}`}>
       <LiveRefresh seed={live} />
       <ProjectIssueDetail path={path} detail={detail} />
-    </>
+    </Fragment>
   );
 }

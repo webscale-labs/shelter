@@ -83,8 +83,10 @@ export async function ProjectProposal({ path: project, number: id, tab: active, 
   const next = detail.groups.find((group) => group.gates?.is_next);
   const conflict = detail.commits.find((change) => change.conflicted);
   const counts = { conversation: null, files: item.state === "merged" ? null : progress.file_count, changes: item.change_count, evolution: item.revision, checks: null };
+  // The router keeps the client state of a route from one of its pages to the next, so without the key
+  // a form here would still write to the proposal that linked to this one. The tabs share the key.
   return (
-    <section aria-label="Proposal detail" className="flex min-w-0 flex-col gap-5">
+    <section key={`${path}#${number}`} aria-label="Proposal detail" className="flex min-w-0 flex-col gap-5">
       <SearchArea />
       <LiveRefresh seed={live} />
       <header className="grid min-w-0 gap-3">
