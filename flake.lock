@@ -34,6 +34,19 @@
     },
     "nixpkgs_2": {
       "locked": {
+        "lastModified": 1794042290,
+        "narHash": "sha256-VZ8WvA9m3XN36juXyg/GwbDRU2OezOHJlXpJCXkccv0=",
+        "rev": "f4a03c008967841f2a0b3cb7c436fc6fc31671f6",
+        "type": "tarball",
+        "url": "https://releases.nixos.org/nixos/unstable/nixos-26.11pre1113206.f4a03c008967/nixexprs.tar.zst"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://channels.nixos.org/nixos-unstable/nixexprs.tar.zst"
+      }
+    },
+    "nixpkgs_3": {
+      "locked": {
         "lastModified": 1787394516,
         "narHash": "sha256-pRGOQSClnXNI2iLUG6DYpsGvYcuw0drOutVZFTJNw90=",
         "owner": "NixOS",
@@ -48,7 +61,7 @@
         "type": "github"
       }
     },
-    "nixpkgs_3": {
+    "nixpkgs_4": {
       "locked": {
         "lastModified": 1744536153,
         "narHash": "sha256-awS2zRgF4uTwrOKwwiJcByDzDOdo3Q1rPZbiHQg/N38=",
@@ -66,22 +79,42 @@
     },
     "playpen": {
       "inputs": {
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "rom": "rom"
       },
       "locked": {
-        "lastModified": 1796193380,
-        "narHash": "sha256-EZ+y4kX+6c8ttstqc+TC9WB0j6L3HOA5u56Dz070HQQ=",
+        "lastModified": 1797977635,
+        "narHash": "sha256-mnlyH/MlywUlrOqNxZ4Z+oBCYFd+DWRT7j3lVKBFOt0=",
         "ref": "refs/heads/master",
-        "rev": "aa6fe59cbaaab3cbbe37e54f5c3f865d9869d7cd",
-        "revCount": 12,
+        "rev": "11ddc87d79de0531f6b4d9b045c577c929a6573f",
+        "revCount": 59,
         "type": "git",
         "url": "ssh://git@github.com/webscale-labs/playpen.git"
       },
       "original": {
         "ref": "refs/heads/master",
-        "rev": "aa6fe59cbaaab3cbbe37e54f5c3f865d9869d7cd",
+        "rev": "11ddc87d79de0531f6b4d9b045c577c929a6573f",
         "type": "git",
         "url": "ssh://git@github.com/webscale-labs/playpen.git"
+      }
+    },
+    "rom": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_2"
+      },
+      "locked": {
+        "lastModified": 1794825357,
+        "narHash": "sha256-KRYqHqIOlfcpkxDTQJT7FDlmNpucexRlgWF24AvajuI=",
+        "owner": "manic-systems",
+        "repo": "rom",
+        "rev": "243f994c06a760e1efdbed632306c7ea5e82c212",
+        "type": "github"
+      },
+      "original": {
+        "owner": "manic-systems",
+        "repo": "rom",
+        "rev": "243f994c06a760e1efdbed632306c7ea5e82c212",
+        "type": "github"
       }
     },
     "root": {
@@ -96,7 +129,7 @@
     },
     "rust-overlay": {
       "inputs": {
-        "nixpkgs": "nixpkgs_3"
+        "nixpkgs": "nixpkgs_4"
       },
       "locked": {
         "lastModified": 1794733384,
@@ -114,7 +147,7 @@
     },
     "treat": {
       "inputs": {
-        "nixpkgs": "nixpkgs_2",
+        "nixpkgs": "nixpkgs_3",
         "nixpkgs-kache": "nixpkgs-kache",
         "rust-overlay": "rust-overlay"
       },
