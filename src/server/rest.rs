@@ -44,7 +44,9 @@
 //!
 //! A repeated query parameter takes its first value ([`api::param`]).
 //!
-//! Every request needs a caller ([`ApiCaller`](crate::server::auth::ApiCaller): a browser
+//! Visitors without an account read the releases, the Nix cache, the refs, and single commits and
+//! their files of a public project; anything else answers them `401 unauthorized`. Every other
+//! request needs a caller ([`ApiCaller`](crate::server::auth::ApiCaller): a browser
 //! session or a bearer token; reads also take an API token as the HTTP Basic password,
 //! [`ReadCaller`](crate::server::auth::ReadCaller), for `netrc`), who is also the viewer of a
 //! proposal's merge gates.
@@ -177,6 +179,7 @@ use crate::server::reads;
 use crate::server::releases;
 use crate::server::releases::{ReleaseBody, ReleasePatch};
 use crate::server::repo::files;
+use crate::server::visitors;
 
 pub const MAX_JSON_BODY: u64 = 1 << 20;
 
@@ -219,54 +222,65 @@ fn plain(text: impl Into<String>) -> Response {
 /// `/api/v1/projects/`.
 pub async fn project_get(
     state: &AppState,
-    caller: &user::Model,
+    caller: Option<&user::Model>,
     segments: &[String],
     query: &QueryPairs,
 ) -> Response {
-    resource(state, caller, segments, query)
-        .await
-        .unwrap_or_else(error_response)
+    let limit = &state.registry.caches().visitor_transfers;
+    let answer = async {
+        let permit = visitors::admit(limit, caller.map(|caller| &caller.id)).await?;
+        let response = resource(state, caller, segments, query).await?;
+        Ok(visitors::hold(response, permit))
+    };
+    answer.await.unwrap_or_else(error_response)
 }
 
 async fn resource(
     state: &AppState,
-    caller: &user::Model,
+    caller: Option<&user::Model>,
     segments: &[String],
     query: &QueryPairs,
 ) -> ApiResult<Response> {
     let (path, resource) = split_resource(segments);
-    let path = access::project_path(state, &caller.id, &path.join("/")).await?;
+    let path =
+        access::project_path(state, caller.map(|caller| &caller.id), &path.join("/")).await?;
     let parts: Vec<&str> = resource.iter().map(String::as_str).collect();
+    if caller.is_none() {
+        check_visitor(&parts)?;
+    }
+    let user = || caller.ok_or_else(access::sign_in_required);
     match parts.as_slice() {
         ["proposals"] => {
             let filter = ProposalFilter {
                 repo: Some(ProposalRepo::of(path.as_str())),
                 state: param(query, "state").map(proposal_state).transpose()?,
-                author: param(query, "author").map(|author| match author {
-                    AUTHOR_CALLER => caller.username.clone(),
-                    author => author.to_owned(),
-                }),
+                author: param(query, "author")
+                    .map(|author| match author {
+                        AUTHOR_CALLER => Ok(user()?.username.clone()),
+                        author => Ok::<_, ApiError>(author.to_owned()),
+                    })
+                    .transpose()?,
                 source_ref: param(query, "source_ref").map(str::to_owned),
                 sort: ProposalSort::Recent,
                 offset: number(query, "offset")?.map_or(0, |offset| offset as u64),
                 limit: number(query, "limit")?.map(|limit| limit as u64),
                 ..ProposalFilter::default()
             };
-            Ok(json(&service::list(state, caller, &path, filter).await?))
+            Ok(json(&service::list(state, user()?, &path, filter).await?))
         }
         ["proposals", n] => {
             let number = proposal_number(n)?;
-            Ok(json(&service::detail(state, caller, &path, number).await?))
+            Ok(json(&service::detail(state, user()?, &path, number).await?))
         }
         ["proposals", n, "links"] => {
             let number = proposal_number(n)?;
-            Ok(json(&links::list(state, caller, &path, number).await?))
+            Ok(json(&links::list(state, user()?, &path, number).await?))
         }
         ["proposals", n, "threads"] => {
             let revision = number(query, "revision")?.map(|version| version as i64);
             let number = proposal_number(n)?;
             Ok(json(
-                &threads::list(state, caller, &path, number, revision).await?,
+                &threads::list(state, user()?, &path, number, revision).await?,
             ))
         }
         ["proposals", n, "reviews"] => {
@@ -276,19 +290,19 @@ async fn resource(
         ["proposals", n, "progress"] => {
             let number = proposal_number(n)?;
             Ok(json(
-                &reviews::progress(state, caller, &path, number).await?,
+                &reviews::progress(state, user()?, &path, number).await?,
             ))
         }
         ["proposals", n, "timeline"] => {
             let number = proposal_number(n)?;
             Ok(json(
-                &reviews::timeline(state, caller, &path, number).await?,
+                &reviews::timeline(state, user()?, &path, number).await?,
             ))
         }
         ["proposals", n, "evolution"] => {
             let number = proposal_number(n)?;
             Ok(json(
-                &evolution::evolution(state, caller, &path, number).await?,
+                &evolution::evolution(state, user()?, &path, number).await?,
             ))
         }
         ["proposals", n, "interdiff"] => {
@@ -361,6 +375,17 @@ async fn resource(
             Ok(raw_response(rev, &file_path, raw))
         }
         _ => Err(unknown_resource(&Method::GET, resource)),
+    }
+}
+
+/// Refuses a visitor without an account every resource that is slow or has no end of forms, by
+/// the rules of the pages ([`visitors`]).
+fn check_visitor(parts: &[&str]) -> ApiResult<()> {
+    match parts {
+        ["refs"] | ["commits", _] | ["nix-cache", ..] | ["releases", ..] => Ok(()),
+        ["revisions" | "diff", rev @ ..] => visitors::check_rev(None, Some(&rev.join("/"))),
+        ["files" | "raw" | "flake", rev, ..] => visitors::check_rev(None, Some(rev)),
+        _ => Err(access::sign_in_required()),
     }
 }
 

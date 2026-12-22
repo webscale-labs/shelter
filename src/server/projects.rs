@@ -33,7 +33,7 @@ use shelter_proto::pb;
 
 use crate::AppState;
 use crate::server::access;
-use crate::server::auth::SignedIn;
+use crate::server::auth::{SignedIn, Visitor};
 use crate::server::entities::{issue, project, project_collaborator, proposal, user, work_item};
 use crate::server::enums::{IssueState, ProjectRole, ProjectVisibility, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
@@ -107,23 +107,24 @@ pub struct ProjectHeader {
     pub has_wiki: bool,
 }
 
-/// The header of the project at `path` for the signed-in viewer, or `None` when no project that
+/// The header of the project at `path` for the viewer, or `None` when no project that
 /// they may read has that path.
 #[treat::rpc]
 pub async fn project_header(
     state: &AppState,
-    signed_in: treat::extract::Extract<SignedIn>,
+    visitor: treat::extract::Extract<Visitor>,
     path: String,
 ) -> treat::Result<Option<ProjectHeader>> {
-    Ok(read_project_header(&state.db, signed_in.user(), &path).await?)
+    Ok(read_project_header(&state.db, visitor.user(), &path).await?)
 }
 
-pub async fn read_project_header<C: ConnectionTrait>(
+pub async fn read_project_header<'a, C: ConnectionTrait>(
     db: &C,
-    viewer: &user::Model,
+    viewer: impl Into<Option<&'a user::Model>>,
     path: &str,
 ) -> Result<Option<ProjectHeader>, DbErr> {
-    let Some(row) = access::find(db, &viewer.id, path).await? else {
+    let viewer = viewer.into();
+    let Some(row) = access::find(db, viewer.map(|viewer| &viewer.id), path).await? else {
         return Ok(None);
     };
     let row = governing(db, &row).await?.into_owned();
@@ -140,7 +141,7 @@ pub async fn read_project_header<C: ConnectionTrait>(
         .count(db)
         .await?;
     Ok(Some(ProjectHeader {
-        can_maintain: can_maintain(db, &row.id, viewer).await?,
+        can_maintain: maintains(db, &row.id, viewer).await?,
         has_wiki: subprojects::wiki(db, &row).await?.is_some(),
         path: row.path,
         description: row.description,
@@ -250,6 +251,18 @@ pub async fn can_maintain<C: ConnectionTrait>(
     Ok(role_of(db, project_id, user)
         .await?
         .is_some_and(|role| role >= ProjectRole::Maintainer))
+}
+
+/// [`can_maintain`] for a viewer who may have no account.
+pub async fn maintains<C: ConnectionTrait>(
+    db: &C,
+    project_id: &ProjectId,
+    viewer: Option<&user::Model>,
+) -> Result<bool, DbErr> {
+    match viewer {
+        Some(viewer) => can_maintain(db, project_id, viewer).await,
+        None => Ok(false),
+    }
 }
 
 /// Every user [`can_maintain`] accepts for `project`.

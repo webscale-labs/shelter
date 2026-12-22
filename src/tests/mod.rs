@@ -97,7 +97,7 @@ use crate::server::auth::ApiCaller;
 use crate::server::auth::AuthConfig;
 use crate::server::auth::GitHubEndpoints;
 
-use crate::server::auth::ReadCaller;
+use crate::server::auth::{ReadCaller, RestReader};
 use crate::server::auth::ShelterUsers;
 use crate::server::auth::build_auth;
 use crate::server::db;
@@ -284,6 +284,15 @@ async fn caller<T: FromTreatRequest<AppState, Rejection = treat::Error>>(
         .await
         .map(Extract::for_test)
         .map_err(IntoResponse::into_response)
+}
+
+/// The guard `T` of a request with `context`, which the called function's parameter picks: a signed-in
+/// user passes for a visitor too.
+pub(crate) async fn guard<T>(context: &treat::RequestContext, state: &AppState) -> Extract<T>
+where
+    T: FromTreatRequest<AppState, Rejection = treat::Error>,
+{
+    Extract::for_test(T::from_treat_request(context, state).await.unwrap())
 }
 
 /// The segments of the catch-all param of a request to `{prefix}/...`, each percent-decoded on
@@ -560,7 +569,7 @@ fn router(state: AppState) -> Router {
                  query: Query<QueryPairs>,
                  request: Request| async move {
                     let (parts, _) = request.into_parts();
-                    let caller = caller::<ReadCaller>(&state, &parts).await?;
+                    let caller = caller::<RestReader>(&state, &parts).await?;
                     let params = rest_project::Params {
                         rest: catch_all(&parts, REST_PROJECTS),
                     };

@@ -97,7 +97,9 @@ pub struct Limits {
     pub jj_jobs: usize,
     /// jj jobs running at once for one project.
     pub jj_project_jobs: usize,
-    /// Protocol and Git requests of visitors without an account that run at once in the process,
+    /// Reads for the pages of visitors without an account that run at once in the process.
+    pub visitor_reads: usize,
+    /// Protocol, Git, and REST requests of visitors without an account that run at once in the process,
     /// each until its response is sent.
     pub visitor_transfers: usize,
     /// Largest page of a revset evaluation.
@@ -148,6 +150,7 @@ impl Default for Limits {
             jj_loaded_ops: 4,
             jj_jobs: 32,
             jj_project_jobs: 4,
+            visitor_reads: 16,
             visitor_transfers: 16,
             revset_page_rows: 1000,
             revset_timeout: std::time::Duration::from_secs(10),
@@ -231,7 +234,9 @@ pub struct Caches {
     pub(crate) scratch: Arc<ScratchBudget>,
     /// Permits of the jj jobs of the process.
     pub(crate) jj_jobs: Arc<tokio::sync::Semaphore>,
-    /// Permits of the protocol and Git requests of visitors ([`crate::server::visitors`]).
+    /// Permits of the reads for the pages of visitors ([`crate::server::visitors`]).
+    pub(crate) visitor_reads: Arc<tokio::sync::Semaphore>,
+    /// Permits of the protocol, Git, and REST requests of visitors.
     pub(crate) visitor_transfers: Arc<tokio::sync::Semaphore>,
     /// The texts of wikis, for their search.
     pub(crate) wiki_texts: crate::server::wiki_search::WikiTexts,
@@ -253,6 +258,7 @@ impl Caches {
             reads: crate::server::cache::ReadCache::new(read_entries),
             scratch: Arc::new(ScratchBudget::new(limits.jj_scratch_bytes)),
             jj_jobs: Arc::new(tokio::sync::Semaphore::new(limits.jj_jobs.max(1))),
+            visitor_reads: Arc::new(tokio::sync::Semaphore::new(limits.visitor_reads)),
             visitor_transfers: Arc::new(tokio::sync::Semaphore::new(limits.visitor_transfers)),
             wiki_texts: crate::server::wiki_search::WikiTexts::new(limits.wiki_text_cache_bytes),
         }

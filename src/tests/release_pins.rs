@@ -1262,7 +1262,7 @@ async fn the_forms_put_a_refused_version_at_its_field() {
     let viewer =
         async || Extract::for_test(SignedIn::from_treat_request(&context, &state).await.unwrap());
     let bookmarks =
-        async || releases::release_wiki_bookmarks(&state, viewer().await, PARENT.into()).await;
+        async || releases::release_wiki_bookmarks(&state, super::guard(&context, &state).await, PARENT.into()).await;
     assert_eq!(bookmarks().await.unwrap(), None);
     create_wiki(&state, PARENT).await;
     push_pack(&app, WIKI, pack, main()).await;

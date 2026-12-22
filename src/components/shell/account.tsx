@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { useForm } from "@treatjs/react";
+import { useRequest } from "$routes";
 import { signOut } from "$/auth";
 import type { ShellViewer } from "$/viewer";
 
@@ -27,7 +28,7 @@ import { Separator } from "@/components/ui/separator";
 import { useTheme } from "@/components/ui/theme-switcher";
 import { ViewerContext } from "@/components/wiki/drafts";
 
-import { siteLinks } from "./links";
+import { siteLinks, signInHref } from "./links";
 import { MenuSheetRow, MenuSheetSection } from "./menu-sheet";
 
 type AccountSection = {
@@ -212,6 +213,32 @@ export function AccountMenu({ viewer }: { viewer: ShellViewer }) {
           <DropdownMenuItem onClick={signOutNow}>Sign out</DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+    </>
+  );
+}
+
+/** The sign-in page, which leads back to this page. */
+function useSignInHref() {
+  const { pathname, searchParams } = useRequest();
+  return signInHref(pathname, searchParams);
+}
+
+/** What a visitor without an account has in place of the account menu. */
+export function SignInButton() {
+  return (
+    <Button variant="secondary" size="xl" render={<a href={useSignInHref()} />}>
+      Sign in
+    </Button>
+  );
+}
+
+export function VisitorSheetSections() {
+  return (
+    <>
+      <MenuSheetSection label="Theme">
+        <ThemeSheetChoice />
+      </MenuSheetSection>
+      <MenuSheetRow title="Sign in" href={useSignInHref()} />
     </>
   );
 }

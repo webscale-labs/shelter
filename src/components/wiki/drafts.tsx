@@ -9,7 +9,7 @@ import { CopyButton } from "@/components/ui/copy-button";
 import { type Draft, dropDraft, keepDraft, openEditor, useAnyDraft, useDrafts } from "@/lib/drafts";
 import { wikiEditHref } from "@/lib/project-route";
 
-/** Whose drafts the page may show. */
+/** Whose drafts the page may show; `null` for a visitor without an account. */
 export const ViewerContext = React.createContext<string | null>(null);
 
 export function useViewerId(): string {
@@ -115,7 +115,13 @@ function DraftActions({ draft, children }: { draft: Draft; children: React.React
  * found again after a sign-in, which leads elsewhere, and when its project can't be read any more.
  */
 export function DraftNotice() {
-  const [draft, ...more] = useDrafts(useViewerId(), null);
+  // Without an account, nobody's drafts may be shown, or deleted as another user's.
+  const viewer = React.useContext(ViewerContext);
+  return viewer === null ? null : <ViewerDraftNotice viewer={viewer} />;
+}
+
+function ViewerDraftNotice({ viewer }: { viewer: string }) {
+  const [draft, ...more] = useDrafts(viewer, null);
   if (draft === undefined) return null;
   return (
     <Alert tone="accent">

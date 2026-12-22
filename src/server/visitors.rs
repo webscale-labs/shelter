@@ -1,5 +1,6 @@
-//! The limit on what visitors without an account make the server do. It is apart from the limits
-//! of everyone else, so a crawler slows down only other visitors.
+//! What visitors without an account may make the server do: which revisions they may name
+//! ([`check_rev`]), and how much at once ([`admit`]). Their limits are apart from those of everyone
+//! else, so a crawler slows down only other visitors.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +11,10 @@ use treat::axum::body::{Body, HttpBody as _};
 use treat::axum::http::{HeaderValue, StatusCode, header};
 use treat::axum::response::Response;
 
+use crate::AppState;
+use crate::server::access;
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::storage::ProjectPath;
 use crate::server::typeid::UserId;
 
 /// How long a visitor's request waits for others to end.
@@ -41,6 +45,40 @@ pub async fn admit(
     }
 }
 
+/// `path` as the path of a project that `user` may read ([`access::project_path`]), with the
+/// permit of a page's read, to hold while it runs.
+pub async fn page_read(
+    state: &AppState,
+    user: Option<&UserId>,
+    path: &str,
+) -> ApiResult<(ProjectPath, Option<OwnedSemaphorePermit>)> {
+    let path = access::project_path(state, user, path).await?;
+    let permit = admit(&state.registry.caches().visitor_reads, user).await?;
+    Ok((path, permit))
+}
+
+/// Refuses a visitor any `rev` but the trunk, a bookmark, a tag, a change, or a commit. Other
+/// revsets can search the whole history, and have no end of spellings.
+pub fn check_rev(user: Option<&UserId>, rev: Option<&str>) -> ApiResult<()> {
+    let Some(rev) = rev.filter(|_| user.is_none()) else {
+        return Ok(());
+    };
+    let commit = rev
+        .strip_prefix("commit_id(")
+        .and_then(|rest| rest.strip_suffix(')'));
+    let name = commit.unwrap_or(rev);
+    let plain = !name.is_empty()
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '@' | '+'));
+    if plain || rev == "trunk()" {
+        Ok(())
+    } else {
+        Err(access::sign_in_required())
+    }
+}
+
 /// `response`, which keeps `permit` until its body is sent or dropped.
 pub fn hold(response: Response, permit: Option<OwnedSemaphorePermit>) -> Response {
     let Some(permit) = permit else {
@@ -59,4 +97,42 @@ pub fn hold(response: Response, permit: Option<OwnedSemaphorePermit>) -> Respons
         chunk
     });
     Response::from_parts(parts, Body::from_stream(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visitors_name_one_commit_and_search_for_none() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let commit = format!("commit_id({id})");
+        for rev in [
+            "trunk()",
+            "main",
+            "feature/x",
+            "v1.0.0",
+            "release-1.2",
+            id,
+            &commit,
+        ] {
+            assert!(check_rev(None, Some(rev)).is_ok(), "{rev}");
+        }
+        for rev in [
+            "",
+            "all()",
+            "::main",
+            "a..b",
+            "a|b",
+            "latest(all())",
+            "description(x)",
+            "commit_id(all())",
+            "x & y",
+            "~x",
+        ] {
+            assert!(check_rev(None, Some(rev)).is_err(), "{rev}");
+            assert!(check_rev(Some(&UserId::new()), Some(rev)).is_ok(), "{rev}");
+        }
+        assert!(check_rev(None, None).is_ok());
+    }
 }

@@ -48,16 +48,21 @@ export function ProjectShell({
   section: ProjectSection | null;
   /** The repository that the header offers to clone: the project's own, or its wiki's. */
   clonePath: string;
-  viewer: ShellViewer;
+  /** `null` for a visitor without an account, who gets the sections open to everyone. */
+  viewer: ShellViewer | null;
   children: React.ReactNode;
 }) {
   const { path } = project;
   const name = path.split("/").join(" / ");
   // Without a wiki, only those who can set one up see the tab.
-  const wiki = project.hasWiki || project.canMaintain;
+  const visiting = viewer === null;
+  const wiki = !visiting && (project.hasWiki || project.canMaintain);
 
   const navItems = React.useMemo<NavItem[]>(
-    () => [
+    () => visiting ? [
+      { id: "overview", label: "Overview", href: projectHref(path) },
+      { id: "code", label: "Code", href: projectHref(path, "/code") },
+    ] : [
       { id: "overview", label: "Overview", href: projectHref(path) },
       {
         id: "issues",
@@ -77,7 +82,7 @@ export function ProjectShell({
       },
       { id: "flake", label: "Flake", href: projectHref(path, "/flake") },
     ],
-    [path, wiki, project.openIssues, project.openProposals],
+    [path, visiting, wiki, project.openIssues, project.openProposals],
   );
   // A change's page belongs to the Code section, whose rail and change rows link to it.
   const current = section === "changes" ? "code" : section;
@@ -88,7 +93,7 @@ export function ProjectShell({
   // expensive ones, and a link to one carries its own revision.
   const prefetch = React.useMemo(
     () =>
-      [
+      visiting ? [projectHref(path), projectHref(path, "/code"), projectHref(path, "/releases")] : [
         projectHref(path),
         projectHref(path, "/code"),
         projectHref(path, "/issues"),
@@ -96,18 +101,18 @@ export function ProjectShell({
         projectHref(path, "/releases"),
         projectHref(path, "/flake"),
         ...(wiki ? [projectHref(path, "/wiki")] : []),
-      ] as const,
-    [path, wiki],
+      ],
+    [path, visiting, wiki],
   );
   React.useEffect(() => prefetchPages(prefetch), [prefetch]);
 
   const actions = React.useMemo(
     () => ({
       releases: projectHref(path, "/releases"),
-      createIssue: { id: "create-issue", label: "Create issue…", href: projectHref(path, "/issues/new") },
+      createIssue: visiting ? null : { id: "create-issue", label: "Create issue…", href: projectHref(path, "/issues/new") },
       settings: project.canMaintain ? { id: "settings", label: "Project settings", href: projectHref(path, "/settings") } : null,
     }),
-    [path, project.canMaintain],
+    [path, visiting, project.canMaintain],
   );
 
   const paletteGroups = React.useMemo<PaletteGroup[]>(
@@ -124,8 +129,7 @@ export function ProjectShell({
         heading: "Commands",
         inLists: true,
         items: [
-          actions.createIssue,
-          { id: "compare", label: "Compare revisions…", href: projectHref(path, "/compare") },
+          ...(actions.createIssue ? [actions.createIssue, { id: "compare", label: "Compare revisions…", href: projectHref(path, "/compare") }] : []),
           {
             id: "copy-clone-command",
             label: "Copy clone command",
@@ -142,9 +146,9 @@ export function ProjectShell({
     [actions, navItems, path, clonePath],
   );
 
-  return (
-    <AccountProvider viewer={viewer}>
-      <CommandPaletteProvider groups={paletteGroups} projectPath={path} hasWiki={project.hasWiki} placeholder={project.hasWiki ? "Find an issue, proposal, wiki page, or command…" : "Find an issue, proposal, or command…"}>
+  const shell = (
+      // Search needs an account, so the palette of a visitor has its own rows only.
+      <CommandPaletteProvider groups={paletteGroups} projectPath={visiting ? undefined : path} hasWiki={wiki && project.hasWiki} placeholder={visiting ? "Go to a page…" : project.hasWiki ? "Find an issue, proposal, wiki page, or command…" : "Find an issue, proposal, or command…"}>
         <ShellFrame
           header={
             <ShellHeader
@@ -161,7 +165,7 @@ export function ProjectShell({
                 <CloneSnippet path={clonePath} />
                 <MenuSheetSection label="This project">
                   <MenuSheetRow title="Downloads" href={actions.releases} />
-                  <MenuSheetRow title={actions.createIssue.label} href={actions.createIssue.href} />
+                  {actions.createIssue && <MenuSheetRow title={actions.createIssue.label} href={actions.createIssue.href} />}
                   {actions.settings && (
                     <MenuSheetRow title={actions.settings.label} description="Maintainers only" href={actions.settings.href} />
                   )}
@@ -189,13 +193,13 @@ export function ProjectShell({
           {children}
         </ShellFrame>
       </CommandPaletteProvider>
-    </AccountProvider>
   );
+  return viewer ? <AccountProvider viewer={viewer}>{shell}</AccountProvider> : shell;
 }
 
 type ShellLink = { label: string; href: string };
 
-function ProjectMenu({ path, createIssue, settings }: { path: string; createIssue: ShellLink; settings: ShellLink | null }) {
+function ProjectMenu({ path, createIssue, settings }: { path: string; createIssue: ShellLink | null; settings: ShellLink | null }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -204,15 +208,19 @@ function ProjectMenu({ path, createIssue, settings }: { path: string; createIssu
         <HugeiconsIcon icon={MoreHorizontalIcon} strokeWidth={2} />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-90">
-        <DropdownMenuLinkItem href={createIssue.href}>
-          <span className="flex flex-col">
-            {createIssue.label}
-            <DropdownMenuItemDescription>
-              Report a bug, request a feature, or ask a question
-            </DropdownMenuItemDescription>
-          </span>
-        </DropdownMenuLinkItem>
-        <DropdownMenuSeparator />
+        {createIssue && (
+          <>
+            <DropdownMenuLinkItem href={createIssue.href}>
+              <span className="flex flex-col">
+                {createIssue.label}
+                <DropdownMenuItemDescription>
+                  Report a bug, request a feature, or ask a question
+                </DropdownMenuItemDescription>
+              </span>
+            </DropdownMenuLinkItem>
+            <DropdownMenuSeparator />
+          </>
+        )}
         <CopyAddressItem path={path} />
         {settings && (
           <>

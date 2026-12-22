@@ -1,4 +1,5 @@
 import { Fragment, type ReactNode } from "react";
+import { visitorUser } from "$/auth";
 import {
   browseFiles,
   type CommitSummary,
@@ -150,6 +151,7 @@ export async function ProjectCode({
   file: string;
   searchParams: SearchParams;
 }) {
+  if ((await visitorUser()) === null) return <VisitorCode path={path} rev={rev} file={file} />;
   const state = railState(searchParams);
   // The page itself, without the rail's page; `offset` and `tab` belong to the rail.
   const here = rev === null ? projectHref(path, "/code") : codeHref(path, rev, file);
@@ -215,6 +217,37 @@ export async function ProjectCode({
 }
 
 /**
+ * The Code page of a visitor without an account: the entries or the file alone. A crawler would
+ * otherwise follow every row of the rail for every file, and each of those pages reads a log.
+ */
+async function VisitorCode({ path, rev, file }: { path: string; rev: string | null; file: string }) {
+  const read = await settle(readPath(path, rev, file));
+  const failed = "failed" in read;
+  const search = new URLSearchParams();
+  return (
+    <CodeLayout
+      breadcrumb={<CodeBreadcrumb path={path} rev={failed ? (rev ?? DEFAULT_REV) : read.view.rev} file={failed ? file : read.view.path} search={search} />}
+    >
+      {failed ? (
+        <Problem message={read.failed} />
+      ) : (
+        <>
+          <CommitLine commit={read.view.commit} href={changeHref(path, read.view.commit.commitId)} />
+          {read.view.entries && <Entries path={path} view={read.view} search={search} />}
+          {read.view.file &&
+            (read.conflict ? (
+              <ConflictView file={read.conflict} changeId={read.view.commit.changeId} />
+            ) : (
+              <FileContent path={path} view={read.view} file={read.view.file} search={search} />
+            ))}
+        </>
+      )}
+      <p className="text-caption text-muted-foreground">Sign in to see the history of this path and browse other changes.</p>
+    </CodeLayout>
+  );
+}
+
+/**
  * The path `file` of `rev`, and its conflict as regions when it is a conflict of lines
  * (`content`, `add-add`) whose regions are complete; other conflicts keep the materialized text.
  */
@@ -247,7 +280,7 @@ function CodeLayout({
 }: {
   breadcrumb: ReactNode;
   tree?: ReactNode;
-  aside: ReactNode;
+  aside?: ReactNode;
   children: ReactNode;
 }) {
   return (
@@ -265,9 +298,11 @@ function CodeLayout({
         <div data-slot="code-main" className="flex min-w-0 flex-1 flex-col gap-3">
           {children}
         </div>
-        <aside className="w-full shrink-0 lg:sticky lg:top-3 lg:flex lg:max-h-[calc(100dvh-2.75rem)] lg:w-[300px] lg:flex-col xl:max-h-[calc(100dvh-3.25rem)]">
-          {aside}
-        </aside>
+        {aside && (
+          <aside className="w-full shrink-0 lg:sticky lg:top-3 lg:flex lg:max-h-[calc(100dvh-2.75rem)] lg:w-[300px] lg:flex-col xl:max-h-[calc(100dvh-3.25rem)]">
+            {aside}
+          </aside>
+        )}
       </div>
     </div>
   );

@@ -10,3 +10,9 @@ export const siteLinks = {
   newRepository: "/new",
   profile: (username: string) => `/@${username}`,
 } as const;
+
+/** The sign-in page, which leads back to the page at `pathname` with `search`. */
+export function signInHref(pathname: string, search?: { toString(): string }): string {
+  const query = search?.toString();
+  return `/sign-in?${new URLSearchParams({ next: query ? `${pathname}?${query}` : pathname })}`;
+}

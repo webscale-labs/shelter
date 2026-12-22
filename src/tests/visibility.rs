@@ -18,12 +18,12 @@ use super::fixture::ProjectFixture;
 use super::objects::{Objects, git_format};
 use super::subprojects::create_wiki;
 use super::{
-    TestStore, TestUser, create_project, project_row, project_uri, push_pack, rest, send_as,
+    TestStore, TestUser, create_project, guard, project_row, project_uri, push_pack, rest, send, send_as,
     set_owner, update, user_with_token,
 };
 use crate::AppState;
 use crate::server::assigned_issues::{AssignedIssueQuery, AssignedSort, assigned_issues};
-use crate::server::auth::SignedIn;
+use crate::server::auth::{SignedIn, Visitor};
 use crate::server::entities::project_collaborator::Entity as ProjectCollaborator;
 use crate::server::entities::{
     issue, issue_assignee, project, project_collaborator, user, work_item,
@@ -250,6 +250,101 @@ async fn visitors_read_public_projects_only() {
     assert_eq!(limit.available_permits(), all as usize);
 }
 
+/// The pages of a visitor: the reads behind them answer for a public project only, and those that
+/// are slow or endless never.
+#[tokio::test]
+async fn visitors_open_the_pages_of_public_projects() {
+    let fixture = ProjectFixture::new(SECRET).await;
+    let mut objects = Objects::new();
+    let trunk = objects.commit_files(1, &[], "trunk", &[("README.md", "# Hi\n")]);
+    fixture.push(objects, vec![update("main", None, Some(&trunk))]).await;
+    let (state, app) = (&fixture.state, &fixture.app);
+    let id = hex::encode(&trunk);
+    let (parts, ()) = treat::axum::http::Request::builder().uri("/").body(()).unwrap().into_parts();
+    let visitor = async || Extract::for_test(super::extract::<Visitor>(state, &parts).await.unwrap());
+    let main = || "main".to_owned();
+
+    for visibility in [
+        ProjectVisibility::Private,
+        ProjectVisibility::Members,
+        ProjectVisibility::Public,
+    ] {
+        set_visibility(state, SECRET, visibility).await;
+        let public = visibility == ProjectVisibility::Public;
+        for path in [SECRET, MISSING] {
+            let open = public && path == SECRET;
+            let path = || path.to_owned();
+            macro_rules! check {
+                ($($module:ident::$rpc:ident($($arg:expr),*);)*) => {$(
+                    let result = $module::$rpc(state, visitor().await, $($arg),*).await;
+                    let code = result.err().map(|err| err.code);
+                    let expected = (!open).then_some("unauthorized");
+                    assert_eq!(code, expected, "{visibility:?} {} {}", path(), stringify!($rpc));
+                )*};
+            }
+            check! {
+                reads::project_refs(path());
+                reads::resolve_revision(path(), main());
+                reads::commit_detail(path(), id.clone());
+                reads::browse_files(path(), None, String::new());
+                reads::browse_files(path(), Some(format!("commit_id({id})")), "README.md".into());
+                reads::project_readme(path());
+                reads::revision_diff(path(), id.clone());
+                reads::flake_info(path(), None);
+                releases::project_releases(path());
+                releases::latest_release(path());
+                releases::project_release(path(), "v1".into());
+                releases::release_wiki_bookmarks(path());
+            }
+            let header = project_header(state, visitor().await, path()).await.unwrap();
+            assert_eq!(header.map(|header| header.can_maintain), open.then_some(false));
+        }
+        // A query of the history, even where the project is public.
+        let query = Some("latest(all())".to_owned());
+        let refused = reads::browse_files(state, visitor().await, SECRET.into(), query, String::new());
+        assert_eq!(refused.await.err().unwrap().code, "unauthorized");
+
+        let get = async |path: &str, resource: &str| {
+            let uri = format!("/api/v1/projects/{path}/{resource}");
+            send(app, "GET", &uri, &[], Vec::new()).await.status
+        };
+        for resource in [
+            "refs",
+            "revisions/main",
+            &format!("commits/{id}"),
+            "files/main",
+            "raw/main/README.md",
+            "diff/main",
+            "releases",
+            "nix-cache/nix-cache-info",
+        ] {
+            let expected = if public { StatusCode::OK } else { StatusCode::UNAUTHORIZED };
+            assert_eq!(get(SECRET, resource).await, expected, "{visibility:?} {resource}");
+            assert_eq!(get(MISSING, resource).await, StatusCode::UNAUTHORIZED, "{resource}");
+        }
+        for resource in [
+            "log",
+            "files/all()",
+            "diff/all()",
+            "conflicts/main",
+            "compare/main/main",
+            "proposals",
+            "proposals/1",
+            "unknown",
+        ] {
+            let status = get(SECRET, resource).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{visibility:?} {resource}");
+        }
+    }
+
+    // Pages of visitors wait for each other only.
+    let limit = state.registry.caches().visitor_reads.clone();
+    let all = u32::try_from(limit.available_permits()).unwrap();
+    let _taken = limit.acquire_many_owned(all).await.unwrap();
+    let busy = reads::project_refs(state, visitor().await, SECRET.into()).await;
+    assert_eq!(busy.err().unwrap().code, "visitors_busy");
+}
+
 /// A move to a taken path fails with `project_exists`, so only the owner and server admins get
 /// to try one: collaborators learn nothing about a private project at the new path.
 #[tokio::test]
@@ -394,7 +489,7 @@ async fn rpcs_hide_a_private_project() {
         macro_rules! check {
             ($($module:ident::$rpc:ident($($arg:expr),*);)*) => {$(
                 let call = |viewer| Box::pin($module::$rpc(&state, viewer, $($arg),*));
-                let result = call(viewer().await).await;
+                let result = call(guard(&context, &state).await).await;
                 let code = result.err().map(|err| err.code);
                 assert_eq!(code == Some("project_not_found"), private, "{}: {code:?}", stringify!($rpc));
             )*};
@@ -517,7 +612,7 @@ async fn rpcs_hide_a_private_project() {
             ($($module:ident::$rpc:ident($form:expr);)*) => {$(
                 let form = ValidatedForm::validate($form, &state, &context).await.unwrap();
                 let call = |viewer| Box::pin($module::$rpc(&state, viewer, form));
-                let result = call(viewer().await).await;
+                let result = call(guard(&context, &state).await).await;
                 let refused = format!("{result:?}").contains(&hidden);
                 assert_eq!(refused, private, "{}: {result:?}", stringify!($rpc));
             )*};
@@ -598,7 +693,7 @@ async fn rpcs_hide_a_private_project() {
             });
         }
 
-        let header = project_header(&state, viewer().await, path()).await.unwrap();
+        let header = project_header(&state, guard(&context, &state).await, path()).await.unwrap();
         assert_eq!(header.is_none(), private);
         let palette = work_item_search::project_palette_matches(
             &state,

@@ -1,10 +1,14 @@
 import { projectHeader } from "$/projects";
-import { shellViewer } from "$/viewer";
+import { visitingViewer } from "$/viewer";
 import { RepoTag, repoOf } from "@/components/proposals/repo-tag";
+import { signInHref } from "@/components/shell/links";
 import { ProjectShell } from "@/components/shell/project-shell";
 import { projectPath, projectSection, wikiHref } from "@/lib/project-route";
 
 import type { LayoutProps } from "./$types";
+
+/** The sections that visitors without an account see of a public project. */
+const OPEN_SECTIONS: readonly (string | null)[] = ["overview", "code", "changes", "releases"];
 
 /**
  * Project pages: `/{owner}/{project}` and one route directory per page below it. This layout
@@ -17,7 +21,11 @@ import type { LayoutProps } from "./$types";
  */
 export default async function ProjectLayout({ request, response, children }: LayoutProps) {
   const path = projectPath(request.params);
-  const [project, viewer] = await Promise.all([projectHeader(path), shellViewer()]);
+  const [project, viewer] = await Promise.all([projectHeader(path), visitingViewer()]);
+  // A visitor gets the same answer for a missing project, so it doesn't say whether there is one.
+  if (viewer === null && (project === null || !OPEN_SECTIONS.includes(projectSection(request.routeId)))) {
+    return response.redirectLocal(signInHref(request.pathname, request.searchParams));
+  }
   if (project === null) return response.notFound();
   const own = project.path === path;
   const section = own ? projectSection(request.routeId) : "wiki";

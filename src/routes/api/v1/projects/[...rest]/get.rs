@@ -7,16 +7,16 @@ use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::api::QueryPairs;
-use crate::server::auth::ReadCaller;
+use crate::server::auth::RestReader;
 use crate::server::rest;
 
 /// The REST API's project reads, for a browser session, a bearer token, or an API token as the
-/// HTTP Basic password.
+/// HTTP Basic password. Visitors without any read parts of public projects.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
-    caller: Extract<ReadCaller>,
+    caller: Extract<RestReader>,
     params: super::Params,
     Query(query): Query<QueryPairs>,
 ) -> Response {
-    rest::project_get(&state, &caller.0.0, &params.rest, &query).await
+    rest::project_get(&state, caller.0.0.as_ref(), &params.rest, &query).await
 }

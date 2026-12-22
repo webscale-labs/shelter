@@ -5,7 +5,7 @@ import type { ShellViewer } from "$/viewer";
 
 import { cn } from "@/lib/utils";
 
-import { AccountMenu, AccountSheetSections } from "./account";
+import { AccountMenu, AccountSheetSections, SignInButton, VisitorSheetSections } from "./account";
 import { SearchButton } from "./command-palette";
 import { MenuSheet } from "./menu-sheet";
 import { SectionNav } from "./section-nav";
@@ -42,7 +42,8 @@ export function ShellHeader({ label, nav, phoneNav = nav, active, wide, identity
   /** The rows of the ☰ sheet before the account's. */
   sheet?: React.ReactNode;
   actions: React.ReactNode;
-  viewer: ShellViewer;
+  /** `null` for a visitor without an account. */
+  viewer: ShellViewer | null;
 }) {
   return (
     <>
@@ -52,7 +53,7 @@ export function ShellHeader({ label, nav, phoneNav = nav, active, wide, identity
           <SearchButton />
           <MenuSheet title={sheetTitle}>
             {sheet}
-            <AccountSheetSections viewer={viewer} />
+            {viewer ? <AccountSheetSections viewer={viewer} /> : <VisitorSheetSections />}
           </MenuSheet>
         </div>
         <SectionNav label={label} items={phoneNav} active={active} size="lg" scroll plainCounts linkClassName="px-2" />
@@ -77,7 +78,7 @@ export function ShellHeader({ label, nav, phoneNav = nav, active, wide, identity
         />
         <div className="flex items-center gap-2 [grid-area:actions]">
           {actions}
-          <AccountMenu viewer={viewer} />
+          {viewer ? <AccountMenu viewer={viewer} /> : <SignInButton />}
         </div>
       </header>
     </>

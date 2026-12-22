@@ -332,6 +332,17 @@ pub struct Visitor(pub MaybeSignedIn<ShelterUsers>);
 
 treat_auth::guard!(Visitor, MaybeSignedIn<ShelterUsers>, AppState);
 
+impl Visitor {
+    /// The user, or `None` without an account.
+    pub fn user(&self) -> Option<&user::Model> {
+        self.0.0.as_ref().map(|session| session.user())
+    }
+
+    pub fn id(&self) -> Option<&UserId> {
+        self.user().map(|user| &user.id)
+    }
+}
+
 /// A native-route caller: a cookie session or a bearer API token.
 #[derive(Clone)]
 pub struct ApiCaller(pub Caller<ShelterUsers>);
@@ -424,6 +435,28 @@ impl FromTreatRequest<AppState> for ReadCaller {
         ApiCaller::from_treat_request(context, state)
             .await
             .map(|caller| Self(caller.0.into_user()))
+    }
+}
+
+/// The reader of the REST API: a [`ReadCaller`] for a request with an `Authorization` header, else
+/// the user of the browser session, or a visitor (`None`) without one.
+#[derive(Clone)]
+pub struct RestReader(pub Option<user::Model>);
+
+impl Guard for RestReader {}
+
+impl FromTreatRequest<AppState> for RestReader {
+    type Rejection = treat::Error;
+
+    const RUN: Run<Self> = Run::per_request();
+
+    async fn from_treat_request(context: &RequestContext, state: &AppState) -> treat::Result<Self> {
+        if context.headers().contains_key(header::AUTHORIZATION) {
+            let caller = ReadCaller::from_treat_request(context, state).await?;
+            return Ok(Self(Some(caller.0)));
+        }
+        let visitor = Visitor::from_treat_request(context, state).await?;
+        Ok(Self(visitor.user().cloned()))
     }
 }
 
@@ -770,12 +803,7 @@ pub async fn current_user(signed_in: Extract<SignedIn>) -> CurrentUser {
 /// The visitor's user, or `None` when signed out (used on `/sign-in`).
 #[treat::rpc]
 pub async fn visitor_user(visitor: Extract<Visitor>) -> Option<CurrentUser> {
-    visitor
-        .0
-        .0
-        .0
-        .as_ref()
-        .map(|session| CurrentUser::from(session.user()))
+    visitor.user().map(CurrentUser::from)
 }
 
 #[treat::rpc]

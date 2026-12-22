@@ -64,13 +64,13 @@ use treat::schema::{FieldPath, issue as field_issue};
 use crate::AppState;
 use crate::server::access;
 use crate::server::api::{IMMUTABLE_PRIVATE, attachment};
-use crate::server::auth::SignedIn;
+use crate::server::auth::{SignedIn, Visitor};
 use crate::server::compare;
 use crate::server::entities::{project, release, user};
 use crate::server::enums::ReleaseState;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
-use crate::server::projects::{self, can_maintain};
+use crate::server::projects::{self, can_maintain, maintains};
 use crate::server::proposals::service::{publish_server, usernames};
 use crate::server::reads::CommitSummary;
 use crate::server::release_pins::{self, WikiVersion, WikiVersionKind};
@@ -78,6 +78,7 @@ use crate::server::repo::snapshot::{CommitInfo, Snapshot};
 use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath};
 use crate::server::subprojects;
 use crate::server::typeid::{ReleaseId, UserId};
+use crate::server::visitors;
 
 pub const MAX_RELEASES: u64 = 100;
 
@@ -477,11 +478,11 @@ pub fn archive_name(path: &ProjectPath, tag: &str) -> String {
 /// The releases of the project at `path`: drafts only for a maintainer.
 pub async fn list(
     state: &AppState,
-    caller: &user::Model,
+    caller: Option<&user::Model>,
     path: &ProjectPath,
 ) -> ApiResult<ReleaseList> {
     let row = project_row(state, path).await?;
-    let maintainer = can_maintain(&state.db, &row.id, caller).await?;
+    let maintainer = maintains(&state.db, &row.id, caller).await?;
     let total = published(&row).count(&state.db).await?;
     // One more than shown: the previous release of the last one shown.
     let rows = published(&row)
@@ -516,7 +517,7 @@ pub async fn list(
 /// The release `tag` of the project at `path`; a draft only for a maintainer.
 pub async fn detail(
     state: &AppState,
-    caller: &user::Model,
+    caller: Option<&user::Model>,
     path: &ProjectPath,
     tag: &str,
 ) -> ApiResult<ReleaseView> {
@@ -529,13 +530,13 @@ pub async fn detail(
 
 async fn view(
     state: &AppState,
-    caller: &user::Model,
+    caller: Option<&user::Model>,
     path: &ProjectPath,
     row: &project::Model,
     found: release::Model,
 ) -> ApiResult<ReleaseView> {
     if found.state == ReleaseState::Draft {
-        if !can_maintain(&state.db, &row.id, caller).await? {
+        if !maintains(&state.db, &row.id, caller).await? {
             return Err(not_found(&found.tag));
         }
         let tag = found.tag.clone();
@@ -930,7 +931,7 @@ async fn set_wiki(
     // An open page of the wiki may show another version now.
     state.live.touch(path.as_str()).await;
     tracing::info!(project = %path, tag = written.tag, user = %caller.id, "set the wiki version of a release");
-    view(state, caller, path, row, written).await
+    view(state, Some(caller), path, row, written).await
 }
 
 pub async fn delete(
@@ -1066,7 +1067,7 @@ async fn save(
         // It is the latest version of the wiki now.
         state.live.touch(path.as_str()).await;
     }
-    view(state, caller, path, row, written).await
+    view(state, Some(caller), path, row, written).await
 }
 
 /// Test hooks of publishing.
@@ -1267,28 +1268,24 @@ pub async fn download(
 #[treat::rpc]
 pub async fn project_releases(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
 ) -> ApiResult<ReleaseList> {
-    list(
-        state,
-        signed_in.user(),
-        &access::project_path(state, &signed_in.user().id, &path).await?,
-    )
-    .await
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    list(state, visitor.user(), &path).await
 }
 
 #[treat::rpc]
 pub async fn latest_release(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
 ) -> ApiResult<Option<ReleaseView>> {
-    let path = access::project_path(state, &signed_in.user().id, &path).await?;
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
     let row = project_row(state, &path).await?;
     let newest = published(&row).one(&state.db).await?;
     match newest {
-        Some(newest) => view(state, signed_in.user(), &path, &row, newest)
+        Some(newest) => view(state, visitor.user(), &path, &row, newest)
             .await
             .map(Some),
         None => Ok(None),
@@ -1300,18 +1297,12 @@ pub async fn latest_release(
 #[treat::rpc]
 pub async fn project_release(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
     tag: String,
 ) -> ApiResult<Option<ReleaseView>> {
-    match detail(
-        state,
-        signed_in.user(),
-        &access::project_path(state, &signed_in.user().id, &path).await?,
-        &tag,
-    )
-    .await
-    {
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    match detail(state, visitor.user(), &path, &tag).await {
         Ok(view) => Ok(Some(view)),
         Err(err) if err.code == "release_not_found" => Ok(None),
         Err(err) => Err(err),
@@ -1355,12 +1346,12 @@ pub async fn release_builds(
 #[treat::rpc]
 pub async fn release_wiki_bookmarks(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
 ) -> ApiResult<Option<Vec<String>>> {
-    let path = access::project_path(state, &signed_in.user().id, &path).await?;
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
     let row = project_row(state, &path).await?;
-    if !can_maintain(&state.db, &row.id, signed_in.user()).await? {
+    if !maintains(&state.db, &row.id, visitor.user()).await? {
         return Ok(None);
     }
     match subprojects::wiki(&state.db, &row).await? {

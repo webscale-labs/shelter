@@ -345,7 +345,7 @@ async fn the_wiki_has_the_roles_of_its_parent_and_none_of_its_own() {
         let name = &user.username;
         assert_eq!(f.rights(user).await, Rights::of(*role), "{name}");
         let maintains = *role >= Some(ProjectRole::Maintainer);
-        let header = projects::read_project_header(&f.state.db, user, WIKI);
+        let header = projects::read_project_header(&f.state.db, &**user, WIKI);
         assert_eq!(header.await.unwrap().unwrap().can_maintain, maintains, "{name}");
         assert_eq!(maintainers.contains(&user.id), maintains, "{name}");
         // Any other bookmark takes everyone's push, as in an ordinary project.

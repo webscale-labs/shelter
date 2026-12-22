@@ -494,7 +494,7 @@ async fn the_list_mixes_the_repositories_and_keeps_its_pages_full() {
 
     // The header, the profile, and the personal list count the wiki's proposals too.
     for path in [PARENT, WIKI] {
-        let header = project_header(&f.state, f.viewer().await, path.into()).await.unwrap();
+        let header = project_header(&f.state, super::guard(&f.context, &f.state).await, path.into()).await.unwrap();
         let header = header.unwrap();
         assert_eq!((header.path.as_str(), header.open_proposals), (PARENT, 7), "{path}");
     }
@@ -854,7 +854,7 @@ async fn a_leftover_row_of_the_wiki_breaks_nothing_of_the_parent() {
         let index = index.await.unwrap();
         assert_eq!(index.counts.open, all.len() as i64);
         assert_eq!(index.repos, repos);
-        let header = project_header(&f.state, f.viewer().await, PARENT.into()).await.unwrap();
+        let header = project_header(&f.state, super::guard(&f.context, &f.state).await, PARENT.into()).await.unwrap();
         assert_eq!(header.unwrap().open_proposals, all.len() as i64);
         let viewer = f.viewer().await;
         let palette = project_palette_matches(&f.state, viewer, PARENT.into(), "teach".into());

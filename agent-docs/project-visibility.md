@@ -1,6 +1,6 @@
 # Project Visibility, Anonymous Access, and Page Caching
 
-Status: the column, the read check, and the filtered lists are implemented (`src/server/access.rs`). Linked proposals hide unreadable projects ([linked-proposals.md](linked-proposals.md#private-projects)). Project admins change the level in the Danger zone of the project settings (`settings::change_project_visibility`), which offers `members` and `private`. Still design: V2 to V4. Until V2, every page needs a session, and the setting refuses `public`.
+Status: the column, the read check, and the filtered lists are implemented (`src/server/access.rs`). Linked proposals hide unreadable projects ([linked-proposals.md](linked-proposals.md#private-projects)). Project admins change the level in the Danger zone of the project settings (`settings::change_project_visibility`), which offers `members` and `private`. Of V2, reads without an account are implemented for the protocol, Git, REST, and the Overview, Code, change, and release pages. Still design: the rest of V2 (issues, proposals, the wiki, and the home page), V3, and V4. The setting refuses `public` until V2 is complete.
 
 ## Levels
 
@@ -87,7 +87,8 @@ The first visit to each URL misses the cache, so caching protects only as far as
 | Flake evaluation | No: it starts a VM |
 
 - The Code page of a visitor shows the file or directory without the Changes rail and the file's sidebar. The file at a commit never changes, but what stands beside it does.
-- Reads for visitors run under a limit of their own, so a crawler slows down only other visitors. When it is full, the answer is `503` with `Retry-After`, and the page offers to sign in.
+- `visitors::check_rev` decides which revisions a visitor may name: the trunk, or one bookmark, tag, change, or commit by its name, and no other revset. `rest::check_visitor` lists the REST resources open to them. The project layout sends a visitor to sign in, and back, for the sections that aren't in its `OPEN_SECTIONS`.
+- Reads for visitors run under limits of their own (`visitor_reads` for pages, `visitor_transfers` for the protocol, Git, and REST), so a crawler slows down only other visitors. When it is full, the answer is `503` with `Retry-After`, and the page offers to sign in.
 - Files at any commit are every file times every commit, the one endless set that stays open. If crawlers get through the limit, this read is the first to need an account.
 - The setting doesn't offer `public` while cancelled page loads can block the server's other pages for seconds: today that takes an account, and then it wouldn't.
 - Wiki pages are open to visitors like other pages. Wiki search, a wiki's list of links, and archives of a revision need an account, as each can read many files.

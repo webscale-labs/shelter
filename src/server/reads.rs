@@ -12,7 +12,8 @@
 //! (`Fs { cwd, base }`) maps paths relative to a working directory that the server does not
 //! have. A revset that calls such a function stays a `bad_revset`.
 //!
-//! Access: the RPCs check that the viewer may read the project ([`access::project_path`]). The
+//! Access: the RPCs check that the viewer may read the project ([`access::project_path`]). Those that
+//! take a [`Visitor`] also answer without an account, within the limits of [`visitors`]. The
 //! functions below them take a checked path; the REST API checks it once for all of its reads.
 
 use chrono::DateTime;
@@ -29,7 +30,7 @@ use std::sync::Arc;
 
 use crate::AppState;
 use crate::server::access;
-use crate::server::auth::SignedIn;
+use crate::server::auth::{SignedIn, Visitor};
 use crate::server::cache;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
@@ -55,6 +56,7 @@ use crate::server::repo::snapshot::NamedRef;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
 use crate::server::symbols;
+use crate::server::visitors;
 
 /// The revset of a log that names none: every visible commit, in jj's order.
 pub const DEFAULT_LOG_REVSET: &str = "all()";
@@ -1281,30 +1283,24 @@ async fn dev_read_delay() {
 #[treat::rpc]
 pub async fn project_refs(
     state: &AppState,
-    signed_in: treat::extract::Extract<SignedIn>,
+    visitor: treat::extract::Extract<Visitor>,
     path: String,
 ) -> ApiResult<ProjectRefs> {
-    refs(
-        state,
-        &access::project_path(state, &signed_in.user().id, &path).await?,
-    )
-    .await
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    refs(state, &path).await
 }
 
 /// The one commit that `rev` names in the project at `path`.
 #[treat::rpc]
 pub async fn resolve_revision(
     state: &AppState,
-    signed_in: treat::extract::Extract<SignedIn>,
+    visitor: treat::extract::Extract<Visitor>,
     path: String,
     rev: String,
 ) -> ApiResult<CommitView> {
-    resolve(
-        state,
-        &access::project_path(state, &signed_in.user().id, &path).await?,
-        &rev,
-    )
-    .await
+    visitors::check_rev(visitor.id(), Some(&rev))?;
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    resolve(state, &path, &rev).await
 }
 
 /// One page of the commits of `revset` (default: every visible commit) in the project at
@@ -1384,16 +1380,12 @@ pub async fn file_symbols(
 #[treat::rpc]
 pub async fn commit_detail(
     state: &AppState,
-    signed_in: treat::extract::Extract<SignedIn>,
+    visitor: treat::extract::Extract<Visitor>,
     path: String,
     commit_id: String,
 ) -> ApiResult<CommitView> {
-    commit(
-        state,
-        &access::project_path(state, &signed_in.user().id, &path).await?,
-        &commit_id,
-    )
-    .await
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    commit(state, &path, &commit_id).await
 }
 
 /// The path `file` (`""` for the root) of the revision `rev` (default: the default bookmark) in
@@ -1402,34 +1394,27 @@ pub async fn commit_detail(
 #[treat::rpc(browser)]
 pub async fn browse_files(
     state: &AppState,
-    signed_in: treat::extract::Extract<SignedIn>,
+    visitor: treat::extract::Extract<Visitor>,
     path: String,
     rev: Option<String>,
     file: String,
 ) -> ApiResult<PathView> {
+    visitors::check_rev(visitor.id(), rev.as_deref())?;
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
     dev_read_delay().await;
-    browse(
-        state,
-        &access::project_path(state, &signed_in.user().id, &path).await?,
-        rev.as_deref(),
-        &file,
-    )
-    .await
+    browse(state, &path, rev.as_deref(), &file).await
 }
 
 /// The README of the default bookmark of the project at `path`, if it has a text one.
 #[treat::rpc]
 pub async fn project_readme(
     state: &AppState,
-    signed_in: treat::extract::Extract<SignedIn>,
+    visitor: treat::extract::Extract<Visitor>,
     path: String,
 ) -> ApiResult<Option<ReadmeView>> {
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
     dev_read_delay().await;
-    readme(
-        state,
-        &access::project_path(state, &signed_in.user().id, &path).await?,
-    )
-    .await
+    readme(state, &path).await
 }
 
 /// The changes of the one commit `rev` names in the project at `path`, against the merge of its
@@ -1437,16 +1422,13 @@ pub async fn project_readme(
 #[treat::rpc]
 pub async fn revision_diff(
     state: &AppState,
-    signed_in: treat::extract::Extract<SignedIn>,
+    visitor: treat::extract::Extract<Visitor>,
     path: String,
     rev: String,
 ) -> ApiResult<DiffView> {
-    diff(
-        state,
-        &access::project_path(state, &signed_in.user().id, &path).await?,
-        &rev,
-    )
-    .await
+    visitors::check_rev(visitor.id(), Some(&rev))?;
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    diff(state, &path, &rev).await
 }
 
 /// The changes from `from` to `to` in the project at `path`, as `jj diff --from --to` shows
@@ -1490,18 +1472,14 @@ pub async fn commit_conflicts(
 #[treat::rpc]
 pub async fn conflict_file(
     state: &AppState,
-    signed_in: treat::extract::Extract<SignedIn>,
+    visitor: treat::extract::Extract<Visitor>,
     path: String,
     rev: String,
     file: String,
 ) -> ApiResult<ConflictDetail> {
-    conflict(
-        state,
-        &access::project_path(state, &signed_in.user().id, &path).await?,
-        &rev,
-        &file,
-    )
-    .await
+    visitors::check_rev(visitor.id(), Some(&rev))?;
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    conflict(state, &path, &rev, &file).await
 }
 
 /// The flake of the one commit `rev` names (default: the default bookmark) in the project at
@@ -1510,15 +1488,12 @@ pub async fn conflict_file(
 #[treat::rpc]
 pub async fn flake_info(
     state: &AppState,
-    signed_in: treat::extract::Extract<SignedIn>,
+    visitor: treat::extract::Extract<Visitor>,
     path: String,
     rev: Option<String>,
 ) -> ApiResult<Option<FlakeView>> {
+    visitors::check_rev(visitor.id(), rev.as_deref())?;
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
     dev_read_delay().await;
-    flake(
-        state,
-        &access::project_path(state, &signed_in.user().id, &path).await?,
-        rev.as_deref(),
-    )
-    .await
+    flake(state, &path, rev.as_deref()).await
 }

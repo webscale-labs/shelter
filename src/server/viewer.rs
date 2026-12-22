@@ -9,7 +9,7 @@ use treat::extract::Extract;
 
 use crate::AppState;
 use crate::server::access;
-use crate::server::auth::SignedIn;
+use crate::server::auth::{SignedIn, Visitor};
 use crate::server::entities::{issue, issue_assignee, proposal, proposal_review, user, work_item};
 use crate::server::enums::{IssueState, ProposalState};
 
@@ -33,6 +33,18 @@ pub async fn shell_viewer(
     signed_in: Extract<SignedIn>,
 ) -> treat::Result<ShellViewer> {
     Ok(read_shell_viewer(&state.db, signed_in.user()).await?)
+}
+
+/// [`shell_viewer`] on a page that visitors see too: `None` without an account.
+#[treat::rpc]
+pub async fn visiting_viewer(
+    state: &AppState,
+    visitor: Extract<Visitor>,
+) -> treat::Result<Option<ShellViewer>> {
+    match visitor.user() {
+        Some(viewer) => Ok(Some(read_shell_viewer(&state.db, viewer).await?)),
+        None => Ok(None),
+    }
 }
 
 /// The counts cover the projects that the viewer may read, like the lists they link to.

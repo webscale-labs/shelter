@@ -1123,7 +1123,7 @@ async fn rest_read(
     query: &crate::server::api::QueryPairs,
 ) -> treat::axum::response::Response {
     let viewer = super::user_with_token(state, "viewer", false).await;
-    crate::server::rest::project_get(state, &viewer, segments, query).await
+    crate::server::rest::project_get(state, Some(&viewer), segments, query).await
 }
 
 /// The JSON body and status of a REST request for `resource` of the fixture's project.
