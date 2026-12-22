@@ -309,7 +309,7 @@ pub async fn refs(state: &AppState, path: &ProjectPath) -> ApiResult<ProjectRefs
                 op_seq: saturating_i64(snapshot.op_seq()),
                 bookmarks: refs.bookmarks.iter().map(RefSummary::from).collect(),
                 tags: refs.tags.iter().map(RefSummary::from).collect(),
-                default_bookmark: snapshot.project().config.default_bookmark.clone(),
+                default_bookmark: snapshot.trunk().to_owned(),
             })
         })
         .await

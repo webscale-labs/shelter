@@ -118,6 +118,9 @@ struct Head {
 pub struct JjRepo {
     pub op_seq: u64,
     pub repo: Arc<ReadonlyRepo>,
+    /// The default bookmark in storage, which only changes with an operation. That of the loaded
+    /// project can be older.
+    pub trunk: String,
     /// Revset aliases and the ID prefix index of this operation.
     pub revsets: RevsetContext,
     /// Commits of the project's graph when the operation was mirrored, all of them indexed.
@@ -227,10 +230,12 @@ pub async fn repo_at(project: &Arc<Project>, seq: u64, view: &pb::View) -> ApiRe
         Ok::<_, ApiError>((repo, commits))
     })
     .await?;
+    let trunk = project.storage.default_bookmark(project.id).await?;
     let repo = Arc::new(JjRepo {
         op_seq: seq,
         repo,
-        revsets: RevsetContext::new(&project.config.default_bookmark),
+        revsets: RevsetContext::new(&trunk),
+        trunk,
         commits,
     });
     let mut state = cache.state.lock();

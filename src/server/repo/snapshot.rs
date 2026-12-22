@@ -335,6 +335,11 @@ impl Snapshot {
         self.repo.op_seq
     }
 
+    /// The name of the default bookmark.
+    pub fn trunk(&self) -> &str {
+        &self.repo.trunk
+    }
+
     /// The project, for jobs outside this module that run on [`Snapshot::repo`] under the
     /// project's limits.
     pub fn project(&self) -> &Arc<Project> {

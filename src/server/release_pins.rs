@@ -293,7 +293,7 @@ pub async fn plan(
                 if let Some(other) = path_conflict(&bookmarks, tag) {
                     return Err(refused(format!("because it has the bookmark {other}")));
                 }
-                let trunk = &snapshot.project().config.default_bookmark;
+                let trunk = snapshot.trunk();
                 let target = bookmarks.get(trunk).ok_or_else(|| {
                     version_required(&format!(
                         "the wiki has no bookmark {trunk} to create {tag} from"
@@ -400,8 +400,9 @@ pub(crate) async fn outside_trunk(
     snapshot: &Snapshot,
     commits: HashSet<CommitId>,
 ) -> ApiResult<HashSet<CommitId>> {
-    let trunk = &snapshot.project().config.default_bookmark;
-    let trunk = bookmarks(snapshot).remove(trunk).unwrap_or_default();
+    let trunk = bookmarks(snapshot)
+        .remove(snapshot.trunk())
+        .unwrap_or_default();
     let outside = snapshot.with_repo(move |repo| {
         let index = repo.index();
         let mut outside = HashSet::new();

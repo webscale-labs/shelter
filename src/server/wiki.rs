@@ -196,7 +196,7 @@ impl Wiki {
     }
 
     fn trunk_name(&self) -> &str {
-        &self.snapshot.project().config.default_bookmark
+        self.snapshot.trunk()
     }
 
     fn bookmarks(&self) -> BTreeMap<String, RefTarget> {
@@ -862,7 +862,7 @@ pub async fn set_up(state: &AppState, caller: &user::Model, path: &ProjectPath) 
 /// Whether `project` has its trunk bookmark.
 async fn has_trunk(project: &Project) -> ApiResult<bool> {
     project.refresh().await?;
-    let trunk = &project.config.default_bookmark;
+    let trunk = project.storage.default_bookmark(project.id).await?;
     let view = project.current_view();
-    Ok(view_target(&view, shelter_proto::pb::RefKind::Bookmark, trunk).is_some())
+    Ok(view_target(&view, shelter_proto::pb::RefKind::Bookmark, &trunk).is_some())
 }

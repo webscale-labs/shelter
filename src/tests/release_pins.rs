@@ -20,15 +20,15 @@ use super::signing::{key, public_line, sign};
 use super::subprojects::create_wiki;
 use super::{
     TestStore, TestUser, code, create_project, error_code, force, project_row, project_uri,
-    push_pack, rest, send_as, set_owner, update, user_with_token, view,
+    push_pack, push_request, rest, router, send_as, set_owner, update, user_with_token, view,
 };
 use crate::server::auth::SignedIn;
 use crate::server::db;
 use crate::server::entities::{project, release, release_subproject_pin};
 use crate::server::enums::ProjectRole;
 use crate::server::error::ApiError;
-use crate::server::project::Project;
-use crate::server::projects::find_by_path;
+use crate::server::project::{Limits, Project};
+use crate::server::projects::{self, find_by_path};
 use crate::server::proposals::access::push_context;
 use crate::server::proposals::{merge, rows};
 use crate::server::release_pins::{WikiVersion, WikiVersionKind};
@@ -1038,6 +1038,47 @@ async fn releases_say_when_their_docs_are_not_in_trunk() {
     f.pushes(&f.alice, vec![force("main", side)]).await;
     for (tag, expected) in [("v1", false), ("v2", false), ("v3", true)] {
         assert_eq!(outside(&f.release(&f.bob, tag).await.1), expected, "{tag}");
+    }
+}
+
+/// Another server process on the same data loaded both projects before another bookmark became
+/// their trunk, and before someone without a role pushed to the former ones.
+#[tokio::test]
+async fn a_release_through_a_stale_project_starts_at_todays_trunks() {
+    let f = Fixture::new().await;
+    let Pages { first, side, .. } = &f.pages;
+    let code = f.target(pb::RefKind::Bookmark, "main").await.unwrap();
+    f.push(Objects::new(), vec![update("stable", None, Some(&code))]).await;
+    f.pushes(&f.alice, vec![update("docs", None, Some(first))]).await;
+    let other = f.store.state(Limits::default()).await;
+    let wiki = ProjectPath::parse(WIKI).unwrap();
+    for path in [&f.project_path(), &wiki] {
+        other.registry.snapshot(path).await.unwrap();
+    }
+
+    f.set_trunk("stable").await;
+    let request = pb::UpdateProjectRequest {
+        default_bookmark: Some("docs".into()),
+        ..Default::default()
+    };
+    projects::update(&f.state, &wiki, Ok(None), request).await.unwrap();
+    let mut objects = Objects::new();
+    let evil = objects.commit_files(101, &[&code], "evil", &[("main.rs", "evil\n")]);
+    let moved = vec![update("main", Some(&code), Some(&evil))];
+    let pushed = f.push_as(&f.bob, push_request(objects.finish(), moved)).await;
+    assert!(pushed.accepted, "{pushed:?}");
+    let moved = [update("main", Some(first), Some(side)), update("v2", None, Some(side))];
+    f.pushes(&f.bob, moved.to_vec()).await;
+
+    let app = router(other);
+    for (tag, docs, outside) in [("v1", first, false), ("v2", side, true)] {
+        let body = json!({ "tag": tag, "title": tag, "publish": true });
+        let reply = rest(&app, &f.maintainer, "POST", PARENT, "releases", &[], Some(body)).await;
+        let release = reply.json();
+        assert_eq!(reply.status, StatusCode::CREATED, "{release}");
+        assert_eq!(release["commit"]["commitId"], hex::encode(&code), "{tag}");
+        assert_shows(&release, bookmark(tag), docs);
+        assert_eq!(release["wikiOutsideTrunk"], outside, "{tag}");
     }
 }
 
