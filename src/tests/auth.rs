@@ -827,5 +827,6 @@ async fn a_server_with_a_replaced_signing_key_creates_no_project() {
     let signed_in = SignedIn::from_treat_request(&context, &state).await.unwrap();
     let refused = new_project::create_project(&state, Extract::for_test(signed_in), form).await;
     assert!(matches!(refused, Err(ActionError::Error(_))), "{refused:?}");
-    assert!(store.storage.list_projects("", "", 10).await.unwrap().is_empty());
+    let stored = store.storage.list_projects(Listing::WithSubprojects, "", "", 10).await;
+    assert!(stored.unwrap().is_empty());
 }
