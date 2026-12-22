@@ -60,6 +60,8 @@ use crate::server::push;
 use crate::server::storage::Listing;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
+use crate::server::typeid::UserId;
+use crate::server::visitors;
 
 /// Smallest limit for request bodies other than pack uploads.
 const MIN_BODY_LIMIT: u64 = 64 << 20;
@@ -401,40 +403,48 @@ fn no_endpoint(method: &Method, endpoint: &str) -> ApiError {
 }
 
 /// `GET /api/shelter/v1/projects/{rest}`, where `rest` is the decoded path after
-/// `/api/shelter/v1/projects/`.
+/// `/api/shelter/v1/projects/`. A visitor (`caller` is `None`) reads public projects, within
+/// [`visitors`]' limit.
 pub async fn project_get(
     state: &AppState,
     rest: &str,
     params: &QueryPairs,
     headers: &HeaderMap,
-    caller: &user::Model,
+    caller: Option<&user::Model>,
+) -> ApiResult<Response> {
+    let caller = caller.map(|caller| &caller.id);
+    let limit = &state.registry.caches().visitor_transfers;
+    let permit = visitors::admit(limit, caller).await?;
+    let response = read_project(state, rest, params, headers, caller).await?;
+    Ok(visitors::hold(response, permit))
+}
+
+async fn read_project(
+    state: &AppState,
+    rest: &str,
+    params: &QueryPairs,
+    headers: &HeaderMap,
+    caller: Option<&UserId>,
 ) -> ApiResult<Response> {
     let (key, endpoint) = split_project_path(rest)?;
     match Endpoint::parse(endpoint) {
         Some(Endpoint::Project) => {
-            let project = access::project(state, &caller.id, &key).await?;
+            let project = access::project(state, caller, &key).await?;
             project.refresh().await?;
             let mut info = project.info();
             let subprojects = project.storage.subprojects(project.id).await?;
             info.subprojects = subprojects.iter().map(ToString::to_string).collect();
             Ok(Proto(info).into_response())
         }
-        Some(Endpoint::View) => {
-            view(access::project(state, &caller.id, &key).await?, headers).await
-        }
-        Some(Endpoint::Ops) => ops(access::project(state, &caller.id, &key).await?, params).await,
+        Some(Endpoint::View) => view(access::project(state, caller, &key).await?, headers).await,
+        Some(Endpoint::Ops) => ops(access::project(state, caller, &key).await?, params).await,
         Some(Endpoint::Clones(hash)) => {
-            fetch::clone_body(
-                access::project(state, &caller.id, &key).await?,
-                hash,
-                headers,
-            )
-            .await
+            fetch::clone_body(access::project(state, caller, &key).await?, hash, headers).await
         }
         Some(Endpoint::Objects(rest)) => match rest.split_once('/') {
             Some((kind, id)) => {
                 object(
-                    access::project(state, &caller.id, &key).await?,
+                    access::project(state, caller, &key).await?,
                     kind,
                     id,
                     headers,
@@ -448,23 +458,37 @@ pub async fn project_get(
 }
 
 /// `POST /api/shelter/v1/projects/{rest}`, where `rest` is the decoded path after
-/// `/api/shelter/v1/projects/`, by the authenticated `caller`
-/// ([`ProtocolCaller`](crate::server::auth::ProtocolCaller)). A create needs the owner segment
+/// `/api/shelter/v1/projects/`. A visitor (`caller` is `None`) may only fetch from public projects
+/// and ask what they have, within [`visitors`]' limit. A create needs the owner segment
 /// of the path to be the caller's username, or a server admin ([`check_owner`]), and makes the
-/// caller the project's owner; fetch, `has`, and uploads need any caller; a push is checked ref
+/// caller the project's owner; uploads need any caller; a push is checked ref
 /// by ref ([`push::publish`]). The endpoint name is checked before the body is read (§4.7).
 pub async fn project_post(
     state: &AppState,
     rest: &str,
     params: QueryPairs,
     body: Body,
-    caller: &user::Model,
+    caller: Option<&user::Model>,
 ) -> ApiResult<Response> {
     let (key, endpoint) = split_project_path(rest)?;
     let registry = &state.registry;
     let limits = registry.limits();
     let inline_limit = MIN_BODY_LIMIT.max(limits.max_inline_pack_size + (1 << 20));
-    match Endpoint::parse(endpoint) {
+    let endpoint_kind = Endpoint::parse(endpoint);
+    if let Some(read @ (Endpoint::Fetch | Endpoint::Has)) = endpoint_kind {
+        let caller = caller.map(|caller| &caller.id);
+        let permit = visitors::admit(&registry.caches().visitor_transfers, caller).await?;
+        // Before the body, which a caller without access needn't send.
+        let project = access::project(state, caller, &key).await?;
+        let body = read_body(body, inline_limit).await?;
+        let response = match read {
+            Endpoint::Fetch => fetch::fetch(project, decode(body)?).await?,
+            _ => Proto(has(&project, decode(body)?).await?).into_response(),
+        };
+        return Ok(visitors::hold(response, permit));
+    }
+    let caller = caller.ok_or_else(access::sign_in_required)?;
+    match endpoint_kind {
         Some(Endpoint::Project) => {
             let body = read_body(body, inline_limit).await?;
             check_owner(caller, &key)?;
@@ -472,15 +496,6 @@ pub async fn project_post(
             let project = projects::create(state, &key, request, &caller.id).await?;
             tracing::info!(project = %key, user = %caller.id, "created project");
             Ok((StatusCode::CREATED, Proto(project.info())).into_response())
-        }
-        Some(Endpoint::Fetch) => {
-            let request: pb::FetchRequest = decode(read_body(body, inline_limit).await?)?;
-            fetch::fetch(access::project(state, &caller.id, &key).await?, request).await
-        }
-        Some(Endpoint::Has) => {
-            let request: pb::HasRequest = decode(read_body(body, inline_limit).await?)?;
-            let project = access::project(state, &caller.id, &key).await?;
-            Ok(Proto(has(&project, request).await?).into_response())
         }
         Some(Endpoint::Packs) => {
             let body = read_body(body, limits.max_pack_size).await?;

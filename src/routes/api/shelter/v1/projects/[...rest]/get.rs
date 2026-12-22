@@ -9,14 +9,14 @@ use treat::extract::Extract;
 use crate::AppState;
 use crate::server::api;
 use crate::server::api::QueryPairs;
-use crate::server::auth::ProtocolCaller;
+use crate::server::auth::ProtocolReader;
 use crate::server::error::ApiResult;
 
-/// Project info, the view, the operation log, objects, and clone snapshots. Needs an
-/// authenticated caller.
+/// Project info, the view, the operation log, objects, and clone snapshots. Visitors
+/// read those of public projects.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
-    caller: Extract<ProtocolCaller>,
+    caller: Extract<ProtocolReader>,
     params: super::Params,
     Query(query): Query<QueryPairs>,
     headers: HeaderMap,
@@ -26,7 +26,7 @@ pub async fn handler(
         &params.rest.join("/"),
         &query,
         &headers,
-        &caller.0.0,
+        caller.0.0.as_ref(),
     )
     .await
 }

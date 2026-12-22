@@ -1520,9 +1520,9 @@ async fn proposal_refs_are_server_created_hidden_from_clones_and_moved_by_writer
     assert_eq!(clone_location().await, clone_before);
 }
 
-/// Every protocol method and the Git Smart HTTP routes need credentials: an
-/// anonymous request gets 401 `unauthorized` (Git: with `WWW-Authenticate`), and Git accepts an
-/// API token as the HTTP Basic password.
+/// Without a public project, every protocol method but `info` and the Git Smart HTTP routes need
+/// credentials: an anonymous request gets 401 `unauthorized` (Git: with `WWW-Authenticate`), and
+/// Git accepts an API token as the HTTP Basic password. Wrong credentials are always refused.
 #[tokio::test]
 async fn protocol_and_git_requests_need_an_api_token() {
     let store = TestStore::new().await;
@@ -1538,7 +1538,6 @@ async fn protocol_and_git_requests_need_an_api_token() {
     }
     .encode_to_vec();
     for (method, uri, body) in [
-        ("GET", "/api/shelter/v1/info".to_owned(), vec![]),
         ("GET", "/api/shelter/v1/projects".to_owned(), vec![]),
         ("GET", PROJECT.to_owned(), vec![]),
         ("GET", format!("{PROJECT}/view"), vec![]),
@@ -1553,6 +1552,14 @@ async fn protocol_and_git_requests_need_an_api_token() {
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri} {authorization:?}");
             assert_eq!(error_code(&headers), "unauthorized", "{method} {uri}");
         }
+    }
+    let info = "/api/shelter/v1/info";
+    for (authorization, expected) in [
+        (None, StatusCode::OK),
+        (Some("Bearer wrong"), StatusCode::UNAUTHORIZED),
+    ] {
+        let reply = send_as(&app, "GET", info, authorization, vec![]).await;
+        assert_eq!(reply.status, expected, "{authorization:?}");
     }
     // A token passes, as Bearer or as the Basic password.
     for authorization in [bob.bearer(), bob.basic()] {

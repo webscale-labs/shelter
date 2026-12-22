@@ -4,6 +4,8 @@
 //! project paths) and real `git` invocations (`ls-remote`, `clone`, incremental `fetch`, shallow
 //! fetches, `push`, `fsck`) under both Protocol v1 and Protocol v2.
 
+use super::visibility::set_visibility;
+use crate::server::enums::ProjectVisibility;
 use std::path::Path;
 
 use bytes::Bytes;
@@ -598,6 +600,12 @@ async fn git_authenticates_with_an_api_token_as_basic_password() {
     .await;
     assert!(!output.status.success());
     let authenticated = format!("http://git:{}@{host}/alice/demo.git", bob.token);
+    // Anyone clones a public project.
+    set_visibility(&state, "alice/demo", ProjectVisibility::Public).await;
+    let url = format!("{base}/alice/demo.git");
+    run_git(dir.path(), &["-c", &anonymous, "clone", &url, "public"]).await;
+    assert_eq!(std::fs::read(dir.path().join("public/a.txt")).unwrap(), b"hello\n");
+    set_visibility(&state, "alice/demo", ProjectVisibility::Members).await;
     let refs = run_git(dir.path(), &["-c", &anonymous, "ls-remote", &authenticated]).await;
     assert!(
         refs.contains(&format!("{}\trefs/heads/main", hex::encode(&commit))),

@@ -381,6 +381,28 @@ impl FromTreatRequest<AppState> for ProtocolCaller {
     }
 }
 
+/// The reader of a public part of the protocol or of Git: the caller of a request with an
+/// `Authorization` header, as [`ProtocolCaller`] takes it, or a visitor (`None`) without one. Wrong
+/// credentials are refused, not read as a visitor's, so that a client learns of an ended token.
+#[derive(Clone)]
+pub struct ProtocolReader(pub Option<user::Model>);
+
+impl Guard for ProtocolReader {}
+
+impl FromTreatRequest<AppState> for ProtocolReader {
+    type Rejection = treat::Error;
+
+    const RUN: Run<Self> = Run::per_request();
+
+    async fn from_treat_request(context: &RequestContext, state: &AppState) -> treat::Result<Self> {
+        if !context.headers().contains_key(header::AUTHORIZATION) {
+            return Ok(Self(None));
+        }
+        let caller = ProtocolCaller::from_treat_request(context, state).await?;
+        Ok(Self(Some(caller.0)))
+    }
+}
+
 /// The caller of a REST read (`GET /api/v1/...`): an [`ApiCaller`] (a browser session or a bearer
 /// token), or an API token as the HTTP Basic password, which `curl --netrc` and Nix's
 /// `netrc-file` send, so tools without bearer tokens can download release archives. A wrong,

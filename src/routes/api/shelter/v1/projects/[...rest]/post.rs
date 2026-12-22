@@ -9,17 +9,18 @@ use treat::extract::Extract;
 use crate::AppState;
 use crate::server::api;
 use crate::server::api::QueryPairs;
-use crate::server::auth::ProtocolCaller;
+use crate::server::auth::ProtocolReader;
 use crate::server::error::ApiResult;
 
-/// Project creation, fetch, `has`, pack uploads, and push, by the authenticated caller.
+/// Project creation, fetch, `has`, pack uploads, and push. Visitors
+/// only fetch from public projects.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
-    caller: Extract<ProtocolCaller>,
+    caller: Extract<ProtocolReader>,
     params: super::Params,
     Query(query): Query<QueryPairs>,
     body: Body,
 ) -> ApiResult<Response> {
     let caller = caller.0.0;
-    api::project_post(&state, &params.rest.join("/"), query, body, &caller).await
+    api::project_post(&state, &params.rest.join("/"), query, body, caller.as_ref()).await
 }

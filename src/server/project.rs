@@ -97,6 +97,9 @@ pub struct Limits {
     pub jj_jobs: usize,
     /// jj jobs running at once for one project.
     pub jj_project_jobs: usize,
+    /// Protocol and Git requests of visitors without an account that run at once in the process,
+    /// each until its response is sent.
+    pub visitor_transfers: usize,
     /// Largest page of a revset evaluation.
     pub revset_page_rows: usize,
     /// How long a revset resolution or evaluation may run, and a diff or a conflict read.
@@ -145,6 +148,7 @@ impl Default for Limits {
             jj_loaded_ops: 4,
             jj_jobs: 32,
             jj_project_jobs: 4,
+            visitor_transfers: 16,
             revset_page_rows: 1000,
             revset_timeout: std::time::Duration::from_secs(10),
             max_file_text: 1 << 20,
@@ -227,6 +231,8 @@ pub struct Caches {
     pub(crate) scratch: Arc<ScratchBudget>,
     /// Permits of the jj jobs of the process.
     pub(crate) jj_jobs: Arc<tokio::sync::Semaphore>,
+    /// Permits of the protocol and Git requests of visitors ([`crate::server::visitors`]).
+    pub(crate) visitor_transfers: Arc<tokio::sync::Semaphore>,
     /// The texts of wikis, for their search.
     pub(crate) wiki_texts: crate::server::wiki_search::WikiTexts,
 }
@@ -247,6 +253,7 @@ impl Caches {
             reads: crate::server::cache::ReadCache::new(read_entries),
             scratch: Arc::new(ScratchBudget::new(limits.jj_scratch_bytes)),
             jj_jobs: Arc::new(tokio::sync::Semaphore::new(limits.jj_jobs.max(1))),
+            visitor_transfers: Arc::new(tokio::sync::Semaphore::new(limits.visitor_transfers)),
             wiki_texts: crate::server::wiki_search::WikiTexts::new(limits.wiki_text_cache_bytes),
         }
     }
@@ -1363,6 +1370,11 @@ impl Registry {
             limits: Arc::new(limits),
             projects: tokio::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The caches and limits shared by every project of the process.
+    pub(crate) fn caches(&self) -> &Caches {
+        &self.caches
     }
 
     pub fn limits(&self) -> &Limits {

@@ -13,11 +13,15 @@ Every endpoint checks the caller:
 | Endpoints | Access |
 | --- | --- |
 | Web pages and RPCs | Signed-in users only (GitHub sign-in by an invited user) |
-| Protocol, `/api/shelter/v1/…` | An API token of an active user, on every request (reads included) |
-| Read-only Git Smart HTTP, `/{owner}/{name}.git/…` and `/{owner}/{name}/info/refs` | An API token as the HTTP Basic password (or `Bearer`) |
+| Protocol, `/api/shelter/v1/…` | An API token of an active user; `info` and reads of public projects need none |
+| Read-only Git Smart HTTP, `/{owner}/{name}.git/…` and `/{owner}/{name}/info/refs` | An API token as the HTTP Basic password (or `Bearer`); public projects need none |
 
-Within the protocol, any authenticated user may read, upload packs, and push
-bookmarks and tags other than a project's default bookmark and the bookmarks of
+Requests without a token run at most 16 at a time, apart from those of users;
+more answer `503` with `Retry-After`. Limit the rate per address at the reverse
+proxy as well.
+
+Within the protocol, any authenticated user who may see a project may read it,
+upload packs, and push bookmarks and tags other than a project's default bookmark and the bookmarks of
 its wiki that a release pins. Creating a
 project needs the path's owner segment to be the caller's username (or a
 server admin); editing, moving and deleting need a project maintainer (server
@@ -79,7 +83,7 @@ sends `Authorization: Bearer …` on every request. `SHELTER_TOKEN` overrides
 the stored credential, which suits CI.
 
 Plain `git` sends the token as the HTTP Basic password; the user name is
-ignored. Without credentials the Git routes answer `401` with
+ignored. Without credentials, a project that isn't public answers `401` with
 `WWW-Authenticate: Basic realm="Shelter"`, so `git` asks its credential
 helper:
 

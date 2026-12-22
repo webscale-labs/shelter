@@ -8,8 +8,9 @@
 //! - `POST /{owner}/{name}.git/git-upload-pack` (and `/{owner}/{name}/git-upload-pack` with
 //!   `Content-Type: application/x-git-upload-pack-request`)
 //! - `git-receive-pack` is rejected with `403 Forbidden` (read-only; use `shl push`).
-//! - Every route needs the credentials of [`ProtocolCaller`] (an API token as HTTP Basic password
-//!   or `Bearer`), else `401` with `WWW-Authenticate: Basic realm="Shelter"` ([`serve`]).
+//! - A visitor without credentials reads public projects. Any other project, also a missing one,
+//!   answers them `401` with `WWW-Authenticate: Basic realm="Shelter"`, so `git` asks for an API
+//!   token, the HTTP Basic password (or `Bearer`) of [`ProtocolReader`] ([`serve`]).
 //!
 //! Because Shelter stores raw Git object bodies in its pack store and `shelter-proto` already
 //! provides the commit/tree walker (`Planner`), this module is a thin protocol adapter: it maps
@@ -54,7 +55,7 @@ use treat::extract::FromTreatRequest as _;
 
 use crate::AppState;
 use crate::server::access;
-use crate::server::auth::ProtocolCaller;
+use crate::server::auth::ProtocolReader;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::fetch::CloneSnapshot;
@@ -72,6 +73,7 @@ use crate::server::project::ProjectSource;
 use crate::server::storage::CloneKind;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::UserId;
+use crate::server::visitors;
 
 const SERVICE_UPLOAD_PACK: &str = "git-upload-pack";
 const SERVICE_RECEIVE_PACK: &str = "git-receive-pack";
@@ -107,7 +109,7 @@ enum GitRoute {
 
 /// Answers a read-only Git Smart HTTP request, and passes every other request to `next`.
 ///
-/// A Git request needs the credentials of [`ProtocolCaller`]: an API token as HTTP Basic
+/// A Git request may have the credentials of [`ProtocolReader`]: an API token as HTTP Basic
 /// password (what `git` sends from a credential helper or `https://user:token@host/…` URL; the
 /// user name is ignored) or as `Authorization: Bearer`, which takes `treat-auth`'s sign-in
 /// throttle. A refused request gets the status of the refusal; a `401` also gets
@@ -126,27 +128,33 @@ pub async fn serve(
     ) else {
         return next.run(request).await;
     };
-    let caller = match ProtocolCaller::from_treat_request(context, state).await {
-        Ok(caller) => caller.0.id,
-        Err(err) => return refused(err),
+    let caller = match ProtocolReader::from_treat_request(context, state).await {
+        Ok(reader) => reader.0.map(|user| user.id),
+        Err(err) => return challenge(err.into_response()),
+    };
+    let caller = caller.as_ref();
+    let limit = &state.registry.caches().visitor_transfers;
+    let permit = match visitors::admit(limit, caller).await {
+        Ok(permit) => permit,
+        Err(err) => return map_api_error(err),
     };
 
-    match route {
+    let response = match route {
         GitRoute::ReceivePack => receive_pack_forbidden(),
         GitRoute::InfoRefs { key, service } => {
-            handle_info_refs(state, &caller, &key, service.as_deref(), request.headers()).await
+            handle_info_refs(state, caller, &key, service.as_deref(), request.headers()).await
         }
         GitRoute::UploadPack { key } => {
             let (parts, body) = request.into_parts();
-            handle_upload_pack(state, &caller, &key, &parts.headers, body).await
+            handle_upload_pack(state, caller, &key, &parts.headers, body).await
         }
-    }
+    };
+    visitors::hold(challenge(response), permit)
 }
 
-fn refused(err: treat::Error) -> Response {
-    let unauthorized = err.status() == StatusCode::UNAUTHORIZED;
-    let mut response = err.into_response();
-    if unauthorized {
+/// `response`, which asks `git` for credentials if it is a `401`.
+fn challenge(mut response: Response) -> Response {
+    if response.status() == StatusCode::UNAUTHORIZED {
         response.headers_mut().insert(
             header::WWW_AUTHENTICATE,
             HeaderValue::from_static("Basic realm=\"Shelter\""),
@@ -271,12 +279,18 @@ fn map_api_error(err: ApiError) -> Response {
     if err.status.is_server_error() {
         tracing::error!(code = err.code, "git-http error: {}", err.message);
     }
-    plain_error(err.status, err.message)
+    let busy = err.code == visitors::BUSY;
+    let mut response = plain_error(err.status, err.message);
+    if busy {
+        let headers = response.headers_mut();
+        headers.insert(header::RETRY_AFTER, visitors::RETRY_AFTER);
+    }
+    response
 }
 
 async fn load_git_project(
     state: &AppState,
-    caller: &UserId,
+    caller: Option<&UserId>,
     key: &ProjectPath,
 ) -> Result<Arc<Project>, Response> {
     let project = access::project(state, caller, key).await.map_err(|err| {
@@ -333,7 +347,7 @@ fn collect_refs(project: &Project, view: &pb::View) -> ProjectRefs {
 /// `GET /{path}[.git]/info/refs?service=git-upload-pack`.
 async fn handle_info_refs(
     state: &AppState,
-    caller: &UserId,
+    caller: Option<&UserId>,
     key: &ProjectPath,
     service: Option<&str>,
     headers: &HeaderMap,
@@ -423,7 +437,7 @@ async fn handle_info_refs(
 /// `POST /{path}[.git]/git-upload-pack`.
 async fn handle_upload_pack(
     state: &AppState,
-    caller: &UserId,
+    caller: Option<&UserId>,
     key: &ProjectPath,
     headers: &HeaderMap,
     body: Body,

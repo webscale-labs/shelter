@@ -949,10 +949,10 @@ operation log (§5.12), since it never sends proposal updates.
 | --- | --- | --- |
 | `shelter-error-code` | response | The error code on every error response |
 | `ETag`, `If-None-Match` | both | View polling, objects, clone snapshots (§4.8) |
-| `Cache-Control` | response | `no-cache` on views, `private, max-age=31536000, immutable` on objects and clone snapshots (every request is authenticated, so no shared cache may keep them) |
+| `Cache-Control` | response | `no-cache` on views, `private, max-age=31536000, immutable` on objects and clone snapshots (a project can stop being public, so no shared cache may keep them) |
 | `Location` | response | Relative clone redirect target |
 | `Accept-Encoding`, `Content-Encoding`, `Vary` | both | zstd object bodies (§5.9) |
-| `Authorization` | request | Required on every request: `Bearer {token}`, or HTTP `Basic` whose password is the token (§7.2) |
+| `Authorization` | request | `Bearer {token}`, or HTTP `Basic` whose password is the token. Only `info` and reads of a public project work without it (§7.2) |
 | `User-Agent` | request | Reference client sends `shelter-cli/<version>` |
 
 ### 4.5 Errors
@@ -982,7 +982,7 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 400 | `path_too_long` | A pushed commit adds a path longer than 4,096 bytes (§5.11.6, §6.1.5). |
 | 400 | `bad_kind` | Unknown kind in the object URL. |
 | 400 | `bad_clone_id` | The clone hash is not 64 lower-case hex characters. |
-| 401 | `unauthorized` | The request carries no credentials, credentials of another scheme, a wrong, expired or revoked token, or an `Authorization` header that isn't visible ASCII (§7.2). |
+| 401 | `unauthorized` | The request needs credentials and carries none (also a read of a project that is missing or not public), or it carries credentials of another scheme, a wrong, expired or revoked token, or an `Authorization` header that isn't visible ASCII (§7.2). |
 | 403 | `forbidden` | The token is valid but its user is refused (banned), or the caller may not make the request: a create under another owner, a `PATCH` or `DELETE` by a non-maintainer, a `PATCH` that changes the default bookmark by a caller who isn't a project admin, a move by a caller who is neither the owner nor a server administrator, or a move under another owner (§7.2, §5.13.1). |
 | 403 | `trunk_push_forbidden` | A push creates, moves or deletes a protected bookmark without the right to (§5.11.6b). |
 | 404 | `not_found` | Unknown route or endpoint. |
@@ -999,6 +999,7 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 409 | `trunk_rule` | A push moves a protected bookmark to conflicted commits, all of them signed if the project requires it (§5.11.6b). The message names the bookmark and the commits. |
 | 413 | `too_large` | A body exceeds its limit (§4.6), or a `has` request lists more than 50,000 IDs. |
 | 429 | `rate_limited` | Too many authentication attempts; retry after the `Retry-After` header. |
+| 503 | `visitors_busy` | Too many requests without credentials at once; retry after the `Retry-After` header, or send credentials. |
 | 500 | `internal` | Storage failure or another server-side fault. |
 
 Clients SHOULD read the code from the body when it decodes, otherwise from
@@ -1091,9 +1092,11 @@ Push, `has` and uploads define no response capabilities in version 1.
 
 ## 5. Endpoints
 
-`…` stands for `/api/shelter/v1/projects/{path}`. Every endpoint needs an
-authenticated caller (§7.2); a request without valid credentials fails with
-`401 unauthorized` before anything else is checked.
+`…` stands for `/api/shelter/v1/projects/{path}`. Reads of a
+public project (`GET`, fetch, and `has`) work without credentials; every other
+request needs an authenticated caller (§7.2), and fails with
+`401 unauthorized` before anything else is checked. Wrong credentials fail
+the same way on every endpoint.
 
 ### 5.1 `GET /api/shelter/v1/info`
 
@@ -2033,19 +2036,22 @@ wins.
 
 ### 7.2 Credentials
 
-* Every request needs credentials: an API token as
+* `info`, and reads of a public project (`GET`, fetch, `has`, Git), need no
+  credentials. Every other request needs an API token as
   `Authorization: Bearer {token}`, or as the password of HTTP `Basic` (the
   user name is ignored), which is how `git` sends it to the Git Smart HTTP
-  routes of the reference server. A request without credentials, with
-  another scheme, or with a wrong, expired or revoked token answers
+  routes of the reference server. Such a request without credentials, and any
+  request with another scheme, or with a wrong, expired or revoked token answers
   `401 unauthorized` (the Git routes answer plain-text `401` with
   `WWW-Authenticate: Basic realm="Shelter"`), and so does an `Authorization`
   header that isn't visible ASCII. API tokens come from the web UI, from the
   device authorization grant (RFC 8628, `POST {root}/api/device/code` and
   `…/api/device/token`) that the CLI runs to sign in, or from
   `shelter-server token create`.
-* Authorization: reads (`GET`, fetch, `has`, uploads, Git) need any
-  authenticated user. A create needs the owner segment of the path to be the
+* Authorization: a project that isn't public is read (`GET`, fetch, `has`,
+  Git) by the authenticated users who may see it, and uploads need one of
+  them too. Without credentials, such a project and a missing one both answer
+  `401 unauthorized`. A create needs the owner segment of the path to be the
   caller's username, or a server administrator (§5.4). `PATCH` and `DELETE`
   need a project maintainer, and a `PATCH` that moves the project its owner or
   a server administrator (§5.13.1, §5.14). Bookmark and tag pushes are

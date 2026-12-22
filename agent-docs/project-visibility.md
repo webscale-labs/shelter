@@ -75,10 +75,24 @@ Treat's page cache (DR-60) serves one render to many requests, and refuses a ren
 
 ## Crawlers
 
-Every commit and path is its own URL, so caching doesn't protect against a crawler that visits all of them.
+The first visit to each URL misses the cache, so caching protects only as far as the URLs open to visitors without an account are few. These rules hold for pages, RPCs, REST, and the protocol alike:
 
-- Without an account there is no Compare page, no custom revset, no search, and no flake evaluation, which starts a VM.
-- The reverse proxy limits the rate per address, as `docs/operations.md` describes.
+| Read | Without an account |
+| --- | --- |
+| Overview, releases, issues, proposals | Yes |
+| Files at the trunk, a bookmark, or a tag | Yes |
+| The diff of one commit against its parents | Yes: one page per commit, which never changes |
+| A file at any other commit | The plain file only, so that permalinks work |
+| The log beside a file or directory, file history, custom revsets, Compare, search | No: slow, or endless combinations |
+| Flake evaluation | No: it starts a VM |
+
+- The Code page of a visitor shows the file or directory without the Changes rail and the file's sidebar. The file at a commit never changes, but what stands beside it does.
+- Reads for visitors run under a limit of their own, so a crawler slows down only other visitors. When it is full, the answer is `503` with `Retry-After`, and the page offers to sign in.
+- Files at any commit are every file times every commit, the one endless set that stays open. If crawlers get through the limit, this read is the first to need an account.
+- The setting doesn't offer `public` while cancelled page loads can block the server's other pages for seconds: today that takes an account, and then it wouldn't.
+- Wiki pages are open to visitors like other pages. Wiki search, a wiki's list of links, and archives of a revision need an account, as each can read many files.
+- The browser keeps unsaved text by the ID of its author (`src/lib/drafts.ts`). A signed-out page neither shows nor deletes it, and an action that needs an account leads through the sign-in page and back.
+- Clones aren't pages, so no page cache helps them. The reverse proxy limits the rate per address, as `docs/operations.md` describes.
 
 ## Order
 

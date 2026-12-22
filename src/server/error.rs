@@ -19,6 +19,7 @@ use treat::{ErrorCode, FailureStatus};
 
 use crate::server::api::MessageName;
 use crate::server::repo::job::{Cancelled, JobError};
+use crate::server::visitors;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{status} ({code}): {message}")]
@@ -205,7 +206,9 @@ const TREAT_CODES: &[(&str, ErrorCode)] = &[
     ("too_many_keys", ErrorCode::new("too-many-keys")),
     ("too_many_revisions", ErrorCode::new("too-many-revisions")),
     (error_code::TREE_TOO_DEEP, ErrorCode::new("tree-too-deep")),
+    ("unauthorized", ErrorCode::new("unauthorized")),
     ("unknown_commit", ErrorCode::new("unknown-commit")),
+    (visitors::BUSY, ErrorCode::new("visitors-busy")),
 ];
 
 impl IntoResponse for ApiError {
@@ -229,6 +232,10 @@ impl IntoResponse for ApiError {
             body.encode_to_vec(),
         )
             .into_response();
+        if self.code == visitors::BUSY {
+            let headers = response.headers_mut();
+            headers.insert(header::RETRY_AFTER, visitors::RETRY_AFTER);
+        }
         response
             .extensions_mut()
             .insert(MessageName::of::<pb::Error>());

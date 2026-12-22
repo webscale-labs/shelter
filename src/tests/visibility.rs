@@ -157,6 +157,99 @@ async fn a_private_project_answers_like_a_missing_one() {
     assert_eq!(answer(app, &erin, SECRET, delete).await.0, StatusCode::FORBIDDEN);
 }
 
+/// A visitor reads a public project and nothing else: any other one, a missing one included,
+/// answers `401`, and so does every write.
+#[tokio::test]
+async fn visitors_read_public_projects_only() {
+    let fixture = ProjectFixture::new(SECRET).await;
+    let mut objects = Objects::new();
+    let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+    fixture.push(objects, vec![update("main", None, Some(&trunk))]).await;
+    let (state, app) = (&fixture.state, &fixture.app);
+    create_wiki(state, SECRET).await;
+    let reads: &[(&str, &str)] = &[
+        ("GET", "/api/shelter/v1/projects/{}"),
+        ("GET", "/api/shelter/v1/projects/{}/view"),
+        ("GET", "/api/shelter/v1/projects/{}/ops"),
+        ("POST", "/api/shelter/v1/projects/{}/fetch"),
+        ("POST", "/api/shelter/v1/projects/{}/has"),
+        ("GET", "/{}.git/info/refs?service=git-upload-pack"),
+    ];
+    let writes: &[(&str, &str)] = &[
+        ("POST", "/api/shelter/v1/projects/{}"),
+        ("POST", "/api/shelter/v1/projects/{}/packs"),
+        ("POST", "/api/shelter/v1/projects/{}/push"),
+        ("PATCH", "/api/shelter/v1/projects/{}"),
+        ("DELETE", "/api/shelter/v1/projects/{}"),
+    ];
+    let send = async |(method, uri): (&str, &str), path: &str, authorization| {
+        send_as(app, method, &uri.replace("{}", path), authorization, Vec::new()).await
+    };
+    let wiki = format!("{SECRET}+wiki");
+    for visibility in [
+        ProjectVisibility::Private,
+        ProjectVisibility::Members,
+        ProjectVisibility::Public,
+    ] {
+        set_visibility(state, SECRET, visibility).await;
+        let public = visibility == ProjectVisibility::Public;
+        for &request in reads {
+            for path in [SECRET, &wiki] {
+                let reply = send(request, path, None).await;
+                if !public {
+                    assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{visibility:?} {path} {request:?}");
+                    continue;
+                }
+                // A fetch of everything redirects to the stored clone, which visitors read too.
+                let reply = match reply.headers.get("location") {
+                    Some(location) => {
+                        // Relative to the URL of the fetch.
+                        let clone = format!(
+                            "/api/shelter/v1/projects/{{}}/{}",
+                            location.to_str().unwrap()
+                        );
+                        send(("GET", &clone), path, None).await
+                    }
+                    None => reply,
+                };
+                assert_eq!(reply.status, StatusCode::OK, "{path} {request:?}");
+            }
+            let missing = send(request, MISSING, None).await;
+            assert_eq!(missing.status, StatusCode::UNAUTHORIZED, "{request:?}");
+            if !public {
+                let hidden = send(request, SECRET, None).await;
+                assert_eq!(hidden.body, missing.body, "{visibility:?} {request:?}");
+            }
+            let wrong = send(request, SECRET, Some("Bearer wrong")).await;
+            assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "{visibility:?} {request:?}");
+        }
+        for &request in writes {
+            let status = send(request, SECRET, None).await.status;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{visibility:?} {request:?}");
+        }
+    }
+
+    // Visitors wait for each other, and never keep a user waiting.
+    let limit = state.registry.caches().visitor_transfers.clone();
+    let all = u32::try_from(limit.available_permits()).unwrap();
+    let taken = limit.clone().acquire_many_owned(all).await.unwrap();
+    let bob = fixture.bob.bearer();
+    for request in [reads[1], reads[5]] {
+        let busy = send(request, SECRET, None).await;
+        assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE, "{request:?}");
+        assert!(busy.headers.contains_key("retry-after"), "{request:?}");
+        let status = send(request, SECRET, Some(&bob)).await.status;
+        assert_eq!(status, StatusCode::OK, "{request:?}");
+    }
+    drop(taken);
+    for &request in reads {
+        let status = send(request, SECRET, None).await.status;
+        assert!(!status.is_client_error() && !status.is_server_error(), "{request:?}: {status}");
+    }
+    // Each permit came back with the end of its response.
+    assert_eq!(limit.available_permits(), all as usize);
+}
+
 /// A move to a taken path fails with `project_exists`, so only the owner and server admins get
 /// to try one: collaborators learn nothing about a private project at the new path.
 #[tokio::test]
