@@ -70,6 +70,7 @@ import { Toggle } from "@/components/ui/toggle"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { TICK_PATH } from "@/components/ui/tick"
+import { editorLimits } from "@/lib/markdown"
 import { cn, durationMs, EASE_OUT, isApplePlatform, prefersReducedMotion } from "@/lib/utils"
 import { useMediaQuery } from "@/lib/use-media-query"
 
@@ -1285,6 +1286,7 @@ function markdownSupport() {
   return markdown({
     base: markdownLanguage,
     codeLanguages: codeLanguages ? [...codeLanguages] : [],
+    extensions: editorLimits,
     pasteURLAsLink: false,
   })
 }

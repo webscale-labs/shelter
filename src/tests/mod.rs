@@ -11,6 +11,7 @@ mod crud;
 mod entities;
 mod fixture;
 mod git_http;
+mod markdown;
 mod nix_cache;
 mod objects;
 mod projects;

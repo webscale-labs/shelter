@@ -28,6 +28,7 @@ import { SingleToggleGroup } from "@/components/ui/single-toggle-group";
 import { Snippet } from "@/components/ui/snippet";
 import { Textarea } from "@/components/ui/textarea";
 import { commitAuthor, shortId } from "@/lib/format";
+import { readMarkdown } from "@/lib/markdown";
 import { changeHref, proposalHref, wikiEditHref, wikiHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
@@ -496,14 +497,15 @@ function PageText({ id, path, wikiPath, version, page, base, text, setText }: {
     // The links of one commit lead to the same places for as long as the page is edited.
     const links = new Map<string, WikiLink>();
     return async (markdown: string) => {
-      const targets = linkTargets(markdown).filter((target) => !links.has(target));
+      const document = readMarkdown(markdown);
+      const targets = linkTargets(document).filter((target) => !links.has(target));
       if (targets.length > 0) {
         // Without an answer, the links show as text, and the next preview asks again.
         const found = await wikiLinks(path, commitId, file, targets).catch(() => []);
         found.forEach((link, index) => links.set(targets[index], link));
       }
       return (
-        <WikiDocument path={path} wikiPath={wikiPath} version={version} commitId={commitId} page={page} text={markdown} links={links} />
+        <WikiDocument path={path} wikiPath={wikiPath} version={version} commitId={commitId} page={page} document={document} links={links} />
       );
     };
   }, [path, wikiPath, version, commitId, file, page]);

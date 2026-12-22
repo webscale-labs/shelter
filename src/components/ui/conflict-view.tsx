@@ -417,12 +417,18 @@ function SnapshotCode({ path, lines }: { path: string; lines: string[] }) {
 
 function DiffCode({ path, from, to }: { path: string; from: string[]; to: string[] }) {
   const ready = useHighlighterReady(path)
+  const unchanged = toContents(from) === toContents(to)
+  // Sides that have little in common take seconds to compare, and the server would do it for lines
+  // that show without their changes anyway: the highlighter is never ready there.
   const diff = React.useMemo(
-    () => parseDiffFromFile({ name: path, contents: toContents(from) }, { name: path, contents: toContents(to) }),
-    [path, from, to]
+    () =>
+      ready && !unchanged
+        ? parseDiffFromFile({ name: path, contents: toContents(from) }, { name: path, contents: toContents(to) })
+        : null,
+    [path, from, to, ready, unchanged]
   )
-  if (diff.hunks.length === 0) return <EmptyTerm>No changes from its base.</EmptyTerm>
-  if (!ready) return <PlainLines lines={to} />
+  if (unchanged) return <EmptyTerm>No changes from its base.</EmptyTerm>
+  if (diff === null) return <PlainLines lines={to} />
   return <PierreFileDiff fileDiff={diff} options={DIFF_OPTIONS} style={DIFF_VARIABLES} className="block" />
 }
 

@@ -148,6 +148,8 @@ The tree, the page, and its links are read at one commit. `wiki_page` returns th
 
 The page says so when its file has conflicts (with the conflict), isn't text, or is over 1 MiB. A page that the version doesn't have names the versions that have it, out of trunk and the newest 20 releases.
 
+**Text that takes too long to render.** Some texts would keep the server busy for minutes, such as 300 KB of `[a](`. They show as plain text, with a line that says so. This holds for all Markdown on the site: wiki pages, READMEs, issues, proposals, comments, release notes, and the preview of the editor. What counts is the work that a text makes, not its size: a page of 1 MiB of ordinary Markdown shows in full. The limits are in `src/lib/markdown.ts`: 100 levels of nesting, 100,000 parts that show, and a budget of parser steps that grows with the length. No limit is a time, so the server and the browser always agree. In the text field of the editor, only the paragraph that takes too long loses its highlighting. The search still finds the headings of such a page, but opens it at the top.
+
 An open page refreshes after a push to the wiki, a merge, a new release, and a change of a release's wiki version. REST has no pages of its own: read the files of `owner/name+wiki`.
 
 ### Search

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { Fragment, type ReactNode } from "react";
 import PencilEdit02Icon from "@hugeicons/core-free-icons/PencilEdit02Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { projectLiveStamp } from "$/live";
@@ -32,6 +32,7 @@ import { ConflictView } from "@/components/ui/conflict-view";
 import { TypographyH1, TypographyLink } from "@/components/ui/typography";
 import { toConflictFile } from "@/lib/conflicts";
 import { commitAuthor, firstLine, formatSize, shortId } from "@/lib/format";
+import { readMarkdown } from "@/lib/markdown";
 import {
   LATEST_WIKI,
   changeHref,
@@ -301,14 +302,16 @@ function PageBreadcrumb({ path, version, page, file }: { path: string; version: 
           <BreadcrumbLink href={wikiHref(path, version)}>Home</BreadcrumbLink>
         </BreadcrumbItem>
         {parts.map((part, index) => (
-          <BreadcrumbItem key={index} className="wrap-anywhere">
+          <Fragment key={index}>
             <BreadcrumbSeparator />
-            {index === parts.length - 1 ? (
-              <BreadcrumbPage>{file ? part : labelOf(part)}</BreadcrumbPage>
-            ) : (
-              <BreadcrumbLink href={wikiHref(path, version, parts.slice(0, index + 1).join("/"))}>{labelOf(part)}</BreadcrumbLink>
-            )}
-          </BreadcrumbItem>
+            <BreadcrumbItem className="wrap-anywhere">
+              {index === parts.length - 1 ? (
+                <BreadcrumbPage>{file ? part : labelOf(part)}</BreadcrumbPage>
+              ) : (
+                <BreadcrumbLink href={wikiHref(path, version, parts.slice(0, index + 1).join("/"))}>{labelOf(part)}</BreadcrumbLink>
+              )}
+            </BreadcrumbItem>
+          </Fragment>
         ))}
       </BreadcrumbList>
     </Breadcrumb>
@@ -407,8 +410,8 @@ async function PageContent({ path, wiki, page, commit, file, content }: PageProp
       </EmptyState>
     );
   }
-  const text = content.text ?? "";
-  const targets = linkTargets(text);
+  const document = readMarkdown(content.text ?? "");
+  const targets = linkTargets(document);
   const links = targets.length === 0 ? [] : await settle(wikiLinks(path, commit.commitId, file, targets));
   return (
     <>
@@ -419,7 +422,7 @@ async function PageContent({ path, wiki, page, commit, file, content }: PageProp
         version={wiki.version.requested}
         commitId={commit.commitId}
         page={page.path}
-        text={text}
+        document={document}
         links={new Map("failed" in links ? [] : targets.map((target, index) => [target, links[index]]))}
       />
     </>

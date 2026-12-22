@@ -14,20 +14,28 @@ export type FlakeInput = {
 /** The flake's inputs: those flake.nix declares, in its order, then those only flake.lock has. */
 export function flakeInputs(declared: NixInput[], lock: FlakeLock | null): FlakeInput[] {
   const nodes = new Map(lock?.nodes.map((node) => [node.key, node]));
-  const lockInputs = (lock && nodes.get(lock.root)?.inputs) ?? [];
+  // A flake can have tens of thousands of inputs, so none is searched for in a list.
+  const declarations = firstByName(declared);
+  const locks = firstByName((lock && nodes.get(lock.root)?.inputs) ?? []);
   const names = declared.map((input) => input.name);
-  for (const input of lockInputs) if (!names.includes(input.name)) names.push(input.name);
+  for (const name of locks.keys()) if (!declarations.has(name)) names.push(name);
   return names.map((name) => {
-    const locked = lockInputs.find((input) => input.name === name);
+    const locked = locks.get(name);
     const target = locked?.target == null ? undefined : nodes.get(locked.target);
     return {
       name,
-      declared: declared.find((input) => input.name === name),
+      declared: declarations.get(name),
       locked,
       node: locked?.node != null ? target : undefined,
       followed: locked?.follows != null ? target : undefined,
     };
   });
+}
+
+function firstByName<T extends { name: string }>(items: T[]): Map<string, T> {
+  const first = new Map<string, T>();
+  for (const item of items) if (!first.has(item.name)) first.set(item.name, item);
+  return first;
 }
 
 /** A flake reference as a URL-like label: `github:owner/repo/ref`, the `url`, or `path:…`. */

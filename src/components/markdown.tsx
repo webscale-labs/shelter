@@ -1,5 +1,4 @@
 import * as React from "react";
-import { GFM, parser } from "@lezer/markdown";
 import type { SyntaxNode } from "@lezer/common";
 
 import {
@@ -14,11 +13,13 @@ import {
   TypographyP,
   TypographyTable,
 } from "@/components/ui/typography";
+import { MARKS, type MarkdownDocument, readMarkdown } from "@/lib/markdown";
 
 /**
  * Renders Markdown (CommonMark with GitHub's tables, task lists, strikethrough and autolinks)
  * as React elements. Raw HTML is never rendered as HTML: HTML blocks and tags show as text and
- * HTML comments are left out, so a document can't run script or restyle the page.
+ * HTML comments are left out, so a document can't run script or restyle the page. A text that
+ * `readMarkdown` refuses shows as it is, with a line that says why.
  *
  * `resolveLink` and `resolveImage` turn a relative URL of the document into one the page can
  * use; they give `null` for a URL that must not be followed. A link to something that doesn't
@@ -33,14 +34,27 @@ export function Markdown({
   resolveImage,
   anchorPrefix,
 }: {
-  text: string;
+  /** What `readMarkdown` made of the text, if the page had to know something of it before. */
+  text: string | MarkdownDocument;
   resolveLink: (url: string) => LinkTarget;
   resolveImage: (url: string) => string | null;
   anchorPrefix?: string;
 }) {
-  const tree = markdownParser.parse(text);
-  const context: Context = { text, resolveLink, resolveImage, anchorPrefix, anchors: new Map() };
+  const { text: source, tree } = typeof text === "string" ? readMarkdown(text) : text;
+  if (tree === null) return <PlainText text={source} />;
+  const context: Context = { text: source, resolveLink, resolveImage, anchorPrefix, anchors: new Map() };
   return <div className="min-w-0 break-words">{blocks(tree.topNode, context)}</div>;
+}
+
+function PlainText({ text }: { text: string }) {
+  return (
+    <div className="min-w-0">
+      <p className="mb-3 text-label text-muted-foreground">
+        This is shown as plain text, because formatting it would take too long.
+      </p>
+      <pre className="font-mono text-[13px]/[20px] whitespace-pre-wrap wrap-anywhere text-foreground">{text}</pre>
+    </div>
+  );
 }
 
 /** A link to something that doesn't exist; `href` is where it would be, if it can be anywhere. */
@@ -48,15 +62,10 @@ export type MissingLink = { missing: true; href: string | null };
 
 export type LinkTarget = string | MissingLink | null;
 
-/**
- * What a page has to know of the document `text` before it renders it: the relative URLs of its
- * links and images, as `resolveLink` and `resolveImage` get them, and whether it starts with a
- * heading of level 1.
- */
-export function scanMarkdown(text: string): { targets: string[]; titled: boolean } {
-  const tree = markdownParser.parse(text);
+/** The relative URLs of the links and images of a document, as `resolveLink` and `resolveImage` get them. */
+export function relativeTargets({ text, tree }: MarkdownDocument): string[] {
   const targets = new Set<string>();
-  tree.iterate({
+  tree?.iterate({
     enter: ({ name, node }) => {
       if (name !== "Link" && name !== "Image") return;
       const target = node.getChild("URL");
@@ -65,11 +74,15 @@ export function scanMarkdown(text: string): { targets: string[]; titled: boolean
       if (isRelative(value)) targets.add(value);
     },
   });
-  const first = children(tree.topNode).find((child) => child.name !== "CommentBlock");
-  return { targets: [...targets], titled: /^(ATX|Setext)Heading1$/.test(first?.name ?? "") };
+  return [...targets];
 }
 
-const markdownParser = parser.configure(GFM);
+/** Whether a document starts with a heading of level 1. */
+export function hasTitle({ tree }: MarkdownDocument): boolean {
+  let first = tree?.topNode.firstChild;
+  while (first?.name === "CommentBlock") first = first.nextSibling;
+  return first?.name === "ATXHeading1" || first?.name === "SetextHeading1";
+}
 
 type Context = {
   text: string;
@@ -284,26 +297,14 @@ function table(node: SyntaxNode, context: Context, key: number): React.ReactNode
   );
 }
 
-/* Syntax that only marks up its neighbours and never shows. */
-const MARKS = new Set([
-  "HeaderMark",
-  "EmphasisMark",
-  "CodeMark",
-  "LinkMark",
-  "QuoteMark",
-  "StrikethroughMark",
-  "TableDelimiter",
-  "ListMark",
-  "TaskMarker",
-]);
-
 /* The inline content of `node` from `start`: its text and its inline children in order, with
  * the whitespace at both ends trimmed. */
 function inline(node: SyntaxNode, context: Context, start = node.from): React.ReactNode[] {
   const output = inlineRange(node, context, start, node.to);
-  if (typeof output[0] === "string") output[0] = output[0].replace(/^\s+/, "");
-  const last = output.length - 1;
-  if (typeof output[last] === "string") output[last] = (output[last] as string).replace(/\s+$/, "");
+  const [first] = output;
+  if (typeof first === "string") output[0] = first.trimStart();
+  const last = output.at(-1);
+  if (typeof last === "string") output[output.length - 1] = last.trimEnd();
   return output;
 }
 

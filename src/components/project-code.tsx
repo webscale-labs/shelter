@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { Fragment, type ReactNode } from "react";
 import {
   browseFiles,
   type CommitSummary,
@@ -364,19 +364,21 @@ function CodeBreadcrumb({
           )}
         </BreadcrumbItem>
         {parts.map((part, index) => (
-          <BreadcrumbItem key={index}>
+          <Fragment key={index}>
             <BreadcrumbSeparator />
-            {index === parts.length - 1 ? (
-              <BreadcrumbPage className="font-mono">{part}</BreadcrumbPage>
-            ) : (
-              <BreadcrumbLink
-                href={codeHref(path, rev, parts.slice(0, index + 1).join("/"), search)}
-                className="font-mono"
-              >
-                {part}
-              </BreadcrumbLink>
-            )}
-          </BreadcrumbItem>
+            <BreadcrumbItem>
+              {index === parts.length - 1 ? (
+                <BreadcrumbPage className="font-mono">{part}</BreadcrumbPage>
+              ) : (
+                <BreadcrumbLink
+                  href={codeHref(path, rev, parts.slice(0, index + 1).join("/"), search)}
+                  className="font-mono"
+                >
+                  {part}
+                </BreadcrumbLink>
+              )}
+            </BreadcrumbItem>
+          </Fragment>
         ))}
       </BreadcrumbList>
     </Breadcrumb>

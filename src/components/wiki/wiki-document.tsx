@@ -1,7 +1,8 @@
 import type { WikiLink } from "$/wiki";
 
-import { type LinkTarget, Markdown, scanMarkdown } from "@/components/markdown";
+import { type LinkTarget, Markdown, hasTitle, relativeTargets } from "@/components/markdown";
 import { TypographyH1 } from "@/components/ui/typography";
+import type { MarkdownDocument } from "@/lib/markdown";
 import { WIKI_ANCHOR_PREFIX, codeHref, commitRev, rawHref, wikiHref } from "@/lib/project-route";
 
 /** What one call of `wikiLinks` takes (`src/server/wiki.rs`). A page with more shows the rest as text. */
@@ -11,16 +12,16 @@ const MAX_LINK_BYTES = 2_048;
 /** Where the relative URLs of a page lead, as `wikiLinks` answers. */
 export type LinkChecks = ReadonlyMap<string, WikiLink>;
 
-/** The relative URLs of the page `text`, to ask `wikiLinks` for. */
-export function linkTargets(text: string): string[] {
+/** The relative URLs of a page, to ask `wikiLinks` for. */
+export function linkTargets(document: MarkdownDocument): string[] {
   const encoder = new TextEncoder();
-  return scanMarkdown(text)
-    .targets.filter((target) => encoder.encode(target).length <= MAX_LINK_BYTES)
+  return relativeTargets(document)
+    .filter((target) => encoder.encode(target).length <= MAX_LINK_BYTES)
     .slice(0, MAX_LINKS);
 }
 
 /**
- * The page `text` of a wiki, as its readers see it. `page` is its address, and `commitId` the commit
+ * A page of a wiki, as its readers see it. `page` is its address, and `commitId` the commit
  * in which `links` were looked up. A page without a title of its own gets one from its address.
  */
 export function WikiDocument({
@@ -29,7 +30,7 @@ export function WikiDocument({
   version,
   commitId,
   page,
-  text,
+  document,
   links,
 }: {
   path: string;
@@ -37,7 +38,7 @@ export function WikiDocument({
   version: string;
   commitId: string;
   page: string;
-  text: string;
+  document: MarkdownDocument;
   links: LinkChecks;
 }) {
   const resolveLink = (target: string): LinkTarget => {
@@ -58,11 +59,11 @@ export function WikiDocument({
   };
   return (
     <div className="min-w-0">
-      {!scanMarkdown(text).titled && <TypographyH1 className="mb-4">{pageTitle(page)}</TypographyH1>}
-      {text.trim() === "" ? (
+      {!hasTitle(document) && <TypographyH1 className="mb-4">{pageTitle(page)}</TypographyH1>}
+      {document.text.trim() === "" ? (
         <p className="text-label text-muted-foreground">This page is empty.</p>
       ) : (
-        <Markdown text={text} resolveLink={resolveLink} resolveImage={resolveImage} anchorPrefix={WIKI_ANCHOR_PREFIX} />
+        <Markdown text={document} resolveLink={resolveLink} resolveImage={resolveImage} anchorPrefix={WIKI_ANCHOR_PREFIX} />
       )}
     </div>
   );

@@ -1,9 +1,6 @@
 //! The search over a wiki ([`crate::server::wiki_search`]).
 
 use std::fmt::Write as _;
-use std::io::Write as _;
-use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,6 +10,7 @@ use shelter_proto::ObjectKind;
 use sea_orm::ActiveValue::Set;
 use treat::search::SnippetPart;
 
+use super::markdown::run_bun;
 use super::objects::{COMMIT_TIME, Objects, change};
 use super::subprojects::create_wiki;
 use super::wiki::{Fixture, PARENT, WIKI, commit_nested, nested, pin};
@@ -216,6 +214,10 @@ async fn a_match_shows_its_heading_and_a_piece_of_plain_text() {
 #[test]
 fn anchors_and_titles_are_those_of_the_page() {
     let texts = [
+        "|a|b|\n|-|-|\n|1|2|\n---\n\n# After\n\nx\n---\n",
+        "|a|\n|-|\n---\nx\n",
+        "> |a|\n> |-|\n> ---  \n# After\n",
+        "a|b\n---\n\n# After\n",
         "# A `b  c` *d*_e_ __f__\n\n## A b--c d_e_ f\n\n## A b--c d_e_ f\n",
         "Setext\ntwo lines\n===\n\nOther\n---\n\n### Closed ###\n\n####\n\n#### \n",
         "# [link](a.md \"title\") ![image](b.png) [ref][name] [undefined] <https://x.example/y>\n",
@@ -242,28 +244,19 @@ fn anchors_and_titles_are_those_of_the_page() {
     let program = r#"
         import { createElement } from "react";
         import { renderToStaticMarkup } from "react-dom/server";
-        const { Markdown, scanMarkdown } = await import("./src/components/markdown.tsx");
+        const { Markdown, hasTitle } = await import("./src/components/markdown.tsx");
+        const { readMarkdown } = await import("./src/lib/markdown.ts");
         const resolve = () => null;
         const page = (text) => {
           const props = { text, resolveLink: resolve, resolveImage: resolve, anchorPrefix: "doc-" };
           const html = renderToStaticMarkup(createElement(Markdown, props));
           const ids = [...html.matchAll(/<h\d[^>]* id="doc-([^"]*)"/g)].map((match) => match[1]);
-          return [ids, scanMarkdown(text).titled];
+          return [ids, hasTitle(readMarkdown(text))];
         };
         console.log(JSON.stringify((await Bun.stdin.json()).map(page)));
     "#;
-    let mut bun = Command::new("bun")
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")))
-        .args(["--eval", program])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("failed to execute bun");
-    let input = serde_json::to_vec(&texts).unwrap();
-    bun.stdin.take().unwrap().write_all(&input).unwrap();
-    let output = bun.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let page: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let page: Vec<serde_json::Value> =
+        serde_json::from_value(run_bun(program, &serde_json::json!(texts))).unwrap();
     for ((text, ours), page) in texts.iter().zip(ours).zip(page) {
         assert_eq!(ours, page, "{text}");
     }
