@@ -15,7 +15,7 @@ use treat::form::ValidatedForm;
 
 use super::auth::signed_in_leah;
 use super::fixture::ProjectFixture;
-use super::objects::Objects;
+use super::objects::{Objects, git_format};
 use super::subprojects::create_wiki;
 use super::{
     TestStore, TestUser, create_project, project_row, project_uri, push_pack, rest, send_as,
@@ -25,14 +25,25 @@ use crate::AppState;
 use crate::server::assigned_issues::{AssignedIssueQuery, AssignedSort, assigned_issues};
 use crate::server::auth::SignedIn;
 use crate::server::entities::{issue, issue_assignee, project, user, work_item};
-use crate::server::enums::{IssueState, ProjectRole, ProjectVisibility, WorkItemKind};
-use crate::server::issues::{self, IssueQuery, IssueSort, IssueVoteForm};
+use crate::server::enums::{
+    DiffSide, IssueState, ProjectRole, ProjectVisibility, ProposalLinkKind, ProposalMergeStrategy,
+    ProposalReviewState, ProposalState, WorkItemKind,
+};
+use crate::server::error::ApiError;
+use crate::server::issues::{self, CreateIssueForm, IssueQuery, IssueSort, IssueVoteForm};
 use crate::server::personal_proposals::{ProposalWorklistTab, personal_proposals};
 use crate::server::profiles::{ProfileSection, user_profile};
 use crate::server::project::Limits;
 use crate::server::projects::{self, all_projects, project_header};
-use crate::server::proposals::rpc;
-use crate::server::typeid::{IssueId, WorkItemId};
+use crate::server::proposals::merge::MergeOptions;
+use crate::server::proposals::rpc::{
+    self, EditProposalForm, NewProposalForm, ProposalCommentForm, ProposalReviewForm,
+    ThreadCommentEditForm, ThreadReplyForm,
+};
+use crate::server::proposals::threads::ThreadDraft;
+use crate::server::releases::ReleaseForm;
+use crate::server::storage::ProjectPath;
+use crate::server::typeid::{IssueId, ProjectId, UserId, WorkItemId};
 use crate::server::viewer::shell_viewer;
 use crate::server::{ci, ci_automation, compare, live, reads, releases, work_item_search};
 
@@ -135,6 +146,67 @@ async fn a_private_project_answers_like_a_missing_one() {
     assert_eq!(answer(app, &erin, SECRET, delete).await.0, StatusCode::FORBIDDEN);
 }
 
+/// A row can be missing after a lost write, until the next start.
+#[tokio::test]
+async fn only_server_admins_reach_a_project_without_a_row() {
+    let fixture = ProjectFixture::new(SECRET).await;
+    let (state, app) = (&fixture.state, &fixture.app);
+    let row = projects::find_by_path(&state.db, SECRET).await.unwrap().unwrap();
+    project::Entity::delete_by_id(row.id).exec(&state.db).await.unwrap();
+
+    assert!(!can_view(app, &fixture.alice, SECRET).await);
+    assert!(can_view(app, &fixture.dave, SECRET).await);
+    let delete = ("DELETE", "/api/shelter/v1/projects/{}", &b""[..]);
+    assert_eq!(answer(app, &fixture.alice, SECRET, delete).await.0, StatusCode::NOT_FOUND);
+    assert!(answer(app, &fixture.dave, SECRET, delete).await.0.is_success());
+    create_project(app, SECRET).await;
+}
+
+#[tokio::test]
+async fn a_new_project_gets_its_owner_whatever_rows_there_are() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let app = super::router(state.clone());
+    let alice = user_with_token(&state, "alice", false).await;
+
+    // A lost deletion left a row at the path.
+    create_project(&app, "alice/old").await;
+    let mut old = project_row(&state, "alice/old").await;
+    old.path = Set("alice/new".into());
+    let old = old.update(&state.db).await.unwrap();
+    let request = || pb::CreateProjectRequest {
+        object_format: Some(git_format()),
+        ..Default::default()
+    };
+    let path = ProjectPath::parse("alice/new").unwrap();
+    projects::create(&state, &path, request(), &alice.id).await.unwrap();
+    let row = projects::find_by_path(&state.db, "alice/new").await.unwrap().unwrap();
+    assert_ne!(row.id, old.id);
+    assert_eq!(row.owner_id.as_ref(), Some(&alice.id));
+    assert_eq!(row.visibility, ProjectVisibility::Members);
+
+    // Another process that starts between the two writes adds the row first.
+    let path = ProjectPath::parse("alice/raced").unwrap();
+    let project = state.registry.create(&path, request()).await.unwrap();
+    projects::reconcile(&state).await.unwrap();
+    let mut row = projects::from_info(&project.info(), 0).unwrap();
+    row.owner_id = Some(alice.id.clone());
+    row.visibility = ProjectVisibility::Members;
+    projects::insert(&state, row).await.unwrap();
+    let row = projects::find_by_path(&state.db, "alice/raced").await.unwrap().unwrap();
+    assert_eq!(row.owner_id.as_ref(), Some(&alice.id));
+    assert_eq!(row.visibility, ProjectVisibility::Members);
+    assert!(can_view(&app, &alice, "alice/raced").await);
+
+    // Without its row, a project isn't created at all, and its path stays free.
+    let lock = "CREATE TRIGGER no_rows BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT, 'no'); END";
+    state.db.execute_unprepared(lock).await.unwrap();
+    let path = ProjectPath::parse("alice/failed").unwrap();
+    assert!(projects::create(&state, &path, request(), &alice.id).await.is_err());
+    state.db.execute_unprepared("DROP TRIGGER no_rows").await.unwrap();
+    projects::create(&state, &path, request(), &alice.id).await.unwrap();
+}
+
 /// leah signed in, without the server admin role that her first sign-in gave her.
 async fn signed_in_member(
     store: &TestStore,
@@ -154,9 +226,12 @@ async fn signed_in_member(
 #[tokio::test]
 async fn rpcs_hide_a_private_project() {
     let store = TestStore::new().await;
-    let (state, _, context) = signed_in_member(&store).await;
+    let (state, leah, context) = signed_in_member(&store).await;
     let app = super::router(state.clone());
     create_project(&app, SECRET).await;
+    // Something for the palette to find.
+    let row = projects::find_by_path(&state.db, SECRET).await.unwrap().unwrap();
+    insert_issue(&state, &row.id, &leah.id, "The secret plan").await;
     let viewer =
         async || Extract::for_test(SignedIn::from_treat_request(&context, &state).await.unwrap());
     let path = || SECRET.to_owned();
@@ -236,6 +311,112 @@ async fn rpcs_hide_a_private_project() {
             issues::project_issues(path(), query);
             issues::vote_on_issue(vote);
         }
+        let bogus = || "none".to_owned();
+        let options = || MergeOptions {
+            head_commit_id: ID.into(),
+            groups: 1,
+            strategy: ProposalMergeStrategy::Rebase,
+            delete_bookmark: false,
+            close_issues: false,
+        };
+        let draft = ThreadDraft {
+            change_id: bogus(),
+            commit_id: ID.into(),
+            file_path: "a.txt".into(),
+            side: DiffSide::New,
+            line: 1,
+            body: "Hello".into(),
+            pending: false,
+        };
+        check! {
+            rpc::set_proposal_state(path(), 1, ProposalState::Closed);
+            rpc::set_proposal_group_draft(path(), 1, bogus(), true);
+            rpc::preview_merge(path(), 1, options());
+            rpc::merge_proposal(path(), 1, options());
+            rpc::add_proposal_cut(path(), 1, bogus());
+            rpc::move_proposal_cut(path(), 1, bogus(), bogus());
+            rpc::remove_proposal_cut(path(), 1, bogus());
+            rpc::add_proposal_link(path(), 1, "#2".into(), ProposalLinkKind::Related);
+            rpc::remove_proposal_link(path(), 1, "#2".into());
+            rpc::set_proposal_file_viewed(path(), 1, "a.txt".into(), true);
+            rpc::set_proposal_change_reviewed(path(), 1, bogus(), true);
+            rpc::create_proposal_thread(path(), 1, draft);
+            rpc::delete_proposal_thread_comment(path(), 1, bogus(), bogus());
+            rpc::resolve_proposal_thread(path(), 1, bogus(), true);
+        }
+        // The same for forms, whose errors keep only the message.
+        let hidden = ApiError::project_not_found(SECRET).message;
+        macro_rules! check_forms {
+            ($($module:ident::$rpc:ident($form:expr);)*) => {$(
+                let form = ValidatedForm::validate($form, &state, &context).await.unwrap();
+                let result = $module::$rpc(&state, viewer().await, form).await;
+                let refused = format!("{result:?}").contains(&hidden);
+                assert_eq!(refused, private, "{}: {result:?}", stringify!($rpc));
+            )*};
+        }
+        check_forms! {
+            issues::create_issue(CreateIssueForm {
+                path: path(),
+                template: String::new(),
+                title: "A secret plan".into(),
+                body: String::new(),
+                answers: Vec::new(),
+            });
+            releases::save_release(ReleaseForm {
+                path: path(),
+                draft: None,
+                tag: "v1".into(),
+                revision: main(),
+                title: "One".into(),
+                notes: String::new(),
+                packages: Vec::new(),
+                publish: false,
+            });
+            rpc::create_proposal(NewProposalForm {
+                path: path(),
+                bookmark: "feature".into(),
+                to_bookmark: main(),
+                title: "Feature".into(),
+                body: String::new(),
+                draft: false,
+                cuts: Vec::new(),
+                closes: Vec::new(),
+            });
+            rpc::edit_proposal(EditProposalForm {
+                path: path(),
+                number: 1,
+                title: "Feature".into(),
+                body: String::new(),
+                closes: Vec::new(),
+            });
+            rpc::submit_proposal_review(ProposalReviewForm {
+                path: path(),
+                number: 1,
+                review_state: ProposalReviewState::Commented,
+                body: "Hello".into(),
+                group_id: String::new(),
+                head_commit_id: ID.into(),
+            });
+            rpc::comment_on_proposal(ProposalCommentForm {
+                path: path(),
+                number: 1,
+                body: "Hello".into(),
+            });
+            rpc::reply_proposal_thread(ThreadReplyForm {
+                path: path(),
+                number: 1,
+                thread_id: bogus(),
+                body: "Hello".into(),
+            });
+            rpc::edit_proposal_thread_comment(ThreadCommentEditForm {
+                path: path(),
+                number: 1,
+                thread_id: bogus(),
+                comment_id: bogus(),
+                body: "Hello".into(),
+            });
+        }
+
         let header = project_header(&state, viewer().await, path()).await.unwrap();
         assert_eq!(header.is_none(), private);
         let palette = work_item_search::project_palette_matches(
@@ -244,8 +425,33 @@ async fn rpcs_hide_a_private_project() {
             path(),
             "secret".into(),
         );
-        assert!(palette.await.unwrap().is_empty());
+        assert_eq!(palette.await.unwrap().is_empty(), private);
     }
+}
+
+async fn insert_issue(state: &AppState, project: &ProjectId, by: &UserId, name: &str) -> IssueId {
+    let now = chrono::Utc::now();
+    let item = work_item::ActiveModel {
+        id: Set(WorkItemId::new()),
+        project_id: Set(project.clone()),
+        scoped_id: Set(50),
+        kind: Set(WorkItemKind::Issue),
+        created_at: Set(now),
+    }
+    .insert(&state.db)
+    .await
+    .unwrap();
+    let issue = issue::ActiveModel {
+        id: Set(IssueId::new()),
+        work_item_id: Set(item.id),
+        author_id: Set(by.clone()),
+        name: Set(name.into()),
+        state: Set(IssueState::Open),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    };
+    issue.insert(&state.db).await.unwrap().id
 }
 
 #[tokio::test]
@@ -275,36 +481,13 @@ async fn lists_leave_out_private_projects() {
             rest(&app, &author, "POST", path, "proposals/2/reviews", &[], Some(review)).await;
         assert!(reply.status.is_success(), "{:?}", reply.body);
 
-        let now = chrono::Utc::now();
         let project = projects::find_by_path(&state.db, path).await.unwrap().unwrap();
-        let item = work_item::ActiveModel {
-            id: Set(WorkItemId::new()),
-            project_id: Set(project.id),
-            scoped_id: Set(50),
-            kind: Set(WorkItemKind::Issue),
-            created_at: Set(now),
-        }
-        .insert(&state.db)
-        .await
-        .unwrap();
-        let issue = issue::ActiveModel {
-            id: Set(IssueId::new()),
-            work_item_id: Set(item.id),
-            author_id: Set(leah.id.clone()),
-            name: Set("Broken".into()),
-            state: Set(IssueState::Open),
-            created_at: Set(now),
-            updated_at: Set(now),
-            ..Default::default()
-        }
-        .insert(&state.db)
-        .await
-        .unwrap();
+        let issue = insert_issue(&state, &project.id, &leah.id, "Broken").await;
         issue_assignee::ActiveModel {
-            issue_id: Set(issue.id),
+            issue_id: Set(issue),
             user_id: Set(leah.id.clone()),
             assigned_by: Set(None),
-            created_at: Set(now),
+            created_at: Set(chrono::Utc::now()),
         }
         .insert(&state.db)
         .await
@@ -387,9 +570,9 @@ async fn the_protocol_list_skips_private_projects_without_naming_them() {
     for (query, listed, next_after) in [
         ("", "alice/b alice/d", ""),
         ("limit=1", "alice/b", "alice/b"),
-        ("limit=1&after=alice/b", "alice/d", "alice/d"),
+        ("limit=1&after=alice/b", "alice/d", ""),
         ("limit=1&after=alice/d", "", ""),
-        ("limit=2", "alice/b alice/d", "alice/d"),
+        ("limit=2", "alice/b alice/d", ""),
         ("prefix=alice/a", "", ""),
     ] {
         let uri = format!("/api/shelter/v1/projects?{query}");

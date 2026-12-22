@@ -27,7 +27,6 @@ use treat::schema::issue;
 use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::entities::user;
-use crate::server::enums::ProjectVisibility;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::ingest::ingest_pack;
 use crate::server::project::SERVER_CLIENT;
@@ -111,8 +110,8 @@ pub async fn create_project(
         default_bookmark: String::new(),
         description: description.to_owned(),
     };
-    let project = match state.registry.create(&path, request).await {
-        Ok(project) => project,
+    match projects::create(state, &path, request, &viewer.id).await {
+        Ok(_) => {}
         Err(err) if err.code == error_code::PROJECT_EXISTS => {
             return Err(
                 issue(error_code::PROJECT_EXISTS, format!("{path} already exists"))
@@ -121,13 +120,8 @@ pub async fn create_project(
             );
         }
         Err(err) => return Err(err.into()),
-    };
+    }
     tracing::info!(project = %path, user = %viewer.id, "created project");
-    let mut row = projects::from_info(&project.info(), project.config.created_at_millis)
-        .ok_or_else(|| treat::Error::internal(format!("project {path} has a bad record")))?;
-    row.owner_id = Some(viewer.id.clone());
-    row.visibility = ProjectVisibility::Members;
-    projects::insert(state, row).await.map_err(ApiError::from)?;
 
     if form.trunk {
         let mut files = Vec::new();

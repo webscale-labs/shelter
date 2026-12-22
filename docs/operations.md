@@ -154,8 +154,9 @@ that:
   the server one lookup and a copy of stored bytes each. Git clones over
   Smart HTTP have their own cached snapshots.
 * **Listing projects is cheap.** `GET /api/shelter/v1/projects` reads one row
-  per listed project, pages through at most 1000 at a time, and loads
-  nothing into memory.
+  per listed project, and per project it leaves out because the caller may
+  not read it, pages through at most 1000 at a time, and loads nothing into
+  memory.
 * **Objects are immutable URLs.** `GET …/objects/{kind}/{id}` responses
   carry `Cache-Control: private, max-age=31536000, immutable` and an `ETag`,
   and are sent zstd-compressed as stored to clients that accept it. Every

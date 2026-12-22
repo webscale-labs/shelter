@@ -294,7 +294,7 @@ pub async fn flake_evaluation(
     path: String,
     commit: String,
 ) -> ApiResult<Option<FlakeEvaluation>> {
-    access::readable(&state.db, &viewer.user().id, &path).await?;
+    access::project_path(state, &viewer.user().id, &path).await?;
     Revision::resolve(state, &path, commit)
         .await?
         .recorded(state)
@@ -310,7 +310,7 @@ pub async fn evaluate_flake(
     path: String,
     commit: String,
 ) -> ApiResult<FlakeEvaluation> {
-    access::readable(&state.db, &viewer.user().id, &path).await?;
+    access::project_path(state, &viewer.user().id, &path).await?;
     let revision = Revision::resolve(state, &path, commit).await?;
     if let Some(evaluation) = revision.recorded(state).await? {
         return Ok(evaluation);

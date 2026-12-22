@@ -1102,7 +1102,9 @@ A server lists in `capabilities` every feature it supports (§4.9).
 
 Response: `ProjectList`.
 
-* The listing leaves subprojects (§2.9) out, whatever `prefix` is.
+* The listing leaves subprojects (§2.9) out, whatever `prefix` is, and projects that the caller
+  may not read. Those answer every other request with `404 project_not_found`, like a project that
+  doesn't exist.
 * `prefix` keeps projects whose path starts with `P`. Default `""`.
 * `after` keeps projects whose path sorts after `A`. Default `""`.
 * `limit` defaults to 100 and is clamped to 1–1000. A non-numeric value

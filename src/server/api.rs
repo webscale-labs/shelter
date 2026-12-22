@@ -48,7 +48,6 @@ use treat::axum::response::Response;
 use crate::AppState;
 use crate::server::access;
 use crate::server::entities::{project, user};
-use crate::server::enums::ProjectVisibility;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::fetch;
@@ -291,7 +290,7 @@ fn number_param(params: &QueryPairs, name: &str) -> ApiResult<Option<u64>> {
 }
 
 /// `GET /api/shelter/v1/projects?prefix=P&after=A&limit=N` (§5.2). Subprojects and projects that
-/// `caller` may not read are left out. `next_after` names a listed project, never a hidden one.
+/// `caller` may not read are left out, and `next_after` is set only if a readable one follows.
 pub async fn list_projects(
     state: &AppState,
     params: &QueryPairs,
@@ -304,20 +303,25 @@ pub async fn list_projects(
     });
     let mut projects = Vec::new();
     let mut from = after.to_owned();
-    let next_after = loop {
+    // One more than the page, so that a hidden project never announces a next page.
+    let mut rows = limit + 1;
+    while projects.len() <= limit {
         let (page, next) = state
             .registry
-            .list(Listing::Projects, prefix, &from, limit)
+            .list(Listing::Projects, prefix, &from, rows)
             .await?;
+        rows = MAX_LIST_LIMIT;
         projects.extend(access::readable_infos(&state.db, &caller.id, page).await?);
-        if projects.len() > limit || (projects.len() == limit && !next.is_empty()) {
-            projects.truncate(limit);
-            break projects[limit - 1].path.clone();
-        }
         if next.is_empty() {
-            break next;
+            break;
         }
         from = next;
+    }
+    let next_after = if projects.len() > limit {
+        projects.truncate(limit);
+        projects[limit - 1].path.clone()
+    } else {
+        String::new()
     };
     Ok(Proto(pb::ProjectList {
         projects,
@@ -462,19 +466,8 @@ pub async fn project_post(
             let body = read_body(body, inline_limit).await?;
             check_owner(caller, &key)?;
             let request: pb::CreateProjectRequest = decode(body)?;
-            let project = registry.create(&key, request).await?;
+            let project = projects::create(state, &key, request, &caller.id).await?;
             tracing::info!(project = %key, user = %caller.id, "created project");
-            mirror(
-                state,
-                &project.info(),
-                project.config.created_at_millis,
-                async |state: &AppState, mut row: project::Model| {
-                    row.owner_id = Some(caller.id.clone());
-                    row.visibility = ProjectVisibility::Members;
-                    projects::insert(state, row).await
-                },
-            )
-            .await;
             Ok((StatusCode::CREATED, Proto(project.info())).into_response())
         }
         Some(Endpoint::Fetch) => {

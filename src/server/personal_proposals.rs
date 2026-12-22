@@ -66,7 +66,9 @@ pub async fn personal_proposals(
         format!(
             "WITH scoped AS (SELECT {SCOPE} AS tab FROM proposals q
                 JOIN work_items w ON w.id = q.work_item_id
-                JOIN projects p ON p.id = w.project_id WHERE {readable})
+                JOIN projects p ON p.id = w.project_id
+                WHERE (q.author_id = ?1 OR q.id IN
+                    (SELECT proposal_id FROM proposal_reviews WHERE user_id = ?1)) AND {readable})
             SELECT count(CASE WHEN tab = 'mine' THEN 1 END) AS mine,
                    count(CASE WHEN tab = 'reviewing' THEN 1 END) AS reviewing,
                    count(CASE WHEN tab = 'merged' THEN 1 END) AS merged FROM scoped"

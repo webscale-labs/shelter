@@ -12,6 +12,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::Expr;
@@ -28,7 +29,9 @@ use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::entities::{issue, project, project_collaborator, proposal, user, work_item};
 use crate::server::enums::{IssueState, ProjectRole, ProjectVisibility, ProposalState};
+use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
+use crate::server::project::Project;
 use crate::server::storage::Listing;
 use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::storage::ProjectPath;
@@ -331,12 +334,61 @@ pub fn from_info(info: &pb::ProjectInfo, updated_at_millis: i64) -> Option<proje
     })
 }
 
-/// Inserts the row of a new project. The row of a subproject needs the row of its parent, also
+/// Creates an ordinary project at `key` for `owner`, readable by members, with its record in
+/// storage and its row. It runs in its own task, so a caller that goes away can't leave the
+/// record without the row, and it deletes the record again if the row can't be written.
+pub async fn create(
+    state: &AppState,
+    key: &ProjectPath,
+    request: pb::CreateProjectRequest,
+    owner: &UserId,
+) -> ApiResult<Arc<Project>> {
+    let (state, key, owner) = (state.clone(), key.clone(), owner.clone());
+    let task = tokio::spawn(async move {
+        let project = state.registry.create(&key, request).await?;
+        let written = match from_info(&project.info(), project.config.created_at_millis) {
+            Some(mut row) => {
+                row.owner_id = Some(owner);
+                row.visibility = ProjectVisibility::Members;
+                insert(&state, row).await.map_err(ApiError::from)
+            }
+            None => Err(ApiError::internal(format!(
+                "project {key} has a bad record"
+            ))),
+        };
+        if let Err(err) = written {
+            let undone = state
+                .registry
+                .delete(
+                    &key,
+                    Ok(Some(project.id)),
+                    async |ids: &[StorageProjectId]| {
+                        remove(&state, ids).await;
+                    },
+                )
+                .await;
+            if let Err(undo) = undone {
+                tracing::error!(project = %key, "a project without a row stays: {}", undo.message);
+            }
+            return Err(err);
+        }
+        Ok(project)
+    });
+    task.await
+        .map_err(|err| ApiError::internal(format!("creating a project failed: {err}")))?
+}
+
+/// Writes the row of a new project. The row of a subproject needs the row of its parent, also
 /// in a table without the foreign key.
+///
+/// Another server process that starts right after the project is stored may have added the row
+/// already ([`reconcile`]); it then gets the owner and the visibility of `row`. A row of another
+/// project at this path is outdated, as storage gave the path to this one, so it lets go of it.
 pub async fn insert(state: &AppState, row: project::Model) -> Result<(), DbErr> {
+    let txn = write_txn(state).await?;
     if let Some(parent) = &row.parent_id
         && project::Entity::find_by_id(parent.clone())
-            .count(&state.db)
+            .count(&txn)
             .await?
             == 0
     {
@@ -345,11 +397,27 @@ pub async fn insert(state: &AppState, row: project::Model) -> Result<(), DbErr> 
             row.path
         )));
     }
-    row.into_active_model()
-        .reset_all()
-        .insert(&state.db)
+    project::Entity::update_many()
+        .col_expr(project::Column::Path, Expr::col(project::Column::Id))
+        .filter(project::Column::Path.eq(row.path.as_str()))
+        .filter(project::Column::Id.ne(row.id.clone()))
+        .exec(&txn)
         .await?;
-    Ok(())
+    match project::Entity::find_by_id(row.id.clone())
+        .one(&txn)
+        .await?
+    {
+        Some(stored) => {
+            let mut active = stored.into_active_model();
+            active.owner_id = Set(row.owner_id);
+            active.visibility = Set(row.visibility);
+            active.update(&txn).await?;
+        }
+        None => {
+            row.into_active_model().reset_all().insert(&txn).await?;
+        }
+    }
+    txn.commit().await
 }
 
 /// A transaction that takes SQLite's write lock up front: these read a row, then write it, and a

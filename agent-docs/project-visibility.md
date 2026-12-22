@@ -23,7 +23,7 @@ Status: the column, the read check, and the filtered lists are implemented (`src
 
 A caller who can't read a project gets the same answer as for a project that doesn't exist: `404 project_not_found`. From V2 on, a caller without credentials gets `401` from Git, the protocol, and REST, and the sign-in page on the web, for private and missing projects alike.
 
-Creating a project at a taken path still fails with `project_exists`. That is no leak, because users create projects only under their own name; server admins can read everything.
+Creating a project at a taken path, or moving one there, still fails with `project_exists`, because paths are unique. That confirms a guessed path of a private project to the few who may write there: a user whose name is the owner segment, also when the project has no owner or another one, and the maintainers of another project under the same owner segment, who may rename that one.
 
 ### Entry points
 
@@ -80,6 +80,7 @@ Every commit and path is its own URL, so caching doesn't protect against a crawl
 
 - **V1: Visibility.** The column, the read check, every entry point and list above, and the setting. Everyone still signs in, so the form offers only Members and Private until V2.
   **Done when** a test calls each entry point as an outsider, a contributor with a pending invite, and an accepted contributor of a private project, and compares the outsider's answer with that of a missing project. Tests also cover each list, a hidden linked proposal, a rebuilt row, and a subproject.
+  With the setting, a reader who loses access must also lose what is already open: the CI log stream (`ci::follow` checks access only when it opens) and the live stamp subscription (`project_live_stamp`, through `ReactiveService::rescope`). The same goes for removing a collaborator.
 - **V2: Anonymous access.** Public becomes available. A signed-out shell, public pages, and `git clone` and `shl clone` without a token.
   **Done when** the entry point tests also run without credentials, and the signed-out pages are checked in the browser.
 - **V3: Page cache.** Overview, Code, and Releases first, then issues and proposals.

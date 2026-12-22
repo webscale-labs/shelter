@@ -13,7 +13,7 @@ use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, Que
 use shelter_proto::pb;
 
 use crate::AppState;
-use crate::server::entities::project;
+use crate::server::entities::{project, user};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project::Project;
 use crate::server::proposals::rows::project_id;
@@ -70,27 +70,47 @@ pub async fn readable<C: ConnectionTrait>(
         .ok_or_else(|| ApiError::project_not_found(path))
 }
 
-/// `path` as the path of a project that `user` may read; else `bad_project_path` or
+/// `path` as the path of a stored project that `user` may read; else `bad_project_path` or
 /// `project_not_found`.
 pub async fn project_path(state: &AppState, user: &UserId, path: &str) -> ApiResult<ProjectPath> {
     let path = reads::project_path(path)?;
-    readable(&state.db, user, path.as_str()).await?;
+    stored_id(state, user, &path).await?;
     Ok(path)
 }
 
+/// The ID of the stored project at `path`, if `user` may read it; else `project_not_found`. It
+/// takes the ID from storage, as a row can miss a move until the next start, and never loads the
+/// project, so an outsider can't tell an unreadable one by a slow answer or a failed load.
+///
+/// A project whose row is missing is for server admins only, who can then still delete it.
+async fn stored_id(state: &AppState, user: &UserId, path: &ProjectPath) -> ApiResult<ProjectId> {
+    let not_found = || ApiError::project_not_found(path);
+    let config = state.registry.storage().project(path).await?;
+    let config = config.ok_or_else(not_found)?;
+    let id = StorageProjectId::from_bytes(&config.project_id).ok_or_else(not_found)?;
+    let id = ProjectId::from_uuid(id.uuid());
+    let db = &state.db;
+    if readable_ids(db, user, [id.clone()]).await?.contains(&id) {
+        return Ok(id);
+    }
+    let admin = user::Entity::find_by_id(user.clone())
+        .filter(user::Column::IsAdmin.eq(true))
+        .one(db)
+        .await?;
+    admin.map(|_| id).ok_or_else(not_found)
+}
+
 /// The stored project at `path`, for the protocol and Git; `project_not_found` if it doesn't
-/// exist or `user` may not read it. It finds the row by ID, as a row can miss a move until the
-/// next start.
+/// exist or `user` may not read it.
 pub async fn project(
     state: &AppState,
     user: &UserId,
     path: &ProjectPath,
 ) -> ApiResult<Arc<Project>> {
+    let id = stored_id(state, user, path).await?;
     let project = state.registry.get(path).await?;
-    if readable_ids(&state.db, user, [project_id(&project)])
-        .await?
-        .is_empty()
-    {
+    // Another project moved here after the check.
+    if project_id(&project) != id {
         return Err(ApiError::project_not_found(path));
     }
     Ok(project)
