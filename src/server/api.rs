@@ -736,12 +736,8 @@ async fn push(
     let response = push::push(&project, request, &context)
         .instrument(span)
         .await?;
-    if response.accepted && project.current_op().packs.len() > project.limits().compact_min_packs {
-        tokio::spawn(async move {
-            if let Err(err) = project.maybe_compact().await {
-                tracing::warn!(project = %project.key, "compaction failed: {err}");
-            }
-        });
+    if response.accepted {
+        project.compact_soon();
     }
     Ok(response)
 }

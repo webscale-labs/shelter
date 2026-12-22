@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/command";
 import { DialogClose } from "@/components/ui/dialog";
 import { Kbd } from "@/components/ui/kbd";
+import { leavePage } from "@/lib/leave-guard";
 import { projectHref, proposalHref } from "@/lib/project-route";
 import { cn, isEditableTarget } from "@/lib/utils";
 
@@ -203,7 +204,7 @@ export function CommandPaletteProvider({
     run: (item: PaletteItem) => {
       setOpen(false);
       setPhoneOpen(false);
-      if ("href" in item) void navigate(item.href);
+      if ("href" in item) leavePage(() => void navigate(item.href));
       else item.run();
     },
     placeholder,

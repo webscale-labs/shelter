@@ -25,6 +25,7 @@
 //! newest release has a version that can't be read.
 //!
 //! [`wiki_page`] reads the version, the page tree, and the page from one snapshot and at one commit.
+//! [`wiki_edit`](crate::server::wiki_edit) edits a page of a version that follows a bookmark.
 //!
 //! # Setting up
 //!
@@ -52,7 +53,7 @@ use crate::server::entities::{project, release, user};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::new_project::{first_commit, readme};
 use crate::server::project::Project;
-use crate::server::projects::{self, MergeRules, can_maintain, governing};
+use crate::server::projects::{self, can_maintain, governing};
 use crate::server::proposals::merge::uninterrupted;
 use crate::server::proposals::rows::{project_id, view_target};
 use crate::server::reads::{self, CommitSummary, FileView, Memoized};
@@ -72,6 +73,11 @@ const NEARBY_RELEASES: usize = 20;
 
 /// Longest change or commit ID that is looked up.
 const MAX_ID_LEN: usize = 128;
+
+/// Most links that one call of [`wiki_links`] looks up, and the longest one. The web client has the
+/// same limits (`src/components/wiki/wiki-document.tsx`).
+const MAX_LINKS: usize = 1_000;
+const MAX_LINK_BYTES: usize = 2_048;
 
 /// What a [`ShownVersion`] is.
 #[treat::schema(rename_all = "snake_case")]
@@ -179,6 +185,13 @@ impl Wiki {
             row,
             snapshot,
         }))
+    }
+
+    /// [`Wiki::open`] of a project that must have a wiki.
+    pub async fn require(state: &AppState, project: &project::Model) -> ApiResult<Self> {
+        Self::open(state, project).await?.ok_or_else(|| {
+            ApiError::not_found("wiki_not_found", format!("{} has no wiki", project.path))
+        })
     }
 
     fn trunk_name(&self) -> &str {
@@ -347,11 +360,7 @@ impl Wiki {
         releases: &[release::Model],
         address: &str,
     ) -> ApiResult<WikiPage> {
-        let address = address
-            .split('/')
-            .filter(|name| !name.is_empty())
-            .collect::<Vec<_>>()
-            .join("/");
+        let address = self::address(address);
         let found = self.snapshot.find_pages(commit, vec![address.clone()]);
         let blank = WikiPage {
             state: PageState::Missing,
@@ -451,6 +460,12 @@ impl Wiki {
     }
 }
 
+/// The address `text` of a URL without empty names.
+pub(crate) fn address(text: &str) -> String {
+    let names: Vec<_> = text.split('/').filter(|name| !name.is_empty()).collect();
+    names.join("/")
+}
+
 /// A version of the name `requested` without a commit.
 fn without(requested: &str, problem: VersionProblem) -> ShownVersion {
     ShownVersion {
@@ -474,12 +489,6 @@ fn at_commit(requested: &str, commit: &CommitInfo, outside_trunk: bool) -> Shown
         problem: None,
         ..without(requested, VersionProblem::Unknown)
     }
-}
-
-/// Whether Shelter may write commits of a wiki under `rules`. It signs them itself, so it can't when
-/// changes must have the signature of a user. Pages are pushed then.
-pub fn web_commits(rules: &MergeRules) -> bool {
-    !rules.changes_signed || rules.server_signed
 }
 
 /// What the address of a page finds.
@@ -525,7 +534,7 @@ pub struct PageElsewhere {
 pub struct WikiView {
     /// The viewer maintains the project, so they may set the wiki up.
     pub can_maintain: bool,
-    /// Shelter may write commits of the wiki ([`web_commits`]).
+    /// Shelter may write commits of the wiki ([`projects::MergeRules::web_commits`]).
     pub web_commits: bool,
     /// `None` until the wiki is set up.
     pub wiki: Option<ShownWiki>,
@@ -579,7 +588,9 @@ pub async fn view(
     };
     Ok(WikiView {
         can_maintain: can_maintain(&state.db, &project.id, viewer).await?,
-        web_commits: web_commits(&projects::merge_rules(&state.db, &project).await?),
+        web_commits: projects::merge_rules(&state.db, &project)
+            .await?
+            .web_commits(),
         wiki,
     })
 }
@@ -642,8 +653,9 @@ pub struct WikiLink {
 }
 
 /// Where each of `targets`, the relative URLs of the links and images of the page in `file`, leads
-/// in the commit `commit_id` of the wiki of the project at `path`, in their order.
-#[treat::rpc]
+/// in the commit `commit_id` of the wiki of the project at `path`, in their order. The page of an
+/// editor asks too, while its text changes.
+#[treat::rpc(browser)]
 pub async fn wiki_links(
     state: &AppState,
     signed_in: Extract<SignedIn>,
@@ -653,9 +665,13 @@ pub async fn wiki_links(
     targets: Vec<String>,
 ) -> ApiResult<Vec<WikiLink>> {
     let project = project_of(state, signed_in.user(), &path).await?;
-    let wiki = Wiki::open(state, &project).await?.ok_or_else(|| {
-        ApiError::not_found("wiki_not_found", format!("{} has no wiki", project.path))
-    })?;
+    let mut texts = targets.iter().chain([&file]);
+    if targets.len() > MAX_LINKS || texts.any(|text| text.len() > MAX_LINK_BYTES) {
+        return Err(ApiError::too_large(format!(
+            "a call takes up to {MAX_LINKS} links of {MAX_LINK_BYTES} bytes"
+        )));
+    }
+    let wiki = Wiki::require(state, &project).await?;
     let id_len = wiki.snapshot.project().id_len();
     let commit = reads::full_commit_id(&commit_id, id_len)?;
     wiki.links(state, &commit, &file, &targets).await
@@ -768,7 +784,7 @@ pub async fn set_up_wiki(
 /// Makes the project at `path` have a wiki with a page, for `caller`, who must maintain the project:
 /// creates the wiki if there is none, and a first commit with `README.md` if it has no trunk. The
 /// commit is by `caller` and signed by the server; it isn't written if the project's rules don't
-/// accept that ([`web_commits`]).
+/// accept that ([`projects::MergeRules::web_commits`]).
 pub async fn set_up(state: &AppState, caller: &user::Model, path: &ProjectPath) -> ApiResult<()> {
     if let Some(parent) = path.parent() {
         return Err(ApiError::bad_request(
@@ -786,7 +802,7 @@ pub async fn set_up(state: &AppState, caller: &user::Model, path: &ProjectPath) 
             "only maintainers of {path} can set up its wiki"
         )));
     }
-    let commits = web_commits(&projects::merge_rules(&state.db, &row).await?);
+    let commits = projects::merge_rules(&state.db, &row).await?.web_commits();
     if commits {
         // Before anything is written, as for a new project.
         state.signer.ensure_current(&state.db).await?;

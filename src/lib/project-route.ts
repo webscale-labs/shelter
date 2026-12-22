@@ -87,6 +87,11 @@ export function wikiHref(path: string, version: string = LATEST_WIKI, page = "")
   return version === LATEST_WIKI ? projectHref(root, "/wiki") : projectHref(root, "/wiki/[version]", { version });
 }
 
+/** The URL of the editor of the page `page` in `version`, as `wikiHref` takes them. The page may be a new one. */
+export function wikiEditHref(path: string, version?: string, page?: string): string {
+  return `${wikiHref(path, version, page)}?edit`;
+}
+
 /** The wiki version of the release `tag`. A tag that is a version of its own needs the prefix `tag:`. */
 export function releaseWikiVersion(tag: string): string {
   return tag === LATEST_WIKI || tag === "trunk" ? `tag:${tag}` : tag;

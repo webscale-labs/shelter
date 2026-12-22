@@ -265,6 +265,8 @@ async fn apply_settings(
     .update(&state.db)
     .await
     .map_err(treat::Error::from)?;
+    // An open proposal shows other gates, and an open wiki editor may have to close.
+    state.live.touch(path.as_str()).await;
     Ok(())
 }
 

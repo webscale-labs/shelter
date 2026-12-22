@@ -23,6 +23,7 @@ import {
   useHighlighterReady,
 } from "@/lib/diffs"
 import { cn, durationMs, EASE_OUT, isEditableTarget, prefersReducedMotion } from "@/lib/utils"
+import { useMediaQuery } from "@/lib/use-media-query"
 
 /**
  * One file of a diff. `patch` is a unified diff for this file and the primary input, because the
@@ -109,18 +110,6 @@ function hunkTargets(diff: FileDiffMetadata | null) {
       return `a${hunk.additionStart}`
     })
     .join(" ")
-}
-
-function useMediaQuery(query: string, serverValue = true) {
-  return React.useSyncExternalStore(
-    (onChange) => {
-      const media = window.matchMedia(query)
-      media.addEventListener("change", onChange)
-      return () => media.removeEventListener("change", onChange)
-    },
-    () => window.matchMedia(query).matches,
-    () => serverValue
-  )
 }
 
 /* The latest callback behind a stable identity, so Pierre's options object stays the same. */

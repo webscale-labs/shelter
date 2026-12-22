@@ -1,5 +1,6 @@
-//! Treat RPCs of proposals for the web UI, mirroring the REST API. The web creates bookmark
-//! proposals only; anonymous ones come from `shl pr` through REST.
+//! Treat RPCs of proposals for the web UI, mirroring the REST API. The form of the web
+//! creates bookmark proposals only; anonymous ones come from `shl pr` through REST, and from edits
+//! on the web (`file_edit`).
 
 use treat::extract::Extract;
 use treat::form::{ActionError, ActionResult, ValidatedForm};

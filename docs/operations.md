@@ -53,6 +53,11 @@ without a page, and the tab shows how a project admin pushes the first one. The
 project's settings page has a section for the wiki: its description, its trunk
 bookmark, and its deletion, which waits seven days like that of a project.
 
+Everyone who can read the project can edit wiki pages on the web, as a proposal.
+Project admins can also commit to a bookmark directly, if the project lets them
+move trunk with a push. Each edit is one commit, which Shelter signs for the
+user, so a project that accepts signatures of users only has no web editor.
+
 ### API tokens
 
 An API token is a random 256-bit secret; the server keeps only its SHA-256
@@ -94,8 +99,8 @@ needs a token too.
 ### Commit signing key
 
 Shelter signs the commits it writes for users (the first commit of a new
-project or wiki, and signed changes that a merge rebases or squashes) with the
-ed25519 key in `commit-signing.key` in the data directory, created on the
+project or wiki, edits of wiki pages on the web, and signed changes that a merge
+rebases or squashes) with the ed25519 key in `commit-signing.key` in the data directory, created on the
 first start. Back the file up with the database, and keep it secret: whoever
 has it can sign commits that verify with Shelter's public key. The server
 doesn't start with a key that was replaced before, or that a user registered

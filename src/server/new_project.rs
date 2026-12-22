@@ -7,17 +7,12 @@
 //! so the project starts with a trunk to clone and push onto.
 
 use bytes::Bytes;
-use jj_lib::backend::{CopyId, TreeValue};
-use jj_lib::merge::Merge;
-use jj_lib::merged_tree_builder::MergedTreeBuilder;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPathBuf;
-use jj_lib::signing::SignBehavior;
 use shelter_proto::ObjectKind;
 use shelter_proto::http::error_code;
 use shelter_proto::http::is_valid_project_segment;
-use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
 use shelter_proto::pb::ref_update_result::Outcome;
 use treat::extract::Extract;
@@ -28,15 +23,10 @@ use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::entities::user;
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::ingest::ingest_pack;
 use crate::server::project::SERVER_CLIENT;
 use crate::server::projects;
-use crate::server::proposals::merge::signature;
-use crate::server::proposals::rows::project_id;
 use crate::server::push::{self, Authority, PushContext};
-use crate::server::repo::jj_repo::backend_err;
-use crate::server::repo::job;
-use crate::server::server_signing;
+use crate::server::server_commit::{self, NewCommit, Written};
 use crate::server::storage::ProjectPath;
 
 #[treat::schema]
@@ -172,82 +162,29 @@ pub(crate) async fn first_commit(
 ) -> ApiResult<()> {
     let snapshot = state.registry.snapshot(path).await?;
     let project = snapshot.project().clone();
-    let repo = snapshot.repo().clone();
-    let signature = signature(author);
-    let signer = state.signer.clone();
-    let (commit_id, objects) = job::run(&project, None, move || {
-        futures::executor::block_on(async move {
-            let store = repo.store().clone();
-            let mut tree = MergedTreeBuilder::new(store.empty_merged_tree());
-            for (name, contents) in files {
-                let file = RepoPathBuf::from_internal_string(name)
-                    .map_err(|err| ApiError::internal(err.to_string()))?;
-                let id = store
-                    .write_file(&file, &mut contents.as_bytes())
-                    .await
-                    .map_err(backend_err)?;
-                tree.set_or_remove(
-                    file,
-                    Merge::normal(TreeValue::File {
-                        id,
-                        executable: false,
-                        copy_id: CopyId::placeholder(),
-                    }),
-                );
-            }
-            let tree = tree.write_tree().await.map_err(backend_err)?;
-            let mut tx = repo.start_transaction();
-            let _signing = job::sign_with(&signer);
-            let commit = tx
-                .repo_mut()
-                .new_commit(vec![store.root_commit_id().clone()], tree)
-                .set_description("Initial commit\n")
-                .set_author(signature.clone())
-                .set_committer(signature)
-                .set_sign_behavior(SignBehavior::Drop)
-                .write()
-                .await
-                .map_err(backend_err)?;
-            let objects = job::current()
-                .map(|job| job.scratch().objects())
-                .unwrap_or_default();
-            Ok::<_, ApiError>((commit.id().clone(), objects))
-        })
-    })
-    .await?;
-
-    let signed = server_signing::Signed {
-        commit_id: commit_id.hex(),
-        originals: Vec::new(),
+    let files = files.into_iter().map(|(name, contents)| {
+        let path = RepoPathBuf::from_internal_string(name).map_err(ApiError::internal)?;
+        Ok((path, Bytes::from(contents)))
+    });
+    let commit = NewCommit {
+        parent: snapshot.repo().store().root_commit_id().clone(),
+        files: files.collect::<ApiResult<_>>()?,
+        description: "Initial commit\n".to_owned(),
+        change_id: None,
     };
-    server_signing::record(&state.db, &project_id(&project), &author.id, &[signed]).await?;
-    let level = project.limits().compression_level;
-    let mut writer = PackWriter::new();
-    for (kind, id, payload) in &objects {
-        writer.push_object(*kind, id, payload, None, level)?;
-    }
-    let pack_id = ingest_pack(&project, Bytes::from(writer.finish_to_vec().0), &[])
-        .await?
-        .response
-        .pack_id;
+    let Written { id, packs } = server_commit::write(state, &snapshot, author, commit).await?;
     let bookmark = project.config.default_bookmark.clone();
     let response = push::publish(
         &project,
         push::Publish {
-            packs: if pack_id.is_empty() {
-                Vec::new()
-            } else {
-                vec![pack_id]
-            },
+            packs,
             pack: Bytes::new(),
             updates: vec![(
                 pb::RefKind::Bookmark,
                 pb::RefUpdate {
                     name: bookmark.clone(),
                     expected: None,
-                    new_target: Some(pb::RefTarget::normal(Bytes::copy_from_slice(
-                        commit_id.as_bytes(),
-                    ))),
+                    new_target: Some(pb::RefTarget::normal(Bytes::copy_from_slice(id.as_bytes()))),
                     force: false,
                 },
             )],

@@ -84,6 +84,10 @@ The stack base is the target bookmark (`--to`, else the project's default bookma
 - **Update anonymous proposal:**
   - Standard CAS push via `POST /api/shelter/v1/.../push` updating `proposals["pr-N"]` (reusing lease checks, pending-pack resume, and `--dry-run`).
   - The operation-log indexer (not a push hook, so bookmark-backed proposals moved by a plain `shl push` are covered too) records a `proposal_revisions` row and reconciles any broken cut points.
+- **From an edit on the web** (`proposals/file_edit.rs`; today only the wiki's editor):
+  - The server writes and signs one commit for the user, then opens an anonymous proposal with it, or puts it on top of an open proposal of the user, whose source is `pr-N` or a bookmark. The rows and the publish are those of the CLI's ways above, under one `indexer::lock`.
+  - The commit is a new change above the last cut point, so it joins the last merge group, and no approval covers it.
+  - A repeated request finds the change of the first one and gives the same answer. The other rules are in [embedded-subprojects.md](embedded-subprojects.md#editing-on-the-web).
 
 ---
 

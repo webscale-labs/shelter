@@ -171,6 +171,7 @@ const TREAT_CODES: &[(&str, ErrorCode)] = &[
     ("issue_not_found", ErrorCode::new("issue-not-found")),
     (error_code::KEY_EXISTS, ErrorCode::new("key-exists")),
     ("merge_conflict", ErrorCode::new("merge-conflict")),
+    ("no_changes", ErrorCode::new("no-changes")),
     ("no_flake", ErrorCode::new("no-flake")),
     ("not_allowed", ErrorCode::new("not-allowed")),
     ("not_found", ErrorCode::new("not-found")),

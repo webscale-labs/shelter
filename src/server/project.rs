@@ -729,6 +729,20 @@ impl Project {
         now_millis() - self.last_used.load(Ordering::Relaxed)
     }
 
+    /// Runs [`Project::maybe_compact`] in the background, if there is
+    /// something to do. Call after a push.
+    pub(crate) fn compact_soon(self: &Arc<Self>) {
+        if self.current_op().packs.len() <= self.limits.compact_min_packs {
+            return;
+        }
+        let project = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = project.maybe_compact().await {
+                tracing::warn!(project = %project.key, "compaction failed: {err}");
+            }
+        });
+    }
+
     /// Merges small packs into one if the project has accumulated too
     /// many (see [`Limits::compact_min_packs`]). Returns the sequence number
     /// of the compaction operation, if one was written.

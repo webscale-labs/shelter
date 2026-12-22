@@ -1,10 +1,11 @@
 import type { ReactNode } from "react";
+import PencilEdit02Icon from "@hugeicons/core-free-icons/PencilEdit02Icon";
+import { HugeiconsIcon } from "@hugeicons/react";
 import { projectLiveStamp } from "$/live";
 import { type CommitSummary, type FileView, conflictFile } from "$/reads";
 import {
   type ShownVersion,
   type ShownWiki,
-  type WikiLink,
   type WikiPage,
   type WikiPageEntry,
   type WikiView,
@@ -14,7 +15,6 @@ import {
 
 import { EmptyState } from "@/components/empty-state";
 import { LiveRefresh } from "@/components/live-refresh";
-import { type LinkTarget, Markdown, scanMarkdown } from "@/components/markdown";
 import { Problem, settle } from "@/components/problem";
 import { SearchArea } from "@/components/shell/command-palette";
 import { Time } from "@/components/time";
@@ -42,16 +42,16 @@ import {
   rawHref,
   releaseHref,
   releaseWikiVersion,
+  wikiEditHref,
   wikiHref,
 } from "@/lib/project-route";
 
+import { AddPage } from "./add-page";
 import { PageTree, type TreeNode } from "./page-tree";
 import { FirstPageCommands, SetUpWiki } from "./set-up-wiki";
 import { VersionSelector } from "./version-selector";
+import { WikiDocument, labelOf, linkTargets, pageTitle } from "./wiki-document";
 import { WIKI_PAGE_ID, WikiArrival } from "./wiki-frame";
-
-/** Before the ID of each heading of a page, so that a page can't take an ID of the site. */
-const ANCHOR_PREFIX = "doc-";
 
 /**
  * The Wiki section: the page `page` (its address, `""` for the home page) of the wiki of the
@@ -144,7 +144,10 @@ function Wiki({ path, view, wiki, asked }: { path: string; view: WikiView; wiki:
         ) : (
           <>
             {version.outsideTrunk && <Unreviewed wiki={wiki} commit={version.commit} />}
-            <PageBreadcrumb path={path} version={version.requested} page={current} file={page.state === "file"} />
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
+              <PageBreadcrumb path={path} version={version.requested} page={current} file={page.state === "file"} />
+              <PageActions path={path} version={version} page={page} />
+            </div>
             <Page path={path} wiki={wiki} page={page} commit={version.commit} />
           </>
         )}
@@ -313,6 +316,28 @@ function PageBreadcrumb({ path, version, page, file }: { path: string; version: 
   );
 }
 
+/** Whether the pages of `version` can be edited: those of a fixed change never change. */
+const followsBookmark = (version: ShownVersion) => version.bookmark !== null;
+
+/** What a reader can do with the page: edit it, or add another one beside it. */
+function PageActions({ path, version, page }: { path: string; version: ShownVersion; page: WikiPage }) {
+  if (!followsBookmark(version)) return null;
+  const { content } = page;
+  const editable = page.state === "page" && content?.kind === "file" && !content.binary && !content.truncated;
+  const folder = page.file === null ? (page.state === "folder" ? page.path : "") : page.file.split("/").slice(0, -1).join("/");
+  return (
+    <div className="ms-auto flex shrink-0 items-center gap-2">
+      <AddPage path={path} version={version.requested} folder={folder} />
+      {editable && (
+        <Button variant="secondary" size="sm" render={<a href={wikiEditHref(path, version.requested, page.path)} />}>
+          <HugeiconsIcon icon={PencilEdit02Icon} strokeWidth={2} aria-hidden />
+          Edit page
+        </Button>
+      )}
+    </div>
+  );
+}
+
 type PageProps = { path: string; wiki: ShownWiki; page: WikiPage; commit: CommitSummary };
 
 function Page({ path, wiki, page, commit }: PageProps) {
@@ -384,36 +409,20 @@ async function PageContent({ path, wiki, page, commit, file, content }: PageProp
     );
   }
   const text = content.text ?? "";
-  const { targets, titled } = scanMarkdown(text);
+  const targets = linkTargets(text);
   const links = targets.length === 0 ? [] : await settle(wikiLinks(path, commit.commitId, file, targets));
-  const found = new Map<string, WikiLink>("failed" in links ? [] : targets.map((target, index) => [target, links[index]]));
-  const resolveLink = (target: string): LinkTarget => {
-    const link = found.get(target);
-    if (link === undefined) return null;
-    if (link.path === null) return { missing: true, href: null };
-    const fragment = target.split("#")[1];
-    if (link.kind === "file") {
-      return codeHref(wiki.path, commitRev(commit.commitId), link.path) + (fragment ? `#${fragment}` : "");
-    }
-    const href = wikiHref(path, wiki.version.requested, link.path);
-    if (link.kind === "missing") return { missing: true, href };
-    return href + (fragment ? `#${ANCHOR_PREFIX}${fragment}` : "");
-  };
-  const resolveImage = (target: string) => {
-    const link = found.get(target);
-    return link?.kind === "file" && link.path !== null ? rawHref(wiki.path, commit.commitId, link.path) : null;
-  };
   return (
     <>
       {"failed" in links && <Problem message={`The links of this page can’t be shown: ${links.failed}`} />}
-      <div className="min-w-0">
-        {!titled && <TypographyH1 className="mb-4">{pageTitle(page.path)}</TypographyH1>}
-        {text.trim() === "" ? (
-          <p className="text-label text-muted-foreground">This page is empty.</p>
-        ) : (
-          <Markdown text={text} resolveLink={resolveLink} resolveImage={resolveImage} anchorPrefix={ANCHOR_PREFIX} />
-        )}
-      </div>
+      <WikiDocument
+        path={path}
+        wikiPath={wiki.path}
+        version={wiki.version.requested}
+        commitId={commit.commitId}
+        page={page.path}
+        text={text}
+        links={new Map("failed" in links ? [] : targets.map((target, index) => [target, links[index]]))}
+      />
     </>
   );
 }
@@ -464,6 +473,12 @@ function Folder({ path, wiki, page }: { path: string; wiki: ShownWiki; page: Wik
   return (
     <>
       <TypographyH1>{pageTitle(page.path)}</TypographyH1>
+      {followsBookmark(wiki.version) && (
+        <p className="text-label text-muted-foreground">
+          This folder has no page of its own.{" "}
+          <TypographyLink href={wikiEditHref(path, wiki.version.requested, page.path)}>Write one</TypographyLink>
+        </p>
+      )}
       {nodes.length === 0 ? (
         <p className="text-label text-muted-foreground">This folder has no pages.</p>
       ) : (
@@ -491,9 +506,14 @@ function MissingPage({ path, wiki, page }: { path: string; wiki: ShownWiki; page
     <EmptyState
       title="This version has no such page"
       action={
-        <Button variant="secondary" render={<a href={wikiHref(path, version.requested)} />}>
-          Go to the home page
-        </Button>
+        <div className="flex flex-wrap justify-center gap-2">
+          {followsBookmark(version) && (
+            <Button render={<a href={wikiEditHref(path, version.requested, page.path)} />}>Create this page</Button>
+          )}
+          <Button variant="secondary" render={<a href={wikiHref(path, version.requested)} />}>
+            Go to the home page
+          </Button>
+        </div>
       }
     >
       {versionLabel(version)} has no page <span className="font-mono wrap-anywhere">{page.path}</span>.
@@ -519,16 +539,6 @@ function MissingPage({ path, wiki, page }: { path: string; wiki: ShownWiki; page
       )}
     </EmptyState>
   );
-}
-
-/** The name of a page or folder for readers: `getting-started` is "Getting started". */
-function labelOf(name: string): string {
-  const words = name.replace(/[-_]+/g, " ").trim() || name;
-  return words.charAt(0).toUpperCase() + words.slice(1);
-}
-
-function pageTitle(address: string): string {
-  return address === "" ? "Home" : labelOf(address.split("/").at(-1) ?? address);
 }
 
 const byLabel = new Intl.Collator("en", { numeric: true });

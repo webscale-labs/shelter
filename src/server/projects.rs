@@ -209,6 +209,14 @@ pub struct MergeRules {
     pub admin_push: bool,
 }
 
+impl MergeRules {
+    /// Whether the server may write changes for the users of the project. It signs them itself,
+    /// so it can't when changes must have the signature of a user. They are pushed then.
+    pub fn web_commits(&self) -> bool {
+        !self.changes_signed || self.server_signed
+    }
+}
+
 /// The merge rules of `project`: the `trunk_merge_*` and `trunk_moved_by_admin_push` of the
 /// project that governs it ([`governing`]). A wiki never requires checks: it may have no flake,
 /// so the checks its parent requires could never pass.

@@ -40,14 +40,14 @@ use crate::server::wiki::{
     Wiki, WikiView,
 };
 
-const PARENT: &str = "nea/shelter";
-const WIKI: &str = "nea/shelter+wiki";
+pub(super) const PARENT: &str = "nea/shelter";
+pub(super) const WIKI: &str = "nea/shelter+wiki";
 
 /// `nea/shelter`, which alice owns, with one commit. bob has no role, and dave is a server admin.
-struct Fixture {
+pub(super) struct Fixture {
     f: ProjectFixture,
-    maintainer: TestUser,
-    contributor: TestUser,
+    pub maintainer: TestUser,
+    pub contributor: TestUser,
 }
 
 impl Deref for Fixture {
@@ -59,7 +59,7 @@ impl Deref for Fixture {
 }
 
 impl Fixture {
-    async fn with_limits(limits: Limits) -> Self {
+    pub(super) async fn with_limits(limits: Limits) -> Self {
         let f = ProjectFixture::with_limits(PARENT, limits).await;
         let maintainer = user_with_token(&f.state, "maintainer", false).await;
         let contributor = user_with_token(&f.state, "contributor", false).await;
@@ -75,12 +75,12 @@ impl Fixture {
         }
     }
 
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         Self::with_limits(Limits::default()).await
     }
 
     /// The project with a wiki that has `objects` and `bookmarks`.
-    async fn with_wiki(objects: Objects, bookmarks: Vec<pb::RefUpdate>) -> Self {
+    pub(super) async fn with_wiki(objects: Objects, bookmarks: Vec<pb::RefUpdate>) -> Self {
         let f = Self::new().await;
         create_wiki(&f.state, PARENT).await;
         push_pack(&f.app, WIKI, objects.finish(), bookmarks).await;
@@ -88,7 +88,7 @@ impl Fixture {
     }
 
     /// The project with a wiki whose trunk has `files`; gives the commit.
-    async fn with_files(files: &[(&str, &str)]) -> (Self, Bytes) {
+    pub(super) async fn with_files(files: &[(&str, &str)]) -> (Self, Bytes) {
         let mut objects = Objects::new();
         let commit = commit_nested(&mut objects, 1, &[], files);
         let f = Self::with_wiki(objects, vec![update("main", None, Some(&commit))]).await;
@@ -111,7 +111,7 @@ impl Fixture {
     }
 
     /// What bob, who has no role, sees of the wiki.
-    async fn show(&self, version: &str, page: &str) -> ShownWiki {
+    pub(super) async fn show(&self, version: &str, page: &str) -> ShownWiki {
         self.view_as(&self.bob, version, page).await.unwrap().wiki.unwrap()
     }
 
@@ -129,7 +129,7 @@ impl Fixture {
     }
 
     /// The number of operations of the wiki, and its trunk.
-    async fn wiki_state(&self) -> Option<(u64, Option<Bytes>)> {
+    pub(super) async fn wiki_state(&self) -> Option<(u64, Option<Bytes>)> {
         find_by_path(&self.state.db, WIKI).await.unwrap()?;
         let path = ProjectPath::parse(WIKI).unwrap();
         let project = self.state.registry.get(&path).await.unwrap();
@@ -140,14 +140,14 @@ impl Fixture {
         Some((project.current_op().seq, trunk))
     }
 
-    async fn publish(&self, tag: &str, wiki: Value) {
+    pub(super) async fn publish(&self, tag: &str, wiki: Value) {
         let body = json!({ "tag": tag, "title": tag, "wiki": wiki, "publish": true });
         let (status, release) =
             self.rest(&self.alice, "POST", "releases", &[], Some(body)).await;
         assert_eq!(status, StatusCode::CREATED, "{release}");
     }
 
-    async fn sql(&self, statement: &str) {
+    pub(super) async fn sql(&self, statement: &str) {
         self.state.db.execute_unprepared(statement).await.unwrap();
     }
 }
@@ -172,7 +172,7 @@ fn nested(objects: &mut Objects, files: &[(&str, &str)]) -> Bytes {
     objects.tree_entries(&entries)
 }
 
-fn commit_nested(
+pub(super) fn commit_nested(
     objects: &mut Objects,
     seed: u8,
     parents: &[&Bytes],
@@ -394,7 +394,7 @@ impl History {
     }
 }
 
-fn pin(name: &str) -> Value {
+pub(super) fn pin(name: &str) -> Value {
     json!({ "kind": "bookmark", "name": name })
 }
 
@@ -736,8 +736,9 @@ async fn a_missing_page_says_which_versions_have_it() {
     assert_eq!(elsewhere(&hex::encode(&first), "nowhere").await, (false, vec![]));
 }
 
-#[tokio::test]
-async fn a_page_says_when_it_is_no_text() {
+/// A wiki whose pages have up to 64 bytes. Its first commit, which has the change ID `[1; 16]`, has
+/// `binary.md` and `large.md`. Its trunk has a conflict in `page.md`, and `fine.md` without one.
+pub(super) async fn unreadable_pages() -> Fixture {
     let limits = Limits {
         max_file_text: 64,
         ..Limits::default()
@@ -763,7 +764,12 @@ async fn a_page_says_when_it_is_no_text() {
         objects.commit_with(2, &[&first], &tree, COMMIT_TIME, &header, "conflicted");
     let bookmarks = vec![update("main", None, Some(&conflicted))];
     push_pack(&f.app, WIKI, objects.finish(), bookmarks).await;
+    f
+}
 
+#[tokio::test]
+async fn a_page_says_when_it_is_no_text() {
+    let f = unreadable_pages().await;
     let content = async |version: &str, page: &str| {
         f.show(version, page).await.page.unwrap().content.unwrap()
     };
@@ -944,6 +950,8 @@ fn the_links_of_the_web_client_keep_version_and_page() {
           route.wikiHref(path, route.releaseWikiVersion("latest")),
           route.wikiHref(path, route.releaseWikiVersion("trunk"), "x"),
           route.wikiHref(path, route.releaseWikiVersion("v1")),
+          route.wikiEditHref(path),
+          route.wikiEditHref(path, "docs/v1", "a/b"),
         ]);
         "#,
     );
@@ -957,6 +965,8 @@ fn the_links_of_the_web_client_keep_version_and_page() {
             "/nea/shelter/wiki/tag%3Alatest",
             "/nea/shelter/wiki/tag%3Atrunk/x",
             "/nea/shelter/wiki/v1",
+            "/nea/shelter/wiki?edit",
+            "/nea/shelter/wiki/docs%2Fv1/a/b?edit",
         ])
     );
 }

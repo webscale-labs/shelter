@@ -71,6 +71,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { TICK_PATH } from "@/components/ui/tick"
 import { cn, durationMs, EASE_OUT, isApplePlatform, prefersReducedMotion } from "@/lib/utils"
+import { useMediaQuery } from "@/lib/use-media-query"
 
 /*
  * A CodeMirror 6 markdown editor. The markdown string is the only state: decorations, the
@@ -1442,7 +1443,14 @@ const blockActions: ToolbarAction[] = [
   { id: "task", label: "Task list", icon: CheckListIcon, command: toggleTaskList },
 ]
 
-type EditorTab = "write" | "preview"
+/* `split` is Side by side: the text and its preview in two columns. */
+type EditorTab = "write" | "preview" | "split"
+
+/* Two columns need this much room, as in DiffView. Below it, one pane shows at a time. */
+const WIDE_QUERY = "(min-width: 1024px)"
+
+/* How long Side by side waits after a keystroke before it renders the preview again, in milliseconds. */
+const PREVIEW_DELAY = 250
 
 type MarkdownEditorProps = {
   value?: string
@@ -1460,7 +1468,10 @@ type MarkdownEditorProps = {
   completions?: MarkdownCompletionProvider[]
   /** Uploads a pasted or dropped file. Without it, files are ignored. */
   onUpload?: (file: File) => Promise<MarkdownUploadResult>
-  /** Renders the Preview tab. The editor ships no renderer, so Preview matches published output. */
+  /**
+   * Renders the preview, which the document variant also shows beside the text. The editor ships no
+   * renderer, so the preview matches published output.
+   */
   renderPreview?: (markdown: string) => Promise<React.ReactNode>
   /** Comment variant: Mod-Enter and the submit button. */
   onSubmit?: (value: string) => void
@@ -1842,11 +1853,18 @@ function MarkdownEditor({
     storeRawMode(variant, next)
   }
 
-  const [tab, setTab] = React.useState<EditorTab>("write")
+  const comment = variant === "comment"
+  const wide = useMediaQuery(WIDE_QUERY)
+  const [picked, setPicked] = React.useState<EditorTab>("write")
+  // A window that gets too narrow for both shows the text.
+  const tab = picked === "split" && (comment || !wide) ? "write" : picked
   const [preview, setPreview] = React.useState<{ markdown: string; content: React.ReactNode } | null>(null)
   const [previewLoading, setPreviewLoading] = React.useState(false)
   const [previewHeight, setPreviewHeight] = React.useState<number>()
   const previewRequest = React.useRef(0)
+  const previewTimer = React.useRef<number | undefined>(undefined)
+  const previewRef = React.useRef<HTMLDivElement>(null)
+  React.useEffect(() => () => window.clearTimeout(previewTimer.current), [])
 
   /* With `refresh`, the current preview stays up until the new one replaces it, instead of a skeleton. */
   const requestPreview = (markdownText: string, refresh: boolean) => {
@@ -1876,15 +1894,39 @@ function MarkdownEditor({
   }
 
   const showTab = (next: EditorTab) => {
-    if (next === "preview" && renderPreview) {
+    if (next !== "write" && renderPreview) {
       const markdownText = viewRef.current?.state.doc.toString() ?? lastValue.current
-      setPreviewHeight(frameRef.current?.offsetHeight)
+      setPreviewHeight(next === "preview" ? frameRef.current?.offsetHeight : undefined)
       if (preview?.markdown !== markdownText) requestPreview(markdownText, false)
     }
-    setTab(next)
+    setPicked(next)
   }
 
-  // An upload landing or a controlled value changing while Preview is open renders it again.
+  // Side by side, the preview follows the text: the same share of each is scrolled away.
+  React.useEffect(() => {
+    if (tab !== "split") return
+    const scroller = viewRef.current?.scrollDOM
+    const follow = () => {
+      const pane = previewRef.current
+      if (!scroller || !pane) return
+      const share = scroller.scrollTop / Math.max(1, scroller.scrollHeight - scroller.clientHeight)
+      pane.scrollTop = share * (pane.scrollHeight - pane.clientHeight)
+    }
+    scroller?.addEventListener("scroll", follow, { passive: true })
+    return () => scroller?.removeEventListener("scroll", follow)
+  }, [tab])
+
+  // Another renderer, such as for another version of the page, renders an open preview again.
+  const renderer = React.useRef(renderPreview)
+  React.useEffect(() => {
+    if (renderer.current === renderPreview) return
+    renderer.current = renderPreview
+    if (tab === "write") setPreview(null)
+    else requestPreview(viewRef.current?.state.doc.toString() ?? lastValue.current, true)
+  })
+
+  // Typing side by side renders the preview again, and so does an upload landing or a controlled
+  // value changing while Preview is open.
   React.useLayoutEffect(() => {
     latest.current = {
       onChange,
@@ -1895,12 +1937,15 @@ function MarkdownEditor({
       variant,
       announce,
       docChanged: (text) => {
+        window.clearTimeout(previewTimer.current)
         if (tab === "preview") requestPreview(text, true)
+        if (tab === "split") {
+          previewTimer.current = window.setTimeout(() => requestPreview(text, true), PREVIEW_DELAY)
+        }
       },
     }
   })
 
-  const comment = variant === "comment"
   const previewToggleLabel = comment ? "Markdown source" : "Live preview"
   const previewTogglePressed = comment ? raw : !raw
   const toolbarHidden = tab === "preview"
@@ -2033,6 +2078,7 @@ function MarkdownEditor({
       data-slot="markdown-editor"
       data-variant={variant}
       data-mode={raw ? "raw" : "preview"}
+      data-view={tab}
       data-disabled={disabled || undefined}
       className={cn("group/markdown-editor flex w-full min-w-0 flex-col gap-2", className)}
     >
@@ -2042,55 +2088,69 @@ function MarkdownEditor({
             <TabsList className="w-auto gap-3 border-b-0">
               <TabsTrigger value="write">Write</TabsTrigger>
               <TabsTrigger value="preview">Preview</TabsTrigger>
+              {!comment && wide && <TabsTrigger value="split">Side by side</TabsTrigger>}
             </TabsList>
           )}
           {toolbar}
         </div>
-        {/* The editor inside takes focus, so the panel itself stays out of the tab order. */}
-        <TabsContent value="write" keepMounted tabIndex={-1} className="outline-none">
-          <div
-            ref={frameRef}
-            data-slot="markdown-editor-frame"
-            data-invalid={invalid || undefined}
-            data-disabled={disabled || undefined}
-            className={cn(
-              frameClassName,
-              "has-[[data-slot=markdown-editor-content]:focus-visible]:outline-2 has-[[data-slot=markdown-editor-content]:focus-visible]:-outline-offset-2 has-[[data-slot=markdown-editor-content]:focus-visible]:outline-ring",
-              "data-disabled:cursor-not-allowed data-disabled:bg-disabled data-disabled:text-disabled-foreground"
-            )}
-          >
-            <div ref={hostRef} data-slot="markdown-editor-surface" />
-          </div>
-        </TabsContent>
-        {renderPreview && (
-          <TabsContent value="preview">
+        <div className={cn(tab === "split" && "grid grid-cols-2 items-stretch gap-4")}>
+          {/* The editor inside takes focus, so the panel itself stays out of the tab order. */}
+          <TabsContent value={tab === "split" ? "split" : "write"} keepMounted tabIndex={-1} className="min-w-0 outline-none">
             <div
-              data-slot="markdown-editor-preview"
-              className={cn(frameClassName, "px-2.5 py-2 font-sans text-body")}
-              style={{ minHeight: previewHeight }}
+              ref={frameRef}
+              data-slot="markdown-editor-frame"
+              data-invalid={invalid || undefined}
+              data-disabled={disabled || undefined}
+              className={cn(
+                frameClassName,
+                "has-[[data-slot=markdown-editor-content]:focus-visible]:outline-2 has-[[data-slot=markdown-editor-content]:focus-visible]:-outline-offset-2 has-[[data-slot=markdown-editor-content]:focus-visible]:outline-ring",
+                "data-disabled:cursor-not-allowed data-disabled:bg-disabled data-disabled:text-disabled-foreground",
+                tab === "split" && "[&_.cm-scroller]:max-h-[70dvh]"
+              )}
             >
-              {/*
-               * A skeleton measured from the last preview, which is usually close to the next one.
-               * Before the first preview there's nothing to measure, so three lines stand in.
-               */}
-              <Skeleton
-                loading={previewLoading}
-                label="Rendering preview"
-                skeleton={
-                  preview?.content == null ? (
-                    <div className="flex flex-col gap-2 py-1">
-                      <SkeletonBox className="h-4 w-3/4" />
-                      <SkeletonBox className="h-4 w-full" />
-                      <SkeletonBox className="h-4 w-1/2" />
-                    </div>
-                  ) : undefined
-                }
-              >
-                {preview?.content ?? <p className="text-muted-foreground">Nothing to preview</p>}
-              </Skeleton>
+              <div ref={hostRef} data-slot="markdown-editor-surface" />
             </div>
           </TabsContent>
-        )}
+          {renderPreview && (
+            <TabsContent
+              value={tab === "split" ? "split" : "preview"}
+              className="min-w-0"
+              // Both columns belong to the tab Side by side, whose name says nothing of this one.
+              {...(tab === "split" && { "aria-label": "Preview", "aria-labelledby": undefined })}
+            >
+              <div
+                ref={previewRef}
+                data-slot="markdown-editor-preview"
+                className={cn(
+                  frameClassName,
+                  "px-2.5 py-2 font-sans text-body",
+                  tab === "split" && "max-h-[70dvh] min-h-full overflow-y-auto"
+                )}
+                style={{ minHeight: previewHeight }}
+              >
+                {/*
+                 * A skeleton measured from the last preview, which is usually close to the next one.
+                 * Before the first preview there's nothing to measure, so three lines stand in.
+                 */}
+                <Skeleton
+                  loading={previewLoading}
+                  label="Rendering preview"
+                  skeleton={
+                    preview?.content == null ? (
+                      <div className="flex flex-col gap-2 py-1">
+                        <SkeletonBox className="h-4 w-3/4" />
+                        <SkeletonBox className="h-4 w-full" />
+                        <SkeletonBox className="h-4 w-1/2" />
+                      </div>
+                    ) : undefined
+                  }
+                >
+                  {preview?.content ?? <p className="text-muted-foreground">Nothing to preview</p>}
+                </Skeleton>
+              </div>
+            </TabsContent>
+          )}
+        </div>
       </Tabs>
 
       {comment && (onSubmit || onCancel) && (

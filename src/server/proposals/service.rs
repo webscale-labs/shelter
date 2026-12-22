@@ -238,7 +238,7 @@ pub(super) async fn can_edit(
 }
 
 /// Fails unless `caller` is the proposal's author or maintains the project.
-async fn authorize(
+pub(super) async fn authorize(
     state: &AppState,
     target: &Target,
     row: &Row,
@@ -334,7 +334,7 @@ fn bad_cut(change: &ChangeId, problem: CutProblem) -> ApiError {
 }
 
 /// The single commit of a bookmark in `view`.
-pub(super) fn bookmark_head<'a>(view: &'a pb::View, name: &str) -> ApiResult<&'a Bytes> {
+pub(crate) fn bookmark_head<'a>(view: &'a pb::View, name: &str) -> ApiResult<&'a Bytes> {
     let target = rows::view_target(view, pb::RefKind::Bookmark, name).ok_or_else(|| {
         ApiError::not_found("bookmark_not_found", format!("bookmark {name} not found"))
     })?;
@@ -568,7 +568,12 @@ pub(super) async fn pin_latest(
 
 /// Runs the indexer after a write, under the caller's [`indexer::lock`]; a failure is logged,
 /// since the write already happened and the next run catches up.
-async fn index(state: &AppState, project: &Project, project_id: &ProjectId, actor: Option<&Actor>) {
+pub(super) async fn index(
+    state: &AppState,
+    project: &Project,
+    project_id: &ProjectId,
+    actor: Option<&Actor>,
+) {
     if let Err(err) = indexer::index_locked(state, project, project_id, actor).await {
         tracing::warn!(project = %project.key, "proposal indexing failed: {err}");
     }
@@ -576,7 +581,7 @@ async fn index(state: &AppState, project: &Project, project_id: &ProjectId, acto
 
 /// A snapshot of the current operation and that operation's view, so the view names only
 /// commits the snapshot knows.
-pub(super) async fn snapshot_view(
+pub(crate) async fn snapshot_view(
     state: &AppState,
     project: &Project,
 ) -> ApiResult<(Snapshot, pb::View)> {
@@ -710,12 +715,27 @@ pub async fn create(
     path: &ProjectPath,
     input: CreateProposal,
 ) -> ApiResult<ProposalDetail> {
-    let name = title(&input.title)?;
     let target = target(state, path).await?;
-    let project = target.project.clone();
-    // Under the lock, the one-proposal-per-bookmark check, the number, and the first revision
-    // cannot interleave with another create, a close, or the indexer.
-    let guard = indexer::lock(&target.row.id).await;
+    let number = {
+        // Under the lock, the one-proposal-per-bookmark check, the number, and the first revision
+        // cannot interleave with another create, a close, or the indexer.
+        let _guard = indexer::lock(&target.row.id).await;
+        create_locked(state, caller, &target, input).await?
+    };
+    detail(state, caller, path, number).await
+}
+
+/// [`create`] for a caller that holds the [`indexer::lock`] of `target`; gives the number of the
+/// proposal. An error means that there is none, unless its rows couldn't be deleted either; then
+/// [`indexer::reconcile`] deletes them.
+pub(super) async fn create_locked(
+    state: &AppState,
+    caller: &user::Model,
+    target: &Target,
+    input: CreateProposal,
+) -> ApiResult<i32> {
+    let name = title(&input.title)?;
+    let project = &target.project;
     project.refresh().await?;
     let view = project.current_view();
     let to_bookmark = input
@@ -728,12 +748,12 @@ pub async fn create(
         .iter()
         .map(|cut| change_id(cut))
         .collect::<ApiResult<Vec<_>>>()?;
-    let issues = issue_ids(state, &target, &input.closes).await?;
+    let issues = issue_ids(state, target, &input.closes).await?;
     let (source_kind, bookmark, stack, packs) = match &input.source {
         ProposalSource::Bookmark(bookmark) => {
-            check_bookmark_source(state, &target, bookmark, &to_bookmark).await?;
+            check_bookmark_source(state, target, bookmark, &to_bookmark).await?;
             let head = bookmark_head(&view, bookmark)?;
-            let snapshot = state.registry.snapshot(path).await?;
+            let snapshot = state.registry.snapshot(&project.key).await?;
             let stack = stack::load(
                 &snapshot,
                 &CommitId::new(base.to_vec()),
@@ -758,7 +778,7 @@ pub async fn create(
                         format!("{:?} is not a full commit ID", source.head_commit_id),
                     )
                 })?;
-            let stack = overlay_stack(&project, &source.packs, &base, &head).await?;
+            let stack = overlay_stack(project, &source.packs, &base, &head).await?;
             (
                 ProposalSourceKind::Anonymous,
                 None,
@@ -780,7 +800,7 @@ pub async fn create(
     let (proposal, number) = insert(
         state,
         caller,
-        &target,
+        target,
         &view,
         NewRows {
             name,
@@ -798,7 +818,7 @@ pub async fn create(
         let head = Bytes::copy_from_slice(stack.head().as_bytes());
         let update = proposal_update(&proposal.source_ref, None, Some(head));
         let description = format!("open proposal #{number}");
-        match publish_ref(state, &project, update, Vec::new(), packs, description).await {
+        match publish_ref(state, project, update, Vec::new(), packs, description).await {
             Ok(seq) => seq,
             Err(err) => {
                 rows::delete(&state.db, &proposal).await?;
@@ -808,15 +828,14 @@ pub async fn create(
     } else {
         project.current_op().seq
     };
-    tracing::info!(project = %path, number, user = %caller.id, "opened proposal");
+    tracing::info!(project = %project.key, number, user = %caller.id, "opened proposal");
     let actor = Actor {
         op_seq: seq,
         user: caller.id.clone(),
     };
-    index(state, &project, &target.row.id, Some(&actor)).await;
-    pin_latest(state, &project, &proposal.id, number).await;
-    drop(guard);
-    detail(state, caller, path, number).await
+    index(state, project, &target.row.id, Some(&actor)).await;
+    pin_latest(state, project, &proposal.id, number).await;
+    Ok(number)
 }
 
 /// The rows of a new proposal.

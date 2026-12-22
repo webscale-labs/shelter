@@ -140,6 +140,26 @@ impl Dir {
     }
 }
 
+/// The file that a new page at `address` has, where [`Snapshot::find_pages`] finds `found`: the
+/// address with `.md`, or the `README.md` of a folder. `None` if something else has the address.
+///
+/// The address finds the page once the file is there. Its own address can be a longer one.
+pub fn new_page_file(address: &str, found: &Found) -> Option<String> {
+    match found {
+        Found::Missing => {
+            let stem = address.strip_suffix(".md").unwrap_or(address);
+            Some(format!("{stem}.md"))
+        }
+        Found::Folder => Some(join(address, "README.md")),
+        Found::Page(_) | Found::File => None,
+    }
+}
+
+/// Whether the file at the path `file` would be a page, by its name.
+pub fn is_page_file(file: &str) -> bool {
+    stem(file.rsplit('/').next().unwrap_or(file)).is_some()
+}
+
 /// The name of the page file `name` without its ending; `None` for the name of another file.
 fn stem(name: &str) -> Option<&str> {
     name.strip_suffix(".md").filter(|stem| !stem.is_empty())

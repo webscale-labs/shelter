@@ -52,6 +52,7 @@ use crate::server::storage::ProjectPath;
 use crate::server::typeid::{IssueId, ProjectCollaboratorId, ProjectId, UserId, WorkItemId};
 use crate::server::viewer::shell_viewer;
 use crate::server::wiki::{self, SetUpWikiForm};
+use crate::server::wiki_edit::{self, PageEdit, SaveTo};
 use crate::server::{ci, ci_automation, compare, live, reads, releases, work_item_search};
 
 const SECRET: &str = "alice/secret";
@@ -329,6 +330,8 @@ async fn rpcs_hide_a_private_project() {
             releases::preview_release_wiki(path(), "v1".into(), WikiVersion::default());
             wiki::wiki_page(path(), None, String::new());
             wiki::wiki_links(path(), ID.into(), "README.md".into(), Vec::new());
+            wiki_edit::wiki_editor(path(), None, String::new());
+            wiki_edit::wiki_source(path(), "main".into(), None, "README.md".into());
             settings_wiki::wiki_settings(path());
             releases::delete_release_draft(path(), "v1".into());
             rpc::project_proposals(path(), None, None, None, None, None, None, false, None, None);
@@ -382,6 +385,15 @@ async fn rpcs_hide_a_private_project() {
             body: "Hello".into(),
             pending: false,
         };
+        let page = PageEdit {
+            path: path(),
+            bookmark: main(),
+            file: "README.md".into(),
+            commit_id: ID.into(),
+            text: "Hello".into(),
+            message: String::new(),
+            key: bogus(),
+        };
         check! {
             rpc::set_proposal_state(path(), 1, ProposalState::Closed);
             rpc::set_proposal_group_draft(path(), 1, bogus(), true);
@@ -398,6 +410,7 @@ async fn rpcs_hide_a_private_project() {
             rpc::create_proposal_thread(path(), 1, draft);
             rpc::delete_proposal_thread_comment(path(), 1, bogus(), bogus());
             rpc::resolve_proposal_thread(path(), 1, bogus(), true);
+            wiki_edit::save_wiki_page(page, SaveTo::Commit);
         }
         // The same for forms, whose errors keep only the message.
         let hidden = ApiError::project_not_found(SECRET).message;

@@ -216,7 +216,7 @@ impl Fixture {
     }
 }
 
-async fn payload(state: &AppState, path: &str, commit_id: &str) -> Bytes {
+pub(super) async fn payload(state: &AppState, path: &str, commit_id: &str) -> Bytes {
     let path = ProjectPath::parse(path).unwrap();
     let project = state.registry.get(&path).await.unwrap();
     project.refresh().await.unwrap();
@@ -227,7 +227,7 @@ async fn payload(state: &AppState, path: &str, commit_id: &str) -> Bytes {
 }
 
 /// The settled signature of a commit of the project at `path`.
-async fn signature(state: &AppState, path: &str, commit_id: &str) -> CommitSignature {
+pub(super) async fn signature(state: &AppState, path: &str, commit_id: &str) -> CommitSignature {
     let keys = KeyRing::load(&state.db).await.unwrap();
     let mut signature = keys.verify_payload(&payload(state, path, commit_id).await);
     let project = project_id(state, path).await;
@@ -248,7 +248,7 @@ fn server_key() -> PrivateKey {
 }
 
 /// Checks the commit `payload` with the real `git verify-commit`, trusting `allowed_signers`.
-fn git_verifies(payload: &[u8], commit_id: &str, allowed_signers: &str) -> bool {
+pub(super) fn git_verifies(payload: &[u8], commit_id: &str, allowed_signers: &str) -> bool {
     let dir = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {
         let mut command = Command::new("git");

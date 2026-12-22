@@ -240,7 +240,7 @@ This is a defect in today's checks and not part of the feature. With the pinned 
 
 ### C6: Update `flake.lock` on a click
 
-- Needs K1 and the code that writes one file as a commit onto a proposal, which W2 also needs. Build that once.
+- Needs K1. `proposals/file_edit.rs` writes one file as a commit onto a proposal; the wiki editor uses it too.
 
 **Done when** the commit's lock file is identical to the one that `nix flake update` writes for the same commit. Tests cover a moved source bookmark (`409 stale_state`), a caller who may not push, a project that accepts only users' signatures, and an anonymous proposal.
 

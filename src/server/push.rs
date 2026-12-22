@@ -478,6 +478,43 @@ async fn is_default_bookmark(project: &Project, name: &str) -> ApiResult<bool> {
     Ok(config.is_some_and(|config| config.default_bookmark == name))
 }
 
+/// The protected bookmark `name` for a message; `None` if it isn't one: neither
+/// the default bookmark `trunk` nor pinned by `releases`.
+fn protected(name: &str, trunk: &str, releases: Option<&Vec<String>>) -> Option<String> {
+    if name == trunk {
+        return Some(format!("the default bookmark {name}"));
+    }
+    releases.map(|tags| format!("the bookmark {name}, pinned by {},", named_releases(tags)))
+}
+
+/// Why the caller of `context` may not move the bookmark `name` with a push,
+/// whatever the commits; `None` if they may. [`publish`] checks it again, with
+/// the commits.
+pub async fn move_refusal(
+    project: &Project,
+    context: &PushContext,
+    name: &str,
+) -> ApiResult<Option<ApiError>> {
+    if context.trunk.as_ref().is_none_or(|rules| rules.may_push) {
+        return Ok(None);
+    }
+    let pinned = project.storage.pinned_bookmarks(project.id).await?;
+    let trunk = &project.config.default_bookmark;
+    Ok(protected(name, trunk, pinned.get(name)).map(|bookmark| push_forbidden(&bookmark)))
+}
+
+/// The refusal to push the protected bookmark that `bookmark` describes.
+fn push_forbidden(bookmark: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        error_code::TRUNK_PUSH_FORBIDDEN,
+        format!(
+            "pushing {bookmark} needs a project admin, with direct admin \
+             pushes allowed in the project settings; open a proposal instead"
+        ),
+    )
+}
+
 /// Checks the changes of protected bookmarks among `changes`, as step 5 of the
 /// module documentation says.
 async fn check_protected(
@@ -502,12 +539,8 @@ async fn check_protected(
         }
         match request.authority {
             Authority::Protocol => {
-                let bookmark = match releases {
-                    _ if name == trunk => format!("the default bookmark {name}"),
-                    Some(tags) => {
-                        format!("the bookmark {name}, pinned by {},", named_releases(tags))
-                    }
-                    None => continue,
+                let Some(bookmark) = protected(name, trunk, releases) else {
+                    continue;
                 };
                 if let Some(rules) = &request.context.trunk {
                     check_rules(project, overlay, rules, &bookmark, change).await?;
@@ -553,14 +586,7 @@ async fn check_rules(
     change: &pb::RefChange,
 ) -> ApiResult<()> {
     if !rules.may_push {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            error_code::TRUNK_PUSH_FORBIDDEN,
-            format!(
-                "pushing {bookmark} needs a project admin, with direct admin \
-                 pushes allowed in the project settings; open a proposal instead"
-            ),
-        ));
+        return Err(push_forbidden(bookmark));
     }
     if rules.keys.is_none() && !rules.no_conflicts {
         return Ok(());

@@ -1,6 +1,6 @@
 # Embedded Subprojects and Wikis (Design)
 
-Status: Paths (S1), the lifecycle (S2), roles and rules (S3), shared proposals (S4), release pins (R1), and setting up and reading a wiki (W1) are implemented: a subproject path is valid everywhere, a subproject moves and goes with its parent, follows the parent's roles and merge rules, shows its proposals with the parent's, each release of the parent can pin a version of its wiki, and the parent's Wiki tab shows the pages of each version. Editing on the web and search are design. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
+Status: Paths (S1), the lifecycle (S2), roles and rules (S3), shared proposals (S4), release pins (R1), and setting up, reading (W1), and editing (W2) a wiki are implemented: a subproject path is valid everywhere, a subproject moves and goes with its parent, follows the parent's roles and merge rules, shows its proposals with the parent's, each release of the parent can pin a version of its wiki, and the parent's Wiki tab shows the pages of each version and edits them. Search is design. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
 
 ## Decisions
 
@@ -107,7 +107,7 @@ Subprojects use the parent's merge role, approval, signature, and conflict rules
 
 ## Wiki
 
-The code is `src/server/wiki.rs` (`$/wiki`), `src/server/repo/pages.rs`, and `src/components/wiki/`.
+The code is `src/server/wiki.rs` (`$/wiki`), `src/server/wiki_edit.rs` (`$/wiki_edit`), `src/server/repo/pages.rs`, and `src/components/wiki/`.
 
 ### Setting up
 
@@ -144,7 +144,7 @@ The address of a page is `/{owner}/{project}/wiki/{version}/{page}`. `/wiki` is 
 - Symlinks aren't followed.
 - The page tree lists at most 2,000 pages. The others still open from links.
 
-The tree, the page, and its links are read at one commit. `wiki_page` returns the first two, and `wiki_links` resolves the links and images of the page. Images are shown from the same commit. A link to another file of the wiki opens it in the wiki's code page, and a broken link is marked as one.
+The tree, the page, and its links are read at one commit. `wiki_page` returns the first two, and `wiki_links` resolves the links and images of the page, at most 1,000 in one call. Images are shown from the same commit. A link to another file of the wiki opens it in the wiki's code page, and a broken link is marked as one.
 
 The page says so when its file has conflicts (with the conflict), isn't text, or is over 1 MiB. A page that the version doesn't have names the versions that have it, out of trunk and the newest 20 releases.
 
@@ -154,12 +154,33 @@ Search over the pages of a version is W3.
 
 ### Editing on the web
 
-1. **Edit page** targets the version being read. A version pinned to a change is read-only.
-2. The editor has Write, Preview, and Side by side modes, and a field that describes the change.
-3. **Propose edit** opens an anonymous proposal. When the author already has an open proposal for the same bookmark, it can add to that one instead, so an edit of several pages stays together.
-4. **Commit** moves the bookmark directly. It follows the rules of a direct push: a project admin, and only when the project allows it.
+The editor of a page is at its address with `?edit`. **Edit page** opens it. A page that doesn't exist yet starts there too, from **Add page**, from a broken link, or from a missing page. The rule for addresses decides its file: `guides/setup` is `guides/setup.md`, and the folder `guides` gets `guides/README.md`.
 
-Shelter signs web edits with its own key. A project that requires signed changes and accepts user keys only shows the CLI steps instead of the editor.
+An edit goes to the bookmark that the version follows: trunk, or the bookmark that a release pins. A version that is a fixed change is read-only, and its editor offers to edit trunk instead.
+
+| Way to save | Who | Result |
+| --- | --- | --- |
+| **Propose it** | Everyone who can read the project, as with `shl pr` | A new anonymous proposal to the bookmark |
+| **Add it to your proposal #N** | The author of an open proposal to the same bookmark, so that an edit of several pages stays together | A new change on top of the proposal. It belongs to the last merge group and has no approval |
+| **Commit it to `<bookmark>`** | Project admins, if the project allows direct pushes to trunk | The bookmark moves, with the signature and conflict rules of a push |
+
+Each edit is one change of one file. The user is its author and committer, and Shelter signs it with its own key. Its description is what the user wrote, or `Edit <file>` or `Add <file>`. An edit that changes nothing makes no commit (`409 no_changes`).
+
+A project that needs the signature of a user on each change shows the CLI steps instead of the editor. If the setting changes while an editor is open, the steps take its place, with a button that copies the unsaved text.
+
+**Edits that meet.** The save names the commit that the editor opened. When the bookmark or the proposal has moved since, only the edited file counts:
+
+- Only other files changed: the edit goes on top of the new version.
+- The file changed: `409 stale_state`, and nothing is written. The editor keeps the text, shows the other version beside it, and offers to propose the edit instead. A refresh of the page tells of the other version before the user saves.
+- A new proposal goes on top of the commit that the editor opened, so its reviewers see the conflict. It is refused only if that commit is no longer in the bookmark's history.
+
+**Failures and retries.** The server finishes a save whose request was dropped. A failure leaves either everything or nothing. The editor gives each edit a key, and the change ID follows from it, so a second try finds the first one and doesn't save the edit twice.
+
+**What can be edited.** A Markdown file that is text, has no conflicts, and is at most 1 MiB. It keeps its kind of line endings and its final newline. A new file must have a name that works in a URL and in every checkout: not `.git` or `.jj`, no `\` or `%2F`, and no difference only in case from a name that is there. Renaming and deleting pages and uploading images need a clone.
+
+**The editor** has Write and Preview, and Side by side on wide screens. The preview uses the renderer of the page and checks the links at the commit that the editor opened. It asks before unsaved text is lost, for links, Back and Forward, the command palette, a reload, and a closed tab.
+
+The code that saves is `proposals/file_edit.rs`, with `server_commit.rs` and `repo/edit.rs`. It knows nothing of wikis, so other edits of one file can use it.
 
 ### Editing locally
 
