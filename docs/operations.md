@@ -3,8 +3,8 @@
 Setting up, building and configuring the server is in the
 [README](../README.md); web sign-in is in
 [agent-docs/authentication.md](../agent-docs/authentication.md). This page
-covers access control, heavy read traffic, upgrades and removing pushed
-secrets.
+covers access control, sandbox CI, heavy read traffic, upgrades and removing
+pushed secrets.
 
 ## Access control
 
@@ -209,6 +209,115 @@ The results tell readers when one of the first four cut a search short. The kept
 text comes on top of `--cache-mib`. Text takes a little more than twice the size
 of its files there. The server reads at most four wikis at once, and the text of
 each can take up to 64 MiB more until it is read. A restart drops all of it.
+
+## Sandbox CI
+
+With `--ci-vmm` and `--ci-image`, the server evaluates flakes and runs their
+checks in virtual machines, one job at a time. It needs x86-64 Linux, access
+to `/dev/kvm`, and unprivileged user namespaces. The README says how to build
+the two.
+
+### Limits
+
+| Option | Default | Limits |
+| --- | --- | --- |
+| `--ci-cpus` | 2 (1 to 16) | Virtual CPUs of a virtual machine |
+| `--ci-memory-mib` | 4096 (at least 512) | Its memory |
+| `--ci-check-timeout-secs` | 300 | The builds and checks of one job. Fetching, evaluating and publishing have limits of their own |
+| `--ci-cgroup` | `off` | Where each virtual machine gets a cgroup: `off`, `self`, or a path |
+
+A job runs one large virtual machine, and while that one waits for downloads,
+a second one of the same size that fetches them. Leave room for both next to
+the server.
+
+### Cgroups
+
+Set `--ci-cgroup` in production; the server logs a warning when CI runs
+without. Each virtual machine then gets a cgroup that limits its memory
+(including what the machine itself needs on the host), CPU time and process
+count. If it uses too much, the kernel kills that virtual machine and only its
+job fails. Without cgroups, a host that runs out of memory may kill the server
+instead.
+
+`self` puts these cgroups in the server's own, which must be delegated to it.
+With systemd:
+
+```ini
+[Service]
+Delegate=yes
+Environment=SHELTER_CI_CGROUP=self
+```
+
+At its start, the server moves every process of its cgroup into a child named
+`harness`, since a cgroup can't hold both processes and limited children. Under
+systemd this changes little: stopping and restarting the unit still ends all of
+its processes, the journal still files their output under the unit, and
+`MemoryMax=` and `CPUQuota=` of the unit still cover the server and the virtual
+machines together. Keep these in mind:
+
+* Don't set `DelegateSubgroup=`. The server then starts in a cgroup without
+  controllers, and the virtual machines get no limits.
+* Leave `KillMode=` and `OOMPolicy=` at their defaults. With
+  `OOMPolicy=stop`, one virtual machine that runs out of memory stops the
+  whole unit; with `Delegate=yes` the default is `continue`.
+* Give the server a unit or scope of its own. `self` moves everything in the
+  cgroup, so from a terminal it would move the shell and all that runs in it.
+  To try it, use
+  `systemd-run --user --scope -p Delegate=yes npm start`.
+* Don't use `self` with `npm run dev`, whose parent process outlives the server
+  it restarts: each restart would nest one cgroup deeper.
+
+A path, such as `/sys/fs/cgroup/shelter.slice/ci`, names an existing cgroup
+that the server's user may write to. The kernel only lets that user move a
+process when it may also write to `cgroup.procs` of the closest cgroup that
+contains both places, so the server has to run inside the same delegated tree.
+
+### Caches and disk use
+
+CI keeps its files in `playpen/` in the data directory, on the local disk also
+with S3 storage:
+
+| Directory | Holds | Limit |
+| --- | --- | --- |
+| `build-cache/<project ID>/` | What a project's trunk jobs built, with what it needs at run time | `--ci-build-cache-mib` (20480), for all projects together |
+| `public-cache/` | Public dependencies that jobs of any project downloaded | `--ci-public-cache-mib` (20480) |
+| `dependency-bundles/` | Sources of flake inputs | 8 GiB |
+
+The server removes the least recently used entries, only between jobs, so a
+job can exceed a limit until it ends. Allow another 16 GiB for the disk of each
+running virtual machine and 2 GiB of temporary files while a trunk job
+publishes its packages. All of these are caches: with the server stopped, you
+may delete them, and later jobs take longer once.
+
+The project's [Nix binary cache](../agent-docs/nix-cache.md) is separate. It
+holds the packages that passing trunk jobs publish for users, it is stored with
+the pack files, and nothing removes its entries while the project exists.
+
+### After a bad trunk commit
+
+Proposal jobs read their project's build cache but never write to it. A trunk
+job saves what it built, also when its checks fail, and later jobs of the
+project use it without building it again. So a malicious or broken trunk commit
+can leave a bad build that affects the project's later jobs, though never
+another project's.
+
+1. Clear the cache. The server may keep running; the command first waits for a
+   running job of the project.
+
+   ```sh
+   shelter-server clear-build-cache alice/project --data /path/to/data
+   ```
+
+2. Then push the fix or the revert, so that its job starts from the empty
+   cache. If a trunk job ran between the bad commit's removal and step 1, its
+   result may be affected too: push another commit to check again.
+
+A bad commit whose trunk job passed has also published its packages, signed, to
+the project's Nix binary cache. Clearing the build cache doesn't take those
+back, and a later job doesn't replace them: a store path keeps its first entry
+until the project is deleted. Tell the users of that cache which packages not
+to use, and make sure that the fix gives them new store paths, for example with
+a new version.
 
 ## Crawlers, CI and heavy read traffic
 

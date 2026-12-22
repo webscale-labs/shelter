@@ -15,6 +15,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::server::api;
 use crate::server::auth::{self, AuthConfig, AuthRuntime, GitHubEndpoints, ShelterUsers};
+use crate::server::ci_options::{self, CgroupChoice, CiOptions};
 use crate::server::db;
 use crate::server::project::Limits;
 use crate::server::project::Registry;
@@ -87,6 +88,9 @@ enum Command {
     Token(server::tokens::TokenArgs),
     /// Lists, replaces, and revokes the key this server signs commits with.
     SigningKey(server::server_signing::SigningKeyArgs),
+    /// Clears what a project's trunk CI jobs built and saved for its later jobs, for example after
+    /// a bad trunk commit. The server may keep running.
+    ClearBuildCache(ci_options::ClearBuildCacheArgs),
 }
 
 /// Keeps pack files and clone snapshots in an S3 bucket instead of the data
@@ -195,6 +199,9 @@ struct ServeArgs {
     ci_image: Option<PathBuf>,
 
     #[command(flatten)]
+    ci: CiOptions,
+
+    #[command(flatten)]
     auth: AuthArgs,
 }
 
@@ -269,8 +276,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let cli = Cli::parse();
-    if let Some(Command::SigningKey(_)) = &cli.command {
-        // Opening the storage would create an empty one, and replacing the key of that says
+    if let Some(Command::SigningKey(_) | Command::ClearBuildCache(_)) = &cli.command {
+        // Opening the storage would create an empty one, and the keys and caches of that say
         // nothing about the server's.
         anyhow::ensure!(
             cli.data.join("shelter.db").is_file(),
@@ -287,6 +294,9 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::Token(args)) => server::tokens::run(storage, args).await,
         Some(Command::SigningKey(args)) => {
             server::server_signing::run(storage, &cli.data, args).await
+        }
+        Some(Command::ClearBuildCache(args)) => {
+            ci_options::run_clear_build_cache(storage, &cli.data, args).await
         }
     }
 }
@@ -309,8 +319,16 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         .ci_vmm
         .as_deref()
         .zip(args.ci_image.as_deref())
-        .map(|(vmm, image)| server::ci::Runner::open(vmm, image, &data_dir.join("playpen")))
+        .map(|(vmm, image)| {
+            server::ci::Runner::open(vmm, image, &ci_options::state_dir(data_dir), &args.ci)
+        })
         .transpose()?;
+    if ci.is_some() && args.ci.ci_cgroup == CgroupChoice::Off {
+        tracing::warn!(
+            "CI virtual machines run without cgroup limits, so when memory runs out the kernel may \
+             kill the server instead of a virtual machine; set --ci-cgroup (docs/operations.md)"
+        );
+    }
     server::ci::mark_interrupted(&db).await?;
     treat_auth::Auth::<ShelterUsers>::migrate(storage.pool()).await?;
 

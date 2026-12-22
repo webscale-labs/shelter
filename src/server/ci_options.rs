@@ -1,0 +1,204 @@
+//! The settings of sandbox CI, and `shelter-server clear-build-cache`.
+//!
+//! They parse the same on every platform, so a configuration is checked where CI can't run too.
+
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Arc;
+
+use anyhow::Context as _;
+
+use super::ci::guest;
+use crate::server::storage::{ProjectId, ProjectPath, Storage};
+use crate::server::typeid;
+
+/// The limits of the CI virtual machines and of their dependency caches.
+#[derive(clap::Args, Clone, Debug)]
+pub struct CiOptions {
+    /// Virtual CPUs of each CI virtual machine.
+    #[arg(
+        long,
+        env = "SHELTER_CI_CPUS",
+        default_value_t = 2,
+        value_parser = clap::value_parser!(u8).range(1..=16)
+    )]
+    pub ci_cpus: u8,
+
+    /// Memory of each CI virtual machine, in MiB.
+    #[arg(
+        long,
+        env = "SHELTER_CI_MEMORY_MIB",
+        default_value_t = 4096,
+        value_parser = clap::value_parser!(u32).range(512..)
+    )]
+    pub ci_memory_mib: u32,
+
+    /// Stop the builds and checks of a CI job after this many seconds.
+    #[arg(
+        long,
+        env = "SHELTER_CI_CHECK_TIMEOUT_SECS",
+        default_value_t = 300,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub ci_check_timeout_secs: u64,
+
+    /// Limits each CI virtual machine with a cgroup of its own: `off`, `self` (in the server's
+    /// cgroup, which must be delegated to it), or the absolute path of a delegated cgroup.
+    #[arg(
+        long,
+        env = "SHELTER_CI_CGROUP",
+        default_value = "off",
+        value_name = "off|self|PATH"
+    )]
+    pub ci_cgroup: CgroupChoice,
+
+    /// Disk space for what trunk jobs built, shared by all projects, in MiB. The least recently
+    /// used builds go first.
+    #[arg(long, env = "SHELTER_CI_BUILD_CACHE_MIB", default_value_t = 20480)]
+    pub ci_build_cache_mib: u64,
+
+    /// Disk space for the public dependencies that CI downloaded, in MiB.
+    #[arg(long, env = "SHELTER_CI_PUBLIC_CACHE_MIB", default_value_t = 20480)]
+    pub ci_public_cache_mib: u64,
+}
+
+/// Where the cgroups of the CI virtual machines go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CgroupChoice {
+    Off,
+    /// In the cgroup of the server, whose own processes move into a child of it.
+    SelfGroup,
+    /// In this directory of the cgroup file system.
+    Path(PathBuf),
+}
+
+impl FromStr for CgroupChoice {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "off" => Ok(Self::Off),
+            "self" => Ok(Self::SelfGroup),
+            path if path.starts_with('/') => Ok(Self::Path(path.into())),
+            _ => Err("expected `off`, `self`, or the absolute path of a cgroup"),
+        }
+    }
+}
+
+/// The directory of the CI runner's caches and virtual machines in the data directory `data`.
+pub fn state_dir(data: &Path) -> PathBuf {
+    data.join("playpen")
+}
+
+/// The name of `project` in the build cache: its ID in the `projects` table, which stays the same
+/// when the project moves to another path.
+pub fn cache_project(project: ProjectId) -> String {
+    typeid::ProjectId::from_uuid(project.uuid()).into_string()
+}
+
+/// Clears a project's build cache.
+#[derive(clap::Args, Debug)]
+pub struct ClearBuildCacheArgs {
+    /// Project path, e.g. `alice/project`.
+    pub project: String,
+}
+
+/// Runs the `clear-build-cache` subcommand on the data directory `data`.
+pub async fn run_clear_build_cache(
+    storage: Arc<Storage>,
+    data: &Path,
+    args: ClearBuildCacheArgs,
+) -> anyhow::Result<()> {
+    let path = ProjectPath::parse(&args.project)
+        .with_context(|| format!("invalid project path {:?}", args.project))?;
+    if clear_build_cache(&storage, data, &path).await? {
+        println!("{path}: cleared the build cache; the next CI job builds its dependencies again");
+    } else {
+        println!("{path}: the build cache is empty, so there is nothing to clear");
+    }
+    Ok(())
+}
+
+/// Clears the build cache of the project at `path`, once its running CI job is over. Gives
+/// `false` when it had none.
+pub(crate) async fn clear_build_cache(
+    storage: &Storage,
+    data: &Path,
+    path: &ProjectPath,
+) -> anyhow::Result<bool> {
+    let config = storage
+        .project(path)
+        .await?
+        .with_context(|| format!("there is no project {path}"))?;
+    let project = ProjectId::from_bytes(&config.project_id)
+        .with_context(|| format!("project {path} has a malformed ID"))?;
+    let (state_dir, project) = (state_dir(data), cache_project(project));
+    let cache = state_dir.join("build-cache").join(&project);
+    // Elsewhere the call below says that CI can't run.
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) && !cache.try_exists()? {
+        return Ok(false);
+    }
+    tokio::task::spawn_blocking(move || guest::clear_build_cache(&state_dir, &project)).await??;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::*;
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        ci: CiOptions,
+    }
+
+    fn parse(args: &[&str]) -> Result<CiOptions, clap::Error> {
+        Cli::try_parse_from(std::iter::once(&"server").chain(args)).map(|cli| cli.ci)
+    }
+
+    #[test]
+    fn accepts_the_limits_and_every_form_of_cgroup() {
+        let ci = parse(&[
+            "--ci-cpus=16",
+            "--ci-memory-mib=512",
+            "--ci-check-timeout-secs=1",
+            "--ci-cgroup=self",
+        ])
+        .unwrap();
+        assert_eq!(
+            (ci.ci_cpus, ci.ci_memory_mib, ci.ci_check_timeout_secs),
+            (16, 512, 1)
+        );
+        assert_eq!(ci.ci_cgroup, CgroupChoice::SelfGroup);
+        let cgroup = |value| parse(&["--ci-cgroup", value]).unwrap().ci_cgroup;
+        assert_eq!(cgroup("off"), CgroupChoice::Off);
+        assert_eq!(
+            cgroup("/sys/fs/cgroup/ci"),
+            CgroupChoice::Path("/sys/fs/cgroup/ci".into())
+        );
+    }
+
+    #[test]
+    fn refuses_values_that_no_virtual_machine_can_run_with() {
+        for arg in [
+            "--ci-cpus=0",
+            "--ci-cpus=17",
+            "--ci-memory-mib=511",
+            "--ci-check-timeout-secs=0",
+            "--ci-cgroup=",
+            "--ci-cgroup=on",
+            "--ci-cgroup=sys/fs/cgroup/ci",
+        ] {
+            let error = parse(&[arg])
+                .err()
+                .unwrap_or_else(|| panic!("{arg} parsed"));
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{arg}"
+            );
+        }
+    }
+}

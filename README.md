@@ -211,6 +211,10 @@ For private caches, authenticate with a Shelter API token through Nix's `netrc-f
 | `--admin-github-logins` | `SHELTER_ADMIN_GITHUB_LOGINS` | `""` | Comma-separated GitHub logins granted initial admin access |
 | `--s3-bucket`, `--s3-endpoint`, `--s3-region` | `SHELTER_S3_BUCKET`, `SHELTER_S3_ENDPOINT`, `SHELTER_S3_REGION` | *(unset)*, *(unset)*, `us-east-1` | Store pack files and clone snapshots in S3 (uses `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) |
 | `--ci-vmm`, `--ci-image` | `SHELTER_CI_VMM`, `SHELTER_CI_IMAGE` | *(unset)* | Paths to the Playpen VMM binary and CI guest image |
+| `--ci-cpus`, `--ci-memory-mib` | `SHELTER_CI_CPUS`, `SHELTER_CI_MEMORY_MIB` | `2`, `4096` | Virtual CPUs (1 to 16) and memory in MiB (at least 512) of each CI virtual machine |
+| `--ci-check-timeout-secs` | `SHELTER_CI_CHECK_TIMEOUT_SECS` | `300` | Time limit for the builds and checks of a CI job |
+| `--ci-cgroup` | `SHELTER_CI_CGROUP` | `off` | `off`, `self` or the path of a delegated cgroup that limits CI virtual machines ([setup](docs/operations.md#cgroups)) |
+| `--ci-build-cache-mib`, `--ci-public-cache-mib` | `SHELTER_CI_BUILD_CACHE_MIB`, `SHELTER_CI_PUBLIC_CACHE_MIB` | `20480`, `20480` | Disk budgets for what trunk jobs built and for downloaded dependencies, in MiB |
 | `--max-pack-mib`, `--max-inline-pack-mib` | `SHELTER_MAX_PACK_MIB`, `SHELTER_MAX_INLINE_PACK_MIB` | `1024`, `8` | Pack size limits in MiB |
 | `--clone-cache-mib`, `--cache-mib` | `SHELTER_CLONE_CACHE_MIB`, `SHELTER_CACHE_MIB` | `256`, `512` | Full-clone cache and shared object cache budgets in MiB |
 | `--project-idle-secs`, `--compact-min-packs` | `SHELTER_PROJECT_IDLE_SECS`, `SHELTER_COMPACT_MIN_PACKS` | `600`, `32` | Idle unload timeout and automatic pack compaction threshold |
@@ -222,6 +226,7 @@ For private caches, authenticate with a Shelter API token through Nix's `netrc-f
 ```sh
 shelter-server prune <owner/name>                       # remove unreachable objects
 shelter-server unpin --project <owner/name> <commit>... # release pinned commits before prune
+shelter-server clear-build-cache <owner/name>           # drop what trunk CI jobs saved for later jobs
 shelter-server token create --user <github-login>       # mint an API token
 shelter-server token list --user <github-login>
 shelter-server token revoke --user <github-login> <key>
@@ -232,6 +237,6 @@ shelter-server token revoke --user <github-login> <key>
 - [docs/architecture.md](docs/architecture.md): system architecture and key design decisions
 - [docs/cli.md](docs/cli.md): complete `shl` CLI guide
 - [docs/storage.md](docs/storage.md): pack storage, operation log, caches, compaction, and pruning
-- [docs/operations.md](docs/operations.md): running Shelter in production, access control, tokens, and upgrades
+- [docs/operations.md](docs/operations.md): running Shelter in production, access control, tokens, sandbox CI, and upgrades
 - [docs/protocol/specification.md](docs/protocol/specification.md): normative Shelter protocol specification ([conformance vectors](conformance/README.md))
 - [agent-docs/README.md](agent-docs/README.md): internal contributor and agent docs (database schema, auth, proposals, releases, Nix cache)

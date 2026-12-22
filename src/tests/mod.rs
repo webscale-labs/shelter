@@ -6,6 +6,7 @@
 
 mod api;
 mod auth;
+mod ci_options;
 mod collaborators;
 mod conformance;
 mod crud;
