@@ -28,6 +28,7 @@ use crate::server::project::Project;
 use crate::server::projects::read_project_header;
 use crate::server::proposals::rows;
 use crate::server::query::statement;
+use crate::server::repo::archive::commit_mtime;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::storage::ProjectPath;
 use crate::server::subprojects::is_wiki;
@@ -870,12 +871,26 @@ async fn export(
                         _ => bail!("The selected commit has an unsupported tree entry"),
                     }
                 }
+                set_mtimes(&source, commit_mtime(&commit))?;
                 anyhow::Ok(())
             })
         })
         .await
         .context("The commit export did not complete")??;
     Ok(snapshot.project().clone())
+}
+
+/// Gives `path` and everything below it the time `mtime`. A flake can read the newest one of its
+/// source (`self.lastModified`), so without this its outputs would depend on when they were
+/// evaluated and not only on the commit.
+fn set_mtimes(path: &Path, mtime: u64) -> std::io::Result<()> {
+    if path.symlink_metadata()?.is_dir() {
+        for entry in std::fs::read_dir(path)? {
+            set_mtimes(&entry?.path(), mtime)?;
+        }
+    }
+    let time = filetime::FileTime::from_unix_time(mtime.cast_signed(), 0);
+    filetime::set_symlink_file_times(path, time, time)
 }
 
 #[cfg(test)]
@@ -941,6 +956,36 @@ mod tests {
         create_project(&f.app, f.path).await;
         let error = export().await.err().unwrap().to_string();
         assert_eq!(error, "Another project took the path alice/props");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_exported_checkout_has_the_time_of_its_commit() {
+        use crate::tests::fixture::ProjectFixture;
+        use crate::tests::objects::Objects;
+        use crate::tests::update;
+        use shelter_proto::ids::ObjectKind;
+        use std::os::unix::fs::MetadataExt as _;
+
+        const TIME: i64 = 1_234_567_890;
+        let f = ProjectFixture::new("alice/props").await;
+        let mut objects = Objects::new();
+        let file = objects.raw(ObjectKind::File, b"text");
+        let link = objects.raw(ObjectKind::Symlink, b"missing");
+        let inner = objects.tree_entries(&[("100755", "run", &file), ("120000", "link", &link)]);
+        let tree = objects.tree_entries(&[("40000", "dir", &inner), ("100644", "file", &file)]);
+        let commit = objects.commit_with(1, &[], &tree, TIME, "", "1");
+        f.push(objects, vec![update("main", None, Some(&commit))])
+            .await;
+        let id = rows::project_id(&*f.project().await);
+        let commit = hex::encode(commit);
+        let checkout = export_source(&f.state, &f.project_path(), id.as_str(), &commit)
+            .await
+            .unwrap();
+        for path in ["", "file", "dir", "dir/run", "dir/link"] {
+            let meta = checkout.source().join(path).symlink_metadata().unwrap();
+            assert_eq!(meta.mtime(), TIME, "{path:?}");
+        }
     }
 
     #[test]

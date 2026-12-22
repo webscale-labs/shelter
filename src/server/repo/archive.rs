@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use jj_lib::backend::CommitId;
 use jj_lib::backend::TreeValue;
+use jj_lib::commit::Commit;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 
@@ -54,6 +55,12 @@ pub struct Archive {
     pub has_flake: bool,
 }
 
+/// The committer time of `commit` in Unix seconds, which files made from the commit have as their
+/// mtime. A time before 1970 is 0.
+pub fn commit_mtime(commit: &Commit) -> u64 {
+    u64::try_from(commit.committer().timestamp.timestamp.0 / 1000).unwrap_or(0)
+}
+
 impl Snapshot {
     /// The tree of `commit` as a `.tar.gz` with every path under `prefix/` (see the module
     /// documentation). A conflicted commit is `409 release_conflicted`; one with more than
@@ -73,9 +80,8 @@ impl Snapshot {
                     ),
                 ));
             }
-            let mtime = u64::try_from(commit.committer().timestamp.timestamp.0 / 1000).unwrap_or(0);
             let backend = ShelterBackend::of(store);
-            let mut tar = Tar::new(mtime);
+            let mut tar = Tar::new(commit_mtime(&commit));
             let mut input = 0u64;
             let mut has_flake = false;
             for (path, value) in commit.tree().entries() {

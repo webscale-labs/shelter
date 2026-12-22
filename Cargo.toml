@@ -77,6 +77,8 @@ bytes.workspace = true
 bstr = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap.workspace = true
+# Gives the checkout of a CI job the time of its commit, symbolic links too.
+filetime = "0.2"
 futures.workspace = true
 getrandom = "0.4"
 hex.workspace = true
