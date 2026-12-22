@@ -1047,11 +1047,13 @@ impl Proposer<'_> {
             Err(err) => err,
         };
         if is_server_error(&err, "link_exists") {
-            let path = to.path.as_deref().unwrap_or(&self.entry.path);
+            // The server lists the project of the family that has the proposal,
+            // which can be another one than the reference names.
+            let root = root_path(to.path.as_deref().unwrap_or(&self.entry.path));
             let links = net(self.client.proposal_links(number)).await?;
-            if (links.outgoing.iter())
-                .any(|link| link.kind == kind && *link.path == *path && link.number == to.number)
-            {
+            if (links.outgoing.iter()).any(|link| {
+                link.kind == kind && root_path(&link.path) == root && link.number == to.number
+            }) {
                 return Ok(false);
             }
         }
@@ -1218,9 +1220,15 @@ fn link_verb(kind: ProposalLinkKind) -> &'static str {
     }
 }
 
+/// The path of the project that shares its proposal numbers with the project
+/// at `path`: the parent of a subproject, else `path` itself.
+fn root_path(path: &str) -> &str {
+    split_subproject_path(path).map_or(path, |(parent, _)| parent)
+}
+
 /// The page of proposal `#number`. That of a subproject is under its parent.
 fn web_url(entry: &RemoteEntry, number: u64) -> String {
-    let path = split_subproject_path(&entry.path).map_or(&*entry.path, |(parent, _)| parent);
+    let path = root_path(&entry.path);
     format!("{}/{path}/proposals/{number}", entry.server)
 }
 

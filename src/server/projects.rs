@@ -5,6 +5,13 @@
 //! and server startup while preserving DB-only fields (`owner_id`, custom `name`, and
 //! `trunk_merge_*`).
 //!
+//! Every creation, edit, move, and deletion of a project goes through [`create`],
+//! [`subprojects::create`], [`update`], [`delete`], or [`delete_due`]. Storage commits first and
+//! the rows follow, under the lock of the registry. Each runs in a task of its own
+//! ([`uninterrupted`]), so a request that is dropped in between can't leave the rows behind. A
+//! project whose row can't be written is deleted again; a row that can't be changed or deleted
+//! afterwards waits for [`reconcile`] at the next start.
+//!
 //! The row of a subproject names its parent in `parent_id`, which always follows from its path.
 //! Lists of projects leave these rows out. A subproject has the roles and merge rules of its
 //! parent ([`governing`]); the owner, collaborators, and `trunk_merge_*` of its own row mean
@@ -33,6 +40,7 @@ use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
 use crate::server::project::Project;
 use crate::server::proposals::links;
+use crate::server::proposals::merge::uninterrupted;
 use crate::server::storage::Listing;
 use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::storage::ProjectPath;
@@ -357,8 +365,7 @@ pub fn from_info(info: &pb::ProjectInfo, updated_at_millis: i64) -> Option<proje
 }
 
 /// Creates an ordinary project at `key` for `owner`, readable by members, with its record in
-/// storage and its row. It runs in its own task, so a caller that goes away can't leave the
-/// record without the row, and it deletes the record again if the row can't be written.
+/// storage and its row, or neither.
 pub async fn create(
     state: &AppState,
     key: &ProjectPath,
@@ -366,38 +373,72 @@ pub async fn create(
     owner: &UserId,
 ) -> ApiResult<Arc<Project>> {
     let (state, key, owner) = (state.clone(), key.clone(), owner.clone());
-    let task = tokio::spawn(async move {
-        let project = state.registry.create(&key, request).await?;
-        let written = match from_info(&project.info(), project.config.created_at_millis) {
-            Some(mut row) => {
-                row.owner_id = Some(owner);
-                row.visibility = ProjectVisibility::Members;
-                insert(&state, row).await.map_err(ApiError::from)
-            }
-            None => Err(ApiError::internal(format!(
-                "project {key} has a bad record"
-            ))),
+    uninterrupted(async move {
+        let mirror = async |project: &Project| {
+            let mut row = new_row(project)?;
+            row.owner_id = Some(owner);
+            row.visibility = ProjectVisibility::Members;
+            Ok(insert(&state, row).await?)
         };
-        if let Err(err) = written {
-            let undone = state
-                .registry
-                .delete(
-                    &key,
-                    Ok(Some(project.id)),
-                    async |ids: &[StorageProjectId]| {
-                        remove(&state, ids).await;
-                    },
-                )
-                .await;
-            if let Err(undo) = undone {
-                tracing::error!(project = %key, "a project without a row stays: {}", undo.message);
-            }
-            return Err(err);
-        }
-        Ok(project)
-    });
-    task.await
-        .map_err(|err| ApiError::internal(format!("creating a project failed: {err}")))?
+        let undo = async |stored: &[(StorageProjectId, ProjectPath)]| remove(&state, stored).await;
+        state.registry.create(&key, request, mirror, undo).await
+    })
+    .await
+}
+
+/// The row of the new project `project`, as [`from_info`] gives it.
+pub fn new_row(project: &Project) -> ApiResult<project::Model> {
+    from_info(&project.info(), project.config.created_at_millis)
+        .ok_or_else(|| ApiError::internal(format!("project {} has a bad record", project.key)))
+}
+
+/// Edits or moves the project at `key`, with its subprojects and all their rows
+/// ([`Registry::update`](crate::server::project::Registry::update)).
+pub async fn update(
+    state: &AppState,
+    key: &ProjectPath,
+    guard: ApiResult<Option<StorageProjectId>>,
+    request: pb::UpdateProjectRequest,
+) -> ApiResult<pb::ProjectInfo> {
+    let (state, key) = (state.clone(), key.clone());
+    uninterrupted(async move {
+        let mirror = async |updated: &[(pb::ProjectInfo, i64)]| edit(&state, updated).await;
+        state.registry.update(&key, guard, request, mirror).await
+    })
+    .await
+}
+
+/// Deletes the project at `key`, with its subprojects and all their rows
+/// ([`Registry::delete`](crate::server::project::Registry::delete)).
+pub async fn delete(
+    state: &AppState,
+    key: &ProjectPath,
+    guard: ApiResult<Option<StorageProjectId>>,
+) -> ApiResult<()> {
+    let (state, key) = (state.clone(), key.clone());
+    uninterrupted(async move {
+        let mirror =
+            async |deleted: &[(StorageProjectId, ProjectPath)]| remove(&state, deleted).await;
+        state.registry.delete(&key, guard, mirror).await
+    })
+    .await
+}
+
+/// Deletes the project `id` as [`delete`] does, if its scheduled deletion is due at `now`, and
+/// returns what it deleted
+/// ([`Registry::delete_due`](crate::server::project::Registry::delete_due)).
+pub async fn delete_due(
+    state: &AppState,
+    id: StorageProjectId,
+    now: i64,
+) -> ApiResult<Vec<(StorageProjectId, ProjectPath)>> {
+    let state = state.clone();
+    uninterrupted(async move {
+        let mirror =
+            async |deleted: &[(StorageProjectId, ProjectPath)]| remove(&state, deleted).await;
+        state.registry.delete_due(id, now, mirror).await
+    })
+    .await
 }
 
 /// Writes the row of a new project. The row of a subproject needs the row of its parent, also
@@ -407,6 +448,8 @@ pub async fn create(
 /// already ([`reconcile`]); it then gets the owner and the visibility of `row`. A row of another
 /// project at this path is outdated, as storage gave the path to this one, so it lets go of it.
 pub async fn insert(state: &AppState, row: project::Model) -> Result<(), DbErr> {
+    #[cfg(test)]
+    hooks::before_rows(&row.path).await;
     let txn = write_txn(state).await?;
     if let Some(parent) = &row.parent_id
         && project::Entity::find_by_id(parent.clone())
@@ -493,16 +536,23 @@ pub async fn advance(state: &AppState, row: project::Model) -> Result<(), DbErr>
 /// [`Registry::update`](crate::server::project::Registry::update) edited or moved together, all
 /// or none of them. Their records are already committed, so a failure is only logged, and delays
 /// the rows until the next start. A move also refreshes the pages of the proposals linked with
-/// those of the moved projects, which show their paths.
-pub async fn edit(state: &AppState, updated: &[(pb::ProjectInfo, i64)]) {
+/// those of the moved projects, which show their paths, and the pages of a parent whose
+/// subprojects moved with it, at both paths.
+async fn edit(state: &AppState, updated: &[(pb::ProjectInfo, i64)]) {
+    #[cfg(test)]
+    hooks::before_rows(&updated[0].0.path).await;
     let rows = updated
         .iter()
         .filter_map(|(info, updated_at)| from_info(info, *updated_at))
         .collect();
     let mut moved = Vec::new();
+    let mut subprojects = Vec::new();
     let written = update_stored(state, rows, |stored, row| {
         if stored.path != row.path {
             moved.push(stored.id.clone());
+            if stored.parent_id.is_some() {
+                subprojects.extend([stored.path.clone(), row.path.clone()]);
+            }
         }
         Some(merged(stored, row))
     });
@@ -512,6 +562,9 @@ pub async fn edit(state: &AppState, updated: &[(pb::ProjectInfo, i64)]) {
     } else if !moved.is_empty() {
         let linked = links::linked_projects(&state.db, &moved).await;
         links::touch_projects(state, linked).await;
+        for path in subprojects {
+            state.live.touch(&path).await;
+        }
     }
 }
 
@@ -535,19 +588,24 @@ fn merged(stored: project::Model, row: project::Model) -> project::ActiveModel {
     active
 }
 
-/// Deletes the rows of the projects `ids`, which storage deleted together: a project and its
+/// Deletes the rows of the projects `deleted`, which storage deleted together: a project and its
 /// subprojects. A subproject row that missed its own deletion goes with its parent too, also in a
 /// table without the foreign key that cascades. The records are already gone, so a failure is
-/// only logged, and delays the deletion until the next start. The pages of the proposals that were
-/// linked with theirs refresh.
-pub async fn remove(state: &AppState, ids: &[StorageProjectId]) {
-    let ids: Vec<ProjectId> = ids
+/// only logged, and delays the deletion until the next start; until then the pages of the parent
+/// leave the row out ([`subprojects::family`]). Those pages refresh, and so do the ones of the
+/// proposals that were linked with theirs.
+pub async fn remove(state: &AppState, deleted: &[(StorageProjectId, ProjectPath)]) {
+    #[cfg(test)]
+    if let Some((_, path)) = deleted.first() {
+        hooks::before_rows(path.as_str()).await;
+    }
+    let ids: Vec<ProjectId> = deleted
         .iter()
-        .map(|id| ProjectId::from_uuid(id.uuid()))
+        .map(|(id, _)| ProjectId::from_uuid(id.uuid()))
         .collect();
     // The links go with the rows.
     let linked = links::linked_projects(&state.db, &ids).await;
-    let deleted = project::Entity::delete_many()
+    let removed = project::Entity::delete_many()
         .filter(
             Condition::any()
                 .add(project::Column::Id.is_in(ids.clone()))
@@ -555,11 +613,31 @@ pub async fn remove(state: &AppState, ids: &[StorageProjectId]) {
         )
         .exec(&state.db)
         .await;
-    if let Err(err) = deleted {
-        tracing::warn!(projects = ?ids, "the projects table missed a delete: {err}");
-        return;
+    match removed {
+        Ok(_) => links::touch_projects(state, linked).await,
+        Err(err) => tracing::warn!(projects = ?ids, "the projects table missed a delete: {err}"),
     }
-    links::touch_projects(state, linked).await;
+    for (_, path) in deleted {
+        if path.parent().is_some() {
+            state.live.touch(path.as_str()).await;
+        }
+    }
+}
+
+/// Test hooks of the changes of projects.
+#[cfg(test)]
+pub mod hooks {
+    use std::sync::LazyLock;
+
+    use crate::server::proposals::merge::hooks::{Hooks, run};
+
+    /// Runs between the storage write of a creation, an edit, a move, or a deletion, and its rows.
+    /// The key is the path of the project, after a move the new one.
+    pub static BEFORE_ROWS: Hooks<()> = LazyLock::new(Default::default);
+
+    pub(super) async fn before_rows(path: &str) {
+        run(&BEFORE_ROWS, path).await;
+    }
 }
 
 /// Reconciles the SeaORM `projects` table with every project stored in `state.registry`: it

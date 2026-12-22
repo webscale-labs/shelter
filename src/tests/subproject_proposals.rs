@@ -24,7 +24,7 @@ use super::{
 };
 use crate::AppState;
 use crate::server::auth::SignedIn;
-use crate::server::entities::{issue, work_item};
+use crate::server::entities::{issue, project, work_item};
 use crate::server::enums::{IssueState, ProjectVisibility, ProposalState, WorkItemKind};
 use crate::server::issues::{
     CreateIssueForm, EditIssueForm, IssueChange, IssueDetailForm, create_issue, edit_issue,
@@ -34,12 +34,13 @@ use crate::server::live::{Live, project_live_stamp};
 use crate::server::personal_proposals::{ProposalWorklistTab, personal_proposals};
 use crate::server::profiles::{ProfileSection, user_profile};
 use crate::server::project::Limits;
-use crate::server::projects::{find_by_path, project_header};
+use crate::server::projects::{self, find_by_path, project_header};
 use crate::server::proposals::dto::{ProposalPage, ProposalRepo};
 use crate::server::proposals::service::{self, ProposalFilter, ProposalSort};
 use crate::server::proposals::{rows, rpc};
 use crate::server::query::statement;
-use crate::server::storage::ProjectPath;
+use crate::server::settings_deletion::delete_due;
+use crate::server::storage::{ProjectPath, now_millis};
 use crate::server::work_item_search::project_palette_matches;
 
 const PARENT: &str = "nea/shelter";
@@ -767,6 +768,124 @@ async fn a_change_in_the_wiki_refreshes_the_pages_of_its_parent() {
             assert_eq!(stamp(path).await.err(), expected, "{path}");
         }
     }
+}
+
+#[tokio::test]
+async fn the_pages_of_the_parent_refresh_when_its_wiki_comes_moves_and_goes() {
+    let store = TestStore::new().await;
+    let state = store.state(Limits::default()).await;
+    let app = super::router(state.clone());
+    create_project(&app, PARENT).await;
+    let stamp = |path: &str| state.live.stamp(path);
+    let delete = async || {
+        let uri = super::project_uri(WIKI);
+        let (status, _) = super::call(&app, "DELETE", &uri, Bytes::new()).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    };
+    let mut last = stamp(PARENT);
+    let mut changed = |what: &str| {
+        let now = stamp(PARENT);
+        assert_ne!(std::mem::replace(&mut last, now), now, "{what}");
+    };
+    create_wiki(&state, PARENT).await;
+    changed("created");
+    delete().await;
+    changed("deleted");
+    let wiki = create_wiki(&state, PARENT).await;
+    changed("created again");
+
+    let request = pb::UpdateProjectRequest {
+        path: Some("nea/moved".into()),
+        ..Default::default()
+    };
+    let parent = ProjectPath::parse(PARENT).unwrap();
+    let before = stamp("nea/moved");
+    projects::update(&state, &parent, Ok(None), request).await.unwrap();
+    changed("moved away");
+    assert_ne!(stamp("nea/moved"), before);
+
+    // Its own schedule.
+    let before = stamp("nea/moved");
+    let now = now_millis();
+    store.storage.schedule_deletion(wiki.id, now - 1).await.unwrap();
+    assert_eq!(delete_due(&state, now).await.unwrap().len(), 1);
+    assert_ne!(stamp("nea/moved"), before);
+}
+
+/// Storage deleted the wiki, but its row could not be.
+#[tokio::test]
+async fn a_leftover_row_of_the_wiki_breaks_nothing_of_the_parent() {
+    let f = Family::new().await;
+    let code = f.open(PARENT, &f.bob, 1, "Teach the parser").await;
+    let docs = f.open(WIKI, &f.bob, 1, "Teach the reader").await;
+    let issue = f.parent_issue().await;
+    let old = find_by_path(&f.state.db, WIKI).await.unwrap().unwrap();
+
+    let keep = "CREATE TRIGGER keep_rows BEFORE DELETE ON projects BEGIN SELECT RAISE(ABORT, 'no'); END";
+    f.state.db.execute_unprepared(keep).await.unwrap();
+    let path = ProjectPath::parse(WIKI).unwrap();
+    projects::delete(&f.state, &path, Ok(None)).await.unwrap();
+    let left = async || {
+        let rows = project::Entity::find().all(&f.state.db).await.unwrap();
+        rows.into_iter().any(|row| row.id == old.id)
+    };
+    assert!(left().await);
+
+    // Everything of the parent that covers its wiki, with `expected` as the wiki's proposals.
+    let check = async |expected: &[i64], repos: &[ProposalRepo]| {
+        let all: Vec<i64> = expected.iter().copied().chain([code]).collect();
+        let search = |text: &str| ProposalFilter {
+            search: Some(text.into()),
+            ..ProposalFilter::default()
+        };
+        for filter in [ProposalFilter::default(), search("teach")] {
+            let mut found = numbers(&f.list(PARENT, filter).await);
+            found.sort_unstable_by(|a, b| b.cmp(a));
+            assert_eq!(found, all);
+        }
+        let wiki = ProposalFilter {
+            repo: Some(ProposalRepo::Wiki),
+            ..ProposalFilter::default()
+        };
+        assert_eq!(numbers(&f.list(PARENT, wiki).await), expected);
+        let index = rpc::proposal_index(&f.state, f.viewer().await, PARENT.into(), None);
+        let index = index.await.unwrap();
+        assert_eq!(index.counts.open, all.len() as i64);
+        assert_eq!(index.repos, repos);
+        let header = project_header(&f.state, f.viewer().await, PARENT.into()).await.unwrap();
+        assert_eq!(header.unwrap().open_proposals, all.len() as i64);
+        let viewer = f.viewer().await;
+        let palette = project_palette_matches(&f.state, viewer, PARENT.into(), "teach".into());
+        assert_eq!(palette.await.unwrap().len(), all.len());
+        let detail = issue_detail(&f.state, f.viewer().await, PARENT.into(), issue as i32);
+        assert_eq!(detail.await.unwrap().unwrap().proposals.len(), all.len());
+    };
+    check(&[], &[]).await;
+    assert_eq!(f.locate(PARENT, docs as i32).await, Err("proposal_not_found"));
+    // A release has no wiki to show.
+    let release = json!({ "tag": "v1", "title": "One", "publish": true });
+    let (status, release) = f.at(PARENT, &f.leah, "POST", "releases", Some(release)).await;
+    assert_eq!((status, &release["wiki"]), (StatusCode::CREATED, &Value::Null), "{release}");
+
+    // A new wiki takes the path, with the old row still there.
+    create_wiki(&f.state, PARENT).await;
+    assert!(left().await);
+    check(&[], &[ProposalRepo::Code, ProposalRepo::Wiki]).await;
+    let mut objects = Objects::new();
+    let trunk = objects.commit_files(1, &[], WIKI, &[("a.txt", "a\n")]);
+    let page = objects.commit_files(11, &[&trunk], "p", &[("a.txt", "b\n")]);
+    let updates = [("main", &trunk), ("p1", &page)];
+    let updates = updates.map(|(name, commit)| update(name, None, Some(commit)));
+    push_pack(&f.app, WIKI, objects.finish(), updates.to_vec()).await;
+    let docs = f.open(WIKI, &f.bob, 1, "Teach the writer").await;
+    assert_eq!(docs, issue + 1);
+    check(&[docs], &[ProposalRepo::Code, ProposalRepo::Wiki]).await;
+
+    // The next start deletes the old one.
+    f.state.db.execute_unprepared("DROP TRIGGER keep_rows").await.unwrap();
+    f.store.state(Limits::default()).await;
+    assert!(!left().await);
+    check(&[docs], &[ProposalRepo::Code, ProposalRepo::Wiki]).await;
 }
 
 #[tokio::test]

@@ -13,8 +13,8 @@ use bytes::Bytes;
 use chrono::{TimeDelta, Utc};
 use prost::Message as _;
 use sea_orm::{
-    ActiveModelTrait as _, ActiveValue::Set, ActiveValue::Unchanged, EntityTrait as _,
-    QueryOrder as _,
+    ActiveModelTrait as _, ActiveValue::Set, ActiveValue::Unchanged, ConnectionTrait as _,
+    EntityTrait as _, QueryOrder as _,
 };
 use shelter_proto::http::split_subproject_path;
 use shelter_proto::pb;
@@ -26,6 +26,7 @@ use treat::form::{ActionError, ValidatedForm};
 
 use super::auth::signed_in_leah;
 use super::objects::{git_commit, git_format};
+use super::proposals_merge::{eventually, wait_at};
 use super::{
     TestStore, call, call_err, create_project, project_row, project_uri, push_pack, rest, send,
     set_owner, update, user_with_token, view,
@@ -37,7 +38,7 @@ use crate::server::enums::ProjectRole;
 use crate::server::error::ApiResult;
 use crate::server::profiles::{ProfileSection, user_profile};
 use crate::server::project::{Limits, Project, STORAGE_VERSION};
-use crate::server::projects::all_projects;
+use crate::server::projects::{self, all_projects, hooks::BEFORE_ROWS};
 use crate::server::proposals::rows::project_id;
 use crate::server::settings::{self, ProjectDeletionForm};
 use crate::server::settings_deletion::{DELETION_DELAY, delete_due};
@@ -441,6 +442,14 @@ async fn create_makes_a_subproject_that_belongs_to_its_parent() {
     let created = families(&state).await;
     assert_eq!(paths(&created), [PARENT, WIKI]);
     assert_eq!(created[1].owner_id, None);
+    // Only the parent's own info names it.
+    assert_eq!(info(&app, PARENT).await.subprojects, [WIKI]);
+    create_project(&app, "nea/shelter-tools").await;
+    for project in ["nea/shelter-tools", WIKI] {
+        assert!(info(&app, project).await.subprojects.is_empty(), "{project}");
+    }
+    let tools = project_uri("nea/shelter-tools");
+    call(&app, "DELETE", &tools, Vec::new()).await;
 
     for (parent, slug, code) in [
         (&parent, "wiki", "project_exists"),
@@ -469,6 +478,71 @@ async fn create_needs_the_parent_that_the_caller_loaded() {
     let refused = subprojects::create(&state, &parent, "wiki").await.err().unwrap();
     assert_eq!(refused.code, "project_id_mismatch");
     assert_eq!(paths(&families(&state).await), ["nea/moved", PARENT]);
+}
+
+/// A client that goes away after storage committed, and before the rows. `wait_at` stops the
+/// change there; the same holds for an ordinary project.
+#[tokio::test]
+async fn a_dropped_request_still_writes_the_rows() {
+    // The paths are this test's own, as the hook is per path.
+    const PARENT: &str = "nea/dropped";
+    const WIKI: &str = "nea/dropped+wiki";
+    const MOVED: &str = "nea/dropped-away";
+    let (store, state, app) = server().await;
+    let nea = user_with_token(&state, "nea", false).await;
+    let request = pb::CreateProjectRequest {
+        object_format: Some(git_format()),
+        ..Default::default()
+    };
+    let written = async |expected: &[&str]| {
+        eventually(async || paths(&rows(&state).await) == expected).await;
+        assert_eq!(paths(&families(&state).await), expected);
+    };
+
+    let project = path(PARENT);
+    let creation = projects::create(&state, &project, request, &nea.id);
+    wait_at(&BEFORE_ROWS, PARENT, || ()).cut(creation).await;
+    written(&[PARENT]).await;
+    let parent = load(&state, PARENT).await;
+    let creation = subprojects::create(&state, &parent, "wiki");
+    wait_at(&BEFORE_ROWS, WIKI, || ()).cut(creation).await;
+    written(&[PARENT, WIKI]).await;
+
+    let moving = move_to(&app, PARENT, MOVED);
+    wait_at(&BEFORE_ROWS, MOVED, || ()).cut(moving).await;
+    written(&[MOVED, "nea/dropped-away+wiki"]).await;
+    move_to(&app, MOVED, PARENT).await;
+
+    let uri = project_uri(WIKI);
+    let deletion = call(&app, "DELETE", &uri, Vec::new());
+    wait_at(&BEFORE_ROWS, WIKI, || ()).cut(deletion).await;
+    written(&[PARENT]).await;
+    create_wiki(&state, PARENT).await;
+    let due = now_millis();
+    store.storage.schedule_deletion(parent.id, due - 1).await.unwrap();
+    wait_at(&BEFORE_ROWS, PARENT, || ()).cut(delete_due(&state, due)).await;
+    written(&[]).await;
+}
+
+/// Without its row, a subproject isn't created at all, and its path stays free.
+#[tokio::test]
+async fn a_wiki_whose_row_fails_is_undone_and_can_be_created_again() {
+    let (store, state, app) = server().await;
+    create_project(&app, PARENT).await;
+    let parent = load(&state, PARENT).await;
+    let before = families(&state).await;
+    let fail = "CREATE TRIGGER no_rows BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT, 'no'); END";
+    state.db.execute_unprepared(fail).await.unwrap();
+    for _ in 0..2 {
+        let failed = subprojects::create(&state, &parent, "wiki").await.err().unwrap();
+        assert_eq!(failed.code, "internal");
+        assert_eq!(families(&state).await, before);
+    }
+    state.db.execute_unprepared("DROP TRIGGER no_rows").await.unwrap();
+    create_wiki(&state, PARENT).await;
+    let created = families(&state).await;
+    assert_eq!(paths(&created), [PARENT, WIKI]);
+    assert_eq!(families(&restart(&store).await).await, created);
 }
 
 /// Another process deletes the parent after the creation has read it, and before it writes.
@@ -562,6 +636,29 @@ async fn a_move_takes_the_wiki_along() {
     assert_eq!(paths(&after), ["acme/kit", "acme/kit+wiki", "nea/shelter-tools"]);
     assert_eq!(after[1].name, "kit+wiki");
     assert_eq!(families(&restart(&store).await).await, after);
+}
+
+/// Two server processes on one store: the second one has loaded the wiki that the first one
+/// replaces.
+#[tokio::test]
+async fn a_replaced_project_is_loaded_again() {
+    let (store, state, app) = server().await;
+    let second = restart(&store).await;
+    let second_app = super::router(second.clone());
+    create_project(&app, PARENT).await;
+    let old = create_wiki(&state, PARENT).await.id;
+    assert_eq!(load(&second, WIKI).await.id, old);
+
+    let (status, _) = call(&app, "DELETE", &project_uri(WIKI), Vec::new()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let gone = second.registry.get(&path(WIKI)).await.err().unwrap();
+    assert_eq!(gone.code, "project_not_found");
+    let new = create_wiki(&state, PARENT).await.id;
+    assert_ne!(new, old);
+    assert_eq!(&info(&second_app, WIKI).await.project_id[..], new.as_bytes());
+    let (pack, commit) = git_commit("first", &[], &[("README.md", b"# Wiki\n", None)]);
+    push_pack(&second_app, WIKI, pack, vec![update("main", None, Some(&commit))]).await;
+    assert_eq!(view(&app, WIKI).await.bookmarks.len(), 1);
 }
 
 #[tokio::test]
@@ -956,7 +1053,7 @@ async fn an_existing_projects_table_gets_parents_without_a_foreign_key() {
     let parent = load(&state, PARENT).await;
     assert!(subprojects::create(&state, &parent, "wiki").await.is_err());
     assert!(rows(&state).await.is_empty());
-    assert_eq!(paths(&families(&restart(&store).await).await), [PARENT, WIKI]);
+    assert_eq!(paths(&families(&restart(&store).await).await), [PARENT]);
 }
 
 #[tokio::test]

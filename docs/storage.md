@@ -30,6 +30,9 @@ Assets               pack files, clone snapshots, and release archives, one name
   Only its path names the parent. Creating one requires the parent in the same
   statement, and a move or a delete of the parent includes its subprojects in
   the same transaction, so no subproject is ever left without its parent.
+* The rows of the SeaORM `projects` table follow each of these changes, also
+  when the client has gone away. A project whose row can't be written is
+  deleted again. After a stop in between, the next start repairs the rows.
 * `ProjectConfig` holds the storage version (2), the object format, the
   default bookmark and description, the creation time and the `project_id`
   reported in `ProjectInfo`.

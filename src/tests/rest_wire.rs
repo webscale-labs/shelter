@@ -256,6 +256,7 @@ fn a_release_reads_as_the_client_type() {
             divergent: false,
             signed: false,
         }),
+        wiki_outside_trunk: wiki.is_some(),
         wiki,
     };
     let read: rest::Release = reread(&view(Some(version(WikiVersionKind::Bookmark, "v1"))));
@@ -266,8 +267,9 @@ fn a_release_reads_as_the_client_type() {
     let commit = read.wiki_commit.unwrap();
     assert_eq!(*commit.commit_id, *"ab".repeat(20));
     assert_eq!(*commit.change_id, *"z".repeat(32));
+    assert!(read.wiki_outside_trunk);
     let read: rest::Release = reread(&view(None));
-    assert!(read.wiki.is_none() && read.wiki_commit.is_none());
+    assert!(read.wiki.is_none() && read.wiki_commit.is_none() && !read.wiki_outside_trunk);
 
     // Each kind that a client sends is the one the server reads.
     for &kind in rest::WikiVersionKind::ALL {

@@ -48,13 +48,16 @@
 //!      `trunk_merge_changes_signed` fails with `409 unsigned_commits`, and
 //!      one that only breaks `trunk_merge_no_conflicts` with `409 trunk_rule`.
 //!    - The server itself moves a pinned bookmark only as the target of a
-//!      merge ([`PushContext::target_bookmarks`]), whose gates checked it.
-//!      Its other changes of trunk are exempt.
+//!      merge ([`PushContext::target_bookmarks`]), whose gates checked it. A
+//!      merge doesn't move or delete trunk as its source either
+//!      (`409 bookmark_in_use`). The server's other changes of trunk are
+//!      exempt.
 //! 6. A new operation `seq + 1` is written with create-if-absent. If another
 //!    server process won the race, or a release set or dropped a pin since
 //!    step 5 read them ([`Storage::publish_op_under`]), the push is
 //!    re-evaluated against the new state and retried. So a pin protects its
-//!    bookmark from the moment that it is stored.
+//!    bookmark from the moment that it is stored. A change of the default
+//!    bookmark is an operation too, so a merge never misses it.
 //!
 //! [`Storage::publish_op_under`]: crate::server::storage::Storage::publish_op_under
 
@@ -459,6 +462,22 @@ pub fn bookmark_pinned(name: &str, tags: &[String], why: &str) -> ApiError {
     )
 }
 
+/// The refusal to delete or rewrite the default bookmark `name` with a merge.
+/// `why` says what was refused.
+pub fn default_bookmark_in_use(name: &str, why: &str) -> ApiError {
+    ApiError::conflict(
+        "bookmark_in_use",
+        format!("the bookmark {name} is the project's default bookmark, {why}"),
+    )
+}
+
+/// Whether `name` is the default bookmark of `project` in storage. The loaded
+/// configuration can be older.
+async fn is_default_bookmark(project: &Project, name: &str) -> ApiResult<bool> {
+    let config = project.storage.project(&project.key).await?;
+    Ok(config.is_some_and(|config| config.default_bookmark == name))
+}
+
 /// Checks the changes of protected bookmarks among `changes`, as step 5 of the
 /// module documentation says.
 async fn check_protected(
@@ -495,11 +514,20 @@ async fn check_protected(
                 }
             }
             Authority::Server => {
-                if let Some(tags) = releases
-                    && !request.context.target_bookmarks.contains(name)
-                {
+                let context = request.context;
+                if context.target_bookmarks.contains(name) {
+                    continue;
+                }
+                if let Some(tags) = releases {
                     let why = "so only a merge into it moves it; try again";
                     return Err(bookmark_pinned(name, tags, why));
+                }
+                // Only a merge has a source.
+                if context.source_bookmarks.contains(name)
+                    && is_default_bookmark(project, name).await?
+                {
+                    let why = "so a merge leaves it where it is; try again";
+                    return Err(default_bookmark_in_use(name, why));
                 }
             }
         }

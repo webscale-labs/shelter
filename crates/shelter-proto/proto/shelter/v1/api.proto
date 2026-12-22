@@ -77,6 +77,9 @@ message ProjectInfo {
   int64 created_at_millis = 6;
   // Sequence number of the latest server operation.
   uint64 op_seq = 7;
+  // Paths of the project's subprojects (`owner/name+slug`), which move and go
+  // with it. Only in the response of `GET /api/shelter/v1/projects/{path}`.
+  repeated string subprojects = 8;
 }
 
 // Response of `GET /api/shelter/v1/projects?prefix=P&after=A&limit=N`, sorted by path.

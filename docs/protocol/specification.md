@@ -452,7 +452,8 @@ is the only kind so far. Requests can't create a subproject (§5.4), move one by
 itself, or move a project to a subproject path (§5.13).
 
 A subproject always has its parent. It moves with the parent (§5.13) and is
-deleted with it (§5.14). Listings leave subprojects out (§5.2). Its owner, its
+deleted with it (§5.14). Listings leave subprojects out (§5.2), and `GET …` of
+the parent names them (§5.3). Its owner, its
 collaborators and its settings for pushes to the default bookmark (§5.11.6b)
 are those of the parent; wherever this document names them, the parent's are
 meant.
@@ -813,6 +814,7 @@ message ProjectInfo {
   string description = 5;
   int64 created_at_millis = 6;
   uint64 op_seq = 7;
+  repeated string subprojects = 8;  // paths; only in the response of §5.3
 }
 
 message ProjectList {
@@ -1122,6 +1124,12 @@ Response: `ProjectList`.
 ### 5.3 `GET …`
 
 Response: `ProjectInfo` for the latest operation, or `404 project_not_found`.
+
+`subprojects` lists the paths of the project's subprojects (§2.9), sorted. No
+other response sets it. A client that deletes the project SHOULD name them
+when it asks the user to confirm, because they are deleted too (§5.14). An
+older server leaves the field out, so an empty list doesn't prove that there
+are none.
 
 ### 5.4 `POST …` (create)
 

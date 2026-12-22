@@ -179,6 +179,17 @@ async fn fetch_info(client: &Client) -> Result<pb::ProjectInfo, CommandError> {
         .ok_or_else(|| user_error(format!("Project {} does not exist", client.url())))
 }
 
+/// What deleting the project of `info` deletes: its subprojects go with it.
+fn deletion_scope(info: &pb::ProjectInfo) -> String {
+    let path = one_line(&info.path);
+    let subprojects = info.subprojects.iter().map(|path| one_line(path)).join(", ");
+    match info.subprojects.len() {
+        0 => format!("project {path} and all its history"),
+        1 => format!("project {path}, its subproject {subprojects}, and all their history"),
+        _ => format!("project {path}, its subprojects {subprojects}, and all their history"),
+    }
+}
+
 fn remote_project_id(name: &str, entry: &RemoteEntry) -> Result<Bytes, CommandError> {
     hex::decode(&entry.project_id)
         .map(Bytes::from)
@@ -608,18 +619,14 @@ pub async fn cmd_project(
                 return Err(mismatch_error(&target));
             }
             if !yes {
+                let scope = deletion_scope(&info);
                 if !ui.can_prompt() {
                     return Err(user_error(format!(
-                        "Refusing to delete project {} without confirmation; pass --yes",
-                        one_line(&info.path)
+                        "Refusing to delete {scope} without confirmation; pass --yes"
                     )));
                 }
                 let view = net(client.view()).await.map_err(user_error)?;
-                writeln!(
-                    ui.warning_default(),
-                    "This permanently deletes project {} and all its history:",
-                    one_line(&info.path)
-                )?;
+                writeln!(ui.warning_default(), "This permanently deletes {scope}:")?;
                 {
                     let mut err = ui.stderr();
                     writeln!(err, "  URL:       {}", client.url())?;

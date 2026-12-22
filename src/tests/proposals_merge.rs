@@ -28,10 +28,12 @@ use crate::server::enums::{
 };
 use crate::server::error::ApiError;
 use crate::server::project::Project;
+use crate::server::projects;
 use crate::server::proposals::indexer;
 use crate::server::proposals::merge::{PendingCommit, PendingGroup, PendingMerge, hooks};
 use crate::server::proposals::rows;
 use crate::server::push;
+use crate::server::storage::ProjectPath;
 use crate::server::typeid::ProposalReviewId;
 
 /// What a commit of the project is, as jj reads it.
@@ -1165,6 +1167,88 @@ async fn delete_bookmark_spares_the_default_and_bookmarks_in_use() {
         f.target(pb::RefKind::Bookmark, "main").await,
         Some(a.clone())
     );
+}
+
+/// Trunk has two changes, and `release` one of its own beside them. A merge of `main` into
+/// `release` rewrites the changes, but never `main`.
+#[tokio::test]
+async fn a_merge_leaves_the_default_bookmark_where_it_is() {
+    let f = Fixture::new("alice/trunk-source").await;
+    f.configure(|row| row.trunk_merge_approvals_required = Set(0)).await;
+    let mut objects = Objects::new();
+    let base = objects.commit_files(1, &[], "base", BASE);
+    let one = objects.commit_files(2, &[&base], "one", &[("a.txt", "a\n"), ("1.txt", "1\n")]);
+    let files = [("a.txt", "a\n"), ("1.txt", "1\n"), ("2.txt", "2\n")];
+    let two = objects.commit_files(3, &[&one], "two", &files);
+    let fix = objects.commit_files(4, &[&base], "fix", &[("a.txt", "a\n"), ("f.txt", "f\n")]);
+    let updates = vec![update("main", None, Some(&two)), update("release", None, Some(&fix))];
+    f.push(objects, updates).await;
+    let body = json!({
+        "title": "Release",
+        "source": { "bookmark": "main" },
+        "to_bookmark": "release",
+        "cuts": [change(2)],
+    });
+    let (status, detail) = f.rest(&f.alice, "POST", "proposals", &[], Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    let at = async |name: &str| f.target(pb::RefKind::Bookmark, name).await;
+
+    for (options, why) in [
+        (json!({ "groups": 1 }), "merging only a part would rewrite it"),
+        (json!({ "groups": 1, "strategy": "squash" }), "merging only a part would rewrite it"),
+        (json!({ "groups": 2, "delete_bookmark": true }), "merging can't delete it"),
+    ] {
+        for dry_run in [true, false] {
+            let (status, body) = f.merge(1, dry_run, options.clone()).await;
+            let refused = (StatusCode::CONFLICT, "bookmark_in_use");
+            assert_eq!((status, code(&body)), refused, "{options}: {body}");
+            let message = body["message"].as_str().unwrap();
+            assert!(message.contains("main is the project's default bookmark"), "{message}");
+            assert!(message.contains(why), "{message}");
+        }
+    }
+    assert_eq!((at("main").await, at("release").await), (Some(two.clone()), Some(fix.clone())));
+
+    let (status, body) = f.merge(1, false, json!({ "groups": 2 })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["proposal"]["proposal"]["state"], "merged");
+    assert_eq!(at("main").await, Some(two));
+    let release = f.commit(body["new_target"].as_str().unwrap()).await;
+    assert_eq!(release.description, "two\n");
+    assert_ne!(at("release").await, Some(fix));
+}
+
+/// A project admin makes the source the default bookmark while its merge is about to publish.
+#[tokio::test]
+async fn a_source_that_becomes_the_default_bookmark_during_a_merge_stays() {
+    let path = "alice/new-trunk";
+    let f = proposed(path).await;
+    let feature = f.target(pb::RefKind::Bookmark, "feature").await;
+    let trunk = f.target(pb::RefKind::Bookmark, "main").await;
+    let state = f.state.clone();
+    let hook: hooks::BeforePublish = Box::new(move || {
+        let state = state.clone();
+        Box::pin(async move {
+            let request = pb::UpdateProjectRequest {
+                default_bookmark: Some("feature".into()),
+                ..Default::default()
+            };
+            let path = ProjectPath::parse("alice/new-trunk").unwrap();
+            projects::update(&state, &path, Ok(None), request).await.unwrap();
+        })
+    });
+    hooks::BEFORE_PUBLISH.lock().insert(path.to_owned(), hook);
+    let (status, body) = f.merge(1, false, json!({})).await;
+    hooks::BEFORE_PUBLISH.lock().remove(path);
+    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "bookmark_in_use"), "{body}");
+    assert_eq!(f.target(pb::RefKind::Bookmark, "main").await, trunk);
+    assert_eq!(f.target(pb::RefKind::Bookmark, "feature").await, feature);
+
+    // The next try sees it, and leaves the bookmark.
+    let (status, body) = f.merge(1, false, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_ne!(f.target(pb::RefKind::Bookmark, "main").await, trunk);
+    assert_eq!(f.target(pb::RefKind::Bookmark, "feature").await, feature);
 }
 
 #[tokio::test]

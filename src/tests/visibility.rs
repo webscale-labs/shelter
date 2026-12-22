@@ -232,7 +232,8 @@ async fn a_new_project_gets_its_owner_whatever_rows_there_are() {
 
     // Another process that starts between the two writes adds the row first.
     let path = ProjectPath::parse("alice/raced").unwrap();
-    let project = state.registry.create(&path, request()).await.unwrap();
+    let stored = state.registry.create(&path, request(), async |_| Ok(()), async |_| ());
+    let project = stored.await.unwrap();
     projects::reconcile(&state).await.unwrap();
     let mut row = projects::from_info(&project.info(), 0).unwrap();
     row.owner_id = Some(alice.id.clone());

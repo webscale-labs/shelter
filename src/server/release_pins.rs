@@ -7,11 +7,15 @@
 //!   pins it, and nobody can delete it ([`push`](crate::server::push)).
 //! - **A fixed change.** Readers see the commit that the change had when the pin was set. The pin
 //!   records that commit, because a rewrite gives the change a new one, and the wiki keeps it from
-//!   being pruned, also after the release gets another pin.
+//!   being pruned, also after the release gets another pin. Setting the same change again keeps
+//!   the commit, whatever the change has by then. Another commit of the change has to be named by
+//!   its ID ([`fixed`]).
 //!
 //! Maintainers name the version with a [`WikiVersion`]. The default is the wiki bookmark with the
 //! name of the release's tag, which publishing creates at the wiki's trunk. If the bookmark exists
-//! already, it is pinned where it is and never moved.
+//! already, it is pinned where it is and never moved. Anyone may have pushed it there without a
+//! review, so previews and releases say when a commit isn't in the history of the wiki's trunk
+//! ([`outside_trunk`]).
 //!
 //! Setting a pin takes three steps, so that a failure leaves nothing that a second try can't use:
 //!
@@ -37,13 +41,15 @@
 //! deleted wiki have no version then, also after the project gets a new wiki, until a maintainer
 //! sets one.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use jj_lib::backend::CommitId;
+use jj_lib::index::IndexError;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RefTarget;
+use jj_lib::repo::Repo as _;
 use prost::Message as _;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait as _, DatabaseTransaction, EntityTrait as _, FromQueryResult,
@@ -63,6 +69,7 @@ use crate::server::proposals::service::publish_server;
 use crate::server::push::path_conflict;
 use crate::server::query::statement;
 use crate::server::reads::CommitSummary;
+use crate::server::repo::jj_repo::jj_err;
 use crate::server::repo::snapshot::{CommitInfo, ResolveError, Snapshot};
 use crate::server::subprojects;
 use crate::server::typeid::ReleaseId;
@@ -78,7 +85,8 @@ pub enum WikiVersionKind {
     /// The bookmark `name`.
     Bookmark,
     /// The commit that `name` has now: a change ID, or any other revision of the wiki that names
-    /// one commit.
+    /// one commit. A release that shows this change already keeps its commit, unless `name` is
+    /// the ID of another commit of it.
     Change,
     /// No version of the wiki.
     None,
@@ -196,6 +204,21 @@ pub struct Planned {
     pub creates: bool,
     /// The commit that the release would show now.
     pub commit: CommitInfo,
+    /// `commit` isn't in the history of the wiki's trunk ([`outside_trunk`]).
+    pub outside_trunk: bool,
+    /// The release shows a fixed change at another commit than the change has now.
+    pub rewritten: Option<Rewritten>,
+    /// The release shows `commit` as a fixed change already.
+    kept: bool,
+}
+
+/// The two commits between which a release that shows a fixed change can choose, once the change
+/// was rewritten.
+pub struct Rewritten {
+    /// What the release shows.
+    pub pinned: CommitInfo,
+    /// What the change has now.
+    pub current: CommitInfo,
 }
 
 impl Planned {
@@ -205,15 +228,16 @@ impl Planned {
 }
 
 /// The pin for the release `tag` of `project` with the version `version`, or `None` for no pin
-/// (see the module documentation). With `required`, a [`WikiVersionKind::Tag`] that the wiki can't
-/// give is an error too, not a release without a pin.
+/// (see the module documentation). `published` is the release if it is published already: then a
+/// [`WikiVersionKind::Tag`] that the wiki can't give is an error too, not a release without a pin.
 pub async fn plan(
     state: &AppState,
     project: &project::Model,
     tag: &str,
     version: &WikiVersion,
-    required: bool,
+    published: Option<&release::Model>,
 ) -> ApiResult<Option<Planned>> {
+    let required = published.is_some();
     let choice = version.choice()?;
     let Some(wiki) = subprojects::wiki(&state.db, project).await? else {
         return match choice {
@@ -234,12 +258,15 @@ pub async fn plan(
         let commit = target.as_normal().cloned();
         commit.ok_or_else(|| conflicted(format_args!("the bookmark {name}")))
     };
+    let mut pinned = None;
+    let mut rewritten = None;
     let (bookmark, creates, commit) = match choice {
         Choice::Change(revision) => {
-            let commit = snapshot
-                .resolve(revision)
-                .await
-                .map_err(|err| unresolved(revision, err))?;
+            if let Some(release) = published {
+                pinned = fixed_commit(state, release, &wiki, &snapshot).await?;
+            }
+            let commit;
+            (commit, rewritten) = fixed(&snapshot, revision, pinned.as_ref()).await?;
             (None, false, commit)
         }
         Choice::Bookmark(name) if name != tag => {
@@ -290,8 +317,108 @@ pub async fn plan(
         wiki: snapshot.project().clone(),
         bookmark,
         creates,
+        outside_trunk: outside_trunk(&snapshot, HashSet::from([commit.id.clone()]))
+            .await?
+            .contains(&commit.id),
+        rewritten,
+        kept: pinned.is_some_and(|pinned| pinned.id == commit.id),
         commit,
     }))
+}
+
+/// The commit that the published `release` shows as a fixed change of its wiki; `None` if it
+/// shows none, or one that the server can't read any more.
+async fn fixed_commit(
+    state: &AppState,
+    release: &release::Model,
+    wiki: &project::Model,
+    snapshot: &Snapshot,
+) -> ApiResult<Option<CommitInfo>> {
+    let id = (release.id.clone(), wiki.id.clone());
+    let pin = release_subproject_pin::Entity::find_by_id(id)
+        .one(&state.db)
+        .await?;
+    let commit = pin.and_then(|pin| CommitId::try_from_hex(pin.commit_id?));
+    Ok(match commit {
+        Some(id) => snapshot.commit(&id).await.ok(),
+        None => None,
+    })
+}
+
+/// The commit of the fixed change that `revision` names, for a release that shows the commit
+/// `pinned` as a fixed change now. As long as both are of one change, the release keeps `pinned`.
+/// Only the ID of another commit of the change ([`names_commit`]) moves the release to it. The
+/// second value has both commits, if they differ.
+async fn fixed(
+    snapshot: &Snapshot,
+    revision: &str,
+    pinned: Option<&CommitInfo>,
+) -> ApiResult<(CommitId, Option<Rewritten>)> {
+    let resolve = async || {
+        let named = snapshot.resolve(revision).await;
+        named.map_err(|err| unresolved(revision, err))
+    };
+    let Some(pinned) = pinned else {
+        return Ok((resolve().await?, None));
+    };
+    let current = if revision == pinned.change_id.reverse_hex() {
+        // It may name no commit any more, or several, one of them `pinned`.
+        let revset = format!("change_id({revision})");
+        let commits = snapshot.evaluate(&revset, 0, 3).await?.items.into_iter();
+        let mut others = commits.filter(|commit| commit.id != pinned.id);
+        match (others.next(), others.next()) {
+            (Some(current), None) => current,
+            _ => return Ok((pinned.id.clone(), None)),
+        }
+    } else {
+        snapshot.commit(&resolve().await?).await?
+    };
+    if current.change_id != pinned.change_id || current.id == pinned.id {
+        return Ok((current.id, None));
+    }
+    let commit = if names_commit(revision, &current.id) {
+        current.id.clone()
+    } else {
+        pinned.id.clone()
+    };
+    let pinned = pinned.clone();
+    Ok((commit, Some(Rewritten { pinned, current })))
+}
+
+/// Whether `revision` names `commit` by its ID, as `1a2f3842` or `commit_id(1a2f3842)`.
+fn names_commit(revision: &str, commit: &CommitId) -> bool {
+    let id = revision
+        .strip_prefix("commit_id(")
+        .and_then(|id| id.strip_suffix(')'))
+        .unwrap_or(revision);
+    !id.is_empty() && commit.hex().starts_with(&id.to_ascii_lowercase())
+}
+
+/// Those of `commits` that aren't in the history of the wiki's trunk, so that nobody may have
+/// reviewed them. A wiki without a trunk has none of them there.
+async fn outside_trunk(
+    snapshot: &Snapshot,
+    commits: HashSet<CommitId>,
+) -> ApiResult<HashSet<CommitId>> {
+    let trunk = &snapshot.project().config.default_bookmark;
+    let trunk = bookmarks(snapshot).remove(trunk).unwrap_or_default();
+    let outside = snapshot.with_repo(move |repo| {
+        let index = repo.index();
+        let mut outside = HashSet::new();
+        for commit in commits {
+            let mut inside = false;
+            for head in trunk.added_ids() {
+                // jj panics on a commit that the index doesn't have.
+                inside |= index.has_id(&commit)?
+                    && futures::executor::block_on(index.is_ancestor(&commit, head))?;
+            }
+            if !inside {
+                outside.insert(commit);
+            }
+        }
+        Ok(outside)
+    });
+    outside.await?.map_err(|err: IndexError| jj_err(err))
 }
 
 async fn snapshot(state: &AppState, wiki: &project::Model) -> ApiResult<Snapshot> {
@@ -341,24 +468,38 @@ pub async fn prepare(state: &AppState, planned: &Planned, tag: &str) -> ApiResul
 
 /// Replaces the pin of `release` with `planned`, or drops it for `None`. `txn` must hold SQLite's
 /// write lock from its start ([`projects::write_txn`]). It fails with `409 stale_state` if the
-/// bookmark is no longer where [`plan`] found it, or the wiki is gone.
+/// bookmark is no longer where [`plan`] found it, if the wiki is gone, or if the release no longer
+/// shows the commit that it should keep.
 pub async fn store(
     txn: &DatabaseTransaction,
     release: &ReleaseId,
     planned: Option<&Planned>,
 ) -> ApiResult<()> {
+    let stale = || {
+        ApiError::conflict(
+            "stale_state",
+            "the wiki changed in the meantime; look at its version again, and try again",
+        )
+    };
+    if let Some(planned) = planned
+        && planned.kept
+    {
+        let id = (release.clone(), project_id(&planned.wiki));
+        let pin = release_subproject_pin::Entity::find_by_id(id)
+            .one(txn)
+            .await?;
+        let shown = pin.and_then(|pin| pin.commit_id);
+        if shown != Some(planned.commit.id.hex()) {
+            return Err(stale());
+        }
+        return Ok(());
+    }
     release_subproject_pin::Entity::delete_many()
         .filter(release_subproject_pin::Column::ReleaseId.eq(release.clone()))
         .exec(txn)
         .await?;
     let Some(planned) = planned else {
         return Ok(());
-    };
-    let stale = || {
-        ApiError::conflict(
-            "stale_state",
-            "the wiki changed in the meantime; look at its version again, and try again",
-        )
     };
     let view = latest_view(txn, &planned.wiki).await?.ok_or_else(stale)?;
     if let Some(name) = &planned.bookmark {
@@ -406,6 +547,8 @@ pub struct Shown {
     /// The commit it shows now; `None` if the server can't read it, such as one that an operator
     /// unpinned and pruned.
     pub commit: Option<CommitSummary>,
+    /// `commit` isn't in the history of the wiki's trunk ([`outside_trunk`]).
+    pub outside_trunk: bool,
 }
 
 /// What each of the published `releases` of `project` shows of its wiki; those without a pin are
@@ -442,7 +585,7 @@ pub async fn shown(
         }
     };
     let bookmarks = snapshot.as_ref().map(bookmarks).unwrap_or_default();
-    let mut shown = HashMap::with_capacity(pins.len());
+    let mut found = Vec::with_capacity(pins.len());
     for pin in pins {
         let commit = match &pin.bookmark {
             Some(name) => bookmarks
@@ -454,11 +597,24 @@ pub async fn shown(
             (Some(snapshot), Some(id)) => snapshot.commit(&id).await.ok(),
             _ => None,
         };
-        let version = WikiVersion::of_pin(&pin);
-        let commit = commit.as_ref().map(CommitSummary::from);
-        shown.insert(pin.release_id, Shown { version, commit });
+        found.push((pin, commit));
     }
-    Ok(shown)
+    let outside = match &snapshot {
+        Some(snapshot) => {
+            let commits = found.iter().flat_map(|(_, commit)| commit);
+            outside_trunk(snapshot, commits.map(|commit| commit.id.clone()).collect()).await?
+        }
+        None => HashSet::new(),
+    };
+    let shown = found.into_iter().map(|(pin, commit)| {
+        let shown = Shown {
+            version: WikiVersion::of_pin(&pin),
+            outside_trunk: (commit.as_ref()).is_some_and(|commit| outside.contains(&commit.id)),
+            commit: commit.as_ref().map(CommitSummary::from),
+        };
+        (pin.release_id, shown)
+    });
+    Ok(shown.collect())
 }
 
 /// The names of the wiki's bookmarks that a release can pin.

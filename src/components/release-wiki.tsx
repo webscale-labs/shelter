@@ -20,8 +20,10 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { firstLine, shortId } from "@/lib/format";
+import { commitRev } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 const KINDS: Record<WikiVersionKind, string> = {
@@ -84,6 +86,50 @@ function Meaning({ kind, preview, action }: { kind: WikiVersionKind; preview: Wi
 }
 
 /**
+ * The choice between the two commits of a fixed change that was rewritten since the release got it.
+ * The change ID keeps the commit that the release shows, and the ID of the current one replaces it.
+ */
+function RewrittenCommits({
+  rewritten: { pinned, current },
+  value,
+  disabled,
+  onChange,
+}: {
+  rewritten: NonNullable<WikiPreview["rewritten"]>;
+  value: string;
+  disabled: boolean;
+  onChange: (revision: string) => void;
+}) {
+  const update = commitRev(current.commitId);
+  const options = [
+    { value: pinned.changeId, label: "Keep", commit: pinned },
+    { value: update, label: "Update to", commit: current },
+  ];
+  return (
+    <div className="grid min-w-0 gap-2 rounded-md border bg-secondary p-3">
+      <p className="text-caption">This change was rewritten after the release got it.</p>
+      <RadioGroup
+        aria-label="Commit of the change"
+        value={value === update ? update : pinned.changeId}
+        disabled={disabled}
+        className="gap-2"
+        onValueChange={onChange}
+      >
+        {options.map((option) => (
+          <label key={option.value} className="flex min-w-0 cursor-pointer items-start gap-2.5 text-caption">
+            <RadioGroupItem value={option.value} className="mt-0.5" />
+            <span className="min-w-0 break-words">
+              {option.label} <span className="font-mono">{shortId(option.commit.commitId)}</span>
+              <span className="text-muted-foreground"> · {firstLine(option.commit)}</span>
+            </span>
+          </label>
+        ))}
+      </RadioGroup>
+    </div>
+  );
+}
+
+/**
  * The version of the wiki that the release `tag` shows: its kind, the bookmark or change that the
  * kind needs, and what readers would see. `action` is what stores it, as the start of a sentence.
  */
@@ -106,6 +152,7 @@ export function WikiVersionField({
   const name = useField(fields.name);
   const chosen = (kind.value || "tag") as WikiVersionKind;
   const { lookup, current } = useLookup(path, tag.trim(), chosen, name.value.trim());
+  const preview = lookup?.preview ?? null;
   const hint = `${name.id}-hint`;
 
   // An issue about the tag's own bookmark sits at `name`, so a new tag has to clear it.
@@ -180,7 +227,15 @@ export function WikiVersionField({
             {lookup === null ? MEANINGS[chosen] : (lookup.problem ?? <Meaning kind={chosen} preview={lookup.preview} action={action} />)}
           </p>
         )}
+        {preview?.outsideTrunk && (
+          <p className="mt-1 text-caption text-warning-text">
+            This commit isn’t in the history of the wiki’s trunk, so it may not have been reviewed.
+          </p>
+        )}
       </div>
+      {chosen === "change" && preview?.rewritten && (
+        <RewrittenCommits rewritten={preview.rewritten} value={name.value} disabled={disabled} onChange={name.set} />
+      )}
     </div>
   );
 }

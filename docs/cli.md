@@ -195,9 +195,9 @@ shl project delete old --yes                # `old` is a remote name
 * The project's subprojects, such as its wiki, move with it. Clones of a
   subproject need `shl remote set-url` too.
 * An edit of the default bookmark is recorded in the matching remotes too.
-* `project delete` asks you to type the project path. Without a terminal it
-  requires `--yes`. The history is gone from the server for everyone, and so
-  are the project's subprojects.
+* `project delete` asks you to type the project path, and names the
+  subprojects that go too, such as its wiki. Without a terminal it
+  requires `--yes`. The history is gone from the server for everyone.
   Remotes pointing at the project are kept and the command lists them;
   remove them with `shl remote remove`. A project created later at the same
   path has a new ID, so `remote set-url` treats it as a different project

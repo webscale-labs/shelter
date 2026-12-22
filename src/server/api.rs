@@ -414,7 +414,10 @@ pub async fn project_get(
         Some(Endpoint::Project) => {
             let project = access::project(state, &caller.id, &key).await?;
             project.refresh().await?;
-            Ok(Proto(project.info()).into_response())
+            let mut info = project.info();
+            let subprojects = project.storage.subprojects(project.id).await?;
+            info.subprojects = subprojects.iter().map(ToString::to_string).collect();
+            Ok(Proto(info).into_response())
         }
         Some(Endpoint::View) => {
             view(access::project(state, &caller.id, &key).await?, headers).await
@@ -605,15 +608,7 @@ pub async fn project_patch(
     }
     // Checked once the project is known to exist (§5.13.1).
     let guard = project_id_guard(&std::mem::take(&mut request.project_id));
-    let info = state
-        .registry
-        .update(
-            &key,
-            guard,
-            request,
-            async |updated: &[(pb::ProjectInfo, i64)]| projects::edit(state, updated).await,
-        )
-        .await?;
+    let info = projects::update(state, &key, guard, request).await?;
     Ok(Proto(info).into_response())
 }
 
@@ -638,12 +633,7 @@ pub async fn project_delete(
         Some(_) => Err(bad_project_id()),
         None => Ok(None),
     };
-    state
-        .registry
-        .delete(&key, guard, async |ids: &[ProjectId]| {
-            projects::remove(state, ids).await
-        })
-        .await?;
+    projects::delete(state, &key, guard).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

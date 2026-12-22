@@ -185,18 +185,21 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
                 <ul className="divide-y divide-border">
                   {index.recently_merged.map((proposal) => (
                     <li key={proposal.number}>
-                      <a href={proposalHref(path, proposal.number)} className="flex min-w-0 items-center gap-3 px-4 py-2.5 focus-ring hover:bg-secondary/50">
+                      <a href={proposalHref(path, proposal.number)} className="flex min-w-0 items-baseline gap-3 px-4 py-2.5 focus-ring hover:bg-secondary/50">
                         <span aria-hidden className="font-bold text-success">✓</span>
-                        <span className="min-w-0 truncate text-label">
-                          <span className="text-muted-foreground">#{proposal.number}</span> {proposal.title}
-                        </span>
-                        <RepoTag repo={proposal.repo} />
-                        <Badge size="sm" className="border-border font-bold">{proposal.source_ref}</Badge>
-                        {proposal.merged_at && (
-                          <span className="ms-auto shrink-0 text-caption text-muted-foreground">
-                            merged <Time value={proposal.merged_at} />
+                        {/* On a phone the title has the first line for itself. */}
+                        <span className="flex min-w-0 flex-1 items-center gap-x-3 gap-y-1.5 max-sm:flex-wrap">
+                          <span className="min-w-0 truncate text-label max-sm:w-full">
+                            <span className="text-muted-foreground">#{proposal.number}</span> {proposal.title}
                           </span>
-                        )}
+                          <RepoTag repo={proposal.repo} />
+                          <Badge size="sm" className="border-border font-bold max-sm:max-w-full max-sm:truncate">{proposal.source_ref}</Badge>
+                          {proposal.merged_at && (
+                            <span className="ms-auto shrink-0 text-caption text-muted-foreground">
+                              merged <Time value={proposal.merged_at} />
+                            </span>
+                          )}
+                        </span>
                       </a>
                     </li>
                   ))}

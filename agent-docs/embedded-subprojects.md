@@ -17,6 +17,7 @@ Status: Paths (S1), the lifecycle (S2), roles and rules (S3), shared proposals (
 
 - The path says that a project is a subproject and which parent it has. `projects.parent_id` is derived from the path, because the server rebuilds missing `projects` rows from the stored paths at startup.
 - A subproject never exists without its parent. The storage insert requires the parent in the same statement. Moving or renaming the parent moves its subprojects, and deleting it deletes their stored repositories, in the same transaction, whatever deletion the subproject has scheduled or cancelled itself. The `projects` rows follow in a second transaction; after a stop between the two, `projects::reconcile` repairs them at the next start.
+- Creating, moving, and deleting any project runs in a task of its own (`projects::create`, `update`, `delete`, `delete_due`, and `subprojects::create`), so a request that is dropped still writes the rows. A project or subproject whose row can't be written is deleted again, so it can be created once more. The row of a deleted subproject can stay behind if its deletion fails. The parent's pages leave out a row that storage has no project for (`subprojects::family`), and a new wiki can take its path.
 - `subprojects::create` (`src/server/subprojects.rs`) creates an empty subproject in the parent's object format. It has no route or RPC; "Set up wiki" (W1) will call it.
 - A maintainer of the parent can schedule the deletion of a subproject by itself, with the seven-day delay of a project.
 - The kind follows from the slug while `wiki` is the only one. When a project may have two subprojects of one kind, `ProjectConfig` gains an optional kind that defaults to the slug, so existing wikis need no migration.
@@ -24,7 +25,7 @@ Status: Paths (S1), the lifecycle (S2), roles and rules (S3), shared proposals (
 - `projects::governing` resolves a project to the one that holds its owner, collaborators, and merge rules: its parent, or itself. `projects::role_of` (and so `can_maintain` and `project_admin`), `maintainer_ids`, and `merge_rules` use it, and so does the list of people an issue can be assigned to. They read the parent's rows on each request, so a change there holds in the subproject at once.
 - The owner, collaborators, `trunk_merge_*`, and `trunk_moved_by_admin_push` of a subproject's own rows are never used. Adding a collaborator to a subproject fails, and so does saving a merge rule for it. Both errors name the parent.
 - The description and the trunk bookmark are the subproject's own. As in any project, a maintainer changes the first, and a project admin the second. The web has no page for them yet, because the settings page of a subproject leads to the parent's.
-- Project lists (home, command palette, profiles, and the protocol's listing) leave subprojects out in their queries, so pages stay full. Only the listing for `projects::reconcile` has them (`Listing::WithSubprojects`).
+- Project lists (home, command palette, profiles, and the protocol's listing) leave subprojects out in their queries, so pages stay full. Only the listing for `projects::reconcile` has them (`Listing::WithSubprojects`). The protocol's `GET` of a project names its subprojects, so `shl project delete` can say what goes too.
 
 ### Release pins
 
@@ -37,13 +38,15 @@ Status: Paths (S1), the lifecycle (S2), roles and rules (S3), shared proposals (
 
 A change ID alone is not a frozen pin, because rewriting the change gives it a new commit. The pin therefore records the commit, which the wiki keeps from being pruned like other pinned commits, also after the release gets another pin. Only an operator's `shelter-server unpin` lets it go.
 
+Saving a fixed version again keeps the recorded commit as long as it names the same change, also with a bookmark or a revset. So a client can write back the version it read. To move the release to another commit of the change, name that commit by its ID: `{ "kind": "change", "name": "<commit ID>" }`. The dialog shows both commits of a rewritten change and keeps the old one until the maintainer picks the current one.
+
 A maintainer names the version (`WikiVersion`, `{ kind, name }`) in the release form, with REST, or on a published release:
 
 | `kind` | `name` | Pins |
 | --- | --- | --- |
 | `tag` (default) | — | The wiki bookmark with the tag's name. It is created at the wiki's trunk if the wiki doesn't have it, and otherwise pinned where it is. |
-| `bookmark` | A bookmark, which must exist | That bookmark |
-| `change` | A change ID, or any revision of the wiki that names one commit | That commit |
+| `bookmark` | A bookmark, which must exist, except for the tag's name: that is the same as `tag` | That bookmark |
+| `change` | A change ID, or any revision of the wiki that names one commit | That commit, or the one that the release already shows of the same change |
 | `none` | — | Nothing |
 
 A draft keeps the choice as JSON in `releases.wiki`, and it is checked when the draft is published. What the default gives depends on the wiki:
@@ -56,6 +59,10 @@ A draft keeps the choice as JSON in `releases.wiki`, and it is checked when the 
 | Trunk, or the bookmark with the tag's name, has conflicts | `409 wiki_conflicted`, as for a conflicted version that is named |
 
 The other refusals are `400 bad_wiki_version`, `404 wiki_not_found`, and `404 wiki_version_not_found`.
+
+**Unreviewed docs.** Any signed-in user can push a bookmark with the name of a future tag, and publishing takes it as it is. So the form and the dialog warn when the commit isn't in the history of the wiki's trunk. The preview has this as `outsideTrunk`, and a release as `wikiOutsideTrunk`, for every kind of version. It doesn't look at reviews: a fix that was merged only into the release's bookmark is outside trunk too.
+
+**Releases of the wiki.** A subproject has no releases of its own. Writing one is `400 no_releases`, and its list is empty.
 
 **Changing a pin.** The pin is the only part of a published release that can change, because releases older than the wiki have none. Only maintainers of the parent change it. `none` drops it.
 
@@ -74,7 +81,7 @@ The other refusals are `400 bad_wiki_version`, `404 wiki_not_found`, and `404 wi
 - "Ready to propose" lists the pushed bookmarks of the parent only, and is hidden under the filter Wiki. A bookmark of the wiki is proposed with `shl pr -b`.
 - `subprojects::locate` finds the repository of proposal `#N`. The page has the parent's URL, asks for that path first (`locate_proposal`), and passes it to every other RPC and form. `proposalHref` in `src/lib/project-route.ts` builds these URLs from either path.
 - REST and `shl pr` work on one repository, that of the path or the remote. For a proposal that another repository of the family has, the `404 proposal_not_found` names it: `proposal #7 is in nea/shelter+wiki, not in nea/shelter`. Who can't read the project gets `project_not_found`, as for a missing one.
-- A change in a subproject also touches the live stamp of the parent, so an open page of the parent refreshes.
+- A change in a subproject also touches the live stamp of the parent, and so does creating, moving, or deleting the subproject, so an open page of the parent refreshes.
 - A docs change that goes with a code change is a second proposal that depends on the first. See [linked-proposals.md](linked-proposals.md).
 
 ### Pages of a subproject
@@ -95,7 +102,7 @@ Git, `shl`, and REST addresses of a subproject don't redirect.
 
 Subprojects use the parent's merge role, approval, signature, and conflict rules, and its rule for direct pushes to trunk, with two differences:
 
-- **Pinned bookmarks are protected.** Otherwise any signed-in user could change published docs without review. A bookmark that a release pins takes the same direct pushes as trunk: from project admins, if the project allows it, with the parent's signature and conflict rules ([proposals.md](proposals.md), D1). Proposals to it merge with the usual gates. Nobody can delete it, neither with a push nor with a merge (`409 bookmark_pinned`). A merge that lands a pinned bookmark somewhere else leaves the bookmark where it is, and one that lands only a part of it is refused. The protection starts with the first pin and ends when the last one is dropped. Other bookmarks stay open to every user who can read the project.
+- **Pinned bookmarks are protected.** Otherwise any signed-in user could change published docs without review. A bookmark that a release pins takes the same direct pushes as trunk: from project admins, if the project allows it, with the parent's signature and conflict rules ([proposals.md](proposals.md), D1). Proposals to it merge with the usual gates. Nobody can delete it, neither with a push nor with a merge (`409 bookmark_pinned`). A merge that lands a pinned bookmark somewhere else leaves the bookmark where it is, and one that lands only a part of it is refused if it would rewrite the rest. The same holds for the default bookmark of every project (`409 bookmark_in_use`), so merging the wiki's trunk into a release's bookmark never rewrites trunk. The protection starts with the first pin and ends when the last one is dropped. Other bookmarks stay open to every user who can read the project.
 - **A wiki doesn't require checks.** It may have no flake, so the parent's required checks could never pass. The server queues no sandbox job for a wiki, neither for its trunk and proposals nor for its Flake page, and nobody can start one.
 
 ## Wiki

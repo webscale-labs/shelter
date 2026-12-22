@@ -948,8 +948,228 @@ async fn a_fixed_change_keeps_its_commit_through_rewrites_and_prune() {
     assert!(known(side) && known(&rewritten) && !known(second));
     assert_shows(&f.release(&f.bob, "v1").await.1, fixed(&change(3)), side);
 
-    // Setting the version again takes the commit that the change has by then.
+    // Setting the version again keeps the commit, however a revision names the change.
+    for name in [&change(3), &change(3)[..8], "page"] {
+        assert_shows(&f.set("v1", fixed(name)).await, fixed(&change(3)), side);
+    }
+    // Only the ID of another commit of the change moves the release there, and back.
+    let (new, old) = (hex::encode(&rewritten), hex::encode(side));
+    for (name, commit) in [
+        (new.clone(), &rewritten),
+        (format!("commit_id({old})"), side),
+        (new[..12].to_owned(), &rewritten),
+        (change(3), &rewritten),
+    ] {
+        assert_shows(&f.set("v1", fixed(&name)).await, fixed(&change(3)), commit);
+    }
+    // A change that has no commit any more is still the one that the release shows.
+    f.pushes(&f.bob, vec![update("page", Some(&rewritten), None)]).await;
     assert_shows(&f.set("v1", fixed(&change(3))).await, fixed(&change(3)), &rewritten);
+    let (status, body) = f.try_set(&f.maintainer, "v1", fixed(&change(3)[..8])).await;
+    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "wiki_version_not_found"));
+    // Another change is another version.
+    assert_shows(&f.set("v1", fixed("main")).await, fixed(&change(1)), first);
+}
+
+/// One maintainer saves a fixed version unchanged while another one updates it.
+#[tokio::test]
+async fn an_unchanged_save_never_undoes_an_update() {
+    let f = Fixture::at_path("nea/updated").await;
+    let Pages { first, side, .. } = &f.pages;
+    f.pushes(&f.bob, vec![update("page", None, Some(side))]).await;
+    f.publish("v1", fixed("page")).await;
+    let mut objects = Objects::new();
+    let rewritten = objects.commit_files(3, &[first], "side", &[("side.md", "rewritten\n")]);
+    push_pack(&f.app, &f.wiki, objects.finish(), vec![force("page", &rewritten)]).await;
+
+    let (app, token) = (f.app.clone(), f.maintainer.bearer());
+    let uri = format!("/api/v1/projects/{}/releases/v1", f.path);
+    let mut updated = json!({ "wiki": fixed(&hex::encode(&rewritten)) }).to_string();
+    let hook: hooks::After = Box::new(move |step| {
+        assert_eq!(step, Step::Wiki);
+        // The update runs the hook too.
+        let body = std::mem::take(&mut updated);
+        let (app, token, uri) = (app.clone(), token.clone(), uri.clone());
+        Box::pin(async move {
+            if !body.is_empty() {
+                let reply = send_as(&app, "PATCH", &uri, Some(&token), body).await;
+                assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+            }
+            Ok(())
+        })
+    });
+    hooks::AFTER.lock().insert(f.path.to_owned(), hook);
+    let (status, body) = f.try_set(&f.maintainer, "v1", fixed(&change(3))).await;
+    hooks::AFTER.lock().remove(f.path);
+    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "stale_state"), "{body}");
+    assert_shows(&f.release(&f.bob, "v1").await.1, fixed(&change(3)), &rewritten);
+}
+
+/// Anyone can push a bookmark with the name of a tag, and the release takes it. The answers say
+/// whether the wiki's trunk has its commit.
+#[tokio::test]
+async fn releases_say_when_their_docs_are_not_in_trunk() {
+    let f = Fixture::new().await;
+    let Pages { first, second, side, .. } = &f.pages;
+    f.pushes(&f.alice, vec![update("main", Some(first), Some(second))]).await;
+    let updates = [("v1", side), ("v2", first), ("v3", second)];
+    let updates = updates.map(|(name, commit)| update(name, None, Some(commit)));
+    f.pushes(&f.bob, updates.to_vec()).await;
+    let outside = |release: &Value| release["wikiOutsideTrunk"].as_bool().unwrap();
+    for (tag, wiki, expected) in [
+        ("v1", Value::Null, true),
+        ("v2", Value::Null, false),
+        ("v3", Value::Null, false),
+        ("v4", Value::Null, false),
+        ("v5", fixed(&hex::encode(side)), true),
+        ("v6", fixed(&hex::encode(first)), false),
+        ("v7", none(), false),
+    ] {
+        assert_eq!(outside(&f.publish(tag, wiki).await), expected, "{tag}");
+        assert_eq!(outside(&f.release(&f.bob, tag).await.1), expected, "{tag}");
+    }
+    let (_, list) = f.releases(&f.bob, "GET", "releases", Value::Null).await;
+    let listed: Vec<bool> = list["releases"].as_array().unwrap().iter().map(outside).collect();
+    assert_eq!(listed, [false, false, true, false, false, false, true]);
+
+    // A review that lands the change in trunk ends it, as far as the commit stays the same.
+    f.pushes(&f.alice, vec![update("v2", Some(first), Some(side))]).await;
+    assert!(outside(&f.release(&f.bob, "v2").await.1));
+    f.pushes(&f.alice, vec![force("main", side)]).await;
+    for (tag, expected) in [("v1", false), ("v2", false), ("v3", true)] {
+        assert_eq!(outside(&f.release(&f.bob, tag).await.1), expected, "{tag}");
+    }
+}
+
+/// What the dialog of a published release and the release form show.
+#[tokio::test]
+async fn a_preview_shows_a_rewritten_change_and_docs_outside_trunk() {
+    let f = Fixture::new().await;
+    let Pages { first, side, .. } = &f.pages;
+    let updates = [("page", side), ("v2", side), ("v3", first)];
+    let updates = updates.map(|(name, commit)| update(name, None, Some(commit)));
+    f.pushes(&f.bob, updates.to_vec()).await;
+    f.publish("v1", fixed("page")).await;
+    let (state, _, context) = signed_in_leah(&f.store).await;
+    let viewer =
+        async || Extract::for_test(SignedIn::from_treat_request(&context, &state).await.unwrap());
+    let version = |kind, name: &str| WikiVersion {
+        kind,
+        name: Some(name.to_owned()).filter(|name| !name.is_empty()),
+    };
+    let preview = async |tag: &str, kind, name: &str| {
+        let (viewer, wiki) = (viewer().await, version(kind, name));
+        let shown = releases::preview_release_wiki(&state, viewer, PARENT.into(), tag.into(), wiki);
+        shown.await.unwrap().unwrap()
+    };
+
+    for (tag, outside) in [("v2", true), ("v3", false), ("v4", false)] {
+        let shown = preview(tag, WikiVersionKind::Tag, "").await;
+        assert_eq!((shown.creates, shown.outside_trunk), (tag == "v4", outside), "{tag}");
+    }
+
+    let same = preview("v1", WikiVersionKind::Change, &change(3)).await;
+    assert!(same.outside_trunk && same.rewritten.is_none());
+    let mut objects = Objects::new();
+    let rewritten = objects.commit_files(3, &[first], "side", &[("side.md", "rewritten\n")]);
+    push_pack(&f.app, WIKI, objects.finish(), vec![force("page", &rewritten)]).await;
+    let (old, new) = (hex::encode(side), hex::encode(&rewritten));
+    let current = format!("commit_id({new})");
+    // At first `v2` still has the old commit, so the change has two.
+    for updates in [Vec::new(), vec![update("v2", Some(side), None)]] {
+        f.pushes(&f.bob, updates).await;
+        for (name, commit) in [(change(3), &old), (current.clone(), &new)] {
+            let shown = preview("v1", WikiVersionKind::Change, &name).await;
+            assert_eq!(&shown.commit.commit_id, commit, "{name}");
+            let both = shown.rewritten.unwrap();
+            assert_eq!((&both.pinned.commit_id, &both.current.commit_id), (&old, &new));
+        }
+    }
+    // A new release has nothing to keep.
+    let shown = preview("v4", WikiVersionKind::Change, &change(3)).await;
+    assert!(shown.commit.commit_id == new && shown.rewritten.is_none());
+
+    for (name, commit) in [(change(3), side), (current, &rewritten)] {
+        let form = ReleaseWikiForm {
+            path: PARENT.into(),
+            tag: "v1".into(),
+            wiki: version(WikiVersionKind::Change, &name),
+        };
+        let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
+        releases::save_release_wiki(&state, viewer().await, form).await.unwrap();
+        assert_shows(&f.release(&f.bob, "v1").await.1, fixed(&change(3)), commit);
+    }
+}
+
+#[tokio::test]
+async fn a_wiki_has_no_releases_of_its_own() {
+    let f = Fixture::new().await;
+    let (state, _, context) = signed_in_leah(&f.store).await;
+    let viewer =
+        async || Extract::for_test(SignedIn::from_treat_request(&context, &state).await.unwrap());
+    // The parent has a draft of the same tag.
+    let tag = "v0";
+    let draft = json!({ "tag": tag, "title": "Zero" });
+    let (status, _) = f.releases(&f.maintainer, "POST", "releases", draft.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let wiki = find_by_path(&f.state.db, WIKI).await.unwrap().unwrap().id;
+
+    let write = json!({ "tag": "v1", "title": "One", "publish": true });
+    for caller in [&f.dave, &f.alice, &f.bob] {
+        for (method, resource, body) in [
+            ("POST", "releases", write.clone()),
+            ("POST", "releases", draft.clone()),
+            ("PATCH", "releases/v0", json!({ "publish": true })),
+            ("PATCH", "releases/v0", json!({ "wiki": own() })),
+            ("DELETE", "releases/v0", json!({})),
+        ] {
+            let body = (method != "DELETE").then_some(body);
+            let reply = rest(&f.app, caller, method, WIKI, resource, &[], body).await;
+            let answer = reply.json();
+            let refused = (StatusCode::BAD_REQUEST, "no_releases");
+            assert_eq!((reply.status, code(&answer)), refused, "{method} {resource}");
+            assert!(answer["message"].as_str().unwrap().contains("Write one in nea/shelter."));
+        }
+    }
+    #[track_caller]
+    fn assert_refused(refused: ActionResult<()>) {
+        let Err(ActionError::Error(error)) = refused else {
+            panic!("not refused: {refused:?}");
+        };
+        assert!(error.to_string().contains("no releases of its own"), "{error}");
+    }
+    let form = ReleaseForm {
+        path: WIKI.into(),
+        draft: None,
+        tag: "v1".into(),
+        revision: String::new(),
+        title: "One".into(),
+        notes: String::new(),
+        packages: Vec::new(),
+        wiki: WikiVersion::default(),
+        publish: false,
+    };
+    let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
+    assert_refused(releases::save_release(&state, viewer().await, form).await);
+    let form = ReleaseWikiForm {
+        path: WIKI.into(),
+        tag: tag.into(),
+        wiki: WikiVersion::default(),
+    };
+    let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
+    assert_refused(releases::save_release_wiki(&state, viewer().await, form).await);
+    let deleted = releases::delete_release_draft(&state, viewer().await, WIKI.into(), tag.into());
+    assert_eq!(deleted.await.unwrap_err().code, "no_releases");
+
+    let written = release::Entity::find().all(&f.state.db).await.unwrap();
+    assert!(written.iter().all(|release| release.project_id != wiki));
+    assert!(view(&f.app, WIKI).await.tags.is_empty());
+    let list = rest(&f.app, &f.alice, "GET", WIKI, "releases", &[], None).await;
+    let empty = json!({ "releases": [], "total": 0, "drafts": [], "canMaintain": false });
+    assert_eq!((list.status, list.json()), (StatusCode::OK, empty));
+    let missing = rest(&f.app, &f.alice, "GET", WIKI, "releases/v1", &[], None).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(code(&missing.json()), "release_not_found");
 }
 
 #[tokio::test]

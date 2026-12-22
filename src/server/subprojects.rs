@@ -4,6 +4,8 @@
 //! `projects.parent_id` follows from it. A subproject never exists without its parent: it moves
 //! and is deleted with the parent, in the same storage transaction (`Storage::update_project`,
 //! `Storage::delete_project`, `Storage::delete_due`). It can be deleted by itself, but not moved.
+//! Its row can outlive it, when the row couldn't be deleted. The functions here leave out a row
+//! that storage has no project for, so the pages of the parent work without it.
 //!
 //! Its roles and merge rules are its parent's ([`projects::governing`]).
 //!
@@ -18,7 +20,7 @@
 use std::sync::Arc;
 
 use percent_encoding::percent_decode_str;
-use sea_orm::sea_query::{ExprTrait, SelectStatement, SimpleExpr};
+use sea_orm::sea_query::{Expr, ExprTrait, SelectStatement, SimpleExpr};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, JoinType, QueryFilter, QueryOrder,
     QuerySelect, QueryTrait, RelationTrait,
@@ -32,8 +34,9 @@ use crate::server::enums::WorkItemKind;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project::Project;
 use crate::server::projects;
+use crate::server::proposals::merge::uninterrupted;
 use crate::server::proposals::rows::project_id;
-use crate::server::storage::ProjectPath;
+use crate::server::storage::{ProjectId as StorageProjectId, ProjectPath};
 use crate::server::typeid::ProjectId;
 
 /// Whether the project at `path` is a wiki. The server runs no sandbox checks for one.
@@ -43,10 +46,18 @@ pub fn is_wiki(path: &str) -> bool {
         .is_some_and(|kind| kind == SubprojectKind::Wiki)
 }
 
+/// The SQL condition of a `projects` row whose project storage has at its path.
+const STORED: &str = "EXISTS (SELECT 1 FROM shelter_projects s WHERE s.path = projects.path)";
+
+/// The condition of the `projects` rows of the subprojects of the project `parent`.
+fn below(parent: &ProjectId) -> SimpleExpr {
+    let child = project::Column::ParentId.eq(parent.clone());
+    child.and(Expr::cust(STORED))
+}
+
 /// The condition of the `projects` rows of the family of the project `parent`.
 fn in_family(parent: &ProjectId) -> SimpleExpr {
-    let id = project::Column::Id.eq(parent.clone());
-    id.or(project::Column::ParentId.eq(parent.clone()))
+    project::Column::Id.eq(parent.clone()).or(below(parent))
 }
 
 /// A subquery: the IDs of the project `parent` and its subprojects. `parent` is no subproject
@@ -61,7 +72,7 @@ pub(crate) fn family_ids(parent: &ProjectId) -> SelectStatement {
 
 /// [`family_ids`] for a query written in SQL. `parent` is an SQL expression, which appears twice.
 pub(crate) fn family_sql(parent: &str) -> String {
-    format!("(SELECT id FROM projects WHERE id = {parent} OR parent_id = {parent})")
+    format!("(SELECT id FROM projects WHERE id = {parent} OR parent_id = {parent} AND {STORED})")
 }
 
 /// The family of `project`: the project that is no subproject first, then its subprojects.
@@ -82,7 +93,7 @@ pub async fn wiki<C: ConnectionTrait>(
     project: &project::Model,
 ) -> Result<Option<project::Model>, DbErr> {
     let subprojects = project::Entity::find()
-        .filter(project::Column::ParentId.eq(project.id.clone()))
+        .filter(below(&project.id))
         .all(db)
         .await?;
     Ok(subprojects.into_iter().find(|row| is_wiki(&row.path)))
@@ -169,27 +180,40 @@ pub fn page_redirect(uri: &Uri) -> treat::Result<Option<String>> {
     }))
 }
 
-/// Creates the empty subproject `slug` of `parent`, with its row, which has no owner. The slug
-/// must name a [`SubprojectKind`]. The caller has checked that the user may do this.
+/// Creates the empty subproject `slug` of `parent`, with its row, which has no owner, or neither
+/// of them, as [`projects::create`] does. The slug must name a [`SubprojectKind`]. The caller has
+/// checked that the user may do this.
 ///
 /// Fails with `project_exists` if the parent has this subproject, and with `project_not_found`
 /// or `project_id_mismatch` if the parent was moved or deleted since the caller loaded it.
-pub async fn create(state: &AppState, parent: &Project, slug: &str) -> ApiResult<Arc<Project>> {
+pub async fn create(
+    state: &AppState,
+    parent: &Arc<Project>,
+    slug: &str,
+) -> ApiResult<Arc<Project>> {
     if SubprojectKind::from_slug(slug).is_none() {
         return Err(ApiError::bad_request(
             "unknown_subproject_kind",
             format!("{slug:?} is not a kind of subproject"),
         ));
     }
-    state
-        .registry
-        .create_subproject(parent, slug, async |project: &Project| {
-            let mut row = projects::from_info(&project.info(), project.config.created_at_millis)
-                .ok_or_else(|| {
-                    ApiError::internal(format!("project {} has a bad record", project.key))
-                })?;
-            row.parent_id = Some(project_id(parent));
-            Ok(projects::insert(state, row).await?)
-        })
-        .await
+    let (state, parent, slug) = (state.clone(), parent.clone(), slug.to_owned());
+    uninterrupted(async move {
+        let mirror = async |project: &Project| {
+            let mut row = projects::new_row(project)?;
+            row.parent_id = Some(project_id(&parent));
+            Ok(projects::insert(&state, row).await?)
+        };
+        let undo = async |stored: &[(StorageProjectId, ProjectPath)]| {
+            projects::remove(&state, stored).await;
+        };
+        let registry = &state.registry;
+        let created = registry
+            .create_subproject(&parent, &slug, mirror, undo)
+            .await?;
+        // The pages of the parent show it.
+        state.live.touch(created.key.as_str()).await;
+        Ok(created)
+    })
+    .await
 }

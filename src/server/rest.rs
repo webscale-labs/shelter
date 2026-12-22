@@ -94,8 +94,9 @@
 //! `close_issues`) and answers a
 //! [`MergeResult`](crate::server::proposals::merge::MergeResult); a dry run publishes nothing.
 //! It fails with `409` `not_mergeable`, `merge_conflict`, `signature_required`,
-//! `bookmark_in_use`, or `stale_state` (also when the head is no longer `head_commit_id`)
-//! ([`merge`](crate::server::proposals::merge)).
+//! `bookmark_in_use` or `bookmark_pinned` (it would delete or rewrite the project's default
+//! bookmark, or one that a release pins), or `stale_state` (also when the head is no longer
+//! `head_commit_id`) ([`merge`](crate::server::proposals::merge)).
 //!
 //! `POST proposals/{n}/merge-set?dry_run=true|false` merges a proposal after every unmerged one it
 //! depends on ([`links`](crate::server::proposals::links)). A dry run takes no body and answers the
@@ -108,7 +109,8 @@
 //! of the first merge.
 //!
 //! Release writes ([`releases`](crate::server::releases)) need a maintainer (`403 forbidden`)
-//! and answer with a [`ReleaseView`](crate::server::releases::ReleaseView):
+//! and a project that is no subproject (`400 no_releases`), and answer with a
+//! [`ReleaseView`](crate::server::releases::ReleaseView):
 //!
 //! | Write | Body | Effect |
 //! | --- | --- | --- |
@@ -121,6 +123,12 @@
 //! `{ "kind": "change", "name": "kxqpzsnm" }`, or `{ "kind": "none" }`. A version that can't be
 //! pinned is `400 bad_wiki_version`, `404 wiki_not_found` or `wiki_version_not_found`, or `409`
 //! `wiki_version_required` or `wiki_conflicted` ([`release_pins`](crate::server::release_pins)).
+//!
+//! A published release that shows a change keeps its commit (`wikiCommit`) when `wiki` names the
+//! same change again, so writing back what was read changes nothing. To move it to another commit
+//! of the change, name that commit: `{ "kind": "change", "name": "<commit ID>" }`.
+//! `wikiOutsideTrunk` says that `wikiCommit` isn't in the history of the wiki's trunk, so nobody
+//! may have reviewed it.
 //!
 //! Other writes answer `404 not_found`.
 //!

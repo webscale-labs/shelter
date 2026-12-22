@@ -76,13 +76,9 @@ pub(crate) async fn delete_due(
     state: &AppState,
     now: i64,
 ) -> ApiResult<Vec<(ProjectId, ProjectPath)>> {
-    let registry = &state.registry;
     let mut deleted = Vec::new();
-    for id in registry.storage().due_deletions(now).await? {
-        let family = registry.delete_due(id, now, async |ids: &[ProjectId]| {
-            projects::remove(state, ids).await
-        });
-        deleted.extend(family.await?);
+    for id in state.registry.storage().due_deletions(now).await? {
+        deleted.extend(projects::delete_due(state, id, now).await?);
     }
     Ok(deleted)
 }

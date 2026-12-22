@@ -14,11 +14,12 @@
 //!    `409 stale_state`. Each of `G_1..G_m` must be `mergeable` for the caller (approvals count
 //!    only maintainers, and every proposal this one depends on must have merged,
 //!    [`service::evaluate`]), else `409 not_mergeable` with the gate report of those groups as
-//!    `details.groups`. A final merge with `delete_bookmark` may not delete the project's default
-//!    bookmark or a bookmark another draft or open proposal uses (`409 bookmark_in_use`), nor one
-//!    that a release pins (`409 bookmark_pinned`). A merge never moves a pinned source bookmark
-//!    either: a final one leaves it where it is, and a partial one that would rewrite it is
-//!    `409 bookmark_pinned`.
+//!    `details.groups`. A merge neither deletes nor moves a source bookmark that is the project's
+//!    default one or that a release pins ([`Protected`]). A final merge leaves it where it is.
+//!    With `delete_bookmark`, or for a part of the stack that would rewrite the bookmark, the
+//!    merge is refused: `409 bookmark_in_use` for the default bookmark, `409 bookmark_pinned` for
+//!    a pinned one. `delete_bookmark` is also `409 bookmark_in_use` for a bookmark that another
+//!    draft or open proposal uses.
 //! 2. **Rewrite**, a job on the current snapshot under the revset timeout. Commits that already
 //!    sit where they belong are kept: a group whose base is the target is fast-forwarded, so its
 //!    commits (and signatures) stay; so does a root of the stack that has the target among its
@@ -42,9 +43,9 @@
 //!    [`Authority::Server`]: the target bookmark moves (compare-and-swap) to the new target; the
 //!    source ref is always compare-and-swapped from the planned head, also when it stays (an
 //!    anonymous proposal's `pr-N` moves to the new head, or is deleted after its final group; a
-//!    bookmark source moves, or is deleted after the final group with `delete_bookmark`). The
-//!    old head and the original tip of each landed group are pinned, so the commits a merge
-//!    replaced stay readable. A `STALE` target (a concurrent push to it) clears the intent and
+//!    bookmark source moves, unless it is protected, or is deleted after the final group with
+//!    `delete_bookmark`). The old head and the original tip of each landed group are pinned, so
+//!    the commits a merge replaced stay readable. A `STALE` target (a concurrent push to it) clears the intent and
 //!    retries from step 1, at most [`ATTEMPTS`] times, then `409 stale_state`; a `STALE` source
 //!    (the proposal moved) clears it and is `409 stale_state` at once. The intent then records
 //!    the operation.
@@ -162,8 +163,8 @@ pub struct MergeRequest {
     pub message: Option<String>,
     /// Deletes a bookmark proposal's source bookmark when its final group lands; refused for
     /// the project's default bookmark and for a bookmark another draft or open proposal uses as
-    /// its source or target (`409 bookmark_in_use`). An anonymous proposal's `pr-N` is always
-    /// deleted then.
+    /// its source or target (`409 bookmark_in_use`), and for one that a release pins
+    /// (`409 bookmark_pinned`). An anonymous proposal's `pr-N` is always deleted then.
     #[serde(default)]
     pub delete_bookmark: bool,
     /// Closes the linked issues when the final group lands; defaults to true.
@@ -382,7 +383,7 @@ pub mod hooks {
         LazyLock::new(Default::default);
 
     /// Runs the hook at `key`, if there is one.
-    pub(super) async fn run<T>(hooks: &Hooks<T>, key: &str) -> Option<T> {
+    pub(crate) async fn run<T>(hooks: &Hooks<T>, key: &str) -> Option<T> {
         let future = hooks.lock().get_mut(key).map(|hook| hook());
         match future {
             Some(future) => Some(future.await),
@@ -470,9 +471,10 @@ pub async fn merge(
 }
 
 /// Runs `work` in a task of its own, which goes on when the request that waits for it is dropped:
-/// a merge doesn't stop between its operation and its rows, nor a set between two merges. A panic
-/// of `work` goes on in the caller.
-pub(super) async fn uninterrupted<T: Send + 'static>(
+/// a merge doesn't stop between its operation and its rows, nor a set between two merges, nor a
+/// change of a project between storage and its rows ([`crate::server::projects`]). A panic of
+/// `work` goes on in the caller.
+pub(crate) async fn uninterrupted<T: Send + 'static>(
     work: impl Future<Output = ApiResult<T>> + Send + 'static,
 ) -> ApiResult<T> {
     match tokio::spawn(work.in_current_span()).await {
@@ -733,11 +735,10 @@ async fn plan_loaded(
         && request.delete_bookmark
         && proposal.source_kind == ProposalSourceKind::Bookmark
     {
-        ensure_deletable(state, target, number, &proposal.source_ref).await?;
-        if let Some(tags) = pinned_source(target, proposal).await? {
-            let why = "so merging can't delete it";
-            return Err(push::bookmark_pinned(&proposal.source_ref, &tags, why));
+        if let Some(protected) = protected_source(target, proposal).await? {
+            return Err(protected.refusal(&proposal.source_ref, "so merging can't delete it"));
         }
+        ensure_unused(state, target, number, &proposal.source_ref).await?;
     }
 
     let settings = &inputs.rules;
@@ -799,12 +800,12 @@ async fn plan_loaded(
         .unwrap_or_else(|| rewritten.new_target.clone());
     if !delete_source
         && new_head != old_head
-        && let Some(tags) = pinned_source(target, proposal).await?
+        && let Some(protected) = protected_source(target, proposal).await?
     {
         if !final_merge {
             let why = "and merging only a part would rewrite it; merge all of it, or propose \
                        the changes from another bookmark";
-            return Err(push::bookmark_pinned(&proposal.source_ref, &tags, why));
+            return Err(protected.refusal(&proposal.source_ref, why));
         }
         new_head = old_head.clone();
     }
@@ -928,34 +929,50 @@ fn signed_commits(
         .collect()
 }
 
-/// The tags of the releases that pin the source bookmark of `proposal`, if any do.
-async fn pinned_source(
+/// Why a merge leaves its source bookmark where it is. Only a merge into such a bookmark, and a
+/// push that its rules allow, may change it ([`push`]).
+enum Protected {
+    /// It is the project's default bookmark.
+    Default,
+    /// The releases with these tags pin it.
+    Pinned(Vec<String>),
+}
+
+impl Protected {
+    /// The refusal to delete or rewrite `bookmark`. `why` ends the message.
+    fn refusal(&self, bookmark: &str, why: &str) -> ApiError {
+        match self {
+            Self::Default => push::default_bookmark_in_use(bookmark, why),
+            Self::Pinned(tags) => push::bookmark_pinned(bookmark, tags, why),
+        }
+    }
+}
+
+/// Whether the source bookmark of `proposal` is protected. [`push::publish`] checks it again when
+/// it writes the operation.
+async fn protected_source(
     target: &service::Target,
     proposal: &proposal::Model,
-) -> ApiResult<Option<Vec<String>>> {
+) -> ApiResult<Option<Protected>> {
     if proposal.source_kind != ProposalSourceKind::Bookmark {
         return Ok(None);
     }
+    if proposal.source_ref == target.row.default_bookmark {
+        return Ok(Some(Protected::Default));
+    }
     let project = &target.project;
     let mut pinned = project.storage.pinned_bookmarks(project.id).await?;
-    Ok(pinned.remove(&proposal.source_ref))
+    Ok(pinned.remove(&proposal.source_ref).map(Protected::Pinned))
 }
 
-/// Fails unless a final merge may delete the source bookmark `bookmark` of proposal
-/// `#number`: not the project's default bookmark, and no other draft or open proposal uses it as
-/// its source or target (`409 bookmark_in_use`). [`plan_loaded`] checks release pins.
-async fn ensure_deletable(
+/// Fails with `409 bookmark_in_use` if a draft or open proposal other than `#number` uses
+/// `bookmark` as its source or target.
+async fn ensure_unused(
     state: &AppState,
     target: &service::Target,
     number: i32,
     bookmark: &str,
 ) -> ApiResult<()> {
-    if bookmark == target.row.default_bookmark {
-        return Err(ApiError::conflict(
-            "bookmark_in_use",
-            format!("{bookmark} is the project's default bookmark and cannot be deleted"),
-        ));
-    }
     let active = rows::active(&state.db, &target.row.id).await?;
     if let Some(other) = active.iter().find(|other| {
         other.number != number

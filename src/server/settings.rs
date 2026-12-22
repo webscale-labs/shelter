@@ -232,19 +232,17 @@ async fn apply_settings(
     // An unchanged bookmark stays out of the update, so it cannot undo a concurrent change.
     let default_bookmark =
         (form.default_bookmark != project.default_bookmark).then_some(form.default_bookmark);
-    state
-        .registry
-        .update(
-            &path,
-            Ok(Some(projects::storage_id(&project))),
-            pb::UpdateProjectRequest {
-                description: Some(form.description.trim().to_owned()),
-                default_bookmark,
-                ..Default::default()
-            },
-            async |updated: &[(pb::ProjectInfo, i64)]| projects::edit(state, updated).await,
-        )
-        .await?;
+    projects::update(
+        state,
+        &path,
+        Ok(Some(projects::storage_id(&project))),
+        pb::UpdateProjectRequest {
+            description: Some(form.description.trim().to_owned()),
+            default_bookmark,
+            ..Default::default()
+        },
+    )
+    .await?;
     if !rules_changed {
         return Ok(());
     }
@@ -386,16 +384,8 @@ pub async fn rename_project(
         path: Some(to.clone()),
         ..Default::default()
     };
-    let renamed = state
-        .registry
-        .update(
-            &from,
-            Ok(Some(projects::storage_id(&project))),
-            request,
-            async |updated: &[(pb::ProjectInfo, i64)]| projects::edit(state, updated).await,
-        )
-        .await;
-    match renamed {
+    let id = Ok(Some(projects::storage_id(&project)));
+    match projects::update(state, &from, id, request).await {
         Ok(_) => {}
         Err(err) if err.code == error_code::PROJECT_EXISTS => {
             return Err(field_issue(err.code, format!("{to} already exists"))
@@ -474,6 +464,8 @@ mod tests {
                     default_bookmark: "main".into(),
                     ..Default::default()
                 },
+                async |_| Ok(()),
+                async |_| (),
             )
             .await
             .unwrap();

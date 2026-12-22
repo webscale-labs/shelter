@@ -1276,6 +1276,7 @@ fn project_info(key: &ProjectPath, config: &pb::ProjectConfig, op_seq: u64) -> p
         description: config.description.clone(),
         created_at_millis: config.created_at_millis,
         op_seq,
+        subprojects: Vec::new(),
     }
 }
 
@@ -1337,9 +1338,14 @@ impl Registry {
         &self.storage
     }
 
+    /// The project at `key`. A loaded one that storage has replaced by another project is dropped:
+    /// another server process deleted or moved it, and created the project that has the path now.
     pub async fn get(&self, key: &ProjectPath) -> ApiResult<Arc<Project>> {
+        let (id, _) = self.stored(key, Ok(None)).await?;
         let mut projects = self.projects.lock().await;
-        if let Some(project) = projects.get(key) {
+        if let Some(project) = projects.get(key)
+            && project.id == id
+        {
             project.touch();
             return Ok(project.clone());
         }
@@ -1356,11 +1362,14 @@ impl Registry {
         Ok(project)
     }
 
-    /// Creates an ordinary project. A subproject path is refused with `bad_project_path`.
+    /// Creates an ordinary project, with the row that `mirror` writes ([`Registry::store_new`]).
+    /// A subproject path is refused with `bad_project_path`.
     pub async fn create(
         &self,
         key: &ProjectPath,
         request: pb::CreateProjectRequest,
+        mirror: impl AsyncFnOnce(&Project) -> ApiResult<()>,
+        undo: impl AsyncFnOnce(&[(ProjectId, ProjectPath)]),
     ) -> ApiResult<Arc<Project>> {
         if let Some(parent) = key.parent() {
             return Err(ApiError::bad_request(
@@ -1368,7 +1377,47 @@ impl Registry {
                 format!("{key} is a subproject path of {parent}; no project can be created there"),
             ));
         }
-        let mut projects = self.projects.lock().await;
+        let projects = self.projects.lock().await;
+        self.store_new(projects, key, request, mirror, undo).await
+    }
+
+    /// Creates the empty subproject `slug` of `parent`, in the parent's object format, with the
+    /// row that `mirror` writes ([`Registry::store_new`]). Fails with `project_not_found` or
+    /// `project_id_mismatch` if `parent` was moved or deleted since the caller loaded it.
+    pub async fn create_subproject(
+        &self,
+        parent: &Project,
+        slug: &str,
+        mirror: impl AsyncFnOnce(&Project) -> ApiResult<()>,
+        undo: impl AsyncFnOnce(&[(ProjectId, ProjectPath)]),
+    ) -> ApiResult<Arc<Project>> {
+        let key = parent.key.subproject(slug).ok_or_else(|| {
+            ApiError::bad_request(
+                "bad_project_path",
+                format!("{} can't have a subproject {slug:?}", parent.key),
+            )
+        })?;
+        let projects = self.projects.lock().await;
+        self.stored(&parent.key, Ok(Some(parent.id))).await?;
+        let request = pb::CreateProjectRequest {
+            object_format: parent.config.object_format.clone(),
+            ..Default::default()
+        };
+        self.store_new(projects, &key, request, mirror, undo).await
+    }
+
+    /// Stores a new project at `key`, and has `mirror` write its live row. Like
+    /// [`Registry::update`], the registry stays locked until then, so neither the project nor its
+    /// parent can go in between. If `mirror` fails, the project is deleted again, so that the
+    /// caller can try once more, and `undo` removes what there is of its row.
+    async fn store_new(
+        &self,
+        mut projects: tokio::sync::MutexGuard<'_, HashMap<ProjectPath, Arc<Project>>>,
+        key: &ProjectPath,
+        request: pb::CreateProjectRequest,
+        mirror: impl AsyncFnOnce(&Project) -> ApiResult<()>,
+        undo: impl AsyncFnOnce(&[(ProjectId, ProjectPath)]),
+    ) -> ApiResult<Arc<Project>> {
         let project = Project::create(
             self.storage.clone(),
             key.clone(),
@@ -1377,44 +1426,17 @@ impl Registry {
             self.caches.clone(),
         )
         .await?;
+        if let Err(err) = mirror(&project).await {
+            match self.storage.delete_project(project.id).await {
+                Ok(deleted) => self.forget(projects, &deleted, undo).await,
+                Err(kept) => {
+                    tracing::error!(project = %key, "a project without a row stays: {}", kept.message);
+                }
+            }
+            return Err(err);
+        }
         let project = Arc::new(project);
         projects.insert(key.clone(), project.clone());
-        Ok(project)
-    }
-
-    /// Creates the empty subproject `slug` of `parent`, in the parent's object format. Fails with
-    /// `project_not_found` or `project_id_mismatch` if `parent` was moved or deleted since the
-    /// caller loaded it. Like [`Registry::update`], the registry stays locked until `mirror` has
-    /// written the live row, so the parent can't go in between; an error of `mirror` leaves the
-    /// subproject without its row until the next start.
-    pub async fn create_subproject(
-        &self,
-        parent: &Project,
-        slug: &str,
-        mirror: impl AsyncFnOnce(&Project) -> ApiResult<()>,
-    ) -> ApiResult<Arc<Project>> {
-        let key = parent.key.subproject(slug).ok_or_else(|| {
-            ApiError::bad_request(
-                "bad_project_path",
-                format!("{} can't have a subproject {slug:?}", parent.key),
-            )
-        })?;
-        let mut projects = self.projects.lock().await;
-        self.stored(&parent.key, Ok(Some(parent.id))).await?;
-        let project = Project::create(
-            self.storage.clone(),
-            key.clone(),
-            pb::CreateProjectRequest {
-                object_format: parent.config.object_format.clone(),
-                ..Default::default()
-            },
-            self.limits.clone(),
-            self.caches.clone(),
-        )
-        .await?;
-        let project = Arc::new(project);
-        projects.insert(key, project.clone());
-        mirror(&project).await?;
         Ok(project)
     }
 
@@ -1505,8 +1527,8 @@ impl Registry {
     /// Deletes the project at `key` and its subprojects, with their operations, packs and clone
     /// snapshots. `guard` is the parsed `project_id` guard, checked once the project is known to
     /// exist (§5.14). Like [`Registry::update`], the registry stays locked until `mirror` has
-    /// removed the live rows, whose IDs it gets. If the process stops before that,
-    /// `projects::reconcile` removes them at the next start.
+    /// removed the live rows of the deleted projects, whose IDs and paths it gets. If the process
+    /// stops before that, `projects::reconcile` removes them at the next start.
     ///
     /// Requests in flight on a deleted project keep their [`Project`]: their writes fail with
     /// `project_not_found` (foreign keys), and so do their reads of a released pack.
@@ -1514,7 +1536,7 @@ impl Registry {
         &self,
         key: &ProjectPath,
         guard: ApiResult<Option<ProjectId>>,
-        mirror: impl AsyncFnOnce(&[ProjectId]),
+        mirror: impl AsyncFnOnce(&[(ProjectId, ProjectPath)]),
     ) -> ApiResult<()> {
         let projects = self.projects.lock().await;
         let (id, _) = self.stored(key, guard).await?;
@@ -1534,7 +1556,7 @@ impl Registry {
         &self,
         id: ProjectId,
         now: i64,
-        mirror: impl AsyncFnOnce(&[ProjectId]),
+        mirror: impl AsyncFnOnce(&[(ProjectId, ProjectPath)]),
     ) -> ApiResult<Vec<(ProjectId, ProjectPath)>> {
         // Hold the registry across the delete, as [`Registry::delete`] does, so a request that
         // loads the project cannot slip a stale copy in after it is gone.
@@ -1553,7 +1575,7 @@ impl Registry {
         &self,
         mut projects: tokio::sync::MutexGuard<'_, HashMap<ProjectPath, Arc<Project>>>,
         deleted: &[(ProjectId, ProjectPath)],
-        mirror: impl AsyncFnOnce(&[ProjectId]),
+        mirror: impl AsyncFnOnce(&[(ProjectId, ProjectPath)]),
     ) {
         projects.retain(|path, project| {
             deleted
@@ -1563,13 +1585,12 @@ impl Registry {
         for (_, path) in deleted {
             tracing::info!(project = %path, "deleted project");
         }
-        let ids: Vec<ProjectId> = deleted.iter().map(|(id, _)| *id).collect();
-        mirror(&ids).await;
+        mirror(deleted).await;
         drop(projects);
         // After the registry is unlocked: the jj cache is derived data, and in-flight reads of
         // the project may still hold its lock.
-        for id in ids {
-            jj_repo::delete_cache(self.storage.jj_dir(id)).await;
+        for (id, _) in deleted {
+            jj_repo::delete_cache(self.storage.jj_dir(*id)).await;
         }
     }
 

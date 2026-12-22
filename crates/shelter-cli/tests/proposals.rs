@@ -69,6 +69,8 @@ struct ServerState {
     /// The project that has the proposal, by number, for those that another
     /// project of the same family has.
     elsewhere: BTreeMap<u64, &'static str>,
+    /// The paths of the project's subprojects.
+    subprojects: Vec<String>,
     links: Vec<MockLink>,
     /// The pack lists of the accepted anonymous creates.
     created_packs: Vec<Vec<String>>,
@@ -320,6 +322,9 @@ impl ServerState {
         if path == OTHER {
             return self.others.get(number).map(String::as_str);
         }
+        if self.elsewhere.get(number).is_some_and(|holder| holder == path) {
+            return Some("Elsewhere");
+        }
         (path == PROJECT)
             .then(|| self.rest.get(*number as usize - 1))
             .flatten()
@@ -358,8 +363,14 @@ impl ServerState {
             (status, serde_json::json!({"code": code, "message": message}))
         };
         let (path, number) = request["to"].as_str().unwrap().rsplit_once('#').unwrap();
-        let path = if path.is_empty() { PROJECT } else { path };
-        let to = (path.to_owned(), number.parse().unwrap());
+        let number = number.parse().unwrap();
+        // Any project of a family finds the proposal in the one that has it.
+        let path = match (path, self.elsewhere.get(&number)) {
+            ("" | PROJECT, Some(holder)) => holder,
+            ("", None) => PROJECT,
+            (path, _) => path,
+        };
+        let to = (path.to_owned(), number);
         if self.title_of(&to).is_none() {
             return refuse("404 Not Found", "proposal_not_found");
         }
@@ -701,9 +712,11 @@ fn handle(
             project_id: Bytes::from(vec![7; 16]),
             object_format: Some(common::git_format()),
             default_bookmark: "main".into(),
+            subprojects: state.subprojects.clone(),
             ..Default::default()
         }
         .encode_to_vec()),
+        ("DELETE", path) if path == project_prefix => ("204 No Content", PROTOBUF, Vec::new()),
         (method, path) if path.starts_with(&format!("{project_prefix}/")) => {
             let endpoint = &path[project_prefix.len() + 1..];
             match (method, endpoint) {
@@ -1659,6 +1672,65 @@ fn links_proposals_of_two_projects() {
             r#"("alice/demo", 2) related ("bob/api", 1)"#,
         ]
     );
+}
+
+/// The server lists a link to a proposal of the project's wiki under the
+/// wiki's path, however the reference named it.
+#[test]
+fn an_existing_link_to_a_wiki_proposal_is_recognized() {
+    let server = MockServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let alice = linkable(&shl, &tmp, &server);
+    {
+        let mut state = server.state.lock().unwrap();
+        state.elsewhere = BTreeMap::from([(7, "alice/demo+wiki")]);
+        state.others.insert(7, "Not that one".to_owned());
+    }
+    let (_, stderr) = shl.ok(&alice, &["pr", "--depends-on", "#7"]);
+    assert!(stderr.contains("Proposal #1 now depends on #7."), "{stderr}");
+    for reference in ["#7", "alice/demo#7", "alice/demo+wiki#7"] {
+        let (_, stderr) = shl.ok(&alice, &["pr", "--depends-on", reference]);
+        let already = format!("Proposal #1 already depends on {reference}.");
+        assert!(stderr.contains(&already), "{stderr}");
+    }
+    // Another kind is no such link, and neither is one to another project.
+    let stderr = shl.fails(&alice, &["pr", "--related", "#7"]);
+    assert!(stderr.contains("`link_exists`"), "{stderr}");
+    let (_, stderr) = shl.ok(&alice, &["pr", "--depends-on", "bob/api#7"]);
+    assert!(stderr.contains("Proposal #1 now depends on bob/api#7."), "{stderr}");
+    let state = server.state.lock().unwrap();
+    let linked: Vec<&str> = state.links.iter().map(|link| link.to.0.as_str()).collect();
+    assert_eq!(linked, ["alice/demo+wiki", "bob/api"]);
+}
+
+/// The confirmation of a deletion names the subprojects that go with the
+/// project.
+#[test]
+fn deleting_a_project_names_its_subprojects() {
+    let server = MockServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let url = server.project_url();
+    let deletions = || {
+        let writes = server.writes();
+        writes.iter().filter(|write| write.starts_with("DELETE")).count()
+    };
+    let delete = ["project", "delete", &url];
+    let alone = "deletes project alice/demo and all its history";
+    let family = "project alice/demo, its subproject alice/demo+wiki, and all their history";
+
+    let out = shl.interactive().run_with_stdin(tmp.path(), &delete, "no\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && stderr.contains(alone), "{stderr}");
+    server.state.lock().unwrap().subprojects = vec!["alice/demo+wiki".to_owned()];
+    let stderr = shl.fails(tmp.path(), &delete);
+    assert!(stderr.contains(&format!("Refusing to delete {family}")), "{stderr}");
+    assert_eq!(deletions(), 0);
+    let (_, stderr) =
+        shl.interactive().ok_with_stdin(tmp.path(), &delete, "alice/demo\n");
+    assert!(stderr.contains(&format!("permanently deletes {family}")), "{stderr}");
+    assert_eq!(deletions(), 1);
 }
 
 /// When a link of a new proposal fails, the proposal stays and is tracked,

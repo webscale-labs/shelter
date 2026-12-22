@@ -37,6 +37,8 @@ pub struct Shl {
     pub credentials: PathBuf,
     /// `$SHELTER_TOKEN`.
     token: Option<String>,
+    /// Answers prompts from its input, as in a terminal.
+    interactive: bool,
 }
 
 impl Shl {
@@ -48,6 +50,15 @@ impl Shl {
             config,
             credentials: dir.join("credentials.toml"),
             token: token.map(str::to_owned),
+            interactive: false,
+        }
+    }
+
+    /// This runner with prompts, which its input answers.
+    pub fn interactive(&self) -> Self {
+        Self {
+            interactive: true,
+            ..self.clone()
         }
     }
 
@@ -74,6 +85,7 @@ impl Shl {
             .env("SHELTER_CREDENTIALS", &self.credentials)
             .env("SHELTER_SERVERS", self.dir.join("servers.toml"))
             .env_remove("SHELTER_TOKEN")
+            .env("JJ_INTERACTIVE", if self.interactive { "1" } else { "0" })
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

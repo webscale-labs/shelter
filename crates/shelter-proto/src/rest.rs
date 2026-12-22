@@ -242,7 +242,8 @@ wire_enum! {
         /// The bookmark `name`, whose current target the release shows.
         Bookmark => "bookmark",
         /// The change `name` as it was when the version was set. A request can name it with any
-        /// revision of the wiki.
+        /// revision of the wiki. A release that shows the change already keeps its commit, unless
+        /// `name` is the ID of another commit of it.
         Change => "change",
         /// No version of the wiki.
         None => "none",
@@ -498,6 +499,9 @@ pub struct Release {
     pub wiki: Option<WikiVersion>,
     /// The commit of the wiki that a published release shows now.
     pub wiki_commit: Option<ReleaseCommit>,
+    /// `wiki_commit` isn't in the history of the wiki's trunk, so nobody may have reviewed it.
+    #[serde(default)]
+    pub wiki_outside_trunk: bool,
 }
 
 /// A commit of a [`Release`].

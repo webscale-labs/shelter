@@ -38,7 +38,7 @@
 //! A published release changes only in the version of the wiki that it shows, which a maintainer
 //! can set, change, and drop at any time, because a release may be older than the wiki
 //! ([`release_pins`]). Every other edit is `409 release_published`, and only drafts can be
-//! deleted. Tags are unique per project among releases, drafts included (`409 release_exists`).
+//! deleted. A subproject has no releases: writing one is `400 no_releases`. Tags are unique per project among releases, drafts included (`409 release_exists`).
 //! Everyone who may read the project may read its published releases and download their files: the
 //! source archive, and the NAR of each pinned package (also served by the project's binary cache,
 //! so `nix copy --from` fetches it with its dependencies); drafts are listed to maintainers only.
@@ -138,6 +138,8 @@ pub struct ReleaseView {
     /// The wiki's commit that a published release shows now; `None` without one, or if the server
     /// can't read it.
     pub wiki_commit: Option<CommitSummary>,
+    /// `wiki_commit` isn't in the history of the wiki's trunk, so nobody may have reviewed it.
+    pub wiki_outside_trunk: bool,
 }
 
 /// The release before another one, and the changes between them.
@@ -409,6 +411,22 @@ async fn project_row(state: &AppState, path: &ProjectPath) -> ApiResult<project:
         .ok_or_else(|| ApiError::project_not_found(path))
 }
 
+/// The project row of `path`, if `caller` may write its releases: it is no subproject
+/// (`400 no_releases`), whose docs the releases of its parent show, and `caller` maintains it.
+async fn writable(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+) -> ApiResult<project::Model> {
+    if let Some(parent) = path.parent() {
+        return Err(ApiError::bad_request(
+            "no_releases",
+            format!("{path} has no releases of its own. Write one in {parent}."),
+        ));
+    }
+    maintained(state, caller, path).await
+}
+
 /// The project row of `path`, if `caller` maintains it; else `403 forbidden`.
 async fn maintained(
     state: &AppState,
@@ -491,7 +509,7 @@ pub async fn list(
         releases,
         total: saturating_i64(total),
         drafts,
-        can_maintain: maintainer,
+        can_maintain: maintainer && path.parent().is_none(),
     })
 }
 
@@ -601,19 +619,19 @@ async fn published_views(
                 .into_iter()
                 .map(|artifact| artifact.download()),
         );
-        let (wiki, wiki_commit) = match wiki.remove(&row.id) {
-            Some(shown) => (Some(shown.version), shown.commit),
-            None => (None, None),
-        };
-        views.push(ReleaseView {
+        let mut view = ReleaseView {
             commit: info.as_ref().map(CommitSummary::from),
             signer,
             previous,
             downloads,
-            wiki,
-            wiki_commit,
             ..base_view(row, &names)
-        });
+        };
+        if let Some(shown) = wiki.remove(&row.id) {
+            view.wiki = Some(shown.version);
+            view.wiki_commit = shown.commit;
+            view.wiki_outside_trunk = shown.outside_trunk;
+        }
+        views.push(view);
     }
     Ok(views)
 }
@@ -701,6 +719,7 @@ fn base_view(
         has_flake: row.has_flake,
         wiki: None,
         wiki_commit: None,
+        wiki_outside_trunk: false,
     }
 }
 
@@ -821,7 +840,7 @@ pub async fn create(
     path: &ProjectPath,
     body: ReleaseBody,
 ) -> ApiResult<ReleaseView> {
-    let row = maintained(state, caller, path).await?;
+    let row = writable(state, caller, path).await?;
     let fields = Fields {
         tag: body.tag,
         revision: body.revision,
@@ -843,7 +862,7 @@ pub async fn update(
     tag: &str,
     patch: ReleasePatch,
 ) -> ApiResult<ReleaseView> {
-    let row = maintained(state, caller, path).await?;
+    let row = writable(state, caller, path).await?;
     let draft = find(state, &row, tag)
         .await?
         .ok_or_else(|| not_found(tag))?;
@@ -892,10 +911,12 @@ async fn set_wiki(
     published: release::Model,
     version: &WikiVersion,
 ) -> ApiResult<ReleaseView> {
-    let planned = release_pins::plan(state, row, &published.tag, version, true).await?;
+    let planned = release_pins::plan(state, row, &published.tag, version, Some(&published)).await?;
     if let Some(planned) = &planned {
         release_pins::prepare(state, planned, &published.tag).await?;
     }
+    #[cfg(test)]
+    hooks::after(path, hooks::Step::Wiki).await?;
     let txn = projects::write_txn(state).await?;
     release_pins::store(&txn, &published.id, planned.as_ref()).await?;
     let written = release::ActiveModel {
@@ -916,7 +937,7 @@ pub async fn delete(
     path: &ProjectPath,
     tag: &str,
 ) -> ApiResult<()> {
-    let row = maintained(state, caller, path).await?;
+    let row = writable(state, caller, path).await?;
     let draft = find(state, &row, tag)
         .await?
         .ok_or_else(|| not_found(tag))?;
@@ -996,7 +1017,7 @@ async fn save(
     model.updated_at = Set(now);
     let mut planned = None;
     if publish {
-        planned = release_pins::plan(state, row, &fields.tag, &fields.wiki, false).await?;
+        planned = release_pins::plan(state, row, &fields.tag, &fields.wiki, None).await?;
         let published = publish_tag(state, path, &fields).await?;
         if let Some(planned) = &planned {
             release_pins::prepare(state, planned, &fields.tag).await?;
@@ -1066,8 +1087,8 @@ pub mod hooks {
 
     pub type After = Box<dyn FnMut(Step) -> BoxFuture<'static, ApiResult<()>> + Send>;
 
-    /// Runs after each step of publishing a release of the project at the key's path, e.g. to
-    /// push in between, or to fail there.
+    /// Runs after each step of publishing a release of the project at the key's path, or of
+    /// setting its wiki version, e.g. to push in between, or to fail there.
     pub static AFTER: LazyLock<parking_lot::Mutex<HashMap<String, After>>> =
         LazyLock::new(Default::default);
 
@@ -1350,6 +1371,20 @@ pub struct WikiPreview {
     /// The wiki doesn't have the bookmark yet, so publishing creates it at `commit`.
     pub creates: bool,
     pub commit: CommitSummary,
+    /// `commit` isn't in the history of the wiki's trunk, so nobody may have reviewed it.
+    pub outside_trunk: bool,
+    /// The release shows this fixed change at another commit than the change has now. `commit` is
+    /// one of the two.
+    pub rewritten: Option<RewrittenChange>,
+}
+
+/// The two commits of a fixed change that was rewritten after a release got it.
+#[treat::schema]
+pub struct RewrittenChange {
+    /// What the release shows. It stays when the version names the change.
+    pub pinned: CommitSummary,
+    /// What the change has now. It replaces `pinned` when the version names it by its ID.
+    pub current: CommitSummary,
 }
 
 /// What the release `tag` would show with the version `wiki`: `None` for nothing. It fails if the
@@ -1370,12 +1405,17 @@ pub async fn preview_release_wiki(
     }
     let published = find(state, &row, tag)
         .await?
-        .is_some_and(|found| found.state == ReleaseState::Published);
-    let planned = release_pins::plan(state, &row, tag, &wiki, published).await?;
+        .filter(|found| found.state == ReleaseState::Published);
+    let planned = release_pins::plan(state, &row, tag, &wiki, published.as_ref()).await?;
     Ok(planned.map(|planned| WikiPreview {
         bookmark: planned.bookmark,
         creates: planned.creates,
         commit: CommitSummary::from(&planned.commit),
+        outside_trunk: planned.outside_trunk,
+        rewritten: planned.rewritten.map(|commits| RewrittenChange {
+            pinned: CommitSummary::from(&commits.pinned),
+            current: CommitSummary::from(&commits.current),
+        }),
     }))
 }
 
@@ -1435,7 +1475,7 @@ pub async fn save_release(
     let caller = signed_in.user();
     let form = form.into_inner();
     let path = access::project_path(state, &signed_in.user().id, &form.path).await?;
-    let row = maintained(state, caller, &path).await?;
+    let row = writable(state, caller, &path).await?;
     let draft = match &form.draft {
         Some(tag) => Some(
             find(state, &row, tag)

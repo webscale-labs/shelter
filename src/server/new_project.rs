@@ -356,19 +356,13 @@ mod tests {
         let state = store.state(Limits::default()).await;
         let path = ProjectPath::parse("alice/paws").unwrap();
         let alice = insert_user(&state, "alice", false).await;
-        let project = state
-            .registry
-            .create(
-                &path,
-                pb::CreateProjectRequest {
-                    object_format: Some(git_format()),
-                    ..Default::default()
-                },
-            )
+        let request = pb::CreateProjectRequest {
+            object_format: Some(git_format()),
+            ..Default::default()
+        };
+        projects::create(&state, &path, request, &alice.id)
             .await
             .unwrap();
-        let row = projects::from_info(&project.info(), project.config.created_at_millis).unwrap();
-        projects::insert(&state, row).await.unwrap();
         let files = vec![
             ("README.md", readme("paws", "Dogs")),
             ("flake.nix", flake("paws", "Dogs")),

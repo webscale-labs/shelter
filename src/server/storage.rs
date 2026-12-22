@@ -534,6 +534,12 @@ impl Storage {
         project_exists(&mut *self.pool.acquire().await?, project).await
     }
 
+    /// The paths of the subprojects of `project`.
+    pub async fn subprojects(&self, project: ProjectId) -> ApiResult<Vec<ProjectPath>> {
+        let family = family(&mut *self.pool.acquire().await?, project).await?;
+        Ok(family.into_iter().skip(1).map(|(_, path)| path).collect())
+    }
+
     /// When the pending permanent deletion of `project` is due, in milliseconds since the
     /// epoch. `None` when no deletion is scheduled.
     pub async fn deletion_at(&self, project: ProjectId) -> ApiResult<Option<i64>> {
