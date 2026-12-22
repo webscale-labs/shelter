@@ -91,6 +91,7 @@ The first visit to each URL misses the cache, so caching protects only as far as
 - Reads for visitors run under limits of their own (`visitor_reads` for pages, `visitor_transfers` for the protocol, Git, and REST), so a crawler slows down only other visitors. When it is full, the answer is `503` with `Retry-After`, and the page offers to sign in.
 - Files at any commit are every file times every commit, the one endless set that stays open. If crawlers get through the limit, this read is the first to need an account.
 - The setting doesn't offer `public` while cancelled page loads can block the server's other pages for seconds: today that takes an account, and then it wouldn't.
+- Nor while the diff of one commit can outlast its deadline: a merge with 10,000 parents takes about 8 s of CPU, and visitors open the diff of any commit.
 - Wiki pages are open to visitors like other pages. Wiki search, a wiki's list of links, and archives of a revision need an account, as each can read many files.
 - The browser keeps unsaved text by the ID of its author (`src/lib/drafts.ts`). A signed-out page neither shows nor deletes it, and an action that needs an account leads through the sign-in page and back.
 - Clones aren't pages, so no page cache helps them. The reverse proxy limits the rate per address, as `docs/operations.md` describes.
