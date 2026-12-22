@@ -480,6 +480,26 @@ async fn visitors_read_the_proposals_of_public_projects() {
     }
 }
 
+/// Checks, their logs, and evaluations need an account on a public project too. Each RPC takes a
+/// `SignedIn`, which a visitor never gets: `_calls` stops compiling once one takes a `Visitor`.
+#[tokio::test]
+async fn visitors_neither_see_nor_start_checks() {
+    let fixture = ProjectFixture::new(SECRET).await;
+    let state = &fixture.state;
+    set_visibility(state, SECRET, ProjectVisibility::Public).await;
+    let (parts, ()) = treat::axum::http::Request::builder().uri("/").body(()).unwrap().into_parts();
+    assert!(super::extract::<Visitor>(state, &parts).await.unwrap().user().is_none());
+    assert!(super::extract::<SignedIn>(state, &parts).await.is_err());
+
+    let _calls = async |user: fn() -> Extract<SignedIn>, form: ValidatedForm<ci::RunProposalCheckForm>| {
+        let (path, commit) = (|| SECRET.to_owned(), String::new);
+        let _ = ci::proposal_check(state, user(), path(), 1, commit()).await;
+        let _ = ci::run_proposal_check(state, user(), form).await;
+        let _ = ci_automation::flake_evaluation(state, user(), path(), commit()).await;
+        let _ = ci_automation::evaluate_flake(state, user(), path(), commit()).await;
+    };
+}
+
 /// A move to a taken path fails with `project_exists`, so only the owner and server admins get
 /// to try one: collaborators learn nothing about a private project at the new path.
 #[tokio::test]
