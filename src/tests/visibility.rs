@@ -338,6 +338,37 @@ async fn visitors_open_the_pages_of_public_projects() {
         }
     }
 
+    let row = projects::find_by_path(&state.db, SECRET).await.unwrap().unwrap();
+    insert_issue(state, &row.id, &fixture.alice.user.id, "It broke").await;
+    let query = |search: &str, labels: &[&str], author: &str| IssueQuery {
+        state: IssueState::Open,
+        search: search.into(),
+        labels: labels.iter().map(|&label| label.to_owned()).collect(),
+        author: author.into(),
+        sort: IssueSort::Newest,
+        offset: 0,
+    };
+    let issues = async |query| {
+        issues::project_issues(state, visitor().await, SECRET.into(), query).await
+    };
+    let page = issues(query("", &[], "")).await.unwrap();
+    assert_eq!(page.issues.len(), 1);
+    assert!(!page.issues[0].voted);
+    assert!(issues(query("", &["bug"], "")).await.is_ok());
+    for endless in [query("broke", &[], ""), query("", &["a", "b"], ""), query("", &[], "alice")] {
+        assert_eq!(issues(endless).await.err().unwrap().code, "unauthorized");
+    }
+    let number = page.issues[0].number;
+    let detail = issues::issue_detail(state, visitor().await, SECRET.into(), number).await;
+    let detail = detail.unwrap().unwrap();
+    assert!(!detail.can_change_state && detail.viewer.is_none() && detail.people.is_empty());
+    set_visibility(state, SECRET, ProjectVisibility::Members).await;
+    let hidden = issues(query("", &[], "")).await.err().unwrap().code;
+    assert_eq!(hidden, "unauthorized");
+    let hidden = issues::issue_detail(state, visitor().await, SECRET.into(), number).await;
+    assert_eq!(hidden.err().unwrap().code, "unauthorized");
+    set_visibility(state, SECRET, ProjectVisibility::Public).await;
+
     // Pages of visitors wait for each other only.
     let limit = state.registry.caches().visitor_reads.clone();
     let all = u32::try_from(limit.available_permits()).unwrap();

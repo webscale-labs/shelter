@@ -1,12 +1,14 @@
 "use client";
 
-import { useEffect, useId, useRef } from "react";
+import { type ComponentProps, useEffect, useId, useRef } from "react";
+import { navigate } from "@treatjs/client";
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import type { AssignedIssueQuery } from "$/assigned_issues";
 import { changeIssueState, commentOnIssue, voteOnIssue, type IssueLabel, type IssueQuery, type IssueSummary } from "$/issues";
 import { HiddenFields } from "@/components/hidden-fields";
 import { ISSUE_SORT_ITEMS } from "@/components/issue-lists";
 import { ListFilters, optionalFilterItems } from "@/components/list-filters";
+import { SignInCard, useSignInHref, useVisiting } from "@/components/shell/visiting";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Upvote } from "@/components/ui/upvote";
@@ -34,6 +36,7 @@ export function AssignmentFilters({ base, query, projects }: { base: string; que
   return <ListFilters base={base} fields={{ state: query.state === "closed" ? "closed" : "" }} filters={filters} />;
 }
 
+/** The votes of an issue, with the viewer's own to change. For a visitor, the button leads to sign in. */
 export function IssueVote({
   path,
   item,
@@ -48,6 +51,8 @@ export function IssueVote({
   formKey?: string;
 }) {
   const uid = useId();
+  const visiting = useVisiting();
+  const signIn = useSignInHref();
   const form = useForm(voteOnIssue, {
     key: `${path}#${item.number}#${formKey ?? uid}#${item.voted ? "voted" : "plain"}`,
     initial: { path, number: item.number, voted: !item.voted },
@@ -59,7 +64,7 @@ export function IssueVote({
       <span className={cn("contents", className)}>
         <Upvote type="button" pressed={item.voted} count={item.votes - Number(item.voted)} disabled={form.pending}
           size={size}
-          onPressedChange={() => { void form.submit(); }} />
+          onPressedChange={() => { void (visiting ? navigate(signIn) : form.submit()); }} />
       </span>
       <FormErrors form={form} />
     </form>
@@ -92,11 +97,16 @@ export function IssueStateButton({
   );
 }
 
+/** The reply composer of the detail page, or for a visitor the way to sign in. */
+export function IssueReply(props: ComponentProps<typeof IssueCommentForm>) {
+  return useVisiting() ? <SignInCard id="reply">Sign in to reply or vote.</SignInCard> : <IssueCommentForm {...props} />;
+}
+
 /**
  * The detail page's reply composer. The reply form is `#reply`, so the pinned phone bar can jump
  * to it and focus the textarea; close/reopen sits outside the form and submits its own action.
  */
-export function IssueCommentForm({
+function IssueCommentForm({
   path,
   number,
   closed,

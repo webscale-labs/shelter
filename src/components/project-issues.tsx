@@ -1,6 +1,7 @@
 import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { projectIssues, type IssueLabel, type IssueQuery, type IssueSummary, type IssueTemplate } from "$/issues";
+import { visitorUser } from "$/auth";
 import { projectLiveStamp } from "$/live";
 import { LiveRefresh } from "@/components/live-refresh";
 import { EmptyState } from "@/components/empty-state";
@@ -54,12 +55,14 @@ export async function ProjectIssues({ path, searchParams, renderDialog }: {
     if (offset > 0) queryParams.set("offset", String(offset));
     return queryParams.size ? `?${queryParams}` : "";
   };
-  const [page, live] = await Promise.all([projectIssues(path, query), projectLiveStamp.reactive(path)]);
+  // A visitor reads whole lists: a page for each search and set of labels would have no end.
+  const visiting = (await visitorUser()) === null;
+  const [page, live] = await Promise.all([projectIssues(path, query), visiting ? null : projectLiveStamp.reactive(path)]);
   const newHref = (template: string) => `${projectHref(path, "/issues/new/[template]", { template })}${params()}`;
   return (
     <section aria-label="Project issues" className="flex min-w-0 flex-col gap-5">
-      <LiveRefresh seed={live} />
-      <SearchArea list={{
+      {live && <LiveRefresh seed={live} />}
+      <SearchArea list={visiting ? undefined : {
         noun: "issues",
         base,
         value: query.search,
@@ -79,7 +82,7 @@ export async function ProjectIssues({ path, searchParams, renderDialog }: {
           closed={page.closed}
           href={(state) => `${base}${params({ state, offset: 0 })}`}
         />
-        <IssueFilters key={base} base={base} query={query} labels={page.labels} authors={page.authors} />
+        {!visiting && <IssueFilters key={base} base={base} query={query} labels={page.labels} authors={page.authors} />}
       </div>
 
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
@@ -121,7 +124,7 @@ export async function ProjectIssues({ path, searchParams, renderDialog }: {
               <ul className="flex flex-col gap-1">
                 {page.labels.map((label) => {
                   const selected = query.labels.includes(label.name);
-                  const labels = selected ? query.labels.filter((name) => name !== label.name) : [...query.labels, label.name];
+                  const labels = selected ? query.labels.filter((name) => name !== label.name) : visiting ? [label.name] : [...query.labels, label.name];
                   return (
                   <li key={label.name}>
                     <a href={`${base}${params({ labels, offset: 0 })}`}

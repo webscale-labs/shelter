@@ -2,7 +2,6 @@
 
 import * as React from "react";
 import { useForm } from "@treatjs/react";
-import { useRequest } from "$routes";
 import { signOut } from "$/auth";
 import type { ShellViewer } from "$/viewer";
 
@@ -28,8 +27,9 @@ import { Separator } from "@/components/ui/separator";
 import { useTheme } from "@/components/ui/theme-switcher";
 import { ViewerContext } from "@/components/wiki/drafts";
 
-import { siteLinks, signInHref } from "./links";
+import { siteLinks } from "./links";
 import { MenuSheetRow, MenuSheetSection } from "./menu-sheet";
+import { useSignInHref } from "./visiting";
 
 type AccountSection = {
   label: string;
@@ -215,12 +215,6 @@ export function AccountMenu({ viewer }: { viewer: ShellViewer }) {
       </DropdownMenu>
     </>
   );
-}
-
-/** The sign-in page, which leads back to this page. */
-function useSignInHref() {
-  const { pathname, searchParams } = useRequest();
-  return signInHref(pathname, searchParams);
 }
 
 /** What a visitor without an account has in place of the account menu. */

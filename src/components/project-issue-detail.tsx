@@ -1,8 +1,8 @@
 import { Fragment, type ReactNode } from "react";
 import type { ArticleKind, IssueDetail, IssuePerson } from "$/issues";
 import { Markdown } from "@/components/markdown";
-import { IssueCommentForm, IssueVote } from "@/components/project-issue-controls";
-import { IssueCommentActions, IssueDetailActions, IssueDetailPicker } from "@/components/project-issue-detail-controls";
+import { IssueReply, IssueVote } from "@/components/project-issue-controls";
+import { IssueCommentActions, IssueDetailActions, IssueDetailPicker, type IssueDetailPickerItem } from "@/components/project-issue-detail-controls";
 import { SearchArea } from "@/components/shell/command-palette";
 import { BottomBar } from "@/components/shell/frame";
 import { siteLinks } from "@/components/shell/links";
@@ -95,7 +95,7 @@ export function ProjectIssueDetail({ path, detail }: { path: string; detail: Iss
           <IssueSidebar path={path} detail={detail} />
           <div id="discussion" className="col-start-1 row-start-3 flex min-w-0 scroll-m-20 flex-col gap-3.5 md:row-start-2" aria-label="Discussion">
             <IssueDiscussion path={path} detail={detail} now={now} />
-            <IssueCommentForm {...shared} />
+            <IssueReply {...shared} />
           </div>
         </div>
         <BottomBar>
@@ -172,6 +172,7 @@ function IssueSidebar({ path, detail }: { path: string; detail: IssueDetail }) {
     selected: proposal.linked, state: proposal.state,
   }));
   const shared = { path, number: issue.number };
+  const picker = (kind: "assignee" | "label" | "proposal", items: IssueDetailPickerItem[]) => viewer !== null && <IssueDetailPicker {...shared} kind={kind} items={items} viewer={viewer} />;
   const voted = issue.voted ? "You upvoted" : "Not upvoted";
   const rank = detail.rank === null ? null : `#${detail.rank} of ${detail.openCount}`;
 
@@ -188,7 +189,7 @@ function IssueSidebar({ path, detail }: { path: string; detail: IssueDetail }) {
         </dl>
       </Card>
       <div className="min-w-0 overflow-hidden max-md:divide-y max-md:rounded-md max-md:border max-md:bg-card md:grid md:gap-2.5">
-        <SidebarBlock title="Assignees" mobileTitle="Assignee" control={<IssueDetailPicker {...shared} kind="assignee" items={assigneeChoices} viewer={viewer} />}>
+        <SidebarBlock title="Assignees" mobileTitle="Assignee" control={picker("assignee", assigneeChoices)}>
           {assignees.length ? assignees.map((person) => (
             <div className="flex min-w-0 items-center gap-2" key={person.username}>
               <div className="max-md:hidden"><PersonAvatar person={person} className="size-[22px]" /></div><a href={siteLinks.profile(person.username)} className="hover:underline">{person.username}</a>
@@ -196,7 +197,7 @@ function IssueSidebar({ path, detail }: { path: string; detail: IssueDetail }) {
             </div>
           )) : <span className="text-muted-foreground">Unassigned</span>}
         </SidebarBlock>
-        <SidebarBlock title="Labels" control={<IssueDetailPicker {...shared} kind="label" items={labelChoices} />}>
+        <SidebarBlock title="Labels" control={picker("label", labelChoices)}>
           {issue.labels.length ? (
             <>
               <div className="flex flex-wrap gap-1.5 max-md:hidden">
@@ -206,7 +207,7 @@ function IssueSidebar({ path, detail }: { path: string; detail: IssueDetail }) {
             </>
           ) : <span className="text-muted-foreground">No labels yet</span>}
         </SidebarBlock>
-        <SidebarBlock title="Linked proposals" mobileTitle="Linked proposal" multiline={detail.articleKind !== "feature"} control={<IssueDetailPicker {...shared} kind="proposal" items={proposalChoices} />} mobileHidden={Boolean(answer && !proposals.length)}>
+        <SidebarBlock title="Linked proposals" mobileTitle="Linked proposal" multiline={detail.articleKind !== "feature"} control={picker("proposal", proposalChoices)} mobileHidden={Boolean(answer && !proposals.length)}>
           {linked.length ? linked.map((proposal) => (
             <div key={proposal.number} className="flex min-w-0 flex-col gap-1">
               <a href={proposalHref(path, proposal.number)} className="wrap-break-word font-bold hover:underline max-md:text-accent">

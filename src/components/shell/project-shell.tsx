@@ -61,6 +61,7 @@ export function ProjectShell({
   const navItems = React.useMemo<NavItem[]>(
     () => visiting ? [
       { id: "overview", label: "Overview", href: projectHref(path) },
+      { id: "issues", label: "Issues", href: projectHref(path, "/issues"), count: project.openIssues, countLabel: "open issues" },
       { id: "code", label: "Code", href: projectHref(path, "/code") },
     ] : [
       { id: "overview", label: "Overview", href: projectHref(path) },

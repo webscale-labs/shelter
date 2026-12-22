@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::server::access;
-use crate::server::auth::SignedIn;
+use crate::server::auth::{SignedIn, Visitor};
 use crate::server::db::next_work_item_scoped_id;
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
@@ -30,6 +30,7 @@ use crate::server::subprojects;
 use crate::server::typeid::{
     IssueId, IssueTypeId, LabelId, ProjectId, ThreadCommentId, UserId, WorkItemId,
 };
+use crate::server::visitors;
 use crate::server::work_item_search::{SearchSnippet, WorkItemSearch, ranked_ids};
 
 #[treat::schema]
@@ -184,13 +185,14 @@ pub struct IssueDetail {
     /// The project-defined issue type name, when the issue was created from one.
     pub type_name: Option<String>,
     pub author_avatar: Option<String>,
-    /// The people [`ASSIGNABLE_IDS`] names.
+    /// The people [`ASSIGNABLE_IDS`] names; none for a visitor, who can't assign anyone.
     pub people: Vec<IssuePerson>,
     pub assignees: Vec<IssuePerson>,
     pub project_labels: Vec<IssueDetailLabel>,
     /// Draft and open proposals, plus any proposal already linked to this issue.
     pub proposals: Vec<IssueDetailProposal>,
-    pub viewer: String,
+    /// `None` for a visitor without an account.
+    pub viewer: Option<String>,
     /// Upvotes in the last seven days.
     pub week_votes: i64,
     /// Position among the open issues by votes, or `None` while the project has no open issues.
@@ -404,10 +406,10 @@ impl Filters {
     }
 }
 
-async fn issue_rows(
+async fn issue_rows<'a>(
     db: &impl ConnectionTrait,
     search: &WorkItemSearch,
-    viewer: &UserId,
+    viewer: impl Into<Option<&'a UserId>>,
     project: &ProjectId,
     query: &IssueQuery,
     limit: i64,
@@ -434,7 +436,8 @@ async fn issue_rows(
         filters.author(&query.author);
     }
 
-    let mut values = vec![viewer.as_str().into()];
+    let viewer = viewer.into().map(|viewer| viewer.as_str().to_owned());
+    let mut values = vec![viewer.into()];
     let (mut sql, mut hits) = if text.is_empty() {
         (
             format!("{ISSUE_COLUMNS}, NULL AS hit_position FROM issues i {ISSUE_SCOPE}"),
@@ -495,7 +498,7 @@ struct IssueCount {
 #[treat::rpc]
 pub async fn project_issues(
     state: &AppState,
-    viewer: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
     query: IssueQuery,
 ) -> ApiResult<IssuePage> {
@@ -509,12 +512,18 @@ pub async fn project_issues(
             "Issue search is too long",
         ));
     }
+    // Each search, and each set of filters, is a page of its own.
+    let narrowed = !query.search.is_empty() || !query.author.is_empty() || query.labels.len() > 1;
+    if narrowed && visitor.user().is_none() {
+        return Err(access::sign_in_required());
+    }
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
     let db = &state.db;
-    let project = access::readable(db, &viewer.user().id, &path).await?;
+    let project = access::readable(db, visitor.id(), path.as_str()).await?;
     let rows = issue_rows(
         db,
         &state.work_item_search,
-        &viewer.user().id,
+        visitor.id(),
         &project.id,
         &query,
         PAGE_SIZE + 1,
@@ -823,13 +832,14 @@ async fn issue_type_name(
 #[treat::rpc]
 pub async fn issue_detail(
     state: &AppState,
-    viewer: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
     number: i32,
 ) -> ApiResult<Option<IssueDetail>> {
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
     let db = &state.db;
-    let viewer = viewer.user();
-    let project = access::readable(db, &viewer.id, &path).await?;
+    let viewer = visitor.user();
+    let project = access::readable(db, visitor.id(), path.as_str()).await?;
     let Some(issue) = find_issue(db, &project.id, number).await? else {
         return Ok(None);
     };
@@ -838,7 +848,7 @@ pub async fn issue_detail(
             "{ISSUE_COLUMNS}, NULL AS hit_position FROM issues i {ISSUE_SCOPE} AND w.scoped_id = ?"
         ),
         [
-            viewer.id.as_str().into(),
+            visitor.id().map(|id| id.as_str().to_owned()).into(),
             project.id.as_str().into(),
             number.into(),
         ],
@@ -867,16 +877,20 @@ pub async fn issue_detail(
         created_at: c.created_at,
     })
     .collect();
-    let viewer_maintains = maintainers.contains(&viewer.id);
-    let people = IssuePerson::find_by_statement(statement(
-        format!(
-            "SELECT u.username, u.avatar_url, NULL AS assigned_by FROM users u
-             WHERE u.id IN ({ASSIGNABLE_IDS}) ORDER BY u.username"
-        ),
-        assignable_values(&project, &issue.id, &viewer.id, viewer_maintains),
-    ))
-    .all(db)
-    .await?;
+    let viewer_maintains = viewer.is_some_and(|viewer| maintainers.contains(&viewer.id));
+    let people = match viewer {
+        Some(viewer) => {
+            let sql = format!(
+                "SELECT u.username, u.avatar_url, NULL AS assigned_by FROM users u
+                 WHERE u.id IN ({ASSIGNABLE_IDS}) ORDER BY u.username"
+            );
+            let values = assignable_values(&project, &issue.id, &viewer.id, viewer_maintains);
+            IssuePerson::find_by_statement(statement(sql, values))
+                .all(db)
+                .await?
+        }
+        None => Vec::new(),
+    };
     let assignees = IssuePerson::find_by_statement(statement(
         "SELECT u.username, u.avatar_url, ab.username AS assigned_by
          FROM issue_assignees a JOIN users u ON u.id = a.user_id
@@ -901,7 +915,11 @@ pub async fn issue_detail(
     ))
     .all(db)
     .await?;
-    let proposals = issue_proposals(db, &project.id, &issue.id).await?;
+    let mut proposals = issue_proposals(db, &project.id, &issue.id).await?;
+    if viewer.is_none() {
+        // The others are choices for a link.
+        proposals.retain(|proposal| proposal.linked);
+    }
     let week_votes = CountRow::find_by_statement(statement(
         "SELECT count(*) AS count FROM issue_upvotes
          WHERE issue_id = ? AND created_at >= ?",
@@ -935,7 +953,8 @@ pub async fn issue_detail(
     .map(|row| row.count)
     .filter(|_| open_count > 0);
     let type_name = issue_type_name(db, &issue).await?;
-    let can_change_state = issue.author_id == viewer.id || viewer_maintains;
+    let can_change_state =
+        viewer.is_some_and(|viewer| issue.author_id == viewer.id) || viewer_maintains;
     let answers = issue
         .form_values
         .and_then(|v| serde_json::from_value::<Vec<(String, String)>>(v).ok())
@@ -957,7 +976,7 @@ pub async fn issue_detail(
         assignees,
         project_labels,
         proposals,
-        viewer: viewer.username.clone(),
+        viewer: viewer.map(|viewer| viewer.username.clone()),
         week_votes,
         rank,
         open_count,

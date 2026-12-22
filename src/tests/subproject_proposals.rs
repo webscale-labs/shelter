@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use shelter_proto::pb;
 use treat::axum::Router;
 use treat::axum::http::{StatusCode, header};
-use treat::extract::{Extract, FromTreatRequest as _};
+use treat::extract::{Extract, FromTreatRequest};
 use treat::form::{ActionError, ActionResult, ValidatedForm};
 
 use super::auth::signed_in_leah;
@@ -23,7 +23,6 @@ use super::{
     set_owner, update, user_with_token, view,
 };
 use crate::AppState;
-use crate::server::auth::SignedIn;
 use crate::server::entities::{issue, project, work_item};
 use crate::server::enums::{IssueState, ProjectVisibility, ProposalState, WorkItemKind};
 use crate::server::issues::{
@@ -106,9 +105,11 @@ impl Family {
         }
     }
 
-    async fn viewer(&self) -> Extract<SignedIn> {
-        let signed_in = SignedIn::from_treat_request(&self.context, &self.state).await;
-        Extract::for_test(signed_in.unwrap())
+    async fn viewer<T>(&self) -> Extract<T>
+    where
+        T: FromTreatRequest<AppState, Rejection = treat::Error>,
+    {
+        super::guard(&self.context, &self.state).await
     }
 
     async fn at(
@@ -494,7 +495,7 @@ async fn the_list_mixes_the_repositories_and_keeps_its_pages_full() {
 
     // The header, the profile, and the personal list count the wiki's proposals too.
     for path in [PARENT, WIKI] {
-        let header = project_header(&f.state, super::guard(&f.context, &f.state).await, path.into()).await.unwrap();
+        let header = project_header(&f.state, f.viewer().await, path.into()).await.unwrap();
         let header = header.unwrap();
         assert_eq!((header.path.as_str(), header.open_proposals), (PARENT, 7), "{path}");
     }
@@ -854,7 +855,7 @@ async fn a_leftover_row_of_the_wiki_breaks_nothing_of_the_parent() {
         let index = index.await.unwrap();
         assert_eq!(index.counts.open, all.len() as i64);
         assert_eq!(index.repos, repos);
-        let header = project_header(&f.state, super::guard(&f.context, &f.state).await, PARENT.into()).await.unwrap();
+        let header = project_header(&f.state, f.viewer().await, PARENT.into()).await.unwrap();
         assert_eq!(header.unwrap().open_proposals, all.len() as i64);
         let viewer = f.viewer().await;
         let palette = project_palette_matches(&f.state, viewer, PARENT.into(), "teach".into());
