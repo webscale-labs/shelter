@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context as _;
+use anyhow::{Context as _, ensure};
 use playpen::CgroupMode;
 use playpen_nix::{
     CacheLimits, CacheScope, Limits, NixRunner, NixSession, RunnerConfig, SessionSpec,
@@ -17,10 +17,18 @@ use playpen_nix::{
 use tokio::io::AsyncWriteExt as _;
 
 use super::ci::{
-    CacheAccess, CheckReport, CheckRun, CheckStatus, RunUpdates, Runner, parse_report,
+    CacheAccess, CheckReport, CheckResult, CheckResultStatus, CheckRun, CheckStatus, RunUpdates,
+    Runner,
 };
 use super::ci_lock_pins::github_pins;
 use super::ci_options::{CgroupChoice, CiOptions};
+
+/// The limits of a report, the same as in the guest's `collect-report.py`; `playpen-nix` limits its
+/// whole size.
+const MAX_RESULTS: usize = 256;
+const MAX_RESULT_NAME_BYTES: usize = 256;
+const MAX_RESULT_MESSAGE_BYTES: usize = 4096;
+const MAX_RESULT_DURATION_MS: i64 = 86_400_000;
 
 /// The Nix runner and the directory its files live in.
 pub(crate) struct Machine {
@@ -129,6 +137,51 @@ impl From<playpen_nix::CheckStatus> for CheckStatus {
     }
 }
 
+/// Reads the report that the guest's `collect-report.py` wrote. The project controls all of it, so
+/// one outside the limits, which that script keeps, is refused.
+fn parse_report(bytes: &[u8]) -> anyhow::Result<CheckReport> {
+    #[derive(serde::Deserialize)]
+    struct Report {
+        results: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        check: String,
+        name: String,
+        status: CheckResultStatus,
+        duration_ms: Option<i64>,
+        message: Option<String>,
+    }
+
+    let report: Report = serde_json::from_slice(bytes).context("invalid check report")?;
+    ensure!(
+        report.results.len() <= MAX_RESULTS,
+        "check report has more than {MAX_RESULTS} results"
+    );
+    let results = report.results.into_iter().map(|entry| {
+        ensure!(
+            entry.check.len().max(entry.name.len()) <= MAX_RESULT_NAME_BYTES,
+            "check report has an overlong name"
+        );
+        ensure!(
+            entry.message.as_ref().map_or(0, String::len) <= MAX_RESULT_MESSAGE_BYTES,
+            "check report message is too long"
+        );
+        Ok(CheckResult {
+            check: entry.check,
+            name: entry.name,
+            status: entry.status,
+            duration_ms: entry
+                .duration_ms
+                .map(|ms| ms.clamp(0, MAX_RESULT_DURATION_MS)),
+            message: entry.message,
+        })
+    });
+    Ok(CheckReport {
+        results: results.collect::<anyhow::Result<_>>()?,
+    })
+}
+
 /// Builds `packages` and runs the flake checks, streaming the log to `updates` when given.
 pub(crate) async fn check(
     guest: &PreparedGuest,
@@ -177,4 +230,47 @@ pub(crate) async fn export_cache(
     guest.0.export(outputs, &mut file).await?;
     file.flush().await?;
     Ok(file.into_std().await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_reports_the_guest_writes() {
+        let entry = |fields: &str| format!(r#"{{"check":"unit","name":"a",{fields}}}"#);
+        let parse = |entries: &[String]| {
+            parse_report(format!(r#"{{"results":[{}]}}"#, entries.join(",")).as_bytes())
+        };
+        let report = parse(&[
+            entry(r#""status":"passed""#),
+            entry(r#""status":"failed","duration_ms":12,"message":"off by one""#),
+            entry(r#""status":"skipped","duration_ms":-1"#),
+        ])
+        .unwrap();
+        let read: Vec<_> = report
+            .results
+            .iter()
+            .map(|result| (result.status, result.duration_ms, result.message.as_deref()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (CheckResultStatus::Passed, None, None),
+                (CheckResultStatus::Failed, Some(12), Some("off by one")),
+                (CheckResultStatus::Skipped, Some(0), None),
+            ]
+        );
+
+        let passed = entry(r#""status":"passed""#);
+        assert!(parse(&vec![passed.clone(); MAX_RESULTS]).is_ok());
+        assert!(parse(&vec![passed; MAX_RESULTS + 1]).is_err());
+        let message = |len: usize| {
+            let text = "é".repeat(len / 2);
+            entry(&format!(r#""status":"failed","message":"{text}""#))
+        };
+        assert!(parse(&[message(MAX_RESULT_MESSAGE_BYTES)]).is_ok());
+        assert!(parse(&[message(MAX_RESULT_MESSAGE_BYTES + 2)]).is_err());
+        assert!(parse(&[entry(r#""status":"unknown""#)]).is_err());
+    }
 }

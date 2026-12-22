@@ -41,12 +41,6 @@ const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SOURCE_BYTES: usize = 64 << 20;
 const MAX_SOURCE_ENTRIES: usize = 20_000;
 pub(super) const MAX_LOG_BYTES: usize = 64 << 10;
-pub(super) const MAX_REPORT_BYTES: usize = 64 << 10;
-const MAX_RESULTS: usize = 256;
-const MAX_RESULT_NAME_BYTES: usize = 256;
-const MAX_RESULT_MESSAGE_BYTES: usize = 4096;
-const MAX_RESULT_DURATION_MS: i64 = 86_400_000;
-
 /// The line that starts a log whose beginning was dropped.
 pub(super) const TRUNCATED: &str = "[Earlier output truncated]\n";
 
@@ -304,9 +298,7 @@ impl From<StoredRun> for CheckRun {
             status: run.status,
             log: run.log,
             elapsed_ms: run.elapsed_ms,
-            report: run
-                .report
-                .and_then(|json| parse_report(json.as_bytes()).ok()),
+            report: run.report.and_then(|json| serde_json::from_str(&json).ok()),
         }
     }
 }
@@ -315,33 +307,6 @@ impl From<StoredRun> for CheckRun {
 pub(crate) struct RecordedRun {
     pub base_commit_id: Option<String>,
     pub status: CheckStatus,
-}
-
-/// Validates a guest-collected report. Malformed bounds fail the run, never pass it.
-pub(super) fn parse_report(bytes: &[u8]) -> anyhow::Result<CheckReport> {
-    ensure!(bytes.len() <= MAX_REPORT_BYTES, "check report is too large");
-    let mut report: CheckReport = serde_json::from_slice(bytes).context("invalid check report")?;
-    ensure!(
-        report.results.len() <= MAX_RESULTS,
-        "check report has more than {MAX_RESULTS} results"
-    );
-    for result in &mut report.results {
-        ensure!(
-            result.check.len() <= MAX_RESULT_NAME_BYTES
-                && result.name.len() <= MAX_RESULT_NAME_BYTES,
-            "check report has an overlong name"
-        );
-        if let Some(message) = result.message.as_mut() {
-            ensure!(
-                message.len() <= MAX_RESULT_MESSAGE_BYTES,
-                "check report message is too long"
-            );
-        }
-        result.duration_ms = result
-            .duration_ms
-            .map(|ms| ms.clamp(0, MAX_RESULT_DURATION_MS));
-    }
-    Ok(report)
 }
 
 /// `message`, then `detail` on the following lines when there is any.
@@ -674,17 +639,7 @@ pub(super) async fn run(
     let elapsed = i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX);
     let encoded = report
         .as_ref()
-        .and_then(|report| match serde_json::to_string(report) {
-            Ok(json) if json.len() <= MAX_REPORT_BYTES => Some(json),
-            Ok(_) => {
-                tracing::error!("sandbox check report exceeds {MAX_REPORT_BYTES} bytes");
-                None
-            }
-            Err(error) => {
-                tracing::error!(%error, "failed to encode sandbox check report");
-                None
-            }
-        });
+        .map(|report| serde_json::to_string(report).expect("a report is plain data"));
     if let Err(error) = state
         .db
         .execute_raw(statement(
@@ -986,6 +941,30 @@ mod tests {
             let meta = checkout.source().join(path).symlink_metadata().unwrap();
             assert_eq!(meta.mtime(), TIME, "{path:?}");
         }
+    }
+
+    #[test]
+    fn a_stored_report_is_read_back() {
+        let result = |duration_ms, message| CheckResult {
+            check: "unit".into(),
+            name: "a".into(),
+            status: CheckResultStatus::Failed,
+            duration_ms,
+            message,
+        };
+        let report = CheckReport {
+            results: vec![
+                result(None, None),
+                result(Some(12), Some("off by one".into())),
+            ],
+        };
+        let stored = StoredRun {
+            status: CheckStatus::Failed,
+            log: String::new(),
+            elapsed_ms: None,
+            report: Some(serde_json::to_string(&report).unwrap()),
+        };
+        assert_eq!(CheckRun::from(stored).report, Some(report));
     }
 
     #[test]
