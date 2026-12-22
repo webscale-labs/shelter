@@ -10,7 +10,7 @@
     nixpkgs.follows = "treat/nixpkgs";
   };
 
-  outputs = { self, nixpkgs, treat, playpen, ... }:
+  outputs = { nixpkgs, treat, playpen, ... }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
@@ -22,12 +22,15 @@
 
       checks.${system}.flake = pkgs.runCommand "shelter-flake" { }
         ''
-          test -s ${./flake.nix} && test -s ${self + /nix/ci-guest.nix}
+          test -s ${./flake.nix}
           touch "$out"
         '';
 
-      # The sandboxed CI of `nix/ci-guest.nix`, at the pinned Playpen:
+      # The runtime and guest image of sandboxed CI, from the pinned Playpen:
       #   nix build .#ci-guest.vmm .#ci-guest.image
-      ci-guest = import (self + /nix/ci-guest.nix) { playpenSource = playpen; };
+      ci-guest = {
+        inherit (playpen.packages.${system}) vmm;
+        image = playpen.packages.${system}.image-nix;
+      };
     };
 }

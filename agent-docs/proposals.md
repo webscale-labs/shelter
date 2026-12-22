@@ -244,7 +244,19 @@ Sandbox checks are opt-in on an x86-64 Linux Shelter server with access to `/dev
 unprivileged user namespaces. The server embeds [Playpen](https://github.com/webscale-labs/playpen);
 only Playpen's jailed VMM runs as a child process.
 
-Build the VMM and the guest image from the Playpen revision pinned in `Cargo.toml`:
+The work is split between two repositories:
+
+| Part | Where |
+| --- | --- |
+| VMs, guest image and scripts, dependency fetches, dependency caches, step limits | Playpen's `crates/playpen-nix` and its `docs/NIX_CI.md` |
+| Which GitHub inputs of `flake.lock` may be fetched | `src/server/ci_lock_pins.rs` |
+| The call into `playpen-nix`, and its results as Shelter's statuses, reports and log text | `src/server/ci_guest.rs` |
+| Proposal checks: the one slot, stored runs, live logs, the checkout a VM gets | `src/server/ci.rs` |
+| The job queue, manifests and their diff, publishing | `src/server/ci_automation.rs` |
+| Signing and serving the published packages | `src/server/nix_cache.rs` ([nix-cache.md](nix-cache.md)) |
+
+Build the VMM and the guest image from the Playpen revision pinned in `flake.nix`, which must be
+the one in `Cargo.toml`: library and guest scripts change together.
 
 ```sh
 export SHELTER_CI_VMM="$(nix build .#ci-guest.vmm --no-link --print-out-paths)/bin/playpen-vmm"
@@ -268,7 +280,14 @@ run a proposal's builders. They fetch public GitHub inputs from `flake.lock` and
 required build outputs from `cache.nixos.org`. On a cache miss, a supported fixed-output source
 can be downloaded from an allowlisted public endpoint only if it matches the declared hash
 and exact Nix store path. Repository `nixConfig`, other hosts, and arbitrary build-time network
-requests do not grant egress. Jobs have bounded fetch, build and log sizes. A check may write a `report.json` into its output path; the guest aggregates those into bounded structured results the Checks tab shows, and never lets a report change the exit-code status.
+requests do not grant egress.
+
+Jobs of the default bookmark save what they build in the build cache of their project, whether or
+not the checks pass, so the next job does not rebuild its dependencies. Proposal checks and Flake
+page evaluations only read it, and no project sees the cache of another. What fetch VMs download is
+kept for all projects, and each VM checks its signatures or content addresses again.
+
+Jobs have bounded fetch, build and log sizes. A check may write a `report.json` into its output path; the guest aggregates those into bounded structured results the Checks tab shows, and never lets a report change the exit-code status.
 
 #### 6. Review Popover, Merge Dialog & Conflict View
 - **Review popover (`306:10934`, `412:3389`):** Shows revision & reviewed-change count, optional **Scope** radio box when >1 group exists (`Group N` vs `All unmerged`), verdict radios (`Comment`, `Approve`, `Request changes`), optional summary textarea, pending inline comment count, and `Submit review`.

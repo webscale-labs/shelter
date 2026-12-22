@@ -2,11 +2,12 @@
 
 use super::ci_automation as automation;
 pub(crate) use super::ci_automation::{queue_proposal, queue_trunk};
+use super::ci_options::{CiOptions, cache_project};
 
 use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt as _, symlink};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,13 +53,26 @@ pub(crate) struct Runner {
 }
 
 impl Runner {
-    pub(crate) fn open(vmm: &Path, image: &Path, state_dir: &Path) -> anyhow::Result<Arc<Self>> {
+    pub(crate) fn open(
+        vmm: &Path,
+        image: &Path,
+        state_dir: &Path,
+        options: &CiOptions,
+    ) -> anyhow::Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            machine: guest::Machine::open(vmm, image, state_dir)?,
+            machine: guest::Machine::open(vmm, image, state_dir, options)?,
             slot: Arc::new(tokio::sync::Semaphore::new(1)),
             live: parking_lot::Mutex::new(None),
         }))
     }
+}
+
+/// What a job may do with the build cache of its project.
+#[derive(Clone, Copy)]
+pub(crate) enum CacheAccess {
+    Read,
+    /// Also saves what the job builds. Only for commits of the default bookmark.
+    ReadWrite,
 }
 
 /// Sandbox CI needs Playpen, which runs only on x86_64 Linux. Elsewhere no [`guest::Machine`]
@@ -67,30 +81,38 @@ impl Runner {
 pub(super) mod guest {
     use std::path::Path;
 
-    use super::{CheckReport, CheckStatus, RunUpdates, Runner};
+    use super::{CacheAccess, CheckReport, CheckStatus, CiOptions, RunUpdates, Runner};
 
     pub(crate) enum Machine {}
 
     impl Machine {
-        pub(crate) fn open(_: &Path, _: &Path, _: &Path) -> anyhow::Result<Self> {
+        pub(crate) fn open(_: &Path, _: &Path, _: &Path, _: &CiOptions) -> anyhow::Result<Self> {
             anyhow::bail!("Sandbox CI requires x86_64 Linux")
         }
+    }
+
+    pub(in crate::server) fn clear_build_cache(_: &Path, _: &str) -> anyhow::Result<()> {
+        anyhow::bail!("Sandbox CI requires x86_64 Linux")
     }
 
     pub(crate) enum PreparedGuest {}
 
     impl PreparedGuest {
-        pub(crate) async fn kill(self) {
+        pub(crate) async fn close(self) {
             match self {}
         }
     }
 
-    pub(crate) async fn start(runner: &Runner, _: &Path) -> anyhow::Result<PreparedGuest> {
+    pub(crate) async fn start(
+        runner: &Runner,
+        _: &Path,
+        _: &str,
+        _: CacheAccess,
+    ) -> anyhow::Result<PreparedGuest> {
         match runner.machine {}
     }
 
     pub(crate) async fn check(
-        _: &Runner,
         guest: &PreparedGuest,
         _: &[&str],
         _: Option<&RunUpdates>,
@@ -104,7 +126,11 @@ pub(super) mod guest {
         match *guest {}
     }
 
-    pub(crate) async fn export_cache(guest: &PreparedGuest, _: &[&str]) -> anyhow::Result<Vec<u8>> {
+    pub(crate) async fn export_cache(
+        _: &Runner,
+        guest: &PreparedGuest,
+        _: &[&str],
+    ) -> anyhow::Result<std::fs::File> {
         match *guest {}
     }
 }
@@ -535,8 +561,8 @@ pub async fn run_proposal_check(
     tokio::spawn(async move {
         let _permit = permit;
         run(
-            state,
-            runner,
+            &state,
+            &runner,
             path,
             detail.proposal.id,
             form.commit,
@@ -582,16 +608,15 @@ pub(super) async fn claim(
 }
 
 pub(super) async fn run(
-    state: AppState,
-    runner: Arc<Runner>,
+    state: &AppState,
+    runner: &Runner,
     path: ProjectPath,
     proposal: String,
     commit: String,
     updates: RunUpdates,
 ) -> CheckStatus {
     let start = Instant::now();
-    let (status, log, report) = match run_isolated(&state, &runner, &path, &commit, &updates).await
-    {
+    let (status, log, report) = match run_isolated(state, runner, &path, &commit, &updates).await {
         Ok(outcome) => outcome,
         Err(error) => {
             tracing::warn!(%path, %proposal, %commit, error = format_args!("{error:#}"), "sandbox CI could not run");
@@ -647,28 +672,47 @@ async fn run_isolated(
     commit: &str,
     updates: &RunUpdates,
 ) -> anyhow::Result<(CheckStatus, String, Option<CheckReport>)> {
-    let source = export_source(state, path, commit).await?;
+    let checkout = export_source(state, path, commit).await?;
     updates.send_replace(Arc::new(CheckRun::running(
         "Preparing locked dependencies…".into(),
     )));
-    let guest = guest::start(runner, &source.path().join("source")).await?;
-    let result = guest::check(runner, &guest, &[], Some(updates)).await;
-    guest.kill().await;
+    let guest = guest::start(
+        runner,
+        &checkout.source(),
+        &checkout.project,
+        CacheAccess::Read,
+    )
+    .await?;
+    let result = guest::check(&guest, &[], Some(updates)).await;
+    guest.close().await;
     Ok(result)
+}
+
+/// The files of a commit in a temporary directory.
+pub(super) struct Checkout {
+    dir: Arc<tempfile::TempDir>,
+    /// The ID of the project the commit was read from.
+    pub(super) project: String,
+}
+
+impl Checkout {
+    pub(super) fn source(&self) -> PathBuf {
+        self.dir.path().join("source")
+    }
 }
 
 pub(super) async fn export_source(
     state: &AppState,
     path: &ProjectPath,
     commit: &str,
-) -> anyhow::Result<Arc<tempfile::TempDir>> {
+) -> anyhow::Result<Checkout> {
     let temp = Arc::new(tempfile::Builder::new().prefix("shelter-ci-").tempdir()?);
     std::fs::create_dir(temp.path().join("source"))?;
     let id = CommitId::try_from_hex(commit).context("Invalid check commit")?;
-    tokio::time::timeout(EXPORT_TIMEOUT, export(state, path, id, temp.clone()))
+    let project = tokio::time::timeout(EXPORT_TIMEOUT, export(state, path, id, temp.clone()))
         .await
         .context("Exporting the selected commit timed out")??;
-    Ok(temp)
+    Ok(Checkout { dir: temp, project })
 }
 
 async fn export(
@@ -676,7 +720,7 @@ async fn export(
     path: &ProjectPath,
     id: CommitId,
     temp: Arc<tempfile::TempDir>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     let snapshot = state
         .registry
         .snapshot(path)
@@ -741,11 +785,12 @@ async fn export(
                         _ => bail!("The selected commit has an unsupported tree entry"),
                     }
                 }
-                Ok(())
+                anyhow::Ok(())
             })
         })
         .await
-        .context("The commit export did not complete")?
+        .context("The commit export did not complete")??;
+    Ok(cache_project(snapshot.project().id))
 }
 
 #[cfg(test)]

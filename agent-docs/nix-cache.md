@@ -34,7 +34,7 @@ names), and `Sig:` over Nix's fingerprint
 
 The guest never holds the key. A trunk CI job that passes exports its built outputs:
 
-- `shelter-ci-export-cache [DRV…]` (in `nix/ci-guest.nix`) dumps each output's runtime closure as
+- `NixSession::export` of Playpen's `playpen-nix` dumps each output's runtime closure as
   NARs and writes a tar of `manifest.json` plus `nar/<hash>.nar`.
 - The host writes that tar to a temporary file, at most 2 GiB, never to memory.
 - `nix_cache::Bundle::open` validates the whole file before anything is published: regular files

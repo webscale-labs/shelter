@@ -53,9 +53,6 @@ const KEY_NAME: &str = "shelter-cache";
 /// The priority the cache advertises to Nix (lower is preferred).
 const PRIORITY: u8 = 40;
 
-/// The largest guest export the host accepts: a tar of NARs and their manifest.
-pub const MAX_BUNDLE_BYTES: u64 = 2 << 30;
-
 /// The largest number of store paths one export may publish.
 const MAX_EXPORT_ENTRIES: usize = 512;
 

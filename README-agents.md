@@ -51,7 +51,8 @@ nix flake update treat                      # update the pinned Treat revision
 
 `nix flake update treat` changes the revision only in `flake.lock`; the setup still links the
 local checkout, and the exact `=version` pins of `Cargo.toml` stay its source of truth. The
-Sandboxed CI guest follows the Playpen revision pinned in `Cargo.toml`.
+sandboxed CI runtime and guest image come from Playpen, whose revision must be the same in
+`flake.nix` and `Cargo.toml`.
 
 ## What setup owns
 

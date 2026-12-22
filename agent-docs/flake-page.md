@@ -36,7 +36,8 @@ A computed description is shown once it has been evaluated.
 
 Shelter fetches reachable public GitHub inputs from `flake.lock`, verifies their NAR hashes,
 and imports them into the offline evaluation VM. Neither the fetch VM nor the evaluation VM
-receives host credentials; repository `nixConfig` is ignored. Other input sources must be
+receives host credentials; repository `nixConfig` is ignored. The VMs and the evaluator are
+Playpen's `playpen-nix`; [proposals.md](proposals.md#running-sandbox-checks) lists the parts. Other input sources must be
 available offline. Only `x86_64-linux` outputs are built.
 
 - **`outputs`** lists packages, checks, dev shells and apps. A derivation path identifies the

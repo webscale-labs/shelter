@@ -4966,6 +4966,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "playpen-nix"
+version = "0.1.0"
+source = "git+ssh://git@github.com/webscale-labs/playpen.git?rev=aa6fe59cbaaab3cbbe37e54f5c3f865d9869d7cd#aa6fe59cbaaab3cbbe37e54f5c3f865d9869d7cd"
+dependencies = [
+ "playpen",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "playpen-proto"
 version = "0.1.0"
 source = "git+ssh://git@github.com/webscale-labs/playpen.git?rev=aa6fe59cbaaab3cbbe37e54f5c3f865d9869d7cd#aa6fe59cbaaab3cbbe37e54f5c3f865d9869d7cd"
@@ -6428,6 +6439,7 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "playpen",
+ "playpen-nix",
  "prost",
  "prost-reflect",
  "pulldown-cmark",

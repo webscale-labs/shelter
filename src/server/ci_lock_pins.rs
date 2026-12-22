@@ -20,6 +20,7 @@ use anyhow::{Context as _, bail, ensure};
 use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use playpen_nix::GithubPin;
 use shelter_proto::ids::is_lower_hex;
 
 use crate::server::flake;
@@ -33,16 +34,6 @@ const SRI_BASE64: GeneralPurpose = GeneralPurpose::new(
 
 /// Most distinct GitHub pins one lock file may need. A real flake has a few dozen at most.
 const MAX_GITHUB_PINS: usize = 128;
-
-/// A GitHub input that can be fetched exactly: the repository and commit, with the SHA-256 of
-/// the source Nix recorded when it locked the input.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct GithubPin {
-    pub(super) owner: String,
-    pub(super) repo: String,
-    pub(super) rev: String,
-    pub(super) nar_hash: String,
-}
 
 /// The distinct GitHub pins of `source/flake.lock`, sorted by owner, repository, revision, and
 /// hash. No lock file is no pins. A lock file that is unreadable, unsupported, or holds a

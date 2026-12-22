@@ -107,7 +107,7 @@ npm run dev -- --address 127.0.0.1:3100 --data /tmp/shelter-data
 
 ### Nix dev shell and sandboxed CI guest
 
-The repo includes a Nix flake with Treat's dev shell and the Playpen CI guest:
+The repo includes a Nix flake with Treat's dev shell and Playpen's CI runtime and guest image:
 
 ```sh
 nix develop                                 # enter the dev shell (rustc, pinned Bun, tools)

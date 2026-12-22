@@ -40,7 +40,7 @@ pub fn nix32(bytes: &[u8]) -> String {
 }
 
 /// Whether `byte` may appear in a store path name.
-pub fn is_name_byte(byte: u8) -> bool {
+fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"+-._?=".contains(&byte)
 }
 

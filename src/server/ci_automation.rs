@@ -13,12 +13,12 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use treat::extract::Extract;
 
 use super::ci::guest::{self, PreparedGuest};
-use super::ci::{self, CheckStatus, Runner};
+use super::ci::{self, CacheAccess, CheckStatus, Runner};
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::error::{ApiError, ApiResult};
-use crate::server::nix_cache;
+use crate::server::nix_cache::{self, Bundle};
 use crate::server::nix_store;
 use crate::server::query::statement;
 use crate::server::reads::project_path;
@@ -378,6 +378,7 @@ enum JobKind {
 #[derive(FromQueryResult)]
 struct Job {
     id: i64,
+    project_id: String,
     kind: JobKind,
     path: String,
     commit_id: String,
@@ -405,7 +406,7 @@ pub(crate) fn spawn(state: &AppState) {
 
 async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr> {
     let Some(job) = Job::find_by_statement(statement(
-        "SELECT s.id, s.kind, p.path, s.commit_id, s.before_commit, s.proposal_id, s.proposal_number
+        "SELECT s.id, s.project_id, s.kind, p.path, s.commit_id, s.before_commit, s.proposal_id, s.proposal_number
          FROM sandbox_jobs s JOIN projects p ON p.id = s.project_id WHERE s.id = coalesce(
              (SELECT min(id) FROM sandbox_jobs WHERE kind IN ('trunk', 'proposal') AND status = 'queued'),
              (SELECT id FROM sandbox_jobs WHERE kind = 'eval' AND status = 'queued' ORDER BY id LIMIT 1)
@@ -482,8 +483,8 @@ async fn execute(state: &AppState, runner: &Arc<Runner>, job: &Job) -> anyhow::R
         );
         let updates = ci::live_updates(runner, job.path.clone(), number, &job.commit_id);
         let status = ci::run(
-            state.clone(),
-            runner.clone(),
+            state,
+            runner,
             path,
             proposal.clone(),
             job.commit_id.clone(),
@@ -521,8 +522,13 @@ async fn run_flake(
     } else {
         before.as_ref()
     };
-    let temp = ci::export_source(state, path, &job.commit_id).await?;
-    let source = temp.path().join("source");
+    let checkout = ci::export_source(state, path, &job.commit_id).await?;
+    // A trunk job writes to the build cache of the checkout's project.
+    ensure!(
+        checkout.project == job.project_id,
+        "Another project took the path {path}"
+    );
+    let source = checkout.source();
     if !has_flake(&source)? {
         return Ok(Outcome {
             status: CheckStatus::Passed,
@@ -533,7 +539,12 @@ async fn run_flake(
             log: "No flake.nix at this revision; no packages or checks to run.".into(),
         });
     }
-    let vm = guest::start(runner, &source).await?;
+    let access = if trunk {
+        CacheAccess::ReadWrite
+    } else {
+        CacheAccess::Read
+    };
+    let vm = guest::start(runner, &source, &checkout.project, access).await?;
     let result = async {
         let manifest = match evaluate(&vm).await {
             Ok((manifest, diagnostic)) => {
@@ -544,7 +555,7 @@ async fn run_flake(
                 log.push_str(&error);
                 // Checks still run if manifest evaluation fails for one output. Never guess a diff.
                 if trunk && status != CheckStatus::TimedOut {
-                    let (_, checks, _) = guest::check(runner, &vm, &[], None).await;
+                    let (_, checks, _) = guest::check(&vm, &[], None).await;
                     log.push_str("\n\nChecks:\n");
                     log.push_str(&checks);
                 }
@@ -559,12 +570,13 @@ async fn run_flake(
                 "Building {} changed local derivation(s) and running flake checks.",
                 packages.len()
             );
-            let (status, checks, _) = guest::check(runner, &vm, &packages, None).await;
+            let (status, checks, _) = guest::check(&vm, &packages, None).await;
             log.push_str(&checks);
             // A trunk build records the outputs it published for the exact commit, so a release
             // of this commit can pin them as package downloads.
             if status == CheckStatus::Passed && !packages.is_empty() {
-                let (cache_log, published) = publish_cache(state, &vm, path, &packages).await;
+                let (cache_log, published) =
+                    publish_cache(state, runner, &vm, path, &packages).await;
                 log.push_str(&cache_log);
                 if let Err(error) =
                     record_published(state, path, &job.commit_id, &manifest, &published).await
@@ -589,7 +601,7 @@ async fn run_flake(
         })
     }
     .await;
-    vm.kill().await;
+    vm.close().await;
     result
 }
 
@@ -603,25 +615,26 @@ struct Published {
 }
 
 /// Exports the built packages and their runtime closures from the guest and publishes them to
-/// the project's Nix binary cache. Every entry is re-validated on the host (hash, size,
-/// references), then signed; a failure is reported in the build log, never silently. Returns the
-/// log and the entries that were published.
+/// the project's Nix binary cache. The host validates the whole export (hashes, sizes,
+/// references) before it signs any of it, then publishes one NAR at a time; a failure is reported
+/// in the build log, never silently. Returns the log and the entries that were published.
 async fn publish_cache(
     state: &AppState,
+    runner: &Runner,
     guest: &PreparedGuest,
     path: &ProjectPath,
     packages: &[&str],
 ) -> (String, Vec<Published>) {
     let mut log = String::new();
-    let bundle = match guest::export_cache(guest, packages).await {
-        Ok(bytes) => bytes,
+    let file = match guest::export_cache(runner, guest, packages).await {
+        Ok(file) => file,
         Err(error) => {
             let _ = writeln!(log, "\nNix binary cache: export failed: {error:#}");
             return (log, Vec::new());
         }
     };
-    let entries = match nix_cache::parse_bundle(&bundle) {
-        Ok(entries) => entries,
+    let bundle = match blocking(move || Bundle::open(file)).await {
+        Ok(bundle) => Arc::new(bundle),
         Err(error) => {
             let _ = writeln!(log, "\nNix binary cache: export rejected: {error:#}");
             return (log, Vec::new());
@@ -634,8 +647,19 @@ async fn publish_cache(
             return (log, Vec::new());
         }
     };
-    let mut published = Vec::with_capacity(entries.len());
-    for entry in &entries {
+    let mut published = Vec::with_capacity(bundle.len());
+    for index in 0..bundle.len() {
+        let source = bundle.clone();
+        let entry = match blocking(move || source.entry(index)).await {
+            Ok(entry) => entry,
+            Err(error) => {
+                let _ = writeln!(
+                    log,
+                    "\nNix binary cache: could not read the export: {error:#}"
+                );
+                continue;
+            }
+        };
         let export = entry.export();
         let Ok(nar_size) = i64::try_from(export.nar_size) else {
             let _ = writeln!(
@@ -645,7 +669,7 @@ async fn publish_cache(
             );
             continue;
         };
-        match nix_cache::publish(&project.storage, &state.nix_cache, project.id, entry).await {
+        match nix_cache::publish(&project.storage, &state.nix_cache, project.id, &entry).await {
             Ok(()) => published.push(Published {
                 store_path: export.store_path.clone(),
                 nar_hash: export.nar_hash.clone(),
@@ -666,9 +690,16 @@ async fn publish_cache(
         log,
         "\nNix binary cache: published {} of {} store path(s).",
         published.len(),
-        entries.len()
+        bundle.len()
     );
     (log, published)
+}
+
+/// Runs `work`, which hashes or reads files, on a blocking thread.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::task::spawn_blocking(work).await?
 }
 
 /// Records the outputs of `manifest`'s packages in `published` as this commit's builds, keyed by
@@ -731,18 +762,18 @@ async fn evaluate_baseline(
     path: &ProjectPath,
     commit: &str,
 ) -> anyhow::Result<Manifest> {
-    let temp = ci::export_source(state, path, commit).await?;
-    let source = temp.path().join("source");
+    let checkout = ci::export_source(state, path, commit).await?;
+    let source = checkout.source();
     if !has_flake(&source)? {
         return Ok(Manifest::default());
     }
     // Use the same mount path as the new revision: the path participates in Nix identities.
-    let vm = guest::start(runner, &source).await?;
+    let vm = guest::start(runner, &source, &checkout.project, CacheAccess::Read).await?;
     let result = evaluate(&vm)
         .await
         .map(|(manifest, _)| manifest)
         .map_err(|(_, log)| anyhow::anyhow!(log));
-    vm.kill().await;
+    vm.close().await;
     result
 }
 
