@@ -2,12 +2,12 @@
 //! reader the project's REST API admits, so a clean Nix store can substitute a CI-built output
 //! and its runtime closure instead of rebuilding it.
 //!
-//! The cache is separate from the CI dependency-staging cache (`ci_dependencies`): that one feeds
-//! a build, this one publishes what a build produced. The guest never holds the signing key; it
-//! only dumps NARs and metadata (`shelter-ci-export-cache` in `nix/ci-guest.nix`), and the host
-//! validates every store path, hash, size, and reference before it signs and stores an entry. An
-//! incomplete export therefore never appears as a cache hit: an entry exists only once its NAR
-//! bytes are stored.
+//! The cache is separate from the build cache and the public cache of the CI runner
+//! (`playpen-nix`): those feed a build and nobody signs them, this one publishes what a build
+//! produced. The guest never holds the signing key; it only dumps NARs and metadata, and the host
+//! validates every store path, hash, size, and reference of an export ([`Bundle`]) before it signs
+//! and stores its first entry. An incomplete export therefore never appears as a cache hit: an
+//! entry exists only once its NAR bytes are stored.
 //!
 //! Nix's substituter protocol is three reads, each under the project's REST path
 //! `.../nix-cache`:
@@ -23,7 +23,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::Read as _;
+use std::fs::File;
+use std::io::{Read as _, Seek as _};
+use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -160,6 +162,23 @@ impl Export {
         Ok(())
     }
 
+    /// Checks that a NAR of `size` bytes with the SHA-256 `sha256` is the one of this entry.
+    fn validate_nar(&self, size: u64, sha256: &[u8; 32]) -> anyhow::Result<()> {
+        ensure!(
+            size == self.nar_size,
+            "the NAR of {} has size {size}, not {}",
+            self.store_path,
+            self.nar_size
+        );
+        ensure!(
+            nix_store::nix32(sha256) == self.nar_hash,
+            "the NAR of {} does not hash to {}",
+            self.store_path,
+            self.nar_hash
+        );
+        Ok(())
+    }
+
     /// Nix's fingerprint of this path: `1;<store path>;<nar hash>;<nar size>;<references>`, the
     /// references comma-separated in sorted order. This is what the cache signs.
     pub fn fingerprint(&self) -> String {
@@ -226,20 +245,8 @@ impl Entry {
     /// signed.
     pub fn new(export: Export, nar: Vec<u8>) -> anyhow::Result<Self> {
         export.validate()?;
-        ensure!(
-            u64::try_from(nar.len()).is_ok_and(|len| len == export.nar_size),
-            "the NAR of {} has size {}, not {}",
-            export.store_path,
-            nar.len(),
-            export.nar_size
-        );
-        let nar_sha256: [u8; 32] = sha2::Sha256::digest(&nar).into();
-        ensure!(
-            nix_store::nix32(&nar_sha256) == export.nar_hash,
-            "the NAR of {} does not hash to {}",
-            export.store_path,
-            export.nar_hash
-        );
+        let nar_sha256 = sha2::Sha256::digest(&nar).into();
+        export.validate_nar(nar.len() as u64, &nar_sha256)?;
         Ok(Self {
             export,
             nar,
@@ -338,78 +345,141 @@ pub async fn publish(
         .await
 }
 
-/// Parses and fully validates a guest export tar: `manifest.json`, then a `nar/<hash>.nar`
-/// member for each entry. Every NAR is re-hashed against the manifest; a manifest entry without
-/// its NAR, or a NAR without its entry, is an error, so an incomplete export is rejected.
-pub fn parse_bundle(tar_bytes: &[u8]) -> anyhow::Result<Vec<Entry>> {
-    #[derive(serde::Deserialize)]
-    struct Manifest {
-        entries: Vec<Export>,
+/// A guest export on disk, all of it validated: the tar that the CI guest writes, with
+/// a `manifest.json` and a `nar/<hash>.nar` member for each of its entries.
+///
+/// Its methods block.
+pub struct Bundle {
+    file: File,
+    /// The manifest's entries, and where the NAR of each one starts in the file.
+    entries: Vec<(Export, u64)>,
+}
+
+/// A NAR of a [`Bundle`], as its bytes are.
+struct BundledNar {
+    offset: u64,
+    size: u64,
+    sha256: [u8; 32],
+}
+
+impl Bundle {
+    /// Reads and validates the whole export, so that nothing of an incomplete one is published.
+    /// Every NAR is hashed against the manifest; a manifest entry without its NAR, or a NAR
+    /// without its entry, is an error. It holds no NAR in memory.
+    pub fn open(mut file: File) -> anyhow::Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Manifest {
+            entries: Vec<Export>,
+        }
+
+        file.rewind()?;
+        let mut archive = tar::Archive::new(&file);
+        let mut manifest: Option<Manifest> = None;
+        let mut nars: HashMap<String, BundledNar> = HashMap::new();
+        // Raw members: the archive reads a long-name or PAX member whole, whatever its size. The
+        // guest's names and sizes need neither, so those are refused as non-files.
+        for member in archive.entries()?.raw(true) {
+            let mut member = member?;
+            let path = member.path()?.into_owned();
+            let path = path.to_str().context("a bundle member name is not UTF-8")?;
+            ensure!(
+                member.header().entry_type().is_file(),
+                "the bundle holds a non-file member {path:?}"
+            );
+            if path == "manifest.json" {
+                ensure!(manifest.is_none(), "the bundle has two manifests");
+                ensure!(
+                    member.size() <= MAX_MANIFEST_BYTES,
+                    "the bundle manifest exceeds its limit"
+                );
+                let mut bytes = Vec::new();
+                member.read_to_end(&mut bytes)?;
+                manifest =
+                    Some(serde_json::from_slice(&bytes).context("malformed bundle manifest")?);
+                continue;
+            }
+            let Some(hash) = path
+                .strip_prefix("nar/")
+                .and_then(|name| name.strip_suffix(".nar"))
+            else {
+                bail!("unexpected bundle member {path:?}");
+            };
+            ensure!(
+                nix_store::is_nix32(hash, SHA256_LEN),
+                "a bundle NAR has an invalid name {path:?}"
+            );
+            ensure!(
+                member.size() <= MAX_NAR_BYTES,
+                "a bundle NAR exceeds the size limit"
+            );
+            ensure!(
+                nars.len() < MAX_EXPORT_ENTRIES,
+                "the bundle holds too many NARs"
+            );
+            let nar = BundledNar {
+                offset: member.raw_file_position(),
+                size: member.size(),
+                sha256: sha256(&mut member)?,
+            };
+            ensure!(
+                nars.insert(hash.to_owned(), nar).is_none(),
+                "the bundle holds a NAR twice: {hash}"
+            );
+        }
+        let manifest = manifest.context("the bundle has no manifest.json")?;
+        ensure!(
+            manifest.entries.len() <= MAX_EXPORT_ENTRIES,
+            "the bundle holds too many store paths"
+        );
+        let mut entries = Vec::with_capacity(manifest.entries.len());
+        let mut seen = HashSet::new();
+        for export in manifest.entries {
+            ensure!(
+                seen.insert(export.nar_hash.clone()),
+                "the bundle lists a NAR twice: {}",
+                export.nar_hash
+            );
+            let nar = nars
+                .remove(&export.nar_hash)
+                .with_context(|| format!("the bundle lacks the NAR of {}", export.store_path))?;
+            export.validate()?;
+            export.validate_nar(nar.size, &nar.sha256)?;
+            entries.push((export, nar.offset));
+        }
+        ensure!(
+            nars.is_empty(),
+            "the bundle holds {} NARs its manifest does not list",
+            nars.len()
+        );
+        Ok(Self { file, entries })
     }
 
-    let mut archive = tar::Archive::new(tar_bytes);
-    let mut manifest: Option<Manifest> = None;
-    let mut nars: HashMap<String, Vec<u8>> = HashMap::new();
-    for member in archive.entries()? {
-        let mut member = member?;
-        let path = member.path()?.into_owned();
-        let path = path.to_str().context("a bundle member name is not UTF-8")?;
-        ensure!(
-            member.header().entry_type().is_file(),
-            "the bundle holds a non-file member {path:?}"
-        );
-        if path == "manifest.json" {
-            ensure!(
-                member.size() <= MAX_MANIFEST_BYTES,
-                "the bundle manifest exceeds its limit"
-            );
-            let mut bytes = Vec::new();
-            member.read_to_end(&mut bytes)?;
-            manifest = Some(serde_json::from_slice(&bytes).context("malformed bundle manifest")?);
-            continue;
+    /// The number of store paths it holds.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Reads the entry `index` with its NAR, and validates it again.
+    pub fn entry(&self, index: usize) -> anyhow::Result<Entry> {
+        let (export, offset) = &self.entries[index];
+        let mut nar = vec![0; usize::try_from(export.nar_size)?];
+        self.file
+            .read_exact_at(&mut nar, *offset)
+            .with_context(|| format!("read the NAR of {}", export.store_path))?;
+        Entry::new(export.clone(), nar)
+    }
+}
+
+fn sha256(reader: &mut impl std::io::Read) -> std::io::Result<[u8; 32]> {
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = vec![0; 256 << 10];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hasher.finalize().into());
         }
-        let Some(hash) = path
-            .strip_prefix("nar/")
-            .and_then(|name| name.strip_suffix(".nar"))
-        else {
-            bail!("unexpected bundle member {path:?}");
-        };
-        ensure!(
-            nix_store::is_nix32(hash, SHA256_LEN),
-            "a bundle NAR has an invalid name {path:?}"
-        );
-        ensure!(
-            member.size() <= MAX_NAR_BYTES,
-            "a bundle NAR exceeds the size limit"
-        );
-        let mut bytes = Vec::new();
-        member.read_to_end(&mut bytes)?;
-        nars.insert(hash.to_owned(), bytes);
+        hasher.update(&buffer[..read]);
     }
-    let manifest = manifest.context("the bundle has no manifest.json")?;
-    ensure!(
-        manifest.entries.len() <= MAX_EXPORT_ENTRIES,
-        "the bundle holds too many store paths"
-    );
-    let mut entries = Vec::with_capacity(manifest.entries.len());
-    let mut seen = HashSet::new();
-    for export in manifest.entries {
-        ensure!(
-            seen.insert(export.nar_hash.clone()),
-            "the bundle lists a NAR twice: {}",
-            export.nar_hash
-        );
-        let nar = nars
-            .remove(&export.nar_hash)
-            .with_context(|| format!("the bundle lacks the NAR of {}", export.store_path))?;
-        entries.push(Entry::new(export, nar)?);
-    }
-    ensure!(
-        nars.is_empty(),
-        "the bundle holds {} NARs its manifest does not list",
-        nars.len()
-    );
-    Ok(entries)
 }
 
 #[cfg(test)]
@@ -467,44 +537,167 @@ mod tests {
         assert!(cache.public_key().starts_with("shelter-cache:"));
     }
 
-    /// Builds a bundle tar the way the guest does: a manifest, then each NAR.
-    fn bundle_tar(manifest: &str, nars: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut out = Vec::new();
-        {
-            let mut tar = tar::Builder::new(&mut out);
-            let mut add = |name: &str, body: &[u8]| {
-                let mut header = tar::Header::new_gnu();
-                header.set_size(body.len() as u64);
-                header.set_mode(0o644);
-                header.set_cksum();
-                tar.append_data(&mut header, name, body).unwrap();
-            };
-            add("manifest.json", manifest.as_bytes());
-            for (hash, nar) in nars {
-                add(&format!("nar/{hash}.nar"), nar);
+    const PATH_HASH: &str = "754mnxiiif3q5jm5qvczm0a0d50bp9z";
+
+    /// The manifest of an export of `nars`, each at a store path of its own.
+    fn manifest(nars: &[&[u8]]) -> String {
+        let entries: Vec<_> = nars
+            .iter()
+            .enumerate()
+            .map(|(index, nar)| {
+                serde_json::json!({
+                    "nar_hash": nar_hash(nar),
+                    "store_path": format!("/nix/store/{PATH_HASH}{index}-demo"),
+                    "nar_size": nar.len(),
+                    "references": [],
+                })
+            })
+            .collect();
+        serde_json::json!({ "entries": entries }).to_string()
+    }
+
+    /// A tar of `members`, by their kind, name and content.
+    fn tar_of(members: &[(tar::EntryType, &str, &[u8])]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        for (kind, name, body) in members {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            if !kind.is_file() {
+                header.set_link_name("manifest.json").unwrap();
             }
-            tar.finish().unwrap();
+            tar.append_data(&mut header, name, *body).unwrap();
         }
-        out
+        tar.into_inner().unwrap()
+    }
+
+    /// Builds a bundle tar the way the guest does: a manifest, then each NAR under its hash.
+    fn bundle_tar(manifest: &str, nars: &[(&str, &[u8])]) -> Vec<u8> {
+        let names: Vec<String> = nars.iter().map(|(hash, _)| nar_name(hash)).collect();
+        let mut members = vec![(
+            tar::EntryType::Regular,
+            "manifest.json",
+            manifest.as_bytes(),
+        )];
+        for (name, (_, nar)) in names.iter().zip(nars) {
+            members.push((tar::EntryType::Regular, name, nar));
+        }
+        tar_of(&members)
+    }
+
+    fn nar_name(hash: &str) -> String {
+        format!("nar/{hash}.nar")
+    }
+
+    /// Opens `tar` from a file whose position is at its end, as after writing it.
+    fn open(tar: &[u8]) -> anyhow::Result<Bundle> {
+        let mut file = tempfile::tempfile()?;
+        std::io::Write::write_all(&mut file, tar)?;
+        Bundle::open(file)
+    }
+
+    #[track_caller]
+    fn refused(tar: &[u8], why: &str) {
+        let error = open(tar).err().expect("the bundle was accepted");
+        let error = format!("{error:#}");
+        assert!(error.contains(why), "{error:?} does not say {why:?}");
     }
 
     #[test]
     fn a_complete_bundle_round_trips_and_a_broken_one_is_refused() {
-        let nar = b"a NAR body";
-        let hash = nar_hash(nar);
-        let manifest = format!(
-            r#"{{"entries":[{{"nar_hash":"{hash}","store_path":"/nix/store/754mnxiiif3q5jm5qvczm0a0d50bp9zf-demo","nar_size":{},"references":[]}}]}}"#,
-            nar.len()
-        );
-        let entries = parse_bundle(&bundle_tar(&manifest, &[(&hash, nar)])).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].export().nar_hash, hash);
-        assert_eq!(entries[0].nar, nar);
-        assert_eq!(entries[0].nar_sha256()[..], sha2::Sha256::digest(nar)[..]);
+        // Larger than a tar block and than the hashing buffer, and not a multiple of either.
+        let nars: [&[u8]; 3] = [b"a NAR body", &[7; 300_001], &[1; 512]];
+        let hashes = nars.map(nar_hash);
+        let manifest_text = manifest(&nars);
+        let members = [
+            (&*hashes[0], nars[0]),
+            (&*hashes[1], nars[1]),
+            (&*hashes[2], nars[2]),
+        ];
+        let bundle = open(&bundle_tar(&manifest_text, &members)).unwrap();
+        assert_eq!(bundle.len(), 3);
+        // In any order, and more than once.
+        for index in [2, 0, 1, 0] {
+            let entry = bundle.entry(index).unwrap();
+            assert_eq!(entry.export().nar_hash, hashes[index]);
+            assert_eq!(entry.nar, nars[index]);
+            assert_eq!(
+                entry.nar_sha256()[..],
+                sha2::Sha256::digest(nars[index])[..]
+            );
+        }
 
-        assert!(parse_bundle(&bundle_tar(&manifest, &[(&hash, b"other")])).is_err());
-        assert!(parse_bundle(&bundle_tar(&manifest, &[])).is_err());
-        let empty = r#"{"entries":[]}"#;
-        assert!(parse_bundle(&bundle_tar(empty, &[(&hash, nar)])).is_err());
+        refused(&bundle_tar(&manifest_text, &members[..2]), "lacks the NAR");
+        refused(
+            &bundle_tar(&manifest(&nars[..2]), &members),
+            "1 NARs its manifest does not list",
+        );
+        // A bad member refuses the good ones around it too.
+        for bad in 0..3 {
+            let mut members = members;
+            members[bad].1 = b"other";
+            refused(&bundle_tar(&manifest_text, &members), "has size 5");
+            let mut same_size = nars[bad].to_vec();
+            same_size[0] ^= 1;
+            members[bad].1 = &same_size;
+            refused(&bundle_tar(&manifest_text, &members), "does not hash to");
+        }
+        refused(&tar_of(&[]), "no manifest.json");
+    }
+
+    #[test]
+    fn a_truncated_bundle_is_refused() {
+        let nars: [&[u8]; 2] = [b"first", &[7; 2000]];
+        let hashes = nars.map(nar_hash);
+        let tar = bundle_tar(
+            &manifest(&nars),
+            &[(&hashes[0], nars[0]), (&hashes[1], nars[1])],
+        );
+        // Everything before the end marker, whose loss loses nothing.
+        let end = tar.len() - 1024;
+        for cut in (0..end).step_by(64).chain([end - 1]) {
+            assert!(open(&tar[..cut]).is_err(), "accepted {cut} of {end} bytes");
+        }
+    }
+
+    #[test]
+    fn only_regular_files_with_the_expected_names_are_accepted() {
+        use tar::EntryType;
+
+        let nar: &[u8] = b"a NAR body";
+        let manifest = manifest(&[nar]);
+        let name = nar_name(&nar_hash(nar));
+        let manifest = (EntryType::Regular, "manifest.json", manifest.as_bytes());
+        for kind in [
+            EntryType::Symlink,
+            EntryType::Link,
+            EntryType::Directory,
+            EntryType::Fifo,
+            EntryType::XHeader,
+            EntryType::GNULongName,
+        ] {
+            refused(&tar_of(&[manifest, (kind, &name, b"")]), "non-file member");
+        }
+        refused(
+            &tar_of(&[(EntryType::Symlink, "manifest.json", b"")]),
+            "non-file member",
+        );
+        for name in ["nar/x.nar", "nar/", "other", "nar/sub/manifest.json"] {
+            let tar = tar_of(&[manifest, (EntryType::Regular, name, nar)]);
+            assert!(open(&tar).is_err(), "accepted {name}");
+        }
+    }
+
+    #[test]
+    fn two_store_paths_with_the_same_nar_are_refused() {
+        let nar: &[u8] = b"a NAR body";
+        let hash = nar_hash(nar);
+        let manifest = manifest(&[nar, nar]);
+        refused(&bundle_tar(&manifest, &[(&hash, nar)]), "lists a NAR twice");
+        refused(
+            &bundle_tar(&manifest, &[(&hash, nar), (&hash, nar)]),
+            "holds a NAR twice",
+        );
     }
 }

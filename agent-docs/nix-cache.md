@@ -36,12 +36,32 @@ The guest never holds the key. A trunk CI job that passes exports its built outp
 
 - `shelter-ci-export-cache [DRV…]` (in `nix/ci-guest.nix`) dumps each output's runtime closure as
   NARs and writes a tar of `manifest.json` plus `nar/<hash>.nar`.
-- The host reads it (`ci_guest::export_cache`), validates every entry (`nix_cache::parse_bundle`
-  and `nix_cache::Entry::new`: canonical store paths, Nix base32 hashes, sizes, references,
-  re-hashing each NAR against the manifest), then signs and stores each (`nix_cache::publish`).
+- The host writes that tar to a temporary file, at most 2 GiB, never to memory.
+- `nix_cache::Bundle::open` validates the whole file before anything is published: regular files
+  with the expected names only, canonical store paths, Nix base32 hashes, sizes, references, and
+  each NAR hashed against the manifest as it is read. It keeps each NAR's offset, not its bytes.
+- `Bundle::entry` then reads one NAR at a time and checks it again, and `nix_cache::publish` signs
+  and stores it. So publishing needs the memory of the largest NAR, at most 512 MiB.
 
-An incomplete or mismatched export is rejected whole; nothing is signed from a manifest that the
-NAR bytes do not confirm. Publication failures go to the build log.
+An incomplete or mismatched export is rejected whole, whichever entry is bad; nothing is signed
+from a manifest that the NAR bytes do not confirm. An export whose manifest lists the same NAR for
+two store paths is rejected too. Publication failures go to the build log.
+
+## Not the build cache
+
+The CI runner keeps two caches of its own under `<data>/playpen`, which only its virtual machines
+read ([operations](../docs/operations.md#caches-and-disk-use)):
+
+| | This cache | Build cache | Public cache |
+| --- | --- | --- | --- |
+| Holds | the packages of passing trunk jobs, with their runtime closure | everything trunk jobs built, passing or failing, such as compiled dependencies | downloads from public caches and sources |
+| For | users of the project, over HTTP | later CI jobs of the project | CI jobs of every project |
+| Trust | signed with `shelter-cache` | unsigned; imported without signature checks | the signatures of its origin |
+| Removed | with the project | when full, or with `shelter-server clear-build-cache <project>` | when full |
+
+Publishing never reads either of them on the host: the export comes from the job's virtual machine
+and gets the validation above. But a job may have built a package from build-cache entries, so what
+it publishes is only as trustworthy as the project's earlier trunk commits.
 
 ## Storage
 
