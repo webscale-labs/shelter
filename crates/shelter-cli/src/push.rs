@@ -85,6 +85,7 @@ use shelter_proto::pb;
 use shelter_proto::pb::ref_update_result::Outcome;
 use shelter_proto::refs::find_ref;
 use shelter_proto::refs::is_reserved_bookmark_name;
+use shelter_proto::rest::one_line;
 use shelter_proto::walk::Planner;
 
 use crate::RemoteArg;
@@ -386,7 +387,10 @@ pub async fn push_refs(
     let message = if response.message.is_empty() {
         "Push rejected by the server".to_owned()
     } else {
-        format!("Push rejected by the server: {}", response.message)
+        format!(
+            "Push rejected by the server: {}",
+            one_line(&response.message)
+        )
     };
     Err(user_error(message))
 }
@@ -1846,7 +1850,7 @@ fn report_rejection(
                     ui.warning_default(),
                     "The server rejected {}: {}",
                     update.describe(),
-                    result.message
+                    one_line(&result.message)
                 )?;
             }
             Outcome::Updated | Outcome::Unchanged | Outcome::NotAttempted => {}

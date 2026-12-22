@@ -23,8 +23,9 @@
 //!   proposal has merged ([`unmerged_dependencies`], for
 //!   [`stack::DependencyGate`](super::stack::DependencyGate)). A closed one keeps blocking until
 //!   the link is removed.
-//! - What changes the state of a proposal calls [`touch_linked`] after its commit, since the
-//!   pages of the proposals at the other ends of its links show it.
+//! - What changes the state or the title of a proposal calls [`touch_linked`] after its commit,
+//!   since the pages of the proposals at the other ends of its links show it. A project that moves
+//!   or is deleted does the same for all its proposals ([`linked_projects`], [`touch_projects`]).
 //!
 //! # Merging a set
 //!
@@ -35,15 +36,21 @@
 //!   set always gets the same order. Each proposal is in it once.
 //! - Each proposal is planned as a dry run ([`merge::check`]) of all its unmerged groups with the
 //!   `rebase` strategy. Its dependencies that come earlier in the plan count as merged. All other
-//!   gates are those of now, so a proposal can pass the plan and still fail once an earlier one
-//!   moved its target: it then conflicts, or lacks a check of the new candidate. A closed
-//!   dependency can't merge, so neither it nor the proposals that depend on it are ready.
+//!   gates are those of now, so a proposal can pass the plan and still conflict once an earlier one
+//!   moved its target. A closed dependency can't merge, so neither it nor the proposals that depend
+//!   on it are ready.
+//! - A proposal isn't ready either when an earlier one is certain to spoil it by moving the target
+//!   they share ([`spoiled_by`]): its check no longer counts, or its commits would be rewritten in
+//!   a project that accepts only the signatures of users.
 //! - [`merge_set`] plans again. If the proposals, their order, or a head differ from what the
 //!   caller confirmed, it is `409 stale_state`; if one isn't ready, `409 not_mergeable` with the
 //!   plan's proposals as `details.proposals`. Both come before anything merges.
 //! - It then merges one proposal after the other ([`merge::land`]), each at its confirmed head,
 //!   so a push in between stops the set (`stale_state`), also a push by the set itself when a
-//!   proposal's source is the target of an earlier one.
+//!   proposal's source is the target of an earlier one. A proposal that someone else merged
+//!   meanwhile counts as merged if it landed at that head, and stops the set if not.
+//! - The whole set runs in one task ([`merge::uninterrupted`]), so a dropped request doesn't stop
+//!   it. The caller's rights are read again for each merge ([`merge::land`]).
 //! - It stops at the first failure. When nothing merged yet, that failure is the error of the
 //!   call, as for a single merge, so a `409` always means that nothing merged. Once a proposal
 //!   merged, the call succeeds with a [`MergeSetResult`] that names what merged, what failed, and
@@ -67,6 +74,7 @@ use super::merge;
 use super::merge::MergeRequest;
 use super::rows;
 use super::service;
+use super::stack;
 use super::stack::{MergeGates, UnmergedDependency};
 use crate::AppState;
 use crate::server::ci::{self, CheckStatus};
@@ -81,7 +89,7 @@ use crate::server::query::statement;
 use crate::server::reads;
 use crate::server::storage::ProjectPath;
 use crate::server::subprojects;
-use crate::server::typeid::ProposalId;
+use crate::server::typeid::{ProjectId, ProposalId};
 
 /// The body of `POST …/proposals/{n}/links`.
 #[derive(Clone, Debug, Deserialize)]
@@ -376,33 +384,63 @@ pub(super) async fn unmerged_dependencies<'a, C: ConnectionTrait>(
 }
 
 /// Touches the live stamps of the projects with a proposal at the other end of a link of
-/// `proposal_id`, whose merge gates and links show its state. Call after the commit that changed
-/// the state; a failure is logged, since that change is done.
+/// `proposal_id`, whose merge gates and links show its state and title. Call after the commit that
+/// changed them.
 pub(super) async fn touch_linked(state: &AppState, proposal_id: &ProposalId) {
+    let linked = linked_paths(&state.db, "SELECT ?1", proposal_id.as_str().to_owned()).await;
+    touch_projects(state, linked).await;
+}
+
+/// The paths of the projects with a proposal at the other end of a link of any proposal of
+/// `projects` and their subprojects, for [`touch_projects`].
+pub(crate) async fn linked_projects<C: ConnectionTrait>(
+    db: &C,
+    projects: &[ProjectId],
+) -> Result<Vec<String>, DbErr> {
+    let ids: Vec<&str> = projects.iter().map(ProjectId::as_str).collect();
+    let own = "SELECT q.id FROM json_each(?1) j
+        JOIN projects p ON p.id = j.value OR p.parent_id = j.value
+        JOIN work_items w ON w.project_id = p.id JOIN proposals q ON q.work_item_id = w.id";
+    linked_paths(db, own, json!(ids).to_string()).await
+}
+
+/// The paths of the projects with a proposal at the other end of a link of one of those that the
+/// SQL query `own` gives, whose only parameter is `value`.
+async fn linked_paths<C: ConnectionTrait>(
+    db: &C,
+    own: &str,
+    value: String,
+) -> Result<Vec<String>, DbErr> {
     #[derive(FromQueryResult)]
     struct Linked {
         path: String,
     }
     let linked = Linked::find_by_statement(statement(
-        "SELECT p.path FROM projects p JOIN work_items w ON w.project_id = p.id
-         JOIN proposals q ON q.work_item_id = w.id WHERE q.id IN (
-             SELECT from_proposal_id FROM proposal_links WHERE to_proposal_id = ?1 UNION
-             SELECT to_proposal_id FROM proposal_links WHERE from_proposal_id = ?1
-         ) GROUP BY p.path",
-        [proposal_id.as_str().into()],
+        format!(
+            "WITH own (id) AS ({own})
+             SELECT p.path FROM projects p JOIN work_items w ON w.project_id = p.id
+             JOIN proposals q ON q.work_item_id = w.id WHERE q.id IN (
+                 SELECT from_proposal_id FROM proposal_links WHERE to_proposal_id IN own UNION
+                 SELECT to_proposal_id FROM proposal_links WHERE from_proposal_id IN own
+             ) GROUP BY p.path"
+        ),
+        [value.into()],
     ))
-    .all(&state.db)
-    .await;
+    .all(db)
+    .await?;
+    Ok(linked.into_iter().map(|linked| linked.path).collect())
+}
+
+/// Touches the live stamps of the projects at the paths `linked`, whose pages show a proposal that
+/// changed. A failed read of them is logged, since that change is done.
+pub(crate) async fn touch_projects(state: &AppState, linked: Result<Vec<String>, DbErr>) {
     match linked {
         Ok(linked) => {
-            for Linked { path } in linked {
+            for path in linked {
                 state.live.touch(&path).await;
             }
         }
-        Err(err) => tracing::warn!(
-            proposal = %proposal_id,
-            "the pages of linked proposals missed an update: {err}"
-        ),
+        Err(err) => tracing::warn!("the pages of linked proposals missed an update: {err}"),
     }
 }
 
@@ -572,7 +610,7 @@ pub async fn plan(
 
     let mut projects: HashMap<String, (service::Target, service::Inputs)> = HashMap::new();
     let mut proposals: Vec<PlannedMerge> = Vec::new();
-    for member in in_merge_order(set_of(&state.db, &root).await?) {
+    for member in in_merge_order(set_of(&state.db, &root).await?)? {
         let (target, inputs) = match projects.entry(member.path) {
             Entry::Occupied(found) => found.into_mut(),
             Entry::Vacant(free) => {
@@ -593,7 +631,13 @@ pub async fn plan(
                 })
         });
         let loaded = service::load_with(state, target, inputs, row, unmerged).await?;
-        proposals.push(planned(state, caller, target, inputs, loaded).await?);
+        let mut planned = planned(state, caller, target, inputs, loaded).await?;
+        if planned.error.is_none() {
+            planned.error = spoiled_by(inputs, &proposals, &planned)
+                .await?
+                .map(Into::into);
+        }
+        proposals.push(planned);
     }
     Ok(MergeSetPlan {
         ready: proposals.iter().all(|proposal| proposal.error.is_none()),
@@ -634,10 +678,76 @@ async fn planned(
     })
 }
 
+/// Why `planned`, which could merge now, is certain to fail after the `earlier` proposals of its
+/// plan, if one of them moves the same bookmark:
+///
+/// - A check covers a candidate on the target of its time ([`service::Inputs::checks`]), so any
+///   move of the target outdates it, also when the candidate keeps its commits.
+/// - Where only the signatures of users count, nothing may be rewritten. The earlier ones thus land
+///   as they are, and the target is then the head of the last one. `planned` keeps its commits too
+///   if it is stacked on that.
+async fn spoiled_by(
+    inputs: &service::Inputs,
+    earlier: &[PlannedMerge],
+    planned: &PlannedMerge,
+) -> ApiResult<Option<ApiError>> {
+    let last = earlier.iter().rev().find(|earlier| {
+        earlier.path == planned.path
+            && earlier.to_bookmark == planned.to_bookmark
+            && earlier.state != ProposalState::Closed
+    });
+    let Some(last) = last else { return Ok(None) };
+    let (number, first, bookmark) = (planned.number, last.number, &planned.to_bookmark);
+    if inputs.checks {
+        return Ok(Some(ApiError::conflict(
+            "not_mergeable",
+            format!(
+                "proposal #{first} moves {bookmark} first, and the check of proposal #{number} \
+                 doesn't cover that; merge #{first} by itself, check #{number} again, then merge \
+                 the rest"
+            ),
+        )));
+    }
+    let rules = &inputs.rules;
+    if rules.changes_signed
+        && !rules.server_signed
+        && let (Some(target), Some(head)) = (&last.head_commit_id, &planned.head_commit_id)
+    {
+        let (target, head) = (rows::commit_id(target)?, rows::commit_id(head)?);
+        let stack = stack::load(&inputs.snapshot, &target, &head).await?;
+        if !merge::keeps_commits(&stack) {
+            return Ok(Some(ApiError::conflict(
+                "signature_required",
+                format!(
+                    "proposal #{first} moves {bookmark} first, so merging proposal #{number} \
+                     would rewrite its changes, and the project requires them signed with users' \
+                     own keys; rebase #{number} onto #{first} and push it again"
+                ),
+            )));
+        }
+    }
+    Ok(None)
+}
+
 /// Merges proposal `#number` of the project at `path` with everything it depends on, as
 /// `caller`, if [`plan`] still gives the proposals and heads of `confirmed` (see the module
 /// documentation).
 pub async fn merge_set(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+    confirmed: Vec<ConfirmedMerge>,
+) -> ApiResult<MergeSetResult> {
+    let (state, caller, path) = (state.clone(), caller.clone(), path.clone());
+    merge::uninterrupted(
+        async move { merge_confirmed(&state, &caller, &path, number, confirmed).await },
+    )
+    .await
+}
+
+/// [`merge_set`], not in a task of its own.
+async fn merge_confirmed(
     state: &AppState,
     caller: &user::Model,
     path: &ProjectPath,
@@ -681,8 +791,15 @@ pub async fn merge_set(
     let mut steps = steps.into_iter();
     let mut merged = Vec::with_capacity(steps.len());
     while let Some((to, request, proposal)) = steps.next() {
-        match merge::land(state, caller, &to.path, to.number, &request).await {
-            Ok(_) => merged.push(proposal),
+        let landed = match merge::land(state, caller, &to.path, to.number, &request).await {
+            Ok(_) => Ok(()),
+            Err(err) if err.code == "proposal_merged" => {
+                merged_meanwhile(state, &to, &request.head_commit_id).await
+            }
+            Err(err) => Err(err),
+        };
+        match landed {
+            Ok(()) => merged.push(proposal),
             Err(mut err) if merged.is_empty() => {
                 err.message = format!("{to}: {}", err.message);
                 return Err(err);
@@ -704,6 +821,24 @@ pub async fn merge_set(
         failed: None,
         not_tried: Vec::new(),
     })
+}
+
+/// Whether the proposal `to`, which someone else merged while its set ran, landed at the head that
+/// the caller `confirmed`; else `409 stale_state`.
+async fn merged_meanwhile(state: &AppState, to: &Reference, confirmed: &str) -> ApiResult<()> {
+    let row = service::find_row(state, &to.path, to.number).await?;
+    let head = rows::merged_head(&state.db, &row.proposal).await?;
+    if head.is_some_and(|head| head.eq_ignore_ascii_case(confirmed)) {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "stale_state",
+        format!(
+            "someone else merged proposal #{} with other changes than those you confirmed; \
+             review it, then merge the rest",
+            to.number
+        ),
+    ))
 }
 
 /// A proposal of a set.
@@ -765,8 +900,9 @@ async fn set_of<C: ConnectionTrait>(db: &C, root: &ProposalId) -> Result<Vec<Mem
 }
 
 /// Orders `members` so that each comes after those it needs, and otherwise stays in its place:
-/// the next one is always the first whose needs are met. [`add`] refuses cycles, so there is one.
-fn in_merge_order(mut members: Vec<Member>) -> Vec<Member> {
+/// the next one is always the first whose needs are met. [`add`] refuses cycles, so members that
+/// need each other are an internal error.
+fn in_merge_order(mut members: Vec<Member>) -> ApiResult<Vec<Member>> {
     let mut placed: HashSet<ProposalId> = HashSet::with_capacity(members.len());
     let mut ordered = Vec::with_capacity(members.len());
     while let Some(next) = (members.iter())
@@ -776,5 +912,14 @@ fn in_merge_order(mut members: Vec<Member>) -> Vec<Member> {
         placed.insert(member.id.clone());
         ordered.push(member);
     }
-    ordered
+    if members.is_empty() {
+        return Ok(ordered);
+    }
+    let left: Vec<String> = (members.iter())
+        .map(|member| format!("{}#{}", member.path, member.number))
+        .collect();
+    Err(ApiError::internal(format!(
+        "proposals depend on each other in a cycle: {}",
+        left.join(", ")
+    )))
 }

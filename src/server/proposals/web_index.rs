@@ -15,6 +15,7 @@ use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use shelter_proto::pb;
 use shelter_proto::refs::is_reserved_bookmark_name;
+use shelter_proto::rest::breaks_line;
 
 use super::dto::{ProposalRepo, ProposalSummary};
 use super::merge;
@@ -281,7 +282,7 @@ async fn preview_commits(
             .split_once('\n')
             .unwrap_or((&info.description, ""));
         if index == 0 {
-            title = subject.trim().to_owned();
+            title = subject.trim().replace(breaks_line, " ");
         }
         let rest = rest.trim();
         if !rest.is_empty()

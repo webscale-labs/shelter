@@ -1197,3 +1197,51 @@ async fn patch_edits_the_issues_a_proposal_closes() {
         "{body}"
     );
 }
+
+#[tokio::test]
+async fn a_new_title_is_one_line_and_an_old_one_stays() {
+    let f = Fixture::new().await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit_files(1, &[], "trunk", A_TXT);
+    let a = objects.commit_files(10, &[&t1], "a", A_TXT);
+    f.push(
+        objects,
+        vec![update("main", None, Some(&t1)), update("feature", None, Some(&a))],
+    )
+    .await;
+    let bad = ["a\nb", "a\r\nb", "a\tb", "a\u{1b}[2Kb", "a\u{85}b", "a\u{2028}b", "a\u{2029}b"];
+    let create = |title: &str| {
+        let body = json!({ "title": title, "source": { "bookmark": "feature" } });
+        f.rest(&f.alice, "POST", "proposals", &[], Some(body))
+    };
+    let patch = |body: Value| f.rest(&f.alice, "PATCH", "proposals/1", &[], Some(body));
+    for title in bad {
+        let (status, body) = create(title).await;
+        assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "bad_title"), "{title:?}");
+        assert!(body["message"].as_str().unwrap().contains("line breaks"), "{body}");
+    }
+    // Whitespace around the title doesn't matter.
+    let (status, detail) = create(" שלום 🎉\n").await;
+    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    assert_eq!(detail["proposal"]["title"], "שלום 🎉");
+    for title in bad {
+        let (status, body) = patch(json!({ "title": title })).await;
+        assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "bad_title"), "{title:?}");
+    }
+
+    // A title from before this rule shows, and an edit that sends it back keeps it.
+    let row = f.row(1).await.unwrap();
+    proposal::ActiveModel {
+        id: Set(row.proposal.id),
+        name: Set("Old\ntitle".to_owned()),
+        ..Default::default()
+    }
+    .update(&f.state.db)
+    .await
+    .unwrap();
+    assert_eq!(f.detail(1).await["proposal"]["title"], "Old\ntitle");
+    let (status, detail) = patch(json!({ "title": "Old\ntitle", "body": "New" })).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["proposal"]["title"], "Old\ntitle");
+    assert_eq!(detail["body"], "New");
+}

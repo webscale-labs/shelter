@@ -43,9 +43,8 @@
 //!    old head and the original tip of each landed group are pinned, so the commits a merge
 //!    replaced stay readable. A `STALE` target (a concurrent push to it) clears the intent and
 //!    retries from step 1, at most [`ATTEMPTS`] times, then `409 stale_state`; a `STALE` source
-//!    (the proposal moved) clears it and is `409 stale_state` at once. An error from the publish
-//!    keeps the intent for [`recover`], since the operation may have been written. The intent
-//!    then records the operation.
+//!    (the proposal moved) clears it and is `409 stale_state` at once. The intent then records
+//!    the operation.
 //! 4. **Finalize** ([`finalize`]), one transaction: the landed groups freeze (`merged`, order,
 //!    strategy, merger, operation, base and head, change IDs), approvals of remaining commits
 //!    that rebased without conflicts move to their new commits (`proposal_review_commits`), each
@@ -61,6 +60,15 @@
 //!    `merged_base_commit_id..merged_head_commit_id` is exactly the commits the group put on
 //!    the target; `merged_change_ids` are the group's original change IDs (reverse hex, oldest
 //!    first), also for `squash`; `merged_op_seq` is the merge's operation.
+//!
+//! An error after the intent is stored may come after the operation was written, so [`recover`]
+//! looks for it right away. If it landed and recovery finishes it, the merge succeeded; if not,
+//! the error goes to the caller.
+//!
+//! A merge runs in its own task ([`uninterrupted`]), as does a whole set of them
+//! ([`links::merge_set`]), so a client that disconnects or times out stops neither. The caller is
+//! read again once the merge has its lock ([`auth::active_user`]): a ban or a lost role counts at
+//! each merge of a set.
 //!
 //! A preview ([`preview`]) plans the same way (the job runs; gates, conflicts, and that the
 //! server still has its current signing key are checked) and returns the [`MergeResult`] without
@@ -100,6 +108,7 @@ use shelter_proto::ObjectKind;
 use shelter_proto::pack::PackWriter;
 use shelter_proto::pb;
 use shelter_proto::pb::ref_update_result::Outcome;
+use tracing::Instrument as _;
 
 use super::dto::{GateError, ProposalDetail};
 use super::indexer;
@@ -108,6 +117,7 @@ use super::rows;
 use super::service;
 use super::stack::{ChecksStatus, Group, MergeGates, Stack};
 use crate::AppState;
+use crate::server::auth;
 use crate::server::entities::{
     issue, proposal, proposal_issue, proposal_merge_group, proposal_review, proposal_review_commit,
     user,
@@ -344,22 +354,36 @@ impl PendingMerge {
 /// Test hooks of the merge pipeline.
 #[cfg(test)]
 pub mod hooks {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::LazyLock;
 
     use futures::future::BoxFuture;
 
-    pub type BeforePublish = Box<dyn FnMut() -> BoxFuture<'static, ()> + Send>;
+    use crate::server::error::ApiResult;
+
+    pub type Hook<T> = Box<dyn FnMut() -> BoxFuture<'static, T> + Send>;
+    pub type BeforePublish = Hook<()>;
+    pub type Hooks<T> = LazyLock<parking_lot::Mutex<HashMap<String, Hook<T>>>>;
 
     /// Runs right before a merge of the project at the key's path publishes its operation (after
     /// the intent is stored), e.g. to push concurrently.
-    pub static BEFORE_PUBLISH: LazyLock<parking_lot::Mutex<HashMap<String, BeforePublish>>> =
+    pub static BEFORE_PUBLISH: Hooks<()> = LazyLock::new(Default::default);
+
+    /// Runs right after a merge of the project at the key's path published its operation, before
+    /// anything records it. Its error is one that came after the operation was written.
+    pub static AFTER_PUBLISH: Hooks<ApiResult<()>> = LazyLock::new(Default::default);
+
+    /// The paths of the projects whose checks gate reads the recorded runs without a sandbox
+    /// runner, which tests don't have.
+    pub static CHECKS: LazyLock<parking_lot::Mutex<HashSet<String>>> =
         LazyLock::new(Default::default);
 
-    pub(super) async fn before_publish(key: &str) {
-        let future = BEFORE_PUBLISH.lock().get_mut(key).map(|hook| hook());
-        if let Some(future) = future {
-            future.await;
+    /// Runs the hook at `key`, if there is one.
+    pub(super) async fn run<T>(hooks: &Hooks<T>, key: &str) -> Option<T> {
+        let future = hooks.lock().get_mut(key).map(|hook| hook());
+        match future {
+            Some(future) => Some(future.await),
+            None => None,
         }
     }
 }
@@ -434,12 +458,35 @@ pub async fn merge(
     number: i32,
     request: MergeRequest,
 ) -> ApiResult<MergeResult> {
-    let (pending, seq) = land(state, caller, path, number, &request).await?;
-    result(state, caller, path, number, pending, Some(seq)).await
+    let (state, caller, path) = (state.clone(), caller.clone(), path.clone());
+    uninterrupted(async move {
+        let (pending, seq) = land(&state, &caller, &path, number, &request).await?;
+        result(&state, &caller, &path, number, pending, Some(seq)).await
+    })
+    .await
 }
 
-/// [`merge`] without its [`MergeResult`]: an error means that the merge did not finish. It holds
-/// the project's [`indexer::lock`], and no other, until it returns.
+/// Runs `work` in a task of its own, which goes on when the request that waits for it is dropped:
+/// a merge doesn't stop between its operation and its rows, nor a set between two merges. A panic
+/// of `work` goes on in the caller.
+pub(super) async fn uninterrupted<T: Send + 'static>(
+    work: impl Future<Output = ApiResult<T>> + Send + 'static,
+) -> ApiResult<T> {
+    match tokio::spawn(work.in_current_span()).await {
+        Ok(done) => done,
+        Err(err) => match err.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // The server is stopping.
+            Err(err) => Err(ApiError::internal(err)),
+        },
+    }
+}
+
+/// [`merge`] without its [`MergeResult`], and not in a task of its own. It holds the project's
+/// [`indexer::lock`], and no other, until it returns.
+///
+/// An error means that nothing landed, unless [`recover`] failed too right after the operation was
+/// written. The merge is then finished before the next write or merge of the project.
 pub(super) async fn land(
     state: &AppState,
     caller: &user::Model,
@@ -456,13 +503,13 @@ pub(super) async fn land(
         // Indexing first (which also finishes leftover intents) reconciles the cuts of every
         // push the plan is about to see.
         indexer::index_locked(state, &target.project, &project_id, None).await?;
+        let caller = &auth::active_user(state, &caller.id).await?;
         let signer = Some(&state.signer);
         let plan = plan(state, caller, &target, number, request, signer).await?;
-        match publish(state, &target.project, &project_id, &plan).await? {
+        match publish_and_finalize(state, &target.project, &project_id, &plan).await? {
             Published::Done(seq) => {
                 let mut pending = plan.pending;
                 pending.op_seq = Some(seq);
-                finalize(state, &plan.proposal_id, &pending, seq).await?;
                 tracing::info!(
                     project = %path,
                     number,
@@ -1246,6 +1293,15 @@ pub(super) async fn preview_conflicts(snapshot: &Snapshot, stack: &Stack) -> Api
     .await
 }
 
+/// Whether landing all of `stack` with the `rebase` strategy keeps every commit: each one has a
+/// parent in the stack or sits on its base, so [`rebase`] leaves it as it is.
+pub(super) fn keeps_commits(stack: &Stack) -> bool {
+    stack.commits().iter().all(|commit| {
+        (commit.parents.iter())
+            .any(|parent| parent == stack.base() || stack.index_of(parent).is_some())
+    })
+}
+
 /// Rebases `old` onto the rewritten versions of its parents in the stack (`mapping`), or onto
 /// `onto` when it has no parent in the stack; parents outside the stack stay, unless they are
 /// ancestors of the others. `None` when its parents stay the same, so it is kept as it is; also
@@ -1397,9 +1453,46 @@ enum Published {
     SourceMoved,
 }
 
+/// Steps 3 and 4: [`publish`], then [`finalize`] what it published. After an error the operation
+/// may be in the log all the same. If [`recover`] finds it there and finishes the merge, that
+/// counts as [`Published::Done`].
+async fn publish_and_finalize(
+    state: &AppState,
+    project: &Project,
+    project_id: &ProjectId,
+    plan: &Plan,
+) -> ApiResult<Published> {
+    let outcome = async {
+        let published = publish(state, project, project_id, plan).await?;
+        if let Published::Done(seq) = published {
+            finalize(state, &plan.proposal_id, &plan.pending, seq).await?;
+        }
+        Ok(published)
+    }
+    .await;
+    let err = match outcome {
+        Ok(published) => return Ok(published),
+        Err(err) => err,
+    };
+    let number = plan.number;
+    match recover(state, project, project_id).await {
+        Ok(finished) => {
+            if let Some((_, seq)) = finished.into_iter().find(|(id, _)| *id == plan.proposal_id) {
+                tracing::warn!(project = %project.key, number, seq, "recovered a merge from: {err}");
+                return Ok(Published::Done(seq));
+            }
+        }
+        Err(recovery) => tracing::warn!(
+            project = %project.key,
+            number,
+            "cannot settle the intent of a failed merge yet: {recovery}"
+        ),
+    }
+    Err(err)
+}
+
 /// Stores the intent, publishes the plan's operation, and records it (step 3). A rejection
-/// clears the intent. An error keeps it, since the operation may have published before the
-/// error: [`recover`] decides from the operation log, right away and again on later runs.
+/// clears the intent. An error keeps it, since the operation may have published before the error.
 async fn publish(
     state: &AppState,
     project: &Project,
@@ -1420,7 +1513,7 @@ async fn publish(
     server_signing::record(&state.db, project_id, &plan.pending.actor, &plan.signed).await?;
     set_pending(state, &plan.proposal_id, Some(plan.pending.to_json()?)).await?;
     #[cfg(test)]
-    hooks::before_publish(project.key.as_str()).await;
+    hooks::run(&hooks::BEFORE_PUBLISH, project.key.as_str()).await;
     let response = push::publish(
         project,
         push::Publish {
@@ -1434,20 +1527,11 @@ async fn publish(
             authority: Authority::Server,
         },
     )
-    .await;
-    let response = match response {
-        Ok(response) => response,
-        Err(err) => {
-            if let Err(recovery) = recover(state, project, project_id).await {
-                tracing::warn!(
-                    project = %project.key,
-                    number = plan.number,
-                    "cannot settle the intent of a failed merge yet: {recovery}"
-                );
-            }
-            return Err(err);
-        }
-    };
+    .await?;
+    #[cfg(test)]
+    hooks::run(&hooks::AFTER_PUBLISH, project.key.as_str())
+        .await
+        .transpose()?;
     if !response.accepted {
         set_pending(state, &plan.proposal_id, None).await?;
         let stale = |kind: pb::RefKind, name: &str| {
@@ -1647,16 +1731,18 @@ pub(super) async fn finalize(
 }
 
 /// Finishes or drops the intents that crashed or failed merges of the project left, whatever
-/// state their proposal is in now (see the module documentation). The caller holds the
-/// project's [`indexer::lock`].
+/// state their proposal is in now (see the module documentation). Gives the proposals whose merge
+/// it finished, each with the operation that landed it. The caller holds the project's
+/// [`indexer::lock`].
 pub(super) async fn recover(
     state: &AppState,
     project: &Project,
     project_id: &ProjectId,
-) -> ApiResult<()> {
+) -> ApiResult<Vec<(ProposalId, u64)>> {
+    let mut finished = Vec::new();
     let pending = rows::pending(&state.db, project_id).await?;
     if pending.is_empty() {
-        return Ok(());
+        return Ok(finished);
     }
     project.refresh().await?;
     let current = project.current_op();
@@ -1699,6 +1785,7 @@ pub(super) async fn recover(
                 );
                 finalize(state, &proposal.id, &intent, seq).await?;
                 state.live.touch(project.key.as_str()).await;
+                finished.push((proposal.id.clone(), seq));
             }
             None => {
                 tracing::info!(
@@ -1710,5 +1797,5 @@ pub(super) async fn recover(
             }
         }
     }
-    Ok(())
+    Ok(finished)
 }

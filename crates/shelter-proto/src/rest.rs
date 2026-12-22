@@ -26,8 +26,40 @@ pub fn strip_controls(text: &str) -> String {
         .collect()
 }
 
-/// A server-supplied string, stripped of control characters by [`strip_controls`] when
-/// deserialized, so printing it can't inject terminal escape sequences.
+/// Whether `c` has no place in a text of one line, such as a title: a line break or any other
+/// control character, tab included.
+pub fn breaks_line(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// Whether `c` can change the order in which a terminal shows the text around it (the Unicode
+/// property `Bidi_Control`).
+fn reorders_text(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// `text` on one line: a line break or a tab becomes a space, and other control characters and
+/// bidirectional ones are left out. So what it says can't pass for output of its own.
+pub fn one_line(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' | '\t' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}' => Some(' '),
+            c if c.is_control() || reorders_text(c) => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// Reads a server-supplied text of several lines, stripped by [`strip_controls`].
+fn lines<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(strip_controls(&String::deserialize(deserializer)?))
+}
+
+/// A server-supplied text of one line. Deserializing puts it through [`one_line`], so printing it
+/// can neither inject terminal escape sequences nor forge a line of output.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct Text(String);
@@ -41,13 +73,13 @@ impl Text {
 impl<'de> Deserialize<'de> for Text {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        Ok(Self(strip_controls(&text)))
+        Ok(Self(one_line(&text)))
     }
 }
 
 impl From<&str> for Text {
     fn from(text: &str) -> Self {
-        Self(strip_controls(text))
+        Self(one_line(text))
     }
 }
 
@@ -287,7 +319,8 @@ pub struct ProposalPage {
 #[derive(Clone, Debug, Deserialize)]
 pub struct ProposalDetail {
     pub proposal: ProposalSummary,
-    pub body: Text,
+    #[serde(deserialize_with = "lines")]
+    pub body: String,
     /// The stack `base..head`, oldest first; empty when it could not be read.
     pub commits: Vec<ProposalCommit>,
     /// Merged groups in merge order, then the unmerged groups in merge order.
@@ -463,9 +496,19 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(&*summary.title, "x]52;c;y");
-        assert_eq!(&*summary.author, "ab");
+        assert_eq!(&*summary.author, "a b");
         assert_eq!(summary.state, ProposalState::Open);
         assert_eq!(summary.gate_error, None);
+    }
+
+    #[test]
+    fn a_text_of_one_line_stays_on_it() {
+        let forged = "Fix\n  depends on\u{2028}a\tb\u{202e}dehcraes\u{2066}\u{200f}\r\nc\u{1b}[2K";
+        assert_eq!(one_line(forged), "Fix   depends on a bdehcraes c[2K");
+        assert_eq!(&*Text::from(forged), one_line(forged));
+        assert!(['\n', '\r', '\t', '\u{85}', '\u{2029}', '\u{1b}'].into_iter().all(breaks_line));
+        // Writing from right to left is fine in a title.
+        assert!(!"שלום \u{200f}عالم 🎉".contains(breaks_line));
     }
 
     #[test]

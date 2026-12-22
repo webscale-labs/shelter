@@ -309,6 +309,9 @@ function Activity({ path, entry, detail, hrefs, avatars }: {
   );
 }
 
+/** The ID of the heading of the merge status card. */
+const MERGE_HEADING = "merge-status";
+
 function MergeStatus({ detail, path, next, links, hrefs }: { detail: ProposalDetail; path: string; next?: ProposalGroup; links: ProposalLinks; hrefs: TabHrefs }) {
   const item = detail.proposal;
   const gates = next?.gates;
@@ -316,11 +319,11 @@ function MergeStatus({ detail, path, next, links, hrefs }: { detail: ProposalDet
   const nextNumber = next ? groupNumber(detail, next) : null;
   // Merging the set refreshes this card while its dialog is open, so the key keeps the dialog
   // mounted whatever else the card shows by then.
-  const mergeSet = <MergeSetControls key="merge-set" path={path} number={item.number} title={item.title}
+  const mergeSet = <MergeSetControls key="merge-set" path={path} number={item.number} title={item.title} headingId={MERGE_HEADING}
     offered={item.state === "open" && links.outgoing.some((link) => link.kind === "depends_on" && link.state !== "merged")} />;
   if (item.state === "merged") return (
     <Card className={sidebar}>
-      <h2 className="font-semibold text-success">✓ Merged into {item.to_bookmark}</h2>
+      <h2 id={MERGE_HEADING} tabIndex={-1} className="font-semibold text-success outline-none">✓ Merged into {item.to_bookmark}</h2>
       <p className={caption}>{item.change_count ?? 0} {plural(item.change_count ?? 0, "change")} landed{item.merged_at && <> · <Time value={item.merged_at} /></>}.</p>
       {item.head_commit_id && <a className="font-mono text-caption hover:underline" href={changeHref(path, item.head_commit_id)}>{shortId(item.head_commit_id)} ↗</a>}
       {mergeSet}
@@ -328,7 +331,7 @@ function MergeStatus({ detail, path, next, links, hrefs }: { detail: ProposalDet
   );
   return (
     <Card className={sidebar}>
-      <h2 className="font-semibold">{item.state === "closed" ? "Proposal closed" : item.state === "draft" ? "Draft proposal" : gates?.mergeable ? "Ready to merge" : "Merge status"}{grouped && nextNumber && <LiningFigures>{` · Group ${nextNumber}`}</LiningFigures>}</h2>
+      <h2 id={MERGE_HEADING} tabIndex={-1} className="font-semibold outline-none">{item.state === "closed" ? "Proposal closed" : item.state === "draft" ? "Draft proposal" : gates?.mergeable ? "Ready to merge" : "Merge status"}{grouped && nextNumber && <LiningFigures>{` · Group ${nextNumber}`}</LiningFigures>}</h2>
       {gates ? (
         <ul className="grid gap-1.5 text-caption">
           <Gate pass={gates.checks.satisfied}>{CHECKS[gates.checks.status].label}</Gate>

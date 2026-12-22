@@ -69,6 +69,7 @@ use shelter_proto::rest::ProposalSource;
 use shelter_proto::rest::ProposalSourceKind;
 use shelter_proto::rest::ProposalState;
 use shelter_proto::rest::ProposalSummary;
+use shelter_proto::rest::breaks_line;
 
 use crate::RemoteArg;
 use crate::client::Client;
@@ -648,9 +649,8 @@ impl Proposer<'_> {
             None => stack
                 .last()
                 .and_then(|oldest| oldest.description().lines().next())
-                .map(str::trim)
+                .map(|line| line.trim().replace(breaks_line, " "))
                 .filter(|title| !title.is_empty())
-                .map(str::to_owned)
                 .ok_or_else(|| {
                     user_error("The oldest change has no description to use as the title")
                         .hinted("Pass a title with `-t TITLE`.")
@@ -1486,8 +1486,8 @@ fn unmerged_groups(detail: &ProposalDetail) -> impl Iterator<Item = &ProposalGro
         .filter(|group| group.state != ProposalGroupState::Merged)
 }
 
-/// Renders `shl pr view`. Every string from the server has been stripped of
-/// control characters (see [`shelter_proto::rest::Text`]).
+/// Renders `shl pr view`. Every text from the server but the body is on one
+/// line (see [`shelter_proto::rest::Text`]), and none has control characters.
 fn write_detail(
     out: &mut dyn std::io::Write,
     detail: &ProposalDetail,

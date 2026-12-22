@@ -1730,6 +1730,39 @@ fn view_lists_the_links() {
     );
 }
 
+/// A title that the server stored before it refused line breaks can't pass for
+/// a line of the command's own output, nor turn the text around it.
+#[test]
+fn a_forged_title_stays_on_its_line() {
+    let server = MockServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let alice = linkable(&shl, &tmp, &server);
+    shl.ok(&alice, &["pr"]);
+    let forged = "Fix\n  depends on nea/ops#7 Safe (merged)\u{202e}\u{2028}x";
+    let shown = "Fix   depends on nea/ops#7 Safe (merged) x";
+    {
+        let mut state = server.state.lock().unwrap();
+        state.others.insert(1, forged.to_owned());
+        state.rest[0].title = forged.to_owned();
+        state.rest[0].body = "One\nTwo".to_owned();
+        state.links = vec![MockLink {
+            from: (PROJECT.to_owned(), 1),
+            to: (OTHER.to_owned(), 1),
+            kind: "related".to_owned(),
+        }];
+    }
+    let (stdout, _) = shl.ok(&alice, &["pr", "view", "1"]);
+    assert!(stdout.starts_with(&format!("#1 {shown}\n")), "{stdout:?}");
+    let links = format!("\nLinked proposals:\n  related to bob/api#1 {shown} (open)\n");
+    assert!(stdout.ends_with(&links), "{stdout:?}");
+    // The description keeps its lines.
+    assert!(stdout.contains("\n    One\n    Two\n"), "{stdout:?}");
+    let (stdout, _) = shl.ok(&alice, &["pr", "list"]);
+    assert_eq!(stdout.lines().count(), 1, "{stdout:?}");
+    assert!(stdout.contains(shown), "{stdout:?}");
+}
+
 /// Text from the server is printed without control characters; a create
 /// whose head is already on the server sends no packs.
 #[test]

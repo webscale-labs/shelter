@@ -32,6 +32,7 @@ use crate::server::enums::{IssueState, ProjectRole, ProjectVisibility, ProposalS
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
 use crate::server::project::Project;
+use crate::server::proposals::links;
 use crate::server::storage::Listing;
 use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::storage::ProjectPath;
@@ -460,7 +461,7 @@ pub(crate) async fn write_txn(state: &AppState) -> Result<DatabaseTransaction, D
 async fn update_stored(
     state: &AppState,
     rows: Vec<project::Model>,
-    merge: fn(project::Model, project::Model) -> Option<project::ActiveModel>,
+    mut merge: impl FnMut(project::Model, project::Model) -> Option<project::ActiveModel>,
 ) -> Result<(), DbErr> {
     let txn = write_txn(state).await?;
     for row in rows {
@@ -491,15 +492,26 @@ pub async fn advance(state: &AppState, row: project::Model) -> Result<(), DbErr>
 /// Writes the paths, descriptions, and default bookmarks of the projects that
 /// [`Registry::update`](crate::server::project::Registry::update) edited or moved together, all
 /// or none of them. Their records are already committed, so a failure is only logged, and delays
-/// the rows until the next start.
+/// the rows until the next start. A move also refreshes the pages of the proposals linked with
+/// those of the moved projects, which show their paths.
 pub async fn edit(state: &AppState, updated: &[(pb::ProjectInfo, i64)]) {
     let rows = updated
         .iter()
         .filter_map(|(info, updated_at)| from_info(info, *updated_at))
         .collect();
-    if let Err(err) = update_stored(state, rows, |stored, row| Some(merged(stored, row))).await {
+    let mut moved = Vec::new();
+    let written = update_stored(state, rows, |stored, row| {
+        if stored.path != row.path {
+            moved.push(stored.id.clone());
+        }
+        Some(merged(stored, row))
+    });
+    if let Err(err) = written.await {
         let paths: Vec<_> = updated.iter().map(|(info, _)| &info.path).collect();
         tracing::warn!(projects = ?paths, "the projects table missed an update: {err}");
+    } else if !moved.is_empty() {
+        let linked = links::linked_projects(&state.db, &moved).await;
+        links::touch_projects(state, linked).await;
     }
 }
 
@@ -526,12 +538,15 @@ fn merged(stored: project::Model, row: project::Model) -> project::ActiveModel {
 /// Deletes the rows of the projects `ids`, which storage deleted together: a project and its
 /// subprojects. A subproject row that missed its own deletion goes with its parent too, also in a
 /// table without the foreign key that cascades. The records are already gone, so a failure is
-/// only logged, and delays the deletion until the next start.
+/// only logged, and delays the deletion until the next start. The pages of the proposals that were
+/// linked with theirs refresh.
 pub async fn remove(state: &AppState, ids: &[StorageProjectId]) {
     let ids: Vec<ProjectId> = ids
         .iter()
         .map(|id| ProjectId::from_uuid(id.uuid()))
         .collect();
+    // The links go with the rows.
+    let linked = links::linked_projects(&state.db, &ids).await;
     let deleted = project::Entity::delete_many()
         .filter(
             Condition::any()
@@ -542,7 +557,9 @@ pub async fn remove(state: &AppState, ids: &[StorageProjectId]) {
         .await;
     if let Err(err) = deleted {
         tracing::warn!(projects = ?ids, "the projects table missed a delete: {err}");
+        return;
     }
+    links::touch_projects(state, linked).await;
 }
 
 /// Reconciles the SeaORM `projects` table with every project stored in `state.registry`: it

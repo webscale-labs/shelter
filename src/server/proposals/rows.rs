@@ -133,6 +133,27 @@ pub async fn latest_revision<C: ConnectionTrait>(
         .await
 }
 
+/// The head at which `proposal` merged: that of its last revision before the operation that landed
+/// its final group. `None` when it hasn't merged.
+pub async fn merged_head<C: ConnectionTrait>(
+    db: &C,
+    proposal: &proposal::Model,
+) -> Result<Option<String>, DbErr> {
+    let Some(op_seq) = proposal
+        .last_op_seq
+        .filter(|_| proposal.state == ProposalState::Merged)
+    else {
+        return Ok(None);
+    };
+    let revision = proposal_revision::Entity::find()
+        .filter(proposal_revision::Column::ProposalId.eq(proposal.id.clone()))
+        .filter(proposal_revision::Column::OpSeq.lt(op_seq))
+        .order_by_desc(proposal_revision::Column::Version)
+        .one(db)
+        .await?;
+    Ok(revision.map(|revision| revision.head_commit_id))
+}
+
 /// The revisions of a proposal, oldest first.
 pub async fn revisions<C: ConnectionTrait>(
     db: &C,

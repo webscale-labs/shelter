@@ -16,6 +16,7 @@ use shelter_proto::http::is_valid_project_path;
 use shelter_proto::http::is_valid_ref_name;
 use shelter_proto::ids::short_hex;
 use shelter_proto::pb;
+use shelter_proto::rest::one_line;
 
 use crate::client::Client;
 use crate::client::is_server_error;
@@ -407,7 +408,7 @@ pub async fn cmd_project(
             writeln!(
                 ui.status(),
                 "Created project {} at {}",
-                info.path,
+                one_line(&info.path),
                 client.url()
             )?;
             if let Some(workspace_command) = &mut workspace_command {
@@ -433,18 +434,19 @@ pub async fn cmd_project(
                 .object_format
                 .ok_or_else(|| user_error("The server sent no object format for the project"))?;
             let mut out = ui.stdout();
-            writeln!(out, "Project:          {}", info.path)?;
+            writeln!(out, "Project:          {}", one_line(&info.path))?;
             writeln!(out, "URL:              {}", client.url())?;
             writeln!(out, "Project ID:       {}", hex::encode(&info.project_id))?;
             if !info.description.is_empty() {
-                writeln!(out, "Description:      {}", info.description)?;
+                writeln!(out, "Description:      {}", one_line(&info.description))?;
             }
             writeln!(
                 out,
                 "Object format:    {} ({}-byte ids)",
-                format.name, format.object_id_length
+                one_line(&format.name),
+                format.object_id_length
             )?;
-            writeln!(out, "Default bookmark: {}", info.default_bookmark)?;
+            writeln!(out, "Default bookmark: {}", one_line(&info.default_bookmark))?;
             writeln!(
                 out,
                 "Created:          {}",
@@ -452,13 +454,16 @@ pub async fn cmd_project(
             )?;
             writeln!(out, "Operation:        {}", info.op_seq)?;
             writeln!(out, "Bookmarks:")?;
+            let show = |r: &pb::Ref| {
+                format!("  {} {}", one_line(&r.name), show_target(r.target.as_ref()))
+            };
             for r in &view.bookmarks {
-                writeln!(out, "  {} {}", r.name, show_target(r.target.as_ref()))?;
+                writeln!(out, "{}", show(r))?;
             }
             if !view.tags.is_empty() {
                 writeln!(out, "Tags:")?;
                 for r in &view.tags {
-                    writeln!(out, "  {} {}", r.name, show_target(r.target.as_ref()))?;
+                    writeln!(out, "{}", show(r))?;
                 }
             }
         }
@@ -476,10 +481,11 @@ pub async fn cmd_project(
                     .map_err(user_error)?;
                 let mut out = ui.stdout();
                 for project in &page.projects {
+                    let path = one_line(&project.path);
                     if project.description.is_empty() {
-                        writeln!(out, "{}", project.path)?;
+                        writeln!(out, "{path}")?;
                     } else {
-                        writeln!(out, "{}  {}", project.path, project.description)?;
+                        writeln!(out, "{path}  {}", one_line(&project.description))?;
                     }
                 }
                 if page.next_after.is_empty() {
@@ -498,17 +504,17 @@ pub async fn cmd_project(
                     "#{:<5} {}  {}",
                     op.seq,
                     format_time(op.timestamp_millis),
-                    op.description
+                    one_line(&op.description)
                 )?;
                 if !op.client.is_empty() {
-                    writeln!(out, "       client (unauthenticated): {}", op.client)?;
+                    writeln!(out, "       client (unauthenticated): {}", one_line(&op.client))?;
                 }
                 for change in &op.changes {
                     let kind = change.kind().noun();
                     writeln!(
                         out,
                         "       {kind} {}: {} -> {}",
-                        change.name,
+                        one_line(&change.name),
                         short_target(change.old_target.as_ref()),
                         short_target(change.new_target.as_ref())
                     )?;
@@ -554,21 +560,25 @@ pub async fn cmd_project(
             .map_err(|err| change_error(err, &target, new_path.as_deref()))?;
             {
                 let mut out = ui.status();
-                writeln!(out, "Updated project {}", info.path)?;
+                let path = one_line(&info.path);
+                writeln!(out, "Updated project {path}")?;
                 if info.path != client.project_path() {
                     writeln!(
                         out,
-                        "  Path:             {} (was {})",
-                        info.path,
+                        "  Path:             {path} (was {})",
                         client.project_path()
                     )?;
-                    writeln!(out, "  URL:              {}/{}", client.server(), info.path)?;
+                    writeln!(out, "  URL:              {}/{path}", client.server())?;
                 }
                 if description_changed {
-                    writeln!(out, "  Description:      {}", info.description)?;
+                    writeln!(out, "  Description:      {}", one_line(&info.description))?;
                 }
                 if default_bookmark_changed {
-                    writeln!(out, "  Default bookmark: {}", info.default_bookmark)?;
+                    writeln!(
+                        out,
+                        "  Default bookmark: {}",
+                        one_line(&info.default_bookmark)
+                    )?;
                 }
             }
             if let Some(repo_path) = workspace_repo_path(ui, command, target.repo_path).await? {
@@ -601,14 +611,14 @@ pub async fn cmd_project(
                 if !ui.can_prompt() {
                     return Err(user_error(format!(
                         "Refusing to delete project {} without confirmation; pass --yes",
-                        info.path
+                        one_line(&info.path)
                     )));
                 }
                 let view = net(client.view()).await.map_err(user_error)?;
                 writeln!(
                     ui.warning_default(),
                     "This permanently deletes project {} and all its history:",
-                    info.path
+                    one_line(&info.path)
                 )?;
                 {
                     let mut err = ui.stderr();
@@ -625,7 +635,7 @@ pub async fn cmd_project(
             net(client.delete_project(&info.project_id))
                 .await
                 .map_err(|err| change_error(err, &target, None))?;
-            writeln!(ui.status(), "Deleted project {}", info.path)?;
+            writeln!(ui.status(), "Deleted project {}", one_line(&info.path))?;
             if let Some(repo_path) = workspace_repo_path(ui, command, target.repo_path).await? {
                 let remotes_file = RemotesFile::load(&repo_path).map_err(user_error)?;
                 for name in remotes_of(&remotes_file, &info.project_id) {

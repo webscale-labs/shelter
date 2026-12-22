@@ -3,6 +3,7 @@
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -12,6 +13,7 @@ use jj_lib::repo::Repo as _;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{Value, json};
 use shelter_proto::pb;
+use tokio::sync::{Notify, mpsc};
 use treat::axum::http::StatusCode;
 
 use super::fixture::ProjectFixture;
@@ -24,6 +26,7 @@ use crate::server::enums::{
     ProjectRole, ProposalGroupState, ProposalMergeStrategy, ProposalReviewState,
     ProposalRevisionTrigger, ProposalState,
 };
+use crate::server::error::ApiError;
 use crate::server::project::Project;
 use crate::server::proposals::indexer;
 use crate::server::proposals::merge::{PendingCommit, PendingGroup, PendingMerge, hooks};
@@ -658,6 +661,129 @@ pub(super) fn concurrent_pusher(
             assert!(response.accepted, "{response:?}");
         })
     })
+}
+
+/// A merge that waits at a hook of its project, from [`wait_at`].
+pub(super) struct Waiting {
+    reached: mpsc::UnboundedReceiver<()>,
+    go_on: Arc<Notify>,
+}
+
+/// Makes the next merge of the project at `path` wait at the point of `hooks`, which then gives
+/// `outcome`.
+pub(super) fn wait_at<T: Send + 'static>(
+    hooks: &hooks::Hooks<T>,
+    path: &str,
+    outcome: fn() -> T,
+) -> Waiting {
+    let (reached, receiver) = mpsc::unbounded_channel();
+    let go_on = Arc::new(Notify::new());
+    let mut waits = Some(go_on.clone());
+    let hook: hooks::Hook<T> = Box::new(move || {
+        let (waits, reached) = (waits.take(), reached.clone());
+        Box::pin(async move {
+            if let Some(go_on) = waits {
+                reached.send(()).unwrap();
+                go_on.notified().await;
+            }
+            outcome()
+        })
+    });
+    hooks.lock().insert(path.to_owned(), hook);
+    Waiting {
+        reached: receiver,
+        go_on,
+    }
+}
+
+impl Waiting {
+    /// Drops `request` once its merge waits, as the server does when the client goes away, then
+    /// lets the merge go on.
+    pub(super) async fn cut<T>(mut self, request: impl Future<Output = T>) {
+        tokio::select! {
+            _ = request => panic!("the request ended before its merge got there"),
+            reached = self.reached.recv() => reached.unwrap(),
+        }
+        self.go_on.notify_one();
+    }
+}
+
+/// Waits for `done` to hold, for work that no request waits for.
+pub(super) async fn eventually(done: impl AsyncFn() -> bool) {
+    let waiting = async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(10), waiting).await;
+    assert!(waited.is_ok(), "it never happened");
+}
+
+/// A project that merges without approvals, whose proposal `#1` from `feature` a merge rewrites.
+async fn proposed(path: &'static str) -> Fixture {
+    let f = Fixture::new(path).await;
+    f.configure(|row| row.trunk_merge_approvals_required = Set(0))
+        .await;
+    let mut objects = Objects::new();
+    let t1 = objects.commit_files(1, &[], "trunk", BASE);
+    let t2 = objects.commit_files(2, &[&t1], "t2", &[("a.txt", "a\n"), ("z.txt", "z\n")]);
+    let a = objects.commit_files(10, &[&t1], "a", &[("a.txt", "a\n"), ("x.txt", "x\n")]);
+    let updates = vec![update("main", None, Some(&t2)), update("feature", None, Some(&a))];
+    f.push(objects, updates).await;
+    f.create(json!({ "bookmark": "feature" }), vec![]).await;
+    f
+}
+
+#[tokio::test]
+async fn a_dropped_request_does_not_stop_its_merge() {
+    for (path, published) in [("alice/cut-before", false), ("alice/cut-after", true)] {
+        let f = proposed(path).await;
+        let trunk = f.target(pb::RefKind::Bookmark, "main").await;
+        let waiting = if published {
+            wait_at(&hooks::AFTER_PUBLISH, path, || Ok(()))
+        } else {
+            wait_at(&hooks::BEFORE_PUBLISH, path, || ())
+        };
+        waiting.cut(f.merge(1, false, json!({}))).await;
+
+        // The operation, the rows, and the last revision, which comes after both.
+        eventually(async || {
+            let revisions = f.revisions(1).await;
+            revisions.last().unwrap().trigger == ProposalRevisionTrigger::GroupMerged
+        })
+        .await;
+        let row = f.row(1).await.unwrap();
+        assert_eq!(row.proposal.state, ProposalState::Merged, "{path}");
+        assert_eq!(row.proposal.pending_merge, None);
+        assert_ne!(f.target(pb::RefKind::Bookmark, "main").await, trunk);
+        hooks::BEFORE_PUBLISH.lock().remove(path);
+        hooks::AFTER_PUBLISH.lock().remove(path);
+    }
+}
+
+#[tokio::test]
+async fn a_merge_that_fails_after_its_operation_is_finished_and_succeeds() {
+    let path = "alice/late-failure";
+    let f = proposed(path).await;
+    let fail = || Err(ApiError::internal("the answer of the storage was lost"));
+    hooks::AFTER_PUBLISH
+        .lock()
+        .insert(path.to_owned(), Box::new(move || Box::pin(async move { fail() })));
+    let (status, result) = f.merge(1, false, json!({})).await;
+    hooks::AFTER_PUBLISH.lock().remove(path);
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["proposal"]["proposal"]["state"], "merged");
+    let main = f.target(pb::RefKind::Bookmark, "main").await.unwrap();
+    assert_eq!(result["new_target"], hex::encode(main));
+    let row = f.row(1).await.unwrap();
+    assert_eq!(row.proposal.pending_merge, None);
+    assert_eq!(row.proposal.last_op_seq, result["op_seq"].as_i64());
+
+    // It is recorded once.
+    let (_, timeline) = f.rest(&f.dave, "GET", "proposals/1/timeline", &[], None).await;
+    let merges = (timeline.as_array().unwrap().iter())
+        .filter(|item| item["event"]["kind"] == "group_merged");
+    assert_eq!(merges.count(), 1, "{timeline}");
 }
 
 #[tokio::test]

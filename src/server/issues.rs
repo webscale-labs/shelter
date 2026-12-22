@@ -8,6 +8,7 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, Set, TransactionSession, TransactionTrait, Value,
 };
 use shelter_proto::http::split_subproject_path;
+use shelter_proto::rest::breaks_line;
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
 use treat::schema::issue as field_issue;
@@ -1096,17 +1097,29 @@ pub async fn create_issue(
     Err(treat::redirect_local(issues_href(&form.path, Some(number))?).into())
 }
 
+/// `title` trimmed, as the new title of an issue: one line of text without control characters, or
+/// the issue of the form field that has it.
+fn new_title(title: &str) -> Result<&str, treat::schema::Issue> {
+    let title = title.trim();
+    if title.is_empty() {
+        Err(field_issue("empty_title", "Enter a title"))
+    } else if title.contains(breaks_line) {
+        Err(field_issue(
+            "bad_title",
+            "A title can’t contain line breaks, tabs, or other control characters",
+        ))
+    } else {
+        Ok(title)
+    }
+}
+
 async fn insert_issue(
     db: &(impl ConnectionTrait + TransactionTrait),
     viewer: &UserId,
     form: &CreateIssueForm,
 ) -> ActionResult<i32> {
-    let title = form.title.trim();
-    if title.is_empty() {
-        return Err(field_issue("empty_title", "Enter a title")
-            .at(treat::field!(CreateIssueForm.title))
-            .into());
-    }
+    let title =
+        new_title(&form.title).map_err(|issue| issue.at(treat::field!(CreateIssueForm.title)))?;
     let project = access::readable(db, viewer, &form.path).await?;
     if let Some((parent, _)) = split_subproject_path(&project.path) {
         return Err(ApiError::bad_request(
@@ -1358,15 +1371,16 @@ pub async fn edit_issue(
     form: ValidatedForm<EditIssueForm>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
-    let title = form.title.trim();
-    if title.is_empty() {
-        return Err(field_issue("empty_title", "Enter a title")
-            .at(treat::field!(EditIssueForm.title))
-            .into());
-    }
     let issue = manageable_issue(&state.db, viewer.user(), &form.path, form.number).await?;
+    // The form sends the title back as it is, also one from before the rules of `new_title`.
+    let title = (form.title != issue.name)
+        .then(|| new_title(&form.title))
+        .transpose()
+        .map_err(|issue| issue.at(treat::field!(EditIssueForm.title)))?;
     let mut active: issue::ActiveModel = issue.into();
-    active.name = Set(title.into());
+    if let Some(title) = title {
+        active.name = Set(title.into());
+    }
     active.body = Set(form.body.trim().into());
     active.updated_at = Set(Utc::now());
     active.update(&state.db).await.map_err(ApiError::from)?;

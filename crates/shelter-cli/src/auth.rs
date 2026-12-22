@@ -10,7 +10,7 @@ use shelter_proto::http::DEVICE_CLIENT_ID;
 use shelter_proto::http::DEVICE_CODE_PATH;
 use shelter_proto::http::DEVICE_SCOPE;
 use shelter_proto::http::DEVICE_TOKEN_PATH;
-use shelter_proto::rest::strip_controls;
+use shelter_proto::rest::one_line;
 use treat_auth::device::Login;
 use treat_auth::device::LoginError;
 
@@ -110,8 +110,8 @@ async fn device_login(ui: &Ui, server_url: &str, open: bool) -> Result<String, C
     let verification = net(login.start([DEVICE_SCOPE]))
         .await
         .map_err(|err| login_error(server_url, err))?;
-    let uri = strip_controls(&verification.uri);
-    let user_code = strip_controls(&verification.user_code);
+    let uri = one_line(&verification.uri);
+    let user_code = one_line(&verification.user_code);
     writeln!(
         ui.status(),
         "To sign in, open {uri} and enter the code {user_code}"
@@ -120,7 +120,7 @@ async fn device_login(ui: &Ui, server_url: &str, open: bool) -> Result<String, C
         let target = verification
             .complete_uri
             .as_deref()
-            .map(strip_controls)
+            .map(one_line)
             .unwrap_or_else(|| uri.clone());
         if let Err(err) = open_browser(&target) {
             writeln!(ui.warning_default(), "Could not open a browser: {err}")?;

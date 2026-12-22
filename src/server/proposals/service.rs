@@ -25,6 +25,8 @@
 //!   against the current stack. Each records its event.
 //! - Writes hold the project's [`indexer::lock`], so they never interleave with the indexer's
 //!   cut reconciliation, and first settle leftover merge intents ([`merge::recover`]).
+//! - A new title is one line of text without control characters (`400 bad_title`). One that was
+//!   stored before this rule stays until it is edited.
 //! - Reads evaluate a proposal on one snapshot and the view of the snapshot's operation
 //!   ([`snapshot_view`]). Only approvals by maintainers ([`can_maintain`]) count toward
 //!   `trunk_merge_approvals_required` (the author's never do); the others are shown. A proposal
@@ -52,6 +54,7 @@ use serde::Deserialize;
 use serde_json::json;
 use shelter_proto::pb;
 use shelter_proto::refs::proposal_ref_name;
+use shelter_proto::rest::breaks_line;
 use treat::axum::http::StatusCode;
 
 use super::dto::{
@@ -295,6 +298,12 @@ fn title(title: &str) -> ApiResult<String> {
         return Err(ApiError::bad_request(
             "bad_title",
             "a proposal needs a title",
+        ));
+    }
+    if title.contains(breaks_line) {
+        return Err(ApiError::bad_request(
+            "bad_title",
+            "a title can't contain line breaks, tabs, or other control characters",
         ));
     }
     Ok(title.to_owned())
@@ -955,7 +964,9 @@ pub async fn update(
             updated_at: Set(now),
             ..Default::default()
         };
-        if let Some(new_title) = &patch.title {
+        // An edit form sends the title back as it is, also one from before the rules of `title`.
+        let new_title = patch.title.filter(|title| *title != proposal.name);
+        if let Some(new_title) = &new_title {
             edit.name = Set(title(new_title)?);
         }
         if let Some(body) = patch.body {
@@ -1032,7 +1043,7 @@ pub async fn update(
             .await?;
         }
         txn.commit().await?;
-        if transition.is_some() {
+        if transition.is_some() || new_title.is_some() {
             links::touch_linked(state, &proposal.id).await;
         }
         if reopened {
@@ -1360,6 +1371,8 @@ impl Evaluation {
 pub(super) struct Inputs {
     pub(super) role: Option<ProjectRole>,
     pub(super) rules: MergeRules,
+    /// A merge needs a passed check of each group's exact candidate, and the server runs checks.
+    pub(super) checks: bool,
     pub(super) snapshot: Snapshot,
     pub(super) view: pb::View,
     pub(super) keys: KeyRing,
@@ -1375,8 +1388,12 @@ impl Inputs {
         let rules = projects::merge_rules(&state.db, &target.row).await?;
         let (snapshot, view) = snapshot_view(state, &target.project).await?;
         let keys = KeyRing::load(&state.db).await?;
+        let runner = state.ci.is_some();
+        #[cfg(test)]
+        let runner = runner || merge::hooks::CHECKS.lock().contains(&target.row.path);
         Ok(Self {
             role,
+            checks: rules.checks_pass && runner,
             rules,
             snapshot,
             view,
@@ -1583,7 +1600,7 @@ async fn evaluate(
                     total_approvals: approvers.len(),
                 })
                 .collect();
-            let checks = if inputs.rules.checks_pass && state.ci.is_some() {
+            let checks = if inputs.checks {
                 checks_gates(state, &proposal.id, stack, &partition.groups).await?
             } else {
                 Vec::new()

@@ -24,13 +24,16 @@ type View = { plan: MergeSetPlan; notice: string | null } | { result: MergeSetRe
 /**
  * Merges proposal `#number` of the project at `path` after the proposals it depends on. The button
  * shows while `offered`; the dialog outlives it, since the dependencies may merge and the proposal
- * itself fail.
+ * itself fail. Once the whole set has merged, the focus moves to the element with the ID
+ * `headingId`, as the button is gone.
  */
-export function MergeSetControls({ path, number, title, offered }: {
-  path: string; number: number; title: string; offered: boolean;
+export function MergeSetControls({ path, number, title, offered, headingId }: {
+  path: string; number: number; title: string; offered: boolean; headingId: string;
 }) {
   const [open, setOpen] = React.useState(false);
   const [view, setView] = React.useState<View | null>(null);
+  const [merged, setMerged] = React.useState(false);
+  const [status, setStatus] = React.useState("");
   const action = useAction();
   const loads = React.useRef(0);
   const plan = view && "plan" in view ? view.plan : null;
@@ -47,25 +50,35 @@ export function MergeSetControls({ path, number, title, offered }: {
     setView(null);
     void load();
   }
-  const merge = (plan: MergeSetPlan) => action.run(async () => {
-    try {
-      const result = await mergeSet(path, number, plan.proposals.map((proposal) => ({
-        path: proposal.path, number: proposal.number, head_commit_id: proposal.head_commit_id ?? "",
-      })));
-      if (result.failed) setView({ result });
-      else setOpen(false);
-    } catch (error) {
-      await load(error instanceof TreatServerError && error.code === "stale-state"
-        ? "The proposals changed, so nothing merged. Check the new plan, then merge again."
-        : errorMessage(error));
-    }
-  });
+  async function merge(plan: MergeSetPlan) {
+    let count = 0;
+    await action.run(async () => {
+      try {
+        const result = await mergeSet(path, number, plan.proposals.map((proposal) => ({
+          path: proposal.path, number: proposal.number, head_commit_id: proposal.head_commit_id ?? "",
+        })));
+        if (result.failed) setView({ result });
+        else {
+          count = result.merged.length;
+          setMerged(true);
+          setOpen(false);
+        }
+      } catch (error) {
+        await load(error instanceof TreatServerError && error.code === "stale-state"
+          ? "The proposals changed, so nothing merged. Check the new plan, then merge again."
+          : errorMessage(error));
+      }
+    });
+    // Only now, since a screen reader ignores what is behind an open dialog.
+    if (count > 0) setStatus(`Merged ${proposals(count)}.`);
+  }
 
   return (
     <>
       {offered && <Button size="sm" onClick={() => { check(); setOpen(true); }}>Merge with dependencies…</Button>}
       <Dialog open={open} onOpenChange={(next) => { if (!action.pending) setOpen(next); }}>
-        <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
+        <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto"
+          finalFocus={merged ? () => document.getElementById(headingId) : undefined}>
           <DialogHeader>
             <DialogTitle>Merge with dependencies</DialogTitle>
             <DialogDescription className="wrap-anywhere">#{number} · {title}</DialogDescription>
@@ -84,6 +97,7 @@ export function MergeSetControls({ path, number, title, offered }: {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <p role="status" className="sr-only">{status}</p>
     </>
   );
 }

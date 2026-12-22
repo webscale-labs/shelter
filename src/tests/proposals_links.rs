@@ -4,10 +4,13 @@
 use std::collections::BTreeSet;
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use prost::Message as _;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait, EntityTrait};
 use serde_json::{Value, json};
+use shelter_proto::pb;
 use treat::axum::http::StatusCode;
 
 use super::fixture::ProjectFixture;
@@ -836,4 +839,86 @@ async fn linked_projects_refresh_when_a_proposal_lands_or_closes() {
     let before = f.state.live.stamp(API);
     f.set_state(WEB, 1, "closed").await;
     assert!(f.state.live.stamp(API) > before);
+}
+
+#[tokio::test]
+async fn linked_projects_refresh_when_a_title_changes_or_a_project_moves_or_goes() {
+    let f = Fixture::new(WEB, API).await;
+    f.open(WEB, &f.alice, 1).await;
+    f.open(API, &f.bob, 1).await;
+    f.open(API, &f.bob, 2).await;
+    f.linked(WEB, 1, "bob/api#1", "depends_on").await;
+    f.linked(API, 2, "alice/web#1", "related").await;
+    let stamp = || f.state.live.stamp(WEB);
+    let edit = async |body: Value| {
+        let (status, body) = f.at(API, &f.bob, "PATCH", "proposals/1", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    };
+
+    let before = stamp();
+    edit(json!({ "title": "P1 of bob/api", "body": "Links don't show this." })).await;
+    assert_eq!(stamp(), before);
+    edit(json!({ "title": "Another title" })).await;
+    let titled = stamp();
+    assert!(titled > before);
+
+    let move_api = async |request: pb::UpdateProjectRequest| {
+        let (status, body) =
+            call(&f.app, "PATCH", &project_uri(API), request.encode_to_vec()).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+    };
+    move_api(pb::UpdateProjectRequest {
+        description: Some("Links don't show this either.".into()),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(stamp(), titled);
+    move_api(pb::UpdateProjectRequest {
+        path: Some("bob/service".into()),
+        ..Default::default()
+    })
+    .await;
+    let moved = stamp();
+    assert!(moved > titled);
+    assert_eq!(
+        f.links(WEB, 1).await,
+        (
+            vec!["depends_on bob/service#1".to_owned()],
+            vec!["related bob/service#2".to_owned()]
+        )
+    );
+
+    let (status, body) = call(&f.app, "DELETE", &project_uri("bob/service"), vec![]).await;
+    assert!(status.is_success(), "{status} {body:?}");
+    assert!(stamp() > moved);
+    assert_eq!(f.detail(WEB, 1).await["proposal"]["next_group_mergeable"], true);
+}
+
+#[tokio::test]
+async fn a_list_page_reads_all_dependencies_in_one_query() {
+    let f = Fixture::new(WEB, API).await;
+    f.open(API, &f.bob, 1).await;
+    for n in 1..=BOOKMARKS {
+        f.open(WEB, &f.alice, n).await;
+        f.linked(WEB, n, "bob/api#1", "depends_on").await;
+    }
+    let queries = Arc::new(AtomicUsize::new(0));
+    let mut state = f.state.clone();
+    let counted = queries.clone();
+    state.db.set_metric_callback(move |query| {
+        if query.statement.sql.contains("proposal_links") {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let path = ProjectPath::parse(WEB).unwrap();
+    for ready_only in [false, true] {
+        let filter = ProposalFilter {
+            ready_only,
+            ..ProposalFilter::default()
+        };
+        let page = service::list(&state, &f.dave, &path, filter).await.unwrap();
+        let shown = if ready_only { 0 } else { usize::from(BOOKMARKS) };
+        assert_eq!(page.proposals.len(), shown);
+        assert_eq!(queries.swap(0, Ordering::Relaxed), 1, "ready_only: {ready_only}");
+    }
 }

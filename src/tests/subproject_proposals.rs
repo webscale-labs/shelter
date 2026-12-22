@@ -24,10 +24,11 @@ use super::{
 };
 use crate::AppState;
 use crate::server::auth::SignedIn;
-use crate::server::entities::work_item;
+use crate::server::entities::{issue, work_item};
 use crate::server::enums::{IssueState, ProjectVisibility, ProposalState, WorkItemKind};
 use crate::server::issues::{
-    CreateIssueForm, IssueChange, IssueDetailForm, create_issue, issue_detail, update_issue_detail,
+    CreateIssueForm, EditIssueForm, IssueChange, IssueDetailForm, create_issue, edit_issue,
+    issue_detail, update_issue_detail,
 };
 use crate::server::live::{Live, project_live_stamp};
 use crate::server::personal_proposals::{ProposalWorklistTab, personal_proposals};
@@ -144,10 +145,15 @@ impl Family {
 
     /// Creates an issue as leah through the web's form.
     async fn issue(&self, path: &str) -> ActionResult<()> {
+        self.titled_issue(path, "How?").await
+    }
+
+    /// [`Self::issue`] with the title `title`.
+    async fn titled_issue(&self, path: &str, title: &str) -> ActionResult<()> {
         let form = CreateIssueForm {
             path: path.into(),
             template: "question".into(),
-            title: "How?".into(),
+            title: title.into(),
             body: String::new(),
             answers: Vec::new(),
         };
@@ -789,4 +795,67 @@ async fn a_live_stamp_tells_nothing_of_other_projects() {
     assert_eq!((live.stamp(WIKI), live.stamp(PARENT)), (seed + 1, last + 1));
     live.touch(PARENT).await;
     assert_eq!((live.stamp(WIKI), live.stamp(PARENT)), (seed + 1, last + 2));
+}
+
+#[tokio::test]
+async fn the_title_of_an_issue_is_one_line_too() {
+    let f = Family::new().await;
+    let refused = |result: ActionResult<()>| match result {
+        Err(ActionError::Issues(issues)) => {
+            assert_eq!(issues.len(), 1, "{issues:?}");
+            assert!(format!("{issues:?}").contains("bad_title"), "{issues:?}");
+        }
+        other => panic!("the title was accepted: {other:?}"),
+    };
+    for title in ["Fix\nthis", "Fix\tthis", "Fix\u{1b}[2Kthis", "Fix\u{2028}this"] {
+        refused(f.titled_issue(PARENT, title).await);
+    }
+    let number = i32::try_from(f.parent_issue().await).unwrap();
+    let edit = async |title: &str, body: &str| {
+        let form = EditIssueForm {
+            path: PARENT.into(),
+            number,
+            title: title.into(),
+            body: body.into(),
+        };
+        let form = ValidatedForm::validate(form, &f.state, &f.context).await.unwrap();
+        edit_issue(&f.state, f.viewer().await, form).await
+    };
+    let shown = async || {
+        let detail = issue_detail(&f.state, f.viewer().await, PARENT.into(), number).await;
+        let detail = detail.unwrap().unwrap();
+        (detail.summary.title, detail.body)
+    };
+    refused(edit("Fix\nthis", "").await);
+
+    // A title from before this rule shows, and an edit that sends it back keeps it.
+    let [row] = &issue::Entity::find().all(&f.state.db).await.unwrap()[..] else {
+        panic!("there is one issue");
+    };
+    let mut old: issue::ActiveModel = row.clone().into();
+    old.name = Set("Old\ntitle".into());
+    old.update(&f.state.db).await.unwrap();
+    assert!(matches!(edit("Old\ntitle", "New").await, Err(ActionError::Error(_))));
+    assert_eq!(shown().await, ("Old\ntitle".to_owned(), "New".to_owned()));
+    assert!(matches!(edit("New title", "New").await, Err(ActionError::Error(_))));
+    assert_eq!(shown().await.0, "New title");
+}
+
+#[tokio::test]
+async fn a_title_from_a_description_is_one_the_server_takes() {
+    let f = Family::new().await;
+    let trunk = rows::view_target(&view(&f.app, PARENT).await, pb::RefKind::Bookmark, "main")
+        .and_then(pb::RefTarget::as_normal)
+        .cloned()
+        .unwrap();
+    let mut objects = Objects::new();
+    let files = [("a.txt", "a\n"), ("tab.txt", "t\n")];
+    let head = objects.commit_files(40, &[&trunk], "fix:\tthe tab\n\nWhy.", &files);
+    push_pack(&f.app, PARENT, objects.finish(), vec![update("tab", None, Some(&head))]).await;
+    let viewer = f.viewer().await;
+    let preview = rpc::proposal_preview(&f.state, viewer, PARENT.into(), "tab".into(), None).await;
+    let preview = preview.unwrap();
+    assert_eq!((&*preview.title, &*preview.body), ("fix: the tab", "Why."));
+    let source = json!({ "bookmark": "tab" });
+    f.propose(PARENT, &f.leah, &preview.title, source).await;
 }

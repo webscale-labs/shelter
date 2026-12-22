@@ -34,7 +34,7 @@ use shelter_proto::rest::ProposalState;
 use shelter_proto::rest::ProposalSummary;
 use shelter_proto::rest::RestError;
 use shelter_proto::rest::SigningKey;
-use shelter_proto::rest::strip_controls;
+use shelter_proto::rest::one_line;
 
 use crate::credentials;
 use crate::credentials::Credential;
@@ -189,8 +189,8 @@ async fn server_error(response: reqwest::Response) -> ServerError {
         .unwrap_or_else(|| "unknown".to_owned());
     ServerError {
         status,
-        code: strip_controls(&code),
-        message: strip_controls(&message),
+        code: one_line(&code),
+        message: one_line(&message),
     }
 }
 

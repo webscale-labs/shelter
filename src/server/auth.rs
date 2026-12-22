@@ -29,6 +29,7 @@ use treat_auth::{
 
 use crate::AppState;
 use crate::server::entities::{server_invite, user};
+use crate::server::error::{ApiError, ApiResult};
 use crate::server::tokens;
 use crate::server::typeid::{ServerInviteId, UserId};
 
@@ -472,6 +473,17 @@ async fn token_user(state: &AppState, token: &str) -> treat::Result<Option<user:
         return Ok(None);
     };
     Ok(user::Entity::find_by_id(id).one(&state.db).await?)
+}
+
+/// The user `id` as they are now, for work that goes on long after its request came in. One who is
+/// banned or gone may do nothing more (`403 forbidden`).
+pub(crate) async fn active_user(state: &AppState, id: &UserId) -> ApiResult<user::Model> {
+    // The store gives no session version for a banned user.
+    let version = state.auth_runtime.tokens.session_version(id.as_ref()).await;
+    let active = version.map_err(ApiError::internal)?.is_some();
+    let user = user::Entity::find_by_id(id.clone()).one(&state.db).await?;
+    user.filter(|_| active)
+        .ok_or_else(|| ApiError::forbidden("your account is banned or no longer exists"))
 }
 
 /// A signed-in server administrator (`user.is_admin`).

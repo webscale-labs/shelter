@@ -54,18 +54,25 @@ If Shelter gains private projects, a viewer who can't see a linked project gets 
 
 1. The dialog plans every merge as a dry run and lists the proposals in merge order, each with what it still lacks. If one isn't ready, nothing can merge.
 2. The user confirms the plan. Shelter plans again, and refuses with `409 stale_state` if the proposals, their order, or a head commit changed. The dialog then shows the new plan and asks again.
-3. Shelter merges one by one, with all remaining groups of each proposal and the `rebase` strategy. Linked issues close, and source bookmarks stay. Each merge names the head commit that the dialog showed, so a push in between stops the set.
-4. It stops at the first failure. Proposals that already merged stay merged, and the rest stay open. The dialog shows which ones merged, which one failed and why, and which ones were not tried.
+3. Shelter merges one by one, with all remaining groups of each proposal and the `rebase` strategy. Linked issues close, and source bookmarks stay. Each merge names the head commit that the dialog showed, so a push in between stops the set. Shelter also checks the user again before each merge: a ban, or a role or admin right that is gone, stops the set.
+4. It stops at the first failure. Proposals that already merged stay merged, and the rest stay open. The dialog shows which ones merged, which one failed and why, and which ones were not tried. After a complete merge it closes and announces the result, and the focus moves to the heading of the merge status card.
 
 What the plan covers:
 
 - The set is the proposal and everything it depends on, directly or through others, without what has merged. Each proposal is in it once. Independent ones go by project and number, so the order is always the same. `related` links don't matter.
 - A dependency counts as merged when it comes earlier in the plan. Every other gate is evaluated as it is now.
 - A closed dependency can't merge, so the set isn't ready until its link is removed or replaced.
-- The plan can't see what an earlier merge of the set changes. When two of its proposals target the same bookmark, the second can still conflict, or need a new check if the project requires checks.
+- When two proposals of the set target the same bookmark, the earlier one moves it. The later one isn't ready if that is certain to stop it, and its reason names the earlier one and what to do:
+  - The project requires checks. A check covers the proposal on the target of its time, so the later one needs a new check, even if it is stacked on the earlier one. Merge the earlier one by itself, check the later one again, then merge the rest.
+  - The project accepts only the signatures of users (**User keys only**), and the merge would rewrite the later one's changes. Rebase it onto the earlier one and push it again: a proposal stacked on the one before it lands without a rewrite.
+- The plan can't see other effects of an earlier merge, so the later proposal can still conflict.
 - A proposal whose source bookmark is the target of an earlier one changes when that one lands. The set then stops there, and the user confirms the rest again.
 
-This is not atomic. Each repository has its own operation log, and Shelter doesn't promise all-or-nothing across them. The dialog says so. Each merge already recovers from a crash by itself, so an interrupted set needs no recovery of its own: the user runs it again for the rest.
+If someone else merges a proposal of the set while it runs, that proposal counts as merged when it landed at the head commit that the dialog showed, and the set goes on. If it landed at another one, the set stops.
+
+This is not atomic. Each repository has its own operation log, and Shelter doesn't promise all-or-nothing across them. The dialog says so.
+
+The set finishes even if the client disconnects or its request times out. Only a stop of the server cuts it short. Each merge recovers from that by itself, so the set needs no recovery of its own: the user runs it again for the rest.
 
 The REST calls are relative to `/api/v1/projects/{owner}/{name}`. The RPCs `plan_merge_set` and `merge_set` do the same.
 
@@ -76,7 +83,7 @@ The REST calls are relative to `/api/v1/projects/{owner}/{name}`. The RPCs `plan
 
 Each proposal of a plan has its `path`, `number`, `title`, `state`, `to_bookmark`, `head_commit_id`, `merged_groups`, the `gates` of its unmerged groups, and an `error` with the `code` and `message` of why it can't merge, or `null`.
 
-The merge answers `200` with `merged`, `failed` (the proposal and its `error`, or `null`), and `not_tried` once at least one proposal has merged. A `409` means that nothing merged: `stale_state`, `not_mergeable` with the plan's proposals in `details.proposals`, or the error of the first merge, such as `merge_conflict`.
+The merge answers `200` with `merged`, `failed` (the proposal and its `error`, or `null`), and `not_tried` once at least one proposal has merged. A `409` means that nothing merged: `stale_state`, `not_mergeable` with the plan's proposals in `details.proposals`, or the error of the first merge, such as `merge_conflict`. For a proposal that an earlier one spoils, `error` is `not_mergeable` (its check) or `signature_required`, and its `gates` still show it as mergeable, since by itself it is.
 
 ## Checking a set together
 

@@ -38,8 +38,10 @@ shl push  [--remote R] [-b PATTERN]… [--all] [--tracked] [--deleted]
           [--dry-run] [--allow-empty-description] [--allow-private] [--allow-conflicts]
 shl proposal [-r REVSET | -b BOOKMARK] [--to BOOKMARK]   alias: shl pr; create or update
              [-t TITLE] [-m BODY] [--draft] [--cut REVSET]…
+             [--depends-on REF]… [--related REF]…
              [--new] [--dry-run] [--web] [--remote R]
-shl proposal NUMBER [-r REVSET] [-t TITLE] [-m BODY] [--draft] [--cut REVSET]… [--dry-run]
+shl proposal NUMBER [-r REVSET] [-t TITLE] [-m BODY] [--draft] [--cut REVSET]…
+             [--depends-on REF]… [--related REF]… [--dry-run]
 shl proposal list [--mine] [--state open|draft|merged|closed] [--remote R]
 shl proposal view [NUMBER] [--web] [--remote R]
 shl proposal fetch NUMBER [--remote R]         track and fetch pr-NUMBER
@@ -494,6 +496,8 @@ Updates, options and subcommands:
 * The title defaults to the first line of the oldest change's description
   (an empty one is an error asking for `-t`); the body defaults to the rest
   of the description when the stack is a single change, else it is empty.
+  The server refuses a title with line breaks, tabs or other control
+  characters.
 * `--cut REVSET` adds a cut point after each change the revset names,
   splitting the stack into merge groups.
 * `--depends-on REF` links the proposal to one that must merge first, and
@@ -531,8 +535,10 @@ Proposals use the REST API under `<server>/api/v1` with the remote's
 credentials (`shl auth login`); errors show the server's code (e.g.
 `bad_cut`). Every proposal command but `untrack` first checks that the
 server advertises the `proposals` capability and refuses otherwise. Text
-from the server (titles, bodies, names, error messages) is printed without
-control characters other than newline and tab.
+from the server is printed without control characters. Titles, names,
+descriptions of projects and error messages stay on one line, without the
+characters that change the direction of text; only the body of a proposal
+keeps its lines and tabs.
 
 An anonymous proposal `#N` lives on the server as the proposal ref `pr-N`,
 which the server only sends to repositories that ask for it. Creating or
