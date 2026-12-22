@@ -36,8 +36,6 @@ use crate::server::typeid::{ServerInviteId, UserId};
 /// Name of the GitHub OAuth2 provider registered with `treat-auth`.
 pub const GITHUB_PROVIDER: &str = "github";
 
-const GITHUB_CALLBACK_PATH: &str = "/sign-in/github/callback";
-
 /// Endpoints for GitHub OAuth2 and the GitHub REST API (overridable in tests).
 #[derive(Clone, Debug)]
 pub struct GitHubEndpoints {
@@ -276,11 +274,11 @@ pub fn build_auth(
         .key(&config.auth_key)
         .mailer(LoggingMailer)
         .sessions(ServerSessions::new())
-        .on_signed_out(SignedOut::Redirect("/sign-in".to_owned()))
+        .on_signed_out(SignedOut::Redirect(treat::href!("/sign-in").into()))
         .client_address(ClientAddress::peer())
         .http_client(http)
         .device_client(crate::server::device::client())
-        .device_verification(crate::server::device::VERIFICATION_PATH);
+        .device_verification(crate::server::device::verification_path());
     if let Some(provider) = provider {
         builder = builder.provider(provider);
     }
@@ -303,7 +301,7 @@ fn github_provider(config: &AuthConfig, api_base: &str) -> Option<Provider> {
         &config.github_endpoints.token_url,
         &format!("{api_base}/user"),
         "id",
-        GITHUB_CALLBACK_PATH,
+        treat::href!("/sign-in/github/callback"),
     )
     .scopes(["read:user", "user:email"])
     .store_tokens();
@@ -792,7 +790,7 @@ pub async fn sign_out(
     _form: ValidatedForm<EmptyForm>,
 ) -> ActionResult<()> {
     state.auth.sign_out(request, response).await?;
-    Err(treat::redirect_local("/sign-in").into())
+    Err(treat::redirect_local(treat::href!("/sign-in")).into())
 }
 
 #[treat::rpc]
@@ -919,7 +917,7 @@ pub async fn create_invite(
     .exec(&state.db)
     .await
     .map_err(treat::Error::from)?;
-    Err(treat::redirect_local("/admin/invites").into())
+    Err(treat::redirect_local(treat::href!("/admin/invites")).into())
 }
 
 /// Revokes a server invite (admin only), then shows `/admin/invites`.
@@ -933,5 +931,5 @@ pub async fn revoke_invite(
         .exec(&state.db)
         .await
         .map_err(treat::Error::from)?;
-    Err(treat::redirect_local("/admin/invites").into())
+    Err(treat::redirect_local(treat::href!("/admin/invites")).into())
 }

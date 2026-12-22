@@ -71,8 +71,9 @@ pub async fn sign_out_browser_session(
         .any(|session| session.key == target && session.is_current(viewer));
     if current {
         state.auth.sign_out(request, response).await?;
-        return Err(treat::redirect_local("/sign-in").into());
+        return Err(treat::redirect_local(treat::href!("/sign-in")).into());
     }
     state.auth.revoke(user, &target).await?;
-    Err(treat::redirect_local("/settings#browser-sessions").into())
+    let settings = treat::href!("/settings");
+    Err(treat::redirect_local(format!("{}#browser-sessions", settings.as_str())).into())
 }

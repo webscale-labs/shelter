@@ -16,7 +16,7 @@ use treat::extract::{Context, Extract};
 
 use crate::AppState;
 use crate::server::auth::Visitor;
-use crate::server::device::VERIFICATION_PATH;
+use crate::server::device::verification_path;
 
 treat::route_middleware! { device_entry }
 
@@ -54,7 +54,7 @@ pub async fn device_entry(
 /// code keeps only ASCII letters, digits, and `-` (a user code is `XXXX-XXXX`), so the `next`
 /// value needs no more escaping than its `/`, `?`, and `=`.
 fn sign_in_location(user_code: Option<&str>) -> String {
-    let mut next = VERIFICATION_PATH.to_owned();
+    let mut next = String::from(verification_path());
     if let Some(code) = user_code {
         let code: String = code
             .chars()
@@ -70,7 +70,7 @@ fn sign_in_location(user_code: Option<&str>) -> String {
         .replace('/', "%2F")
         .replace('?', "%3F")
         .replace('=', "%3D");
-    format!("/sign-in?next={next}")
+    format!("{}?next={next}", treat::href!("/sign-in").as_str())
 }
 
 #[cfg(test)]

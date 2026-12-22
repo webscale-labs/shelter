@@ -282,7 +282,7 @@ async fn require_issue(
 }
 
 /// The issue list of the project at `path`, or its issue `number`.
-fn issues_href(path: &str, number: Option<i32>) -> treat::Result<String> {
+fn issues_href(path: &str, number: Option<i32>) -> treat::Result<treat::LocalPath> {
     let (owner, project) = path
         .split_once('/')
         .ok_or_else(|| treat::Error::internal(format!("bad project path {path:?}")))?;

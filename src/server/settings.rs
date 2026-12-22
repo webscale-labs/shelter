@@ -375,7 +375,7 @@ fn settings_href(project: &project::Model, section: &str) -> treat::Result<Strin
         owner = path.owner(),
         project = path.name()
     )?;
-    Ok(format!("{page}#{section}"))
+    Ok(format!("{}#{section}", page.as_str()))
 }
 
 #[treat::rpc]

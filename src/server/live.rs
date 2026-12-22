@@ -23,10 +23,8 @@ use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::error::ApiResult;
 
-/// The tag of the live stamp of the project at `path`.
-pub fn live_tag(path: &str) -> String {
-    format!("live:{path}")
-}
+// The tag of the live stamp of the project at `path`.
+treat::define_tag!(pub live_stamp(path: String));
 
 #[derive(Clone)]
 pub struct Live(Arc<LiveInner>);
@@ -75,7 +73,7 @@ impl Live {
             }
         }
         if let Some(cache) = self.0.cache.get() {
-            cache.invalidate(touched().map(live_tag)).await;
+            cache.invalidate(touched().map(live_stamp)).await;
         }
     }
 }
@@ -88,7 +86,7 @@ impl Default for Live {
 
 /// The live stamp of the project at `path`; it changes at each change to its proposals, issues, or
 /// wiki.
-#[treat::rpc(browser, reactive, tags = [live_tag(path)])]
+#[treat::rpc(browser, reactive, tags = [live_stamp(path)])]
 pub async fn project_live_stamp(
     state: &AppState,
     viewer: Extract<SignedIn>,

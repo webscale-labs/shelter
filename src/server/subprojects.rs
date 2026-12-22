@@ -120,7 +120,7 @@ pub async fn locate<C: ConnectionTrait>(
 }
 
 /// The Wiki tab of the project at `parent`, where `/{owner}/{project}+wiki` leads too.
-pub fn home(parent: &ProjectPath) -> treat::Result<String> {
+pub fn home(parent: &ProjectPath) -> treat::Result<treat::LocalPath> {
     treat::href!(
         "/[owner]/[project]/wiki",
         owner = parent.owner(),
@@ -157,6 +157,7 @@ pub fn page_redirect(uri: &Uri) -> treat::Result<Option<String>> {
         owner = parent.owner(),
         project = parent.name()
     )?;
+    let base = base.as_str();
     let query = uri.query().filter(|query| !query.is_empty());
     let with_query = |mut url: String, mark: char| {
         if let Some(query) = query {
@@ -167,7 +168,7 @@ pub fn page_redirect(uri: &Uri) -> treat::Result<Option<String>> {
     };
     let (section, below) = page.split_once('/').unwrap_or((page, ""));
     Ok(Some(match (section, below) {
-        ("", _) => home(&parent)?,
+        ("", _) => home(&parent)?.into(),
         ("proposals", "") => with_query(format!("{base}/proposals?repo={slug}"), '&'),
         // The query names a bookmark of the subproject, and the web proposes only the parent's.
         ("proposals", "new") => format!("{base}/proposals?repo={slug}"),

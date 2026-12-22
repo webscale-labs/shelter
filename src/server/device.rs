@@ -2,7 +2,7 @@
 //!
 //! `shl auth login` posts to the native routes `/api/device/code` (device code step) and
 //! `/api/device/token` (token step), and shows the user code. The signed-in user opens the
-//! verification page [`VERIFICATION_PATH`] with a fresh session, whose route middleware counts
+//! verification page [`verification_path`] with a fresh session, whose route middleware counts
 //! the entry of a user code (`Devices::enter`) before the render reads it through
 //! [`pending_device`], and approves or denies it with [`approve_device`] or [`deny_device`]. An
 //! approval gives the CLI's next poll one ordinary API token of the user (named after
@@ -11,9 +11,9 @@
 
 use chrono::{DateTime, Utc};
 use shelter_proto::http::{DEVICE_CLIENT_ID, DEVICE_SCOPE};
-use treat::RequestContext;
 use treat::extract::Extract;
-use treat::form::{ActionResult, ValidatedForm};
+use treat::form::{ActionError, ActionResult, ValidatedForm};
+use treat::{LocalPath, RequestContext};
 use treat_auth::{DeviceClient, PendingDevice};
 
 use crate::AppState;
@@ -23,7 +23,11 @@ use crate::server::tokens::from_seconds;
 /// The display name of the Shelter CLI: the verification page shows it, and the API token of an
 /// approval takes it as its name.
 pub const CLIENT_NAME: &str = "Shelter CLI";
-pub const VERIFICATION_PATH: &str = "/device";
+
+/// The page on which the user approves or denies a device.
+pub fn verification_path() -> LocalPath {
+    treat::href!("/device")
+}
 
 pub fn client() -> DeviceClient {
     DeviceClient::new(DEVICE_CLIENT_ID, CLIENT_NAME, [DEVICE_SCOPE])
@@ -99,7 +103,7 @@ pub async fn approve_device(
         .device()
         .approve(request, &signed_in.0.0, &form.into_inner().user_code)
         .await?;
-    Err(treat::redirect_local(format!("{VERIFICATION_PATH}?decision=approved")).into())
+    Err(decided("approved"))
 }
 
 /// Denies the device authorization of the form's user code, then shows the denial on
@@ -116,5 +120,11 @@ pub async fn deny_device(
         .device()
         .deny(request, &signed_in.0.0, &form.into_inner().user_code)
         .await?;
-    Err(treat::redirect_local(format!("{VERIFICATION_PATH}?decision=denied")).into())
+    Err(decided("denied"))
+}
+
+/// The redirect to the verification page that shows `decision`.
+fn decided(decision: &str) -> ActionError {
+    let page = verification_path();
+    treat::redirect_local(format!("{}?decision={decision}", page.as_str())).into()
 }

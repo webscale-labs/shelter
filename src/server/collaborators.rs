@@ -139,17 +139,17 @@ async fn after_change(
         .await?
         .is_none()
     {
-        return Ok(treat::redirect_local("/"));
+        return Ok(treat::redirect_local(treat::href!("/")));
     }
     let path = projects::storage_path(project)?;
     let (owner, name) = (path.owner(), path.name());
-    let to = if projects::can_maintain(&state.db, &project.id, viewer).await? {
+    if projects::can_maintain(&state.db, &project.id, viewer).await? {
         let page = treat::href!("/[owner]/[project]/settings", owner = owner, project = name)?;
-        format!("{page}#collaborators")
-    } else {
-        treat::href!("/[owner]/[project]", owner = owner, project = name)?.to_string()
-    };
-    Ok(treat::redirect_local(to))
+        let list = format!("{}#collaborators", page.as_str());
+        return Ok(treat::redirect_local(list));
+    }
+    let page = treat::href!("/[owner]/[project]", owner = owner, project = name)?;
+    Ok(treat::redirect_local(page))
 }
 
 /// Renders the open pages of `project` and of linked proposals again, which may now show less.
@@ -375,7 +375,7 @@ pub async fn answer_project_invite(
     };
     tracing::info!(project = %project.path, user = %viewer.id, accepted = form.accept, "answered project invite");
     if !form.accept {
-        return Err(treat::redirect_local("/").into());
+        return Err(treat::redirect_local(treat::href!("/")).into());
     }
     touch(state, &project).await;
     let path = projects::storage_path(&project)?;

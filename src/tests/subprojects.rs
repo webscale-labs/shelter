@@ -306,6 +306,7 @@ async fn server_and_client_links_reach_the_subproject() {
         number = 7
     )
     .unwrap();
+    let (overview, proposal) = (overview.as_str(), proposal.as_str());
     assert_eq!(overview, "/nea/shelter%2Bwiki");
 
     let links = run_project_route(
