@@ -1,6 +1,6 @@
 # Project Visibility, Anonymous Access, and Page Caching
 
-Status: the column, the read check, and the filtered lists are implemented (`src/server/access.rs`). Linked proposals hide unreadable projects ([linked-proposals.md](linked-proposals.md#private-projects)). Project admins change the level in the Danger zone of the project settings (`settings::change_project_visibility`), which offers `members` and `private`. Of V2, reads without an account are implemented for the protocol, Git, REST, and the Overview, Code, change, and release pages. Still design: the rest of V2 (issues, proposals, the wiki, and the home page), V3, and V4. The setting refuses `public` until V2 is complete.
+Status: the column, the read check, and the filtered lists are implemented (`src/server/access.rs`). Linked proposals hide unreadable projects ([linked-proposals.md](linked-proposals.md#private-projects)). Project admins change the level in the Danger zone of the project settings (`settings::change_project_visibility`), which offers `members` and `private`. V2 is implemented too: visitors without an account read public projects over the protocol, Git, and REST, and on every page that [Crawlers](#crawlers) leaves open. The setting still refuses `public`, for the reasons there. Still design: V3 and V4.
 
 ## Levels
 
@@ -79,7 +79,10 @@ The first visit to each URL misses the cache, so caching protects only as far as
 
 | Read | Without an account |
 | --- | --- |
-| Overview, releases, issues, proposals | Yes |
+| The home page, with the public projects; Overview, releases | Yes |
+| Lists of issues and proposals by state, order, and one label; each issue | Yes; a search or another filter needs an account |
+| A proposal: its conversation, and the diffs of the commits it names | Yes; Evolution and Checks need an account |
+| The wiki at the trunk and at releases | Yes; at any other commit it needs an account |
 | Files at the trunk, a bookmark, or a tag | Yes |
 | The diff of one commit against its parents | Yes: one page per commit, which never changes |
 | A file at any other commit | The plain file only, so that permalinks work |
@@ -92,7 +95,8 @@ The first visit to each URL misses the cache, so caching protects only as far as
 - Files at any commit are every file times every commit, the one endless set that stays open. If crawlers get through the limit, this read is the first to need an account.
 - The setting doesn't offer `public` while cancelled page loads can block the server's other pages for seconds: today that takes an account, and then it wouldn't.
 - Nor while the diff of one commit can outlast its deadline: a merge with 10,000 parents takes about 8 s of CPU, and visitors open the diff of any commit.
-- Wiki pages are open to visitors like other pages. Wiki search, a wiki's list of links, and archives of a revision need an account, as each can read many files.
+- Wiki pages are open to visitors like other pages. Wiki search and archives of a revision need an account, as each can read many files.
+- The pages of visitors don't refresh by themselves (`LiveRefresh`), as each would hold a connection.
 - The browser keeps unsaved text by the ID of its author (`src/lib/drafts.ts`). A signed-out page neither shows nor deletes it, and an action that needs an account leads through the sign-in page and back.
 - Clones aren't pages, so no page cache helps them. The reverse proxy limits the rate per address, as `docs/operations.md` describes.
 

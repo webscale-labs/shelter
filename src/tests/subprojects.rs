@@ -1092,7 +1092,7 @@ async fn lists_leave_subprojects_out() {
     let viewer = async || {
         Extract::for_test(SignedIn::from_treat_request(&context, &state).await.unwrap())
     };
-    let home = all_projects(&state, viewer().await).await.unwrap();
+    let home = all_projects(&state, super::guard(&context, &state).await).await.unwrap();
     let home: Vec<_> = home.iter().map(|project| project.path.as_str()).collect();
     assert_eq!(home, ["nea/a", "nea/b", "nea/c"]);
 

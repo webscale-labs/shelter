@@ -1,6 +1,7 @@
 import { Fragment, type ReactNode } from "react";
 import PencilEdit02Icon from "@hugeicons/core-free-icons/PencilEdit02Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
+import { visitorUser } from "$/auth";
 import { projectLiveStamp } from "$/live";
 import { type CommitSummary, type FileView, conflictFile } from "$/reads";
 import {
@@ -63,11 +64,13 @@ import { WikiSearchField, WikiSearchPane } from "./wiki-search";
  * refreshes when the wiki or a release changes.
  */
 export async function ProjectWiki({ path, version, page }: { path: string; version: string | null; page: string }) {
-  const [view, live] = await Promise.all([settle(wikiPage(path, version, page)), projectLiveStamp.reactive(path)]);
+  // A visitor's page doesn't refresh by itself: each one would hold a connection.
+  const visiting = (await visitorUser()) === null;
+  const [view, live] = await Promise.all([settle(wikiPage(path, version, page)), visiting ? null : projectLiveStamp.reactive(path)]);
   return (
     <>
       <SearchArea />
-      <LiveRefresh seed={live} />
+      {live && <LiveRefresh seed={live} />}
       {"failed" in view ? (
         <Problem message={view.failed} />
       ) : view.wiki === null ? (
@@ -75,7 +78,7 @@ export async function ProjectWiki({ path, version, page }: { path: string; versi
       ) : view.wiki.version.problem === "no_pages" && view.wiki.releases.every((release) => !release.hasVersion) ? (
         <NoPages path={path} view={view} wiki={view.wiki} />
       ) : (
-        <Wiki path={path} view={view} wiki={view.wiki} asked={page} />
+        <Wiki path={path} view={view} wiki={view.wiki} asked={page} visiting={visiting} />
       )}
     </>
   );
@@ -113,7 +116,7 @@ function NoPages({ path, view, wiki }: { path: string; view: WikiView; wiki: Sho
   );
 }
 
-function Wiki({ path, view, wiki, asked }: { path: string; view: WikiView; wiki: ShownWiki; asked: string }) {
+function Wiki({ path, view, wiki, asked, visiting }: { path: string; view: WikiView; wiki: ShownWiki; asked: string; visiting: boolean }) {
   const { version, page } = wiki;
   const current = page?.path ?? asked;
   const label = versionLabel(version);
@@ -131,7 +134,7 @@ function Wiki({ path, view, wiki, asked }: { path: string; view: WikiView; wiki:
           moreReleases={wiki.moreReleases}
         />
         <VersionNote path={path} wiki={wiki} canMaintain={view.canMaintain} />
-        {version.commit !== null && <WikiSearchField page={current} />}
+        {version.commit !== null && !visiting && <WikiSearchField page={current} />}
         {wiki.pages.length > 0 && (
           <PageTree
             path={path}
@@ -151,9 +154,9 @@ function Wiki({ path, view, wiki, asked }: { path: string; view: WikiView; wiki:
               {version.outsideTrunk && <Unreviewed wiki={wiki} commit={version.commit} />}
               <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
                 <PageBreadcrumb path={path} version={version.requested} page={current} file={page.state === "file"} />
-                <PageActions path={path} version={version} page={page} />
+                {!visiting && <PageActions path={path} version={version} page={page} />}
               </div>
-              <Page path={path} wiki={wiki} page={page} commit={version.commit} />
+              <Page path={path} wiki={wiki} page={page} commit={version.commit} editable={!visiting && followsBookmark(version)} />
             </>
           )}
         </article>
@@ -341,9 +344,11 @@ function PageActions({ path, version, page }: { path: string; version: ShownVers
 }
 
 type PageProps = { path: string; wiki: ShownWiki; page: WikiPage; commit: CommitSummary };
+/** `editable`: the viewer can add the page where it is missing. */
+type Editable = { editable: boolean };
 
-function Page({ path, wiki, page, commit }: PageProps) {
-  if (page.state === "folder") return <Folder path={path} wiki={wiki} page={page} />;
+function Page({ path, wiki, page, commit, editable }: PageProps & Editable) {
+  if (page.state === "folder") return <Folder path={path} wiki={wiki} page={page} editable={editable} />;
   if (page.state === "file") {
     return (
       <EmptyState
@@ -358,7 +363,7 @@ function Page({ path, wiki, page, commit }: PageProps) {
       </EmptyState>
     );
   }
-  if (page.state === "missing" || page.file === null || page.content === null) return <MissingPage path={path} wiki={wiki} page={page} />;
+  if (page.state === "missing" || page.file === null || page.content === null) return <MissingPage path={path} wiki={wiki} page={page} editable={editable} />;
   const { file } = page;
   return (
     <>
@@ -467,7 +472,7 @@ async function ConflictedPage({
 }
 
 /** A folder without a `README.md`: the pages in it. */
-function Folder({ path, wiki, page }: { path: string; wiki: ShownWiki; page: WikiPage }) {
+function Folder({ path, wiki, page, editable }: { path: string; wiki: ShownWiki; page: WikiPage } & Editable) {
   const nodes = page.path.split("/").filter(Boolean).reduce<TreeNode[]>(
     (level, name) => level.find((node) => node.children !== null && node.key.split("/").at(-1) === name)?.children ?? [],
     treeOf(wiki.pages),
@@ -475,7 +480,7 @@ function Folder({ path, wiki, page }: { path: string; wiki: ShownWiki; page: Wik
   return (
     <>
       <TypographyH1 className="wrap-anywhere">{pageTitle(page.path)}</TypographyH1>
-      {followsBookmark(wiki.version) && (
+      {editable && (
         <p className="text-label text-muted-foreground">
           This folder has no page of its own.{" "}
           <TypographyLink href={wikiEditHref(path, wiki.version.requested, page.path)}>Write one</TypographyLink>
@@ -496,7 +501,7 @@ function Folder({ path, wiki, page }: { path: string; wiki: ShownWiki; page: Wik
   );
 }
 
-function MissingPage({ path, wiki, page }: { path: string; wiki: ShownWiki; page: WikiPage }) {
+function MissingPage({ path, wiki, page, editable }: { path: string; wiki: ShownWiki; page: WikiPage } & Editable) {
   const { version } = wiki;
   const name = page.path.toLowerCase();
   const similar = wiki.pages.find((other) => other.path.toLowerCase() === name);
@@ -509,7 +514,7 @@ function MissingPage({ path, wiki, page }: { path: string; wiki: ShownWiki; page
       title="This version has no such page"
       action={
         <div className="flex flex-wrap justify-center gap-2">
-          {followsBookmark(version) && (
+          {editable && (
             <Button render={<a href={wikiEditHref(path, version.requested, page.path)} />}>Create this page</Button>
           )}
           <Button variant="secondary" render={<a href={wikiHref(path, version.requested)} />}>

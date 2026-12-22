@@ -1,5 +1,7 @@
 import { FontPreload, fontsource } from "@treatjs/fonts";
 import { AppProviders } from "@/components/app-providers";
+import { visitingViewer } from "$/viewer";
+import { signInHref } from "@/components/shell/links";
 import { withSiteShell } from "@/components/shell/site-page";
 import type { SiteSection } from "@/components/shell/site-shell";
 import { isProjectRoute } from "@/lib/project-route";
@@ -44,17 +46,21 @@ const SITE_SECTIONS: Partial<Record<string, SiteSection>> = {
 /**
  * The document, and the shell that suits the route. Project pages render their own shell in
  * `[owner]/[project]/layout.tsx`, the sign-in page none, and every other page gets the site shell here,
- * which stays mounted while the site pages change. Reading the viewer needs a session, so it
- * sends a signed-out visitor to `/sign-in`.
+ * which stays mounted while the site pages change. Of those, a visitor without an account sees the
+ * home page only, and goes to `/sign-in` for the others, which leads back.
  *
  * Keep `loading.tsx` out of this directory: a loading boundary here would remount the project
  * layout whenever the project page changes, and the section nav would lose its slide.
  */
-export default async function Layout({ request, children }: LayoutProps) {
-  const page =
-    isProjectRoute(request.routeId) || request.routeId === "/sign-in"
-      ? children
-      : await withSiteShell((request.routeId !== null && SITE_SECTIONS[request.routeId]) || null, children);
+export default async function Layout({ request, response, children }: LayoutProps) {
+  let page = children;
+  if (!isProjectRoute(request.routeId) && request.routeId !== "/sign-in") {
+    const viewer = await visitingViewer();
+    if (viewer === null && request.routeId !== "/") {
+      return response.redirectLocal(signInHref(request.pathname, request.searchParams));
+    }
+    page = await withSiteShell((request.routeId !== null && SITE_SECTIONS[request.routeId]) || null, children, viewer);
+  }
 
   return (
     <html lang="en" className={`${inika.className} ${robotoSlab.className} ${robotoMono.className}`} suppressHydrationWarning>

@@ -16,7 +16,7 @@ import type { NavItem } from "./types";
 export type SiteSection = "projects" | "proposals" | "issues";
 
 /**
- * The shell of the signed-in pages outside any one project. The root layout renders it, so the
+ * The shell of the pages outside any one project. The root layout renders it, so the
  * site nav stays mounted between its pages.
  */
 export function SiteShell({
@@ -25,7 +25,8 @@ export function SiteShell({
   projects,
   children,
 }: {
-  viewer: ShellViewer;
+  /** `null` for a visitor without an account, who gets the public projects only. */
+  viewer: ShellViewer | null;
   active: SiteSection | null;
   projects: readonly { path: string; description: string }[];
   children: React.ReactNode;
@@ -33,7 +34,7 @@ export function SiteShell({
   const navItems = React.useMemo<NavItem[]>(
     () => [
       { id: "projects", label: "Projects", href: siteLinks.home },
-      {
+      ...(viewer === null ? [] : [{
         id: "proposals",
         label: "Proposals",
         href: siteLinks.proposals,
@@ -46,9 +47,9 @@ export function SiteShell({
         href: siteLinks.assignedIssues,
         count: viewer.assignedIssues,
         countLabel: "assigned issues",
-      },
+      }]),
     ],
-    [viewer.openProposals, viewer.assignedIssues],
+    [viewer?.openProposals, viewer?.assignedIssues],
   );
   // Phones have room for the short label only.
   const phoneNavItems = React.useMemo(
@@ -58,7 +59,7 @@ export function SiteShell({
 
   const paletteGroups = React.useMemo<PaletteGroup[]>(
     () => [
-      ...accountSections(viewer).map((section) => ({
+      ...(viewer === null ? [] : accountSections(viewer)).map((section) => ({
         heading: section.label,
         items: section.items.map(({ label, href }) => ({ id: href, label, href })),
       })),
@@ -75,8 +76,7 @@ export function SiteShell({
     [viewer, projects],
   );
 
-  return (
-    <AccountProvider viewer={viewer}>
+  const shell = (
       <CommandPaletteProvider groups={paletteGroups} placeholder="Go to a project or page…">
         <ShellFrame
           header={
@@ -89,7 +89,7 @@ export function SiteShell({
               identity={(size) => <Identity href={siteLinks.home} name="shelter" tagline="give your code a good home" size={size} />}
               sheetTitle="Account"
               actions={
-                <Button variant="primary" size="xl" render={<a href={siteLinks.newRepository} />}>
+                viewer && <Button variant="primary" size="xl" render={<a href={siteLinks.newRepository} />}>
                   New repository
                 </Button>
               }
@@ -100,6 +100,6 @@ export function SiteShell({
           {children}
         </ShellFrame>
       </CommandPaletteProvider>
-    </AccountProvider>
   );
+  return viewer ? <AccountProvider viewer={viewer}>{shell}</AccountProvider> : shell;
 }

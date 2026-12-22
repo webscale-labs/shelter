@@ -33,7 +33,7 @@ use shelter_proto::pb;
 
 use crate::AppState;
 use crate::server::access;
-use crate::server::auth::{SignedIn, Visitor};
+use crate::server::auth::Visitor;
 use crate::server::entities::{issue, project, project_collaborator, proposal, user, work_item};
 use crate::server::enums::{IssueState, ProjectRole, ProjectVisibility, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
@@ -79,11 +79,11 @@ impl From<project::Model> for ProjectSummary {
 #[treat::rpc]
 pub async fn all_projects(
     state: &AppState,
-    signed_in: treat::extract::Extract<SignedIn>,
+    visitor: treat::extract::Extract<Visitor>,
 ) -> treat::Result<Vec<ProjectSummary>> {
     let rows = project::Entity::find()
         .filter(project::Column::ParentId.is_null())
-        .filter(access::readable_by(&signed_in.user().id))
+        .filter(access::readable_by(visitor.id()))
         .order_by_asc(project::Column::Path)
         .all(&state.db)
         .await?;

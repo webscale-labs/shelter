@@ -48,12 +48,12 @@ use treat::form::{ActionResult, ValidatedForm};
 
 use crate::AppState;
 use crate::server::access;
-use crate::server::auth::SignedIn;
+use crate::server::auth::{SignedIn, Visitor};
 use crate::server::entities::{project, release, user};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::new_project::{first_commit, readme};
 use crate::server::project::Project;
-use crate::server::projects::{self, can_maintain, governing};
+use crate::server::projects::{self, can_maintain, governing, maintains};
 use crate::server::proposals::merge::uninterrupted;
 use crate::server::proposals::rows::{project_id, view_target};
 use crate::server::reads::{self, CommitSummary, FileView, Memoized};
@@ -65,6 +65,7 @@ use crate::server::repo::pages::{Found, Page, Pages, file_address};
 use crate::server::repo::snapshot::{CommitInfo, ResolveError, Snapshot};
 use crate::server::storage::ProjectPath;
 use crate::server::subprojects;
+use crate::server::visitors;
 
 /// The slug of the wiki.
 const SLUG: &str = "wiki";
@@ -156,12 +157,13 @@ impl WikiRelease {
 
 /// The project whose Wiki tab `path` means, if `user` may read it: the project at `path`, or its
 /// parent for the path of the wiki.
-pub async fn project_of(
+pub async fn project_of<'a>(
     state: &AppState,
-    user: &user::Model,
+    user: impl Into<Option<&'a user::Model>>,
     path: &str,
 ) -> ApiResult<project::Model> {
-    let found = access::readable(&state.db, &user.id, path).await?;
+    let user = user.into().map(|user| &user.id);
+    let found = access::readable(&state.db, user, path).await?;
     Ok(governing(&state.db, &found).await?.into_owned())
 }
 
@@ -582,30 +584,38 @@ pub struct ShownWiki {
 #[treat::rpc]
 pub async fn wiki_page(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
     version: Option<String>,
     page: String,
 ) -> ApiResult<WikiView> {
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
     let version = version.unwrap_or_default();
-    view(state, signed_in.user(), &path, &version, &page).await
+    view(state, visitor.user(), path.as_str(), &version, &page).await
 }
 
-/// [`wiki_page`] for `viewer`.
-pub async fn view(
+/// [`wiki_page`] for `viewer`. A visitor (`None`) reads the trunk and the versions of releases: every
+/// page at every commit would have no end.
+pub async fn view<'a>(
     state: &AppState,
-    viewer: &user::Model,
+    viewer: impl Into<Option<&'a user::Model>>,
     path: &str,
     version: &str,
     page: &str,
 ) -> ApiResult<WikiView> {
+    let viewer = viewer.into();
     let project = project_of(state, viewer, path).await?;
     let wiki = match Wiki::open(state, &project).await? {
-        Some(wiki) => Some(show(state, &wiki, version, page).await?),
+        Some(wiki) => {
+            if viewer.is_none() && wiki.version(state, version).await?.kind == ShownKind::Commit {
+                return Err(access::sign_in_required());
+            }
+            Some(show(state, &wiki, version, page).await?)
+        }
         None => None,
     };
     Ok(WikiView {
-        can_maintain: can_maintain(&state.db, &project.id, viewer).await?,
+        can_maintain: maintains(&state.db, &project.id, viewer).await?,
         web_commits: projects::merge_rules(&state.db, &project)
             .await?
             .web_commits(),
@@ -676,13 +686,14 @@ pub struct WikiLink {
 #[treat::rpc(browser)]
 pub async fn wiki_links(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
     commit_id: String,
     file: String,
     targets: Vec<String>,
 ) -> ApiResult<Vec<WikiLink>> {
-    let project = project_of(state, signed_in.user(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let project = project_of(state, visitor.user(), path.as_str()).await?;
     let mut texts = targets.iter().chain([&file]);
     if targets.len() > MAX_LINKS || texts.any(|text| text.len() > MAX_LINK_BYTES) {
         return Err(ApiError::too_large(format!(

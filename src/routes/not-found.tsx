@@ -1,3 +1,4 @@
+import { visitingViewer } from "$/viewer";
 import { siteLinks } from "@/components/shell/links";
 import { NotFoundView } from "@/components/shell/not-found";
 import { withSiteShell } from "@/components/shell/site-page";
@@ -18,5 +19,5 @@ export default async function NotFound({ request }: NotFoundProps) {
       action={{ label: "Go to your projects", href: siteLinks.home }}
     />
   );
-  return isProjectRoute(request.routeId) ? await withSiteShell(null, page) : page;
+  return isProjectRoute(request.routeId) ? await withSiteShell(null, page, await visitingViewer()) : page;
 }

@@ -369,6 +369,28 @@ async fn visitors_open_the_pages_of_public_projects() {
     assert_eq!(hidden.err().unwrap().code, "unauthorized");
     set_visibility(state, SECRET, ProjectVisibility::Public).await;
 
+    let listed = projects::all_projects(state, visitor().await).await.unwrap();
+    assert_eq!(listed.iter().map(|project| &*project.path).collect::<Vec<_>>(), [SECRET]);
+    create_wiki(state, SECRET).await;
+    let mut pages = Objects::new();
+    let first = pages.commit_files(1, &[], "first", &[("README.md", "# Home\n")]);
+    let wiki_path = format!("{SECRET}+wiki");
+    push_pack(app, &wiki_path, pages.finish(), vec![update("main", None, Some(&first))]).await;
+    let read = async |version: &str| {
+        let version = Some(version.to_owned());
+        wiki::wiki_page(state, visitor().await, SECRET.into(), version, String::new()).await
+    };
+    for version in ["latest", "trunk"] {
+        let view = read(version).await.unwrap();
+        assert!(!view.can_maintain && view.wiki.unwrap().page.is_some(), "{version}");
+    }
+    // The page at any commit would have no end.
+    assert_eq!(read(&hex::encode(&first)).await.err().unwrap().code, "unauthorized");
+    set_visibility(state, SECRET, ProjectVisibility::Members).await;
+    assert_eq!(read("latest").await.err().unwrap().code, "unauthorized");
+    assert!(projects::all_projects(state, visitor().await).await.unwrap().is_empty());
+    set_visibility(state, SECRET, ProjectVisibility::Public).await;
+
     // Pages of visitors wait for each other only.
     let limit = state.registry.caches().visitor_reads.clone();
     let all = u32::try_from(limit.available_permits()).unwrap();
@@ -894,7 +916,7 @@ async fn lists_leave_out_private_projects() {
         let expected = &expected[..count];
         let total = count as u64;
 
-        let home = all_projects(&state, viewer().await).await.unwrap();
+        let home = all_projects(&state, super::guard(&context, &state).await).await.unwrap();
         assert_eq!(sorted(home.iter().map(|row| &row.path)), expected);
 
         let shell = shell_viewer(&state, viewer().await).await.unwrap();

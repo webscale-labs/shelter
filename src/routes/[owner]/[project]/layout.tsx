@@ -22,6 +22,9 @@ const OPEN_ROUTES = new Set<string>([
   "/proposals/[number]",
   "/proposals/[number]/files",
   "/proposals/[number]/changes",
+  "/wiki",
+  "/wiki/[version]",
+  "/wiki/[version]/[...page]",
 ] satisfies ("" | ProjectRoute)[]);
 
 /**
@@ -37,7 +40,8 @@ export default async function ProjectLayout({ request, response, children }: Lay
   const path = projectPath(request.params);
   const [project, viewer] = await Promise.all([projectHeader(path), visitingViewer()]);
   // A visitor gets the same answer for a missing project, so it doesn't say whether there is one.
-  if (viewer === null && (project === null || !OPEN_ROUTES.has(request.routeId?.slice("/[owner]/[project]".length) ?? "none"))) {
+  const editing = request.searchParams.has("edit");
+  if (viewer === null && (project === null || editing || !OPEN_ROUTES.has(request.routeId?.slice("/[owner]/[project]".length) ?? "none"))) {
     return response.redirectLocal(signInHref(request.pathname, request.searchParams));
   }
   if (project === null) return response.notFound();

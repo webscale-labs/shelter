@@ -56,12 +56,13 @@ export function ProjectShell({
   const name = path.split("/").join(" / ");
   // Without a wiki, only those who can set one up see the tab.
   const visiting = viewer === null;
-  const wiki = !visiting && (project.hasWiki || project.canMaintain);
+  const wiki = project.hasWiki || project.canMaintain;
 
   const navItems = React.useMemo<NavItem[]>(
     () => visiting ? [
       { id: "overview", label: "Overview", href: projectHref(path) },
       { id: "issues", label: "Issues", href: projectHref(path, "/issues"), count: project.openIssues, countLabel: "open issues" },
+      ...(wiki ? [{ id: "wiki", label: "Wiki", href: projectHref(path, "/wiki") }] : []),
       { id: "code", label: "Code", href: projectHref(path, "/code") },
       { id: "proposals", label: "Proposals", href: projectHref(path, "/proposals"), count: project.openProposals, countLabel: "open proposals" },
     ] : [
@@ -150,7 +151,7 @@ export function ProjectShell({
 
   const shell = (
       // Search needs an account, so the palette of a visitor has its own rows only.
-      <CommandPaletteProvider groups={paletteGroups} projectPath={visiting ? undefined : path} hasWiki={wiki && project.hasWiki} placeholder={visiting ? "Go to a page…" : project.hasWiki ? "Find an issue, proposal, wiki page, or command…" : "Find an issue, proposal, or command…"}>
+      <CommandPaletteProvider groups={paletteGroups} projectPath={visiting ? undefined : path} hasWiki={!visiting && project.hasWiki} placeholder={visiting ? "Go to a page…" : project.hasWiki ? "Find an issue, proposal, wiki page, or command…" : "Find an issue, proposal, or command…"}>
         <ShellFrame
           header={
             <ShellHeader

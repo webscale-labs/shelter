@@ -12,7 +12,7 @@ Every endpoint checks the caller:
 
 | Endpoints | Access |
 | --- | --- |
-| Web pages and RPCs | Signed-in users (GitHub sign-in by an invited user); the overview, code, changes, and releases of public projects are open to everyone |
+| Web pages and RPCs | Signed-in users (GitHub sign-in by an invited user); the home page and most pages of public projects are open to everyone |
 | Protocol, `/api/shelter/v1/…` | An API token of an active user; `info` and reads of public projects need none |
 | Read-only Git Smart HTTP, `/{owner}/{name}.git/…` and `/{owner}/{name}/info/refs` | An API token as the HTTP Basic password (or `Bearer`); public projects need none |
 

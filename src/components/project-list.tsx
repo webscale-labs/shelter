@@ -20,7 +20,7 @@ import { Snippet } from "@/components/ui/snippet";
 import { projectHref } from "@/lib/project-route";
 
 /** The projects, or a message when none match `query`. */
-export function ProjectList({ projects, query }: { projects: ProjectSummary[]; query: string }) {
+export function ProjectList({ projects, query, visiting = false }: { projects: ProjectSummary[]; query: string; visiting?: boolean }) {
   if (projects.length === 0 && query) {
     return (
       <EmptyState
@@ -30,6 +30,9 @@ export function ProjectList({ projects, query }: { projects: ProjectSummary[]; q
         No project has “{query}” in its name or description.
       </EmptyState>
     );
+  }
+  if (projects.length === 0 && visiting) {
+    return <EmptyState title="No public projects">Sign in to see the projects of this server.</EmptyState>;
   }
   if (projects.length === 0) {
     return (

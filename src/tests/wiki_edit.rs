@@ -11,7 +11,6 @@ use sea_orm::ActiveValue::Set;
 use serde_json::{Value, json};
 use shelter_proto::pb;
 use treat::axum::http::StatusCode;
-use treat::extract::{Extract, FromTreatRequest as _};
 
 use super::auth::signed_in_leah;
 use super::objects::{Objects, change};
@@ -22,7 +21,6 @@ use super::{
     TestStore, TestUser, create_project, force, push_pack, push_request, rest, update,
     user_with_token,
 };
-use crate::server::auth::SignedIn;
 use crate::server::entities::user;
 use crate::server::enums::{ProjectRole, ProjectVisibility};
 use crate::server::error::ApiError;
@@ -949,8 +947,7 @@ async fn the_link_check_of_a_preview_is_bounded() {
     let page = commit_nested(&mut objects, 1, &[], &FILES);
     push_pack(&app, WIKI, objects.finish(), vec![update("main", None, Some(&page))]).await;
     let links = async |file: &str, targets: Vec<String>| {
-        let viewer = SignedIn::from_treat_request(&context, &state).await.unwrap();
-        let viewer = Extract::for_test(viewer);
+        let viewer = super::guard(&context, &state).await;
         let found =
             wiki::wiki_links(&state, viewer, PARENT.into(), hex::encode(&page), file.into(), targets);
         found.await.map(|links| links.len()).map_err(|err| err.code)
