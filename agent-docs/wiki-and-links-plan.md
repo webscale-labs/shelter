@@ -1,6 +1,6 @@
 # Plan: Linked Proposals, Server Signing, Embedded Subprojects, and the Wiki
 
-Status: K1, L1 to L4, and S1 to S4 are implemented, the rest is planned. It builds [linked-proposals.md](linked-proposals.md) and [embedded-subprojects.md](embedded-subprojects.md), which hold the design and its reasons. Server signing has its design here, in K1. All of it comes after the MVP, which is finished.
+Status: K1, L1 to L4, and S1 to S4 are implemented, X1 has its experiment and design, and the rest is planned. It builds [linked-proposals.md](linked-proposals.md) and [embedded-subprojects.md](embedded-subprojects.md), which hold the design and its reasons. Server signing has its design here, in K1. All of it comes after the MVP, which is finished.
 
 ## Order
 
@@ -230,6 +230,8 @@ OpenSSH has a signature format for WebAuthn keys, so a user could approve a web 
 - Measure it on a wiki of 500 pages before considering an index.
 
 ## X1: Combined checks
+
+Done: [combined-checks.md](combined-checks.md) has the experiment, the answers, the design with its steps, and the decisions to make before building it.
 
 Start with an experiment, not a feature. Run `nix flake check --override-input` for `web` against a proposed `api`, both hosted on Shelter, inside the existing sandbox. It must answer:
 
