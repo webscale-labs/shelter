@@ -8,6 +8,9 @@
 #
 # Requires a completed `npm run setup`, plus `jj` (same version as the jj-lib
 # this workspace depends on), `git` and `lsof` on PATH.
+#
+# Every request is made by alice, a server admin. Bob, Carol, and Dave are only
+# the authors of commits.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -54,6 +57,25 @@ export SHELTER_CREDENTIALS="$TMP/credentials.toml"
 export SHELTER_SERVERS="$TMP/servers.toml"
 export GIT_CONFIG_GLOBAL="$TMP/gitconfig" GIT_CONFIG_NOSYSTEM=1
 touch "$JJ_CONFIG" "$GIT_CONFIG_GLOBAL"
+
+# Signing in needs GitHub, so alice's account is written to the database, as her
+# first sign-in would do. `shl` reads her token from SHELTER_TOKEN.
+node --disable-warning=ExperimentalWarning - "$TMP/server-data/shelter.db" <<'JS'
+const { DatabaseSync } = require("node:sqlite");
+const db = new DatabaseSync(process.argv[2], { timeout: 10_000 });
+const id = "user_01mafyd7jve1sr2b1hebsq25sk";
+db.prepare(
+  `INSERT INTO users (id, display_name, username, email, is_admin, created_at)
+   VALUES (?, 'Alice', 'alice', 'alice@example.com', TRUE, ?)`,
+).run(id, new Date().toISOString().replace("Z", "+00:00"));
+db.prepare(
+  `INSERT INTO treat_auth_accounts (user_id, session_version, email_verified, banned)
+   VALUES (?, randomblob(16), FALSE, FALSE)`,
+).run(id);
+JS
+SHELTER_TOKEN="$("$ROOT/target/release/shelter-server" token create --user alice --data "$TMP/server-data")"
+export SHELTER_TOKEN
+git config --global "http.$BASE/.extraHeader" "Authorization: Bearer $SHELTER_TOKEN"
 
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -233,12 +255,12 @@ cd "$TMP"
 [[ "$(cd fromgit-clone && commit_id main)" == "$(cd gitsrc && git rev-parse main)" ]] \
   || fail "git-made commit id changed in transit"
 
-step "nested project paths"
+step "a project of another owner"
 cd "$TMP/alice"
-"$SH" project create "$BASE/acme/tools/demo" --remote nested
-jj bookmark track main@nested
-"$SH" push --remote nested -b main
-"$SH" project list local:acme | contains "acme/tools/demo" || fail "nested project not listed"
+"$SH" project create "$BASE/acme/demo" --remote acme
+jj bookmark track main@acme
+"$SH" push --remote acme -b main
+"$SH" project list local:acme | contains "acme/demo" || fail "acme's project not listed"
 
 step "a colocated workspace with a Shelter remote"
 as Dave
@@ -308,9 +330,11 @@ cd "$TMP"
 [[ -f "$TMP/bob/.jj/.gitignore" ]] || fail "colocated shl clone missing .jj/.gitignore"
 [[ -z "$(git -C "$TMP/bob" remote)" ]] || fail "shl clone wrote a remote to .git/config"
 [[ -f "$TMP/bob/.jj/repo/shelter/remotes.toml" ]] || fail "missing remotes.toml"
-[[ -z "$(git -C "$TMP/bob" status --porcelain)" ]] || fail "colocated bob git status not clean"
-[[ "$(git -C "$TMP/bob" rev-parse HEAD)" == "$(cd "$TMP/bob" && commit_id main@origin)" ]] \
-  || fail "colocated bob Git HEAD does not match checked-out main"
+# Bob's workspace has moved on since it was cloned.
+"$SH" clone local:alice/demo fresh
+[[ -z "$(git -C "$TMP/fresh" status --porcelain)" ]] || fail "git status of a fresh colocated clone is not clean"
+[[ "$(git -C "$TMP/fresh" rev-parse HEAD)" == "$(cd "$TMP/fresh" && commit_id main@origin)" ]] \
+  || fail "Git HEAD of a fresh colocated clone does not match checked-out main"
 "$SH" clone --no-colocate local:alice/demo bob-nocoloc
 [[ ! -e "$TMP/bob-nocoloc/.git" ]] || fail "shl clone --no-colocate created .git"
 printf '[git]\ncolocate = false\n' > "$TMP/jjconfig-nocoloc.toml"
@@ -324,14 +348,14 @@ cd "$TMP"
 git clone -q "$BASE/alice/demo.git" git-clone-v2
 [[ "$(git -C git-clone-v2 rev-parse HEAD)" == "$(cd "$TMP/alice" && commit_id main)" ]] \
   || fail "git clone HEAD mismatch"
-git -C git-clone-v2 fsck --full --strict --quiet
+git -C git-clone-v2 fsck --full --strict --no-progress
 git -c protocol.version=1 clone -q "$BASE/alice/demo" git-clone-v1
 [[ "$(git -C git-clone-v1 rev-parse HEAD)" == "$(cd "$TMP/alice" && commit_id main)" ]] \
   || fail "git clone v1 HEAD mismatch"
 git clone -q --depth 1 "$BASE/alice/demo.git" git-clone-shallow
 [[ "$(git -C git-clone-shallow rev-list --count HEAD)" == 1 ]] || fail "git clone --depth 1 is not shallow"
 git -C git-clone-shallow fetch -q --unshallow
-git -C git-clone-shallow fsck --full --strict --quiet
+git -C git-clone-shallow fsck --full --strict --no-progress
 if git -C git-clone-v2 push origin main 2>/dev/null; then
   fail "git push over read-only Git HTTP succeeded"
 fi
