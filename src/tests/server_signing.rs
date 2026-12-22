@@ -7,6 +7,10 @@ use std::process::{Command, Stdio};
 use bytes::Bytes;
 use prost::Message as _;
 use sea_orm::ActiveValue::Set;
+use sea_orm::{
+    ActiveModelTrait as _, ColumnTrait as _, EntityTrait as _, ExprTrait as _,
+    IntoActiveModel as _, QueryFilter as _,
+};
 use serde_json::{Value, json};
 use shelter_proto::ObjectKind;
 use shelter_proto::pb;
@@ -16,13 +20,18 @@ use treat::axum::http::StatusCode;
 use super::fixture::ProjectFixture;
 use super::objects::{COMMIT_TIME, Objects, change, commit_body};
 use super::signing::{key, public_line, sign};
-use super::{TestStore, code, error_code, project_uri, push_request, send_as, update};
-use crate::server::key_file;
-use crate::server::project::Limits;
+use super::{
+    Reply, TestStore, TestUser, code, error_code, project_uri, push_request, send_as, update,
+};
+use crate::AppState;
+use crate::server::entities::{server_signature, signing_key, user};
 use crate::server::proposals::rows;
-use crate::server::server_signing::{self, ServerSigner};
+use crate::server::server_signing::{self, ServerSigner, Signed};
 use crate::server::signing::{CommitSignature, KeyRing};
-use crate::server::signing_keys;
+use crate::server::storage::ProjectPath;
+use crate::server::typeid::ProjectId;
+use crate::server::{key_file, signing_keys};
+use crate::server::project::Limits;
 
 /// A project of alice that merges without approvals, where alice and bob have signing keys.
 struct Fixture {
@@ -110,26 +119,129 @@ impl Fixture {
 
     /// Merges the next group of the proposal as dave.
     async fn merge(&self, strategy: &str) -> (StatusCode, Value) {
-        let head = self.detail().await["proposal"]["head_commit_id"].clone();
-        let body = json!({ "head_commit_id": head, "strategy": strategy });
-        self.f
-            .rest(&self.f.dave, "POST", "proposals/1/merge", &[], Some(body))
+        self.merge_as(&self.f.dave, json!({ "strategy": strategy }), false)
             .await
+    }
+
+    /// Merges the next group as `caller` with `options`, or previews that.
+    async fn merge_as(
+        &self,
+        caller: &TestUser,
+        mut options: Value,
+        dry_run: bool,
+    ) -> (StatusCode, Value) {
+        options["head_commit_id"] = self.detail().await["proposal"]["head_commit_id"].clone();
+        let query: &[(&str, &str)] = if dry_run { &[("dry_run", "true")] } else { &[] };
+        self.f
+            .rest(caller, "POST", "proposals/1/merge", query, Some(options))
+            .await
+    }
+
+    /// Pushes trunk from the commit `old` to `new` as alice, who owns the project.
+    async fn push_trunk(&self, objects: Bytes, old: &str, new: &str) -> Reply {
+        let [old, new] = [old, new].map(|id| Bytes::from(hex::decode(id).unwrap()));
+        let request = push_request(objects, vec![update("main", Some(&old), Some(&new))]);
+        send_as(
+            &self.f.app,
+            "POST",
+            &format!("{}/push", project_uri(self.f.path)),
+            Some(&self.f.alice.bearer()),
+            request.encode_to_vec(),
+        )
+        .await
+    }
+
+    /// Merges a change of alice, which rebases the change 11 of bob that stays. Gives trunk and
+    /// the rebased commit.
+    async fn partial_merge(&self) -> (String, String) {
+        self.propose(&[Some(&self.alice_key), Some(&self.bob_key)], &[10])
+            .await;
+        self.rules(true, true).await;
+        let (status, result) = self.merge("rebase").await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let id = |value: &Value| value.as_str().unwrap().to_owned();
+        (
+            id(&result["new_target"]),
+            id(&result["remaining"][0]["new_commit_id"]),
+        )
     }
 
     async fn payload(&self, commit_id: &str) -> Bytes {
-        let project = self.f.project().await;
-        project.refresh().await.unwrap();
-        project
-            .read_payload(None, ObjectKind::Commit, &hex::decode(commit_id).unwrap())
-            .await
-            .unwrap()
+        payload(&self.f.state, self.f.path, commit_id).await
     }
 
     async fn signature(&self, commit_id: &str) -> CommitSignature {
-        let keys = KeyRing::load(&self.f.state.db).await.unwrap();
-        keys.verify_payload(&self.payload(commit_id).await)
+        signature(&self.f.state, self.f.path, commit_id).await
     }
+
+    /// Whether the server signed the commit and that counts.
+    async fn counts(&self, commit_id: &str) -> bool {
+        matches!(self.signature(commit_id).await, CommitSignature::Server(_))
+    }
+
+    async fn ban(&self, user: &user::Model) {
+        self.f.state.auth.ban(&user.id).await.unwrap();
+    }
+
+    async fn unban(&self, user: &user::Model) {
+        self.f.state.auth.unban(&user.id).await.unwrap();
+    }
+
+    async fn remove_keys(&self, user: &user::Model) {
+        signing_key::Entity::delete_many()
+            .filter(signing_key::Column::UserId.eq(user.id.clone()))
+            .exec(&self.f.state.db)
+            .await
+            .unwrap();
+    }
+
+    async fn add_key(&self, user: &user::Model, key: &PrivateKey) {
+        signing_keys::add(&self.f.state.db, user, "", &public_line(key))
+            .await
+            .unwrap();
+    }
+
+    /// Records a commit that the server wrote for `user`, as for a web edit.
+    async fn record_for(&self, project: &ProjectId, user: &user::Model, commit_id: &str) {
+        let signed = Signed {
+            commit_id: commit_id.to_owned(),
+            originals: Vec::new(),
+        };
+        server_signing::record(&self.f.state.db, project, &user.id, &[signed])
+            .await
+            .unwrap();
+    }
+}
+
+async fn payload(state: &AppState, path: &str, commit_id: &str) -> Bytes {
+    let path = ProjectPath::parse(path).unwrap();
+    let project = state.registry.get(&path).await.unwrap();
+    project.refresh().await.unwrap();
+    project
+        .read_payload(None, ObjectKind::Commit, &hex::decode(commit_id).unwrap())
+        .await
+        .unwrap()
+}
+
+/// The settled signature of a commit of the project at `path`.
+async fn signature(state: &AppState, path: &str, commit_id: &str) -> CommitSignature {
+    let keys = KeyRing::load(&state.db).await.unwrap();
+    let mut signature = keys.verify_payload(&payload(state, path, commit_id).await);
+    let project = project_id(state, path).await;
+    server_signing::settle(&state.db, &keys, &project, [(commit_id.to_owned(), &mut signature)])
+        .await
+        .unwrap();
+    signature
+}
+
+async fn project_id(state: &AppState, path: &str) -> ProjectId {
+    let path = ProjectPath::parse(path).unwrap();
+    rows::project_id(&*state.registry.get(&path).await.unwrap())
+}
+
+/// The key of the test server ([`TestStore::state`]), which signs like it.
+fn server_key() -> PrivateKey {
+    key(8, "")
 }
 
 /// Checks the commit `payload` with the real `git verify-commit`, trusting `allowed_signers`.
@@ -168,7 +280,7 @@ async fn a_rebase_signs_changes_that_were_signed() {
 
     let landed = result["new_target"].as_str().unwrap();
     assert_eq!(result["merged_groups"][0]["fast_forward"], false);
-    assert_eq!(t.signature(landed).await, CommitSignature::Server);
+    assert!(t.counts(landed).await);
     let commit = &result["proposal"]["commits"][0];
     assert_eq!(commit["commit_id"], landed);
     assert_eq!(commit["verified_signer"], Value::Null);
@@ -206,10 +318,7 @@ async fn a_squash_needs_every_change_signed() {
     t.rules(true, true).await;
     let (status, result) = t.merge("squash").await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    assert_eq!(
-        t.signature(result["new_target"].as_str().unwrap()).await,
-        CommitSignature::Server
-    );
+    assert!(t.counts(result["new_target"].as_str().unwrap()).await);
     assert_eq!(
         result["proposal"]["commits"][0]["server_signature"]["original_signers"],
         json!(["alice", "bob"])
@@ -225,6 +334,11 @@ async fn a_squash_needs_every_change_signed() {
     );
 }
 
+/// A squash that rewrites its change wherever it sits.
+fn reworded() -> Value {
+    json!({ "strategy": "squash", "message": "Reworded\n" })
+}
+
 #[tokio::test]
 async fn a_partial_merge_leaves_the_rest_mergeable() {
     let t = Fixture::new("alice/partial").await;
@@ -233,19 +347,14 @@ async fn a_partial_merge_leaves_the_rest_mergeable() {
     let (status, result) = t.merge("rebase").await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let rest = result["remaining"][0]["new_commit_id"].as_str().unwrap();
-    assert_eq!(t.signature(rest).await, CommitSignature::Server);
+    assert!(t.counts(rest).await);
 
     // Squashing with a new message rewrites the commit that the server had signed.
-    let head = t.detail().await["proposal"]["head_commit_id"].clone();
-    let body = json!({ "head_commit_id": head, "strategy": "squash", "message": "Reworded\n" });
-    let (status, result) = t
-        .f
-        .rest(&t.f.dave, "POST", "proposals/1/merge", &[], Some(body))
-        .await;
+    let (status, result) = t.merge_as(&t.f.dave, reworded(), false).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     let landed = result["new_target"].as_str().unwrap();
     assert_ne!(landed, rest);
-    assert_eq!(t.signature(landed).await, CommitSignature::Server);
+    assert!(t.counts(landed).await);
     let commits = result["proposal"]["commits"].as_array().unwrap();
     assert_eq!(commits[1]["commit_id"], landed);
     assert_eq!(commits[1]["server_signature"]["original_signers"], json!(["bob"]));
@@ -274,25 +383,13 @@ async fn user_keys_only_refuses_the_servers_signature() {
     );
 
     // A push to trunk follows the same setting.
-    let push = async || {
-        let [old, new] = [trunk, rest].map(|id| Bytes::from(hex::decode(id).unwrap()));
-        let request = push_request(Bytes::new(), vec![update("main", Some(&old), Some(&new))]);
-        send_as(
-            &t.f.app,
-            "POST",
-            &format!("{}/push", project_uri(t.f.path)),
-            Some(&t.f.alice.bearer()),
-            request.encode_to_vec(),
-        )
-        .await
-    };
-    let refused = push().await;
+    let refused = t.push_trunk(Bytes::new(), trunk, rest).await;
     assert_eq!(
         (refused.status, error_code(&refused.headers)),
         (StatusCode::CONFLICT, "unsigned_commits")
     );
     t.rules(true, true).await;
-    let accepted = push().await;
+    let accepted = t.push_trunk(Bytes::new(), trunk, rest).await;
     assert_eq!(accepted.status, StatusCode::OK, "{:?}", accepted.body);
     assert!(pb::PushResponse::decode(accepted.body).unwrap().accepted);
 }
@@ -310,29 +407,334 @@ async fn a_banned_users_signature_is_not_renewed() {
     );
 }
 
+/// Why the signature of a user stops counting.
+#[derive(Clone, Copy, Debug)]
+enum Withdrawn {
+    Ban,
+    Key,
+}
+
 #[tokio::test]
-async fn a_preview_signs_and_records_nothing() {
-    let t = Fixture::new("alice/preview").await;
-    let head = t.propose(&[Some(&t.alice_key)], &[]).await;
+async fn a_signature_follows_the_one_it_replaced() {
+    for how in [Withdrawn::Ban, Withdrawn::Key] {
+        let t = Fixture::new("alice/withdrawn").await;
+        let (trunk, rest) = t.partial_merge().await;
+        assert_eq!(t.detail().await["groups"][1]["gates"]["signatures"]["satisfied"], true);
+        match how {
+            Withdrawn::Ban => t.ban(&t.f.bob).await,
+            Withdrawn::Key => t.remove_keys(&t.f.bob).await,
+        }
+
+        let refused = async || {
+            let commit = &t.detail().await["commits"][0];
+            assert_eq!(commit["commit_id"], rest, "{how:?}");
+            assert_eq!(commit["signed"], true);
+            assert_eq!(commit["server_signature"], Value::Null, "{how:?}");
+            for options in [json!({ "strategy": "rebase" }), reworded()] {
+                for dry_run in [true, false] {
+                    let (status, body) = t.merge_as(&t.f.dave, options.clone(), dry_run).await;
+                    assert_eq!(
+                        (status, code(&body)),
+                        (StatusCode::CONFLICT, "not_mergeable"),
+                        "{how:?} {body}"
+                    );
+                    assert_eq!(
+                        body["details"]["groups"][0]["signatures"]["unverified_change_ids"],
+                        json!([change(11)])
+                    );
+                }
+            }
+            let push = t.push_trunk(Bytes::new(), &trunk, &rest).await;
+            assert_eq!(
+                (push.status, error_code(&push.headers)),
+                (StatusCode::CONFLICT, "unsigned_commits"),
+                "{how:?}"
+            );
+        };
+        refused().await;
+
+        // It counts again once bob does. His key in someone else's hands is not his signature.
+        match how {
+            Withdrawn::Ban => {
+                t.unban(&t.f.bob).await;
+                let (status, result) = t.merge_as(&t.f.dave, reworded(), false).await;
+                assert_eq!(status, StatusCode::OK, "{result}");
+                let landed = &result["proposal"]["commits"][1];
+                assert_eq!(landed["server_signature"]["original_signers"], json!(["bob"]));
+            }
+            Withdrawn::Key => {
+                t.add_key(&t.f.carol, &t.bob_key).await;
+                refused().await;
+                t.remove_keys(&t.f.carol).await;
+                t.add_key(&t.f.bob, &t.bob_key).await;
+                assert_eq!(t.detail().await["groups"][1]["gates"]["signatures"]["satisfied"], true);
+                let push = t.push_trunk(Bytes::new(), &trunk, &rest).await;
+                assert_eq!(push.status, StatusCode::OK, "{:?}", push.body);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn commits_on_trunk_stay_when_their_signer_goes() {
+    let t = Fixture::new("alice/landed").await;
+    t.propose(&[Some(&t.bob_key), Some(&t.alice_key)], &[10]).await;
     t.rules(true, true).await;
-    let body = json!({ "head_commit_id": hex::encode(&head) });
-    let (status, plan) = t
-        .f
-        .rest(
-            &t.f.dave,
-            "POST",
-            "proposals/1/merge",
-            &[("dry_run", "true")],
-            Some(body),
-        )
+    let (status, result) = t.merge("rebase").await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let landed = result["new_target"].as_str().unwrap();
+    t.ban(&t.f.bob).await;
+    assert!(!t.counts(landed).await);
+    let (status, result) = t.merge("rebase").await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+}
+
+/// Two merges by different users rewrite the change of a third.
+#[tokio::test]
+async fn re_signing_carries_the_original_signer_along() {
+    let t = Fixture::new("alice/chain").await;
+    t.propose(&[Some(&t.alice_key), Some(&t.alice_key), Some(&t.bob_key)], &[10, 11])
         .await;
-    assert_eq!(status, StatusCode::OK, "{plan}");
-    let planned = plan["new_target"].as_str().unwrap().to_owned();
-    let project = rows::project_id(&*t.f.project().await);
-    let recorded = server_signing::signatures(&t.f.state.db, &project, vec![planned])
+    t.rules(true, true).await;
+    let (status, result) = t.merge("rebase").await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let trunk = result["new_target"].as_str().unwrap();
+
+    // Trunk moves on, so the next merge rewrites the rest again.
+    let mut objects = Objects::new();
+    let tree = objects.tree(&[("a.txt", b"a\n"), ("f10.txt", b"10\n"), ("t.txt", b"t\n"), ("z.txt", b"z\n")]);
+    let parent = Bytes::from(hex::decode(trunk).unwrap());
+    let headers = format!("change-id {}\n", change(3));
+    let body = commit_body(&tree, &[&parent], COMMIT_TIME, &headers, "trunk moves on\n");
+    let moved = objects.raw(ObjectKind::Commit, &sign(&body, &t.alice_key, "git"));
+    let push = t.push_trunk(objects.finish(), trunk, &hex::encode(&moved)).await;
+    assert_eq!(push.status, StatusCode::OK, "{:?}", push.body);
+    let (status, result) = t.merge_as(&t.f.alice, json!({}), false).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let last = result["remaining"][0]["new_commit_id"].as_str().unwrap();
+
+    // Bob goes by another name now, and someone else by his.
+    let mut bob = t.f.bob.user.clone().into_active_model();
+    bob.username = Set("robert".to_owned());
+    bob.update(&t.f.state.db).await.unwrap();
+    let mut other = super::insert_user(&t.f.state, "other", false).await.into_active_model();
+    other.username = Set("bob".to_owned());
+    other.update(&t.f.state.db).await.unwrap();
+    let commits = t.detail().await["commits"].clone();
+    assert_eq!(commits[0]["commit_id"], last, "{commits}");
+    assert_eq!(
+        commits[0]["server_signature"],
+        json!({ "user": "alice", "original_signers": ["robert"] })
+    );
+
+    // Only bob matters, not those who merged.
+    t.ban(&t.f.dave).await;
+    t.ban(&t.f.alice).await;
+    assert!(t.counts(last).await);
+    t.ban(&t.f.bob).await;
+    assert!(!t.counts(last).await);
+    t.unban(&t.f.bob).await;
+    assert!(t.counts(last).await);
+}
+
+#[tokio::test]
+async fn what_the_server_wrote_follows_who_it_was_for() {
+    let t = Fixture::new("alice/web").await;
+    let head = t
+        .propose(&[Some(&t.alice_key), Some(&server_key())], &[])
+        .await;
+    let head = hex::encode(&head);
+    t.rules(true, true).await;
+    let project = project_id(&t.f.state, t.f.path).await;
+    t.record_for(&project, &t.f.carol, &head).await;
+    let commit = &t.detail().await["commits"][1];
+    assert_eq!(
+        commit["server_signature"],
+        json!({ "user": "carol", "original_signers": [] })
+    );
+
+    t.ban(&t.f.carol).await;
+    let (status, body) = t.merge("squash").await;
+    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "not_mergeable"), "{body}");
+    t.unban(&t.f.carol).await;
+    let (status, result) = t.merge("squash").await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["proposal"]["commits"][0]["server_signature"],
+        json!({ "user": "dave", "original_signers": ["Shelter for carol", "alice"] })
+    );
+
+    // A squash counts while all of its originals do, whoever merged it.
+    let landed = result["new_target"].as_str().unwrap();
+    t.ban(&t.f.dave).await;
+    assert!(t.counts(landed).await);
+    t.remove_keys(&t.f.alice).await;
+    assert!(!t.counts(landed).await);
+    t.add_key(&t.f.alice, &t.alice_key).await;
+    assert!(t.counts(landed).await);
+    t.ban(&t.f.carol).await;
+    assert!(!t.counts(landed).await);
+    t.unban(&t.f.carol).await;
+    assert!(t.counts(landed).await);
+    user::Entity::delete_by_id(t.f.carol.id.clone())
+        .exec(&t.f.state.db)
         .await
         .unwrap();
-    assert!(recorded.is_empty());
+    assert!(!t.counts(landed).await);
+}
+
+#[tokio::test]
+async fn a_signature_counts_only_with_records_that_hold() {
+    let t = Fixture::new("alice/records").await;
+    let (trunk, rest) = t.partial_merge().await;
+    let state = &t.f.state;
+    let own = project_id(state, t.f.path).await;
+    super::create_project(&t.f.app, "carol/other").await;
+    let other = project_id(state, "carol/other").await;
+    let names = async || t.detail().await["commits"][0]["server_signature"].clone();
+    let own_names = json!({ "user": "dave", "original_signers": ["bob"] });
+
+    // Every record must hold, and only the project's own names anyone.
+    t.record_for(&other, &t.f.carol, &rest).await;
+    assert_eq!(names().await, own_names);
+    t.ban(&t.f.carol).await;
+    assert_eq!(names().await, Value::Null);
+    t.unban(&t.f.carol).await;
+    assert_eq!(names().await, own_names);
+
+    let of = |project: &ProjectId| {
+        server_signature::Column::ProjectId
+            .eq(project.clone())
+            .and(server_signature::Column::CommitId.eq(rest.clone()))
+    };
+    // The first version recorded usernames, which prove nothing.
+    let mut old = server_signature::Entity::find()
+        .filter(of(&own))
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_active_model();
+    old.original_signers = Set(json!(["bob"]));
+    old.update(&state.db).await.unwrap();
+    assert!(!t.counts(&rest).await);
+
+    let forget = async |project: &ProjectId| {
+        server_signature::Entity::delete_many()
+            .filter(of(project))
+            .exec(&state.db)
+            .await
+            .unwrap();
+    };
+    forget(&own).await;
+    assert_eq!(names().await, json!({ "user": null, "original_signers": [] }));
+
+    // Without any record, nobody knows whose work it is.
+    forget(&other).await;
+    let commit = t.detail().await["commits"][0].clone();
+    assert_eq!(commit["signed"], true);
+    assert_eq!(commit["server_signature"], Value::Null);
+    let (status, body) = t.merge("rebase").await;
+    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "not_mergeable"), "{body}");
+    let push = t.push_trunk(Bytes::new(), &trunk, &rest).await;
+    assert_eq!(
+        (push.status, error_code(&push.headers)),
+        (StatusCode::CONFLICT, "unsigned_commits")
+    );
+}
+
+const ELSEWHERE: &str = "carol/elsewhere";
+
+/// Proposes `rest`, which [`Fixture::partial_merge`] left on `trunk`, in a new project at
+/// [`ELSEWHERE`] with the same rules, whose trunk has moved on. Gives a merge of it by dave.
+async fn propose_elsewhere(t: &Fixture, trunk: &str, rest: &str) {
+    let (app, state) = (&t.f.app, &t.f.state);
+    super::create_project(app, ELSEWHERE).await;
+    super::set_owner(state, ELSEWHERE, &t.f.carol).await;
+    let mut row = super::project_row(state, ELSEWHERE).await;
+    row.trunk_merge_approvals_required = Set(0);
+    row.update(&state.db).await.unwrap();
+
+    let mut objects = Objects::new();
+    let t1 = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+    objects.commit_files(2, &[&t1], "more trunk", &[("a.txt", "a\n"), ("t.txt", "t\n")]);
+    let landed = [("a.txt", &b"a\n"[..]), ("f10.txt", b"10\n"), ("t.txt", b"t\n")];
+    objects.tree(&landed);
+    objects.tree(&[&landed[..], &[("f11.txt", b"11\n")]].concat());
+    let [landed, rest] = [trunk, rest].map(async |id| t.payload(id).await);
+    let landed = objects.raw(ObjectKind::Commit, &landed.await);
+    let rest = objects.raw(ObjectKind::Commit, &rest.await);
+    let files = [("a.txt", "a\n"), ("f10.txt", "10\n"), ("t.txt", "t\n"), ("z.txt", "z\n")];
+    let moved = objects.commit_files(3, &[&landed], "trunk moves on", &files);
+    let request = push_request(
+        objects.finish(),
+        vec![update("main", None, Some(&moved)), update("feature", None, Some(&rest))],
+    );
+    let uri = format!("{}/push", project_uri(ELSEWHERE));
+    let push = send_as(app, "POST", &uri, Some(&t.f.carol.bearer()), request.encode_to_vec()).await;
+    assert_eq!(push.status, StatusCode::OK, "{:?}", push.body);
+    let rules = super::TrunkRules {
+        admin_push: true,
+        signed: true,
+        no_conflicts: true,
+    };
+    super::set_trunk_rules(state, ELSEWHERE, rules).await;
+    let body = json!({ "title": "Elsewhere", "source": { "bookmark": "feature" }, "cuts": [] });
+    let (status, detail) = elsewhere(t, "POST", "proposals", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{detail}");
+}
+
+async fn elsewhere(t: &Fixture, method: &str, resource: &str, body: Value) -> (StatusCode, Value) {
+    let (app, dave) = (&t.f.app, &t.f.dave);
+    let body = (method != "GET").then_some(body);
+    let reply = super::rest(app, dave, method, ELSEWHERE, resource, &[], body).await;
+    (reply.status, reply.json())
+}
+
+#[tokio::test]
+async fn a_signature_follows_its_signer_to_other_projects() {
+    let t = Fixture::new("alice/source").await;
+    let (trunk, rest) = t.partial_merge().await;
+    propose_elsewhere(&t, &trunk, &rest).await;
+    let merge = async || {
+        let body = json!({ "head_commit_id": rest });
+        elsewhere(&t, "POST", "proposals/1/merge", body).await
+    };
+    let nobody = |user: Value| json!({ "user": user, "original_signers": [] });
+
+    // It counts, but the other project's names stay there, also after a merge signs it again.
+    let (_, detail) = elsewhere(&t, "GET", "proposals/1", Value::Null).await;
+    let commit = &detail["commits"][0];
+    assert_eq!(commit["commit_id"], rest, "{detail}");
+    assert_eq!(commit["server_signature"], nobody(Value::Null));
+    t.ban(&t.f.bob).await;
+    let (status, body) = merge().await;
+    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "not_mergeable"), "{body}");
+    t.unban(&t.f.bob).await;
+    let (status, result) = merge().await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let landed = result["new_target"].as_str().unwrap();
+    assert_ne!(landed, rest);
+    let commit = &result["proposal"]["commits"][0];
+    assert_eq!(commit["server_signature"], nobody(json!("dave")));
+
+    t.ban(&t.f.bob).await;
+    assert_eq!(
+        signature(&t.f.state, ELSEWHERE, landed).await,
+        CommitSignature::Unverified
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_project_deletes_its_records() {
+    let t = Fixture::new("alice/deleted").await;
+    let (trunk, rest) = t.partial_merge().await;
+    propose_elsewhere(&t, &trunk, &rest).await;
+    let (status, body) = super::call(&t.f.app, "DELETE", &project_uri(t.f.path), Bytes::new()).await;
+    assert!(status.is_success(), "{status} {body:?}");
+    let (_, detail) = elsewhere(&t, "GET", "proposals/1", Value::Null).await;
+    assert_eq!(detail["commits"][0]["server_signature"], Value::Null, "{detail}");
+    assert_eq!(detail["proposal"]["next_group_mergeable"], false);
 }
 
 #[tokio::test]
@@ -351,13 +753,13 @@ async fn replaced_keys_verify_until_they_are_revoked() {
             .unwrap()
             .verify(b"data", signature.as_bytes())
     };
-    assert_eq!(verify().await, CommitSignature::Server);
+    assert_eq!(verify().await, CommitSignature::ServerKey);
 
     // The current key can't be revoked by itself.
     assert!(server_signing::revoke_key(&state.db, &old.fingerprint()).await.is_err());
     let new = server_signing::rotate(dir.path(), &state.db, false).await.unwrap();
     assert_ne!(new.fingerprint(), old.fingerprint());
-    assert_eq!(verify().await, CommitSignature::Server);
+    assert_eq!(verify().await, CommitSignature::ServerKey);
     let reopened = ServerSigner::open(dir.path(), &state.db).await.unwrap();
     assert_eq!(reopened.fingerprint(), new.fingerprint());
 

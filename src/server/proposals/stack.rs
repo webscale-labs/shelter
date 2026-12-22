@@ -60,6 +60,8 @@ use jj_lib::backend::SecureSig;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
 use jj_lib::revset::ResolvedRevsetExpression;
+use sea_orm::ConnectionTrait;
+use sea_orm::DbErr;
 use sea_orm::FromQueryResult;
 use treat::axum::http::StatusCode;
 
@@ -74,7 +76,9 @@ use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::jj_repo::jj_err;
 use crate::server::repo::job;
 use crate::server::repo::snapshot::Snapshot;
+use crate::server::server_signing;
 use crate::server::signing::{CommitSignature, KeyRing};
+use crate::server::typeid::ProjectId;
 
 /// Most commits a stack may hold; [`load`] refuses a larger one with `stack_too_large`.
 pub const MAX_STACK_COMMITS: usize = 1000;
@@ -93,19 +97,15 @@ pub struct StackCommit {
     /// The signature and the data it signs, as [`load`] read them; `None` when the commit is
     /// unsigned or was not read through jj.
     pub secure_sig: Option<SecureSig>,
-    /// The user whose registered key made a valid signature of the commit, once
-    /// [`Stack::verify_signatures`] ran.
-    pub verified_signer: Option<String>,
-    /// A key of this server made a valid signature of the commit, once
-    /// [`Stack::verify_signatures`] ran.
-    pub server_signed: bool,
+    /// What the signature proves, once [`verify_signatures`] ran.
+    pub signature: CommitSignature,
 }
 
 impl StackCommit {
     /// Whether the commit counts as signed in a project that accepts the server's signatures
     /// (`server_signed`) or only those of users.
     pub fn is_verified(&self, server_signed: bool) -> bool {
-        self.verified_signer.is_some() || (server_signed && self.server_signed)
+        self.signature.is_accepted(server_signed)
     }
 }
 
@@ -203,14 +203,14 @@ impl Stack {
         }
     }
 
-    /// Verifies the signature of every commit with `keys`, setting each
-    /// [`StackCommit::verified_signer`] and [`StackCommit::server_signed`].
-    pub fn verify_signatures(&mut self, keys: &KeyRing) {
-        for commit in &mut self.commits {
-            let signature = keys.verify_secure_sig(commit.secure_sig.as_ref());
-            commit.verified_signer = signature.signer().map(str::to_owned);
-            commit.server_signed = signature == CommitSignature::Server;
-        }
+    /// [`verify_signatures`] of every commit.
+    pub async fn verify_signatures<C: ConnectionTrait>(
+        &mut self,
+        db: &C,
+        keys: &KeyRing,
+        project_id: &ProjectId,
+    ) -> Result<(), DbErr> {
+        verify_signatures(db, keys, project_id, &mut self.commits).await
     }
 
     pub fn base(&self) -> &CommitId {
@@ -323,6 +323,23 @@ impl Stack {
     }
 }
 
+/// Verifies the signatures of `commits` of the project `project_id` with `keys` and the records of
+/// the server's own ([`server_signing::settle`]), setting each [`StackCommit::signature`].
+pub async fn verify_signatures<C: ConnectionTrait>(
+    db: &C,
+    keys: &KeyRing,
+    project_id: &ProjectId,
+    commits: &mut [StackCommit],
+) -> Result<(), DbErr> {
+    for commit in commits.iter_mut() {
+        commit.signature = keys.verify_secure_sig(commit.secure_sig.as_ref());
+    }
+    let signatures = commits
+        .iter_mut()
+        .map(|commit| (commit.commit_id.hex(), &mut commit.signature));
+    server_signing::settle(db, keys, project_id, signatures).await
+}
+
 /// A stack over [`MAX_STACK_COMMITS`] commits.
 pub fn stack_too_large() -> ApiError {
     ApiError::new(
@@ -390,8 +407,7 @@ pub async fn load(snapshot: &Snapshot, base: &CommitId, head: &CommitId) -> ApiR
                     conflicted: commit.has_conflict(),
                     signed: commit.is_signed(),
                     secure_sig: commit.store_commit().secure_sig.clone(),
-                    verified_signer: None,
-                    server_signed: false,
+                    signature: CommitSignature::Unverified,
                     commit_id: id,
                 });
             }
@@ -655,8 +671,9 @@ pub struct ConflictGate {
 pub struct SignatureGate {
     /// The project requires signed changes.
     pub required: bool,
-    /// Reverse-hex change IDs of the group's commits without a verified signature: unsigned,
-    /// or signed by a key no active user registered, or not validly.
+    /// Reverse-hex change IDs of the group's commits without a signature that counts here:
+    /// unsigned, or signed by a key no active user registered, or not validly, or by this server
+    /// without counting ([`server_signing::settle`]) or when the project accepts only users' keys.
     pub unverified_change_ids: Vec<String>,
     pub satisfied: bool,
 }
@@ -807,6 +824,8 @@ pub fn gates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::signing::Signer;
+    use crate::server::typeid::{SigningKeyId, UserId};
 
     /// Change IDs `[n; 16]`, commit IDs `[n; 20]`.
     fn change(n: u8) -> ChangeId {
@@ -815,6 +834,15 @@ mod tests {
 
     fn commit(n: u8) -> CommitId {
         CommitId::new(vec![n; 20])
+    }
+
+    fn signed_by_alice() -> CommitSignature {
+        CommitSignature::Verified(Signer {
+            key_id: SigningKeyId::new(),
+            fingerprint: "SHA256:alice".to_owned(),
+            user_id: UserId::new(),
+            username: "alice".to_owned(),
+        })
     }
 
     /// A stack on the trunk commit 0 of `(commit, change, parents)`, parents first; the last
@@ -829,8 +857,7 @@ mod tests {
                 conflicted: false,
                 signed: true,
                 secure_sig: None,
-                verified_signer: Some("alice".to_owned()),
-                server_signed: false,
+                signature: signed_by_alice(),
             })
             .collect();
         let head = commits
@@ -1133,7 +1160,7 @@ mod tests {
     fn gates_block_on_drafts_above_and_report_unconfigured_checks() {
         let mut stack = linear();
         stack.commits[3].conflicted = true;
-        stack.commits[1].verified_signer = None;
+        stack.commits[1].signature = CommitSignature::Unsigned;
         let groups = stack.partition(&[change(1), change(2)]).groups;
         let statuses = [
             GroupStatus {
@@ -1203,7 +1230,7 @@ mod tests {
     #[test]
     fn gates_check_role_approvals_and_signatures() {
         let mut stack = linear();
-        stack.commits[0].verified_signer = None;
+        stack.commits[0].signature = CommitSignature::Unsigned;
         let groups = stack.partition(&[change(1)]).groups;
         let statuses = [
             GroupStatus {

@@ -91,7 +91,7 @@ Implemented: `links::plan`, `links::merge_set`, and `src/components/proposals/me
 
 Implemented: `src/server/server_signing.rs`, with tests in `src/tests/server_signing.rs`.
 
-Shelter signs the commits it writes for a signed-in user with a key of its own. It never takes a user's private key. A user's signature proves that the key's holder signed that exact commit. Shelter's signature proves only that this server wrote the commit for that account, so the UI says **Signed by Shelter for nea**.
+Shelter signs the commits it writes for a signed-in user with a key of its own. It never takes a user's private key. A user's signature proves that the key's holder signed that exact commit. Shelter's signature proves only that this server wrote the commit for that account, so the UI says **Signed by Shelter for nea**. The server's records say whose work the commit is, and they decide whether the signature counts.
 
 **What gets signed**
 
@@ -102,6 +102,20 @@ Shelter signs the commits it writes for a signed-in user with a key of its own. 
 | Squashed by a merge | Every original was verified under the project's rules |
 
 Other rewritten commits stay unsigned, even when the project doesn't require signatures. Otherwise a merge would turn unsigned work into signed work.
+
+**When Shelter's signature counts**
+
+A signature by an unrevoked server key counts only while all of this holds:
+
+- The commit has a record in `server_signatures`, in any project, because a commit can be pushed to other projects. Without a record nobody knows whose work it is, so it is unverified.
+- Everyone who had signed one of the commits it replaced still has that key registered and isn't banned.
+- Work that Shelter wrote itself (a web edit, a first commit) has no such signer. For it, the user it was written for exists and isn't banned.
+
+Rewriting a commit again carries these people along, so the rule follows those whose work it is, not those who merged it. A squash needs it to hold for every commit it replaced. If a commit has records in several projects, all of them must hold. Unbanning the user or registering the key again makes the commits count again.
+
+The rule applies to commits that land, by a merge or a push to trunk. Commits already on trunk block nothing. The project's setting applies on top.
+
+Only the server writes records, so a push can't add or change one. Deleting a project deletes its records. A commit that was re-signed there and proposed elsewhere becomes unverified, unless another project has a record of it too, and must be signed again.
 
 **Setting**
 
@@ -119,11 +133,11 @@ Other rewritten commits stay unsigned, even when the project doesn't require sig
 **Code**
 
 - jj can sign only with its own signing backends, so `ShelterBackend::write_commit` signs with the key that the running job holds (`job::sign_with`). A signature is part of the commit ID, and the next commit names that ID as its parent, so commits must be signed while the merge rewrites them, not afterwards.
-- `CommitSignature` gains a variant for a server signature. `KeyRing::load` also loads the server keys. The merge gate, `check_trunk`, and the commit views go through `KeyRing` already.
-- Table `server_signatures`, keyed by project and commit: the user, and the verified signers of the original commits. Write it before publishing. The merge and commit views use it to say who the commit was signed for and who signed the originals. Without a row they say only "Signed by Shelter".
+- `KeyRing::load` also loads the server keys, and finds that one of them made a signature. `server_signing::settle` then decides whether it counts. The merge gate, merge, preview, `check_trunk`, and the commit views all go through it. It reads the records of a set of commits in one query.
+- Table `server_signatures`, keyed by project and commit: the user the commit was signed for, and whose work it is, as user IDs with the fingerprint of the key they signed with. Write it before publishing. The views show the current usernames of these users. When only another project has a record, which may be private, they say just "Signed by Shelter", also after a merge has signed the commit again.
 - `merge.rs` drops the `signature_required` refusal when the setting accepts the server's signature. A preview runs the same checks but signs nothing.
 
-**Done when** tests cover rebase, squash, and a partial merge whose remaining group then merges; one unsigned original among signed ones; both settings, for merges and for pushes to trunk; a banned original signer; a retired and a revoked key; and registering the server's key as a user. `git verify-commit` must accept a signed commit with the published key.
+**Done when** tests cover rebase, squash, and a partial merge whose remaining group then merges; one unsigned original among signed ones; both settings, for merges and for pushes to trunk; an original signer who is banned or removes their key, before and after the commit is signed again, here and in another project; a missing record; a retired and a revoked key; and registering the server's key as a user. `git verify-commit` must accept a signed commit with the published key.
 
 ### Later: signing with a passkey
 

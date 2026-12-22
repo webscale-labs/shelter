@@ -68,6 +68,7 @@ use shelter_proto::walk::WalkError;
 
 use treat::axum::http::StatusCode;
 
+use crate::server::db;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::graph::CommitGraph;
@@ -76,6 +77,8 @@ use crate::server::ingest::ingest_pack;
 use crate::server::project::Overlay;
 use crate::server::project::Project;
 use crate::server::project::ProjectSource;
+use crate::server::proposals::rows;
+use crate::server::server_signing;
 use crate::server::signing::KeyRing;
 use crate::server::storage::MAX_PUBLISH_ATTEMPTS;
 use crate::server::storage::now_millis;
@@ -101,13 +104,12 @@ pub struct TrunkRules {
     /// Whether the caller may create, move, or delete the default bookmark:
     /// `trunk_moved_by_admin_push` is set and the caller is a project admin.
     pub may_push: bool,
-    /// `trunk_merge_changes_signed`: every landing commit needs a verified signature.
-    pub require_signed: bool,
     /// `trunk_merge_server_signed`: signatures by this server count as verified.
     pub server_signed: bool,
     /// `trunk_merge_no_conflicts`: no landing commit may be conflicted.
     pub no_conflicts: bool,
-    /// The registered signing keys; loaded when `require_signed` and `may_push`.
+    /// The registered signing keys, set with `trunk_merge_changes_signed`: every landing commit
+    /// needs a verified signature.
     pub keys: Option<KeyRing>,
 }
 
@@ -409,7 +411,7 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
 /// - without [`TrunkRules::may_push`], creating, moving, or deleting it fails
 ///   with `403 trunk_push_forbidden`;
 /// - a create or move whose landing commits ([`landing_commits`]) include one
-///   without a verified signature (with `require_signed`) fails with
+///   without a verified signature (with [`TrunkRules::keys`]) fails with
 ///   `409 unsigned_commits`, and otherwise one that is conflicted (with
 ///   `no_conflicts`) with `409 trunk_rule`; the message names the bookmark and
 ///   the commits of each broken rule.
@@ -436,7 +438,7 @@ async fn check_trunk(
             ),
         ));
     }
-    if !rules.require_signed && !rules.no_conflicts {
+    if rules.keys.is_none() && !rules.no_conflicts {
         return Ok(());
     }
     let Some(new) = change
@@ -448,25 +450,29 @@ async fn check_trunk(
         return Ok(());
     };
     let landing = landing_commits(project, overlay, change.old_target.as_ref(), new);
-    let mut unverified = Vec::new();
+    let mut signatures = Vec::new();
     let mut conflicted = Vec::new();
     for (id, commit) in &landing {
         if rules.no_conflicts && commit.root_tree.len() > 1 {
             conflicted.push(hex::encode(id));
         }
-        if rules.require_signed {
+        if let Some(keys) = &rules.keys {
             let payload = project
                 .read_payload(Some(overlay), ObjectKind::Commit, id)
                 .await?;
-            let verified = rules.keys.as_ref().is_some_and(|keys| {
-                keys.verify_payload(&payload)
-                    .is_accepted(rules.server_signed)
-            });
-            if !verified {
-                unverified.push(hex::encode(id));
-            }
+            signatures.push((hex::encode(id), keys.verify_payload(&payload)));
         }
     }
+    if let Some(keys) = &rules.keys {
+        let db = db::connect_sqlite(project.storage.pool().clone());
+        let made = signatures.iter_mut().map(|(id, sig)| (id.clone(), sig));
+        server_signing::settle(&db, keys, &rows::project_id(project), made).await?;
+    }
+    let unverified: Vec<String> = signatures
+        .into_iter()
+        .filter(|(_, signature)| !signature.is_accepted(rules.server_signed))
+        .map(|(id, _)| id)
+        .collect();
     let mut reasons = Vec::new();
     if !unverified.is_empty() {
         reasons.push(format!(

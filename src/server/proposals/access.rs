@@ -70,7 +70,6 @@ pub async fn push_context<C: ConnectionTrait>(
     };
     context.trunk = Some(TrunkRules {
         may_push,
-        require_signed,
         server_signed,
         no_conflicts,
         keys,

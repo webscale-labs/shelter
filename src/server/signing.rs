@@ -9,8 +9,10 @@
 //! inside it is registered to a user who is not banned; that user is the signer. The committer's
 //! name and email play no part. OpenPGP and X.509 signatures, malformed ones, other namespaces,
 //! and keys nobody (active) registered are [`CommitSignature::Unverified`]. A valid signature by
-//! a key of this server that is not revoked is [`CommitSignature::Server`], which a project may
-//! accept or not (`trunk_merge_server_signed`).
+//! a key of this server that is not revoked is [`CommitSignature::ServerKey`], which counts for
+//! nothing until [`server_signing::settle`](crate::server::server_signing::settle) finds that
+//! those whose work the commit is still count, and makes it [`CommitSignature::Server`]. A
+//! project may accept that or not (`trunk_merge_server_signed`).
 //!
 //! A [`KeyRing`] is a snapshot of the registered keys, loaded once per request
 //! ([`KeyRing::load`]) and then used for any number of commits. Bans live in treat-auth's
@@ -26,6 +28,7 @@ use sea_orm::{
 use ssh_key::{HashAlg, PublicKey, SshSig};
 
 use crate::server::entities::server_signing_key;
+use crate::server::server_signing::{Original, ServerSigned};
 use crate::server::typeid::{SigningKeyId, UserId};
 
 /// The sshsig namespace of Git (and jj) commit signatures.
@@ -43,8 +46,12 @@ pub enum CommitSignature {
     Unverified,
     /// A valid signature by a registered key.
     Verified(Signer),
-    /// A valid signature by a key of this server.
-    Server,
+    /// A valid signature by a key of this server, before
+    /// [`server_signing::settle`](crate::server::server_signing::settle) decides whether it
+    /// counts. Until then it doesn't.
+    ServerKey,
+    /// A signature by this server that counts, with what its records say.
+    Server(ServerSigned),
 }
 
 impl CommitSignature {
@@ -53,8 +60,8 @@ impl CommitSignature {
     pub fn is_accepted(&self, server_signed: bool) -> bool {
         match self {
             Self::Verified(_) => true,
-            Self::Server => server_signed,
-            Self::Unsigned | Self::Unverified => false,
+            Self::Server(_) => server_signed,
+            Self::Unsigned | Self::Unverified | Self::ServerKey => false,
         }
     }
 
@@ -62,7 +69,28 @@ impl CommitSignature {
     pub fn signer(&self) -> Option<&str> {
         match self {
             Self::Verified(signer) => Some(&signer.username),
-            Self::Unsigned | Self::Unverified | Self::Server => None,
+            _ => None,
+        }
+    }
+
+    /// What this server recorded of the commit, when its signature counts.
+    pub fn by_server(&self) -> Option<&ServerSigned> {
+        match self {
+            Self::Server(signed) => Some(signed),
+            _ => None,
+        }
+    }
+
+    /// Whose work the commit is, to record for a commit that replaces it.
+    pub fn originals(&self) -> Vec<Original> {
+        match self {
+            Self::Verified(signer) => vec![Original {
+                user_id: signer.user_id.clone(),
+                key: Some(signer.fingerprint.clone()),
+                elsewhere: false,
+            }],
+            Self::Server(signed) => signed.originals.clone(),
+            Self::Unsigned | Self::Unverified | Self::ServerKey => Vec::new(),
         }
     }
 }
@@ -71,6 +99,8 @@ impl CommitSignature {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signer {
     pub key_id: SigningKeyId,
+    /// The SHA-256 fingerprint of the key.
+    pub fingerprint: String,
     pub user_id: UserId,
     pub username: String,
 }
@@ -109,9 +139,10 @@ impl KeyRing {
             .into_iter()
             .map(|row| {
                 (
-                    row.fingerprint,
+                    row.fingerprint.clone(),
                     Signer {
                         key_id: row.id,
+                        fingerprint: row.fingerprint,
                         user_id: row.user_id,
                         username: row.username,
                     },
@@ -133,6 +164,13 @@ impl KeyRing {
     /// Whether signatures of the server's key `fingerprint` verify.
     pub fn trusts_server_key(&self, fingerprint: &str) -> bool {
         self.server_keys.contains(fingerprint)
+    }
+
+    /// Whether `fingerprint` is a registered key of the user `user_id`, who is not banned.
+    pub fn accepts(&self, fingerprint: &str, user_id: &UserId) -> bool {
+        self.keys
+            .get(fingerprint)
+            .is_some_and(|signer| signer.user_id == *user_id)
     }
 
     /// Verifies the signature `sig` (the `gpgsig` header's value) over `data` (the commit
@@ -157,7 +195,7 @@ impl KeyRing {
         // Unknown keys need no cryptography.
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         let known = if self.server_keys.contains(&fingerprint) {
-            CommitSignature::Server
+            CommitSignature::ServerKey
         } else {
             CommitSignature::Verified(self.keys.get(&fingerprint)?.clone())
         };

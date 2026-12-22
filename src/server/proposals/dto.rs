@@ -140,8 +140,9 @@ pub struct ProposalCommit {
     /// The username whose registered SSH key made a valid signature of the commit; `None` when
     /// the commit is unsigned, its signature does not verify, or this server signed it.
     pub verified_signer: Option<String>,
-    /// Set when this server signed the commit. Whether that counts as signed is up to the
-    /// project ([`MergeGates`]).
+    /// Set when this server signed the commit and everyone whose work it is still counts
+    /// ([`settle`](crate::server::server_signing::settle)). Whether the project
+    /// accepts it is up to its settings ([`MergeGates`]).
     pub server_signature: Option<ServerSignature>,
 }
 

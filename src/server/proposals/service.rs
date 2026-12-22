@@ -84,8 +84,7 @@ use crate::server::projects::{MergeRules, can_maintain};
 use crate::server::push;
 use crate::server::push::{Authority, PushContext};
 use crate::server::repo::snapshot::Snapshot;
-use crate::server::server_signing;
-use crate::server::signing::KeyRing;
+use crate::server::signing::{CommitSignature, KeyRing};
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{
     IssueId, ProjectId, ProposalId, ProposalMergeGroupId, ProposalReviewId, UserId, WorkItemId,
@@ -636,8 +635,7 @@ async fn overlay_stack(
             signed: commit.signed,
             // Commits of uploaded packs are not in jj's store yet; nothing gates on these.
             secure_sig: None,
-            verified_signer: None,
-            server_signed: false,
+            signature: CommitSignature::Unverified,
         };
         let mut commits = Vec::with_capacity(server.len() + new.len());
         for node in server {
@@ -1512,7 +1510,9 @@ async fn evaluate(
             .await;
             match loaded {
                 Ok(mut stack) => {
-                    stack.verify_signatures(&inputs.keys);
+                    stack
+                        .verify_signatures(&state.db, &inputs.keys, &project_row.id)
+                        .await?;
                     Some(stack)
                 }
                 Err(err) if stack::unreadable(&err) || timed_out(&err) => {
@@ -1736,10 +1736,11 @@ fn frozen_change_ids(group: &proposal_merge_group::Model) -> Vec<String> {
 /// (`merged_base_commit_id..merged_head_commit_id` of each, in merge order); a group whose
 /// range cannot be read is left out (logged).
 async fn landed_commits(
-    snapshot: &Snapshot,
+    state: &AppState,
+    target: &Target,
+    inputs: &Inputs,
     groups: &[proposal_merge_group::Model],
     number: i32,
-    keys: &KeyRing,
 ) -> ApiResult<Vec<StackCommit>> {
     let mut commits = Vec::new();
     for group in frozen(groups) {
@@ -1747,11 +1748,14 @@ async fn landed_commits(
         else {
             continue;
         };
-        match stack::load(snapshot, &rows::commit_id(base)?, &rows::commit_id(head)?).await {
-            Ok(mut stack) => {
-                stack.verify_signatures(keys);
-                commits.extend_from_slice(stack.commits());
-            }
+        let loaded = stack::load(
+            &inputs.snapshot,
+            &rows::commit_id(base)?,
+            &rows::commit_id(head)?,
+        )
+        .await;
+        match loaded {
+            Ok(stack) => commits.extend_from_slice(stack.commits()),
             Err(err) if stack::unreadable(&err) || timed_out(&err) => {
                 tracing::info!(
                     number,
@@ -1761,6 +1765,7 @@ async fn landed_commits(
             Err(err) => return Err(err),
         }
     }
+    stack::verify_signatures(&state.db, &inputs.keys, &target.row.id, &mut commits).await?;
     Ok(commits)
 }
 
@@ -2055,7 +2060,7 @@ pub async fn detail(
     // A merged proposal shows the commits its groups put on the target.
     let snapshot = &inputs.snapshot;
     let shown: Vec<StackCommit> = if proposal.state == ProposalState::Merged {
-        landed_commits(snapshot, groups, row.number, &inputs.keys).await?
+        landed_commits(state, &target, &inputs, groups, row.number).await?
     } else {
         evaluation
             .stack
@@ -2082,12 +2087,6 @@ pub async fn detail(
             })
             .await?
     };
-    let server_signed = shown
-        .iter()
-        .filter(|commit| commit.server_signed)
-        .map(|commit| commit.commit_id.hex())
-        .collect();
-    let signatures = server_signing::signatures(&state.db, &target.row.id, server_signed).await?;
     let commits: Vec<ProposalCommit> = shown
         .iter()
         .zip(descriptions)
@@ -2098,13 +2097,11 @@ pub async fn detail(
             description,
             conflicted: commit.conflicted,
             signed: commit.signed,
-            verified_signer: commit.verified_signer.clone(),
-            server_signature: commit.server_signed.then(|| {
-                signatures
-                    .get(&commit.commit_id.hex())
-                    .cloned()
-                    .unwrap_or_default()
-            }),
+            verified_signer: commit.signature.signer().map(str::to_owned),
+            server_signature: commit
+                .signature
+                .by_server()
+                .map(|signed| signed.names.clone()),
         })
         .collect();
 

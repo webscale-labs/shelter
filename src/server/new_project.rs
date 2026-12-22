@@ -213,7 +213,7 @@ async fn first_commit(
 
     let signed = server_signing::Signed {
         commit_id: commit_id.hex(),
-        original_signers: Vec::new(),
+        originals: Vec::new(),
     };
     server_signing::record(&state.db, &project_id(&project), &author.id, &[signed]).await?;
     let level = project.limits().compression_level;
@@ -382,6 +382,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(signers, [Some("Shelter for alice".to_owned())]);
+        // It is alice's work, so it counts as long as she does.
+        state.auth.ban(&alice.id).await.unwrap();
+        let banned = crate::server::compare::signers(&state, &snapshot, &[&commit]).await;
+        assert_eq!(banned.unwrap(), [None]);
+        state.auth.unban(&alice.id).await.unwrap();
+        let unbanned = crate::server::compare::signers(&state, &snapshot, &[&commit]).await;
+        assert_eq!(unbanned.unwrap(), signers);
         let readme = crate::server::reads::raw(&state, &path, "main", "README.md")
             .await
             .unwrap();

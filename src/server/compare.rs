@@ -29,7 +29,7 @@ use crate::server::reads::{CommitSummary, project_path};
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
-use crate::server::server_signing::{self, ServerSignature};
+use crate::server::server_signing;
 use crate::server::signing::{CommitSignature, KeyRing};
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{ProposalId, UserId};
@@ -225,6 +225,8 @@ pub async fn changes(
 /// Who made the verified signature of each of `commits`, in order, to follow "signed by": the
 /// username whose registered key it was, or [`ServerSignature::label`] for a commit this server
 /// signed. `None` for one that is unsigned or whose signature does not verify.
+///
+/// [`ServerSignature::label`]: server_signing::ServerSignature::label
 pub(crate) async fn signers(
     state: &AppState,
     snapshot: &Snapshot,
@@ -256,29 +258,21 @@ pub(crate) async fn signers(
         })
         .await?;
     let keys = KeyRing::load(&state.db).await?;
-    let verified: HashMap<CommitId, CommitSignature> = sigs
+    let mut verified: HashMap<CommitId, CommitSignature> = sigs
         .into_iter()
         .map(|(id, sig)| (id, keys.verify_secure_sig(sig.as_ref())))
         .collect();
-    let server_signed = verified
-        .iter()
-        .filter(|(_, signature)| **signature == CommitSignature::Server)
-        .map(|(id, _)| id.hex())
-        .collect();
-    let by_server =
-        server_signing::signatures(&state.db, &project_id(snapshot.project()), server_signed)
-            .await?;
+    let project_id = project_id(snapshot.project());
+    let made = verified.iter_mut().map(|(id, sig)| (id.hex(), sig));
+    server_signing::settle(&state.db, &keys, &project_id, made).await?;
     Ok(commits
         .iter()
-        .map(|info| match verified.get(&info.id)? {
-            CommitSignature::Server => {
-                let signature = by_server.get(&info.id.hex());
-                Some(signature.map_or_else(
-                    || ServerSignature::default().label(),
-                    ServerSignature::label,
-                ))
+        .map(|info| {
+            let signature = verified.get(&info.id)?;
+            match signature.by_server() {
+                Some(signed) => Some(signed.names.label()),
+                None => signature.signer().map(str::to_owned),
             }
-            signature => signature.signer().map(str::to_owned),
         })
         .collect())
 }

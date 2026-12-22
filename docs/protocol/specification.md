@@ -1552,10 +1552,13 @@ verified signature: an SSH signature (jj's `ssh` signing backend; the Git
 `git`) that is cryptographically valid and made by a public key registered to
 an active Shelter user or, when the project accepts it
 (`trunk_merge_server_signed`), by a signing key of the server that is not
-revoked. OpenPGP and X.509 signatures count as unverified.
+revoked. The server's signature counts only while the server has a record of
+the commit, and while everyone whose signed work it replaces is active and has
+the key they signed with registered. OpenPGP and X.509 signatures count as
+unverified.
 With `trunk_merge_no_conflicts`, no landing commit may be conflicted. A
 violation fails the whole push with `409 unsigned_commits` when a landing
-commit is unsigned, else with `409 trunk_rule`, message
+commit has no verified signature, else with `409 trunk_rule`, message
 `the default bookmark {name} only takes commits that follow its rules; not signed with a verified key: {hex}, …; conflicted: {hex}, …`
 (each part only when it applies). A delete lands nothing. Nothing is written
 on either error, so a client can fix the commits and push again.

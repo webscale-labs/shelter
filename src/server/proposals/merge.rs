@@ -735,7 +735,7 @@ async fn plan_loaded(
             ),
         ));
     }
-    let signed = signed_commits(state, &target.row.id, stack, &rewritten.signed).await?;
+    let signed = signed_commits(stack, &rewritten.signed);
 
     let merged_before = groups
         .iter()
@@ -850,38 +850,23 @@ async fn plan_loaded(
 }
 
 /// The records of the commits that the server signed: `signed` holds each with the commits of
-/// `stack` it replaces. A replaced commit that the server had signed passes on its original
-/// signers.
-async fn signed_commits(
-    state: &AppState,
-    project_id: &ProjectId,
+/// `stack` it replaces, whose originals it takes over.
+fn signed_commits(
     stack: &Stack,
     signed: &[(CommitId, Range<usize>)],
-) -> ApiResult<Vec<server_signing::Signed>> {
-    let originals = |range: &Range<usize>| &stack.commits()[range.clone()];
-    let server_signed = signed
+) -> Vec<server_signing::Signed> {
+    signed
         .iter()
-        .flat_map(|(_, range)| originals(range))
-        .filter(|commit| commit.server_signed)
-        .map(|commit| commit.commit_id.hex())
-        .collect();
-    let earlier = server_signing::signatures(&state.db, project_id, server_signed).await?;
-    Ok(signed
-        .iter()
-        .map(|(id, range)| {
-            let mut signers = BTreeSet::new();
-            for commit in originals(range) {
-                signers.extend(commit.verified_signer.clone());
-                if let Some(earlier) = earlier.get(&commit.commit_id.hex()) {
-                    signers.extend(earlier.original_signers.iter().cloned());
-                }
-            }
-            server_signing::Signed {
-                commit_id: id.hex(),
-                original_signers: signers.into_iter().collect(),
-            }
+        .map(|(id, range)| server_signing::Signed {
+            commit_id: id.hex(),
+            originals: server_signing::distinct(
+                stack.commits()[range.clone()]
+                    .iter()
+                    .flat_map(|commit| commit.signature.originals())
+                    .collect(),
+            ),
         })
-        .collect())
+        .collect()
 }
 
 /// Fails unless a final merge may delete the source bookmark `bookmark` of proposal
@@ -944,7 +929,7 @@ fn blockers(gates: &MergeGates) -> Vec<Cow<'static, str>> {
         reasons.push("has conflicted changes".into());
     }
     if !gates.signatures.satisfied {
-        reasons.push("has changes without a verified signature".into());
+        reasons.push("has changes without an accepted signature".into());
     }
     if !gates.dependencies.satisfied {
         let unmerged: Vec<String> = gates

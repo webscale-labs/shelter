@@ -24,9 +24,11 @@ admin, owner, or accepted `admin`/`maintainer` collaborator). Direct pushes
 that create, move or delete the default bookmark follow the project's Trunk
 rules page: they need "moved by admin push" and a project admin (server admin,
 owner, or accepted `admin` collaborator), else `403 forbidden`; when they move
-it, the landing commits must also be signed with a registered key (when
-"changes signed" is on) and free of conflicts (when "no conflicts" is on),
-else `409 trunk_rule` (specification §5.11.6b). Merges through proposals
+it, the landing commits must also be signed (when "changes signed" is on) and
+free of conflicts (when "no conflicts" is on), else `409 unsigned_commits` or
+`409 trunk_rule` (specification §5.11.6b). Signed means with a registered key
+of an active user or, unless the project accepts user keys only, [by Shelter
+itself](#commit-signing-key). Merges through proposals
 follow the proposal merge gates. Only a project admin can change which
 bookmark is the default (trunk bookmark) or the Trunk rules, from the web
 settings or a protocol `PATCH`; maintainers see them read-only.
@@ -86,7 +88,19 @@ Shelter signs the commits it writes for users (the first commit of a new
 project, and signed changes that a merge rebases or squashes) with the
 ed25519 key in `commit-signing.key` in the data directory, created on the
 first start. Back the file up with the database, and keep it secret: whoever
-has it can make commits that count as signed by Shelter.
+has it can sign commits that verify with Shelter's public key.
+
+Shelter's signature counts only as long as the people whose work the commit is
+do: those who signed the commits it replaced keep their key registered, and
+none of them is banned. For a commit that Shelter wrote itself, this is the
+user it was written for. So banning someone, or removing a leaked key, also
+reaches their commits that a merge has rewritten. Commits already on trunk
+stay there and block nothing.
+
+The database records whose work each commit is, per project. A commit that
+Shelter signed but has no record of counts as unverified. **Deleting a project
+deletes its records**: a commit that was rewritten there and proposed to
+another project has to be signed again by a user.
 
 To replace the key, stop the server, run one of these, and start it again:
 

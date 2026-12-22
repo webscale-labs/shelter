@@ -9,8 +9,11 @@
 //!
 //! The private key is `commit-signing.key` in the data directory, created on the first start.
 //! `server_signing_keys` keeps the public key of every key the server ever used, so replacing
-//! the key leaves old signatures valid unless it is revoked. `server_signatures` keeps for whom
-//! a commit was signed and who had signed the commits it replaced.
+//! the key leaves old signatures valid unless it is revoked.
+//!
+//! `server_signatures` keeps whose work each commit is ([`Original`]): who signed the commits it
+//! replaced, with which key, and for whom the server had written them. [`settle`] has the rule of
+//! when the server's signature counts, and every reader of signatures goes through it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,10 +22,13 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use chrono::Utc;
 use clap::{Args, Subcommand};
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait as _, ColumnTrait as _, ConnectionTrait, DatabaseConnection, DbErr,
-    EntityTrait as _, IntoActiveModel as _, QueryFilter as _, QueryOrder as _, Set,
+    EntityTrait as _, FromQueryResult, IntoActiveModel as _, QueryFilter as _, QueryOrder as _,
+    Set,
 };
+use serde::{Deserialize, Serialize};
 use ssh_key::private::Ed25519Keypair;
 use ssh_key::{HashAlg, LineEnding, PrivateKey};
 use treat::axum::http::header;
@@ -30,11 +36,12 @@ use treat::axum::response::{IntoResponse as _, Response};
 
 use crate::AppState;
 use crate::server::db;
-use crate::server::entities::{server_signature, server_signing_key, user};
+use crate::server::entities::{server_signature, server_signing_key};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::key_file;
+use crate::server::query::statement;
 use crate::server::rest;
-use crate::server::signing::GIT_NAMESPACE;
+use crate::server::signing::{CommitSignature, GIT_NAMESPACE, KeyRing};
 use crate::server::storage::Storage;
 use crate::server::typeid::{ProjectId, UserId};
 
@@ -111,16 +118,40 @@ impl ServerSigner {
     }
 }
 
+/// Someone whose work a commit is that the server signed. Rewriting the commit again carries
+/// them along, however often and by whomever it is merged.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Original {
+    pub user_id: UserId,
+    /// The fingerprint of the key that they signed the replaced commit with. `None` when the
+    /// server wrote that commit for them.
+    pub key: Option<String>,
+    /// Known only from the record of another project, which not everyone may read, so views don't
+    /// name them.
+    #[serde(default)]
+    pub elsewhere: bool,
+}
+
+/// `originals` sorted, each once.
+pub fn distinct(mut originals: Vec<Original>) -> Vec<Original> {
+    originals.sort_unstable();
+    // Those of this project sort before the same ones from elsewhere.
+    originals.dedup_by(|next, first| next.user_id == first.user_id && next.key == first.key);
+    originals
+}
+
 /// A commit this server signed, as [`record`] stores it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signed {
     /// Lower-case hex.
     pub commit_id: String,
-    pub original_signers: Vec<String>,
+    /// Empty for a commit that replaces none: it is the work of the user it is signed for.
+    pub originals: Vec<Original>,
 }
 
 /// Records that the server signed `commits` of the project `project_id` for `user`. Call before
-/// publishing them.
+/// publishing them. This is the only writer of records: a push can bring a commit that the server
+/// signed to another project, but not add or change what is recorded of it.
 pub async fn record<C: ConnectionTrait>(
     db: &C,
     project_id: &ProjectId,
@@ -135,7 +166,7 @@ pub async fn record<C: ConnectionTrait>(
         project_id: Set(project_id.clone()),
         commit_id: Set(signed.commit_id.clone()),
         user_id: Set(Some(user.clone())),
-        original_signers: Set(signed.original_signers.clone().into()),
+        original_signers: Set(serde_json::json!(signed.originals)),
         created_at: Set(now),
     });
     server_signature::Entity::insert_many(rows)
@@ -152,7 +183,8 @@ pub struct ServerSignature {
     /// The username of who the commit was signed for; `None` when that isn't known here, such as
     /// for a commit pushed from another project.
     pub user: Option<String>,
-    /// Usernames of who had signed the commits this one replaced, sorted.
+    /// Who had signed the commits this one replaced, to follow "signed by": usernames, and
+    /// `Shelter for {username}` for those that this server had written. Sorted.
     pub original_signers: Vec<String>,
 }
 
@@ -166,32 +198,163 @@ impl ServerSignature {
     }
 }
 
-/// What is known of the server's signatures on `commit_ids` (hex) of the project `project_id`; a
-/// commit without a record is left out.
-pub async fn signatures<C: ConnectionTrait>(
+/// The records of a commit whose signature by this server counts ([`settle`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerSigned {
+    /// Whose work the commit is, from every record of it.
+    pub originals: Vec<Original>,
+    /// What the views of the project say, from its own record alone.
+    pub names: ServerSignature,
+}
+
+#[derive(FromQueryResult)]
+struct Person {
+    id: UserId,
+    username: String,
+    banned: bool,
+}
+
+/// Decides which of `signatures`, each with the ID (hex) of its commit, count among those the
+/// server made ([`CommitSignature::ServerKey`]). It is the one place with this rule, for the
+/// gates, merges, pushes, and views of the project `project_id`:
+///
+/// - The commit has a record, in any project, since a commit can be pushed to others. Without
+///   one, nobody knows whose work it is. Records go away with their project.
+/// - Everyone whose work it is still counts, in every record of it: those who signed a commit it
+///   replaced have that key registered and are not banned (as `keys` has it), and those the
+///   server wrote it for exist and are not banned.
+///
+/// One that counts becomes [`CommitSignature::Server`], any other [`CommitSignature::Unverified`].
+/// The records of all `signatures` are read in one query, and the users they name in another.
+pub async fn settle<'a, C: ConnectionTrait>(
     db: &C,
+    keys: &KeyRing,
     project_id: &ProjectId,
-    commit_ids: Vec<String>,
-) -> Result<HashMap<String, ServerSignature>, DbErr> {
-    if commit_ids.is_empty() {
-        return Ok(HashMap::new());
+    signatures: impl IntoIterator<Item = (String, &'a mut CommitSignature)>,
+) -> Result<(), DbErr> {
+    let pending: Vec<(String, &mut CommitSignature)> = signatures
+        .into_iter()
+        .filter(|(_, signature)| matches!(signature, CommitSignature::ServerKey))
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
     }
+    let commit_ids: Vec<&str> = pending.iter().map(|(id, _)| id.as_str()).collect();
+    // One JSON parameter: a push can land more commits than SQLite takes parameters.
     let rows = server_signature::Entity::find()
-        .filter(server_signature::Column::ProjectId.eq(project_id.clone()))
-        .filter(server_signature::Column::CommitId.is_in(commit_ids))
-        .find_also_related(user::Entity)
+        .filter(Expr::cust_with_values(
+            "commit_id IN (SELECT value FROM json_each(?))",
+            [serde_json::json!(commit_ids).to_string()],
+        ))
         .all(db)
         .await?;
-    Ok(rows
+    let mut records: HashMap<String, Vec<(server_signature::Model, Option<Vec<Original>>)>> =
+        HashMap::new();
+    let mut user_ids: Vec<UserId> = Vec::new();
+    for row in rows {
+        let originals = originals_of(&row);
+        user_ids.extend(row.user_id.clone());
+        user_ids.extend(originals.iter().flatten().map(|by| by.user_id.clone()));
+        records
+            .entry(row.commit_id.clone())
+            .or_default()
+            .push((row, originals));
+    }
+    user_ids.sort_unstable();
+    user_ids.dedup();
+    let people: HashMap<UserId, Person> = if user_ids.is_empty() {
+        HashMap::new()
+    } else {
+        Person::find_by_statement(statement(
+            "SELECT u.id, u.username, EXISTS (
+                 SELECT 1 FROM treat_auth_accounts a WHERE a.user_id = u.id AND a.banned
+             ) AS banned
+             FROM users u WHERE u.id IN (SELECT value FROM json_each(?))",
+            [serde_json::json!(user_ids).to_string().into()],
+        ))
+        .all(db)
+        .await?
         .into_iter()
-        .map(|(row, user)| {
-            let signature = ServerSignature {
-                user: user.map(|user| user.username),
-                original_signers: serde_json::from_value(row.original_signers).unwrap_or_default(),
-            };
-            (row.commit_id, signature)
+        .map(|person| (person.id.clone(), person))
+        .collect()
+    };
+    let counts = |by: &Original| match &by.key {
+        Some(key) => keys.accepts(key, &by.user_id),
+        None => people.get(&by.user_id).is_some_and(|person| !person.banned),
+    };
+    let name = |id: &UserId| people.get(id).map(|person| person.username.clone());
+
+    for (commit_id, signature) in pending {
+        let mut all = Vec::new();
+        let mut names = ServerSignature::default();
+        let mut valid = false;
+        for (row, originals) in records.get(&commit_id).into_iter().flatten() {
+            valid = originals
+                .as_ref()
+                .is_some_and(|originals| originals.iter().all(counts));
+            if !valid {
+                break;
+            }
+            let here = row.project_id == *project_id;
+            if here {
+                names = names_of(row, originals.iter().flatten(), &name);
+            }
+            all.extend(originals.iter().flatten().cloned().map(|by| Original {
+                elsewhere: by.elsewhere || !here,
+                ..by
+            }));
+        }
+        *signature = if valid {
+            CommitSignature::Server(ServerSigned {
+                originals: distinct(all),
+                names,
+            })
+        } else {
+            CommitSignature::Unverified
+        };
+    }
+    Ok(())
+}
+
+/// Whose work the commit of `row` is. `None` when the row doesn't say: its user was deleted, or
+/// it is of the first version, which kept usernames.
+fn originals_of(row: &server_signature::Model) -> Option<Vec<Original>> {
+    let originals: Vec<Original> = serde_json::from_value(row.original_signers.clone()).ok()?;
+    if !originals.is_empty() {
+        return Some(originals);
+    }
+    Some(vec![Original {
+        user_id: row.user_id.clone()?,
+        key: None,
+        elsewhere: false,
+    }])
+}
+
+/// What the views of the project of `row` say of its commit, the work of `originals`.
+fn names_of<'a>(
+    row: &server_signature::Model,
+    originals: impl Iterator<Item = &'a Original>,
+    name: &impl Fn(&UserId) -> Option<String>,
+) -> ServerSignature {
+    let mut original_signers: Vec<String> = originals
+        // "Signed by Shelter for carol" says it already.
+        .filter(|by| {
+            !by.elsewhere && (by.key.is_some() || Some(&by.user_id) != row.user_id.as_ref())
         })
-        .collect())
+        .filter_map(|by| {
+            let name = name(&by.user_id)?;
+            Some(match by.key {
+                Some(_) => name,
+                None => format!("Shelter for {name}"),
+            })
+        })
+        .collect();
+    original_signers.sort_unstable();
+    original_signers.dedup();
+    ServerSignature {
+        user: row.user_id.as_ref().and_then(name),
+        original_signers,
+    }
 }
 
 /// Whether the server signs, or once signed, with the key `fingerprint`.

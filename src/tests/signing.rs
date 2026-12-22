@@ -20,6 +20,7 @@ use crate::server::projects::MergeRules;
 use crate::server::proposals::stack::{self, DependencyGate, GroupStatus, Stack, StackCommit};
 use crate::server::signing::{CommitSignature, KeyRing};
 use crate::server::signing_keys;
+use crate::server::typeid::ProjectId;
 
 pub(super) fn key(seed: u8, comment: &str) -> PrivateKey {
     let keypair = Ed25519Keypair::from_seed(&[seed; 32]);
@@ -253,8 +254,7 @@ async fn signature_gate_needs_verified_signatures() {
             conflicted: false,
             signed: true,
             secure_sig: Some(SecureSig { data, sig }),
-            verified_signer: None,
-            server_signed: false,
+            signature: CommitSignature::Unverified,
         }
     };
     let mut stack = Stack::new(
@@ -262,9 +262,12 @@ async fn signature_gate_needs_verified_signatures() {
         CommitId::new(vec![2; 20]),
         vec![commit(1, &registered), commit(2, &key(9, ""))],
     );
-    stack.verify_signatures(&keys);
-    assert_eq!(stack.commits()[0].verified_signer.as_deref(), Some("alice"));
-    assert_eq!(stack.commits()[1].verified_signer, None);
+    stack
+        .verify_signatures(&state.db, &keys, &ProjectId::new())
+        .await
+        .unwrap();
+    assert_eq!(stack.commits()[0].signature.signer(), Some("alice"));
+    assert_eq!(stack.commits()[1].signature, CommitSignature::Unverified);
 
     let groups = stack.partition(&[ChangeId::new(vec![1; 16])]).groups;
     assert_eq!(groups.len(), 2);
