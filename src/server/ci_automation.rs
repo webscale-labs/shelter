@@ -393,6 +393,10 @@ pub(crate) fn spawn(state: &AppState) {
     };
     let state = state.clone();
     tokio::spawn(async move {
+        // Another image, lower limits or a deleted project may have left caches to remove.
+        if let Ok(_permit) = runner.slot.acquire().await {
+            ci::collect_caches(&state, &runner).await;
+        }
         loop {
             match run_next(&state, &runner).await {
                 Ok(true) => continue,
@@ -446,6 +450,7 @@ async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr>
             ],
         ))
         .await?;
+    ci::collect_caches(state, runner).await;
     Ok(true)
 }
 

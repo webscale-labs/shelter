@@ -285,7 +285,9 @@ requests do not grant egress.
 Jobs of the default bookmark save what they build in the build cache of their project, whether or
 not the checks pass, so the next job does not rebuild its dependencies. Proposal checks and Flake
 page evaluations only read it, and no project sees the cache of another. What fetch VMs download is
-kept for all projects, and each VM checks its signatures or content addresses again.
+kept for all projects, and each VM checks its signatures or content addresses again. Between jobs the
+server shrinks both to their size limits and deletes the build caches of deleted projects and of
+other guest images.
 
 Jobs have bounded fetch, build and log sizes. A check may write a `report.json` into its output path; the guest aggregates those into bounded structured results the Checks tab shows, and never lets a report change the exit-code status.
 

@@ -3,6 +3,7 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -59,6 +60,14 @@ impl Machine {
             nix,
             state_dir: state_dir.to_owned(),
         })
+    }
+
+    /// Shrinks the dependency caches to their limits and deletes the build caches of projects not
+    /// in `projects`. No job may be running.
+    pub(super) fn collect_caches(&self, projects: &HashSet<String>) -> anyhow::Result<()> {
+        Ok(self
+            .nix
+            .collect_caches(|project| projects.contains(project))?)
     }
 }
 

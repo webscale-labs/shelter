@@ -4,6 +4,7 @@ use super::ci_automation as automation;
 pub(crate) use super::ci_automation::{queue_proposal, queue_trunk};
 use super::ci_options::{CiOptions, cache_project};
 
+use std::collections::HashSet;
 use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -79,6 +80,7 @@ pub(crate) enum CacheAccess {
 /// opens, so no [`Runner`] exists and nothing here can be reached.
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub(super) mod guest {
+    use std::collections::HashSet;
     use std::path::Path;
 
     use super::{CacheAccess, CheckReport, CheckStatus, CiOptions, RunUpdates, Runner};
@@ -88,6 +90,10 @@ pub(super) mod guest {
     impl Machine {
         pub(crate) fn open(_: &Path, _: &Path, _: &Path, _: &CiOptions) -> anyhow::Result<Self> {
             anyhow::bail!("Sandbox CI requires x86_64 Linux")
+        }
+
+        pub(in crate::server) fn collect_caches(&self, _: &HashSet<String>) -> anyhow::Result<()> {
+            match *self {}
         }
     }
 
@@ -569,8 +575,34 @@ pub async fn run_proposal_check(
             updates,
         )
         .await;
+        collect_caches(&state, &runner).await;
     });
     Ok(())
+}
+
+/// Shrinks the dependency caches to their limits and deletes those of deleted projects. The
+/// caller holds the slot, so no job uses them.
+pub(super) async fn collect_caches(state: &AppState, runner: &Arc<Runner>) {
+    let result = async {
+        let projects = project_ids(&state.db).await?;
+        let runner = runner.clone();
+        tokio::task::spawn_blocking(move || runner.machine.collect_caches(&projects)).await?
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(
+            error = format_args!("{error:#}"),
+            "could not clean up the CI dependency caches"
+        );
+    }
+}
+
+async fn project_ids(db: &DatabaseConnection) -> Result<HashSet<String>, DbErr> {
+    db.query_all_raw(statement("SELECT id FROM projects", []))
+        .await?
+        .into_iter()
+        .map(|row| row.try_get_by_index(0))
+        .collect()
 }
 
 pub(super) fn live_updates(runner: &Runner, path: String, number: i64, commit: &str) -> RunUpdates {
