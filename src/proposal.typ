@@ -147,7 +147,11 @@ Issues serve as a CRUD entity and can be created by any user, read by anyone, up
 
 #image("project-wiki-page-mockup.png")
 
-Any project can set up a wiki, which is stored as a separate but associated repository. This structure allows documentation for old releases to be continually updated without losing out on version control functionality. Markdown files in the wiki repository are rendered for each bookmark, which are automatically created for each release of the mother repository, and a user can select which version they'd like to read about. There may be special layouts for things like API requests or Rust's built-in documentation. The goal is to provide a decent enough experience that most projects don't need a homepage with documentation other than this one.
+Any project can set up a wiki, which is stored as an embedded subproject: a repository of its own that belongs to the main project and shares its permissions. This structure allows documentation for old releases to be continually updated without losing out on version control functionality. Each release of the main project is pinned to a bookmark or a change of the wiki. By default, publishing a release creates a wiki bookmark for it, and maintainers can pin a different bookmark or change instead. The wiki's Markdown files are rendered for each of these versions, and a user can select which version they'd like to read about.
+
+Users can edit a wiki page in the browser or clone the wiki and push changes with the Shelter CLI. Either way, edits can be submitted as proposals, which appear alongside the main project's proposals with a wiki tag and can be filtered by it.
+
+There may be special layouts for things like API requests or Rust's built-in documentation. The goal is to provide a decent enough experience that most projects don't need a homepage with documentation other than this one. Other kinds of embedded subprojects may be added in the future.
 
 == The Files Page
 
