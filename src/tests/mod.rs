@@ -6,6 +6,7 @@
 
 mod api;
 mod auth;
+mod collaborators;
 mod conformance;
 mod crud;
 mod entities;

@@ -61,7 +61,7 @@ const SECRET: &str = "alice/secret";
 const MISSING: &str = "alice/absent";
 const ID: &str = "0101010101010101010101010101010101010101";
 
-async fn set_visibility(state: &AppState, path: &str, visibility: ProjectVisibility) {
+pub(super) async fn set_visibility(state: &AppState, path: &str, visibility: ProjectVisibility) {
     let mut row = project_row(state, path).await;
     row.visibility = Set(visibility);
     row.update(&state.db).await.unwrap();
@@ -259,7 +259,7 @@ async fn a_new_project_gets_its_owner_whatever_rows_there_are() {
 }
 
 /// leah signed in, without the server admin role that her first sign-in gave her.
-async fn signed_in_member(
+pub(super) async fn signed_in_member(
     store: &TestStore,
 ) -> (AppState, user::Model, std::sync::Arc<treat::RequestContext>) {
     let (state, leah, context) = signed_in_leah(store).await;
@@ -672,7 +672,7 @@ async fn the_protocol_list_skips_private_projects_without_naming_them() {
     }
 }
 
-async fn can_view(app: &Router, caller: &TestUser, path: &str) -> bool {
+pub(super) async fn can_view(app: &Router, caller: &TestUser, path: &str) -> bool {
     let uri = format!("{}/view", project_uri(path));
     let reply = send_as(app, "GET", &uri, Some(&caller.bearer()), Vec::new()).await;
     reply.status == StatusCode::OK

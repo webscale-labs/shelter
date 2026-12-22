@@ -1,6 +1,8 @@
 import type { ReactNode } from "react";
+import type { CollaboratorSettings } from "$/collaborators";
 import type { DangerSettings, GeneralSettings, IssueTypeSettings } from "$/settings";
 import type { WikiSettings } from "$/settings_wiki";
+import { CollaboratorsSection } from "@/components/project-collaborators";
 import { DangerSettingsSection, GeneralSettingsForm } from "@/components/project-settings-controls";
 import { SettingsNav, SettingsSection } from "@/components/settings-nav";
 import { WikiSettingsSection } from "@/components/settings-wiki";
@@ -13,6 +15,7 @@ import { projectHref } from "@/lib/project-route";
 const sections = [
   ["general", "General"],
   ["trunk-rules", "Trunk rules"],
+  ["collaborators", "Collaborators"],
   ["issue-types", "Issue types"],
   ["wiki", "Wiki"],
   ["danger-zone", "Danger zone"],
@@ -41,9 +44,11 @@ export function ProjectSettings({ path, editingIssueType = false, children }: {
   );
 }
 
-export function SettingsPanel({ path, general, issueTypes, wiki, danger }: {
+export function SettingsPanel({ path, general, collaborators, issueTypes, wiki, danger }: {
   path: string;
   general: GeneralSettings;
+  /** `null` for a subproject, which has the people of its project. */
+  collaborators: CollaboratorSettings | null;
   issueTypes: IssueTypeSettings;
   /** `null` without a wiki. */
   wiki: WikiSettings | null;
@@ -52,6 +57,7 @@ export function SettingsPanel({ path, general, issueTypes, wiki, danger }: {
   return (
     <Card className="min-w-0 gap-0 divide-y p-0">
       <GeneralSettingsForm key={general.id} path={path} settings={general} />
+      {collaborators && <CollaboratorsSection path={path} settings={collaborators} />}
       <IssueTypesSection path={path} settings={issueTypes} />
       <WikiSettingsSection path={path} settings={wiki} />
       <DangerSettingsSection key={danger.deleteAt ?? danger.projectId} path={path} settings={danger} />

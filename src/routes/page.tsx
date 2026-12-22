@@ -1,6 +1,8 @@
+import { projectInvites } from "$/collaborators";
 import { overview } from "$/overview";
 import { allProjects } from "$/projects";
 import { href } from "$routes";
+import { ProjectInvites } from "@/components/project-invites";
 import { ProjectList } from "@/components/project-list";
 import { SearchArea } from "@/components/shell/command-palette";
 import { siteLinks } from "@/components/shell/links";
@@ -11,7 +13,7 @@ import { ThemeSwitcher } from "@/components/ui/theme-switcher";
 import type { PageProps } from "./$types";
 
 export default async function Home({ request }: PageProps) {
-  const [{ version, store }, projects] = await Promise.all([overview(), allProjects()]);
+  const [{ version, store }, projects, invites] = await Promise.all([overview(), allProjects(), projectInvites()]);
   const query = (request.searchParams.get("q") ?? "").trim();
   const needle = query.toLowerCase();
   const shown = needle
@@ -24,6 +26,7 @@ export default async function Home({ request }: PageProps) {
 
       <div className="flex flex-col items-start gap-4 lg:flex-row">
         <section className="flex w-full min-w-0 flex-1 flex-col gap-3">
+          <ProjectInvites invites={invites} />
           <ProjectList projects={shown} query={query} />
         </section>
 
