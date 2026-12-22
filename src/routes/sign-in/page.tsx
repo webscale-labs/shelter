@@ -1,5 +1,6 @@
 import { githubAuthEnabled, visitorUser } from "$/auth";
 import { GitHubSignInForm } from "@/components/github-sign-in-form";
+import { KeptDraftNote } from "@/components/wiki/drafts";
 import { siteLinks } from "@/components/shell/links";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
@@ -37,6 +38,7 @@ export default async function SignInPage({ request, response }: PageProps) {
               </p>
             )}
 
+            <KeptDraftNote />
             <GitHubSignInForm next={next} disabled={!enabled} />
 
             <div className="flex flex-col gap-1.5 rounded-md border border-border bg-card-muted px-3 py-2.5">

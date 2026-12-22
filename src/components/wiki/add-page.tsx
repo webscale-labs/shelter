@@ -18,7 +18,7 @@ import {
 } from "@/components/ui/dialog";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { wikiEditHref } from "@/lib/project-route";
+import { hasUrl, wikiEditHref } from "@/lib/project-route";
 
 /**
  * Asks for the address of a new page, and opens its editor. `folder` is where the shown page is. The
@@ -47,7 +47,7 @@ export function AddPage({ path, version, folder }: { path: string; version: stri
           className="flex flex-col gap-4"
           onSubmit={(event) => {
             event.preventDefault();
-            if (address === "") return;
+            if (address === "" || !hasUrl(address)) return;
             setOpen(false);
             void navigate(wikiEditHref(path, version, address));
           }}
@@ -66,13 +66,16 @@ export function AddPage({ path, version, folder }: { path: string; version: stri
               onFocus={(event) => event.target.setSelectionRange(text.length, text.length)}
               placeholder="guides/getting-started"
               aria-describedby={`${id}-hint`}
+              aria-invalid={!hasUrl(address) || undefined}
               autoComplete="off"
               autoCapitalize="none"
               spellCheck={false}
               className="font-mono"
             />
             <FieldDescription id={`${id}-hint`} className="wrap-anywhere">
-              {address === "" || address === folder ? (
+              {!hasUrl(address) ? (
+                "A page or folder can’t have the name . or .., because no link could lead to it."
+              ) : address === "" || address === folder ? (
                 "A / puts the page into a folder."
               ) : (
                 <>
@@ -83,7 +86,7 @@ export function AddPage({ path, version, folder }: { path: string; version: stri
           </Field>
           <DialogFooter>
             <DialogClose render={<Button variant="secondary" />}>Cancel</DialogClose>
-            <Button type="submit" disabled={address === ""}>
+            <Button type="submit" disabled={address === "" || !hasUrl(address)}>
               Write the page
             </Button>
           </DialogFooter>

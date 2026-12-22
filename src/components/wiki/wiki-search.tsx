@@ -17,7 +17,7 @@ import { wikiHref } from "@/lib/project-route";
 
 import { MAX_WIKI_QUERY, useWikiSearch } from "./use-wiki-search";
 import { versionLabel } from "./version-label";
-import { focusPage } from "./wiki-frame";
+import { focusPage, pageHeading } from "./wiki-frame";
 
 /** Most pages that the results list. */
 const RESULTS = 30;
@@ -35,6 +35,8 @@ type Search = {
   awaited: React.RefObject<boolean>;
   /** Shows the page that is at `page` now, if the results were open for another one. */
   arrive: (page: string) => void;
+  /** Closes the results. */
+  close: () => void;
   field: React.RefObject<HTMLInputElement | null>;
   results: React.RefObject<HTMLUListElement | null>;
   /** Where the page `page` was scrolled to when the results took its place. */
@@ -50,9 +52,16 @@ function useSearch(): Search {
 }
 
 /**
+ * What the results leave in the state of the history entry where they opened. The runtime keeps it
+ * there, and gives each navigation an entry without it, also one to the same page. A refresh stays
+ * in the entry.
+ */
+const MARK = "shelter.wiki-search";
+
+/**
  * The search of a wiki, which stays from page to page. The results belong to the page that they
- * hide, so another page shows as soon as it is there, and the text stays in the field to go back to
- * its results.
+ * hide and to the visit of it: every navigation closes them, and the text stays in the field to go
+ * back to them.
  */
 export function WikiSearchFrame({ children }: { children: React.ReactNode }) {
   const [text, setText] = React.useState("");
@@ -62,12 +71,46 @@ export function WikiSearchFrame({ children }: { children: React.ReactNode }) {
   const results = React.useRef<HTMLUListElement>(null);
   const scroll = React.useRef<{ page: string; top: number } | null>(null);
   const awaited = React.useRef(false);
+  const mark = React.useRef({ count: 0, pathname: "" });
+  // A link has closed the results, and its navigation has yet to commit.
+  const following = React.useRef(false);
 
   // The page is still there to tell how far it is scrolled.
   const open = (page: string) => {
-    if (openOn !== page) scroll.current = { page, top: window.scrollY };
+    if (openOn !== page) {
+      scroll.current = { page, top: window.scrollY };
+      mark.current = { count: mark.current.count + 1, pathname: location.pathname };
+      history.replaceState({ ...history.state, [MARK]: mark.current.count }, "");
+    }
+    following.current = false;
     setOpenOn(page);
   };
+
+  /** Shows the page behind the results, if a navigation led to it since they opened. */
+  const settle = () => {
+    if (location.pathname !== mark.current.pathname || history.state?.[MARK] === mark.current.count) return;
+    if (following.current) {
+      // The runtime has moved the focus to the body.
+      following.current = false;
+      focusPage();
+    }
+    if (openOn === null) return;
+    scroll.current = null;
+    flushSync(() => setOpenOn(null));
+    // The runtime scrolled while the page was hidden.
+    pageHeading()?.scrollIntoView();
+    focusPage();
+  };
+  const latest = React.useRef(settle);
+  React.useLayoutEffect(() => {
+    latest.current = settle;
+  });
+  React.useEffect(() => {
+    // Back and Forward between two places of one page render nothing.
+    const onPopState = () => latest.current();
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   const search: Search = {
     text,
@@ -88,7 +131,10 @@ export function WikiSearchFrame({ children }: { children: React.ReactNode }) {
     awaited,
     arrive: (page) => {
       if (openOn !== null && openOn !== page) setOpenOn(null);
+      // After the commit, when the entry of the page is there.
+      else setTimeout(() => latest.current(), 0);
     },
+    close: () => setOpenOn(null),
     field,
     results,
     scroll,
@@ -102,6 +148,7 @@ export function WikiSearchFrame({ children }: { children: React.ReactNode }) {
     if (link === null || link.origin !== location.origin || link.pathname !== location.pathname) return;
     scroll.current = null;
     link.blur();
+    following.current = true;
     flushSync(() => setOpenOn(null));
     focusPage();
   };
@@ -111,6 +158,12 @@ export function WikiSearchFrame({ children }: { children: React.ReactNode }) {
       <div className="contents" onClickCapture={onClick}>{children}</div>
     </SearchContext>
   );
+}
+
+/** Closes the results as the component mounts, which shows something else in their place. */
+export function useCloseSearch() {
+  const { close } = useSearch();
+  React.useEffect(close, []);
 }
 
 /** The search field of the sidebar, beside the page `page`. */
@@ -192,7 +245,8 @@ export function WikiSearchPane({
   const open = isOpen(page);
   const top = React.useRef<HTMLDivElement>(null);
 
-  React.useEffect(() => arrive(page), [page]);
+  // A navigation to the same page renders it again, as a refresh does.
+  React.useEffect(() => arrive(page), [page, children]);
   React.useLayoutEffect(() => {
     if (open) {
       // The results start at the top, also when the reader was far down the page.

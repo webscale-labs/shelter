@@ -1454,6 +1454,31 @@ const WIDE_QUERY = "(min-width: 1024px)"
 /* How long Side by side waits after a keystroke before it renders the preview again, in milliseconds. */
 const PREVIEW_DELAY = 250
 
+const PREVIEW_FAILED = <p className="text-muted-foreground">Couldn't render the preview.</p>
+
+/* Shows that a preview failed to render, in place of the page with the text. The next preview tries again. */
+class PreviewBoundary extends React.Component<
+  { children: React.ReactNode },
+  { children: React.ReactNode; failed: boolean }
+> {
+  state = { children: this.props.children, failed: false }
+
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+
+  static getDerivedStateFromProps(
+    props: { children: React.ReactNode },
+    state: { children: React.ReactNode; failed: boolean }
+  ) {
+    return props.children === state.children ? null : { children: props.children, failed: false }
+  }
+
+  render() {
+    return this.state.failed ? PREVIEW_FAILED : this.props.children
+  }
+}
+
 type MarkdownEditorProps = {
   value?: string
   defaultValue?: string
@@ -1888,7 +1913,7 @@ function MarkdownEditor({
         if (request !== previewRequest.current) return
         setPreview({
           markdown: "",
-          content: <p className="text-muted-foreground">Couldn't render the preview.</p>,
+          content: PREVIEW_FAILED,
         })
         setPreviewLoading(false)
       }
@@ -2147,7 +2172,9 @@ function MarkdownEditor({
                     ) : undefined
                   }
                 >
-                  {preview?.content ?? <p className="text-muted-foreground">Nothing to preview</p>}
+                  <PreviewBoundary>
+                    {preview?.content ?? <p className="text-muted-foreground">Nothing to preview</p>}
+                  </PreviewBoundary>
                 </Skeleton>
               </div>
             </TabsContent>

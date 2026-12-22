@@ -35,9 +35,16 @@
 //! commit can't be published is deleted again. So after a failure there is nothing, or all of it.
 //!
 //! The caller can't always tell which, so an edit has a key ([`FileEdit::key`]). The change ID of
-//! its commit follows from the key, the user, the base, and the place to save to. When the place
-//! has a commit with that change ID and the same text, a request is a retry, and gives the same
-//! answer without writing anything.
+//! its commit follows from the key, the user, the file, the base, and the place to save to. When the
+//! place has or had a commit with that change ID and the same text, a request is a retry, and gives
+//! the same answer without writing anything:
+//!
+//! - **A bookmark** has it in its history.
+//! - **A proposal** has it as the head of one of its revisions, as each edit makes one. So it is
+//!   also found after the proposal merged, in whatever way, or was closed.
+//!
+//! With another text, it is no retry, and no second commit gets the change ID: the edit is refused
+//! (`409 stale_state`) until its author has seen the first one.
 //!
 //! [`MergeRules::web_commits`]: crate::server::projects::MergeRules::web_commits
 
@@ -62,7 +69,6 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::auth;
 use crate::server::entities::user;
-use crate::server::enums::ProposalSourceKind;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project::SERVER_CLIENT;
 use crate::server::projects;
@@ -75,6 +81,9 @@ use crate::server::typeid::UserId;
 
 /// How often an edit starts again because someone pushed while it was written.
 const ATTEMPTS: usize = 3;
+
+/// Among how many of their newest proposals a retry finds the one that it opened.
+const MAX_OPENED: u64 = 100;
 
 /// An edit of one file.
 #[derive(Clone, Debug)]
@@ -97,8 +106,11 @@ pub enum SaveTo {
     Bookmark(String),
     /// A new proposal to a bookmark.
     NewProposal(String),
-    /// The open proposal with a number.
-    Proposal(i32),
+    /// The open proposal `number`, which has to be one to the bookmark `to`.
+    Proposal {
+        number: i32,
+        to: String,
+    },
 }
 
 /// An edit that is published.
@@ -159,7 +171,7 @@ pub async fn save(
         let saved = match &to {
             SaveTo::Bookmark(name) => save.onto_bookmark(name).await,
             SaveTo::NewProposal(bookmark) => save.propose(bookmark).await,
-            SaveTo::Proposal(number) => save.onto_proposal(*number).await,
+            SaveTo::Proposal { number, to } => save.onto_proposal(*number, to).await,
         }?;
         tracing::info!(
             project = %path,
@@ -195,6 +207,11 @@ struct Ref<'a> {
 }
 
 impl Ref<'_> {
+    /// The place that it is for [`Save::change_id`].
+    fn place(&self) -> String {
+        format!("{} {}", self.kind.noun(), self.name)
+    }
+
     /// What a message calls it.
     fn noun(&self) -> String {
         match self.proposal {
@@ -222,6 +239,7 @@ impl Save<'_> {
         for part in [
             self.edit.key.as_bytes(),
             self.caller.id.as_str().as_bytes(),
+            self.file().as_bytes(),
             self.edit.base.as_bytes(),
             to.as_bytes(),
         ] {
@@ -291,16 +309,69 @@ impl Save<'_> {
         self.push(&onto).await
     }
 
-    async fn onto_proposal(&self, number: i32) -> ApiResult<Saved> {
+    async fn onto_proposal(&self, number: i32, to: &str) -> ApiResult<Saved> {
         let row = service::find(self.state, self.target, number).await?;
         service::authorize(self.state, self.target, &row, self.caller).await?;
-        service::ensure_mutable(&row, true)?;
+        let proposal = &row.proposal;
+        if proposal.to_bookmark != to {
+            return Err(ApiError::conflict(
+                "other_bookmark",
+                format!(
+                    "proposal #{number} goes to {}, and the edit is for {to}",
+                    proposal.to_bookmark
+                ),
+            ));
+        }
         let onto = Ref {
-            kind: rows::source_kind(&row.proposal),
-            name: &row.proposal.source_ref,
+            kind: rows::source_kind(proposal),
+            name: &proposal.source_ref,
             proposal: Some(number),
         };
+        let snapshot = self
+            .state
+            .registry
+            .snapshot(&self.target.project.key)
+            .await?;
+        let change = self.change_id(&snapshot, &onto.place());
+        let heads = rows::revisions(&self.state.db, &proposal.id).await?;
+        let heads = heads.iter().map(|revision| &*revision.head_commit_id);
+        if let Some(saved) = self.saved_in(&snapshot, &row, heads, &change).await? {
+            return Ok(saved);
+        }
+        service::ensure_mutable(&row, true)?;
         self.push(&onto).await
+    }
+
+    /// What an earlier try of the edit saved to the proposal `row`, whose revisions have the
+    /// `heads`, oldest first, as the commit with the change ID `change`.
+    async fn saved_in(
+        &self,
+        snapshot: &Snapshot,
+        row: &rows::Row,
+        heads: impl Iterator<Item = &str>,
+        change: &ChangeId,
+    ) -> ApiResult<Option<Saved>> {
+        let heads = heads.map(rows::commit_id).collect::<ApiResult<Vec<_>>>()?;
+        let FileEdit { file, contents, .. } = self.edit;
+        let Some((commit_id, same)) = snapshot.find_edit(heads, change, file, contents).await?
+        else {
+            return Ok(None);
+        };
+        let number = row.number;
+        if same {
+            return Ok(Some(Saved {
+                commit_id,
+                proposal: Some(number),
+            }));
+        }
+        let add = if row.is_active() {
+            "; add this one to it"
+        } else {
+            ""
+        };
+        Err(stale(format!(
+            "an earlier version of this edit is in proposal #{number} already{add}"
+        )))
     }
 
     /// Puts the edit on top of `onto`, as a push by the caller.
@@ -340,13 +411,18 @@ impl Save<'_> {
                 })?,
         };
         let head = commit_id(head);
-        let change = self.change_id(&snapshot, &format!("{} {}", onto.kind.noun(), onto.name));
+        let change = self.change_id(&snapshot, &onto.place());
         for commit in self.commits_of(&snapshot, &change).await? {
-            if snapshot.is_ancestor(&commit, &head).await?
-                && self.since(&snapshot, &commit).await? == Since::Edited
-            {
+            if !snapshot.is_ancestor(&commit, &head).await? {
+                continue;
+            }
+            if self.since(&snapshot, &commit).await? == Since::Edited {
                 return Ok(Some(commit));
             }
+            return Err(stale(format!(
+                "an earlier version of this edit is on {} already",
+                onto.noun()
+            )));
         }
         match self.since(&snapshot, &head).await? {
             Since::Same => {}
@@ -412,7 +488,7 @@ impl Save<'_> {
         let (snapshot, view) = service::snapshot_view(self.state, &self.target.project).await?;
         let tip = commit_id(service::bookmark_head(&view, bookmark)?);
         let change = self.change_id(&snapshot, &format!("proposal to {bookmark}"));
-        if let Some(saved) = self.proposed(&snapshot, &view, bookmark, &change).await? {
+        if let Some(saved) = self.proposed(&snapshot, bookmark, &change).await? {
             return Ok(saved);
         }
         let base = &self.edit.base;
@@ -449,45 +525,19 @@ impl Save<'_> {
         })
     }
 
-    /// The proposal that an earlier try of this edit opened.
+    /// The proposal that an earlier try of this edit opened, in whatever state it is now.
     async fn proposed(
         &self,
         snapshot: &Snapshot,
-        view: &pb::View,
         bookmark: &str,
         change: &ChangeId,
     ) -> ApiResult<Option<Saved>> {
-        let commits = self.commits_of(snapshot, change).await?;
-        if commits.is_empty() {
-            return Ok(None);
-        }
-        for row in rows::active(&self.state.db, &self.target.row.id).await? {
-            let proposal = &row.proposal;
-            if proposal.author_id != self.caller.id
-                || proposal.to_bookmark != bookmark
-                || proposal.source_kind != ProposalSourceKind::Anonymous
-            {
-                continue;
-            }
-            let head = rows::view_target(view, pb::RefKind::Proposal, &proposal.source_ref);
-            let Some(head) = head.and_then(pb::RefTarget::as_normal).map(commit_id) else {
-                continue;
-            };
-            for commit in &commits {
-                if !snapshot.is_ancestor(commit, &head).await? {
-                    continue;
-                }
-                let number = row.number;
-                if self.since(snapshot, commit).await? != Since::Edited {
-                    return Err(stale(format!(
-                        "an earlier version of this edit is in proposal #{number} already; add \
-                         this one to it"
-                    )));
-                }
-                return Ok(Some(Saved {
-                    commit_id: commit.clone(),
-                    proposal: Some(number),
-                }));
+        let (project, author) = (&self.target.row.id, &self.caller.id);
+        let opened = rows::opened(&self.state.db, project, author, bookmark, MAX_OPENED).await?;
+        for (row, head) in &opened {
+            let heads = std::iter::once(head.as_str());
+            if let Some(saved) = self.saved_in(snapshot, row, heads, change).await? {
+                return Ok(Some(saved));
             }
         }
         Ok(None)

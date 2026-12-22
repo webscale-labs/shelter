@@ -1,12 +1,14 @@
 //! Database reads and ref lookups shared by the proposal lifecycle ([`super::service`]), the
 //! operation-log indexer ([`super::indexer`]), and push access ([`super::access`]).
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use jj_lib::backend::{ChangeId, CommitId};
 use jj_lib::object_id::ObjectId as _;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait, ConnectionTrait,
-    DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
+    DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use shelter_proto::pb;
 
@@ -70,6 +72,42 @@ pub async fn active<C: ConnectionTrait>(db: &C, project_id: &ProjectId) -> Resul
         .all(db)
         .await?;
     Ok(rows(found))
+}
+
+/// The `limit` newest anonymous proposals of a project that `author` opened to the bookmark `to`, in
+/// any state, each with the commit that it was opened with. Newest first.
+pub async fn opened<C: ConnectionTrait>(
+    db: &C,
+    project_id: &ProjectId,
+    author: &UserId,
+    to: &str,
+    limit: u64,
+) -> Result<Vec<(Row, String)>, DbErr> {
+    let found = proposal::Entity::find()
+        .find_also_related(work_item::Entity)
+        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
+        .filter(proposal::Column::AuthorId.eq(author.clone()))
+        .filter(proposal::Column::ToBookmark.eq(to))
+        .filter(proposal::Column::SourceKind.eq(ProposalSourceKind::Anonymous))
+        .order_by_desc(work_item::Column::ScopedId)
+        .limit(limit)
+        .all(db)
+        .await?;
+    let rows = rows(found);
+    let ids = rows.iter().map(|row| row.proposal.id.clone());
+    let revisions = proposal_revision::Entity::find()
+        .filter(proposal_revision::Column::ProposalId.is_in(ids))
+        .filter(proposal_revision::Column::Version.eq(1))
+        .all(db)
+        .await?;
+    let mut heads: HashMap<_, _> = revisions
+        .into_iter()
+        .map(|revision| (revision.proposal_id, revision.head_commit_id))
+        .collect();
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| heads.remove(&row.proposal.id).map(|head| (row, head)))
+        .collect())
 }
 
 /// The proposals of a project that merged in an operation after `after`, oldest first.

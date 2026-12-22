@@ -474,7 +474,7 @@ function Folder({ path, wiki, page }: { path: string; wiki: ShownWiki; page: Wik
   );
   return (
     <>
-      <TypographyH1>{pageTitle(page.path)}</TypographyH1>
+      <TypographyH1 className="wrap-anywhere">{pageTitle(page.path)}</TypographyH1>
       {followsBookmark(wiki.version) && (
         <p className="text-label text-muted-foreground">
           This folder has no page of its own.{" "}
@@ -486,7 +486,7 @@ function Folder({ path, wiki, page }: { path: string; wiki: ShownWiki; page: Wik
       ) : (
         <ul className="flex flex-col gap-2 text-body">
           {nodes.map((node) => (
-            <li key={node.key}>
+            <li key={node.key} className="wrap-anywhere">
               <TypographyLink href={wikiHref(path, wiki.version.requested, node.page ?? node.key)}>{node.label}</TypographyLink>
             </li>
           ))}

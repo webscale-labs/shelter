@@ -76,7 +76,7 @@ export function SiteShell({
   );
 
   return (
-    <AccountProvider>
+    <AccountProvider viewer={viewer}>
       <CommandPaletteProvider groups={paletteGroups} placeholder="Go to a project or page…">
         <ShellFrame
           header={

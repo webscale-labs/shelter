@@ -59,7 +59,7 @@ export function WikiDocument({
   };
   return (
     <div className="min-w-0">
-      {!hasTitle(document) && <TypographyH1 className="mb-4">{pageTitle(page)}</TypographyH1>}
+      {!hasTitle(document) && <TypographyH1 className="mb-4 wrap-anywhere">{pageTitle(page)}</TypographyH1>}
       {document.text.trim() === "" ? (
         <p className="text-label text-muted-foreground">This page is empty.</p>
       ) : (

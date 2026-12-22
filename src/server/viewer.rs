@@ -15,6 +15,8 @@ use crate::server::enums::{IssueState, ProposalState};
 
 #[treat::schema]
 pub struct ShellViewer {
+    /// Whose unsaved text the browser keeps (`src/lib/drafts.ts`).
+    pub id: String,
     pub username: String,
     pub display_name: String,
     pub avatar_url: Option<String>,
@@ -71,6 +73,7 @@ pub async fn read_shell_viewer<C: ConnectionTrait>(
     let (authored, reviewing, assigned_issues) = tokio::try_join!(authored, reviewing, assigned)?;
 
     Ok(ShellViewer {
+        id: viewer.id.as_str().to_owned(),
         username: viewer.username.clone(),
         display_name: viewer.display_name.clone(),
         avatar_url: viewer.avatar_url.clone(),

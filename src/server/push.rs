@@ -57,7 +57,9 @@
 //!    step 5 read them ([`Storage::publish_op_under`]), the push is
 //!    re-evaluated against the new state and retried. So a pin protects its
 //!    bookmark from the moment that it is stored. A change of the default
-//!    bookmark is an operation too, so a merge never misses it.
+//!    bookmark is an operation too, and step 5 reads the one in storage, not
+//!    that of the loaded project: so the bookmark that is trunk when the
+//!    operation is written has the rules of trunk.
 //!
 //! [`Storage::publish_op_under`]: crate::server::storage::Storage::publish_op_under
 
@@ -366,7 +368,19 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
 
         verify_closure(project, &overlay).await?;
         let pinned = pinned_bookmarks(project, &changes).await?;
-        check_protected(project, &overlay, &request, pinned.as_ref(), &changes).await?;
+        if changes_bookmark(&changes) {
+            // After the refresh: a later change makes the operation below lose its race.
+            let trunk = project.storage.default_bookmark(project.id).await?;
+            check_protected(
+                project,
+                &overlay,
+                &request,
+                &trunk,
+                pinned.as_ref(),
+                &changes,
+            )
+            .await?;
+        }
 
         let [bookmarks, tags, proposals] = refs;
         let seq = current.seq + 1;
@@ -424,17 +438,19 @@ pub async fn publish(project: &Project, request: Publish<'_>) -> ApiResult<pb::P
     ))
 }
 
+fn changes_bookmark(changes: &[pb::RefChange]) -> bool {
+    changes
+        .iter()
+        .any(|change| change.kind() == RefKind::Bookmark)
+}
+
 /// The pinned bookmarks of the project, for a push whose `changes` include a
 /// bookmark. `None` when no pin matters: releases pin only subprojects.
 async fn pinned_bookmarks(
     project: &Project,
     changes: &[pb::RefChange],
 ) -> ApiResult<Option<PinnedBookmarks>> {
-    let relevant = split_subproject_path(project.key.as_str()).is_some()
-        && changes
-            .iter()
-            .any(|change| change.kind() == RefKind::Bookmark);
-    if !relevant {
+    if split_subproject_path(project.key.as_str()).is_none() || !changes_bookmark(changes) {
         return Ok(None);
     }
     project.storage.pinned_bookmarks(project.id).await.map(Some)
@@ -471,13 +487,6 @@ pub fn default_bookmark_in_use(name: &str, why: &str) -> ApiError {
     )
 }
 
-/// Whether `name` is the default bookmark of `project` in storage. The loaded
-/// configuration can be older.
-async fn is_default_bookmark(project: &Project, name: &str) -> ApiResult<bool> {
-    let config = project.storage.project(&project.key).await?;
-    Ok(config.is_some_and(|config| config.default_bookmark == name))
-}
-
 /// The protected bookmark `name` for a message; `None` if it isn't one: neither
 /// the default bookmark `trunk` nor pinned by `releases`.
 fn protected(name: &str, trunk: &str, releases: Option<&Vec<String>>) -> Option<String> {
@@ -499,8 +508,8 @@ pub async fn move_refusal(
         return Ok(None);
     }
     let pinned = project.storage.pinned_bookmarks(project.id).await?;
-    let trunk = &project.config.default_bookmark;
-    Ok(protected(name, trunk, pinned.get(name)).map(|bookmark| push_forbidden(&bookmark)))
+    let trunk = project.storage.default_bookmark(project.id).await?;
+    Ok(protected(name, &trunk, pinned.get(name)).map(|bookmark| push_forbidden(&bookmark)))
 }
 
 /// The refusal to push the protected bookmark that `bookmark` describes.
@@ -516,15 +525,15 @@ fn push_forbidden(bookmark: &str) -> ApiError {
 }
 
 /// Checks the changes of protected bookmarks among `changes`, as step 5 of the
-/// module documentation says.
+/// module documentation says. `trunk` is the default bookmark.
 async fn check_protected(
     project: &Project,
     overlay: &Overlay,
     request: &Publish<'_>,
+    trunk: &str,
     pinned: Option<&PinnedBookmarks>,
     changes: &[pb::RefChange],
 ) -> ApiResult<()> {
-    let trunk = &project.config.default_bookmark;
     for change in changes
         .iter()
         .filter(|change| change.kind() == RefKind::Bookmark)
@@ -556,9 +565,7 @@ async fn check_protected(
                     return Err(bookmark_pinned(name, tags, why));
                 }
                 // Only a merge has a source.
-                if context.source_bookmarks.contains(name)
-                    && is_default_bookmark(project, name).await?
-                {
+                if context.source_bookmarks.contains(name) && name == trunk {
                     let why = "so a merge leaves it where it is; try again";
                     return Err(default_bookmark_in_use(name, why));
                 }

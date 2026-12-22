@@ -60,7 +60,8 @@ use crate::server::reads::{self, CommitSummary, FileView, Memoized};
 use crate::server::release_pins::{self, Shown, WikiVersionKind};
 use crate::server::releases::{MAX_RELEASES, published};
 use crate::server::repo::files::PathRead;
-use crate::server::repo::pages::{Found, Page, Pages};
+use crate::server::repo::names::is_url_segment;
+use crate::server::repo::pages::{Found, Page, Pages, file_address};
 use crate::server::repo::snapshot::{CommitInfo, ResolveError, Snapshot};
 use crate::server::storage::ProjectPath;
 use crate::server::subprojects;
@@ -205,6 +206,9 @@ impl Wiki {
     /// What the version `requested` shows (see the module documentation).
     pub async fn version(&self, state: &AppState, requested: &str) -> ApiResult<ShownVersion> {
         let requested = requested.trim();
+        if !requested.is_empty() {
+            check_segment(requested)?;
+        }
         let named = |tag: &str| {
             published(&self.project)
                 .filter(release::Column::Tag.eq(tag))
@@ -360,7 +364,7 @@ impl Wiki {
         releases: &[release::Model],
         address: &str,
     ) -> ApiResult<WikiPage> {
-        let address = self::address(address);
+        let address = self::address(address)?;
         let found = self.snapshot.find_pages(commit, vec![address.clone()]);
         let blank = WikiPage {
             state: PageState::Missing,
@@ -460,10 +464,24 @@ impl Wiki {
     }
 }
 
-/// The address `text` of a URL without empty names.
-pub(crate) fn address(text: &str) -> String {
+/// The address `text` of a URL without empty names. A browser never asks for one with `.` or `..`,
+/// and no link could lead back to it.
+pub(crate) fn address(text: &str) -> ApiResult<String> {
     let names: Vec<_> = text.split('/').filter(|name| !name.is_empty()).collect();
-    names.join("/")
+    for name in &names {
+        check_segment(name)?;
+    }
+    Ok(names.join("/"))
+}
+
+fn check_segment(name: &str) -> ApiResult<()> {
+    if is_url_segment(name) {
+        return Ok(());
+    }
+    Err(ApiError::bad_request(
+        "bad_page_address",
+        format!("no address in the wiki has the name {name:?}"),
+    ))
 }
 
 /// A version of the name `requested` without a commit.
@@ -714,7 +732,7 @@ impl Wiki {
                 (Some(Found::File), path) => (LinkKind::File, path),
                 (Some(Found::Missing) | None, path) => (
                     LinkKind::Missing,
-                    path.map(|path| path.strip_suffix(".md").unwrap_or(&path).to_owned()),
+                    path.map(|path| file_address(&path).to_owned()),
                 ),
                 (Some(Found::Folder), None) => (LinkKind::Missing, None),
             };

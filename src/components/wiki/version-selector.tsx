@@ -11,7 +11,7 @@ import { Time } from "@/components/time";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { LATEST_WIKI, projectHref, releaseWikiVersion, wikiHref } from "@/lib/project-route";
+import { LATEST_WIKI, hasUrl, projectHref, releaseWikiVersion, wikiHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 /**
@@ -96,7 +96,7 @@ export function VersionSelector({
           onSubmit={(event) => {
             event.preventDefault();
             const version = change.trim();
-            if (version === "") return;
+            if (version === "" || !hasUrl(version)) return;
             setOpen(false);
             setChange("");
             void navigate(wikiHref(path, version, page));

@@ -285,6 +285,19 @@ impl Contested {
             edit_project.encode_to_vec(),
         )
         .await;
+        if edit_project.status == StatusCode::OK {
+            // Whoever may edit it hears that it doesn't move, not that someone else may move it.
+            let request = pb::UpdateProjectRequest {
+                path: Some("nea/elsewhere+wiki".into()),
+                ..Default::default()
+            };
+            let body = request.encode_to_vec();
+            let uri = project_uri(WIKI);
+            let moved = send_as(&self.app, "PATCH", &uri, Some(&user.bearer()), body).await;
+            assert_eq!(moved.status, StatusCode::BAD_REQUEST);
+            let error = pb::Error::decode(moved.body).unwrap();
+            assert!(error.message.contains("can't be moved by itself"), "{}", error.message);
+        }
         Rights {
             push_trunk,
             push_foreign_proposal,

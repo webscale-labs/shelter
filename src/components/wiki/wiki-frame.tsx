@@ -73,13 +73,17 @@ export function focusPage() {
   // The runtime moves the focus right after this commit.
   setTimeout(() => {
     if (document.activeElement !== null && document.activeElement !== document.body) return;
-    const page = document.getElementById(WIKI_PAGE_ID);
-    const heading = location.hash === "" ? null : document.getElementById(decodeHash(location.hash));
-    const target = heading !== null && page?.contains(heading) ? heading : page;
+    const target = pageHeading() ?? document.getElementById(WIKI_PAGE_ID);
     if (target === null) return;
     target.tabIndex = -1;
     target.focus({ preventScroll: true });
   }, 0);
+}
+
+/** The heading of the shown page that the URL names, if it names one. */
+export function pageHeading(): HTMLElement | null {
+  const heading = location.hash === "" ? null : document.getElementById(decodeHash(location.hash));
+  return heading !== null && document.getElementById(WIKI_PAGE_ID)?.contains(heading) ? heading : null;
 }
 
 function decodeHash(hash: string): string {

@@ -27,7 +27,9 @@ use crate::server::entities::user;
 use crate::server::enums::{ProjectRole, ProjectVisibility};
 use crate::server::error::ApiError;
 use crate::server::projects::find_by_path;
+use crate::server::proposals::access::push_context;
 use crate::server::proposals::file_edit::hooks;
+use crate::server::proposals::indexer;
 use crate::server::proposals::rows::{self, Row};
 use crate::server::push::{self, PushContext};
 use crate::server::reads;
@@ -861,7 +863,6 @@ async fn the_editor_opens_the_file_that_an_address_would_have() {
         ("LICENSE", "no page"),
         ("LICENSE/x", "a file"),
         ("Guide/new", "\"guide\" exists"),
-        ("guide/../x", "no path"),
         ("a\\b", "slash"),
     ] {
         let editor = f.editor(&f.bob, "trunk", address).await;
@@ -960,4 +961,334 @@ async fn the_link_check_of_a_preview_is_bounded() {
     assert_eq!(links("README.md", more).await, Err("too_large"));
     assert_eq!(links("README.md", vec!["x".repeat(2_049)]).await, Err("too_large"));
     assert_eq!(links(&"x".repeat(2_049), Vec::new()).await, Err("too_large"));
+}
+
+#[tokio::test]
+async fn a_page_has_an_address_that_a_url_can_have() {
+    let files = [("...md", "two dots\n"), ("..md", "one dot\n"), ("guide/...md", "deep\n"), FILES[0]];
+    let (f, base) = Fixture::with_files(&files).await;
+    let f = Edits(f);
+    let shown = f.show("trunk", "").await;
+    let pages: Vec<_> = shown.pages.iter().map(|page| (page.file.as_str(), page.path.as_str())).collect();
+    let expected = [("...md", "...md"), ("..md", "..md"), ("README.md", ""), ("guide/...md", "guide/...md")];
+    assert_eq!(pages, expected);
+    for (file, path) in expected {
+        let page = f.show("trunk", path).await.page.unwrap();
+        assert_eq!((page.file.as_deref(), page.path.as_str()), (Some(file), path));
+        // They are there, so they stay editable.
+        assert_eq!(f.editor(&f.bob, "trunk", path).await.source.unwrap().file, file);
+    }
+    f.save(&f.alice, edit(&base, "...md", "edited\n"), SaveTo::Commit).await.unwrap();
+
+    // A link to one, and to one that isn't there.
+    let project = wiki::project_of(&f.state, &f.bob, PARENT).await.unwrap();
+    let opened = wiki::Wiki::require(&f.state, &project).await.unwrap();
+    let commit = opened.snapshot.resolve("main").await.unwrap();
+    for (target, path) in [
+        ("...md", "...md"),
+        ("guide/...md", "guide/...md"),
+        ("new/...md", "new/...md"),
+        ("new/%2E%2E.md", "new/...md"),
+        ("new/..md", "new/..md"),
+        ("new/.md", "new/.md"),
+        ("new/x.md", "new/x"),
+    ] {
+        let links = opened.links(&f.state, &commit, "README.md", &[target.to_owned()]).await;
+        assert_eq!(links.unwrap()[0].path.as_deref(), Some(path), "{target}");
+    }
+
+    // No URL leads to these, so there is no page to show or to write.
+    let trunk = f.trunk().await;
+    for page in ["..", ".", "guide/..", "guide/./x", "../../etc/passwd"] {
+        let state = &f.state;
+        let read = wiki::view(state, &f.bob, PARENT, "trunk", page).await.unwrap_err();
+        let editor = wiki_edit::editor(state, &f.bob, PARENT, "trunk", page).await.unwrap_err();
+        assert_eq!([read.code, editor.code], ["bad_page_address"; 2], "{page}");
+    }
+    for version in ["..", "."] {
+        let read = wiki::view(&f.state, &f.bob, PARENT, version, "").await.unwrap_err();
+        assert_eq!(read.code, "bad_page_address");
+    }
+    for file in ["new/...md", "new/..md"] {
+        let refused = f.save(&f.alice, edit(&trunk, file, "x\n"), SaveTo::Commit).await;
+        assert_eq!(refused, Err("bad_path"), "{file}");
+        assert!(f.editor(&f.bob, "trunk", file).await.refusal.is_some(), "{file}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_name_works_in_a_checkout_on_each_system() {
+    let (f, base) = Fixture::with_files(&[
+        ("README.md", "home\n"),
+        ("\u{e9}t\u{e9}.md", "composed\n"),
+        ("stra\u{df}e.md", "sharp s\n"),
+        // Pushed from Linux.
+        ("aux/a:b.md", "odd names\n"),
+    ])
+    .await;
+    let f = Edits(f);
+    let before = f.wiki_state().await;
+    for file in [
+        // `.git` and `.jj`, as git and jj see through their other spellings.
+        "git~1/x.md",
+        "GIT~1/x.md",
+        ".git./x.md",
+        ".git /x.md",
+        ".g\u{200c}it/x.md",
+        ".git\u{200c}/x.md",
+        ".git::$INDEX_ALLOCATION/x.md",
+        ".j\u{200d}j/x.md",
+        ".JJ./x.md",
+        // Devices of Windows.
+        "CON.md",
+        "con.txt.md",
+        "docs/nul.md",
+        "Com1.md",
+        "lpt9/x.md",
+        "conin$.md",
+        // Characters that Windows has no names with, and ends that it drops.
+        "a:b.md",
+        "what?.md",
+        "a*b.md",
+        "a<b>.md",
+        "a|b.md",
+        "say \"hi\".md",
+        "docs./x.md",
+        "docs /x.md",
+        "a\u{7f}.md",
+        // The same name to macOS, or to a file system without upper and lower case.
+        "e\u{301}te\u{301}.md",
+        "E\u{301}t\u{c9}.md",
+        "STRASSE.md",
+    ] {
+        let refused = f.save(&f.alice, edit(&base, file, "x\n"), SaveTo::Commit).await;
+        assert_eq!(refused, Err("bad_path"), "{file:?}");
+    }
+    assert_eq!(f.wiki_state().await, before);
+    for file in [
+        // What is there can be edited, and its folder takes other pages.
+        "aux/a:b.md",
+        "aux/fine.md",
+        "\u{e9}t\u{e9}.md",
+        // Names that only look like the refused ones.
+        "console.md",
+        "com.md",
+        "git~2.md",
+        ".github/x.md",
+        "a.b.md",
+        "\u{645}\u{6cc}\u{200c}\u{634}\u{648}\u{62f}.md",
+    ] {
+        let trunk = f.trunk().await;
+        let saved = f.save(&f.alice, edit(&trunk, file, "saved\n"), SaveTo::Commit).await;
+        assert!(saved.is_ok(), "{file:?}: {saved:?}");
+    }
+}
+
+#[tokio::test]
+async fn every_display_name_can_sign_an_edit_and_a_merge() {
+    let (f, base) = Edits::new().await;
+    f.configure(|row| row.trunk_merge_approvals_required = Set(0)).await;
+    for (index, (name, signed)) in [
+        ("Carol <3", "Carol 3"),
+        ("<Carol>", "Carol"),
+        ("a\nb\tc\0d", "abcd"),
+        ("<>", "alice"),
+        (" < > ", "alice"),
+        ("\u{7f}", "alice"),
+        ("Zo\u{eb}, Jr.", "Zo\u{eb}, Jr."),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut caller = f.alice.user.clone();
+        caller.display_name = name.into();
+        // The save reads the user again.
+        let quoted = name.replace('\0', "' || char(0) || '");
+        f.sql(&format!("UPDATE users SET display_name = '{quoted}' WHERE username = 'alice'")).await;
+        let file = format!("{index}.md");
+        let saved = f.save(&caller, edit(&base, &file, "x\n"), SaveTo::Commit).await;
+        let commit = f.commit(&hex_bytes(&saved.unwrap().commit_id)).await;
+        assert_eq!((commit.author.name.as_str(), commit.committer.name.as_str()), (signed, signed));
+
+        // A merge that rewrites the commit has the name too.
+        let number = f.propose(&f.bob, edit(&base, &format!("{index}-bob.md"), "x\n")).await;
+        f.move_on("main", 50 + index as u8, &f.trunk().await, &[("README.md", name)]).await;
+        f.merge(number).await;
+        let merged = f.commit(&f.trunk().await).await;
+        assert_eq!((merged.author.name.as_str(), merged.committer.name.as_str()), ("bob", signed));
+    }
+
+    let f = Fixture::new().await;
+    let mut owner = f.alice.user.clone();
+    owner.display_name = "Alice <3".into();
+    let path = ProjectPath::parse(PARENT).unwrap();
+    wiki::set_up(&f.state, &owner, &path).await.unwrap();
+    let change = f.show("", "").await.page.unwrap().last_change.unwrap();
+    assert_eq!(change.author.name, "Alice 3");
+}
+
+#[tokio::test]
+async fn an_edit_joins_only_a_proposal_to_its_bookmark() {
+    let (f, base) = Edits::new().await;
+    push_pack(&f.app, WIKI, Bytes::new(), vec![update("v2", None, Some(&base))]).await;
+    let other = PageEdit { bookmark: "v2".into(), ..edit(&base, "new.md", "new\n") };
+    let number = f.propose(&f.bob, other.clone()).await;
+    let head = f.head(number).await;
+    // The version moved to another bookmark while the editor was open.
+    let edited = edit(&base, "guide.md", "for main\n");
+    let refused = f.save(&f.bob, edited.clone(), SaveTo::Proposal(number)).await;
+    assert_eq!(refused, Err("other_bookmark"));
+    assert_eq!(f.head(number).await, head);
+    let edited = PageEdit { bookmark: "v2".into(), ..edited };
+    f.save(&f.bob, edited, SaveTo::Proposal(number)).await.unwrap();
+}
+
+/// Closes proposal `#number` as bob.
+async fn close(f: &Edits, number: i32) {
+    let close = Some(json!({ "state": "closed" }));
+    let (status, body) = f.wiki_rest(&f.bob, "PATCH", &format!("proposals/{number}"), close).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_retry_after_its_proposal_ended_saves_nothing_again() {
+    for end in ["rebase", "squash", "closed"] {
+        for joins in [false, true] {
+            let what = format!("{end}, joins: {joins}");
+            let (f, base) = Edits::new().await;
+            f.configure(|row| row.trunk_merge_approvals_required = Set(0)).await;
+            let to = if joins {
+                SaveTo::Proposal(f.propose(&f.bob, edit(&base, "first.md", "first\n")).await)
+            } else {
+                SaveTo::Propose
+            };
+            let edited = edit(&base, "guide.md", "mine\n");
+            let saved = f.save(&f.bob, edited.clone(), to.clone()).await.unwrap();
+            let number = saved.proposal.unwrap();
+            // Trunk moves on, so that a rebase makes other commits.
+            f.move_on("main", 30, &base, &[("README.md", "moved\n"), FILES[1]]).await;
+            if end == "closed" {
+                close(&f, number).await;
+            } else {
+                let head = hex::encode(f.head(number).await);
+                let body = json!({ "head_commit_id": head, "groups": 1, "strategy": end });
+                let resource = format!("proposals/{number}/merge");
+                let (status, body) = f.wiki_rest(&f.alice, "POST", &resource, Some(body)).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                // The page changes again, so the text of the edit isn't on trunk any more.
+                let trunk = f.trunk().await;
+                f.move_on("main", 31, &trunk, &[("README.md", "moved\n"), ("guide.md", "later\n")]).await;
+            }
+            let before = f.wiki_state().await;
+            assert_eq!(f.save(&f.bob, edited.clone(), to.clone()).await, Ok(saved), "{what}");
+            assert_eq!(f.wiki_state().await, before, "{what}");
+            assert_eq!(f.open().await.len(), 0, "{what}");
+            // Someone else's edit with the same key is another one.
+            if !joins {
+                assert_ne!(f.propose(&f.alice, edited.clone()).await, number, "{what}");
+            }
+            if end != "closed" {
+                let more = PageEdit { text: "mine, and more\n".into(), ..edited };
+                let refused = f.save(&f.bob, more, SaveTo::Propose).await;
+                assert_eq!(refused.is_err(), !joins, "{what}: {refused:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_key_of_an_edit_is_for_its_file_and_its_user() {
+    let (f, base) = Edits::new().await;
+    let first = edit(&base, "guide.md", "mine\n");
+    let saved = f.save(&f.alice, first.clone(), SaveTo::Commit).await.unwrap();
+    // Another user with the same edit didn't save it, and is told so.
+    assert_eq!(f.save(&f.dave, first.clone(), SaveTo::Commit).await, Err("no_changes"));
+    assert_eq!(f.save(&f.alice, first.clone(), SaveTo::Commit).await, Ok(saved.clone()));
+
+    let second = PageEdit { file: "other.md".into(), ..first };
+    let other = f.save(&f.alice, second, SaveTo::Commit).await.unwrap();
+    let change = async |saved: &SavedPage| f.commit(&hex_bytes(&saved.commit_id)).await.change_id;
+    assert_ne!(change(&saved).await, change(&other).await);
+}
+
+#[tokio::test]
+async fn an_edit_with_a_replaced_signing_key_is_refused() {
+    let (f, base) = Edits::new().await;
+    let number = f.propose(&f.alice, edit(&base, "first.md", "first\n")).await;
+    server_signing::ServerSigner::from_seed([5; 32]).make_current(&f.state.db, false).await.unwrap();
+    let before = f.wiki_state().await;
+    for to in [SaveTo::Commit, SaveTo::Propose, SaveTo::Proposal(number)] {
+        let refused = f.save(&f.alice, edit(&base, "guide.md", "x\n"), to).await;
+        assert_eq!(refused, Err("internal"));
+    }
+    assert_eq!(f.wiki_state().await, before);
+    assert_eq!(f.open().await.len(), 1);
+}
+
+#[tokio::test]
+async fn who_loses_access_while_a_save_waits_saves_nothing() {
+    for to in WAYS {
+        let (f, base) = Edits::new().await;
+        f.propose(&f.bob, edit(&base, "first.md", "first\n")).await;
+        let before = f.wiki_state().await;
+        let wiki = find_by_path(&f.state.db, WIKI).await.unwrap().unwrap();
+        let guard = indexer::lock(&wiki.id).await;
+        let save = f.save(&f.bob, edit(&base, "guide.md", "late\n"), to);
+        tokio::pin!(save);
+        // Bob may still read the project here, so the save gets to the lock.
+        let waits = tokio::time::timeout(Duration::from_millis(300), &mut save).await;
+        assert!(waits.is_err(), "{waits:?}");
+        f.configure(|row| row.visibility = Set(ProjectVisibility::Private)).await;
+        drop(guard);
+        assert_eq!(save.await, Err("project_not_found"));
+        assert_eq!(f.wiki_state().await, before);
+        assert_eq!(f.open().await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_bookmark_that_became_trunk_during_a_push_takes_only_what_trunk_takes() {
+    let (f, base) = Edits::new().await;
+    let mut objects = Objects::new();
+    let docs = commit_nested(&mut objects, 39, &[&base], &[FILES[0], FILES[1], ("docs.md", "docs\n")]);
+    push_pack(&f.app, WIKI, objects.finish(), vec![update("docs", None, Some(&docs))]).await;
+    let wiki = find_by_path(&f.state.db, WIKI).await.unwrap().unwrap();
+    let path = ProjectPath::parse(WIKI).unwrap();
+    // Both have loaded the project before.
+    let loaded = f.state.registry.get(&path).await.unwrap();
+    let context = push_context(&f.state.db, &wiki.id, &f.bob).await.unwrap();
+    let state = f.state.clone();
+    let hook = move || {
+        let state = state.clone();
+        let moved: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
+            let path = ProjectPath::parse(WIKI).unwrap();
+            let request = pb::UpdateProjectRequest {
+                default_bookmark: Some("docs".into()),
+                ..Default::default()
+            };
+            crate::server::projects::update(&state, &path, Ok(None), request).await.unwrap();
+        });
+        moved
+    };
+    hooks::BEFORE_PUBLISH.lock().insert(wiki.id.as_str().to_owned(), Box::new(hook));
+    // Bob's proposal comes from `docs`, which he may push while it isn't trunk.
+    let body = json!({ "title": "Docs", "source": { "bookmark": "docs" } });
+    let (status, detail) = f.wiki_rest(&f.bob, "POST", "proposals", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{detail}");
+    let number = i32::try_from(detail["proposal"]["number"].as_i64().unwrap()).unwrap();
+    let head = f.head(number).await;
+    let refused = f.save(&f.bob, edit(&base, "guide.md", "x\n"), SaveTo::Proposal(number)).await;
+    hooks::BEFORE_PUBLISH.lock().remove(wiki.id.as_str());
+    assert_eq!(refused, Err("trunk_push_forbidden"));
+
+    let mut objects = Objects::new();
+    let commit = commit_nested(&mut objects, 40, &[&head], &[("README.md", "pushed\n")]);
+    let request = push_request(objects.finish(), vec![update("docs", Some(&head), Some(&commit))]);
+    let refused = push::push(&loaded, request, &context).await.unwrap_err();
+    assert_eq!(refused.code, "trunk_push_forbidden");
+    // The old trunk is a bookmark like any other now.
+    let mut objects = Objects::new();
+    let commit = commit_nested(&mut objects, 41, &[&base], &[("README.md", "pushed\n")]);
+    let request = push_request(objects.finish(), vec![update("main", Some(&base), Some(&commit))]);
+    assert!(push::push(&loaded, request, &context).await.unwrap().accepted);
 }

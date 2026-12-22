@@ -589,8 +589,10 @@ pub async fn project_patch(
             }
         }
     }
+    // Nobody can move a subproject by itself, which the update refuses.
     if let Some(path) = &request.path
         && path != key.as_str()
+        && key.parent().is_none()
     {
         let project_id = proposals::rows::project_id(&project);
         if !projects::can_move(&state.db, &project_id, caller).await? {

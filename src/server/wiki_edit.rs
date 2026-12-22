@@ -112,7 +112,7 @@ pub enum SaveTo {
     Commit,
     /// A new proposal to the bookmark.
     Propose,
-    /// The open proposal with this number.
+    /// The open proposal with this number. It has to be one to the bookmark that was edited.
     Proposal(i32),
 }
 
@@ -121,6 +121,9 @@ pub enum SaveTo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedPage {
     pub commit_id: String,
+    /// The text of the page as an editor has it, as in [`PageSource::text`]. The next edit starts
+    /// from it.
+    pub text: String,
     /// The proposal that has the edit; `None` if it was committed.
     pub proposal: Option<i32>,
 }
@@ -153,7 +156,7 @@ pub async fn editor(
     let rules = projects::merge_rules(&state.db, &project).await?;
     let mut editor = WikiEditor {
         path: wiki.row.path.clone(),
-        page: address(page),
+        page: address(page)?,
         source: None,
         refusal: None,
         web_commits: rules.web_commits(),
@@ -244,10 +247,7 @@ async fn source(snapshot: &Snapshot, commit: &CommitId, file: &str) -> ApiResult
     Ok(PageSource {
         commit_id: commit.hex(),
         file: file.to_owned(),
-        text: text.map(|text| match LineEndings::of(&text) {
-            LineEndings::Crlf => text.replace("\r\n", "\n"),
-            LineEndings::Lf | LineEndings::Mixed => text,
-        }),
+        text: text.map(for_editor),
         last_change: last_change.as_ref().map(CommitSummary::from),
     })
 }
@@ -352,8 +352,12 @@ pub async fn save(
     let to = match to {
         SaveTo::Commit => file_edit::SaveTo::Bookmark(edit.bookmark),
         SaveTo::Propose => file_edit::SaveTo::NewProposal(edit.bookmark),
-        SaveTo::Proposal(number) => file_edit::SaveTo::Proposal(number),
+        SaveTo::Proposal(number) => file_edit::SaveTo::Proposal {
+            number,
+            to: edit.bookmark,
+        },
     };
+    let text = for_editor(contents.clone());
     let edit = FileEdit {
         file,
         base,
@@ -365,6 +369,7 @@ pub async fn save(
     let saved = file_edit::save(state, &caller.id, &path, edit, to).await?;
     Ok(SavedPage {
         commit_id: saved.commit_id.hex(),
+        text,
         proposal: saved.proposal,
     })
 }
@@ -410,6 +415,14 @@ impl LineEndings {
             crlf if crlf == text.matches('\n').count() => Self::Crlf,
             _ => Self::Mixed,
         }
+    }
+}
+
+/// The contents `text` of a page for an editor: with `\n` as line endings, unless it mixes several.
+fn for_editor(text: String) -> String {
+    match LineEndings::of(&text) {
+        LineEndings::Crlf => text.replace("\r\n", "\n"),
+        LineEndings::Lf | LineEndings::Mixed => text,
     }
 }
 

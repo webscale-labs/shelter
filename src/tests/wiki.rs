@@ -609,10 +609,6 @@ async fn an_address_finds_one_page_and_each_page_has_one() {
         ("INSTALL", PageState::Missing),
         ("Guide", PageState::Missing),
         ("guide/first%20steps", PageState::Missing),
-        ("..", PageState::Missing),
-        ("guide/../install", PageState::Missing),
-        ("../../etc/passwd", PageState::Missing),
-        ("guide/.", PageState::Missing),
         ("both.md/inner", PageState::Missing),
     ] {
         assert_eq!(f.finds(address).await, Err(state), "{address:?}");

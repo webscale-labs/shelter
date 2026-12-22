@@ -80,6 +80,15 @@ export const LATEST_WIKI = "latest";
 export const WIKI_ANCHOR_PREFIX = "doc-";
 
 /**
+ * Whether a URL can lead to the wiki page or version `address`: browsers drop the names `.` and `..`
+ * from a path. `wikiHref` fails without it. The server only gives out addresses that have a URL, so
+ * ask for what a reader typed.
+ */
+export function hasUrl(address: string): boolean {
+  return address.split("/").every((name) => name !== "." && name !== "..");
+}
+
+/**
  * The URL of the page `page` (its address, `""` for the home page) of the wiki of the project at
  * `path`, in `version`: `latest`, `trunk`, a release (`releaseWikiVersion`), or a change ID. With
  * `anchor`, the ID of a heading without `WIKI_ANCHOR_PREFIX`, it leads to that heading.

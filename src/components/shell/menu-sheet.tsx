@@ -29,7 +29,7 @@ export function MenuSheet({ title, children }: { title: string; children: React.
 
   return (
     <Sheet open={open} onOpenChange={setOpen}>
-      <SheetTrigger render={<Button variant="secondary" size="icon-lg" aria-label="Menu" />}>
+      <SheetTrigger render={<Button variant="secondary" size="icon-lg" aria-label="Menu" data-account-menu />}>
         <HugeiconsIcon icon={Menu01Icon} strokeWidth={2} />
       </SheetTrigger>
       <SheetContent

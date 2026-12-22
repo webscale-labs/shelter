@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { TreatServerError, navigate, refresh } from "@treatjs/client";
+import type { Reactive } from "@treatjs/reactive";
 import { toast } from "sonner";
 import { type WikiLink, wikiLinks } from "$/wiki";
 import {
@@ -15,6 +16,7 @@ import {
 
 import { EmptyState } from "@/components/empty-state";
 import { LeaveGuard } from "@/components/leave-guard";
+import { LiveRefresh } from "@/components/live-refresh";
 import { type Failed, Problem, errorMessage } from "@/components/problem";
 import { cloneCommand, useProjectAddress } from "@/components/shell/clone";
 import { Time } from "@/components/time";
@@ -27,23 +29,18 @@ import { RadioGroup, RadioGroupCard } from "@/components/ui/radio-group";
 import { SingleToggleGroup } from "@/components/ui/single-toggle-group";
 import { Snippet } from "@/components/ui/snippet";
 import { Textarea } from "@/components/ui/textarea";
+import { type Base, type Draft, dropDraft, keepDraft, useDrafts } from "@/lib/drafts";
 import { commitAuthor, shortId } from "@/lib/format";
 import { readMarkdown } from "@/lib/markdown";
 import { changeHref, proposalHref, wikiEditHref, wikiHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
+import { DraftOffer, useKeptDraft, useViewerId } from "./drafts";
 import { WikiDocument, linkTargets, pageTitle } from "./wiki-document";
 import { WIKI_PAGE_ID, WikiArrival } from "./wiki-frame";
+import { useCloseSearch } from "./wiki-search";
 
 const DiffView = React.lazy(() => import("@/components/ui/diff-view").then((module) => ({ default: module.DiffView })));
-
-/** The version of the page that an edit started from, or that its author has seen since. */
-type Base = {
-  bookmark: string;
-  /** The proposal that has this version; `null` for the bookmark's. */
-  proposal: number | null;
-  source: PageSource;
-};
 
 /** Another version of the page than the one the edit is based on. */
 type Conflict = { message: string; proposal: number | null };
@@ -55,13 +52,27 @@ const mono = "font-mono wrap-anywhere";
 /**
  * The editor of one page of a wiki. `view` is what the server says of the page now, and `asked` its
  * address in the URL. The first `view` that can be edited fills the editor. A later one, after a
- * refresh, only changes what the editor offers: the text stays until it is saved or given up.
+ * refresh, only changes what the editor offers: the text stays until it is saved or given up. The
+ * tab keeps it too (`drafts.ts`), and the editor offers what it finds there. `live` tells when the
+ * wiki or the settings of the project change.
  */
-export function WikiEditor({ path, version, asked, view }: { path: string; version: string; asked: string; view: EditorView | Failed }) {
+export function WikiEditor({ path, version, asked, view, live }: {
+  path: string;
+  version: string;
+  asked: string;
+  view: EditorView | Failed;
+  live: Reactive<number>;
+}) {
+  const viewer = useViewerId();
+  const [key, setKey] = React.useState(newKey);
+  // Another edit, from a draft, gets a form of its own.
+  const [form, setForm] = React.useState(0);
   const [base, setBase] = React.useState(() => baseOf(view));
   const [text, setText] = React.useState(base?.source.text ?? "");
   const [message, setMessage] = React.useState("");
   const [saved, setSaved] = React.useState(false);
+  // The project can't be read any more.
+  const [gone, setGone] = React.useState(false);
   const latest = baseOf(view);
   const dirty = base !== null && !saved && (text !== (base.source.text ?? "") || message.trim() !== "");
 
@@ -75,10 +86,43 @@ export function WikiEditor({ path, version, asked, view }: { path: string; versi
   const name = pageTitle(page);
   const added = base !== null && base.source.text === null;
   const heading = added ? `New page: ${name}` : `Edit ${name}`;
+
+  const at = { path, version, page: asked };
+  const draft: Draft | null = dirty ? { ...at, key, user: viewer, title: name, base, text, message, at: Date.now() } : null;
+  const { kept, giveUp } = useKeptDraft(key, at, draft);
+  const drafts = useDrafts(viewer, at);
+  const isSaved = (found: Draft) =>
+    latest !== null && latest.source.file === found.base.source.file && latest.source.text?.trimEnd() === found.text.trimEnd();
+  const found = drafts.find((found) => !isSaved(found));
+  const obsolete = drafts.filter(isSaved).map((draft) => draft.key).join();
+  React.useEffect(() => {
+    if (obsolete !== "") obsolete.split(",").forEach(dropDraft);
+  }, [obsolete]);
+  useCloseSearch();
+
+  /** Goes on with a draft. The edit that it replaces becomes one. */
+  function take(found: Draft) {
+    if (draft !== null) keepDraft(draft);
+    setKey(found.key);
+    setBase(found.base);
+    setText(found.text);
+    setMessage(found.message);
+    setForm((form) => form + 1);
+  }
+
+  /** Goes on with what was typed while `sent` was saved as `now`, as an edit of its own. */
+  function goOn(now: Base, sent: { message: string }) {
+    dropDraft(key);
+    setKey(newKey());
+    setBase(now);
+    setMessage((message) => (message === sent.message ? "" : message));
+  }
+
   return (
     <article id={WIKI_PAGE_ID} aria-label={heading} className="flex min-w-0 flex-col gap-4 outline-none">
       <WikiArrival view={JSON.stringify(["edit", version, asked])} current={page} />
-      <LeaveGuard when={dirty} title="Leave without saving?">
+      <LiveRefresh seed={live} onGone={() => (dirty ? setGone(true) : void refresh().catch(() => {}))} />
+      <LeaveGuard when={dirty} title="Leave without saving?" onLeave={giveUp} home={editorHome}>
         Your edit of <span className="font-semibold">{name}</span> isn’t saved. It is lost if you leave this page.
       </LeaveGuard>
       <header className="flex min-w-0 flex-col gap-1">
@@ -90,12 +134,35 @@ export function WikiEditor({ path, version, asked, view }: { path: string; versi
           </p>
         )}
       </header>
+      {found && !saved && (
+        <DraftOffer
+          key={found.key}
+          draft={found}
+          moved={latest !== null && latest.source.text !== found.base.source.text}
+          onContinue={base === null ? null : () => take(found)}
+        />
+      )}
+      {base !== null && (gone || "failed" in view) && (
+        <Alert tone="danger" className="max-w-4xl">
+          <AlertTitle>{gone ? "The project can’t be read any more" : "The page can’t be read any more"}</AlertTitle>
+          <AlertDescription className="flex flex-col items-start gap-2">
+            <p>
+              {gone ? "It was deleted, moved, or made private." : "failed" in view && sentence(view.failed)} Your text is still here. Copy it
+              before you leave.
+            </p>
+            <CopyButton value={text} variant="secondary" size="sm" copiedLabel="Copied your text">
+              Copy your text
+            </CopyButton>
+          </AlertDescription>
+        </Alert>
+      )}
       {base === null ? (
         <NotEditable path={path} version={version} asked={asked} view={view} />
       ) : !("failed" in view) && !view.webCommits ? (
         <EditCommands view={view} base={base} text={dirty ? text : null} />
       ) : (
         <Editing
+          key={form}
           path={path}
           version={version}
           page={page}
@@ -106,11 +173,25 @@ export function WikiEditor({ path, version, asked, view }: { path: string; versi
           setText={setText}
           message={message}
           setMessage={setMessage}
+          editKey={key}
+          saved={saved}
+          kept={kept}
           onSaved={() => setSaved(true)}
+          onGone={() => setGone(true)}
+          goOn={goOn}
         />
       )}
     </article>
   );
+}
+
+/** Where the focus goes in the editor: the text, or the page while a preview hides it. */
+function editorHome(): HTMLElement | null {
+  const page = document.getElementById(WIKI_PAGE_ID);
+  const text = page?.querySelector<HTMLElement>("[data-slot=markdown-editor-content]");
+  if (text && text.getClientRects().length > 0) return text;
+  if (page) page.tabIndex = -1;
+  return page;
 }
 
 function baseOf(view: EditorView | Failed): Base | null {
@@ -227,23 +308,38 @@ type EditingProps = {
   setText: (text: string) => void;
   message: string;
   setMessage: (message: string) => void;
+  editKey: string;
+  /** The edit is saved, and its page opens. */
+  saved: boolean;
+  /** The browser keeps the text. */
+  kept: boolean;
   onSaved: () => void;
+  /** The project can't be read any more. */
+  onGone: () => void;
+  goOn: (now: Base, sent: { message: string }) => void;
 };
 
-function Editing({ path, version, page, view, base, setBase, text, setText, message, setMessage, onSaved }: EditingProps) {
+function Editing({ path, version, page, view, base, setBase, text, setText, message, setMessage, editKey, saved, kept, onSaved, onGone, goOn }: EditingProps) {
   const id = React.useId();
-  const [key] = React.useState(newKey);
+  const typed = React.useRef({ text, message });
+  React.useLayoutEffect(() => {
+    typed.current = { text, message };
+  });
   const [way, setWay] = React.useState<SaveTo>({ type: "propose" });
   const [pending, setPending] = React.useState<"save" | "theirs" | null>(null);
   const [problem, setProblem] = React.useState<Failure | null>(null);
+  // What was saved, without what its author typed meanwhile.
+  const [partly, setPartly] = React.useState<string | null>(null);
   const [refused, setRefused] = React.useState<Conflict | null>(null);
   const [theirs, setTheirs] = React.useState<{ before: PageSource; now: Base } | null>(null);
   const lock = React.useRef(false);
   const { source, bookmark } = base;
   const added = source.text === null;
   const editor = "failed" in view ? null : view;
-  const proposals = editor?.proposals ?? [];
-  const mayCommit = editor?.mayCommit ?? false;
+  // The version can follow another bookmark by now, and these are for that one.
+  const ways = editor?.version.bookmark === bookmark ? editor : null;
+  const proposals = ways?.proposals ?? [];
+  const mayCommit = ways?.mayCommit ?? false;
 
   // What the server no longer offers can't stay picked.
   const to: SaveTo =
@@ -270,6 +366,7 @@ function Editing({ path, version, page, view, base, setBase, text, setText, mess
     lock.current = true;
     setPending(kind);
     setProblem(null);
+    setPartly(null);
     try {
       await work();
     } catch (error) {
@@ -288,16 +385,26 @@ function Editing({ path, version, page, view, base, setBase, text, setText, mess
     void run(
       "save",
       async () => {
-        const edit = { path, bookmark, file: source.file, commitId: source.commitId, text, message, key };
-        const { proposal } = await saveWikiPage(edit, to);
-        onSaved();
-        toast.success(
+        const edit = { path, bookmark, file: source.file, commitId: source.commitId, text, message, key: editKey };
+        const { commitId, proposal, text: savedText } = await saveWikiPage(edit, to);
+        const done =
           proposal === null
             ? `Committed to ${bookmark}`
             : to.type === "propose"
               ? `Opened proposal #${proposal}`
-              : `Added to proposal #${proposal}`,
-        );
+              : `Added to proposal #${proposal}`;
+        // A save can take as long as a merge, and its author can type on.
+        if (typed.current.text !== text || typed.current.message !== message) {
+          goOn({ bookmark, proposal, source: { commitId, file: source.file, text: savedText, lastChange: null } }, { message });
+          if (proposal !== null) setWay({ type: "proposal", value: proposal });
+          setTheirs(null);
+          setRefused(null);
+          setPartly(`${done}. What you typed since then isn’t saved yet.`);
+          void refresh().catch(() => {});
+          return;
+        }
+        onSaved();
+        toast.success(done);
         await navigate(proposal === null ? wikiHref(path, version, page) : proposalHref(path, proposal));
       },
       (error) => {
@@ -314,8 +421,9 @@ function Editing({ path, version, page, view, base, setBase, text, setText, mess
         }
         // The offered ways may have changed: a proposal merged, or the project takes no web edits.
         // Without an answer, the server is out of reach, and a refresh would load the page anew,
-        // without the text.
-        if (code !== null) void refresh().catch(() => {});
+        // without the text. The same goes for a project that can't be read any more.
+        if (code === "project-not-found") onGone();
+        else if (code !== null) void refresh().catch(() => {});
       },
     );
   }
@@ -342,15 +450,9 @@ function Editing({ path, version, page, view, base, setBase, text, setText, mess
         save(to);
       }}
     >
-      {"failed" in view && (
-        <Alert tone="danger">
-          <AlertTitle>The page can’t be read any more</AlertTitle>
-          <AlertDescription>{sentence(view.failed)} Your text is still here.</AlertDescription>
-        </Alert>
-      )}
       <Panes
         yours={
-          <PageText id={`${id}-text`} path={path} wikiPath={editor?.path ?? null} version={version} page={page} base={base} text={text} setText={setText} />
+          <PageText id={`${id}-text`} path={path} wikiPath={editor?.path ?? null} version={version} page={page} base={base} text={text} setText={setText} disabled={saved} />
         }
         theirs={theirs && <Theirs wikiPath={editor?.path ?? null} {...theirs} onHide={() => setTheirs(null)} />}
       />
@@ -380,6 +482,7 @@ function Editing({ path, version, page, view, base, setBase, text, setText, mess
             value={message}
             onChange={(event) => setMessage(event.target.value)}
             rows={1}
+            disabled={saved}
             placeholder={`${added ? "Add" : "Edit"} ${source.file}`}
             aria-describedby={`${id}-message-hint`}
           />
@@ -395,14 +498,22 @@ function Editing({ path, version, page, view, base, setBase, text, setText, mess
             </>
           )}
         </FieldError>
+        <p role="status" className="text-label empty:hidden">
+          {partly}
+        </p>
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="submit" size="lg" disabled={pending !== null} status={pending === "save" ? "loading" : undefined}>
+          <Button type="submit" size="lg" disabled={pending !== null || saved} status={pending === "save" ? "loading" : undefined}>
             {to.type === "commit" ? <>Commit to {bookmark}</> : to.type === "proposal" ? <>Add to #{to.value}</> : "Propose edit"}
           </Button>
           <Button variant="ghost" size="lg" render={<a href={wikiHref(path, version, page)} />}>
             Cancel
           </Button>
         </div>
+        {!kept && (
+          <p role="status" className="text-label text-muted-foreground">
+            Your browser has no room to keep a copy of this text. Save it before you reload or close this tab.
+          </p>
+        )}
       </div>
     </form>
   );
@@ -480,7 +591,7 @@ function Ways({ bookmark, mayCommit, proposals, to, onPick }: {
 }
 
 /** The text of the page, with a preview that shows it as its readers will see it. */
-function PageText({ id, path, wikiPath, version, page, base, text, setText }: {
+function PageText({ id, path, wikiPath, version, page, base, text, setText, disabled }: {
   id: string;
   path: string;
   /** `null` while the page can't be read, when there is no preview. */
@@ -490,6 +601,7 @@ function PageText({ id, path, wikiPath, version, page, base, text, setText }: {
   base: Base;
   text: string;
   setText: (text: string) => void;
+  disabled: boolean;
 }) {
   const { commitId, file } = base.source;
   const renderPreview = React.useMemo(() => {
@@ -516,6 +628,7 @@ function PageText({ id, path, wikiPath, version, page, base, text, setText }: {
       aria-label={`Text of ${file}`}
       value={text}
       onChange={setText}
+      disabled={disabled}
       placeholder="Write the page in Markdown…"
       renderPreview={renderPreview}
       className="max-w-4xl data-[view=split]:max-w-none"
@@ -604,9 +717,9 @@ function Theirs({ wikiPath, before, now, onHide }: { wikiPath: string | null; be
   );
 }
 
-/** A message of the server as a sentence. */
+/** A message of the server as a sentence. A path at its start stays as it is. */
 function sentence(message: string): string {
-  const text = message.charAt(0).toUpperCase() + message.slice(1);
+  const text = /^\S+\//.test(message) ? message : message.charAt(0).toUpperCase() + message.slice(1);
   return /[.!?]$/.test(text) ? text : `${text}.`;
 }
 

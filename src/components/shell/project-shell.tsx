@@ -143,7 +143,7 @@ export function ProjectShell({
   );
 
   return (
-    <AccountProvider>
+    <AccountProvider viewer={viewer}>
       <CommandPaletteProvider groups={paletteGroups} projectPath={path} hasWiki={project.hasWiki} placeholder={project.hasWiki ? "Find an issue, proposal, wiki page, or command…" : "Find an issue, proposal, or command…"}>
         <ShellFrame
           header={

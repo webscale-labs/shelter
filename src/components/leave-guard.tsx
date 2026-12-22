@@ -18,16 +18,27 @@ import { installLeaveGuard } from "@/lib/leave-guard";
 /**
  * Asks before the reader leaves the page while `when` holds: with a dialog that says `children` for a
  * link, for Back and Forward, and for `leavePage`, and with the browser's own one for a reload and a
- * closed tab.
+ * closed tab. `onLeave` runs once the reader has agreed to the dialog. A reader who stays gets the
+ * focus back where it was, or on `home()` if that is gone, as with the command palette.
  */
-export function LeaveGuard({ when, title, children }: { when: boolean; title: string; children: React.ReactNode }) {
+export function LeaveGuard({ when, title, onLeave, home, children }: {
+  when: boolean;
+  title: string;
+  onLeave?: () => void;
+  home: () => HTMLElement | null;
+  children: React.ReactNode;
+}) {
   const [leave, setLeave] = React.useState<(() => void) | null>(null);
+  const asked = React.useRef<Element | null>(null);
   const left = React.useRef(false);
 
   React.useEffect(() => {
     if (!when) return;
     left.current = false;
-    const ask = (next: () => void) => setLeave(() => next);
+    const ask = (next: () => void) => {
+      asked.current = document.activeElement;
+      setLeave(() => next);
+    };
     const uninstall = installLeaveGuard(ask);
 
     const onUnload = (event: BeforeUnloadEvent) => {
@@ -83,7 +94,13 @@ export function LeaveGuard({ when, title, children }: { when: boolean; title: st
 
   return (
     <AlertDialog open={leave !== null} onOpenChange={(open) => { if (!open) setLeave(null); }}>
-      <AlertDialogContent>
+      <AlertDialogContent
+        finalFocus={() => {
+          const from = asked.current;
+          const there = from instanceof HTMLElement && from !== document.body && from.isConnected && from.closest("[role=dialog]") === null;
+          return there ? from : (home() ?? true);
+        }}
+      >
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{children}</AlertDialogDescription>
@@ -93,6 +110,7 @@ export function LeaveGuard({ when, title, children }: { when: boolean; title: st
           <AlertDialogAction
             onClick={() => {
               left.current = true;
+              onLeave?.();
               setLeave(null);
               leave?.();
             }}

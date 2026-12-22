@@ -1063,16 +1063,22 @@ fn blockers(gates: &MergeGates) -> Vec<Cow<'static, str>> {
     reasons
 }
 
-/// The user as a committer: of a merge, and of a new project's first commit (also its author).
+/// The user as a committer: of a merge, and of a commit that the server writes (also its author).
+/// Git has no way to write `<`, `>`, or a line break in a name or an address, and leaves them out of
+/// `user.name` too. Without anything else in the display name, it is the username.
 pub(crate) fn signature(user: &user::Model) -> Signature {
-    let name = if user.display_name.trim().is_empty() {
-        user.username.clone()
-    } else {
-        user.display_name.clone()
+    let clean = |text: &str| {
+        let text = text.replace(|c: char| matches!(c, '<' | '>') || c.is_control(), "");
+        text.trim().to_owned()
     };
+    let name = clean(&user.display_name);
     Signature {
-        name,
-        email: user.email.clone(),
+        name: if name.is_empty() {
+            user.username.clone()
+        } else {
+            name
+        },
+        email: clean(&user.email),
         timestamp: Timestamp::now(),
     }
 }

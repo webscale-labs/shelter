@@ -6,9 +6,10 @@ import { type Reactive, useReactive } from "@treatjs/reactive";
 
 /**
  * Renders the page again each time the live stamp of its project changes, and once the project is
- * gone for the viewer (deleted, moved, or private by now), which shows the not-found page.
+ * gone for the viewer (deleted, moved, or private by now), which shows the not-found page. A page
+ * that has something to lose passes `onGone`, which runs in place of the last refresh.
  */
-export function LiveRefresh({ seed }: { seed: Reactive<number> }) {
+export function LiveRefresh({ seed, onGone }: { seed: Reactive<number>; onGone?: () => void }) {
   const { data, error } = useReactive(seed);
   const gone = error instanceof TreatServerError && error.status === 404;
   const seen = React.useRef(data);
@@ -31,7 +32,9 @@ export function LiveRefresh({ seed }: { seed: Reactive<number> }) {
     })();
   }, [data]);
   React.useEffect(() => {
-    if (gone) void refresh().catch(() => {});
+    if (!gone) return;
+    if (onGone) onGone();
+    else void refresh().catch(() => {});
   }, [gone]);
   return null;
 }

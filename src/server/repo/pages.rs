@@ -15,10 +15,12 @@
 //!   folder for its page, and the file without `.md` for any other. Where something else has that
 //!   address, it is the longer one. With `a/b.md` beside `a/b/README.md`, `a/b` is the first and
 //!   `a/b/README` the second; with `LICENSE` beside `LICENSE.md`, the page is `LICENSE.md`.
+//! - **An address has only names that a URL keeps** ([`is_url_segment`]). Browsers drop `.` and
+//!   `..`, so the files `..md` and `...md` have the longer address, a link to a missing one leads
+//!   there too ([`file_address`]), and a new page can't have such a name
+//!   ([`names`](crate::server::repo::names)). A request for an address with such a name is refused.
 //! - **Names are compared exactly**, as in the repository: upper and lower case differ, except in
 //!   `README`, and spaces and other characters stand for themselves.
-//!
-//! No tree holds a name like `..`, so an address with one finds nothing.
 
 use std::collections::VecDeque;
 
@@ -33,6 +35,7 @@ use crate::server::error::ApiResult;
 use crate::server::repo::files::{self, EntryKind};
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
+use crate::server::repo::names::is_url_segment;
 use crate::server::repo::snapshot::Snapshot;
 
 /// Most pages that a [`Pages`] lists.
@@ -114,9 +117,10 @@ impl Dir {
             self.path.clone()
         } else {
             let stem = stem(name).unwrap_or(name);
-            let taken = self
-                .kind(stem)
-                .is_some_and(|kind| kind != EntryKind::Directory);
+            let taken = !is_url_segment(stem)
+                || self
+                    .kind(stem)
+                    .is_some_and(|kind| kind != EntryKind::Directory);
             join(&self.path, if taken { name } else { stem })
         };
         Page {
@@ -146,13 +150,21 @@ impl Dir {
 /// The address finds the page once the file is there. Its own address can be a longer one.
 pub fn new_page_file(address: &str, found: &Found) -> Option<String> {
     match found {
-        Found::Missing => {
-            let stem = address.strip_suffix(".md").unwrap_or(address);
-            Some(format!("{stem}.md"))
-        }
+        Found::Missing => Some(match address.strip_suffix(".md") {
+            Some(_) => address.to_owned(),
+            None => format!("{address}.md"),
+        }),
         Found::Folder => Some(join(address, "README.md")),
         Found::Page(_) | Found::File => None,
     }
+}
+
+/// The address that a page at the path `file` would have where nothing else is, or `file` if it is no
+/// page.
+pub fn file_address(file: &str) -> &str {
+    let stem = file.strip_suffix(".md");
+    stem.filter(|stem| is_url_segment(stem.rsplit('/').next().unwrap_or(stem)))
+        .unwrap_or(file)
 }
 
 /// Whether the file at the path `file` would be a page, by its name.

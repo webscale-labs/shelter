@@ -140,6 +140,7 @@ The address of a page is `/{owner}/{project}/wiki/{version}/{page}`. `/wiki` is 
 
 - Each file that ends in `.md` is a page. Its address is its path without `.md`. The address of a `README.md` is its folder.
 - When two things would have one address, the page has the longer one. With `a/b.md` and `a/b/README.md`, the second is at `a/b/README`.
+- Browsers drop the names `.` and `..` from a URL, so no address has them. The files `..md` and `...md` are at `..md` and `...md`, and a link to such a page that is missing leads there too.
 - Names must match exactly, also in upper and lower case. Only `README.md` may be spelled in another case.
 - Symlinks aren't followed.
 - The page tree lists at most 2,000 pages. The others still open from links.
@@ -154,7 +155,7 @@ An open page refreshes after a push to the wiki, a merge, a new release, and a c
 
 ### Search
 
-The sidebar of the wiki has a search field. Its results take the place of the page while there is text in the field, and clearing it returns to the page, at the same place. A result has the title, the heading that the match is under, the address, and a piece of the text, with the matches marked. It leads to that heading, in the same version. After opening a result, Enter in the field shows the results again.
+The sidebar of the wiki has a search field. Its results take the place of the page while the reader types, and clearing the field returns to the page, at the same place. Every navigation closes them, also one to the same page, and so does the editor. A result has the title, the heading that the match is under, the address, and a piece of the text, with the matches marked. It leads to that heading, in the same version. After opening a result, Enter in the field shows the results again.
 
 The search covers the version being read, at the commit that the version has when the reader types: titles, addresses, headings, and the text that the page shows. Markup, URLs, comments, and link definitions aren't searched.
 
@@ -183,7 +184,7 @@ An edit goes to the bookmark that the version follows: trunk, or the bookmark th
 | Way to save | Who | Result |
 | --- | --- | --- |
 | **Propose it** | Everyone who can read the project, as with `shl pr` | A new anonymous proposal to the bookmark |
-| **Add it to your proposal #N** | The author of an open proposal to the same bookmark, so that an edit of several pages stays together | A new change on top of the proposal. It belongs to the last merge group and has no approval |
+| **Add it to your proposal #N** | The author of an open proposal to the same bookmark (any other is `409 other_bookmark`), so that an edit of several pages stays together | A new change on top of the proposal. It belongs to the last merge group and has no approval |
 | **Commit it to `<bookmark>`** | Project admins, if the project allows direct pushes to trunk | The bookmark moves, with the signature and conflict rules of a push |
 
 Each edit is one change of one file. The user is its author and committer, and Shelter signs it with its own key. Its description is what the user wrote, or `Edit <file>` or `Add <file>`. An edit that changes nothing makes no commit (`409 no_changes`).
@@ -196,11 +197,22 @@ A project that needs the signature of a user on each change shows the CLI steps 
 - The file changed: `409 stale_state`, and nothing is written. The editor keeps the text, shows the other version beside it, and offers to propose the edit instead. A refresh of the page tells of the other version before the user saves.
 - A new proposal goes on top of the commit that the editor opened, so its reviewers see the conflict. It is refused only if that commit is no longer in the bookmark's history.
 
-**Failures and retries.** The server finishes a save whose request was dropped. A failure leaves either everything or nothing. The editor gives each edit a key, and the change ID follows from it, so a second try finds the first one and doesn't save the edit twice.
+**Failures and retries.** The server finishes a save whose request was dropped. A failure leaves either everything or nothing. The editor gives each edit a key. The change ID follows from the key, the user, the file, and the place that it is saved to, so a second try finds the first one and doesn't save the edit twice. This also holds after its proposal was merged or closed: the answer names that proposal. The bookmark that is trunk, or that a release pins, when the edit is written has the rules of one, also if that changed during the save.
 
-**What can be edited.** A Markdown file that is text, has no conflicts, and is at most 1 MiB. It keeps its kind of line endings and its final newline. A new file must have a name that works in a URL and in every checkout: not `.git` or `.jj`, no `\` or `%2F`, and no difference only in case from a name that is there. Renaming and deleting pages and uploading images need a clone.
+**What can be edited.** A Markdown file that is text, has no conflicts, and is at most 1 MiB. It keeps its kind of line endings and its final newline. A new file and its new folders must have names that work in a URL and in every checkout. `src/server/repo/names.rs` has the rules and where each comes from: no spelling of `.git` or `.jj`, no device name, character, or ending that Windows doesn't have, no `\` or `%2F`, no `..md` or `...md`, and no name that differs from one that is there only in case or in its Unicode form. Files that were pushed with such a name can still be edited. Renaming and deleting pages and uploading images need a clone.
 
-**The editor** has Write and Preview, and Side by side on wide screens. The preview uses the renderer of the page and checks the links at the commit that the editor opened. It asks before unsaved text is lost, for links, Back and Forward, the command palette, a reload, and a closed tab.
+**The editor** has Write and Preview, and Side by side on wide screens. The preview uses the renderer of the page and checks the links at the commit that the editor opened. A preview that fails says so and leaves the text alone. The editor asks before unsaved text is lost, for links, Back and Forward, the command palette, a reload, a closed tab, and signing out.
+
+**Unsaved text.** The tab keeps the text of an edit until it is saved or given up (`src/lib/drafts.ts`).
+
+- After a reload, a crash of the page, or a session that ended, the editor offers the text: continue with it, copy it, or discard it. It is never put in unasked. Other pages name the edit and link to its editor, also when its project can't be read any more.
+- If the project is deleted, moved, or made private while an editor is open, the editor stays, says so, and offers to copy the text.
+- What is typed while a save runs stays in the editor, as the next edit on top of the saved one.
+- An edit whose page changed since is compared like any other (see above). Two tabs on one page have a draft each.
+- The text is in `sessionStorage`, so it goes with the tab, which asks before it closes. `localStorage` would survive that, but it would leave the text of private projects on a shared computer after a session that ran out.
+- A draft is only shown to the user who wrote it. When someone else signs in, it is deleted.
+- Signing out asks if any tab of the browser has unsaved text, and then deletes it in all of them.
+- If the storage is full, the editor says that the text isn't kept.
 
 The code that saves is `proposals/file_edit.rs`, with `server_commit.rs` and `repo/edit.rs`. It knows nothing of wikis, so other edits of one file can use it.
 

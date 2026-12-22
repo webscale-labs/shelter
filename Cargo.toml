@@ -94,6 +94,10 @@ prost-reflect = { version = "0.16", features = ["serde"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 unicode-normalization = "0.1"
+# Which new file names work in every checkout (`src/server/repo/names.rs`): git's rules, and names
+# that differ only in case.
+gix-validate = "0.11.4"
+unicase = "2.10"
 # Parses `flake.nix` into a syntax tree (rowan's) for the static flake read; nothing is evaluated.
 rnix = "0.15"
 rowan = "0.17"

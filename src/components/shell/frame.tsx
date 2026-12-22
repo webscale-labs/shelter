@@ -1,5 +1,6 @@
 import type * as React from "react";
 
+import { DraftNotice } from "@/components/wiki/drafts";
 import { cn } from "@/lib/utils";
 
 import { siteLinks } from "./links";
@@ -19,7 +20,10 @@ export function ShellFrame({ header, children }: { header: React.ReactNode; chil
       )}
     >
       {header}
-      <main className={cn("flex flex-1 flex-col", shellGap)}>{children}</main>
+      <main className={cn("flex flex-1 flex-col", shellGap)}>
+        <DraftNotice />
+        {children}
+      </main>
     </div>
   );
 }

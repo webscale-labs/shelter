@@ -1,7 +1,6 @@
 import { projectLiveStamp } from "$/live";
 import { wikiEditor } from "$/wiki_edit";
 
-import { LiveRefresh } from "@/components/live-refresh";
 import { settle } from "@/components/problem";
 import { SearchArea } from "@/components/shell/command-palette";
 import { LATEST_WIKI } from "@/lib/project-route";
@@ -19,8 +18,7 @@ export async function EditWikiPage({ path, version, page }: { path: string; vers
   return (
     <>
       <SearchArea />
-      <LiveRefresh seed={live} />
-      <WikiEditor key={JSON.stringify([path, asked, page])} path={path} version={asked} asked={page} view={view} />
+      <WikiEditor key={JSON.stringify([path, asked, page])} live={live} path={path} version={asked} asked={page} view={view} />
     </>
   );
 }

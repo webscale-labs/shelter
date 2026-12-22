@@ -5,6 +5,7 @@ import { useForm } from "@treatjs/react";
 import { signOut } from "$/auth";
 import type { ShellViewer } from "$/viewer";
 
+import { useSignOut } from "@/components/sign-out";
 import { SingleToggleGroup } from "@/components/ui/single-toggle-group";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -23,8 +24,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Separator } from "@/components/ui/separator";
-import { forgetShapes } from "@/components/ui/skeleton";
 import { useTheme } from "@/components/ui/theme-switcher";
+import { ViewerContext } from "@/components/wiki/drafts";
 
 import { siteLinks } from "./links";
 import { MenuSheetRow, MenuSheetSection } from "./menu-sheet";
@@ -63,7 +64,13 @@ export function accountSections(viewer: ShellViewer): AccountSection[] {
 
 const SignOutContext = React.createContext<(() => void) | null>(null);
 
-function useSignOut() {
+/** The button of the header that opens the menu with the account: the avatar, or on phones the ☰. */
+function shownMenu(): HTMLElement | null {
+  const buttons = document.querySelectorAll<HTMLElement>("[data-account-menu]");
+  return Array.from(buttons).find((button) => button.getClientRects().length > 0) ?? null;
+}
+
+function useSignOutNow() {
   const signOutNow = React.useContext(SignOutContext);
   if (signOutNow === null) throw new Error("the account controls render inside an AccountProvider");
   return signOutNow;
@@ -71,23 +78,20 @@ function useSignOut() {
 
 /**
  * Holds the one sign-out form of a shell. The menus that submit it unmount when they close, so
- * the form lives here, outside them, and they call its `submit`. Signing out also clears the
- * skeleton shapes Skullet keeps in localStorage, so the next person on this device doesn't see
- * the outline of this account's pages.
+ * the form lives here, outside them, and they call `signOut`. It also tells the page whose
+ * unsaved text it may show.
  */
-export function AccountProvider({ children }: { children: React.ReactNode }) {
+export function AccountProvider({ viewer, children }: { viewer: ShellViewer; children: React.ReactNode }) {
   const form = useForm(signOut);
-  const submit = React.useCallback(() => {
-    forgetShapes();
-    void form.submit();
-  }, [form]);
+  const { signOut: signOutNow, question } = useSignOut(() => form.submit(), shownMenu);
 
   return (
-    <SignOutContext value={submit}>
+    <SignOutContext value={signOutNow}>
       <form {...form.props} hidden>
         {form.hidden}
       </form>
-      {children}
+      <ViewerContext value={viewer.id}>{children}</ViewerContext>
+      {question}
     </SignOutContext>
   );
 }
@@ -157,7 +161,7 @@ function ThemeSheetChoice() {
 }
 
 export function AccountMenu({ viewer }: { viewer: ShellViewer }) {
-  const signOutNow = useSignOut();
+  const signOutNow = useSignOutNow();
 
   return (
     <>
@@ -169,6 +173,7 @@ export function AccountMenu({ viewer }: { viewer: ShellViewer }) {
               variant="ghost"
               size="icon-xl"
               className="rounded-full"
+              data-account-menu
               aria-label={`Account: ${viewer.displayName || viewer.username}`}
             />
           }
@@ -212,7 +217,7 @@ export function AccountMenu({ viewer }: { viewer: ShellViewer }) {
 }
 
 export function AccountSheetSections({ viewer }: { viewer: ShellViewer }) {
-  const signOutNow = useSignOut();
+  const signOutNow = useSignOutNow();
 
   return (
     <>

@@ -7,8 +7,8 @@ import { EmptyNote } from "@/components/empty-state";
 import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useSignOut } from "@/components/sign-out";
 import { SettingsSection } from "@/components/settings-nav";
-import { forgetShapes } from "@/components/ui/skeleton";
 
 export function BrowserSessionsSection({ sessions }: { readonly sessions: BrowserSessionSummary[] }) {
   return (
@@ -27,6 +27,7 @@ export function BrowserSessionsSection({ sessions }: { readonly sessions: Browse
 
 function BrowserSessionRow({ session }: { readonly session: BrowserSessionSummary }) {
   const form = useForm(signOutBrowserSession, { key: session.key, initial: { sessionKey: session.key } });
+  const { signOut, question } = useSignOut(() => form.submit());
   const name = browserName(session.userAgent);
   const keyPrefix = session.key.slice(0, 12);
   return (
@@ -35,8 +36,12 @@ function BrowserSessionRow({ session }: { readonly session: BrowserSessionSummar
         {...form.props}
         className="flex flex-col gap-2"
         onSubmit={(event) => {
-          if (session.current) forgetShapes();
-          form.props.onSubmit?.(event);
+          if (session.current) {
+            event.preventDefault();
+            signOut();
+          } else {
+            form.props.onSubmit?.(event);
+          }
         }}
       >
         {form.hidden}
@@ -65,6 +70,7 @@ function BrowserSessionRow({ session }: { readonly session: BrowserSessionSummar
         </div>
         <FormErrors form={form} />
       </form>
+      {question}
     </li>
   );
 }

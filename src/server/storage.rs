@@ -883,6 +883,17 @@ impl Storage {
         self.publish_op_under(project, op, None).await
     }
 
+    /// The default bookmark of `project`.
+    pub async fn default_bookmark(&self, project: ProjectId) -> ApiResult<String> {
+        let config: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT config FROM shelter_projects WHERE project_id = ?")
+                .bind(project.as_bytes())
+                .fetch_optional(&self.pool)
+                .await?;
+        let config = config.ok_or_else(|| gone(project))?;
+        Ok(decode_config(&config)?.default_bookmark)
+    }
+
     /// The bookmarks of `project` that releases pin.
     pub async fn pinned_bookmarks(&self, project: ProjectId) -> ApiResult<PinnedBookmarks> {
         read_pinned_bookmarks(&mut *self.pool.acquire().await?, project).await

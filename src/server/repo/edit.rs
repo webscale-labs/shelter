@@ -3,11 +3,11 @@
 //! [`Snapshot::editable`] has the rule of which path an edit may write: a text file without
 //! conflicts, up to [`Limits::max_file_text`](crate::server::project::Limits::max_file_text), or a
 //! path where nothing is. It never goes through a file or a symlink. The names of a new file and of
-//! its new folders must work in a URL and in every checkout, so they aren't `.git`, don't hold a
-//! `/` in another spelling (`\`, `%2F`), and don't differ only in upper and lower case from a name
-//! that is there. Files that exist keep whatever name they have.
+//! its new folders must work in a URL and in every checkout, which [`names`] decides. Files that
+//! exist keep whatever name they have.
 
 use bytes::Bytes;
+use jj_lib::backend::ChangeId;
 use jj_lib::backend::CommitId;
 use jj_lib::backend::TreeValue;
 use jj_lib::merge::Merge;
@@ -28,13 +28,11 @@ use crate::server::repo::files::EntryKind;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::jj_repo::jj_err;
 use crate::server::repo::job;
+use crate::server::repo::names;
 use crate::server::repo::snapshot::Snapshot;
 
 /// Longest path of a new file.
 const MAX_PATH_BYTES: usize = 1024;
-
-/// Longest name that common file systems take.
-const MAX_NAME_BYTES: usize = 255;
 
 /// How a file of a commit compares with the one that somebody edited, and with their new contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,49 +59,28 @@ fn known(repo: &ReadonlyRepo, commit: &CommitId) -> ApiResult<()> {
     ))
 }
 
-/// Why a new file or folder can't have the name `name`.
-fn bad_name(name: &str) -> Option<&'static str> {
-    let lower = name.to_ascii_lowercase();
-    if matches!(lower.as_str(), "." | ".." | ".git" | ".jj") {
-        Some("is a name that no file or folder can have")
-    } else if name.contains(char::is_control) {
-        Some("has a control character")
-    } else if name.contains('\\') || lower.contains("%2f") || lower.contains("%5c") {
-        Some("has a slash that isn't a folder")
-    } else if name.trim() != name {
-        Some("starts or ends with a space")
-    } else if name.len() > MAX_NAME_BYTES {
-        Some("is too long")
-    } else {
-        None
-    }
-}
-
-/// Fails unless a new file can go to `path`, whose folder `dir` exists and doesn't have `name`, the
-/// next name of the path.
-fn check_new(path: &RepoPath, dir: &Merge<Tree>, name: &RepoPathComponent) -> ApiResult<()> {
-    let text = path.as_internal_file_string();
-    if text.len() > MAX_PATH_BYTES {
+/// Fails unless a new file can go to `path`, whose folder `dir` exists and doesn't have the first of
+/// `names`, the names of the path from there on. The names before them are there already.
+fn check_new(path: &RepoPath, dir: &Merge<Tree>, names: &[&str]) -> ApiResult<()> {
+    if path.as_internal_file_string().len() > MAX_PATH_BYTES {
         return Err(bad_path(format!(
             "the path is longer than {MAX_PATH_BYTES} bytes"
         )));
     }
-    for component in path.components() {
-        let name = component.as_internal_str();
-        if let Some(problem) = bad_name(name) {
-            return Err(bad_path(format!("the name {name:?} {problem}")));
+    for name in names {
+        if let Some(problem) = names::refusal(name) {
+            return Err(bad_path(format!("the name \"{name}\" {problem}")));
         }
     }
-    let lower = name.as_internal_str().to_lowercase();
-    let names = files::names(dir);
-    let other = names
-        .iter()
-        .map(|other| other.as_internal_str())
-        .find(|other| other.to_lowercase() == lower);
+    let there = files::names(dir);
+    let other = names.first().and_then(|name| {
+        let mut there = there.iter().map(|other| other.as_internal_str());
+        Some((name, there.find(|other| names::same(other, name))?))
+    });
     match other {
-        Some(other) => Err(bad_path(format!(
-            "{other:?} exists, and {:?} differs from it only in upper and lower case",
-            name.as_internal_str()
+        Some((name, other)) => Err(bad_path(format!(
+            "{other:?} exists, and macOS or Windows can't have {name:?} beside it: they differ only \
+             in upper and lower case, or in how Unicode writes them"
         ))),
         None => Ok(()),
     }
@@ -138,7 +115,11 @@ impl Snapshot {
                 end += 1;
                 let last = names.peek().is_none();
                 let Some((kind, _)) = files::entry_kind(&dir, name) else {
-                    check_new(&path, &dir, name)?;
+                    let new: Vec<_> = std::iter::once(name)
+                        .chain(names)
+                        .map(RepoPathComponent::as_internal_str)
+                        .collect();
+                    check_new(&path, &dir, &new)?;
                     return Ok(None);
                 };
                 match kind {
@@ -233,6 +214,44 @@ impl Snapshot {
             } else {
                 Since::Changed
             })
+        })
+        .await
+    }
+
+    /// The first of `commits` with the change ID `change`, and whether its file `path` has
+    /// `contents`. The commits need not be visible, and ones that are gone don't count.
+    pub async fn find_edit(
+        &self,
+        commits: Vec<CommitId>,
+        change: &ChangeId,
+        path: &RepoPath,
+        contents: &str,
+    ) -> ApiResult<Option<(CommitId, bool)>> {
+        let (change, path) = (change.clone(), path.to_owned());
+        let id_len = self.project.id_len();
+        let edited = git::object_id(ObjectKind::File, contents.as_bytes(), id_len)
+            .map_err(ApiError::internal)?;
+        let timeout = self.project.limits().revset_timeout;
+        self.job(timeout, move |repo| async move {
+            for id in commits {
+                job::check()?;
+                if !repo.index().has_id(&id).map_err(jj_err)? {
+                    continue;
+                }
+                let commit = repo.store().get_commit_async(&id).await;
+                let commit = commit.map_err(backend_err)?;
+                if *commit.change_id() != change {
+                    continue;
+                }
+                let value = commit.tree().path_value(&path).await.map_err(backend_err)?;
+                let file = value.as_resolved().and_then(Option::as_ref);
+                let same = matches!(
+                    file,
+                    Some(TreeValue::File { id, .. }) if id.as_bytes() == &edited[..]
+                );
+                return Ok(Some((id, same)));
+            }
+            Ok(None)
         })
         .await
     }
