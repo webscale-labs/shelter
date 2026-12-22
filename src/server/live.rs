@@ -1,5 +1,5 @@
 //! The live stamp of each project: a reactive value that changes at each committed change to the
-//! project's proposals or issues, or to the state of a proposal that one of them depends on, so
+//! project's proposals or issues, or to the state of a proposal that one of them is linked with, so
 //! that open proposal and issue pages render again.
 //!
 //! Shelter runs on SQLite with one process, so [`Live::touch`] invalidates the tag in this

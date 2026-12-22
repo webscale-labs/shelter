@@ -432,6 +432,7 @@ shl pr                    # open a proposal for the stack of @, or update its pr
 shl pr -b feature         # push bookmark feature and propose it
 shl pr 42 -r @-           # update proposal #42 to @-
 shl pr --new --cut @--    # another proposal, in two merge groups
+shl pr --depends-on nea/api#41 --related '#12'   # link it to other proposals
 shl pr list --mine
 shl pr view               # the tracked proposal of @'s stack
 shl pr checkout 42 --group 1
@@ -489,6 +490,20 @@ Updates, options and subcommands:
   of the description when the stack is a single change, else it is empty.
 * `--cut REVSET` adds a cut point after each change the revset names,
   splitting the stack into merge groups.
+* `--depends-on REF` links the proposal to one that must merge first, and
+  `--related REF` to one that is only context. Both can be repeated, and
+  work when a proposal is opened and when it is updated. `REF` is
+  `owner/name#N`, or `#N` for a proposal of the same project. Put `'#N'` in
+  quotes (or write `--depends-on=#N`): a shell reads a word that starts
+  with `#` as a comment and drops it.
+  * A link that the proposal already has in the same kind is left as it is.
+    To change its kind, remove it on the proposal's page first.
+  * The links come last. When one fails (say, the other proposal doesn't
+    exist, or the link would close a cycle), the proposal stays, the other
+    links are still added, each failure is printed, and the command fails.
+* `view` ends with the links in both directions: `depends on`, `needed by`
+  (another proposal depends on this one), and `related to`, each with its
+  title, state and checks.
 * `--dry-run` pushes nothing and changes nothing on the server: it prints
   what would be sent and the proposal that would be opened or edited.
 * `--web` prints the proposal's web page,

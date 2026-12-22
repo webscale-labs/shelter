@@ -1,6 +1,6 @@
 # Plan: Linked Proposals, Server Signing, Embedded Subprojects, and the Wiki
 
-Status: K1, L1, L2, and S1 are implemented, the rest is planned. It builds [linked-proposals.md](linked-proposals.md) and [embedded-subprojects.md](embedded-subprojects.md), which hold the design and its reasons. Server signing has its design here, in K1. All of it comes after the MVP, which is finished.
+Status: K1, L1, L2, L3, and S1 are implemented, the rest is planned. It builds [linked-proposals.md](linked-proposals.md) and [embedded-subprojects.md](embedded-subprojects.md), which hold the design and its reasons. Server signing has its design here, in K1. All of it comes after the MVP, which is finished.
 
 ## Order
 
@@ -62,6 +62,8 @@ Implemented: `stack::DependencyGate`, with tests in `src/tests/proposals_links.r
 **Done when** tests cover open, merged, and closed dependencies, a partially merged dependency (still blocking), and removing the link to unblock.
 
 ### L3: Card and CLI
+
+Implemented: `src/components/proposals/linked-proposals.tsx` and `crates/shelter-cli/src/proposal.rs`, with tests in `crates/shelter-cli/tests/proposals.rs`.
 
 - A **Linked proposals** card in the sidebar of the Conversation tab: title, project, state, and checks, with dependencies first, then dependents, then related ones. Those who may edit links get an add field and a remove action.
 - The merge checklist gains a row for dependencies that links to the ones still open.

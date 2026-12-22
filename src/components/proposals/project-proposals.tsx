@@ -1,8 +1,10 @@
 import { TreatServerError } from "@treatjs/client";
 import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
+import type { ProposalLinks } from "$/proposals/links";
 import type { ProposalReviewProgress, ProposalTimelineItem } from "$/proposals/reviews";
 import { proposalCheck } from "$/ci";
-import { proposalDetail, proposalReviewProgress, proposalThreads, proposalTimeline } from "$/proposals/rpc";
+import type { UnmergedDependency } from "$/proposals/stack";
+import { proposalDetail, proposalLinks, proposalReviewProgress, proposalThreads, proposalTimeline } from "$/proposals/rpc";
 import { userAvatars } from "$/profiles";
 import { projectLiveStamp } from "$/live";
 import { LiveRefresh } from "@/components/live-refresh";
@@ -22,8 +24,9 @@ import { cn } from "@/lib/utils";
 
 import { CiRunControls } from "./ci-run-controls";
 import { CutPoint, GroupReadiness, MergeProposalControls, ProposalCheckout, ProposalComposer, ProposalMenu } from "./conversation-controls";
+import { LinkedProposals } from "./linked-proposals";
 import { PersonAvatar } from "./person-avatar";
-import { groupNumber, isActiveState, pendingCommentCount, unmergedGroups } from "./review-data";
+import { groupNumber, isActiveState, pendingCommentCount, proposalRef, unmergedGroups } from "./review-data";
 import { ProposalChanges, ProposalEvolution, ProposalFiles } from "./review-tabs";
 import { CommitSignature } from "./signature";
 
@@ -150,8 +153,9 @@ async function Conversation({ path, detail, progress, hrefs, next }: {
 }) {
   const item = detail.proposal;
   const active = isActiveState(item.state);
-  const [timeline, threads] = await Promise.all([
+  const [timeline, links, threads] = await Promise.all([
     proposalTimeline(path, item.number),
+    proposalLinks(path, item.number),
     active ? proposalThreads(path, item.number, null) : null,
   ]);
   const pendingCount = pendingCommentCount(threads);
@@ -171,7 +175,7 @@ async function Conversation({ path, detail, progress, hrefs, next }: {
         <Card className="p-4"><ProposalComposer path={path} detail={detail} progress={progress} pendingCount={pendingCount} /></Card>
       </div>
       <aside className="grid min-w-0 gap-2.5" aria-label="Proposal information">
-        <MergeStatus detail={detail} path={path} next={next} />
+        <MergeStatus detail={detail} path={path} next={next} links={links} />
         <Card className={sidebar}>
           <h2 className="font-semibold">Reviewers</h2>
           {reviews.size === 0 ? <p className={caption}>No reviews yet.</p> : [...reviews.values()].map((review) => {
@@ -183,6 +187,7 @@ async function Conversation({ path, detail, progress, hrefs, next }: {
           <h2 className="font-semibold">Closes</h2>
           <ul className="grid gap-1.5">{detail.issues.map((issue) => <li key={issue.number}><a className="hover:underline" href={projectHref(path, "/issues/[number]", { number: issue.number })}>#{issue.number} {issue.title}</a><span className={caption}> · {issue.state}</span></li>)}</ul>
         </Card>}
+        <LinkedProposals path={path} number={item.number} links={links} editable={detail.can_edit && active} />
       </aside>
     </div>
   );
@@ -292,7 +297,7 @@ function Activity({ path, entry, detail, hrefs, avatars }: {
   );
 }
 
-function MergeStatus({ detail, path, next }: { detail: ProposalDetail; path: string; next?: ProposalGroup }) {
+function MergeStatus({ detail, path, next, links }: { detail: ProposalDetail; path: string; next?: ProposalGroup; links: ProposalLinks }) {
   const item = detail.proposal;
   const gates = next?.gates;
   const grouped = detail.groups.length > 1;
@@ -313,6 +318,9 @@ function MergeStatus({ detail, path, next }: { detail: ProposalDetail; path: str
           <Gate pass={gates.approvals.satisfied}>{gates.approvals.count}/{gates.approvals.required} required approvals{next.approved_by.length > 0 && ` · ${next.approved_by.join(", ")}`}</Gate>
           <Gate pass={gates.conflicts.conflicted_change_ids.length === 0}>{gates.conflicts.conflicted_change_ids.length ? `${gates.conflicts.conflicted_change_ids.length} conflicted ${plural(gates.conflicts.conflicted_change_ids.length, "change")}${gates.conflicts.enforced ? " (merge blocked)" : " (allowed by policy)"}` : "No conflicts in the stack"}</Gate>
           <Gate pass={gates.signatures.unverified_change_ids.length === 0}>{gates.signatures.unverified_change_ids.length ? `${gates.signatures.unverified_change_ids.length} ${plural(gates.signatures.unverified_change_ids.length, "change")} without an accepted signature${gates.signatures.required ? " (signatures required)" : " (signatures optional)"}` : "All changes have accepted signatures"}</Gate>
+          {!gates.dependencies.satisfied
+            ? <Gate pass={false}><Blocking path={path} dependencies={gates.dependencies.unmerged} canEdit={detail.can_edit} /></Gate>
+            : links.outgoing.some((link) => link.kind === "depends_on") && <Gate pass>All dependencies merged</Gate>}
         </ul>
         {item.state === "open" && <MergeProposalControls path={path} detail={detail} />}
         {!gates.role.satisfied && <p className={caption}>Only {gates.role.required}s or users with a higher project role can merge.</p>}
@@ -330,6 +338,33 @@ const CHECKS: Record<NonNullable<ProposalGroup["gates"]>["checks"]["status"], { 
   missing: { label: "Checks needed for this candidate", caption: "A passing check of this exact base and tip is needed before merging." },
   failed: { label: "Checks failed", caption: "The check of this candidate failed; rerun it after a fix." },
 };
+
+/** The unmerged dependencies that block a merge, each with the reason. */
+function Blocking({ path, dependencies, canEdit }: { path: string; dependencies: UnmergedDependency[]; canEdit: boolean }) {
+  return (
+    <div className="min-w-0">
+      Waiting for {dependencies.length} {plural(dependencies.length, "dependency", "dependencies")} to merge
+      <ul className="mt-1 grid gap-1">
+        {dependencies.map((dependency) => (
+          <li key={`${dependency.path}#${dependency.number}`} className="wrap-anywhere">
+            <a className="underline" title={dependency.title} href={projectHref(dependency.path, "/proposals/[number]", { number: dependency.number })}>{proposalRef(path, dependency)}</a>
+            {" "}{blockingReason(dependency, canEdit)}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function blockingReason({ state, merged_groups: merged }: UnmergedDependency, canEdit: boolean): string {
+  const landed = merged > 0 ? `${merged} ${plural(merged, "group")} merged` : null;
+  if (state === "closed") {
+    const closed = landed ? `was closed with only ${landed}` : "was closed without merging";
+    return `${closed}. ${canEdit ? "Remove or replace the link." : "Its link must be removed or replaced."}`;
+  }
+  const waiting = state === "draft" ? "still a draft" : "still open";
+  return landed ? `is partly merged: ${landed}, the rest is ${waiting}.` : `is ${waiting}.`;
+}
 
 function Gate({ pass, children }: { pass: boolean; children: React.ReactNode }) {
   return <li className="flex items-baseline gap-1.5"><span aria-hidden className={pass ? "text-success" : "text-warning"}>{pass ? "✓" : "–"}</span>{children}</li>;

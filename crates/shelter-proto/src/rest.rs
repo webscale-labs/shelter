@@ -188,6 +188,19 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// The status of a sandbox check.
+    CheckStatus ("check status") {
+        Queued => "queued",
+        Running => "running",
+        Passed => "passed",
+        Failed => "failed",
+        TimedOut => "timed_out",
+        /// It could not run.
+        Error => "error",
+    }
+}
+
 /// The body of `POST …/projects/{owner}/{name}/proposals`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateProposal {
@@ -333,6 +346,9 @@ pub struct ProposalLink {
     pub number: u64,
     pub title: Text,
     pub state: ProposalState,
+    /// The check of its latest revision's head; `None` when none ran or waits to.
+    #[serde(default)]
+    pub checks: Option<CheckStatus>,
 }
 
 /// A signing key of the caller (`…/user/signing-keys`).

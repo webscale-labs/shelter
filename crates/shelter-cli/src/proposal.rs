@@ -24,8 +24,10 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::fmt;
 use std::io::Write as _;
 use std::path::Path;
+use std::str::FromStr;
 
 use futures::TryStreamExt as _;
 use itertools::Itertools as _;
@@ -48,13 +50,19 @@ use jj_lib::ref_name::RemoteName;
 use jj_lib::repo::Repo;
 use jj_lib::revset::RevsetExpression;
 use jj_lib::revset::RevsetStreamExt as _;
+use shelter_proto::http::is_valid_project_path;
 use shelter_proto::pb;
 use shelter_proto::refs::proposal_ref_name;
 use shelter_proto::rest::AUTHOR_CALLER;
+use shelter_proto::rest::AddProposalLink;
+use shelter_proto::rest::CheckStatus;
 use shelter_proto::rest::CreateProposal;
 use shelter_proto::rest::ProposalDetail;
 use shelter_proto::rest::ProposalGroup;
 use shelter_proto::rest::ProposalGroupState;
+use shelter_proto::rest::ProposalLink;
+use shelter_proto::rest::ProposalLinkKind;
+use shelter_proto::rest::ProposalLinks;
 use shelter_proto::rest::ProposalPatch;
 use shelter_proto::rest::ProposalSource;
 use shelter_proto::rest::ProposalSourceKind;
@@ -66,6 +74,7 @@ use crate::client::Client;
 use crate::client::ProposalQuery;
 use crate::client::ServerError;
 use crate::client::is_lost_pack_error;
+use crate::client::is_server_error;
 use crate::fetch;
 use crate::fetch::BookmarkScope;
 use crate::fetch::FetchScope;
@@ -88,6 +97,41 @@ fn proposal_state() -> impl clap::builder::TypedValueParser<Value = ProposalStat
     use clap::builder::TypedValueParser as _;
     clap::builder::PossibleValuesParser::new(ProposalState::ALL.iter().map(|state| state.as_str()))
         .try_map(|state| state.parse::<ProposalState>())
+}
+
+/// A proposal as `--depends-on` and `--related` name it: `owner/name#N`, or
+/// `#N` in the proposal's own project.
+#[derive(Clone, Debug)]
+struct ProposalRef {
+    path: Option<String>,
+    number: u64,
+}
+
+impl FromStr for ProposalRef {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const EXPECTED: &str = "write owner/name#N, or '#N' for a proposal of this project";
+        let (path, number) = text.rsplit_once('#').ok_or(EXPECTED)?;
+        if !path.is_empty() && !is_valid_project_path(path) {
+            return Err(EXPECTED);
+        }
+        let number = Some(number)
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|digits| digits.parse().ok())
+            .filter(|number| *number > 0)
+            .ok_or(EXPECTED)?;
+        Ok(Self {
+            path: (!path.is_empty()).then(|| path.to_owned()),
+            number,
+        })
+    }
+}
+
+impl fmt::Display for ProposalRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}#{}", self.path.as_deref().unwrap_or(""), self.number)
+    }
 }
 
 /// Work with proposals (Shelter's pull requests)
@@ -149,6 +193,17 @@ struct ProposeArgs {
     /// groups (can be repeated)
     #[arg(long, value_name = "REVSET")]
     cut: Vec<RevisionArg>,
+    /// Block merging until this proposal has merged (can be repeated)
+    ///
+    /// REF is `owner/name#N`, or `#N` in the same project. Quote `'#N'`: a
+    /// shell reads a word that starts with `#` as a comment.
+    #[arg(long, value_name = "REF")]
+    depends_on: Vec<ProposalRef>,
+    /// Link to this proposal for context only (can be repeated)
+    ///
+    /// REF is written as for `--depends-on`.
+    #[arg(long, value_name = "REF")]
+    related: Vec<ProposalRef>,
     /// Open a new proposal even if the stack contains a tracked one
     #[arg(long)]
     new: bool,
@@ -673,7 +728,7 @@ impl Proposer<'_> {
                 stack.len(),
                 self.to_bookmark()
             )?;
-            return Ok(());
+            return self.print_planned_links();
         };
         let request = CreateProposal {
             title,
@@ -786,8 +841,9 @@ impl Proposer<'_> {
 
     /// Tracks proposal `#number`, which the server opened at `head`, as
     /// `pr-N@<remote>` (committing `tx`, which holds the signed commits),
-    /// and forgets the published pending packs. A failure says that the
-    /// proposal exists and how to track it.
+    /// forgets the published pending packs, and adds the links. When tracking
+    /// fails, the links are still added, and the error says that the proposal
+    /// exists and how to track it.
     async fn track_created(
         &self,
         tx: WorkspaceCommandTransaction<'_>,
@@ -795,21 +851,20 @@ impl Proposer<'_> {
         number: u64,
         head: &CommitId,
     ) -> Result<(), CommandError> {
-        self.record_created(tx, repo_path, number, head)
-            .await
-            .map_err(|err| {
-                err.hinted(format!(
-                    "Proposal #{number} exists on the server, but isn't tracked here. Run `shl \
-                     pr fetch {number}` to track it."
-                ))
-            })?;
+        if let Err(err) = self.record_created(tx, repo_path, number, head).await {
+            self.add_links(number).await?;
+            return Err(err.hinted(format!(
+                "Proposal #{number} exists on the server, but isn't tracked here. Run `shl pr \
+                 fetch {number}` to track it."
+            )));
+        }
         writeln!(
             self.ui.status(),
             "Tracking proposal #{number} as {}.",
             RefName::new(&proposal_ref_name(number))
                 .to_remote_symbol(RemoteName::new(self.remote_name))
         )?;
-        self.print_link(number)
+        self.finish(number).await
     }
 
     /// The local steps of [`Self::track_created`]: `pr-N@<remote>` and its
@@ -856,7 +911,7 @@ impl Proposer<'_> {
     }
 
     /// Moves tracked proposal `#number` to `head`, then applies `-t`, `-m`,
-    /// `--draft`, and `--cut`.
+    /// `--draft`, `--cut`, `--depends-on`, and `--related`.
     async fn update(
         &mut self,
         workspace_command: &mut WorkspaceCommandHelper,
@@ -898,7 +953,7 @@ impl Proposer<'_> {
             for cut in &self.cuts {
                 writeln!(self.ui.status(), "Would add a cut point at {cut}.")?;
             }
-            return Ok(());
+            return self.print_planned_links();
         }
         let edited = !patch.is_empty() || !self.cuts.is_empty();
         if !patch.is_empty() {
@@ -920,7 +975,95 @@ impl Proposer<'_> {
                 revision_label(&detail.proposal)
             )?;
         }
-        self.print_link(number)
+        self.finish(number).await
+    }
+
+    /// The links of `--depends-on` and `--related`.
+    fn links(&self) -> impl Iterator<Item = (ProposalLinkKind, &ProposalRef)> {
+        let depends_on = self.args.depends_on.iter();
+        let related = self.args.related.iter();
+        depends_on
+            .map(|to| (ProposalLinkKind::DependsOn, to))
+            .chain(related.map(|to| (ProposalLinkKind::Related, to)))
+    }
+
+    fn print_planned_links(&self) -> Result<(), CommandError> {
+        for (kind, to) in self.links() {
+            writeln!(self.ui.status(), "Would add a link: {} {to}.", link_verb(kind))?;
+        }
+        Ok(())
+    }
+
+    /// Links proposal `#number` as `--depends-on` and `--related` ask. A
+    /// failure is printed and the next link still tried; returns the
+    /// references that failed.
+    async fn add_links(&self, number: u64) -> Result<Vec<String>, CommandError> {
+        let mut failed = vec![];
+        for (kind, to) in self.links() {
+            let verb = link_verb(kind);
+            match self.add_link(number, kind, to).await {
+                Ok(added) => writeln!(
+                    self.ui.status(),
+                    "Proposal #{number} {} {verb} {to}.",
+                    if added { "now" } else { "already" }
+                )?,
+                Err(err) => {
+                    writeln!(
+                        self.ui.warning_default(),
+                        "Proposal #{number} was not linked ({verb} {to}): {err:#}"
+                    )?;
+                    failed.push(to.to_string());
+                }
+            }
+        }
+        Ok(failed)
+    }
+
+    /// Adds one link to proposal `#number`; `false` if it has it already.
+    async fn add_link(
+        &self,
+        number: u64,
+        kind: ProposalLinkKind,
+        to: &ProposalRef,
+    ) -> anyhow::Result<bool> {
+        let request = AddProposalLink {
+            to: to.to_string(),
+            kind,
+        };
+        let err = match net(self.client.add_proposal_link(number, &request)).await {
+            Ok(_) => return Ok(true),
+            Err(err) => err,
+        };
+        if is_server_error(&err, "link_exists") {
+            let path = to.path.as_deref().unwrap_or(&self.entry.path);
+            let links = net(self.client.proposal_links(number)).await?;
+            if (links.outgoing.iter())
+                .any(|link| link.kind == kind && *link.path == *path && link.number == to.number)
+            {
+                return Ok(false);
+            }
+        }
+        Err(err)
+    }
+
+    /// The last steps for proposal `#number`, now on the server: its links
+    /// and `--web`. Fails if a link did.
+    async fn finish(&self, number: u64) -> Result<(), CommandError> {
+        let failed = self.add_links(number).await?;
+        if self.args.web {
+            writeln!(self.ui.stdout(), "{}", web_url(self.entry, number))?;
+        }
+        if failed.is_empty() {
+            return Ok(());
+        }
+        Err(user_error(format!(
+            "Proposal #{number} is on the server, but could not be linked to {}",
+            failed.join(", ")
+        ))
+        .hinted(format!(
+            "Add the missing links on its page: {}",
+            web_url(self.entry, number)
+        )))
     }
 
     /// Proposes bookmark `bookmark`: pushes it if it moved (with the checks
@@ -1031,7 +1174,7 @@ impl Proposer<'_> {
                 name.as_symbol(),
                 self.to_bookmark()
             )?;
-            return Ok(());
+            return self.print_planned_links();
         }
         let request = CreateProposal {
             title,
@@ -1051,14 +1194,15 @@ impl Proposer<'_> {
             detail.proposal.title,
             name.as_symbol()
         )?;
-        self.print_link(number)
+        self.finish(number).await
     }
+}
 
-    fn print_link(&self, number: u64) -> Result<(), CommandError> {
-        if self.args.web {
-            writeln!(self.ui.stdout(), "{}", web_url(self.entry, number))?;
-        }
-        Ok(())
+/// What a proposal's own link of `kind` says about the other proposal.
+fn link_verb(kind: ProposalLinkKind) -> &'static str {
+    match kind {
+        ProposalLinkKind::DependsOn => "depends on",
+        ProposalLinkKind::Related => "relates to",
     }
 }
 
@@ -1307,8 +1451,15 @@ async fn cmd_view(
         writeln!(ui.stdout(), "{url}")?;
         return Ok(());
     }
-    let detail = net(client.proposal(number)).await.map_err(user_error)?;
-    write_detail(&mut ui.stdout(), &detail, &url)?;
+    let (detail, links) = net(futures::future::try_join(
+        client.proposal(number),
+        client.proposal_links(number),
+    ))
+    .await
+    .map_err(user_error)?;
+    let mut out = ui.stdout();
+    write_detail(&mut out, &detail, &url)?;
+    write_links(&mut out, links, &entry.path)?;
     Ok(())
 }
 
@@ -1407,6 +1558,60 @@ fn write_detail(
         }
     }
     Ok(())
+}
+
+/// Renders the links in `shl pr view` of a proposal of the project at `path`:
+/// its dependencies, its dependents, then the related proposals, each once.
+fn write_links(
+    out: &mut dyn std::io::Write,
+    links: ProposalLinks,
+    path: &str,
+) -> std::io::Result<()> {
+    let split = |links: Vec<ProposalLink>| -> (Vec<_>, Vec<_>) {
+        (links.into_iter()).partition(|link| link.kind == ProposalLinkKind::DependsOn)
+    };
+    let (dependencies, mut related) = split(links.outgoing);
+    let (dependents, theirs) = split(links.incoming);
+    let own = related.len();
+    for link in theirs {
+        let linked = (related[..own].iter())
+            .any(|other| other.path == link.path && other.number == link.number);
+        if !linked {
+            related.push(link);
+        }
+    }
+    if dependencies.is_empty() && dependents.is_empty() && related.is_empty() {
+        return Ok(());
+    }
+    let lines = (dependencies.iter().map(|link| ("depends on", link)))
+        .chain(dependents.iter().map(|link| ("needed by", link)))
+        .chain(related.iter().map(|link| ("related to", link)));
+    writeln!(out)?;
+    writeln!(out, "Linked proposals:")?;
+    for (label, link) in lines {
+        let project = if *link.path == *path { "" } else { &*link.path };
+        write!(
+            out,
+            "  {label} {project}#{} {} ({}",
+            link.number, link.title, link.state
+        )?;
+        if let Some(checks) = link.checks {
+            write!(out, ", {}", checks_label(checks))?;
+        }
+        writeln!(out, ")")?;
+    }
+    Ok(())
+}
+
+fn checks_label(status: CheckStatus) -> &'static str {
+    match status {
+        CheckStatus::Queued => "checks queued",
+        CheckStatus::Running => "checks running",
+        CheckStatus::Passed => "checks passed",
+        CheckStatus::Failed => "checks failed",
+        CheckStatus::TimedOut => "checks timed out",
+        CheckStatus::Error => "checks could not run",
+    }
 }
 
 async fn cmd_checkout(

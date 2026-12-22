@@ -51,8 +51,8 @@
 //!    that rebased without conflicts move to their new commits (`proposal_review_commits`), each
 //!    group records a `group_merged` event, and the final group merges the proposal (`merged_at`,
 //!    `last_op_seq`, a `state_changed` event, and with `close_issues` its linked issues close).
-//!    The intent is cleared, and the projects of the proposals that depend on this one have their
-//!    live stamps touched ([`links::touch_dependents`]). The indexer then runs with the merger as
+//!    The intent is cleared, and the projects of the proposals linked with this one have their
+//!    live stamps touched ([`links::touch_linked`]). The indexer then runs with the merger as
 //!    actor and records the operation's revision as `group_merged` ([`indexer`]).
 //!
 //!    A frozen group's fields mean exactly: `merged_base_commit_id` is the target before the
@@ -1605,7 +1605,7 @@ pub(super) async fn finalize(
     }
     edit.update(&txn).await?;
     txn.commit().await?;
-    links::touch_dependents(state, proposal_id).await;
+    links::touch_linked(state, proposal_id).await;
     Ok(())
 }
 

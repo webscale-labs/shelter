@@ -20,15 +20,15 @@
 //! - A `depends_on` link blocks every merge group of its `from` proposal until the whole `to`
 //!   proposal has merged ([`unmerged_dependencies`], for
 //!   [`stack::DependencyGate`](super::stack::DependencyGate)). A closed one keeps blocking until
-//!   the link is removed. What changes the state of a proposal calls [`touch_dependents`] after
-//!   its commit.
+//!   the link is removed.
+//! - What changes the state of a proposal calls [`touch_linked`] after its commit, since the
+//!   pages of the proposals at the other ends of its links show it.
 
 use std::collections::HashMap;
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
-    FromQueryResult, JoinType, QueryFilter, QuerySelect, RelationTrait,
+    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DbErr, EntityTrait, FromQueryResult,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -37,7 +37,8 @@ use super::rows;
 use super::service;
 use super::stack::UnmergedDependency;
 use crate::AppState;
-use crate::server::entities::{project, proposal, proposal_link, user, work_item};
+use crate::server::ci::{self, CheckStatus};
+use crate::server::entities::{proposal, proposal_link, user};
 use crate::server::enums::{ProposalEventKind, ProposalLinkKind, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects;
@@ -119,6 +120,8 @@ pub struct ProposalLink {
     pub number: i64,
     pub title: String,
     pub state: ProposalState,
+    /// The check of its latest revision's head; `None` when none ran or waits to.
+    pub checks: Option<CheckStatus>,
 }
 
 /// The links of a proposal, each list with `depends_on` links first, then by project and number.
@@ -134,24 +137,25 @@ pub struct ProposalLinks {
 /// The links of proposal `#number` of the project at `path`, in both directions.
 pub async fn list(state: &AppState, path: &ProjectPath, number: i32) -> ApiResult<ProposalLinks> {
     let row = service::find_row(state, path, number).await?;
-    Ok(links_of(&state.db, &row.proposal.id).await?)
+    Ok(links_of(state, &row.proposal.id).await?)
 }
 
-async fn links_of<C: ConnectionTrait>(
-    db: &C,
-    proposal_id: &ProposalId,
-) -> Result<ProposalLinks, DbErr> {
+async fn links_of(state: &AppState, proposal_id: &ProposalId) -> Result<ProposalLinks, DbErr> {
+    let checks = ci::run_status_sql("q.id", "r.head_commit_id", "?2");
     let ends = async |own: &str, other: &str| {
         ProposalLink::find_by_statement(statement(
             format!(
-                "SELECT l.kind, p.path, w.scoped_id AS number, q.name AS title, q.state
+                "SELECT l.kind, p.path, w.scoped_id AS number, q.name AS title, q.state,
+                     {checks} AS checks
                  FROM proposal_links l JOIN proposals q ON q.id = l.{other}
                  JOIN work_items w ON w.id = q.work_item_id JOIN projects p ON p.id = w.project_id
-                 WHERE l.{own} = ? ORDER BY l.kind, p.path, w.scoped_id"
+                 LEFT JOIN proposal_revisions r ON r.proposal_id = q.id AND r.version =
+                     (SELECT max(version) FROM proposal_revisions WHERE proposal_id = q.id)
+                 WHERE l.{own} = ?1 ORDER BY l.kind, p.path, w.scoped_id"
             ),
-            [proposal_id.as_str().into()],
+            [proposal_id.as_str().into(), state.ci.is_some().into()],
         ))
-        .all(db)
+        .all(&state.db)
         .await
     };
     Ok(ProposalLinks {
@@ -186,12 +190,13 @@ pub async fn add(
             .one(&txn)
             .await?
         {
+            let verb = match link.kind {
+                ProposalLinkKind::DependsOn => "depends on",
+                ProposalLinkKind::Related => "relates to",
+            };
             return Err(ApiError::conflict(
                 "link_exists",
-                format!(
-                    "proposal #{number} already links to {to} as {}",
-                    link.kind.as_str()
-                ),
+                format!("proposal #{number} already {verb} {to}"),
             ));
         }
         if input.kind == ProposalLinkKind::DependsOn && depends_on(&txn, &to_id, &from_id).await? {
@@ -222,7 +227,7 @@ pub async fn add(
         from_id
     };
     touch(state, path, &to).await;
-    Ok(links_of(&state.db, &from_id).await?)
+    Ok(links_of(state, &from_id).await?)
 }
 
 /// Removes the link from proposal `#number` of the project at `path` to `to` as `caller`; gives
@@ -263,7 +268,7 @@ pub async fn remove(
         from_id
     };
     touch(state, path, to).await;
-    Ok(links_of(&state.db, &from_id).await?)
+    Ok(links_of(state, &from_id).await?)
 }
 
 /// Whether the proposal `start` depends on `end`, directly or through other proposals.
@@ -330,34 +335,33 @@ pub(super) async fn unmerged_dependencies<'a, C: ConnectionTrait>(
     Ok(unmerged)
 }
 
-/// Touches the live stamps of the projects with a proposal that depends on `proposal_id`, whose
-/// merge gates show its state. Call after the commit that changed the state; a failure is
-/// logged, since that change is done.
-pub(super) async fn touch_dependents(state: &AppState, proposal_id: &ProposalId) {
-    let paths = proposal_link::Entity::find()
-        .select_only()
-        .column(project::Column::Path)
-        .distinct()
-        .join(
-            JoinType::InnerJoin,
-            proposal_link::Relation::FromProposal.def(),
-        )
-        .join(JoinType::InnerJoin, proposal::Relation::WorkItem.def())
-        .join(JoinType::InnerJoin, work_item::Relation::Project.def())
-        .filter(proposal_link::Column::ToProposalId.eq(proposal_id.clone()))
-        .filter(proposal_link::Column::Kind.eq(ProposalLinkKind::DependsOn))
-        .into_tuple::<String>()
-        .all(&state.db)
-        .await;
-    match paths {
-        Ok(paths) => {
-            for path in paths {
+/// Touches the live stamps of the projects with a proposal at the other end of a link of
+/// `proposal_id`, whose merge gates and links show its state. Call after the commit that changed
+/// the state; a failure is logged, since that change is done.
+pub(super) async fn touch_linked(state: &AppState, proposal_id: &ProposalId) {
+    #[derive(FromQueryResult)]
+    struct Linked {
+        path: String,
+    }
+    let linked = Linked::find_by_statement(statement(
+        "SELECT p.path FROM projects p JOIN work_items w ON w.project_id = p.id
+         JOIN proposals q ON q.work_item_id = w.id WHERE q.id IN (
+             SELECT from_proposal_id FROM proposal_links WHERE to_proposal_id = ?1 UNION
+             SELECT to_proposal_id FROM proposal_links WHERE from_proposal_id = ?1
+         ) GROUP BY p.path",
+        [proposal_id.as_str().into()],
+    ))
+    .all(&state.db)
+    .await;
+    match linked {
+        Ok(linked) => {
+            for Linked { path } in linked {
                 state.live.touch(&path).await;
             }
         }
         Err(err) => tracing::warn!(
             proposal = %proposal_id,
-            "the pages of dependent proposals missed an update: {err}"
+            "the pages of linked proposals missed an update: {err}"
         ),
     }
 }

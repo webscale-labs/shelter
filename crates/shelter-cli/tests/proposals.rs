@@ -30,6 +30,9 @@ use shelter_proto::pb::ref_update_result::Outcome;
 use tempfile::TempDir;
 
 const PROJECT: &str = "alice/demo";
+/// Another project of the server, of which it knows only the proposals in
+/// [`ServerState::others`].
+const OTHER: &str = "bob/api";
 
 impl Shl {
     /// The template `template` for the single revision `revset`.
@@ -61,6 +64,9 @@ struct ServerState {
     uploaded: HashSet<String>,
     /// Proposals opened over REST.
     rest: Vec<MockProposal>,
+    /// The titles of the proposals of [`OTHER`], by number.
+    others: BTreeMap<u64, String>,
+    links: Vec<MockLink>,
     /// The pack lists of the accepted anonymous creates.
     created_packs: Vec<Vec<String>>,
     /// Fail the next `POST proposals` with this error code.
@@ -90,6 +96,13 @@ struct MockProposal {
     revisions: Vec<Vec<u8>>,
     /// How many of the merge groups are merged.
     merged: usize,
+}
+
+/// A link between two proposals, each a project path and a number.
+struct MockLink {
+    from: (String, u64),
+    to: (String, u64),
+    kind: String,
 }
 
 struct MockCommit {
@@ -300,6 +313,64 @@ impl ServerState {
         Ok(self.detail(&self.rest[number as usize - 1]))
     }
 
+    fn title_of(&self, (path, number): &(String, u64)) -> Option<&str> {
+        if path == OTHER {
+            return self.others.get(number).map(String::as_str);
+        }
+        (path == PROJECT)
+            .then(|| self.rest.get(*number as usize - 1))
+            .flatten()
+            .map(|proposal| proposal.title.as_str())
+    }
+
+    /// `GET …/proposals/{n}/links`; linked proposals with an even number
+    /// have a failed check.
+    fn links_of(&self, end: &(String, u64)) -> serde_json::Value {
+        let show = |link: &MockLink, other: &(String, u64)| {
+            serde_json::json!({
+                "kind": link.kind,
+                "path": other.0,
+                "number": other.1,
+                "title": self.title_of(other).unwrap(),
+                "state": "open",
+                "checks": (other.1 % 2 == 0).then_some("failed"),
+            })
+        };
+        let outgoing = self.links.iter().filter(|link| link.from == *end);
+        let incoming = self.links.iter().filter(|link| link.to == *end);
+        serde_json::json!({
+            "outgoing": outgoing.map(|link| show(link, &link.to)).collect::<Vec<_>>(),
+            "incoming": incoming.map(|link| show(link, &link.from)).collect::<Vec<_>>(),
+        })
+    }
+
+    /// `POST …/proposals/{n}/links`, with the server's refusals.
+    fn add_link(
+        &mut self,
+        from: (String, u64),
+        request: &serde_json::Value,
+    ) -> (&'static str, serde_json::Value) {
+        let refuse = |status, code: &str| {
+            let message = format!("refused by {code}");
+            (status, serde_json::json!({"code": code, "message": message}))
+        };
+        let (path, number) = request["to"].as_str().unwrap().rsplit_once('#').unwrap();
+        let path = if path.is_empty() { PROJECT } else { path };
+        let to = (path.to_owned(), number.parse().unwrap());
+        if self.title_of(&to).is_none() {
+            return refuse("404 Not Found", "proposal_not_found");
+        }
+        if (self.links.iter()).any(|link| link.from == from && link.to == to) {
+            return refuse("409 Conflict", "link_exists");
+        }
+        self.links.push(MockLink {
+            from: from.clone(),
+            to,
+            kind: request["kind"].as_str().unwrap().to_owned(),
+        });
+        ("201 Created", self.links_of(&from))
+    }
+
     /// The REST API under `/api/v1/projects/{PROJECT}/`.
     fn rest(
         &mut self,
@@ -359,6 +430,17 @@ impl ServerState {
                 Some(proposal) => ("200 OK", self.detail(proposal)),
                 None => not_found(),
             },
+            ("GET" | "POST", ["proposals", n, "links"]) => {
+                let Some(index) = find(n).filter(|i| *i < self.rest.len()) else {
+                    return not_found();
+                };
+                let end = (PROJECT.to_owned(), index as u64 + 1);
+                if method == "POST" {
+                    self.add_link(end, &serde_json::from_slice(body).unwrap())
+                } else {
+                    ("200 OK", self.links_of(&end))
+                }
+            }
             ("PATCH", ["proposals", n]) => {
                 let Some(index) = find(n).filter(|i| *i < self.rest.len()) else {
                     return not_found();
@@ -1443,6 +1525,168 @@ fn group_numbers_skip_merged_groups() {
     assert!(
         stderr.contains("Proposal #1 has 1 unmerged merge groups"),
         "{stderr}"
+    );
+}
+
+/// A repository with a described change to propose, against a server where
+/// [`OTHER`] has the proposals 1 and 2.
+fn linkable(shl: &Shl, tmp: &TempDir, server: &MockServer) -> PathBuf {
+    let alice = published_repo(shl, tmp, &server.project_url());
+    server.state.lock().unwrap().others = BTreeMap::from([
+        (1, "Serve links".to_owned()),
+        (2, "Speed up".to_owned()),
+    ]);
+    shl.ok(&alice, &["describe", "-m", "one"]);
+    std::fs::write(alice.join("one.txt"), "one\n").unwrap();
+    alice
+}
+
+/// `--depends-on` and `--related` link a proposal to ones of its own and of
+/// another project, on create and on update; a link it has already is fine
+/// in the same kind only.
+#[test]
+fn links_proposals_of_two_projects() {
+    let server = MockServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let alice = linkable(&shl, &tmp, &server);
+    let links = || -> Vec<String> {
+        let state = server.state.lock().unwrap();
+        (state.links.iter())
+            .map(|link| format!("{:?} {} {:?}", link.from, link.kind, link.to))
+            .collect()
+    };
+
+    // Malformed references are refused before anything is sent, and a dry
+    // run sends nothing.
+    let writes = server.writes();
+    for reference in ["41", "#0", "#x", "bob#1", "bob/api"] {
+        let stderr = shl.fails(&alice, &["pr", "--depends-on", reference]);
+        assert!(stderr.contains("write owner/name#N"), "{reference}: {stderr}");
+    }
+    let (_, stderr) = shl.ok(&alice, &["pr", "--depends-on", "bob/api#1", "--dry-run"]);
+    assert!(
+        stderr.contains("Would add a link: depends on bob/api#1."),
+        "{stderr}"
+    );
+    assert_eq!(server.writes(), writes);
+
+    let (_, stderr) = shl.ok(
+        &alice,
+        &["pr", "--depends-on", "bob/api#1", "--related", "bob/api#2"],
+    );
+    assert!(stderr.contains("Created proposal #1: one."), "{stderr}");
+    assert!(
+        stderr.contains("Proposal #1 now depends on bob/api#1."),
+        "{stderr}"
+    );
+    let expected = [
+        r#"("alice/demo", 1) depends_on ("bob/api", 1)"#,
+        r#"("alice/demo", 1) related ("bob/api", 2)"#,
+    ];
+    assert_eq!(links(), expected);
+
+    // On update, also of an unchanged proposal: the same link again changes
+    // nothing, and in the other kind it is refused.
+    let (_, stderr) = shl.ok(&alice, &["pr", "--depends-on", "bob/api#1"]);
+    assert!(
+        stderr.contains("Proposal #1 already depends on bob/api#1."),
+        "{stderr}"
+    );
+    let stderr = shl.fails(&alice, &["pr", "--related", "bob/api#1"]);
+    assert!(stderr.contains("`link_exists`"), "{stderr}");
+    assert_eq!(links(), expected);
+
+    // `#N` is a proposal of the same project, here for a bookmark proposal.
+    shl.ok(&alice, &["new", "main", "-m", "two"]);
+    std::fs::write(alice.join("two.txt"), "two\n").unwrap();
+    shl.ok(&alice, &["bookmark", "create", "feat", "-r", "@"]);
+    let (_, stderr) = shl.ok(&alice, &["pr", "-b", "feat", "--depends-on", "#1"]);
+    assert!(stderr.contains("Proposal #2 now depends on #1."), "{stderr}");
+    let (_, stderr) = shl.ok(
+        &alice,
+        &["pr", "-b", "feat", "--depends-on=#1", "--related=bob/api#1"],
+    );
+    assert!(stderr.contains("Proposal #2 already depends on #1."), "{stderr}");
+    assert_eq!(
+        links()[2..],
+        [
+            r#"("alice/demo", 2) depends_on ("alice/demo", 1)"#,
+            r#"("alice/demo", 2) related ("bob/api", 1)"#,
+        ]
+    );
+}
+
+/// When a link of a new proposal fails, the proposal stays and is tracked,
+/// the other links are added, and the command names the failure and fails.
+#[test]
+fn a_failed_link_keeps_the_new_proposal() {
+    let server = MockServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let alice = linkable(&shl, &tmp, &server);
+    let stderr = shl.fails(
+        &alice,
+        &[
+            "pr",
+            "--depends-on",
+            "bob/api#9",
+            "--depends-on",
+            "bob/api#1",
+            "--related",
+            "carol/gone#1",
+        ],
+    );
+    assert!(stderr.contains("Created proposal #1: one."), "{stderr}");
+    assert!(
+        stderr.contains("Proposal #1 was not linked (depends on bob/api#9): refused by"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Proposal #1 now depends on bob/api#1."),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("could not be linked to bob/api#9, carol/gone#1"),
+        "{stderr}"
+    );
+    assert_eq!(server.state.lock().unwrap().links.len(), 1);
+    assert!(tracking_file(&alice).unwrap().contains("number = 1"));
+}
+
+/// `view` lists the dependencies, the dependents, then the related
+/// proposals, each once, and nothing about links without any.
+#[test]
+fn view_lists_the_links() {
+    let server = MockServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let alice = linkable(&shl, &tmp, &server);
+    shl.ok(&alice, &["pr"]);
+    let (stdout, _) = shl.ok(&alice, &["pr", "view", "1"]);
+    assert!(!stdout.contains("Linked proposals"), "{stdout}");
+
+    shl.ok(&alice, &["pr", "--new", "-t", "Two"]);
+    let link = |from: (&str, u64), kind: &str, to: (&str, u64)| MockLink {
+        from: (from.0.to_owned(), from.1),
+        to: (to.0.to_owned(), to.1),
+        kind: kind.to_owned(),
+    };
+    server.state.lock().unwrap().links = vec![
+        link((PROJECT, 1), "related", (OTHER, 1)),
+        link((OTHER, 1), "related", (PROJECT, 1)),
+        link((PROJECT, 1), "depends_on", (OTHER, 2)),
+        link((PROJECT, 2), "depends_on", (PROJECT, 1)),
+    ];
+    let (stdout, _) = shl.ok(&alice, &["pr", "view", "1"]);
+    assert!(
+        stdout.ends_with(
+            "\nLinked proposals:\
+             \n  depends on bob/api#2 Speed up (open, checks failed)\
+             \n  needed by #2 Two (open, checks failed)\
+             \n  related to bob/api#1 Serve links (open)\n"
+        ),
+        "{stdout}"
     );
 }
 

@@ -296,6 +296,7 @@ async fn links_show_at_both_ends_until_the_linking_side_removes_them() {
         "number": 1,
         "title": "P1 of bob/api",
         "state": "open",
+        "checks": null,
     });
     assert_eq!(links["outgoing"][0], expected);
     assert_eq!(
@@ -342,6 +343,59 @@ async fn links_show_at_both_ends_until_the_linking_side_removes_them() {
         ]
     );
     assert!(f.link_events(API, 1).await.is_empty());
+}
+
+#[tokio::test]
+async fn links_show_the_check_of_the_latest_head() {
+    let f = Fixture::new(WEB, API).await;
+    f.open(WEB, &f.alice, 1).await;
+    f.open(API, &f.bob, 1).await;
+    f.open(API, &f.bob, 2).await;
+    f.linked(WEB, 1, "bob/api#1", "depends_on").await;
+    f.linked(WEB, 1, "bob/api#2", "related").await;
+    f.linked(API, 1, "alice/web#1", "related").await;
+    // Both ends show checks, each its own.
+    let checks = async || {
+        let (status, links) = f
+            .at(WEB, &f.carol, "GET", "proposals/1/links", None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{links}");
+        assert_eq!(links["incoming"][0]["checks"], links["outgoing"][0]["checks"]);
+        [0, 1].map(|index| links["outgoing"][index]["checks"].clone())
+    };
+    let run = async |number: u8, status: &str| {
+        let head = f.detail(API, number).await["proposal"]["head_commit_id"].clone();
+        let sql = "INSERT INTO proposal_ci_runs (proposal_id, commit_id, status)
+             SELECT r.proposal_id, r.head_commit_id, ?2 FROM proposal_revisions r
+             JOIN proposals q ON q.id = r.proposal_id JOIN work_items w ON w.id = q.work_item_id
+             WHERE r.head_commit_id = ?1 AND w.scoped_id = ?3 AND w.project_id =
+                 (SELECT id FROM projects WHERE path = 'bob/api')
+             ON CONFLICT DO UPDATE SET status = excluded.status";
+        let values = [
+            head.as_str().unwrap().into(),
+            status.into(),
+            i32::from(number).into(),
+        ];
+        let done = f.state.db.execute_raw(statement(sql, values)).await.unwrap();
+        assert_eq!(done.rows_affected(), 1);
+    };
+    run(1, "running").await;
+    assert_eq!(checks().await, [json!("running"), Value::Null]);
+    run(1, "failed").await;
+    run(2, "timed_out").await;
+    assert_eq!(checks().await, [json!("failed"), json!("timed_out")]);
+
+    // A push makes a new head, which no check has covered.
+    let head = f.detail(API, 1).await["proposal"]["head_commit_id"].clone();
+    let head = hex::decode(head.as_str().unwrap()).unwrap().into();
+    let base = f.detail(API, 1).await["proposal"]["base_commit_id"].clone();
+    let base = hex::decode(base.as_str().unwrap()).unwrap().into();
+    let mut objects = Objects::new();
+    let files = [("a.txt", "a\n"), ("p1.txt", "again\n")];
+    let pushed = objects.commit_files(11, &[&base], "p", &files);
+    let updates = vec![update("p1", Some(&head), Some(&pushed))];
+    super::push_pack(&f.app, API, objects.finish(), updates).await;
+    assert_eq!(checks().await, [Value::Null, json!("timed_out")]);
 }
 
 #[tokio::test]
@@ -750,7 +804,7 @@ async fn ready_to_merge_leaves_out_blocked_proposals_and_pages_the_rest() {
 }
 
 #[tokio::test]
-async fn dependents_refresh_when_a_dependency_lands_or_closes() {
+async fn linked_projects_refresh_when_a_proposal_lands_or_closes() {
     let f = Fixture::new(WEB, API).await;
     f.open(WEB, &f.alice, 1).await;
     for n in 1..=3 {
@@ -775,5 +829,11 @@ async fn dependents_refresh_when_a_dependency_lands_or_closes() {
     let deletion = vec![update("p3", Some(&head), None)];
     super::push_pack(&f.app, API, Objects::new().finish(), deletion).await;
     assert_eq!(f.detail(API, 3).await["proposal"]["state"], "closed");
-    assert!(stamp() > merged);
+    let deleted = stamp();
+    assert!(deleted > merged);
+
+    // The pages of a dependency show the state of its dependents.
+    let before = f.state.live.stamp(API);
+    f.set_state(WEB, 1, "closed").await;
+    assert!(f.state.live.stamp(API) > before);
 }

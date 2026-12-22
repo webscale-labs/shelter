@@ -34,7 +34,7 @@
 //! anonymous proposal that has a revision and no merge in flight (reason `ref_deleted`: a close
 //! whose rows never committed, or a reopen whose ref never published). A proposal the indexer
 //! closes has its latest head and base pinned ([`service::pin_latest`]), and the projects of the
-//! proposals that depend on it have their live stamps touched ([`links::touch_dependents`]).
+//! proposals linked with it have their live stamps touched ([`links::touch_linked`]).
 //!
 //! When sandbox CI is configured, the same transaction also queues its jobs: a `trunk` job for
 //! every operation that moved the default bookmark to a resolved commit (server merges included),
@@ -805,7 +805,7 @@ impl Run<'_> {
                     ..
                 } => {
                     self.active.retain(|row| row.proposal.id != proposal_id);
-                    links::touch_dependents(self.state, &proposal_id).await;
+                    links::touch_linked(self.state, &proposal_id).await;
                     // A closed proposal's recorded history stays readable (D4), even when its
                     // target moves on without it.
                     service::pin_latest(self.state, self.project, &proposal_id, number).await;

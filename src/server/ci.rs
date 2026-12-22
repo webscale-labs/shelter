@@ -375,6 +375,22 @@ async fn read_run(
     .map(|row| row.map(CheckRun::from))
 }
 
+/// An SQL expression: the [`CheckStatus`] of the run of a proposal's commit that [`read_run`]
+/// picks, or `NULL` without one. The arguments are SQL expressions: the proposal's ID, the commit
+/// ID, and whether this server runs CI.
+pub(crate) fn run_status_sql(proposal: &str, commit: &str, enabled: &str) -> String {
+    let run = format!(
+        "SELECT status FROM proposal_ci_runs WHERE proposal_id = {proposal} AND commit_id = {commit}"
+    );
+    let job = format!("FROM sandbox_jobs WHERE proposal_id = {proposal} AND commit_id = {commit}");
+    format!(
+        "coalesce(({run} AND status = 'running'),
+             (SELECT 'queued' {job} AND status IN ('queued', 'running') AND {enabled} LIMIT 1),
+             ({run}),
+             (SELECT status {job} AND status = 'error' LIMIT 1))"
+    )
+}
+
 pub(crate) async fn recorded_run(
     db: &DatabaseConnection,
     proposal: &str,

@@ -1018,7 +1018,7 @@ pub async fn update(
         }
         txn.commit().await?;
         if transition.is_some() {
-            links::touch_dependents(state, &proposal.id).await;
+            links::touch_linked(state, &proposal.id).await;
         }
         if reopened {
             index(state, &target.project, &target.row.id, None).await;

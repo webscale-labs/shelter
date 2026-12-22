@@ -45,6 +45,7 @@ Extend `shelter.v1` ([crates/shelter-proto/proto/shelter/v1/api.proto](../crates
 ```text
 shl pr [-r REVSET | -b BOOKMARK] [--to BOOKMARK]
        [-t TITLE] [-m BODY] [--draft] [--cut REVSET]...
+       [--depends-on REF]... [--related REF]...
        [--new] [--dry-run] [--web]
 shl pr <NUMBER> [-r REVSET] [--dry-run]
 shl pr list [--mine | --state open|draft|merged|closed]
@@ -53,6 +54,8 @@ shl pr fetch <NUMBER>
 shl pr checkout <NUMBER> [--group N]
 shl pr untrack <NUMBER>
 ```
+
+`--depends-on` and `--related` link the proposal to others ([linked-proposals.md](linked-proposals.md)), also when it is updated. `REF` is `owner/name#N`, or `'#N'` (quoted, since a shell reads `#` as a comment) in the same project. `shl pr view` lists the links.
 
 ### Smart create-or-update resolution (`shl pr`)
 Target revision defaults to `@` if non-empty, else `@-` (overridden by `-r REVSET`). When `-b BOOKMARK` is given, it opens a bookmark-backed proposal. Otherwise:
@@ -209,6 +212,7 @@ Figma reference (`Toddframes`, page `306:7310`):
   - **Ready to merge** card (scoped to **`Ready to merge · Group N`** when >1 group exists): gate checklist (`Checks passing`, `Approved by … (preserved)`, `No conflicts with trunk`, `All changes signed`), primary **`Merge all changes individually`** / **`Merge Group N (K changes)`** button, secondary **`Squash into one change`** / **`Squash Group N into 1 change`** button (plus a `Merge Groups N–M` shortcut when consecutive groups are ready). On the **Contributor view** (`306:10773`), merge buttons are disabled with a lock explanation. On the **Merged** view (`306:10472`), replaced by a `Merged into trunk` summary card.
   - **Reviewers** card (with per-group status such as `Groups 1–2` when stacked).
   - **Closes** card (linked issues with upvote badge; stays open until final group merges).
+  - **Linked proposals** card ([linked-proposals.md](linked-proposals.md#proposal-page)): `Depends on`, `Needed by`, then `Related`, with an add field and remove buttons for the author and maintainers.
   - **Bookmark / Source ref** card (`ssh-signing` for bookmarks; `pr-41` with `"Anonymous · auto-deleted on final merge · shl pr checkout 41"` for anonymous proposals).
 
 #### 2. Files tab (`306:9448`, `413:3492`)
@@ -343,6 +347,7 @@ Scope: everything except Section 5's React UI. The Treat RPCs and REST endpoints
   - `service.rs` (module doc): `create`, `update` (title, body, `draft`/`open`/`closed`, reopen), `set_cut` (add, or move with `replaces`), `remove_cut`, `list`, `detail`. An anonymous create reads its stack from the commit graph plus the uploaded packs before they are published, so `empty_proposal` and `bad_cut` precede every write; its `pr-N` publish runs after the rows commit, and a failed publish deletes them. Closing an anonymous proposal publishes the deletion of `pr-N` (pinning its head); reopening recreates it at the latest revision's head. Writes hold `indexer::lock`. Gates use the caller's role (`admin` for a server admin or the owner, else an accepted collaborator's role) and approvals from `proposal_reviews` (author excluded); a missing target or source bookmark, or an unreadable stack, is the summary's `gate_error` (`target_missing`, `source_missing`, `stack_unavailable`), and the stack shown is then the latest revision's.
   - `dto.rs`: `ProposalSummary` (`number`, `source_ref`, `source_kind`, `state`, `head_commit_id`, `base_commit_id`, `revision`, counts, `next_group_mergeable`, `gate_error`, `closes`), `ProposalPage { proposals, more }`, `ProposalDetail { proposal: ProposalSummary, body, issues, latest_revision, commits, groups, cut_issues, can_edit }`, snake_case on the wire (as are the stack engine's gate types).
   - REST (`src/server/rest.rs` module doc): `GET proposals?state=&author=&source_ref=&offset=&limit=` → `ProposalPage`; `GET proposals/{n}`, `POST proposals` (`201`), `PATCH proposals/{n}`, `PUT proposals/{n}/cuts/{change_id}` (`{ "replaces"? }`), `DELETE proposals/{n}/cuts/{change_id}` → `ProposalDetail`. Error codes: `proposal_not_found`, `proposal_exists`, `proposal_merged`, `proposal_closed`, `not_allowed` (403), `bad_cut`, `cut_not_found`, `bad_title`, `bad_source`, `bad_state`, `bad_commit_id`, `unknown_commit`, `empty_proposal`, `issue_not_found`, `bookmark_not_found`, `bookmark_conflicted`, `target_missing`, `source_missing`, `stack_too_large`, `stale_state`.
+  - Links (`links.rs`, [linked-proposals.md](linked-proposals.md)): `GET proposals/{n}/links` → `ProposalLinks { outgoing, incoming }`, each `{ kind, path, number, title, state, checks }`; `POST proposals/{n}/links` with `{ "to": "owner/name#N", "kind": "depends_on"|"related" }` (`201`; `#N` names a proposal of the same project) and `DELETE proposals/{n}/links/{owner}/{name}/{m}` → the updated `ProposalLinks`. `checks` is the status of the check of the latest revision's head (`queued`, `running`, `passed`, `failed`, `timed_out`, `error`), or `null` without one. Error codes: `bad_reference`, `bad_project_path`, `project_not_found`, `proposal_not_found`, `self_link`, `link_exists`, `link_cycle`, `link_not_found`, `not_allowed`, `proposal_merged`, `proposal_closed`. RPCs: `proposal_links`, `add_proposal_link`, `remove_proposal_link`.
   - RPCs (`rpc.rs`, the one home of the web's proposal RPCs, `SignedIn`): `project_proposals`, `proposal_detail`, `create_proposal` (form action `NewProposalForm`, bookmark source only), `edit_proposal` (form action `EditProposalForm`), `set_proposal_state`, `add_proposal_cut`, `move_proposal_cut`, `remove_proposal_cut`; `merge_proposal` and `preview_merge` take `MergeOptions` (no squash message); `create_proposal_thread` takes a `ThreadDraft`.
   - Tests: `src/tests/proposals.rs`.
   - Review fixes (supersede the notes above where they differ):

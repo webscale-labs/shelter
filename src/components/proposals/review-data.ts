@@ -6,6 +6,7 @@ import type {
   OutdatedReason,
 } from "$/proposals/threads";
 import type { InterdiffStatus, ProposalInterdiff } from "$/proposals/evolution";
+import type { ProposalLink, ProposalLinks } from "$/proposals/links";
 import type { ProposalReviewProgress } from "$/proposals/reviews";
 
 /* The revision coordinates of a diff whose lines may carry threads. */
@@ -57,6 +58,38 @@ export function unmergedRange(detail: ProposalDetail): { from: string; to: strin
 /** A proposal in `state` still accepts writes: it is a draft or open. */
 export function isActiveState(state: ProposalState): boolean {
   return state === "draft" || state === "open";
+}
+
+/** How a page of the project at `path` names a proposal: `#N`, or `owner/name#N` of another project. */
+export function proposalRef(path: string, proposal: { path: string; number: number }): string {
+  return `${proposal.path === path ? "" : proposal.path}#${proposal.number}`;
+}
+
+/** A link of a group of `linkGroups`; `own` ones belong to the proposal, not to the other end. */
+type GroupedLink = { link: ProposalLink; own: boolean };
+
+/**
+ * The links of a proposal in reading order: its dependencies, its dependents, then the related
+ * proposals, each once also when both link to each other. Groups without links are left out.
+ */
+export function linkGroups(links: ProposalLinks): { label: string; items: GroupedLink[] }[] {
+  const own = (link: ProposalLink) => ({ link, own: true });
+  const theirs = (link: ProposalLink) => ({ link, own: false });
+  const related = links.outgoing.filter((link) => link.kind === "related");
+  return [
+    { label: "Depends on", items: links.outgoing.filter((link) => link.kind === "depends_on").map(own) },
+    { label: "Needed by", items: links.incoming.filter((link) => link.kind === "depends_on").map(theirs) },
+    {
+      label: "Related",
+      items: [
+        ...related.map(own),
+        ...links.incoming
+          .filter((link) => link.kind === "related"
+            && !related.some((other) => other.path === link.path && other.number === link.number))
+          .map(theirs),
+      ],
+    },
+  ].filter((group) => group.items.length > 0);
 }
 
 /**

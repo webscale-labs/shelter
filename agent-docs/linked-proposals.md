@@ -1,6 +1,6 @@
 # Linked Proposals
 
-Status: Links and the merge gate are implemented on the server, with REST calls and RPCs. The rest is design, and checking a set together is still an experiment. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). Linked proposals connect work that spans repositories, such as an API change and the clients that need it. They work between any two projects on one Shelter instance. A wiki edit that goes with a code change ([embedded-subprojects.md](embedded-subprojects.md)) is one use of them.
+Status: Links, the merge gate, the card on the proposal page, and the CLI flags are implemented. Merging a set is design, and checking a set together is still an experiment. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). Linked proposals connect work that spans repositories, such as an API change and the clients that need it. They work between any two projects on one Shelter instance. A wiki edit that goes with a code change ([embedded-subprojects.md](embedded-subprojects.md)) is one use of them.
 
 ## Links
 
@@ -23,9 +23,12 @@ References are written `owner/name#41`, or `#41` within one project and its subp
 ```sh
 shl pr --depends-on nea/api#41
 shl pr --related nea/docs#12
+shl pr --depends-on '#41'
 ```
 
-The REST calls are relative to `/api/v1/projects/{owner}/{name}`. Each answers with the proposal's `outgoing` links and the `incoming` ones of other proposals, dependencies first. The RPCs `proposal_links`, `add_proposal_link`, and `remove_proposal_link` do the same.
+`#41` needs quotes, since a shell reads a word that starts with `#` as a comment. Both flags can be repeated and work when a proposal is opened or updated. A failed link doesn't undo the proposal: the others are still added, and the command names the failures and fails. `shl pr view` lists the links ([cli.md](../docs/cli.md#proposals)).
+
+The REST calls are relative to `/api/v1/projects/{owner}/{name}`. Each answers with the proposal's `outgoing` links and the `incoming` ones of other proposals, dependencies first. A link has the other proposal's project, number, title, state, and the status of the check of its latest head. The RPCs `proposal_links`, `add_proposal_link`, and `remove_proposal_link` do the same.
 
 | Call | Effect |
 | --- | --- |
@@ -39,7 +42,9 @@ Adding fails with `bad_reference`, `self_link`, `link_exists`, or `link_cycle`, 
 
 Links show in a card on each proposal. A set has no page or title of its own; that can come later if sets often grow past a few proposals.
 
-A **Linked proposals** card lists each link in merge order with its project, state, checks, and approvals. The other proposal shows the link back ("Needed by `nea/web#87`"). The unmerged dependencies are one more entry in the merge gate checklist.
+A **Linked proposals** card in the sidebar lists each link with its title, project, state, and checks: first the proposals this one depends on, then the ones it is **Needed by**, then the related ones, each by project and number. A pair of proposals that both link to each other as related shows once. The author and the project's maintainers get an add field and can remove the proposal's own links while it is a draft or open. Others see no card when there are no links.
+
+The merge gate checklist has one more entry for the dependencies. It links to each one that still blocks and says why: it is open, still a draft, partly merged, or closed without merging. A closed one needs its link removed or replaced.
 
 If Shelter gains private projects, a viewer who can't see a linked project gets only "a proposal in a private project", without its name or title.
 

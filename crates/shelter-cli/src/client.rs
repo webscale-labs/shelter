@@ -24,9 +24,11 @@ use shelter_proto::http::is_valid_project_path;
 use shelter_proto::http::project_api_url;
 use shelter_proto::pb;
 use shelter_proto::rest;
+use shelter_proto::rest::AddProposalLink;
 use shelter_proto::rest::AddSigningKey;
 use shelter_proto::rest::CreateProposal;
 use shelter_proto::rest::ProposalDetail;
+use shelter_proto::rest::ProposalLinks;
 use shelter_proto::rest::ProposalPatch;
 use shelter_proto::rest::ProposalState;
 use shelter_proto::rest::ProposalSummary;
@@ -738,6 +740,23 @@ impl Client {
         let url = self.rest_url(&format!("proposals/{number}/cuts/{change_id}"));
         let request = self.json_request(Method::PUT, &url, &serde_json::json!({}))?;
         self.rest(request, &url).await
+    }
+
+    /// The links of proposal `#number`, in both directions.
+    pub async fn proposal_links(&self, number: u64) -> anyhow::Result<ProposalLinks> {
+        let url = self.rest_url(&format!("proposals/{number}/links"));
+        self.rest(self.request(Method::GET, &url), &url).await
+    }
+
+    /// Adds a link to proposal `#number`; returns its links.
+    pub async fn add_proposal_link(
+        &self,
+        number: u64,
+        link: &AddProposalLink,
+    ) -> anyhow::Result<ProposalLinks> {
+        let url = self.rest_url(&format!("proposals/{number}/links"));
+        self.rest(self.json_request(Method::POST, &url, link)?, &url)
+            .await
     }
 
     /// Checks the credential for the server: `GET …/info`, which needs an

@@ -1,10 +1,11 @@
 //! The JSON REST types of `shelter_proto::rest`, which `shl` uses, agree with the server's.
 
 use chrono::Utc;
-use sea_orm::Iterable as _;
+use sea_orm::{ActiveEnum as _, Iterable as _};
 use serde_json::json;
 use shelter_proto::rest;
 
+use crate::server::ci::CheckStatus;
 use crate::server::enums::{
     ProposalGroupState, ProposalLinkKind, ProposalSourceKind, ProposalState,
 };
@@ -33,6 +34,9 @@ fn enums_match() {
     }
     for kind in ProposalLinkKind::iter() {
         assert_eq!(reread::<rest::ProposalLinkKind>(&kind).as_str(), kind.as_str());
+    }
+    for status in CheckStatus::iter() {
+        assert_eq!(reread::<rest::CheckStatus>(&status).as_str(), status.to_value());
     }
     for error in [
         GateError::TargetMissing,
@@ -132,6 +136,7 @@ fn responses_read_as_the_client_types() {
         number: 41,
         title: "Linked".into(),
         state,
+        checks: (state == ProposalState::Draft).then_some(CheckStatus::TimedOut),
     };
     let links: rest::ProposalLinks = reread(&ProposalLinks {
         outgoing: vec![link(ProposalLinkKind::DependsOn, "nea/api", ProposalState::Closed)],
@@ -143,7 +148,9 @@ fn responses_read_as_the_client_types() {
     assert_eq!(to.kind, rest::ProposalLinkKind::DependsOn);
     assert_eq!((&*to.path, to.number, &*to.title), ("nea/api", 41, "Linked"));
     assert_eq!(to.state, rest::ProposalState::Closed);
+    assert_eq!(to.checks, None);
     assert_eq!(&*links.incoming[0].path, "nea/web");
+    assert_eq!(links.incoming[0].checks, Some(rest::CheckStatus::TimedOut));
     assert_eq!(links.incoming[0].kind, rest::ProposalLinkKind::Related);
 }
 
