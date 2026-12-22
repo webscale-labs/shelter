@@ -18,6 +18,10 @@ const OPEN_ROUTES = new Set<string>([
   "/releases/[...tag]",
   "/issues",
   "/issues/[number]",
+  "/proposals",
+  "/proposals/[number]",
+  "/proposals/[number]/files",
+  "/proposals/[number]/changes",
 ] satisfies ("" | ProjectRoute)[]);
 
 /**

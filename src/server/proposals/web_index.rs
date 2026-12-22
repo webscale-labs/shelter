@@ -117,7 +117,7 @@ const MAX_PREVIEW_BODY: usize = 20_000;
 /// subprojects, or only of the `repo` of them, and the propose-able bookmarks of the project.
 pub(super) async fn index(
     state: &AppState,
-    caller: &user::Model,
+    caller: Option<&user::Model>,
     path: &ProjectPath,
     repo: Option<ProposalRepo>,
 ) -> ApiResult<ProposalIndexData> {
@@ -179,7 +179,8 @@ pub(super) async fn index(
         .map(|row| row.proposal.source_ref.as_str())
         .collect();
     let mut bookmarks = Vec::new();
-    for bookmark in &view.bookmarks {
+    // A visitor proposes nothing.
+    for bookmark in view.bookmarks.iter().filter(|_| caller.is_some()) {
         let name = bookmark.name.as_str();
         if name == target.row.default_bookmark
             || is_reserved_bookmark_name(name)

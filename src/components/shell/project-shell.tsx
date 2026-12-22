@@ -63,6 +63,7 @@ export function ProjectShell({
       { id: "overview", label: "Overview", href: projectHref(path) },
       { id: "issues", label: "Issues", href: projectHref(path, "/issues"), count: project.openIssues, countLabel: "open issues" },
       { id: "code", label: "Code", href: projectHref(path, "/code") },
+      { id: "proposals", label: "Proposals", href: projectHref(path, "/proposals"), count: project.openProposals, countLabel: "open proposals" },
     ] : [
       { id: "overview", label: "Overview", href: projectHref(path) },
       {

@@ -212,21 +212,23 @@ pub struct HiddenLinks {
 
 /// The links of proposal `#number` of the project at `path` that `caller` may see, in both
 /// directions.
-pub async fn list(
+pub async fn list<'a>(
     state: &AppState,
-    caller: &user::Model,
+    caller: impl Into<Option<&'a user::Model>>,
     path: &ProjectPath,
     number: i32,
 ) -> ApiResult<ProposalLinks> {
+    let caller = caller.into();
     let row = service::find_row(state, path, number).await?;
-    Ok(links_of(state, &caller.id, &row.proposal.id).await?)
+    Ok(links_of(state, caller.map(|caller| &caller.id), &row.proposal.id).await?)
 }
 
 async fn links_of(
     state: &AppState,
-    caller: &UserId,
+    caller: Option<&UserId>,
     proposal_id: &ProposalId,
 ) -> Result<ProposalLinks, DbErr> {
+    let caller = caller.map(|caller| caller.as_str().to_owned());
     let readable = access::readable_sql("p", "?3");
     let checks = ci::run_status_sql("q.id", "r.head_commit_id", "?2");
     let ends = async |own: &str, other: &str| {
@@ -243,7 +245,7 @@ async fn links_of(
             [
                 proposal_id.as_str().into(),
                 state.ci.is_some().into(),
-                caller.as_str().into(),
+                caller.clone().into(),
             ],
         ))
         .all(&state.db)
@@ -258,7 +260,7 @@ async fn links_of(
              WHERE l.from_proposal_id = ?1 AND NOT {}",
             access::readable_sql("p", "?2")
         ),
-        [proposal_id.as_str().into(), caller.as_str().into()],
+        [proposal_id.as_str().into(), caller.clone().into()],
     ))
     .one(&state.db)
     .await?
@@ -333,7 +335,7 @@ pub async fn add(
         (from_id, to)
     };
     touch(state, path, &to).await;
-    Ok(links_of(state, &caller.id, &from_id).await?)
+    Ok(links_of(state, Some(&caller.id), &from_id).await?)
 }
 
 /// Removes the link from proposal `#number` of the project at `path` to `to` as `caller`; gives
@@ -375,7 +377,7 @@ pub async fn remove(
         (from_id, to)
     };
     touch(state, path, &to).await;
-    Ok(links_of(state, &caller.id, &from_id).await?)
+    Ok(links_of(state, Some(&caller.id), &from_id).await?)
 }
 
 /// Removes the links of `kind` from proposal `#number` of the project at `path` to every proposal
@@ -447,7 +449,7 @@ pub async fn remove_hidden(
     for to in &removed {
         touch(state, path, to).await;
     }
-    Ok(links_of(state, &caller.id, &from_id).await?)
+    Ok(links_of(state, Some(&caller.id), &from_id).await?)
 }
 
 /// Whether the proposal `start` depends on `end`, directly or through other proposals.
@@ -475,7 +477,7 @@ async fn depends_on<C: ConnectionTrait>(
 /// dependency have the default gate, so both are left out.
 pub(super) async fn dependency_gates<'a, C: ConnectionTrait>(
     db: &C,
-    caller: &UserId,
+    caller: Option<&UserId>,
     proposals: impl IntoIterator<Item = &'a proposal::Model>,
 ) -> Result<HashMap<ProposalId, DependencyGate>, DbErr> {
     #[derive(FromQueryResult)]
@@ -506,7 +508,10 @@ pub(super) async fn dependency_gates<'a, C: ConnectionTrait>(
              WHERE l.kind = 'depends_on' AND q.state <> 'merged' ORDER BY p.path, w.scoped_id",
             access::readable_sql("p", "?2")
         ),
-        [json!(ids).to_string().into(), caller.as_str().into()],
+        [
+            json!(ids).to_string().into(),
+            caller.map(|caller| caller.as_str().to_owned()).into(),
+        ],
     ))
     .all(db)
     .await?;
@@ -766,7 +771,7 @@ pub async fn plan(
             }
         };
         let row = service::find(state, target, member.number).await?;
-        let mut gate = dependency_gates(&state.db, &caller.id, [&row.proposal])
+        let mut gate = dependency_gates(&state.db, Some(&caller.id), [&row.proposal])
             .await?
             .remove(&row.proposal.id)
             .unwrap_or_default();

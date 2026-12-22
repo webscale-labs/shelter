@@ -2,6 +2,8 @@
 //! creates bookmark proposals only; anonymous ones come from `shl pr` through REST, and from edits
 //! on the web (`file_edit`).
 
+use std::collections::HashSet;
+
 use treat::extract::Extract;
 use treat::form::{ActionError, ActionResult, ValidatedForm};
 use treat::schema::{FieldPath, issue as field_issue};
@@ -27,10 +29,14 @@ use super::web_index;
 use super::web_index::{ProposalIndexData, ProposalPreview};
 use crate::AppState;
 use crate::server::access;
-use crate::server::auth::SignedIn;
+use crate::server::auth::{SignedIn, Visitor};
+use crate::server::entities::user;
 use crate::server::enums::{ProposalLinkKind, ProposalReviewState, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::reads::{self, DiffView};
+use crate::server::storage::ProjectPath;
 use crate::server::subprojects;
+use crate::server::visitors;
 
 /// `err` as an issue of the form field at `field`.
 fn issue_at<T>(err: ApiError, field: FieldPath<T>) -> ActionError {
@@ -50,7 +56,7 @@ fn body_error<T>(err: ApiError, field: FieldPath<T>) -> ActionError {
 #[treat::rpc]
 pub async fn project_proposals(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
     repo: Option<ProposalRepo>,
     proposal_state: Option<ProposalState>,
@@ -62,6 +68,11 @@ pub async fn project_proposals(
     offset: Option<u64>,
     limit: Option<u64>,
 ) -> ApiResult<ProposalPage> {
+    // Each search, and each set of filters, is a page of its own.
+    let narrowed = ready_only || author.is_some() || source_ref.is_some() || search.is_some();
+    if narrowed && visitor.user().is_none() {
+        return Err(access::sign_in_required());
+    }
     let filter = ProposalFilter {
         repo,
         state: proposal_state,
@@ -73,8 +84,8 @@ pub async fn project_proposals(
         offset: offset.unwrap_or(0),
         limit,
     };
-    let path = access::project_path(state, &signed_in.user().id, &path).await?;
-    service::list(state, signed_in.user(), &path, filter).await
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    service::list(state, visitor.user(), &path, filter).await
 }
 
 /// The counts, authors, and recently merged proposals of the project at `path` and its
@@ -82,12 +93,12 @@ pub async fn project_proposals(
 #[treat::rpc]
 pub async fn proposal_index(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
     repo: Option<ProposalRepo>,
 ) -> ApiResult<ProposalIndexData> {
-    let path = access::project_path(state, &signed_in.user().id, &path).await?;
-    web_index::index(state, signed_in.user(), &path, repo).await
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    web_index::index(state, visitor.user(), &path, repo).await
 }
 
 /// The path of the repository that holds proposal `#number` of the project at `path`: the project
@@ -96,15 +107,16 @@ pub async fn proposal_index(
 #[treat::rpc]
 pub async fn locate_proposal(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
     number: i32,
 ) -> ApiResult<String> {
-    let project = access::readable(&state.db, &signed_in.user().id, &path).await?;
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let project = access::readable(&state.db, visitor.id(), path.as_str()).await?;
     let found = subprojects::locate(&state.db, &project, number).await?;
     found
         .map(|project| project.path)
-        .ok_or_else(|| service::not_found(&path, number, None))
+        .ok_or_else(|| service::not_found(path.as_str(), number, None))
 }
 
 /// The stack, derived title and body, and Tier 2 choke points of proposing `bookmark` to
@@ -125,12 +137,12 @@ pub async fn proposal_preview(
 #[treat::rpc]
 pub async fn proposal_detail(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
     number: i32,
 ) -> ApiResult<ProposalDetail> {
-    let path = access::project_path(state, &signed_in.user().id, &path).await?;
-    service::detail(state, signed_in.user(), &path, number).await
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    service::detail(state, visitor.user(), &path, number).await
 }
 
 /// The form that proposes the changes of `bookmark` to `to_bookmark`.
@@ -312,12 +324,12 @@ pub async fn set_proposal_group_draft(
 #[treat::rpc]
 pub async fn proposal_links(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
     number: i32,
 ) -> ApiResult<ProposalLinks> {
-    let path = access::project_path(state, &signed_in.user().id, &path).await?;
-    links::list(state, signed_in.user(), &path, number).await
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    links::list(state, visitor.user(), &path, number).await
 }
 
 /// Links proposal `#number` to `to`, which is `owner/name#N`, or `#N` in the same project and its
@@ -420,12 +432,12 @@ pub async fn proposal_reviews(
 #[treat::rpc]
 pub async fn proposal_review_progress(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
     number: i32,
 ) -> ApiResult<ProposalReviewProgress> {
-    let path = access::project_path(state, &signed_in.user().id, &path).await?;
-    reviews::progress(state, signed_in.user(), &path, number).await
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    reviews::progress(state, visitor.user(), &path, number).await
 }
 
 /// Marks the file `file_path` of proposal `#number` viewed at its current content, or clears
@@ -493,12 +505,12 @@ pub async fn comment_on_proposal(
 #[treat::rpc]
 pub async fn proposal_timeline(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
     number: i32,
 ) -> ApiResult<Vec<ProposalTimelineItem>> {
-    let path = access::project_path(state, &signed_in.user().id, &path).await?;
-    reviews::timeline(state, signed_in.user(), &path, number).await
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    reviews::timeline(state, visitor.user(), &path, number).await
 }
 
 /// The Evolution matrix of proposal `#number`: each change across the revisions.
@@ -534,27 +546,85 @@ pub async fn proposal_interdiff(
 #[treat::rpc]
 pub async fn proposal_threads(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
     number: i32,
     revision: Option<i64>,
 ) -> ApiResult<DiffThreads> {
-    let path = access::project_path(state, &signed_in.user().id, &path).await?;
-    threads::list(state, signed_in.user(), &path, number, revision).await
+    if revision.is_some() && visitor.user().is_none() {
+        return Err(access::sign_in_required());
+    }
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    threads::list(state, visitor.user(), &path, number, revision).await
+}
+
+/// Refuses a visitor the diff between commits that proposal `#number` doesn't name: any two commits
+/// of the project would be a page of their own.
+async fn check_range(
+    state: &AppState,
+    viewer: Option<&user::Model>,
+    path: &ProjectPath,
+    number: i32,
+    range: [&str; 2],
+) -> ApiResult<()> {
+    if viewer.is_some() {
+        return Ok(());
+    }
+    let detail = service::detail(state, None, path, number).await?;
+    let groups = detail.groups.iter().flat_map(|group| {
+        [
+            &group.tip_commit_id,
+            &group.merged_base_commit_id,
+            &group.merged_head_commit_id,
+        ]
+    });
+    let named: HashSet<&str> = [
+        &detail.proposal.base_commit_id,
+        &detail.proposal.head_commit_id,
+    ]
+    .into_iter()
+    .chain(groups)
+    .flatten()
+    .chain(detail.commits.iter().map(|commit| &commit.commit_id))
+    .map(String::as_str)
+    .collect();
+    if range.iter().all(|commit| named.contains(commit)) {
+        Ok(())
+    } else {
+        Err(access::sign_in_required())
+    }
+}
+
+/// The changes from the commit `from` to the commit `to` of proposal `#number`: of its stack, of a
+/// group, or of what landed.
+#[treat::rpc]
+pub async fn proposal_diff(
+    state: &AppState,
+    visitor: Extract<Visitor>,
+    path: String,
+    number: i32,
+    from: String,
+    to: String,
+) -> ApiResult<DiffView> {
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    check_range(state, visitor.user(), &path, number, [&from, &to]).await?;
+    let commit = |id: &str| format!("commit_id({id})");
+    reads::compare(state, &path, &commit(&from), &commit(&to)).await
 }
 
 /// Positions visible threads on the old and new sides of a displayed combined diff.
 #[treat::rpc]
 pub async fn proposal_range_threads(
     state: &AppState,
-    signed_in: Extract<SignedIn>,
+    visitor: Extract<Visitor>,
     path: String,
     number: i32,
     from: String,
     to: String,
 ) -> ApiResult<RangeThreads> {
-    let path = access::project_path(state, &signed_in.user().id, &path).await?;
-    threads::list_range(state, signed_in.user(), &path, number, &from, &to).await
+    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    check_range(state, visitor.user(), &path, number, [&from, &to]).await?;
+    threads::list_range(state, visitor.user(), &path, number, &from, &to).await
 }
 
 /// Opens a diff thread with its first comment.

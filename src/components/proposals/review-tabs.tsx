@@ -1,4 +1,4 @@
-import { compareRevisions, revisionDiff, type DiffView as Diff } from "$/reads";
+import { revisionDiff, type DiffView as Diff } from "$/reads";
 import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
 import type {
   EvolutionRevision,
@@ -7,7 +7,7 @@ import type {
 } from "$/proposals/evolution";
 import type { DiffThread, DiffThreads } from "$/proposals/threads";
 import type { ProposalReviewProgress } from "$/proposals/reviews";
-import { proposalEvolution, proposalInterdiff, proposalRangeThreads, proposalThreads } from "$/proposals/rpc";
+import { proposalDiff, proposalEvolution, proposalInterdiff, proposalRangeThreads, proposalThreads } from "$/proposals/rpc";
 import { EmptyState } from "@/components/empty-state";
 import { FileIcon, fileIconName } from "@/components/file-icon";
 import { LiningFigures } from "@/components/lining-figures";
@@ -61,6 +61,8 @@ type ProposalTabProps = {
   detail: ProposalDetail;
   searchParams: { get(name: string): string | null };
   progress: ProposalReviewProgress;
+  /** The page is a visitor's, who can only read. */
+  visiting: boolean;
 };
 
 /** Threads, with their lines on the sides of a combined diff when they were read for one. */
@@ -157,7 +159,7 @@ function diffStats(diff: Diff) {
   );
 }
 
-export async function ProposalFiles({ path, detail, searchParams, progress }: ProposalTabProps) {
+export async function ProposalFiles({ path, detail, searchParams, progress, visiting }: ProposalTabProps) {
   const number = detail.proposal.number;
   const scope = scopeOf(detail, searchParams.get("group") ?? searchParams.get("scope"));
   const layout = searchParams.get("layout") === "split" ? "split" : "stacked";
@@ -177,7 +179,7 @@ export async function ProposalFiles({ path, detail, searchParams, progress }: Pr
   let diff: Diff;
   try {
     // The same exact commit IDs are used for the diff and the thread coordinates.
-    diff = await compareRevisions(path, commitRev(range.from), commitRev(range.to));
+    diff = await proposalDiff(path, number, range.from, range.to);
   } catch (error) {
     return <Problem message={errorMessage(error)} />;
   }
@@ -192,7 +194,7 @@ export async function ProposalFiles({ path, detail, searchParams, progress }: Pr
   const files = diff.files.map((file) => toDiffFile(file));
   // Only the unmerged combined diff of an active proposal is the stack the Viewed marks belong
   // to: groups (merged or not), merged ranges, and closed proposals show the diff read-only.
-  const reviewable = isActiveState(detail.proposal.state) && !mergedOnly && (scope === null || scope.state !== "merged");
+  const reviewable = !visiting && isActiveState(detail.proposal.state) && !mergedOnly && (scope === null || scope.state !== "merged");
   const viewedEditable = reviewable && scope === null;
   const viewed = viewedEditable ? progress.viewed_files : undefined;
   const unresolved = Object.fromEntries(diff.files.map(({ path }) => [path, 0]));
@@ -367,7 +369,7 @@ function ChangeRow({
   );
 }
 
-export async function ProposalChanges({ path, detail, searchParams, progress }: ProposalTabProps) {
+export async function ProposalChanges({ path, detail, searchParams, progress, visiting }: ProposalTabProps) {
   const number = detail.proposal.number;
   const groups = unmergedGroups(detail);
   const changes = unmergedChanges(detail);
@@ -393,13 +395,13 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
         if (selectedGroup === null) throw new Error("The selected change is in no group.");
         range = groupRange(detail, selectedGroup);
         if (range === null) throw new Error("This group's stack could not be read.");
-        diff = await compareRevisions(path, commitRev(range.from), commitRev(range.to));
+        diff = await proposalDiff(path, number, range.from, range.to);
       } else {
         // The stack up to and including the selected change: proposal base → the change's commit.
         const from = detail.proposal.base_commit_id;
         if (!from) throw new Error("The proposal's base could not be read.");
         range = { from, to: selectedCommit.commit_id };
-        diff = await compareRevisions(path, commitRev(from), commitRev(range.to));
+        diff = await proposalDiff(path, number, from, range.to);
       }
     } catch (error) {
       diffError = error;
@@ -424,7 +426,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
     ? displayedThreadLines(diff.files, threadsInDiff, loaded.lines)
     : undefined;
   const reviewed = new Set(progress.reviewed_changes);
-  const active = isActiveState(detail.proposal.state);
+  const active = !visiting && isActiveState(detail.proposal.state);
 
   const neighbours = selectedId ? changeNeighbours(detail, selectedId) : { older: null, newer: null };
   const href = (changeId: string, nextScope = scope) =>
@@ -439,7 +441,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
           <h2 className="text-label font-bold text-foreground">
             {groups.length} {plural(groups.length, "group")} · oldest first
           </h2>
-          <p className="text-caption text-muted-foreground">{progressLabel(progress)}</p>
+          {!visiting && <p className="text-caption text-muted-foreground">{progressLabel(progress)}</p>}
         </div>
         {active && groups.length > 0 && selectedGroup?.state !== "merged" && (
           <ProposalReview
@@ -457,7 +459,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
         <Card size="sm" className="w-full gap-0 p-0 lg:w-[300px] lg:shrink-0">
           <div className="flex items-center gap-2 px-3.5 py-2.5">
             <span className="text-label font-bold">{groups.length} {plural(groups.length, "group")}</span>
-            <span className="ms-auto text-caption text-muted-foreground">{progressLabel(progress)}</span>
+            {!visiting && <span className="ms-auto text-caption text-muted-foreground">{progressLabel(progress)}</span>}
           </div>
           <div className="border-t border-border px-3.5 py-2.5 text-caption text-muted-foreground">
             All unmerged changes ({changes.length})
@@ -565,12 +567,12 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
                 <h3 className="text-body font-bold text-foreground">{selectedCommit.description || "(no description)"}</h3>
                 {description && <p className="whitespace-pre-wrap text-label">{description}</p>}
                 <div className="flex flex-wrap items-center gap-3 text-caption text-muted-foreground">
-                  <a
+                  {!visiting && <a
                     href={proposalHref(path, number, "evolution")}
                     className="text-accent"
                   >
                     View in Evolution
-                  </a>
+                  </a>}
                   <span className="ms-auto" />
                   {active && (
                     <MarkReviewedButton

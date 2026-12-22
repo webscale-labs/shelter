@@ -1389,8 +1389,8 @@ impl Evaluation {
 /// rules, a snapshot with the view of its operation ([`snapshot_view`]), and the registered
 /// signing keys.
 pub(super) struct Inputs {
-    /// Who the gates are for: they name only what this user may read.
-    pub(super) caller: UserId,
+    /// Who the gates are for: they name only what this user, or a visitor (`None`), may read.
+    pub(super) caller: Option<UserId>,
     pub(super) role: Option<ProjectRole>,
     pub(super) rules: MergeRules,
     /// A merge needs a passed check of each group's exact candidate, and the server runs checks.
@@ -1401,12 +1401,16 @@ pub(super) struct Inputs {
 }
 
 impl Inputs {
-    pub(super) async fn load(
+    pub(super) async fn load<'a>(
         state: &AppState,
         target: &Target,
-        caller: &user::Model,
+        caller: impl Into<Option<&'a user::Model>>,
     ) -> ApiResult<Self> {
-        let role = projects::role_of(&state.db, &target.row.id, caller).await?;
+        let caller = caller.into();
+        let role = match caller {
+            Some(caller) => projects::role_of(&state.db, &target.row.id, caller).await?,
+            None => None,
+        };
         let rules = projects::merge_rules(&state.db, &target.row).await?;
         let (snapshot, view) = snapshot_view(state, &target.project).await?;
         let keys = KeyRing::load(&state.db).await?;
@@ -1414,7 +1418,7 @@ impl Inputs {
         #[cfg(test)]
         let runner = runner || merge::hooks::CHECKS.lock().contains(&target.row.path);
         Ok(Self {
-            caller: caller.id.clone(),
+            caller: caller.map(|caller| caller.id.clone()),
             role,
             checks: rules.checks_pass && runner,
             rules,
@@ -1440,7 +1444,7 @@ pub(super) async fn load(
     inputs: &Inputs,
     row: Row,
 ) -> ApiResult<Loaded> {
-    let dependencies = links::dependency_gates(&state.db, &inputs.caller, [&row.proposal])
+    let dependencies = links::dependency_gates(&state.db, inputs.caller.as_ref(), [&row.proposal])
         .await?
         .remove(&row.proposal.id)
         .unwrap_or_default();
@@ -1899,12 +1903,13 @@ fn summary(
 
 /// A page of the proposals of the project at `path` and its subprojects, filtered before
 /// pagination. Each proposal is evaluated in its own repository, with the gates and rules there.
-pub async fn list(
+pub async fn list<'a>(
     state: &AppState,
-    caller: &user::Model,
+    caller: impl Into<Option<&'a user::Model>>,
     path: &ProjectPath,
     filter: ProposalFilter,
 ) -> ApiResult<ProposalPage> {
+    let caller = caller.into();
     let repos = repositories(state, path, filter.repo).await?;
     let ids: Vec<ProjectId> = repos.iter().map(|repo| repo.id.clone()).collect();
     let limit = filter
@@ -2020,7 +2025,7 @@ pub async fn list(
         let count = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
         let mut dependencies = links::dependency_gates(
             &state.db,
-            &caller.id,
+            caller.map(|caller| &caller.id),
             candidates.iter().map(|(proposal, _)| proposal),
         )
         .await?;
@@ -2119,15 +2124,19 @@ pub(super) fn first_line(description: &str) -> String {
 }
 
 /// Proposal `#number` of the project at `path`, as `caller` sees it.
-pub async fn detail(
+pub async fn detail<'a>(
     state: &AppState,
-    caller: &user::Model,
+    caller: impl Into<Option<&'a user::Model>>,
     path: &ProjectPath,
     number: i32,
 ) -> ApiResult<ProposalDetail> {
+    let caller = caller.into();
     let target = target(state, path).await?;
     let row = find(state, &target, number).await?;
-    let can_edit = can_edit(state, &target.row.id, &row, caller).await?;
+    let can_edit = match caller {
+        Some(caller) => can_edit(state, &target.row.id, &row, caller).await?,
+        None => false,
+    };
     let inputs = Inputs::load(state, &target, caller).await?;
     let loaded = load(state, &target, &inputs, row).await?;
     let Loaded {
@@ -2307,7 +2316,7 @@ pub async fn detail(
         cut_issues,
         valid_cuts,
         can_edit,
-        viewer_is_author: proposal.author_id == caller.id,
+        viewer_is_author: caller.is_some_and(|caller| proposal.author_id == caller.id),
     })
 }
 
@@ -2323,23 +2332,25 @@ pub(super) struct Current {
 }
 
 /// Loads proposal `#number` of the project at `path` with its current stack.
-pub(super) async fn current(
+pub(super) async fn current<'a>(
     state: &AppState,
-    caller: &user::Model,
+    caller: impl Into<Option<&'a user::Model>>,
     path: &ProjectPath,
     number: i32,
 ) -> ApiResult<Current> {
+    let caller = caller.into();
     let target = target(state, path).await?;
     current_in(state, caller, &target, number).await
 }
 
 /// [`current`] in the project `target`.
-pub(super) async fn current_in(
+pub(super) async fn current_in<'a>(
     state: &AppState,
-    caller: &user::Model,
+    caller: impl Into<Option<&'a user::Model>>,
     target: &Target,
     number: i32,
 ) -> ApiResult<Current> {
+    let caller = caller.into();
     let row = find(state, target, number).await?;
     let inputs = Inputs::load(state, target, caller).await?;
     let loaded = load(state, target, &inputs, row).await?;

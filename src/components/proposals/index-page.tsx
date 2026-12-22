@@ -1,3 +1,4 @@
+import { visitorUser } from "$/auth";
 import { projectRefs } from "$/reads";
 import { projectProposals, proposalIndex, proposalPreview } from "$/proposals/rpc";
 import type { ProposalSummary } from "$/proposals/dto";
@@ -99,18 +100,20 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
     return withSearch(base, params);
   };
 
+  // A visitor reads whole lists: a page for each search and set of filters would have no end.
+  const visiting = (await visitorUser()) === null;
   const [index, page, live] = await Promise.all([
     proposalIndex(path, repo),
     projectProposals(path, repo, state, author || null, parsed.bookmark || null, parsed.text || null, sort, ready, offset, PAGE_SIZE),
-    projectLiveStamp.reactive(path),
+    visiting ? null : projectLiveStamp.reactive(path),
   ]);
   const rows = page.proposals;
   const filtered = Boolean(repo || parsed.text || parsed.bookmark || author || ready);
 
   return (
     <section aria-label="Project proposals" className="flex min-w-0 flex-col gap-5">
-      <LiveRefresh seed={live} />
-      <SearchArea list={{
+      {live && <LiveRefresh seed={live} />}
+      <SearchArea list={visiting ? undefined : {
         noun: "proposals",
         base,
         value: q,
@@ -156,9 +159,9 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
             ]}
           />
         )}
-        <ProposalFilters base={base} repo={repo} state={state}
+        {!visiting && <ProposalFilters base={base} repo={repo} state={state}
           q={[parsed.text, parsed.bookmark && `bookmark:${parsed.bookmark}`].filter(Boolean).join(" ")}
-          author={author} authors={index.authors} sort={sort} ready={ready} hasText={Boolean(parsed.text)} />
+          author={author} authors={index.authors} sort={sort} ready={ready} hasText={Boolean(parsed.text)} />}
       </div>
 
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
@@ -219,7 +222,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
             </div>
           </Card>
           {/* These bookmarks are the project's own. A subproject's are proposed with the CLI. */}
-          {(repo === null || repo === "code") && <Card size="sm" className="gap-2 p-3.5">
+          {!visiting && (repo === null || repo === "code") && <Card size="sm" className="gap-2 p-3.5">
             <h2 className="font-bold">Ready to propose</h2>
             {index.bookmarks.length > 0 ? (
               <ul className="flex flex-col gap-3">

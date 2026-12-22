@@ -377,6 +377,87 @@ async fn visitors_open_the_pages_of_public_projects() {
     assert_eq!(busy.err().unwrap().code, "visitors_busy");
 }
 
+/// A visitor reads the proposals of a public project, but no pending comment, no list by a search or
+/// filter, and no diff of commits that the proposal doesn't name.
+#[tokio::test]
+async fn visitors_read_the_proposals_of_public_projects() {
+    let fixture = ProjectFixture::new(SECRET).await;
+    let (state, app) = (&fixture.state, &fixture.app);
+    let mut objects = Objects::new();
+    let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+    let head = objects.commit_files(2, &[&trunk], "p", &[("a.txt", "b\n")]);
+    let other = objects.commit_files(3, &[&trunk], "q", &[("a.txt", "c\n")]);
+    let refs = [("main", &trunk), ("p", &head), ("q", &other)];
+    let refs = refs.map(|(name, id)| update(name, None, Some(id)));
+    fixture.push(objects, refs.to_vec()).await;
+    let body = json!({ "title": "P", "source": { "bookmark": "p" } });
+    let reply = rest(app, &fixture.alice, "POST", SECRET, "proposals", &[], Some(body)).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
+    let [trunk, head, other] = [trunk, head, other].map(hex::encode);
+    let change = reply.json()["commits"][0]["change_id"].clone();
+    for (body, pending) in [("sent", false), ("unsent", true)] {
+        let thread = json!({ "change_id": change, "commit_id": head, "file_path": "a.txt",
+            "side": "new", "line": 1, "body": body, "pending": pending });
+        let to = "proposals/1/threads";
+        let reply = rest(app, &fixture.alice, "POST", SECRET, to, &[], Some(thread)).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
+    }
+
+    let (parts, ()) = treat::axum::http::Request::builder().uri("/").body(()).unwrap().into_parts();
+    let visitor = async || Extract::for_test(super::extract::<Visitor>(state, &parts).await.unwrap());
+    let path = || SECRET.to_owned();
+    for visibility in [ProjectVisibility::Members, ProjectVisibility::Public] {
+        set_visibility(state, SECRET, visibility).await;
+        let expected = (visibility != ProjectVisibility::Public).then_some("unauthorized");
+        macro_rules! check {
+            ($($rpc:ident($($arg:expr),*);)*) => {$(
+                let result = Box::pin(rpc::$rpc(state, visitor().await, $($arg),*)).await;
+                assert_eq!(result.err().map(|err| err.code), expected, "{}", stringify!($rpc));
+            )*};
+        }
+        check! {
+            project_proposals(path(), None, None, None, None, None, None, false, None, None);
+            proposal_index(path(), None);
+            locate_proposal(path(), 1);
+            proposal_detail(path(), 1);
+            proposal_links(path(), 1);
+            proposal_timeline(path(), 1);
+            proposal_review_progress(path(), 1);
+            proposal_threads(path(), 1, None);
+            proposal_range_threads(path(), 1, trunk.clone(), head.clone());
+            proposal_diff(path(), 1, trunk.clone(), head.clone());
+        }
+    }
+
+    let detail = rpc::proposal_detail(state, visitor().await, path(), 1).await.unwrap();
+    assert!(!detail.can_edit && !detail.viewer_is_author);
+    let threads = rpc::proposal_threads(state, visitor().await, path(), 1, None).await.unwrap();
+    let comments: Vec<&str> =
+        (threads.threads.iter().flat_map(|thread| &thread.comments)).map(|c| &*c.body).collect();
+    assert_eq!(comments, ["sent"]);
+    let index = rpc::proposal_index(state, visitor().await, path(), None).await.unwrap();
+    assert!(index.bookmarks.is_empty());
+
+    let refused = |code: Option<&'static str>| assert_eq!(code, Some("unauthorized"));
+    for (from, to) in [(&trunk, &other), (&other, &head)] {
+        let diff = rpc::proposal_diff(state, visitor().await, path(), 1, from.clone(), to.clone());
+        refused(diff.await.err().map(|err| err.code));
+        let threads =
+            rpc::proposal_range_threads(state, visitor().await, path(), 1, from.clone(), to.clone());
+        refused(threads.await.err().map(|err| err.code));
+    }
+    let some = || Some("alice".to_owned());
+    for (author, source, search, ready) in
+        [(some(), None, None, false), (None, some(), None, false), (None, None, some(), false), (None, None, None, true)]
+    {
+        let viewer = visitor().await;
+        let list = rpc::project_proposals(
+            state, viewer, path(), None, None, author, source, search, None, ready, None, None,
+        );
+        refused(Box::pin(list).await.err().map(|err| err.code));
+    }
+}
+
 /// A move to a taken path fails with `project_exists`, so only the owner and server admins get
 /// to try one: collaborators learn nothing about a private project at the new path.
 #[tokio::test]

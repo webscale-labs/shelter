@@ -2,6 +2,7 @@ import { TreatServerError } from "@treatjs/client";
 import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
 import type { ProposalLinks } from "$/proposals/links";
 import type { ProposalReviewProgress, ProposalTimelineItem } from "$/proposals/reviews";
+import { visitorUser } from "$/auth";
 import { proposalCheck } from "$/ci";
 import type { DependencyGate, MergeGates, UnmergedDependency } from "$/proposals/stack";
 import { locateProposal, proposalDetail, proposalLinks, proposalReviewProgress, proposalThreads, proposalTimeline } from "$/proposals/rpc";
@@ -11,6 +12,7 @@ import { LiveRefresh } from "@/components/live-refresh";
 import { LiningFigures } from "@/components/lining-figures";
 import { Markdown } from "@/components/markdown";
 import { siteLinks } from "@/components/shell/links";
+import { SignInCard } from "@/components/shell/visiting";
 import { BackLink } from "@/components/text-links";
 import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
@@ -49,6 +51,8 @@ const caption = "text-caption text-muted-foreground";
 const sidebar = "gap-2 p-3.5";
 
 export type ProposalTab = (typeof tabs)[number][0];
+/** The tabs of a visitor: the others compare any two revisions, or start checks. */
+const VISITOR_TABS: readonly ProposalTab[] = ["conversation", "files", "changes"];
 type TabHrefs = Record<ProposalTab, string>;
 
 /**
@@ -71,8 +75,10 @@ export async function ProjectProposal({ path: project, number: id, tab: active, 
   }
   const item = detail.proposal;
   // A change in a subproject touches its parent too.
-  const [progress, live] = await Promise.all([proposalReviewProgress(path, number), projectLiveStamp.reactive(project)]);
-  const props = { path, detail, progress, searchParams };
+  // A visitor's page doesn't refresh by itself: each one would hold a connection.
+  const visiting = (await visitorUser()) === null;
+  const [progress, live] = await Promise.all([proposalReviewProgress(path, number), visiting ? null : projectLiveStamp.reactive(project)]);
+  const props = { path, detail, progress, searchParams, visiting };
   const hrefs: TabHrefs = {
     conversation: proposalHref(path, number),
     files: proposalHref(path, number, "files"),
@@ -88,7 +94,7 @@ export async function ProjectProposal({ path: project, number: id, tab: active, 
   return (
     <section key={`${path}#${number}`} aria-label="Proposal detail" className="flex min-w-0 flex-col gap-5">
       <SearchArea />
-      <LiveRefresh seed={live} />
+      {live && <LiveRefresh seed={live} />}
       <header className="grid min-w-0 gap-3">
         <BackLink href={projectHref(project, "/proposals")}>← All proposals</BackLink>
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -113,7 +119,7 @@ export async function ProjectProposal({ path: project, number: id, tab: active, 
         </div>
       </header>
       <nav aria-label="Proposal sections" className="flex gap-3 overflow-x-auto border-b sm:gap-4">
-        {tabs.map(([tab, label]) => (
+        {tabs.filter(([tab]) => !visiting || VISITOR_TABS.includes(tab)).map(([tab, label]) => (
           <a key={tab} href={hrefs[tab]} aria-current={tab === active ? "page" : undefined}
             className={cn("focus-ring flex shrink-0 items-center gap-1.5 border-b-2 border-transparent px-1.5 py-2 text-label text-muted-foreground hover:text-foreground", tab === active && "border-primary text-foreground")}>
             {label}{counts[tab] !== null && <span className={caption}>{counts[tab]}</span>}
@@ -131,7 +137,7 @@ export async function ProjectProposal({ path: project, number: id, tab: active, 
         : active === "changes" ? <ProposalChanges {...props} />
           : active === "evolution" ? <ProposalEvolution {...props} />
             : active === "checks" ? <Checks path={path} number={item.number} detail={detail} hrefs={hrefs} groupId={searchParams.get("group")} />
-              : <Conversation path={path} detail={detail} progress={progress} hrefs={hrefs} next={next} />}
+              : <Conversation path={path} detail={detail} progress={progress} hrefs={hrefs} next={next} visiting={visiting} />}
     </section>
   );
 }
@@ -160,21 +166,21 @@ function ConflictNotice({ path, detail, changeHref }: { path: string; detail: Pr
   );
 }
 
-async function Conversation({ path, detail, progress, hrefs, next }: {
-  path: string; detail: ProposalDetail; progress: ProposalReviewProgress; hrefs: TabHrefs; next?: ProposalGroup;
+async function Conversation({ path, detail, progress, hrefs, next, visiting }: {
+  path: string; detail: ProposalDetail; progress: ProposalReviewProgress; hrefs: TabHrefs; next?: ProposalGroup; visiting: boolean;
 }) {
   const item = detail.proposal;
   const active = isActiveState(item.state);
   const [timeline, links, threads] = await Promise.all([
     proposalTimeline(path, item.number),
     proposalLinks(path, item.number),
-    active ? proposalThreads(path, item.number, null) : null,
+    active && !visiting ? proposalThreads(path, item.number, null) : null,
   ]);
   const pendingCount = pendingCommentCount(threads);
   const reviews = new Map<string, NonNullable<ProposalTimelineItem["review"]>>();
   for (const { review } of timeline) if (review) reviews.set(`${review.author}\0${review.group_id ?? ""}`, review);
   const people = new Set([item.author, ...timeline.flatMap((entry) => [entry.actor, entry.review?.author].filter((name) => name != null))]);
-  const avatars = new Map((await userAvatars([...people])).map((person) => [person.username, person.avatarUrl]));
+  const avatars = new Map((visiting ? [] : await userAvatars([...people])).map((person) => [person.username, person.avatarUrl]));
   return (
     <div className={sideLayout}>
       <div className="flex min-w-0 flex-col gap-3.5">
@@ -184,10 +190,11 @@ async function Conversation({ path, detail, progress, hrefs, next }: {
         </Card>
         <MergeStack path={path} detail={detail} hrefs={hrefs} />
         {timeline.map((entry, index) => <Activity key={`${entry.created_at}:${index}`} path={path} entry={entry} detail={detail} hrefs={hrefs} avatars={avatars} />)}
-        <Card className="p-4"><ProposalComposer path={path} detail={detail} progress={progress} pendingCount={pendingCount} /></Card>
+        {visiting ? <SignInCard>Sign in to comment or review.</SignInCard>
+          : <Card className="p-4"><ProposalComposer path={path} detail={detail} progress={progress} pendingCount={pendingCount} /></Card>}
       </div>
       <aside className="grid min-w-0 gap-2.5" aria-label="Proposal information">
-        <MergeStatus detail={detail} path={path} next={next} links={links} hrefs={hrefs} />
+        <MergeStatus detail={detail} path={path} next={next} links={links} hrefs={hrefs} visiting={visiting} />
         <Card className={sidebar}>
           <h2 className="font-semibold">Reviewers</h2>
           {reviews.size === 0 ? <p className={caption}>No reviews yet.</p> : [...reviews.values()].map((review) => {
@@ -312,14 +319,14 @@ function Activity({ path, entry, detail, hrefs, avatars }: {
 /** The ID of the heading of the merge status card. */
 const MERGE_HEADING = "merge-status";
 
-function MergeStatus({ detail, path, next, links, hrefs }: { detail: ProposalDetail; path: string; next?: ProposalGroup; links: ProposalLinks; hrefs: TabHrefs }) {
+function MergeStatus({ detail, path, next, links, hrefs, visiting }: { detail: ProposalDetail; path: string; next?: ProposalGroup; links: ProposalLinks; hrefs: TabHrefs; visiting: boolean }) {
   const item = detail.proposal;
   const gates = next?.gates;
   const grouped = detail.groups.length > 1;
   const nextNumber = next ? groupNumber(detail, next) : null;
   // Merging the set refreshes this card while its dialog is open, so the key keeps the dialog
   // mounted whatever else the card shows by then.
-  const mergeSet = <MergeSetControls key="merge-set" path={path} number={item.number} title={item.title} headingId={MERGE_HEADING}
+  const mergeSet = !visiting && <MergeSetControls key="merge-set" path={path} number={item.number} title={item.title} headingId={MERGE_HEADING}
     offered={item.state === "open" && links.outgoing.some((link) => link.kind === "depends_on" && link.state !== "merged")} />;
   if (item.state === "merged") return (
     <Card className={sidebar}>
@@ -343,7 +350,7 @@ function MergeStatus({ detail, path, next, links, hrefs }: { detail: ProposalDet
             : (links.hidden.depends_on > 0 || links.outgoing.some((link) => link.kind === "depends_on")) && <Gate pass>All dependencies merged</Gate>}
         </ul>
       ) : <p className={caption}>{item.state === "closed" ? "Reopen it to resume review and merging." : "Merge gates are unavailable for this stack."}</p>}
-      {gates && item.state === "open" && <MergeProposalControls path={path} detail={detail} />}
+      {gates && !visiting && item.state === "open" && <MergeProposalControls path={path} detail={detail} />}
       {mergeSet}
       {gates && !gates.role.satisfied && <p className={caption}>Only {gates.role.required}s or users with a higher project role can merge.</p>}
       {gates && grouped && detail.groups.some((group) => group.state !== "merged" && group.id !== next.id) && <p className={caption}>Remaining groups rebase onto {item.to_bookmark}. The proposal stays open until all groups land.</p>}

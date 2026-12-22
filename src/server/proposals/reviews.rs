@@ -521,7 +521,7 @@ async fn combined_files(snapshot: &Snapshot, stack: &Stack) -> ApiResult<BTreeMa
 /// The caller's progress on the current stack.
 async fn progress_of(
     state: &AppState,
-    caller: &user::Model,
+    caller: Option<&user::Model>,
     current: &Current,
 ) -> ApiResult<ProposalReviewProgress> {
     let proposal_id = &current.row.proposal.id;
@@ -529,6 +529,18 @@ async fn progress_of(
         return Ok(ProposalReviewProgress::default());
     };
     let files = combined_files(&current.snapshot, stack).await?;
+    let mut changes: Vec<_> = stack.commits().iter().map(|c| &c.change_id).collect();
+    changes.sort();
+    changes.dedup();
+    let totals = ProposalReviewProgress {
+        file_count: saturating_i64(files.len()),
+        change_count: saturating_i64(changes.len()),
+        ..ProposalReviewProgress::default()
+    };
+    // A visitor marks nothing.
+    let Some(caller) = caller else {
+        return Ok(totals);
+    };
     let viewed_files: Vec<String> = proposal_file_view::Entity::find()
         .filter(proposal_file_view::Column::ProposalId.eq(proposal_id.clone()))
         .filter(proposal_file_view::Column::UserId.eq(caller.id.clone()))
@@ -556,26 +568,23 @@ async fn progress_of(
             reviewed_changes.push(change);
         }
     }
-    let mut changes: Vec<_> = stack.commits().iter().map(|c| &c.change_id).collect();
-    changes.sort();
-    changes.dedup();
     Ok(ProposalReviewProgress {
         files_viewed: saturating_i64(viewed_files.len()),
         viewed_files,
-        file_count: saturating_i64(files.len()),
         changes_reviewed: saturating_i64(reviewed_changes.len()),
         reviewed_changes,
-        change_count: saturating_i64(changes.len()),
+        ..totals
     })
 }
 
 /// The caller's `Viewed` and reviewed-change progress on proposal `#number`.
-pub async fn progress(
+pub async fn progress<'a>(
     state: &AppState,
-    caller: &user::Model,
+    caller: impl Into<Option<&'a user::Model>>,
     path: &ProjectPath,
     number: i32,
 ) -> ApiResult<ProposalReviewProgress> {
+    let caller = caller.into();
     let current = service::current(state, caller, path, number).await?;
     progress_of(state, caller, &current).await
 }
@@ -624,7 +633,7 @@ pub async fn set_file_viewed(
         .await?;
     }
     txn.commit().await?;
-    progress_of(state, caller, &current).await
+    progress_of(state, Some(caller), &current).await
 }
 
 /// Marks the change `change_id` of proposal `#number` reviewed by `caller` at its current
@@ -668,16 +677,17 @@ pub async fn set_change_reviewed(
         .await?;
     }
     txn.commit().await?;
-    progress_of(state, caller, &current).await
+    progress_of(state, Some(caller), &current).await
 }
 
 /// The activity timeline of proposal `#number`, oldest first.
-pub async fn timeline(
+pub async fn timeline<'a>(
     state: &AppState,
-    caller: &user::Model,
+    caller: impl Into<Option<&'a user::Model>>,
     path: &ProjectPath,
     number: i32,
 ) -> ApiResult<Vec<ProposalTimelineItem>> {
+    let caller = caller.into();
     let row = service::find_row(state, path, number).await?;
     let proposal = &row.proposal;
     let revisions = rows::revisions(&state.db, &proposal.id).await?;
@@ -714,7 +724,8 @@ pub async fn timeline(
     let paths = (events.iter().filter(|event| linked(event)))
         .filter_map(|event| event.payload.as_ref()?["path"].as_str())
         .collect();
-    let readable = access::readable_paths(&state.db, &caller.id, paths).await?;
+    let readable =
+        access::readable_paths(&state.db, caller.map(|caller| &caller.id), paths).await?;
     let payload = |event: &proposal_event::Model| {
         let payload = event.payload.as_ref()?;
         if linked(event)

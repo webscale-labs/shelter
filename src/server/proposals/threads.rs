@@ -435,7 +435,7 @@ async fn load(
     state: &AppState,
     row: &Row,
     only: Option<&ProposalDiffThreadId>,
-    caller: &user::Model,
+    caller: Option<&user::Model>,
 ) -> ApiResult<Vec<Loaded>> {
     let mut query = proposal_diff_thread::Entity::find()
         .filter(proposal_diff_thread::Column::ProposalId.eq(row.proposal.id.clone()));
@@ -467,17 +467,20 @@ async fn load(
     }
     let mut comments: HashMap<ProposalDiffThreadId, Vec<proposal_diff_comment::Model>> =
         HashMap::new();
-    for comment in proposal_diff_comment::Entity::find()
-        .filter(proposal_diff_comment::Column::ThreadId.is_in(ids))
-        .filter(
-            Condition::any()
-                .add(proposal_diff_comment::Column::IsPending.eq(false))
-                .add(proposal_diff_comment::Column::AuthorId.eq(caller.id.clone())),
-        )
-        .order_by_asc(proposal_diff_comment::Column::CreatedAt)
-        .order_by_asc(proposal_diff_comment::Column::Id)
-        .all(&state.db)
-        .await?
+    for comment in
+        proposal_diff_comment::Entity::find()
+            .filter(proposal_diff_comment::Column::ThreadId.is_in(ids))
+            .filter(
+                Condition::any()
+                    .add(proposal_diff_comment::Column::IsPending.eq(false))
+                    .add_option(caller.map(|caller| {
+                        proposal_diff_comment::Column::AuthorId.eq(caller.id.clone())
+                    })),
+            )
+            .order_by_asc(proposal_diff_comment::Column::CreatedAt)
+            .order_by_asc(proposal_diff_comment::Column::Id)
+            .all(&state.db)
+            .await?
     {
         comments
             .entry(comment.thread_id.clone())
@@ -506,7 +509,7 @@ async fn find_thread(
     caller: &user::Model,
 ) -> ApiResult<Loaded> {
     let thread_id = ProposalDiffThreadId::parse(id).map_err(|_| thread_not_found(id))?;
-    load(state, row, Some(&thread_id), caller)
+    load(state, row, Some(&thread_id), Some(caller))
         .await?
         .pop()
         .ok_or_else(|| thread_not_found(id))
@@ -932,13 +935,14 @@ async fn render(
 
 /// The threads of proposal `#number` that `caller` sees, positioned at revision `revision`
 /// (default: the latest), with per-file counts.
-pub async fn list(
+pub async fn list<'a>(
     state: &AppState,
-    caller: &user::Model,
+    caller: impl Into<Option<&'a user::Model>>,
     path: &ProjectPath,
     number: i32,
     revision: Option<i64>,
 ) -> ApiResult<DiffThreads> {
+    let caller = caller.into();
     Ok(list_positioned(state, caller, path, number, revision, None)
         .await?
         .data)
@@ -946,14 +950,15 @@ pub async fn list(
 
 /// The threads of proposal `#number` that `caller` sees, positioned at the latest revision, with
 /// their lines on the old and new sides of the combined diff `from..to` (hex commit IDs).
-pub async fn list_range(
+pub async fn list_range<'a>(
     state: &AppState,
-    caller: &user::Model,
+    caller: impl Into<Option<&'a user::Model>>,
     path: &ProjectPath,
     number: i32,
     from: &str,
     to: &str,
 ) -> ApiResult<RangeThreads> {
+    let caller = caller.into();
     let commit = |hex: &str| {
         CommitId::try_from_hex(hex)
             .ok_or_else(|| ApiError::bad_request("bad_commit_id", "invalid diff bound"))
@@ -964,7 +969,7 @@ pub async fn list_range(
 
 async fn list_positioned(
     state: &AppState,
-    caller: &user::Model,
+    caller: Option<&user::Model>,
     path: &ProjectPath,
     number: i32,
     revision: Option<i64>,
@@ -1106,7 +1111,7 @@ async fn latest_view(
         .last()
         .map(|revision| revision.version)
         .ok_or_else(|| ApiError::internal("a thread exists on a proposal without revisions"))?;
-    let loaded = load(state, row, Some(id), caller).await?;
+    let loaded = load(state, row, Some(id), Some(caller)).await?;
     render(state, positioner, loaded, at)
         .await?
         .pop()

@@ -337,6 +337,13 @@ pub(crate) struct TestUser {
     pub token: String,
 }
 
+/// Lets a test user stand for a reader, who may also be a visitor without an account.
+impl<'a> From<&'a TestUser> for Option<&'a user::Model> {
+    fn from(user: &'a TestUser) -> Self {
+        Some(&user.user)
+    }
+}
+
 impl TestUser {
     pub fn bearer(&self) -> String {
         format!("Bearer {}", self.token)
