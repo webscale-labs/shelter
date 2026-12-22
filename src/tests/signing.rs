@@ -292,7 +292,7 @@ async fn signature_gate_needs_verified_signatures() {
         &settings,
         Some(ProjectRole::Admin),
         &[],
-        &DependencyGate::of(Vec::new()),
+        &DependencyGate::default(),
     );
     assert!(reports[0].signatures.satisfied && reports[0].mergeable);
     assert!(reports[0].signatures.unverified_change_ids.is_empty());

@@ -1021,6 +1021,11 @@ fn blockers(gates: &MergeGates) -> Vec<Cow<'static, str>> {
         reasons.push("has changes without an accepted signature".into());
     }
     if !gates.dependencies.satisfied {
+        let hidden = match gates.dependencies.hidden {
+            0 => None,
+            1 => Some("one in a private project".to_owned()),
+            hidden => Some(format!("{hidden} in private projects")),
+        };
         let unmerged: Vec<String> = gates
             .dependencies
             .unmerged
@@ -1033,6 +1038,7 @@ fn blockers(gates: &MergeGates) -> Vec<Cow<'static, str>> {
                     dependency.state.as_str()
                 )
             })
+            .chain(hidden)
             .collect();
         reasons.push(
             format!(

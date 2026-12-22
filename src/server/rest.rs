@@ -77,6 +77,7 @@
 //! | --- | --- | --- |
 //! | `POST proposals/{n}/links` | [`AddProposalLink`](crate::server::proposals::links::AddProposalLink) (`{ "to": "owner/name#N", "kind": "depends_on" }`) | links proposal `#n` to another one (`201`) |
 //! | `DELETE proposals/{n}/links/{owner}/{name}/{m}` | — | removes its link to proposal `#m` of the project `owner/name` |
+//! | `DELETE proposals/{n}/links/hidden/{kind}` | — | removes its links of a kind to every proposal that the caller may not read |
 //!
 //! Review writes ([`reviews`](crate::server::proposals::reviews)) answer with their own types:
 //!
@@ -155,7 +156,7 @@ use crate::server::api;
 use crate::server::api::{IMMUTABLE_PRIVATE, QueryPairs, attachment, param};
 use crate::server::compare;
 use crate::server::entities::user;
-use crate::server::enums::ProposalState;
+use crate::server::enums::{ProposalLinkKind, ProposalState};
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::nix_cache;
@@ -259,7 +260,7 @@ async fn resource(
         }
         ["proposals", n, "links"] => {
             let number = proposal_number(n)?;
-            Ok(json(&links::list(state, &path, number).await?))
+            Ok(json(&links::list(state, caller, &path, number).await?))
         }
         ["proposals", n, "threads"] => {
             let revision = number(query, "revision")?.map(|version| version as i64);
@@ -280,7 +281,9 @@ async fn resource(
         }
         ["proposals", n, "timeline"] => {
             let number = proposal_number(n)?;
-            Ok(json(&reviews::timeline(state, &path, number).await?))
+            Ok(json(
+                &reviews::timeline(state, caller, &path, number).await?,
+            ))
         }
         ["proposals", n, "evolution"] => {
             let number = proposal_number(n)?;
@@ -506,6 +509,15 @@ async fn write(
             let number = proposal_number(n)?;
             let links = links::add(state, caller, &path, number, input).await?;
             Ok((StatusCode::CREATED, Json(links)).into_response())
+        }
+        (&Method::DELETE, ["proposals", n, "links", "hidden", kind]) => {
+            let number = proposal_number(n)?;
+            let kind = kind.parse::<ProposalLinkKind>().map_err(|_| {
+                ApiError::bad_request("bad_link_kind", format!("{kind:?} is no kind of link"))
+            })?;
+            Ok(json(
+                &links::remove_hidden(state, caller, &path, number, kind).await?,
+            ))
         }
         (&Method::DELETE, ["proposals", n, "links", owner, name, linked]) => {
             let number = proposal_number(n)?;

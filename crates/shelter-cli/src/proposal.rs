@@ -63,6 +63,7 @@ use shelter_proto::rest::ProposalGroup;
 use shelter_proto::rest::ProposalGroupState;
 use shelter_proto::rest::ProposalLink;
 use shelter_proto::rest::ProposalLinkKind;
+use shelter_proto::rest::HiddenLinks;
 use shelter_proto::rest::ProposalLinks;
 use shelter_proto::rest::ProposalPatch;
 use shelter_proto::rest::ProposalSource;
@@ -1602,7 +1603,12 @@ fn write_links(
             related.push(link);
         }
     }
-    if dependencies.is_empty() && dependents.is_empty() && related.is_empty() {
+    let hidden = links.hidden;
+    if dependencies.is_empty()
+        && dependents.is_empty()
+        && related.is_empty()
+        && hidden == HiddenLinks::default()
+    {
         return Ok(());
     }
     let lines = (dependencies.iter().map(|link| ("depends on", link)))
@@ -1621,6 +1627,16 @@ fn write_links(
             write!(out, ", {}", checks_label(checks))?;
         }
         writeln!(out, ")")?;
+    }
+    for (label, count) in [
+        ("depends on", hidden.depends_on),
+        ("related to", hidden.related),
+    ] {
+        match count {
+            0 => {}
+            1 => writeln!(out, "  {label} a proposal in a private project")?,
+            _ => writeln!(out, "  {label} {count} proposals in private projects")?,
+        }
     }
     Ok(())
 }

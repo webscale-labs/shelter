@@ -2,13 +2,15 @@
 
 import { Fragment, useState } from "react";
 import { FormErrors, useField, useForm } from "@treatjs/react";
-import { changeProjectDeletion, renameProject, saveProjectSettings, type DangerSettings, type GeneralSettings } from "$/settings";
+import type { ProjectVisibility } from "$/enums";
+import { changeProjectDeletion, changeProjectVisibility, renameProject, saveProjectSettings, type DangerSettings, type GeneralSettings } from "$/settings";
 import { FieldIssues } from "@/components/field-issues";
 import { HiddenFields } from "@/components/hidden-fields";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SettingsSection } from "@/components/settings-nav";
 import { Time } from "@/components/time";
@@ -151,6 +153,62 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
   );
 }
 
+const VISIBILITIES: Record<ProjectVisibility, { title: string; who: string }> = {
+  public: { title: "Public", who: "everyone" },
+  members: { title: "Members", who: "everyone with an account on this server" },
+  private: { title: "Private", who: "the owner, collaborators, and server admins" },
+};
+
+/** Public follows once pages work without an account. */
+const OFFERED_VISIBILITIES = ["members", "private"] as const;
+
+function Visibility({ path, projectId, visibility }: { path: string; projectId: string; visibility: ProjectVisibility }) {
+  const form = useForm(changeProjectVisibility, { initial: { path, projectId, visibility } });
+  const chosen = useField(form.fields.visibility);
+
+  return (
+    <div className="flex flex-col items-start justify-between gap-3 rounded-md border border-destructive p-3.5 md:flex-row md:items-center">
+      <div>
+        <h3 className="font-semibold">Visibility: {VISIBILITIES[visibility].title}</h3>
+        <p className="text-caption text-muted-foreground">Can be seen by {VISIBILITIES[visibility].who}.</p>
+      </div>
+      <AlertDialog>
+        <AlertDialogTrigger render={<Button size="sm" variant="secondary" />}>Change visibility…</AlertDialogTrigger>
+        <AlertDialogContent>
+          <form {...form.props} className="flex flex-col gap-3.5">
+            {form.hidden}
+            <HiddenFields fields={[form.fields.path, form.fields.projectId, form.fields.visibility]} />
+            <AlertDialogHeader>
+              <AlertDialogTitle>Change visibility</AlertDialogTitle>
+              <AlertDialogDescription>
+                This covers the code, issues, proposals, releases, and wiki of <code className="font-mono break-all">{path}</code>. Clones that people already have stay with them.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <RadioGroup aria-label="Visibility" value={chosen.value} disabled={form.pending} className="gap-2.5"
+              onValueChange={(value) => {
+                const picked = OFFERED_VISIBILITIES.find((option) => option === value);
+                if (picked) chosen.set(picked);
+              }}>
+              {OFFERED_VISIBILITIES.map((value) => (
+                <label key={value} className="flex cursor-pointer items-start gap-2.5">
+                  <RadioGroupItem value={value} className="mt-0.5" />
+                  <span className="grid"><span className="font-bold">{VISIBILITIES[value].title}</span><span className="text-caption text-muted-foreground">Can be seen by {VISIBILITIES[value].who}.</span></span>
+                </label>
+              ))}
+            </RadioGroup>
+            <FieldIssues field={chosen} />
+            <FormErrors form={form} />
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={form.pending}>Cancel</AlertDialogCancel>
+              <AlertDialogAction type="submit" variant="primary" disabled={form.pending || chosen.value === visibility}>Change visibility</AlertDialogAction>
+            </AlertDialogFooter>
+          </form>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  );
+}
+
 function RenameProject({ path, projectId }: { path: string; projectId: string }) {
   const [owner = "", current = ""] = path.split("/");
   const form = useForm(renameProject, { initial: { path, projectId, name: current } });
@@ -193,7 +251,7 @@ function RenameProject({ path, projectId }: { path: string; projectId: string })
   );
 }
 
-/** The Danger zone section: rename the project, and schedule or cancel its deletion. */
+/** The Danger zone section: change who sees the project, rename it, and schedule or cancel its deletion. */
 export function DangerSettingsSection({ path, settings }: { path: string; settings: DangerSettings }) {
   const pending = settings.deleteAt !== null;
   const form = useForm(changeProjectDeletion, { initial: { path, projectId: settings.projectId, confirmation: "", cancel: pending } });
@@ -201,7 +259,8 @@ export function DangerSettingsSection({ path, settings }: { path: string; settin
 
   return (
     <SettingsSection id="danger-zone" title="Danger zone">
-    {/* The key closes the dialog when a rename lands on this page again, at the new path. */}
+    {/* The keys close the dialogs when a change lands on this page again. */}
+    {settings.canChangeVisibility && <Visibility key={settings.visibility} path={path} projectId={settings.projectId} visibility={settings.visibility} />}
     {settings.canRename && <RenameProject key={path} path={path} projectId={settings.projectId} />}
     <div className="flex flex-col items-start justify-between gap-3 rounded-md border border-destructive p-3.5 md:flex-row md:items-center">
       <div>

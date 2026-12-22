@@ -18,7 +18,7 @@ use super::objects::{Objects, change};
 use super::{TestUser, call, code, project_uri, update};
 use crate::server::db;
 use crate::server::entities::{project, proposal_link, user};
-use crate::server::enums::{ProjectRole, ProposalLinkKind};
+use crate::server::enums::{ProjectRole, ProjectVisibility, ProposalLinkKind};
 use crate::server::projects;
 use crate::server::proposals::merge::hooks;
 use crate::server::proposals::service::{self, ProposalFilter, ProposalSort};
@@ -346,6 +346,120 @@ async fn links_show_at_both_ends_until_the_linking_side_removes_them() {
         ]
     );
     assert!(f.link_events(API, 1).await.is_empty());
+}
+
+/// alice's `web#1` depends on bob's `api#1` and relates to `api#2`; `api#1` depends on `web#2`.
+/// Then `api` becomes private, and alice can't read it.
+#[tokio::test]
+async fn links_into_a_private_project_reveal_nothing_of_it() {
+    let f = Fixture::new(WEB, API).await;
+    for number in [1, 2] {
+        f.open(WEB, &f.alice, number).await;
+        f.open(API, &f.bob, number).await;
+    }
+    f.linked(WEB, 1, "bob/api#1", "depends_on").await;
+    f.linked(WEB, 1, "bob/api#2", "related").await;
+    f.linked(API, 1, "alice/web#2", "depends_on").await;
+    let mut row = super::project_row(&f.state, API).await;
+    row.visibility = Set(ProjectVisibility::Private);
+    row.update(&f.state.db).await.unwrap();
+
+    // Nothing that alice can ask for names the project or its proposals, but an admin sees them.
+    let head = f.detail(WEB, 1).await["proposal"]["head_commit_id"].clone();
+    let merge = json!({ "head_commit_id": head });
+    let dry_run: &[_] = &[("dry_run", "true")];
+    let answers = async |caller: &TestUser| {
+        let mut answers = Vec::new();
+        for (method, resource, query, body) in [
+            ("GET", "proposals", &[][..], None),
+            ("GET", "proposals/1", &[], None),
+            ("GET", "proposals/1/links", &[], None),
+            ("GET", "proposals/2/links", &[], None),
+            ("GET", "proposals/1/timeline", &[], None),
+            ("POST", "proposals/1/merge", dry_run, Some(merge.clone())),
+            ("POST", "proposals/1/merge-set", dry_run, None),
+            ("POST", "proposals/1/merge-set", &[], Some(json!({ "proposals": [
+                { "path": WEB, "number": 1, "head_commit_id": head },
+            ] }))),
+        ] {
+            let reply = super::rest(&f.app, caller, method, WEB, resource, query, body).await;
+            answers.push((resource, reply.json()));
+        }
+        answers
+    };
+    for (resource, answer) in answers(&f.alice).await {
+        let text = answer.to_string();
+        assert!(!text.contains("bob/api") && !text.contains(" of bob"), "{resource}: {text}");
+    }
+    let seen = answers(&f.dave).await;
+    for index in [1, 2, 3, 4, 5, 6] {
+        let (resource, answer) = &seen[index];
+        assert!(answer.to_string().contains("bob/api"), "{resource}: {answer}");
+    }
+
+    let links = async |caller: &TestUser| {
+        let (status, links) = f.at(WEB, caller, "GET", "proposals/1/links", None).await;
+        assert_eq!(status, StatusCode::OK, "{links}");
+        links
+    };
+    let hidden = json!({ "outgoing": [], "incoming": [], "hidden": { "depends_on": 1, "related": 1 } });
+    assert_eq!(links(&f.alice).await, hidden);
+    assert_eq!(links(&f.dave).await["hidden"], json!({ "depends_on": 0, "related": 0 }));
+
+    // The dependency still blocks, and the plan ends at it, without what only it needs.
+    let (status, refused) =
+        f.at(WEB, &f.alice, "POST", "proposals/1/merge", Some(merge.clone())).await;
+    assert_eq!((status, code(&refused)), (StatusCode::CONFLICT, "not_mergeable"));
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.ends_with("not merged: one in a private project"), "{message}");
+    let gate = &refused["details"]["groups"][0]["dependencies"];
+    assert_eq!(*gate, json!({ "unmerged": [], "hidden": 1, "satisfied": false }));
+    let plan = super::rest(&f.app, &f.alice, "POST", WEB, "proposals/1/merge-set", dry_run, None);
+    let plan = plan.await.json();
+    assert_eq!(plan["ready"], false, "{plan}");
+    let planned: Vec<_> = (plan["proposals"].as_array().unwrap().iter())
+        .map(|proposal| (proposal["path"].as_str().unwrap(), proposal["number"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(planned, [(WEB, 1)]);
+
+    // Existing links, a cycle, and existing or missing proposals all answer like no project.
+    for number in ["1", "2", "99"] {
+        for kind in ["depends_on", "related"] {
+            let refused = f.link(WEB, &f.alice, 2, &format!("bob/api#{number}"), kind).await;
+            assert_refused(refused, StatusCode::NOT_FOUND, "project_not_found");
+        }
+        let refused = f.unlink(WEB, &f.alice, 1, &format!("bob/api/{number}")).await;
+        assert_refused(refused, StatusCode::NOT_FOUND, "project_not_found");
+    }
+
+    // Who may edit the proposal can still get rid of the links, one kind at a time.
+    let remove = async |caller: &TestUser, kind: &str| {
+        let resource = format!("proposals/1/links/hidden/{kind}");
+        f.at(WEB, caller, "DELETE", &resource, None).await
+    };
+    assert_refused(remove(&f.carol, "depends_on").await, StatusCode::FORBIDDEN, "not_allowed");
+    assert_refused(remove(&f.alice, "other").await, StatusCode::BAD_REQUEST, "bad_link_kind");
+    // An admin sees the links, so none is hidden from them.
+    assert_refused(remove(&f.dave, "depends_on").await, StatusCode::NOT_FOUND, "link_not_found");
+    let (status, left) = remove(&f.alice, "depends_on").await;
+    assert_eq!(status, StatusCode::OK, "{left}");
+    assert_eq!(left["hidden"], json!({ "depends_on": 0, "related": 1 }));
+    assert_refused(remove(&f.alice, "depends_on").await, StatusCode::NOT_FOUND, "link_not_found");
+    assert_eq!(links(&f.dave).await["outgoing"].as_array().unwrap().len(), 1);
+    let events = f.link_events(WEB, 1).await;
+    let (event, payload, actor) = events.last().unwrap();
+    assert_eq!((event.as_str(), actor.as_str()), ("link_removed", "alice"));
+    // `link_events` reads as carol, an outsider like alice.
+    assert_eq!(*payload, json!({ "kind": "depends_on" }));
+    let (_, timeline) = f.at(WEB, &f.dave, "GET", "proposals/1/timeline", None).await;
+    let removed = (timeline.as_array().unwrap().iter())
+        .find(|item| item["event"]["kind"] == "link_removed")
+        .unwrap();
+    let payload: Value =
+        serde_json::from_str(removed["event"]["payload"].as_str().unwrap()).unwrap();
+    assert_eq!(payload, json!({ "kind": "depends_on", "path": API, "number": 1 }));
+    let (status, merged) = f.at(WEB, &f.alice, "POST", "proposals/1/merge", Some(merge)).await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
 }
 
 #[tokio::test]
@@ -696,7 +810,7 @@ async fn a_proposal_merges_only_after_its_dependencies() {
     assert_eq!(detail["proposal"]["next_group_mergeable"], true);
     assert_eq!(
         detail["groups"][0]["gates"]["dependencies"],
-        json!({ "unmerged": [], "satisfied": true })
+        json!({ "unmerged": [], "hidden": 0, "satisfied": true })
     );
     f.merged(WEB, 1).await;
 }

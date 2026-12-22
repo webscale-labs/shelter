@@ -1,6 +1,6 @@
 # Project Visibility, Anonymous Access, and Page Caching
 
-Status: the column, the read check, and the filtered lists are implemented (`src/server/access.rs`). Still design: hiding linked proposals, the setting, and V2 to V4. Until the setting exists, projects are `members`, except for rows rebuilt from storage, and every page needs a session.
+Status: the column, the read check, and the filtered lists are implemented (`src/server/access.rs`). Linked proposals hide unreadable projects ([linked-proposals.md](linked-proposals.md#private-projects)). Project admins change the level in the Danger zone of the project settings (`settings::change_project_visibility`), which offers `members` and `private`. Still design: V2 to V4. Until V2, every page needs a session, and the setting refuses `public`.
 
 ## Levels
 
@@ -52,7 +52,7 @@ The lists that cover a project and its subprojects (`service::list`, `web_index:
 
 The live stamp of a project counts its own touches only, so it doesn't show activity in others.
 
-A link to an unreadable proposal shows only "a proposal in a private project", without its path, number, title, or state. A dependency on one still blocks the merge.
+A link to an unreadable proposal shows only "a proposal in a private project", without its path, number, title, or state, and one from it isn't shown. A dependency on one still blocks the merge. Two things stay visible: when a hidden dependency has merged, as the gate opens then, and that something linked changed, as the live stamp moves.
 
 Adding a link needs read access to both projects. `Reference::find` answers the same `404` for an unreadable project, a missing project, and a missing proposal in an unreadable project, and it runs before the checks behind `link_cycle` and `link_exists`, which would confirm that a proposal exists.
 
@@ -84,11 +84,11 @@ Every commit and path is its own URL, so caching doesn't protect against a crawl
 
 - **V1: Visibility.** The column, the read check, every entry point and list above, and the setting. Everyone still signs in, so the form offers only Members and Private until V2.
   **Done when** a test calls each entry point as an outsider, a contributor with a pending invite, and an accepted contributor of a private project, and compares the outsider's answer with that of a missing project. Tests also cover each list, a hidden linked proposal, a rebuilt row, and a subproject.
-  With the setting, a reader who loses access must also lose what is already open: the CI log stream (`ci::follow` checks access only when it opens) and the live stamp subscription (`project_live_stamp`, through `ReactiveService::rescope`). The same goes for removing a collaborator.
+  A reader who loses access also loses what is already open. The CI log stream (`ci::follow`) checks access before each event. A change of the level touches the live stamps of the project and of linked ones. Open issue and proposal pages (`LiveRefresh`) then fetch the stamp again, and its `404` ends the subscription and loads the not-found page. The other pages have no stamp: they keep what they show until the next navigation, which fails. Removing a collaborator, once there is a page for it, needs the same touch.
 - **V2: Anonymous access.** Public becomes available. A signed-out shell, public pages, and `git clone` and `shl clone` without a token.
   **Done when** the entry point tests also run without credentials, and the signed-out pages are checked in the browser.
 - **V3: Page cache.** Overview, Code, and Releases first, then issues and proposals.
   **Done when** tests show a hit for a second viewer, a new render after each kind of change, no viewer data or drafts in the cached output, and a refusal right after a project becomes private.
 - **V4: Shared cache headers.**
 
-V1 comes after S3 of [wiki-and-links-plan.md](wiki-and-links-plan.md) and before S4 and R1, which change `issues.rs`, the compare pages, and `releases.rs`. Private isn't offered in the form before linked proposals hide private projects.
+V1 comes after S3 of [wiki-and-links-plan.md](wiki-and-links-plan.md) and before S4 and R1, which change `issues.rs`, the compare pages, and `releases.rs`.

@@ -3,7 +3,7 @@ import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
 import type { ProposalLinks } from "$/proposals/links";
 import type { ProposalReviewProgress, ProposalTimelineItem } from "$/proposals/reviews";
 import { proposalCheck } from "$/ci";
-import type { MergeGates, UnmergedDependency } from "$/proposals/stack";
+import type { DependencyGate, MergeGates, UnmergedDependency } from "$/proposals/stack";
 import { locateProposal, proposalDetail, proposalLinks, proposalReviewProgress, proposalThreads, proposalTimeline } from "$/proposals/rpc";
 import { userAvatars } from "$/profiles";
 import { projectLiveStamp } from "$/live";
@@ -29,7 +29,7 @@ import { LinkedProposals } from "./linked-proposals";
 import { MergeSetControls } from "./merge-set";
 import { PersonAvatar } from "./person-avatar";
 import { RepoTag } from "./repo-tag";
-import { CHECKS, conflictsLabel, groupNumber, isActiveState, pendingCommentCount, proposalRef, signaturesLabel, unmergedGroups } from "./review-data";
+import { CHECKS, conflictsLabel, groupNumber, hiddenProposals, isActiveState, pendingCommentCount, proposalRef, signaturesLabel, unmergedGroups } from "./review-data";
 import { ProposalChanges, ProposalEvolution, ProposalFiles } from "./review-tabs";
 import { CommitSignature } from "./signature";
 
@@ -339,8 +339,8 @@ function MergeStatus({ detail, path, next, links, hrefs }: { detail: ProposalDet
           <Gate pass={gates.conflicts.conflicted_change_ids.length === 0}>{conflictsLabel(gates)}</Gate>
           <Gate pass={gates.signatures.unverified_change_ids.length === 0}><Signatures gates={gates} hrefs={hrefs} /></Gate>
           {!gates.dependencies.satisfied
-            ? <Gate pass={false}><Blocking path={path} dependencies={gates.dependencies.unmerged} canEdit={detail.can_edit} /></Gate>
-            : links.outgoing.some((link) => link.kind === "depends_on") && <Gate pass>All dependencies merged</Gate>}
+            ? <Gate pass={false}><Blocking path={path} gate={gates.dependencies} canEdit={detail.can_edit} /></Gate>
+            : (links.hidden.depends_on > 0 || links.outgoing.some((link) => link.kind === "depends_on")) && <Gate pass>All dependencies merged</Gate>}
         </ul>
       ) : <p className={caption}>{item.state === "closed" ? "Reopen it to resume review and merging." : "Merge gates are unavailable for this stack."}</p>}
       {gates && item.state === "open" && <MergeProposalControls path={path} detail={detail} />}
@@ -369,17 +369,19 @@ function Signatures({ gates, hrefs }: { gates: MergeGates; hrefs: TabHrefs }) {
 }
 
 /** The unmerged dependencies that block a merge, each with the reason. */
-function Blocking({ path, dependencies, canEdit }: { path: string; dependencies: UnmergedDependency[]; canEdit: boolean }) {
+function Blocking({ path, gate: { unmerged, hidden }, canEdit }: { path: string; gate: DependencyGate; canEdit: boolean }) {
+  const count = unmerged.length + hidden;
   return (
     <div className="min-w-0">
-      Waiting for {dependencies.length} {plural(dependencies.length, "dependency", "dependencies")} to merge
+      Waiting for {count} {plural(count, "dependency", "dependencies")} to merge
       <ul className="mt-1 grid gap-1">
-        {dependencies.map((dependency) => (
+        {unmerged.map((dependency) => (
           <li key={`${dependency.path}#${dependency.number}`} className="wrap-anywhere">
             <a className="underline" title={dependency.title} href={proposalHref(dependency.path, dependency.number)}>{proposalRef(path, dependency)}</a>
             {" "}{blockingReason(dependency, canEdit)}
           </li>
         ))}
+        {hidden > 0 && <li>{hiddenProposals(hidden)} {hidden === 1 ? "hasn’t" : "haven’t"} merged.{canEdit && ` Remove the ${plural(hidden, "link")} if you don’t need ${hidden === 1 ? "it" : "them"}.`}</li>}
       </ul>
     </div>
   );

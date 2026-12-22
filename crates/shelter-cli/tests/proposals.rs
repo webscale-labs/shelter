@@ -72,6 +72,9 @@ struct ServerState {
     /// The paths of the project's subprojects.
     subprojects: Vec<String>,
     links: Vec<MockLink>,
+    /// How many `depends_on` and `related` links each proposal has to
+    /// projects that the user can't read.
+    hidden_links: [u64; 2],
     /// The pack lists of the accepted anonymous creates.
     created_packs: Vec<Vec<String>>,
     /// Fail the next `POST proposals` with this error code.
@@ -349,6 +352,7 @@ impl ServerState {
         serde_json::json!({
             "outgoing": outgoing.map(|link| show(link, &link.to)).collect::<Vec<_>>(),
             "incoming": incoming.map(|link| show(link, &link.from)).collect::<Vec<_>>(),
+            "hidden": { "depends_on": self.hidden_links[0], "related": self.hidden_links[1] },
         })
     }
 
@@ -1801,6 +1805,22 @@ fn view_lists_the_links() {
              \n  depends on bob/api#2 Speed up (open, checks failed)\
              \n  needed by #2 Two (open, checks failed)\
              \n  related to bob/api#1 Serve links (open)\n"
+        ),
+        "{stdout}"
+    );
+
+    // Links to projects that the user can't read are only counted.
+    {
+        let mut state = server.state.lock().unwrap();
+        state.links.clear();
+        state.hidden_links = [1, 2];
+    }
+    let (stdout, _) = shl.ok(&alice, &["pr", "view", "1"]);
+    assert!(
+        stdout.ends_with(
+            "\nLinked proposals:\
+             \n  depends on a proposal in a private project\
+             \n  related to 2 proposals in private projects\n"
         ),
         "{stdout}"
     );

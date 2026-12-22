@@ -1,4 +1,4 @@
-import type { ProposalState } from "$/enums";
+import type { ProposalLinkKind, ProposalState } from "$/enums";
 import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
 import type {
   DiffThread,
@@ -74,17 +74,26 @@ export function proposalRef(path: string, proposal: { path: string; number: numb
 /** A link of a group of `linkGroups`; `own` ones belong to the proposal, not to the other end. */
 type GroupedLink = { link: ProposalLink; own: boolean };
 
+/** How many of a proposal's own links of a kind lead to projects that the viewer can't see. */
+type HiddenLinkCount = { kind: ProposalLinkKind; count: number };
+
+/** `count` proposals in projects that the viewer can't see. */
+export function hiddenProposals(count: number): string {
+  return count === 1 ? "A proposal in a private project" : `${count} proposals in private projects`;
+}
+
 /**
  * The links of a proposal in reading order: its dependencies, its dependents, then the related
  * proposals, each once also when both link to each other. Groups without links are left out.
  */
-export function linkGroups(links: ProposalLinks): { label: string; items: GroupedLink[] }[] {
+export function linkGroups(links: ProposalLinks): { label: string; items: GroupedLink[]; hidden: HiddenLinkCount | null }[] {
+  const hidden = (kind: ProposalLinkKind) => links.hidden[kind] > 0 ? { kind, count: links.hidden[kind] } : null;
   const own = (link: ProposalLink) => ({ link, own: true });
   const theirs = (link: ProposalLink) => ({ link, own: false });
   const related = links.outgoing.filter((link) => link.kind === "related");
   return [
-    { label: "Depends on", items: links.outgoing.filter((link) => link.kind === "depends_on").map(own) },
-    { label: "Needed by", items: links.incoming.filter((link) => link.kind === "depends_on").map(theirs) },
+    { label: "Depends on", items: links.outgoing.filter((link) => link.kind === "depends_on").map(own), hidden: hidden("depends_on") },
+    { label: "Needed by", items: links.incoming.filter((link) => link.kind === "depends_on").map(theirs), hidden: null },
     {
       label: "Related",
       items: [
@@ -94,8 +103,9 @@ export function linkGroups(links: ProposalLinks): { label: string; items: Groupe
             && !related.some((other) => other.path === link.path && other.number === link.number))
           .map(theirs),
       ],
+      hidden: hidden("related"),
     },
-  ].filter((group) => group.items.length > 0);
+  ].filter((group) => group.items.length > 0 || group.hidden !== null);
 }
 
 /** How each state of the checks gate reads, in a list of gates and on the Checks tab. */
@@ -125,6 +135,9 @@ function missingGates(path: string, gates: MergeGates): string[] {
   const missing = gates.dependencies.unmerged.map((dependency) => dependency.state === "closed"
     ? `Depends on ${proposalRef(path, dependency)}, which was closed without merging. Remove or replace the link.`
     : `Waiting for ${proposalRef(path, dependency)} to merge`);
+  if (gates.dependencies.hidden > 0) {
+    missing.push(`Waiting for ${hiddenProposals(gates.dependencies.hidden).replace(/^A /, "a ")} to merge`);
+  }
   if (!gates.role.satisfied) missing.push(`You need the ${gates.role.required} role in its project`);
   if (!gates.checks.satisfied) missing.push(CHECKS[gates.checks.status].label);
   if (!gates.approvals.satisfied) missing.push(`${gates.approvals.count}/${gates.approvals.required} required approvals`);

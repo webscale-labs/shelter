@@ -116,6 +116,27 @@ pub async fn project(
     Ok(project)
 }
 
+/// Those of `paths` at which there is a project that `user` may read.
+pub async fn readable_paths<C: ConnectionTrait>(
+    db: &C,
+    user: &UserId,
+    paths: HashSet<&str>,
+) -> Result<HashSet<String>, DbErr> {
+    if paths.is_empty() {
+        return Ok(HashSet::new());
+    }
+    Ok(project::Entity::find()
+        .select_only()
+        .column(project::Column::Path)
+        .filter(project::Column::Path.is_in(paths))
+        .filter(readable_by(user))
+        .into_tuple::<String>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect())
+}
+
 /// Those of `projects` that `user` may read, in their order.
 pub async fn readable_infos<C: ConnectionTrait>(
     db: &C,

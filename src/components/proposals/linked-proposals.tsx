@@ -6,7 +6,7 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import type { CheckStatus } from "$/ci";
 import type { ProposalLinkKind } from "$/enums";
 import type { ProposalLink, ProposalLinks } from "$/proposals/links";
-import { addProposalLink, removeProposalLink } from "$/proposals/rpc";
+import { addProposalLink, removeHiddenProposalLinks, removeProposalLink } from "$/proposals/rpc";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -18,7 +18,7 @@ import { PROPOSAL_STATES } from "@/lib/proposal-states";
 import { cn } from "@/lib/utils";
 
 import { RepoTag, repoOf } from "./repo-tag";
-import { isActiveState, linkGroups, proposalRef } from "./review-data";
+import { hiddenProposals, isActiveState, linkGroups, proposalRef } from "./review-data";
 import { useAction } from "./use-action";
 
 const caption = "text-caption text-muted-foreground";
@@ -48,7 +48,7 @@ export function LinkedProposals({ path, number, links, editable }: {
   return (
     <Card className="gap-3 p-3.5">
       <h2 ref={heading} tabIndex={-1} className="font-semibold outline-none">Linked proposals</h2>
-      {groups.map(({ label, items }) => (
+      {groups.map(({ label, items, hidden }) => (
         <section key={label} aria-label={label} className="grid gap-1">
           <h3 className={cn(caption, "font-bold")}>{label}</h3>
           <ul className="grid gap-2">
@@ -63,6 +63,15 @@ export function LinkedProposals({ path, number, links, editable }: {
                   },
                 } : null} />
             ))}
+            {hidden && (
+              <HiddenRow count={hidden.count} remove={editable ? {
+                run: () => removeHiddenProposalLinks(path, number, hidden.kind),
+                done: () => {
+                  setStatus(hidden.count === 1 ? "Removed the link." : `Removed ${hidden.count} links.`);
+                  heading.current?.focus();
+                },
+              } : null} />
+            )}
           </ul>
         </section>
       ))}
@@ -72,10 +81,30 @@ export function LinkedProposals({ path, number, links, editable }: {
   );
 }
 
-function LinkRow({ path, link, remove }: {
-  path: string; link: ProposalLink; remove: { run: () => Promise<unknown>; done: () => void } | null;
-}) {
+type Removal = { run: () => Promise<unknown>; done: () => void };
+
+function RemoveButton({ label, remove }: { label: string; remove: Removal }) {
   const action = useAction({ toastErrors: true });
+  return (
+    <Button type="button" variant="ghost" size="icon-sm" className="-me-1 text-muted-foreground hover:text-foreground"
+      aria-label={label} status={action.pending ? "loading" : "idle"}
+      onClick={() => action.run(remove.run, remove.done)}>
+      <HugeiconsIcon icon={XIcon} strokeWidth={2} />
+    </Button>
+  );
+}
+
+/** The links to `count` proposals that the viewer can't see, which can only be removed together. */
+function HiddenRow({ count, remove }: { count: number; remove: Removal | null }) {
+  return (
+    <li className="flex min-w-0 items-start gap-1.5">
+      <p className="min-w-0 flex-1 text-muted-foreground">{hiddenProposals(count)}</p>
+      {remove && <RemoveButton label={count === 1 ? "Remove the link to a proposal in a private project" : `Remove the links to ${count} proposals in private projects`} remove={remove} />}
+    </li>
+  );
+}
+
+function LinkRow({ path, link, remove }: { path: string; link: ProposalLink; remove: Removal | null }) {
   const ref = proposalRef(path, link);
   const failed = link.checks === "failed" || link.checks === "timed_out" || link.checks === "error";
   return (
@@ -92,13 +121,7 @@ function LinkRow({ path, link, remove }: {
             : isActiveState(link.state) && <span>No checks</span>}
         </p>
       </div>
-      {remove && (
-        <Button type="button" variant="ghost" size="icon-sm" className="-me-1 text-muted-foreground hover:text-foreground"
-          aria-label={`Remove the link to ${ref}`} status={action.pending ? "loading" : "idle"}
-          onClick={() => action.run(remove.run, remove.done)}>
-          <HugeiconsIcon icon={XIcon} strokeWidth={2} />
-        </Button>
-      )}
+      {remove && <RemoveButton label={`Remove the link to ${ref}`} remove={remove} />}
     </li>
   );
 }

@@ -23,9 +23,10 @@ pub async fn handler(
     State(state): State<Arc<AppState>>,
     Query(target): Query<CheckTarget>,
 ) -> treat::Result<Response> {
-    access::readable(&state.db, &signed_in.user().id, &target.path)
+    let user = &signed_in.user().id;
+    access::readable(&state.db, user, &target.path)
         .await
         .map_err(ApiError::into_error)?;
-    let events = ci::follow(&state, &target.path, target.number, &target.commit).await?;
+    let events = ci::follow(&state, user, &target.path, target.number, &target.commit).await?;
     Ok(sse.respond(events.map(Ok)))
 }

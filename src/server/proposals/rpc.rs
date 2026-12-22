@@ -316,7 +316,7 @@ pub async fn proposal_links(
     number: i32,
 ) -> ApiResult<ProposalLinks> {
     let path = access::project_path(state, &signed_in.user().id, &path).await?;
-    links::list(state, &path, number).await
+    links::list(state, signed_in.user(), &path, number).await
 }
 
 /// Links proposal `#number` to `to`, which is `owner/name#N`, or `#N` in the same project and its
@@ -347,6 +347,20 @@ pub async fn remove_proposal_link(
     let path = access::project_path(state, &signed_in.user().id, &path).await?;
     let to = Reference::parse(&to, &path)?;
     links::remove(state, signed_in.user(), &path, number, &to).await
+}
+
+/// Removes the links of `kind` from proposal `#number` to every proposal that the viewer may not
+/// read.
+#[treat::rpc(browser)]
+pub async fn remove_hidden_proposal_links(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i32,
+    kind: ProposalLinkKind,
+) -> ApiResult<ProposalLinks> {
+    let path = access::project_path(state, &signed_in.user().id, &path).await?;
+    links::remove_hidden(state, signed_in.user(), &path, number, kind).await
 }
 
 /// The form that reviews proposal `#number`.
@@ -483,7 +497,7 @@ pub async fn proposal_timeline(
     number: i32,
 ) -> ApiResult<Vec<ProposalTimelineItem>> {
     let path = access::project_path(state, &signed_in.user().id, &path).await?;
-    reviews::timeline(state, &path, number).await
+    reviews::timeline(state, signed_in.user(), &path, number).await
 }
 
 /// The Evolution matrix of proposal `#number`: each change across the revisions.

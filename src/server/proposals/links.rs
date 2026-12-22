@@ -20,12 +20,26 @@
 //! - Each write records `link_added` or `link_removed` on the `from` proposal's timeline (payload
 //!   `kind`, `path`, `number`) and touches the live stamps of both projects.
 //! - A `depends_on` link blocks every merge group of its `from` proposal until the whole `to`
-//!   proposal has merged ([`unmerged_dependencies`], for
-//!   [`stack::DependencyGate`](super::stack::DependencyGate)). A closed one keeps blocking until
-//!   the link is removed.
+//!   proposal has merged ([`dependency_gates`]). A closed one keeps blocking until the link is
+//!   removed.
 //! - What changes the state or the title of a proposal calls [`touch_linked`] after its commit,
 //!   since the pages of the proposals at the other ends of its links show it. A project that moves
 //!   or is deleted does the same for all its proposals ([`linked_projects`], [`touch_projects`]).
+//!
+//! # Projects the caller may not read
+//!
+//! A linked proposal may be in a project that the caller may not read ([`access`]), also when the
+//! link is older than that.
+//!
+//! - A [`Reference`] into such a project is `project_not_found`, before any check that tells
+//!   whether the proposal, a link to it, or a cycle exists.
+//! - [`list`] counts the outgoing links to one ([`HiddenLinks`]), and leaves out the incoming ones,
+//!   which concern only the other project.
+//! - A dependency in one still blocks the merge, and the gate counts it
+//!   ([`DependencyGate::hidden`]). Since nobody without access can name it, [`remove_hidden`]
+//!   removes all links of a kind to such proposals.
+//! - A set ends at one: [`plan`] shows neither it nor what is reached only through it, and the
+//!   proposal that depends on it isn't ready.
 //!
 //! # Merging a set
 //!
@@ -75,8 +89,9 @@ use super::merge::MergeRequest;
 use super::rows;
 use super::service;
 use super::stack;
-use super::stack::{MergeGates, UnmergedDependency};
+use super::stack::{DependencyGate, MergeGates, UnmergedDependency};
 use crate::AppState;
+use crate::server::access;
 use crate::server::ci::{self, CheckStatus};
 use crate::server::entities::{proposal, proposal_link, user};
 use crate::server::enums::{
@@ -89,7 +104,7 @@ use crate::server::query::statement;
 use crate::server::reads;
 use crate::server::storage::ProjectPath;
 use crate::server::subprojects;
-use crate::server::typeid::{ProjectId, ProposalId};
+use crate::server::typeid::{ProjectId, ProposalId, UserId};
 
 /// The body of `POST …/proposals/{n}/links`.
 #[derive(Clone, Debug, Deserialize)]
@@ -131,11 +146,14 @@ impl Reference {
         Ok(Self { path, number })
     }
 
-    /// The proposal this names, and the reference with the path of the project that holds it.
-    async fn find<C: ConnectionTrait>(&self, db: &C) -> ApiResult<(Self, ProposalId)> {
-        let project = projects::find_by_path(db, self.path.as_str())
-            .await?
-            .ok_or_else(|| ApiError::project_not_found(&self.path))?;
+    /// The proposal this names, and the reference with the path of the project that holds it. If
+    /// `caller` may not read the project, it is `project_not_found`; its subprojects follow it.
+    async fn find<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        caller: &UserId,
+    ) -> ApiResult<(Self, ProposalId)> {
+        let project = access::readable(db, caller, self.path.as_str()).await?;
         let missing = || service::not_found(self.path.as_str(), self.number, None);
         let holder = subprojects::locate(db, &project, self.number)
             .await?
@@ -179,15 +197,37 @@ pub struct ProposalLinks {
     pub outgoing: Vec<ProposalLink>,
     /// The links of other proposals to it: what depends on it or relates to it.
     pub incoming: Vec<ProposalLink>,
+    /// Its own links that `outgoing` leaves out.
+    pub hidden: HiddenLinks,
 }
 
-/// The links of proposal `#number` of the project at `path`, in both directions.
-pub async fn list(state: &AppState, path: &ProjectPath, number: i32) -> ApiResult<ProposalLinks> {
+/// How many links of each kind a proposal has to proposals in projects that the viewer may not
+/// read.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq, FromQueryResult)]
+pub struct HiddenLinks {
+    pub depends_on: i64,
+    pub related: i64,
+}
+
+/// The links of proposal `#number` of the project at `path` that `caller` may see, in both
+/// directions.
+pub async fn list(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+) -> ApiResult<ProposalLinks> {
     let row = service::find_row(state, path, number).await?;
-    Ok(links_of(state, &row.proposal.id).await?)
+    Ok(links_of(state, &caller.id, &row.proposal.id).await?)
 }
 
-async fn links_of(state: &AppState, proposal_id: &ProposalId) -> Result<ProposalLinks, DbErr> {
+async fn links_of(
+    state: &AppState,
+    caller: &UserId,
+    proposal_id: &ProposalId,
+) -> Result<ProposalLinks, DbErr> {
+    let readable = access::readable_sql("p", "?3");
     let checks = ci::run_status_sql("q.id", "r.head_commit_id", "?2");
     let ends = async |own: &str, other: &str| {
         ProposalLink::find_by_statement(statement(
@@ -198,16 +238,35 @@ async fn links_of(state: &AppState, proposal_id: &ProposalId) -> Result<Proposal
                  JOIN work_items w ON w.id = q.work_item_id JOIN projects p ON p.id = w.project_id
                  LEFT JOIN proposal_revisions r ON r.proposal_id = q.id AND r.version =
                      (SELECT max(version) FROM proposal_revisions WHERE proposal_id = q.id)
-                 WHERE l.{own} = ?1 ORDER BY l.kind, p.path, w.scoped_id"
+                 WHERE l.{own} = ?1 AND {readable} ORDER BY l.kind, p.path, w.scoped_id"
             ),
-            [proposal_id.as_str().into(), state.ci.is_some().into()],
+            [
+                proposal_id.as_str().into(),
+                state.ci.is_some().into(),
+                caller.as_str().into(),
+            ],
         ))
         .all(&state.db)
         .await
     };
+    let hidden = HiddenLinks::find_by_statement(statement(
+        format!(
+            "SELECT count(CASE WHEN l.kind = 'depends_on' THEN 1 END) AS depends_on,
+                 count(CASE WHEN l.kind = 'related' THEN 1 END) AS related
+             FROM proposal_links l JOIN proposals q ON q.id = l.to_proposal_id
+             JOIN work_items w ON w.id = q.work_item_id JOIN projects p ON p.id = w.project_id
+             WHERE l.from_proposal_id = ?1 AND NOT {}",
+            access::readable_sql("p", "?2")
+        ),
+        [proposal_id.as_str().into(), caller.as_str().into()],
+    ))
+    .one(&state.db)
+    .await?
+    .ok_or_else(|| DbErr::RecordNotFound("the count of hidden links".into()))?;
     Ok(ProposalLinks {
         outgoing: ends("from_proposal_id", "to_proposal_id").await?,
         incoming: ends("to_proposal_id", "from_proposal_id").await?,
+        hidden,
     })
 }
 
@@ -226,7 +285,7 @@ pub async fn add(
             service::lock_writable(state, caller, path, number, true).await?;
         let from_id = from.proposal.id;
         let txn = projects::write_txn(state).await?;
-        let (to, to_id) = to.find(&txn).await?;
+        let (to, to_id) = to.find(&txn, &caller.id).await?;
         if to_id == from_id {
             return Err(ApiError::bad_request(
                 "self_link",
@@ -274,7 +333,7 @@ pub async fn add(
         (from_id, to)
     };
     touch(state, path, &to).await;
-    Ok(links_of(state, &from_id).await?)
+    Ok(links_of(state, &caller.id, &from_id).await?)
 }
 
 /// Removes the link from proposal `#number` of the project at `path` to `to` as `caller`; gives
@@ -291,7 +350,7 @@ pub async fn remove(
             service::lock_writable(state, caller, path, number, true).await?;
         let from_id = from.proposal.id;
         let txn = projects::write_txn(state).await?;
-        let (to, to_id) = to.find(&txn).await?;
+        let (to, to_id) = to.find(&txn, &caller.id).await?;
         let id = (from_id.clone(), to_id);
         let link = proposal_link::Entity::find_by_id(id.clone())
             .one(&txn)
@@ -316,7 +375,79 @@ pub async fn remove(
         (from_id, to)
     };
     touch(state, path, &to).await;
-    Ok(links_of(state, &from_id).await?)
+    Ok(links_of(state, &caller.id, &from_id).await?)
+}
+
+/// Removes the links of `kind` from proposal `#number` of the project at `path` to every proposal
+/// that `caller` may not read; gives the proposal's links. Without one, it is `link_not_found`.
+pub async fn remove_hidden(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+    kind: ProposalLinkKind,
+) -> ApiResult<ProposalLinks> {
+    #[derive(FromQueryResult)]
+    struct Hidden {
+        id: ProposalId,
+        path: String,
+        number: i32,
+    }
+    let (from_id, removed) = {
+        let (_target, _guard, from) =
+            service::lock_writable(state, caller, path, number, true).await?;
+        let from_id = from.proposal.id;
+        let txn = projects::write_txn(state).await?;
+        let hidden = Hidden::find_by_statement(statement(
+            format!(
+                "SELECT q.id, p.path, w.scoped_id AS number
+                 FROM proposal_links l JOIN proposals q ON q.id = l.to_proposal_id
+                 JOIN work_items w ON w.id = q.work_item_id JOIN projects p ON p.id = w.project_id
+                 WHERE l.from_proposal_id = ?1 AND l.kind = ?2 AND NOT {}
+                 ORDER BY p.path, w.scoped_id",
+                access::readable_sql("p", "?3")
+            ),
+            [
+                from_id.as_str().into(),
+                kind.as_str().into(),
+                caller.id.as_str().into(),
+            ],
+        ))
+        .all(&txn)
+        .await?;
+        if hidden.is_empty() {
+            return Err(ApiError::not_found(
+                "link_not_found",
+                format!("proposal #{number} has no such link to a proposal you can't see"),
+            ));
+        }
+        let mut removed = Vec::with_capacity(hidden.len());
+        for Hidden { id, path, number } in hidden {
+            let to = Reference {
+                path: reads::project_path(&path)?,
+                number,
+            };
+            proposal_link::Entity::delete_by_id((from_id.clone(), id))
+                .exec(&txn)
+                .await?;
+            record(
+                &txn,
+                caller,
+                &from_id,
+                ProposalEventKind::LinkRemoved,
+                kind,
+                &to,
+            )
+            .await?;
+            removed.push(to);
+        }
+        txn.commit().await?;
+        (from_id, removed)
+    };
+    for to in &removed {
+        touch(state, path, to).await;
+    }
+    Ok(links_of(state, &caller.id, &from_id).await?)
 }
 
 /// Whether the proposal `start` depends on `end`, directly or through other proposals.
@@ -339,15 +470,18 @@ async fn depends_on<C: ConnectionTrait>(
     Ok(found.is_some())
 }
 
-/// The unmerged proposals that each draft or open one of `proposals` depends on, by project and
-/// number, in one query. The others merge no more, so they are left out.
-pub(super) async fn unmerged_dependencies<'a, C: ConnectionTrait>(
+/// The gate of the unmerged proposals that each draft or open one of `proposals` depends on, as
+/// `caller` may see them, in one query. The others merge no more, and those without an unmerged
+/// dependency have the default gate, so both are left out.
+pub(super) async fn dependency_gates<'a, C: ConnectionTrait>(
     db: &C,
+    caller: &UserId,
     proposals: impl IntoIterator<Item = &'a proposal::Model>,
-) -> Result<HashMap<ProposalId, Vec<UnmergedDependency>>, DbErr> {
+) -> Result<HashMap<ProposalId, DependencyGate>, DbErr> {
     #[derive(FromQueryResult)]
     struct Found {
         from_id: ProposalId,
+        readable: bool,
         #[sea_orm(nested)]
         dependency: UnmergedDependency,
     }
@@ -356,31 +490,43 @@ pub(super) async fn unmerged_dependencies<'a, C: ConnectionTrait>(
         .filter(|proposal| rows::ACTIVE.contains(&proposal.state))
         .map(|proposal| proposal.id.as_str())
         .collect();
-    let mut unmerged: HashMap<ProposalId, Vec<UnmergedDependency>> = HashMap::new();
+    let mut unmerged: HashMap<ProposalId, (Vec<UnmergedDependency>, i64)> = HashMap::new();
     if ids.is_empty() {
-        return Ok(unmerged);
+        return Ok(HashMap::new());
     }
     let found = Found::find_by_statement(statement(
-        "SELECT l.from_proposal_id AS from_id, p.path, w.scoped_id AS number, q.name AS title,
-             q.state, (SELECT count(*) FROM proposal_merge_groups g
-                 WHERE g.proposal_id = q.id AND g.state = 'merged') AS merged_groups
-         FROM json_each(?) dependent
-         CROSS JOIN proposal_links l ON l.from_proposal_id = dependent.value
-         JOIN proposals q ON q.id = l.to_proposal_id
-         JOIN work_items w ON w.id = q.work_item_id JOIN projects p ON p.id = w.project_id
-         WHERE l.kind = 'depends_on' AND q.state <> 'merged' ORDER BY p.path, w.scoped_id",
-        [json!(ids).to_string().into()],
+        format!(
+            "SELECT l.from_proposal_id AS from_id, p.path, w.scoped_id AS number, q.name AS title,
+                 q.state, {} AS readable, (SELECT count(*) FROM proposal_merge_groups g
+                     WHERE g.proposal_id = q.id AND g.state = 'merged') AS merged_groups
+             FROM json_each(?1) dependent
+             CROSS JOIN proposal_links l ON l.from_proposal_id = dependent.value
+             JOIN proposals q ON q.id = l.to_proposal_id
+             JOIN work_items w ON w.id = q.work_item_id JOIN projects p ON p.id = w.project_id
+             WHERE l.kind = 'depends_on' AND q.state <> 'merged' ORDER BY p.path, w.scoped_id",
+            access::readable_sql("p", "?2")
+        ),
+        [json!(ids).to_string().into(), caller.as_str().into()],
     ))
     .all(db)
     .await?;
     for Found {
         from_id,
+        readable,
         dependency,
     } in found
     {
-        unmerged.entry(from_id).or_default().push(dependency);
+        let (visible, hidden) = unmerged.entry(from_id).or_default();
+        if readable {
+            visible.push(dependency);
+        } else {
+            *hidden += 1;
+        }
     }
-    Ok(unmerged)
+    Ok(unmerged
+        .into_iter()
+        .map(|(id, (visible, hidden))| (id, DependencyGate::of(visible, hidden)))
+        .collect())
 }
 
 /// Touches the live stamps of the projects with a proposal at the other end of a link of
@@ -598,7 +744,7 @@ pub async fn plan(
 ) -> ApiResult<MergeSetPlan> {
     let root = service::find_row(state, path, number).await?.proposal.id;
     // A merge that was interrupted may have landed while its proposal still counts as open.
-    let paths: BTreeSet<String> = (set_of(&state.db, &root).await?.into_iter())
+    let paths: BTreeSet<String> = (set_of(&state.db, &caller.id, &root).await?.into_iter())
         .map(|member| member.path)
         .collect();
     for path in paths {
@@ -610,7 +756,7 @@ pub async fn plan(
 
     let mut projects: HashMap<String, (service::Target, service::Inputs)> = HashMap::new();
     let mut proposals: Vec<PlannedMerge> = Vec::new();
-    for member in in_merge_order(set_of(&state.db, &root).await?)? {
+    for member in in_merge_order(set_of(&state.db, &caller.id, &root).await?)? {
         let (target, inputs) = match projects.entry(member.path) {
             Entry::Occupied(found) => found.into_mut(),
             Entry::Vacant(free) => {
@@ -620,17 +766,18 @@ pub async fn plan(
             }
         };
         let row = service::find(state, target, member.number).await?;
-        let mut unmerged = unmerged_dependencies(&state.db, [&row.proposal])
+        let mut gate = dependency_gates(&state.db, &caller.id, [&row.proposal])
             .await?
             .remove(&row.proposal.id)
             .unwrap_or_default();
-        unmerged.retain(|dependency| {
+        gate.unmerged.retain(|dependency| {
             dependency.state == ProposalState::Closed
                 || !proposals.iter().any(|earlier| {
                     earlier.path == dependency.path && earlier.number == dependency.number
                 })
         });
-        let loaded = service::load_with(state, target, inputs, row, unmerged).await?;
+        let gate = DependencyGate::of(gate.unmerged, gate.hidden);
+        let loaded = service::load_with(state, target, inputs, row, gate).await?;
         let mut planned = planned(state, caller, target, inputs, loaded).await?;
         if planned.error.is_none() {
             planned.error = spoiled_by(inputs, &proposals, &planned)
@@ -852,8 +999,12 @@ struct Member {
 }
 
 /// The proposal `root` and every unmerged proposal it depends on, directly or through others, by
-/// project and number.
-async fn set_of<C: ConnectionTrait>(db: &C, root: &ProposalId) -> Result<Vec<Member>, DbErr> {
+/// project and number. It leaves out those that `caller` may not read, and what only they need.
+async fn set_of<C: ConnectionTrait>(
+    db: &C,
+    caller: &UserId,
+    root: &ProposalId,
+) -> Result<Vec<Member>, DbErr> {
     #[derive(FromQueryResult)]
     struct Found {
         id: ProposalId,
@@ -862,19 +1013,23 @@ async fn set_of<C: ConnectionTrait>(db: &C, root: &ProposalId) -> Result<Vec<Mem
         needs: Option<ProposalId>,
     }
     let found = Found::find_by_statement(statement(
-        "WITH RECURSIVE unmerged (from_id, to_id) AS (
-             SELECT l.from_proposal_id, l.to_proposal_id FROM proposal_links l
-             JOIN proposals q ON q.id = l.to_proposal_id
-             WHERE l.kind = 'depends_on' AND q.state <> 'merged'
-         ), needed (id) AS (
-             SELECT ?1 UNION
-             SELECT u.to_id FROM needed JOIN unmerged u ON u.from_id = needed.id
-         )
-         SELECT q.id, p.path, w.scoped_id AS number, u.to_id AS needs
-         FROM needed JOIN proposals q ON q.id = needed.id
-         JOIN work_items w ON w.id = q.work_item_id JOIN projects p ON p.id = w.project_id
-         LEFT JOIN unmerged u ON u.from_id = q.id ORDER BY p.path, w.scoped_id",
-        [root.as_str().into()],
+        format!(
+            "WITH RECURSIVE unmerged (from_id, to_id) AS (
+                 SELECT l.from_proposal_id, l.to_proposal_id FROM proposal_links l
+                 JOIN proposals q ON q.id = l.to_proposal_id
+                 JOIN work_items w ON w.id = q.work_item_id JOIN projects p ON p.id = w.project_id
+                 WHERE l.kind = 'depends_on' AND q.state <> 'merged' AND {}
+             ), needed (id) AS (
+                 SELECT ?1 UNION
+                 SELECT u.to_id FROM needed JOIN unmerged u ON u.from_id = needed.id
+             )
+             SELECT q.id, p.path, w.scoped_id AS number, u.to_id AS needs
+             FROM needed JOIN proposals q ON q.id = needed.id
+             JOIN work_items w ON w.id = q.work_item_id JOIN projects p ON p.id = w.project_id
+             LEFT JOIN unmerged u ON u.from_id = q.id ORDER BY p.path, w.scoped_id",
+            access::readable_sql("p", "?2")
+        ),
+        [root.as_str().into(), caller.as_str().into()],
     ))
     .all(db)
     .await?;

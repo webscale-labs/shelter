@@ -15,10 +15,11 @@ use treat::schema::issue as field_issue;
 use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::entities::{label, project, user};
-use crate::server::enums::ProjectRole;
+use crate::server::enums::{ProjectRole, ProjectVisibility};
 use crate::server::error::ApiError;
 use crate::server::new_project::bad_project_name;
 use crate::server::projects::{self, MergeRules, can_maintain};
+use crate::server::proposals::links;
 use crate::server::settings_deletion::{cancel_deletion, deletion_due, schedule_deletion};
 use crate::server::settings_issue_types::{self, IssueFieldInput, SettingsIssueType};
 
@@ -56,6 +57,11 @@ pub struct DangerSettings {
     /// The viewer may rename the project ([`projects::can_move`]). A subproject has no name of
     /// its own to change.
     pub can_rename: bool,
+    /// Who can read the project ([`crate::server::access`]); for a subproject, its own column,
+    /// which means nothing.
+    pub visibility: ProjectVisibility,
+    /// The viewer is a project admin, and the project no subproject, which follows its parent.
+    pub can_change_visibility: bool,
     pub delete_at: Option<DateTime<Utc>>,
 }
 
@@ -336,13 +342,80 @@ pub async fn danger_settings(
     };
     let can_rename = project.parent_id.is_none()
         && projects::can_move(&state.db, &project.id, viewer.user()).await?;
+    let can_change_visibility = project.parent_id.is_none()
+        && projects::project_admin(&state.db, &project.id, viewer.user()).await?;
     Ok(Some(DangerSettings {
         can_rename,
+        visibility: project.visibility,
+        can_change_visibility,
         delete_at: deletion_due(state, &project)
             .await
             .map_err(ApiError::into_error)?,
         project_id: project.id.into_string(),
     }))
+}
+
+#[treat::schema]
+pub struct ProjectVisibilityForm {
+    pub path: String,
+    pub project_id: String,
+    pub visibility: ProjectVisibility,
+}
+
+/// Changes who can read a project and its subprojects. It has a form of its own, so that saving
+/// other settings from an old page never opens a private project again.
+#[treat::rpc(browser)]
+pub async fn change_project_visibility(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    form: ValidatedForm<ProjectVisibilityForm>,
+) -> ActionResult<()> {
+    let form = form.into_inner();
+    let viewer = viewer.user();
+    let project = writable_project(state, viewer, &form.path, &form.project_id).await?;
+    let path = projects::storage_path(&project)?;
+    if let Some(parent) = path.parent() {
+        return Err(ApiError::bad_request(
+            "follows_parent",
+            format!("{path} can be seen by the same people as {parent}"),
+        )
+        .into());
+    }
+    if !projects::project_admin(&state.db, &project.id, viewer)
+        .await
+        .map_err(ApiError::from)?
+    {
+        return Err(
+            ApiError::forbidden("Only project admins can change who can see the project").into(),
+        );
+    }
+    let done = settings_href(&project, "danger-zone")?;
+    if form.visibility == project.visibility {
+        return Err(treat::redirect_local(done).into());
+    }
+    if form.visibility == ProjectVisibility::Public {
+        // Every page still needs an account, so `public` would promise too much.
+        return Err(
+            field_issue("public_unavailable", "Projects can't be public yet")
+                .at(treat::field!(ProjectVisibilityForm.visibility))
+                .into(),
+        );
+    }
+    let id = project.id.clone();
+    project::ActiveModel {
+        id: Set(id.clone()),
+        visibility: Set(form.visibility),
+        ..Default::default()
+    }
+    .update(&state.db)
+    .await
+    .map_err(ApiError::from)?;
+    tracing::info!(project = %path, user = %viewer.id, visibility = ?form.visibility, "changed visibility");
+    // The open pages of the project and of linked proposals render again, and find what their
+    // viewers may still see.
+    state.live.touch(path.as_str()).await;
+    links::touch_projects(state, links::linked_projects(&state.db, &[id]).await).await;
+    Err(treat::redirect_local(done).into())
 }
 
 #[treat::schema]

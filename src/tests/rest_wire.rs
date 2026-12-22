@@ -151,7 +151,12 @@ fn responses_read_as_the_client_types() {
     let links: rest::ProposalLinks = reread(&ProposalLinks {
         outgoing: vec![link(ProposalLinkKind::DependsOn, "nea/api", ProposalState::Closed)],
         incoming: vec![link(ProposalLinkKind::Related, "nea/web", ProposalState::Draft)],
+        hidden: links::HiddenLinks {
+            depends_on: 2,
+            related: 1,
+        },
     });
+    assert_eq!((links.hidden.depends_on, links.hidden.related), (2, 1));
     let [to] = links.outgoing.as_slice() else {
         panic!("{links:?}");
     };

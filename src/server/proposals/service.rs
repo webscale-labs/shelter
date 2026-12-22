@@ -70,7 +70,7 @@ use super::rows::Row;
 use super::stack;
 use super::stack::{
     ChecksGate, ChecksStatus, CutProblem, DependencyGate, GroupStatus, MAX_STACK_COMMITS,
-    MergeGates, Partition, Stack, StackCommit, UnmergedDependency,
+    MergeGates, Partition, Stack, StackCommit,
 };
 use super::threads::timed_out;
 use crate::AppState;
@@ -1369,6 +1369,8 @@ impl Evaluation {
 /// rules, a snapshot with the view of its operation ([`snapshot_view`]), and the registered
 /// signing keys.
 pub(super) struct Inputs {
+    /// Who the gates are for: they name only what this user may read.
+    pub(super) caller: UserId,
     pub(super) role: Option<ProjectRole>,
     pub(super) rules: MergeRules,
     /// A merge needs a passed check of each group's exact candidate, and the server runs checks.
@@ -1392,6 +1394,7 @@ impl Inputs {
         #[cfg(test)]
         let runner = runner || merge::hooks::CHECKS.lock().contains(&target.row.path);
         Ok(Self {
+            caller: caller.id.clone(),
             role,
             checks: rules.checks_pass && runner,
             rules,
@@ -1417,21 +1420,21 @@ pub(super) async fn load(
     inputs: &Inputs,
     row: Row,
 ) -> ApiResult<Loaded> {
-    let unmerged = links::unmerged_dependencies(&state.db, [&row.proposal])
+    let dependencies = links::dependency_gates(&state.db, &inputs.caller, [&row.proposal])
         .await?
         .remove(&row.proposal.id)
         .unwrap_or_default();
-    load_with(state, target, inputs, row, unmerged).await
+    load_with(state, target, inputs, row, dependencies).await
 }
 
-/// [`load`] for a caller that read the proposal's `unmerged` dependencies
-/// ([`links::unmerged_dependencies`]), or that leaves out some that merge first.
+/// [`load`] for a caller that read the gate of the proposal's `dependencies`
+/// ([`links::dependency_gates`]), or that leaves out some that merge first.
 pub(super) async fn load_with(
     state: &AppState,
     target: &Target,
     inputs: &Inputs,
     row: Row,
-    unmerged: Vec<UnmergedDependency>,
+    dependencies: DependencyGate,
 ) -> ApiResult<Loaded> {
     let latest = rows::latest_revision(&state.db, &row.proposal.id).await?;
     let groups = rows::groups(&state.db, &row.proposal.id).await?;
@@ -1442,7 +1445,7 @@ pub(super) async fn load_with(
         &row,
         latest.as_ref(),
         &groups,
-        unmerged,
+        &dependencies,
     )
     .await?;
     Ok(Loaded {
@@ -1512,7 +1515,7 @@ async fn evaluate(
     row: &Row,
     latest: Option<&proposal_revision::Model>,
     groups: &[proposal_merge_group::Model],
-    unmerged: Vec<UnmergedDependency>,
+    dependencies: &DependencyGate,
 ) -> ApiResult<Evaluation> {
     let proposal = &row.proposal;
     let active = row.is_active();
@@ -1612,7 +1615,7 @@ async fn evaluate(
                 &inputs.rules,
                 inputs.role,
                 &checks,
-                &DependencyGate::of(unmerged),
+                dependencies,
             );
         }
     }
@@ -1995,8 +1998,9 @@ pub async fn list(
     let mut more = false;
     'pages: loop {
         let count = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
-        let mut unmerged = links::unmerged_dependencies(
+        let mut dependencies = links::dependency_gates(
             &state.db,
+            &caller.id,
             candidates.iter().map(|(proposal, _)| proposal),
         )
         .await?;
@@ -2010,7 +2014,7 @@ pub async fn list(
                 proposal,
                 number: item.scoped_id,
             };
-            let unmerged = unmerged.remove(&row.proposal.id).unwrap_or_default();
+            let dependencies = dependencies.remove(&row.proposal.id).unwrap_or_default();
             let (target, inputs) = match evaluated.entry(item.project_id.clone()) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
@@ -2023,7 +2027,7 @@ pub async fn list(
                     entry.insert((target, inputs))
                 }
             };
-            let loaded = load_with(state, target, inputs, row, unmerged).await?;
+            let loaded = load_with(state, target, inputs, row, dependencies).await?;
             if filter.ready_only {
                 if !loaded.evaluation.next_mergeable() {
                     continue;

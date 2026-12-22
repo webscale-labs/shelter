@@ -385,6 +385,16 @@ pub struct ProposalLinks {
     pub outgoing: Vec<ProposalLink>,
     /// The links of other proposals to it: what depends on it or relates to it.
     pub incoming: Vec<ProposalLink>,
+    /// Its own links that `outgoing` leaves out.
+    #[serde(default)]
+    pub hidden: HiddenLinks,
+}
+
+/// How many links of each kind a proposal has to proposals in projects that the user can't read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct HiddenLinks {
+    pub depends_on: u64,
+    pub related: u64,
 }
 
 /// A link of a proposal, described by the proposal at its other end.

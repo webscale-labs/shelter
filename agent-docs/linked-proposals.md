@@ -35,6 +35,7 @@ The REST calls are relative to `/api/v1/projects/{owner}/{name}`. Each answers w
 | `GET proposals/{n}/links` | Lists the links |
 | `POST proposals/{n}/links` with `{ "to": "nea/api#41", "kind": "depends_on" }` | Adds a link |
 | `DELETE proposals/{n}/links/{owner}/{name}/{m}` | Removes the link to `owner/name#m` |
+| `DELETE proposals/{n}/links/hidden/{kind}` | Removes the links of a kind to all proposals that the caller can't see |
 
 Adding fails with `bad_reference`, `self_link`, `link_exists`, or `link_cycle`, and removing with `link_not_found`.
 
@@ -46,7 +47,16 @@ A **Linked proposals** card in the sidebar lists each link with its title, proje
 
 The merge gate checklist has one more entry for the dependencies. It links to each one that still blocks and says why: it is open, still a draft, partly merged, or closed without merging. A closed one needs its link removed or replaced.
 
-If Shelter gains private projects, a viewer who can't see a linked project gets only "a proposal in a private project", without its name or title.
+### Private projects
+
+A viewer who can't read a linked project ([project-visibility.md](project-visibility.md)) learns nothing about it but that a link exists:
+
+- The card, the merge gate, and `shl pr view` say "a proposal in a private project", or how many there are, without a name, number, title, or state. REST counts them in `hidden`.
+- An incoming link from such a project isn't shown at all, since it matters only there.
+- A dependency in one still blocks the merge. **Merge with dependencies** shows the plan without it and what only it needs, and isn't ready.
+- Whoever may edit the proposal can remove these links without knowing where they lead, all of one kind at once.
+- Adding or removing a link by name answers `project_not_found`.
+- A link event on the timeline keeps its kind only. That also holds for a project that has moved since, as the event has its old path.
 
 ## Merging a set
 

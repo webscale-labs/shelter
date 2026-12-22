@@ -47,6 +47,7 @@ use sea_orm::{
     TransactionTrait,
 };
 use serde::Deserialize;
+use serde_json::json;
 
 use super::dto::{GateError, ProposalRevisionView};
 use super::rows;
@@ -55,6 +56,7 @@ use super::service::Current;
 use super::stack::{Stack, StackCommit};
 use super::threads;
 use crate::AppState;
+use crate::server::access;
 use crate::server::entities::{
     proposal, proposal_change_review, proposal_diff_comment, proposal_diff_thread, proposal_event,
     proposal_file_view, proposal_review, proposal_review_commit, proposal_revision, thread_comment,
@@ -672,6 +674,7 @@ pub async fn set_change_reviewed(
 /// The activity timeline of proposal `#number`, oldest first.
 pub async fn timeline(
     state: &AppState,
+    caller: &user::Model,
     path: &ProjectPath,
     number: i32,
 ) -> ApiResult<Vec<ProposalTimelineItem>> {
@@ -700,6 +703,29 @@ pub async fn timeline(
             ),
     )
     .await?;
+    // The payload of a link names the other proposal, whose project `caller` may not read. One
+    // that moved since is left out too, as its old path tells nothing about who may read it.
+    let linked = |event: &proposal_event::Model| {
+        matches!(
+            event.kind,
+            ProposalEventKind::LinkAdded | ProposalEventKind::LinkRemoved
+        )
+    };
+    let paths = (events.iter().filter(|event| linked(event)))
+        .filter_map(|event| event.payload.as_ref()?["path"].as_str())
+        .collect();
+    let readable = access::readable_paths(&state.db, &caller.id, paths).await?;
+    let payload = |event: &proposal_event::Model| {
+        let payload = event.payload.as_ref()?;
+        if linked(event)
+            && !payload["path"]
+                .as_str()
+                .is_some_and(|path| readable.contains(path))
+        {
+            return Some(json!({ "kind": payload["kind"] }).to_string());
+        }
+        Some(payload.to_string())
+    };
     let name = |id: Option<&UserId>| id.and_then(|id| names.get(id).cloned());
     let item = |kind, created_at, actor| ProposalTimelineItem {
         kind,
@@ -730,7 +756,7 @@ pub async fn timeline(
         entry.event = Some(TimelineEvent {
             id: event.id.to_string(),
             kind: event.kind,
-            payload: event.payload.map(|payload| payload.to_string()),
+            payload: payload(&event),
         });
         items.push((event.created_at, 1, event.id.to_string(), entry));
     }

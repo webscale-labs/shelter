@@ -27,6 +27,7 @@ use crate::server::query::statement;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::storage::ProjectPath;
 use crate::server::subprojects::is_wiki;
+use crate::server::typeid::UserId;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) use super::ci_guest as guest;
@@ -411,8 +412,11 @@ pub(crate) async fn recorded_run(
     .await
 }
 
+/// The events of the check of proposal `#number` at `commit` until it ends, or until `user` may no
+/// longer read the project. The caller has checked that they may now.
 pub(crate) async fn follow(
     state: &AppState,
+    user: &UserId,
     path: &str,
     number: i64,
     commit: &str,
@@ -422,13 +426,19 @@ pub(crate) async fn follow(
         .await?
         .ok_or_else(treat::not_found)?;
     let pending = initial.pending();
-    let target = (state.clone(), path.to_owned(), number, commit.to_owned());
+    let target = (
+        state.clone(),
+        user.clone(),
+        path.to_owned(),
+        number,
+        commit.to_owned(),
+    );
     type Receiver = tokio::sync::watch::Receiver<Arc<CheckRun>>;
     let rest = futures::stream::unfold(
         pending.then_some((target, None::<Receiver>)),
         |next| async move {
             let (target, mut live) = next?;
-            let (state, path, number, commit) = &target;
+            let (state, user, path, number, commit) = &target;
             let run = if let Some(rx) = live.as_mut() {
                 rx.changed().await.ok()?;
                 rx.borrow_and_update().as_ref().clone()
@@ -454,6 +464,7 @@ pub(crate) async fn follow(
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             };
+            access::find(&state.db, user, path).await.ok()??;
             let next = run.pending().then_some((target, live));
             Some((treat::stream::StreamEvent::new(run), next))
         },

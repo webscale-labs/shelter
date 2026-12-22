@@ -696,17 +696,27 @@ pub struct UnmergedDependency {
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DependencyGate {
-    /// The dependencies that block the merge, by project and number.
+    /// The dependencies that block the merge and that the viewer may read, by project and number.
     pub unmerged: Vec<UnmergedDependency>,
+    /// How many more block it, in projects that the viewer may not read.
+    pub hidden: i64,
     pub satisfied: bool,
 }
 
 impl DependencyGate {
-    pub fn of(unmerged: Vec<UnmergedDependency>) -> Self {
+    pub fn of(unmerged: Vec<UnmergedDependency>, hidden: i64) -> Self {
         Self {
-            satisfied: unmerged.is_empty(),
+            satisfied: unmerged.is_empty() && hidden == 0,
             unmerged,
+            hidden,
         }
+    }
+}
+
+/// The gate of a proposal without an unmerged dependency.
+impl Default for DependencyGate {
+    fn default() -> Self {
+        Self::of(Vec::new(), 0)
     }
 }
 
@@ -1190,7 +1200,7 @@ mod tests {
                 ChecksGate::of(ChecksStatus::Passed),
                 ChecksGate::not_configured(),
             ],
-            &DependencyGate::of(Vec::new()),
+            &DependencyGate::default(),
         );
 
         let first = &reports[0];
@@ -1249,7 +1259,7 @@ mod tests {
             checks_pass: false,
             ..settings()
         };
-        let no_dependencies = DependencyGate::of(Vec::new());
+        let no_dependencies = DependencyGate::default();
 
         let reports = gates(
             &stack,

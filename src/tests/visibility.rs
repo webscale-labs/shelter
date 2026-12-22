@@ -46,7 +46,7 @@ use crate::server::proposals::rpc::{
 use crate::server::proposals::threads::ThreadDraft;
 use crate::server::release_pins::WikiVersion;
 use crate::server::releases::{ReleaseForm, ReleaseWikiForm};
-use crate::server::settings::{self, RenameProjectForm};
+use crate::server::settings::{self, ProjectVisibilityForm, RenameProjectForm};
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{IssueId, ProjectCollaboratorId, ProjectId, UserId, WorkItemId};
 use crate::server::viewer::shell_viewer;
@@ -387,6 +387,7 @@ async fn rpcs_hide_a_private_project() {
             rpc::remove_proposal_cut(path(), 1, bogus());
             rpc::add_proposal_link(path(), 1, "#2".into(), ProposalLinkKind::Related);
             rpc::remove_proposal_link(path(), 1, "#2".into());
+            rpc::remove_hidden_proposal_links(path(), 1, ProposalLinkKind::Related);
             rpc::set_proposal_file_viewed(path(), 1, "a.txt".into(), true);
             rpc::set_proposal_change_reviewed(path(), 1, bogus(), true);
             rpc::create_proposal_thread(path(), 1, draft);
@@ -757,5 +758,116 @@ async fn the_settings_form_renames_a_project_for_its_owner_only() {
     ] {
         let row = projects::find_by_path(&state.db, path).await.unwrap();
         assert_eq!(row.is_some(), exists, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn project_admins_change_the_visibility_in_the_settings() {
+    let store = TestStore::new().await;
+    let (state, leah, context) = signed_in_member(&store).await;
+    let app = super::router(state.clone());
+    let bob = user_with_token(&state, "bob", false).await;
+    let path = "alice/tool";
+    create_project(&app, path).await;
+    create_wiki(&state, path).await;
+    let id = projects::find_by_path(&state.db, path).await.unwrap().unwrap().id;
+    let viewer =
+        async || Extract::for_test(SignedIn::from_treat_request(&context, &state).await.unwrap());
+    // A change redirects, which is an error value too.
+    let change = async |path: &str, visibility| {
+        let id = projects::find_by_path(&state.db, path).await.unwrap().unwrap().id;
+        let form = ProjectVisibilityForm {
+            path: path.into(),
+            project_id: id.to_string(),
+            visibility,
+        };
+        let form = ValidatedForm::validate(form, &state, &context).await.unwrap();
+        let result = settings::change_project_visibility(&state, viewer().await, form).await;
+        format!("{:?}", result.unwrap_err())
+    };
+    let settings = async |path: &str| {
+        settings::danger_settings(&state, viewer().await, path.into()).await.unwrap()
+    };
+    let collaborate = async |role| {
+        ProjectCollaborator::delete_many().exec(&state.db).await.unwrap();
+        ProjectCollaborator::insert(project_collaborator::ActiveModel {
+            id: Set(ProjectCollaboratorId::new()),
+            project_id: Set(id.clone()),
+            user_id: Set(leah.id.clone()),
+            role: Set(role),
+            pending_invite: Set(false),
+            created_at: Set(chrono::Utc::now()),
+        })
+        .exec(&state.db)
+        .await
+        .unwrap();
+    };
+
+    collaborate(ProjectRole::Maintainer).await;
+    assert!(!settings(path).await.unwrap().can_change_visibility);
+    let refused = change(path, ProjectVisibility::Private).await;
+    assert!(refused.contains("Only project admins"), "{refused}");
+    assert!(can_view(&app, &bob, path).await);
+
+    collaborate(ProjectRole::Admin).await;
+    assert!(settings(path).await.unwrap().can_change_visibility);
+    let wiki = "alice/tool+wiki";
+    assert!(!settings(wiki).await.unwrap().can_change_visibility);
+    let refused = change(wiki, ProjectVisibility::Private).await;
+    assert!(refused.contains("same people as alice/tool"), "{refused}");
+    let refused = change(path, ProjectVisibility::Public).await;
+    assert!(refused.contains("public_unavailable"), "{refused}");
+
+    for (visibility, readable) in [
+        (ProjectVisibility::Private, false),
+        (ProjectVisibility::Members, true),
+    ] {
+        let before = state.live.stamp(path);
+        let changed = change(path, visibility).await;
+        assert!(changed.contains("/alice/tool/settings#danger-zone"), "{changed}");
+        assert_eq!(settings(path).await.unwrap().visibility, visibility);
+        assert!(state.live.stamp(path) > before);
+        for path in [path, wiki] {
+            assert_eq!(can_view(&app, &bob, path).await, readable, "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_open_check_stream_ends_when_its_reader_loses_access() {
+    use futures::StreamExt as _;
+
+    let fixture = ProjectFixture::new(SECRET).await;
+    let (state, app) = (&fixture.state, &fixture.app);
+    let mut objects = Objects::new();
+    let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
+    let head = objects.commit_files(2, &[&trunk], "p", &[("a.txt", "b\n")]);
+    let refs = [("main", &trunk), ("p", &head)].map(|(name, id)| update(name, None, Some(id)));
+    fixture.push(objects, refs.to_vec()).await;
+    let body = json!({ "title": "P", "source": { "bookmark": "p" } });
+    let reply = rest(app, &fixture.alice, "POST", SECRET, "proposals", &[], Some(body)).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
+    let commit = hex::encode(&head);
+    let run = async |status: &str| {
+        let sql = format!(
+            "INSERT INTO proposal_ci_runs (proposal_id, commit_id, status, log)
+             SELECT id, '{commit}', '{status}', 'the log' FROM proposals WHERE true
+             ON CONFLICT DO UPDATE SET status = excluded.status"
+        );
+        state.db.execute_unprepared(&sql).await.unwrap();
+    };
+
+    for (visibility, ends) in [
+        (ProjectVisibility::Members, false),
+        (ProjectVisibility::Private, true),
+    ] {
+        set_visibility(state, SECRET, ProjectVisibility::Members).await;
+        run("running").await;
+        let events = ci::follow(state, &fixture.bob.user.id, SECRET, 1, &commit).await.unwrap();
+        let mut events = std::pin::pin!(events);
+        assert!(events.next().await.is_some());
+        set_visibility(state, SECRET, visibility).await;
+        run("passed").await;
+        assert_eq!(events.next().await.is_none(), ends, "{visibility:?}");
     }
 }

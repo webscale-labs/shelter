@@ -156,7 +156,7 @@ async fn a_chain_merges_dependencies_first() {
     assert_eq!(last["to_bookmark"], "main");
     assert_eq!(
         last["gates"][0]["dependencies"],
-        json!({ "unmerged": [], "satisfied": true })
+        json!({ "unmerged": [], "hidden": 0, "satisfied": true })
     );
     // A single merge still waits for the dependencies, and planning merged nothing.
     let detail = f.detail(WEB, 1).await;
