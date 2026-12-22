@@ -10,6 +10,7 @@ import type { PlannedMerge, ProposalLink, ProposalLinks } from "$/proposals/link
 import type { ProposalReviewProgress } from "$/proposals/reviews";
 import type { ChecksStatus, MergeGates } from "$/proposals/stack";
 import { plural } from "@/lib/format";
+import { rootPath } from "@/lib/project-route";
 
 /* The revision coordinates of a diff whose lines may carry threads. */
 type DiffAnchor = {
@@ -62,9 +63,12 @@ export function isActiveState(state: ProposalState): boolean {
   return state === "draft" || state === "open";
 }
 
-/** How a page of the project at `path` names a proposal: `#N`, or `owner/name#N` of another project. */
+/**
+ * How a page of the project at `path` names a proposal: `#N` in the project and its subprojects,
+ * which share their numbers, or `owner/name#N` of another project.
+ */
 export function proposalRef(path: string, proposal: { path: string; number: number }): string {
-  return `${proposal.path === path ? "" : proposal.path}#${proposal.number}`;
+  return `${rootPath(proposal.path) === rootPath(path) ? "" : proposal.path}#${proposal.number}`;
 }
 
 /** A link of a group of `linkGroups`; `own` ones belong to the proposal, not to the other end. */

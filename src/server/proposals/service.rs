@@ -29,7 +29,12 @@
 //!   ([`snapshot_view`]). Only approvals by maintainers ([`can_maintain`]) count toward
 //!   `trunk_merge_approvals_required` (the author's never do); the others are shown. A proposal
 //!   it depends on ([`links`]) blocks every group until it has merged.
+//! - A proposal belongs to one repository, the project's own or a subproject's, and every function
+//!   here but [`list`] takes the path of exactly that one: its rows, stack, and merge rules are
+//!   there. [`list`] covers the whole family ([`subprojects::family`]). The issues it closes are
+//!   the parent's.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -51,7 +56,7 @@ use treat::axum::http::StatusCode;
 
 use super::dto::{
     GateError, LinkedIssue, ProposalCommit, ProposalCutIssue, ProposalDetail, ProposalGroup,
-    ProposalPage, ProposalRevisionView, ProposalSummary,
+    ProposalPage, ProposalRepo, ProposalRevisionView, ProposalSummary,
 };
 use super::indexer;
 use super::indexer::Actor;
@@ -83,9 +88,11 @@ use crate::server::projects;
 use crate::server::projects::{MergeRules, can_maintain};
 use crate::server::push;
 use crate::server::push::{Authority, PushContext};
+use crate::server::reads;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::signing::{CommitSignature, KeyRing};
 use crate::server::storage::ProjectPath;
+use crate::server::subprojects;
 use crate::server::typeid::{
     IssueId, ProjectId, ProposalId, ProposalMergeGroupId, ProposalReviewId, UserId, WorkItemId,
 };
@@ -112,7 +119,7 @@ pub struct CreateProposal {
     /// Change IDs (reverse hex) of the cut points.
     #[serde(default)]
     pub cuts: Vec<String>,
-    /// Numbers of issues of the project the proposal closes.
+    /// Numbers of issues the proposal closes: those of the project, or of a subproject's parent.
     #[serde(default)]
     pub closes: Vec<i64>,
     pub source: ProposalSource,
@@ -152,6 +159,8 @@ pub struct ProposalPatch {
 /// The query of a proposal list.
 #[derive(Clone, Debug, Default)]
 pub struct ProposalFilter {
+    /// One repository of the project and its subprojects; `None` for all of them.
+    pub repo: Option<ProposalRepo>,
     pub state: Option<ProposalState>,
     /// The proposal's source ref (the bookmark it proposes).
     pub source_ref: Option<String>,
@@ -196,14 +205,23 @@ pub(super) async fn target(state: &AppState, path: &ProjectPath) -> ApiResult<Ta
 }
 
 pub(super) async fn find(state: &AppState, target: &Target, number: i32) -> ApiResult<Row> {
-    rows::by_number(&state.db, &target.row.id, number)
-        .await?
-        .ok_or_else(|| {
-            ApiError::not_found(
-                "proposal_not_found",
-                format!("proposal #{number} not found in {}", target.row.path),
-            )
-        })
+    match rows::by_number(&state.db, &target.row.id, number).await? {
+        Some(row) => Ok(row),
+        None => {
+            let elsewhere = subprojects::locate(&state.db, &target.row, number).await?;
+            Err(not_found(&target.row.path, number, elsewhere.as_ref()))
+        }
+    }
+}
+
+/// The `404` of a proposal `#number` that the project at `path` doesn't have. It names the project
+/// of the same family that does have it, `elsewhere`, which the same users can read.
+pub(super) fn not_found(path: &str, number: i32, elsewhere: Option<&project::Model>) -> ApiError {
+    let message = match elsewhere {
+        Some(other) => format!("proposal #{number} is in {}, not in {path}", other.path),
+        None => format!("proposal #{number} not found in {path}"),
+    };
+    ApiError::not_found("proposal_not_found", message)
 }
 
 /// Whether `caller` may edit the proposal: its author, or a maintainer of the project.
@@ -654,7 +672,8 @@ async fn overlay_stack(
     })
 }
 
-/// The issue IDs of the issue numbers `closes`; an unknown number is `400 issue_not_found`.
+/// The issue IDs of the issue numbers `closes`; an unknown number is `400 issue_not_found`. A
+/// subproject has no issues of its own, so there they are its parent's.
 async fn issue_ids(state: &AppState, target: &Target, closes: &[i64]) -> ApiResult<Vec<IssueId>> {
     let numbers: BTreeSet<i64> = closes.iter().copied().collect();
     let mut ids = Vec::with_capacity(numbers.len());
@@ -664,7 +683,7 @@ async fn issue_ids(state: &AppState, target: &Target, closes: &[i64]) -> ApiResu
         let scoped = i32::try_from(number).map_err(|_| not_found())?;
         let issue = issue::Entity::find()
             .inner_join(work_item::Entity)
-            .filter(work_item::Column::ProjectId.eq(target.row.id.clone()))
+            .filter(work_item::Column::ProjectId.eq(projects::governing_id(&target.row).clone()))
             .filter(work_item::Column::ScopedId.eq(scoped))
             .filter(work_item::Column::Kind.eq(WorkItemKind::Issue))
             .one(&state.db)
@@ -826,9 +845,7 @@ async fn insert(
             )
             .is_some()
             {
-                number = number
-                    .checked_add(1)
-                    .ok_or_else(|| DbErr::Custom("work item scoped_id overflow".to_owned()))?;
+                number = next_work_item_scoped_id(&txn, &target.row.id).await?;
             }
             let work_item_id = WorkItemId::new();
             work_item::ActiveModel {
@@ -1769,7 +1786,10 @@ async fn landed_commits(
     Ok(commits)
 }
 
+/// The summary of the proposal `loaded` of the project at `path`, whose merge rules are `rules`.
 fn summary(
+    path: &str,
+    rules: &MergeRules,
     loaded: &Loaded,
     names: &HashMap<UserId, String>,
     closes: &[(i64, issue::Model)],
@@ -1788,6 +1808,7 @@ fn summary(
     ProposalSummary {
         id: proposal.id.to_string(),
         number: i64::from(row.number),
+        repo: ProposalRepo::of(path),
         title: proposal.name.clone(),
         state: proposal.state,
         source_kind: proposal.source_kind,
@@ -1825,6 +1846,7 @@ fn summary(
         group_count: saturating_i64(merged_groups + evaluation.unmerged_groups(row, groups)),
         merged_groups: saturating_i64(merged_groups),
         next_group_mergeable: evaluation.next_mergeable(),
+        checks_required: rules.checks_pass,
         gate_error: evaluation.gate_error,
         closes: closes.iter().map(|(number, _)| *number).collect(),
         created_at: proposal.created_at,
@@ -1835,21 +1857,23 @@ fn summary(
     }
 }
 
-/// A page of the proposals of the project at `path`, filtered before pagination.
+/// A page of the proposals of the project at `path` and its subprojects, filtered before
+/// pagination. Each proposal is evaluated in its own repository, with the gates and rules there.
 pub async fn list(
     state: &AppState,
     caller: &user::Model,
     path: &ProjectPath,
     filter: ProposalFilter,
 ) -> ApiResult<ProposalPage> {
-    let target = target(state, path).await?;
+    let repos = repositories(state, path, filter.repo).await?;
+    let ids: Vec<ProjectId> = repos.iter().map(|repo| repo.id.clone()).collect();
     let limit = filter
         .limit
         .unwrap_or(DEFAULT_LIST_LIMIT)
         .clamp(1, MAX_LIST_LIMIT);
     let mut query = proposal::Entity::find()
         .find_also_related(work_item::Entity)
-        .filter(work_item::Column::ProjectId.eq(target.row.id.clone()));
+        .filter(work_item::Column::ProjectId.is_in(ids.clone()));
     if let Some(proposal_state) = filter.state {
         query = query.filter(proposal::Column::State.eq(proposal_state));
     }
@@ -1888,7 +1912,7 @@ pub async fn list(
             }
             let mut hits = state
                 .work_item_search
-                .proposals(&target.row.id, search)
+                .proposals(&ids, search)
                 .await
                 .map_err(|err| ApiError::internal(format!("Searching proposals: {err:#}")))?;
             if hits.is_empty() {
@@ -1947,9 +1971,10 @@ pub async fn list(
     if candidates.is_empty() {
         return Ok(ProposalPage::default());
     }
-    let inputs = Inputs::load(state, &target, caller).await?;
+    // Loaded for the repositories that have a candidate.
+    let mut evaluated: HashMap<ProjectId, (Target, Inputs)> = HashMap::new();
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    let mut found: Vec<Loaded> = Vec::with_capacity(limit);
+    let mut found: Vec<(ProjectId, Loaded)> = Vec::with_capacity(limit);
     let mut more = false;
     'pages: loop {
         let count = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
@@ -1969,7 +1994,19 @@ pub async fn list(
                 number: item.scoped_id,
             };
             let unmerged = unmerged.remove(&row.proposal.id).unwrap_or_default();
-            let loaded = load_with(state, &target, &inputs, row, unmerged).await?;
+            let (target, inputs) = match evaluated.entry(item.project_id.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let repo = repos.iter().find(|repo| repo.id == item.project_id);
+                    let repo = repo.ok_or_else(|| {
+                        ApiError::internal("a listed proposal is of another project")
+                    })?;
+                    let target = target(state, &reads::project_path(&repo.path)?).await?;
+                    let inputs = Inputs::load(state, &target, caller).await?;
+                    entry.insert((target, inputs))
+                }
+            };
+            let loaded = load_with(state, target, inputs, row, unmerged).await?;
             if filter.ready_only {
                 if !loaded.evaluation.next_mergeable() {
                     continue;
@@ -1983,7 +2020,7 @@ pub async fn list(
                     break 'pages;
                 }
             }
-            found.push(loaded);
+            found.push((item.project_id, loaded));
         }
         if count < batch_limit || !filter.ready_only {
             break;
@@ -1995,28 +2032,44 @@ pub async fn list(
         state,
         found
             .iter()
-            .map(|loaded| loaded.row.proposal.author_id.clone()),
+            .map(|(_, loaded)| loaded.row.proposal.author_id.clone()),
     )
     .await?;
     let mut issues = linked_issues(
         state,
         found
             .iter()
-            .map(|loaded| loaded.row.proposal.id.clone())
+            .map(|(_, loaded)| loaded.row.proposal.id.clone())
             .collect(),
     )
     .await?;
     let proposals = found
         .into_iter()
-        .map(|loaded| {
+        .map(|(project, loaded)| {
+            let (target, inputs) = &evaluated[&project];
             let id = &loaded.row.proposal.id;
             let closes = issues.remove(id).unwrap_or_default();
-            let mut item = summary(&loaded, &authors, &closes);
+            let mut item = summary(&target.row.path, &inputs.rules, &loaded, &authors, &closes);
             item.snippet = snippets.remove(id.as_str());
             item
         })
         .collect();
     Ok(ProposalPage { proposals, more })
+}
+
+/// The projects whose proposals a list of the project at `path` covers: its family, or only the
+/// `repo` of it, which may be none.
+pub(super) async fn repositories(
+    state: &AppState,
+    path: &ProjectPath,
+    repo: Option<ProposalRepo>,
+) -> ApiResult<Vec<project::Model>> {
+    let row = projects::find_by_path(&state.db, path.as_str())
+        .await?
+        .ok_or_else(|| ApiError::project_not_found(path))?;
+    let mut family = subprojects::family(&state.db, &row).await?;
+    family.retain(|project| repo.is_none_or(|repo| ProposalRepo::of(&project.path) == repo));
+    Ok(family)
 }
 
 /// The first line of a description.
@@ -2195,7 +2248,7 @@ pub async fn detail(
         .unwrap_or_default();
 
     Ok(ProposalDetail {
-        proposal: summary(&loaded, &names, &issues),
+        proposal: summary(&target.row.path, &inputs.rules, &loaded, &names, &issues),
         body: proposal.body.clone(),
         issues: issues
             .iter()

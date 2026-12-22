@@ -13,7 +13,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { initial, plural } from "@/lib/format";
-import { localPath, projectHref } from "@/lib/project-route";
+import { localPath, projectHref, proposalHref } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 import { PROPOSAL_STATES } from "@/lib/proposal-states";
 
@@ -209,7 +209,7 @@ function IssueSidebar({ path, detail }: { path: string; detail: IssueDetail }) {
         <SidebarBlock title="Linked proposals" mobileTitle="Linked proposal" multiline={detail.articleKind !== "feature"} control={<IssueDetailPicker {...shared} kind="proposal" items={proposalChoices} />} mobileHidden={Boolean(answer && !proposals.length)}>
           {linked.length ? linked.map((proposal) => (
             <div key={proposal.number} className="flex min-w-0 flex-col gap-1">
-              <a href={projectHref(path, "/proposals/[number]", { number: proposal.number })} className="wrap-break-word font-bold hover:underline max-md:text-accent">
+              <a href={proposalHref(path, proposal.number)} className="wrap-break-word font-bold hover:underline max-md:text-accent">
                 {proposal.title}<span aria-hidden className="md:hidden"> ›</span>
               </a>
               <span className={cn("wrap-break-word text-muted-foreground", detail.articleKind === "feature" && "max-md:hidden")}>{proposal.bookmark} · {PROPOSAL_STATES[proposal.state].label}</span>
@@ -280,7 +280,7 @@ function IssueDiscussion({ path, detail, now }: { path: string; detail: IssueDet
   for (const proposal of detail.proposals) {
     if (proposal.linkedAt) activity.push({
       key: `proposal-${proposal.number}`, time: proposal.linkedAt,
-      node: <ActivityLine symbol="↗">Linked proposal <a className="hover:underline" href={projectHref(path, "/proposals/[number]", { number: proposal.number })}>“{proposal.title}”</a> · <Time value={proposal.linkedAt} now={now} /></ActivityLine>,
+      node: <ActivityLine symbol="↗">Linked proposal <a className="hover:underline" href={proposalHref(path, proposal.number)}>“{proposal.title}”</a> · <Time value={proposal.linkedAt} now={now} /></ActivityLine>,
     });
   }
   // Labels the issue was created with are part of the report, not later activity.

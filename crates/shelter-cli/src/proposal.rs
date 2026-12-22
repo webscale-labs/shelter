@@ -51,6 +51,7 @@ use jj_lib::repo::Repo;
 use jj_lib::revset::RevsetExpression;
 use jj_lib::revset::RevsetStreamExt as _;
 use shelter_proto::http::is_valid_project_path;
+use shelter_proto::http::split_subproject_path;
 use shelter_proto::pb;
 use shelter_proto::refs::proposal_ref_name;
 use shelter_proto::rest::AUTHOR_CALLER;
@@ -100,7 +101,8 @@ fn proposal_state() -> impl clap::builder::TypedValueParser<Value = ProposalStat
 }
 
 /// A proposal as `--depends-on` and `--related` name it: `owner/name#N`, or
-/// `#N` in the proposal's own project.
+/// `#N` in the proposal's own project, its parent, or its subprojects, which
+/// share their numbers.
 #[derive(Clone, Debug)]
 struct ProposalRef {
     path: Option<String>,
@@ -368,17 +370,19 @@ async fn track_proposal(
     )
     .await?;
     let target = fetched.proposals.get(&name).cloned().flatten();
-    let missing = || {
+    let missing = async || {
+        let hint = not_here(entry, number).await.unwrap_or_else(|| {
+            "Only open anonymous proposals have a `pr-N` ref; the branch of a proposal from a \
+             bookmark comes with `shl fetch`."
+                .to_owned()
+        });
         user_error(format!(
             "Shelter remote {remote_name} has no proposal ref {name}"
         ))
-        .hinted(
-            "Only open anonymous proposals have a `pr-N` ref; the branch of a proposal from a \
-             bookmark comes with `shl fetch`.",
-        )
+        .hinted(hint)
     };
     if target.is_none() && !was_tracked {
-        return Err(missing());
+        return Err(missing().await);
     }
     fetch::print_transfer(ui, &fetched.outcome)?;
     print_git_import_stats(ui, &tx, &fetched.stats)?;
@@ -390,7 +394,7 @@ async fn track_proposal(
     fetch::record_tracked_proposals(ui, &repo_path, remote_name, &fetched.proposals)?;
     drop(fetched.lock);
     if target.is_none() {
-        return Err(missing());
+        return Err(missing().await);
     }
     writeln!(
         ui.status(),
@@ -398,6 +402,14 @@ async fn track_proposal(
         RefName::new(&name).to_remote_symbol(remote)
     )?;
     Ok(())
+}
+
+/// What the server says when the project of `entry` has no proposal `#number`.
+/// It names the project that has it: numbers are shared with the parent
+/// project and its subprojects, but each proposal is in one repository.
+async fn not_here(entry: &RemoteEntry, number: u64) -> Option<String> {
+    let err = net(entry.client().ok()?.proposal(number)).await.err()?;
+    is_server_error(&err, "proposal_not_found").then(|| format!("The server says: {err}"))
 }
 
 async fn cmd_untrack(
@@ -477,17 +489,17 @@ pub async fn update_proposal(
     options: &PushOptions,
 ) -> Result<Option<CommitId>, CommandError> {
     let repo_path = workspace_command.repo_path().to_owned();
-    let before = ProposalsFile::load(&repo_path)
-        .map_err(user_error)?
-        .get(remote_name, number)
-        .ok_or_else(|| {
-            user_error(format!(
-                "Proposal #{number} is not tracked on Shelter remote {remote_name}"
-            ))
-            .hinted(format!("Run `shl proposal fetch {number}` first."))
-        })?
-        .last_seen_commit_id()
-        .map_err(user_error)?;
+    let file = ProposalsFile::load(&repo_path).map_err(user_error)?;
+    let Some(tracked) = file.get(remote_name, number) else {
+        let hint = not_here(entry, number)
+            .await
+            .unwrap_or_else(|| format!("Run `shl proposal fetch {number}` first."));
+        return Err(user_error(format!(
+            "Proposal #{number} is not tracked on Shelter remote {remote_name}"
+        ))
+        .hinted(hint));
+    };
+    let before = tracked.last_seen_commit_id().map_err(user_error)?;
     if before == head {
         writeln!(ui.status(), "Nothing changed.")?;
         return Ok(None);
@@ -1206,8 +1218,10 @@ fn link_verb(kind: ProposalLinkKind) -> &'static str {
     }
 }
 
+/// The page of proposal `#number`. That of a subproject is under its parent.
 fn web_url(entry: &RemoteEntry, number: u64) -> String {
-    format!("{}/{}/proposals/{number}", entry.server, entry.path)
+    let path = split_subproject_path(&entry.path).map_or(&*entry.path, |(parent, _)| parent);
+    format!("{}/{path}/proposals/{number}", entry.server)
 }
 
 fn revision_label(proposal: &ProposalSummary) -> String {

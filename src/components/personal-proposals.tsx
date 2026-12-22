@@ -6,7 +6,7 @@ import { siteLinks } from "@/components/shell/links";
 import { SectionNav } from "@/components/shell/section-nav";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
-import { pageOffset, projectHref, type SearchParams, withSearch } from "@/lib/project-route";
+import { pageOffset, proposalHref, type SearchParams, withSearch } from "@/lib/project-route";
 import { PROPOSAL_STATES } from "@/lib/proposal-states";
 
 const tabs = { mine: "Mine", reviewing: "Reviewing", merged: "Merged" } as const;
@@ -77,7 +77,7 @@ function ProposalRows({ rows, showAuthor }: { rows: PersonalProposal[]; showAuth
       <ul className="divide-y divide-border">
         {rows.map((row) => (
           <li key={`${row.path}#${row.number}`}>
-            <a href={projectHref(row.path, "/proposals/[number]", { number: row.number })} className="flex min-w-0 items-start gap-2 px-3 py-3.5 focus-ring hover:bg-secondary/40 md:items-center md:gap-3.5 md:px-4">
+            <a href={proposalHref(row.path, row.number)} className="flex min-w-0 items-start gap-2 px-3 py-3.5 focus-ring hover:bg-secondary/40 md:items-center md:gap-3.5 md:px-4">
               <span className="shrink-0 text-caption font-bold text-muted-foreground tabular-nums">#{row.number}</span>
               <div className="min-w-0 flex-1 space-y-0.5">
                 <p className="wrap-break-word text-body font-bold">{row.title}</p>

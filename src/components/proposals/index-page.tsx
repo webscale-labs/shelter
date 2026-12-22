@@ -19,10 +19,11 @@ import { Card } from "@/components/ui/card";
 import { CopyButton } from "@/components/ui/copy-button";
 import { Input } from "@/components/ui/input";
 import { plural, shortId } from "@/lib/format";
-import { pageOffset, projectHref, withSearch } from "@/lib/project-route";
+import { pageOffset, projectHref, proposalHref, withSearch } from "@/lib/project-route";
 import { PROPOSAL_STATES } from "@/lib/proposal-states";
 import { cn } from "@/lib/utils";
 
+import { REPO_LABELS, REPOS, RepoTag } from "./repo-tag";
 import { isActiveState } from "./review-data";
 
 const PAGE_SIZE = 25;
@@ -74,6 +75,7 @@ function EmptyPage({ base, filtered }: { base: string; filtered: boolean }) {
 
 export async function ProposalIndex({ path, searchParams }: { path: string; searchParams: SearchParams }) {
   const state = STATE_IDS.find((id) => id === searchParams.get("state")) ?? "open";
+  const repo = REPOS.find((id) => id === searchParams.get("repo")) ?? null;
   const q = (searchParams.get("q") ?? "").trim();
   const parsed = parseSearch(q);
   const author = parsed.author || searchParams.get("author") || "";
@@ -84,9 +86,10 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
   const offset = pageOffset(searchParams);
 
   const base = projectHref(path, "/proposals");
-  const hrefFor = (change: { state?: string; author?: string; sort?: string; q?: string; ready?: boolean; offset?: number }) => {
-    const next = { state, author, sort, q, ready, offset, ...change };
+  const hrefFor = (change: { repo?: string | null; state?: string; author?: string; sort?: string; q?: string; ready?: boolean; offset?: number }) => {
+    const next = { repo, state, author, sort, q, ready, offset, ...change };
     const params = new URLSearchParams();
+    if (next.repo) params.set("repo", next.repo);
     if (next.state !== "open") params.set("state", next.state);
     if (next.q) params.set("q", next.q);
     if (next.author) params.set("author", next.author);
@@ -97,12 +100,12 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
   };
 
   const [index, page, live] = await Promise.all([
-    proposalIndex(path),
-    projectProposals(path, state, author || null, parsed.bookmark || null, parsed.text || null, sort, ready, offset, PAGE_SIZE),
+    proposalIndex(path, repo),
+    projectProposals(path, repo, state, author || null, parsed.bookmark || null, parsed.text || null, sort, ready, offset, PAGE_SIZE),
     projectLiveStamp.reactive(path),
   ]);
   const rows = page.proposals;
-  const filtered = Boolean(parsed.text || parsed.bookmark || author || ready);
+  const filtered = Boolean(repo || parsed.text || parsed.bookmark || author || ready);
 
   return (
     <section aria-label="Project proposals" className="flex min-w-0 flex-col gap-5">
@@ -112,6 +115,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
         base,
         value: q,
         fields: {
+          repo: repo ?? "",
           state: state === "open" ? "" : state,
           author: searchParams.get("author") ?? "",
           sort: selectedSort ?? "",
@@ -138,7 +142,21 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
             countLabel: "proposals",
           }))}
         />
-        <ProposalFilters base={base} state={state}
+        {index.repos.length > 0 && (
+          <SectionNav
+            label="Repository"
+            active={repo ?? "all"}
+            size="lg"
+            className="max-sm:w-full sm:me-auto"
+            listClassName="max-sm:w-full"
+            linkClassName="max-sm:grow max-sm:basis-0"
+            items={[
+              { id: "all", label: "All", href: hrefFor({ repo: null, offset: 0 }) },
+              ...index.repos.map((id) => ({ id, label: REPO_LABELS[id], href: hrefFor({ repo: id, offset: 0 }) })),
+            ]}
+          />
+        )}
+        <ProposalFilters base={base} repo={repo} state={state}
           q={[parsed.text, parsed.bookmark && `bookmark:${parsed.bookmark}`].filter(Boolean).join(" ")}
           author={author} authors={index.authors} sort={sort} ready={ready} hasText={Boolean(parsed.text)} />
       </div>
@@ -148,7 +166,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
           {rows.length > 0 ? (
             <Card size="sm" className="gap-0 p-0">
               <ul className="divide-y divide-border">
-                {rows.map((proposal) => <ProposalRow key={proposal.number} path={path} proposal={proposal} checksRequired={index.checks_required} />)}
+                {rows.map((proposal) => <ProposalRow key={proposal.number} path={path} proposal={proposal} />)}
               </ul>
             </Card>
           ) : (
@@ -167,11 +185,12 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
                 <ul className="divide-y divide-border">
                   {index.recently_merged.map((proposal) => (
                     <li key={proposal.number}>
-                      <a href={projectHref(path, "/proposals/[number]", { number: proposal.number })} className="flex min-w-0 items-center gap-3 px-4 py-2.5 focus-ring hover:bg-secondary/50">
+                      <a href={proposalHref(path, proposal.number)} className="flex min-w-0 items-center gap-3 px-4 py-2.5 focus-ring hover:bg-secondary/50">
                         <span aria-hidden className="font-bold text-success">✓</span>
                         <span className="min-w-0 truncate text-label">
                           <span className="text-muted-foreground">#{proposal.number}</span> {proposal.title}
                         </span>
+                        <RepoTag repo={proposal.repo} />
                         <Badge size="sm" className="border-border font-bold">{proposal.source_ref}</Badge>
                         {proposal.merged_at && (
                           <span className="ms-auto shrink-0 text-caption text-muted-foreground">
@@ -196,7 +215,8 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
               <CopyButton value="shl pr" size="sm" variant="ghost" className="h-auto px-1 text-caption">Copy</CopyButton>
             </div>
           </Card>
-          <Card size="sm" className="gap-2 p-3.5">
+          {/* These bookmarks are the project's own. A subproject's are proposed with the CLI. */}
+          {(repo === null || repo === "code") && <Card size="sm" className="gap-2 p-3.5">
             <h2 className="font-bold">Ready to propose</h2>
             {index.bookmarks.length > 0 ? (
               <ul className="flex flex-col gap-3">
@@ -219,7 +239,7 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
             ) : (
               <p className="text-caption text-muted-foreground">Push a bookmark and it shows up here.</p>
             )}
-          </Card>
+          </Card>}
         </aside>
       </div>
     </section>
@@ -232,7 +252,7 @@ const STATE_PILLS = {
   closed: { tone: "neutral", text: "Closed" },
 } as const;
 
-function ProposalRow({ path, proposal, checksRequired }: { path: string; proposal: ProposalSummary; checksRequired: boolean }) {
+function ProposalRow({ path, proposal }: { path: string; proposal: ProposalSummary }) {
   const titleMatch = proposal.snippet?.title;
   const highlightTitle = titleMatch?.some((part) => part.matched)
     && titleMatch.map((part) => part.text).join("") === proposal.title;
@@ -252,7 +272,7 @@ function ProposalRow({ path, proposal, checksRequired }: { path: string; proposa
   return (
     <li>
       <a
-        href={projectHref(path, "/proposals/[number]", { number: proposal.number })}
+        href={proposalHref(path, proposal.number)}
         data-list-row
         className="flex min-w-0 items-center gap-4 py-3.5 ps-4 pe-5 focus-ring hover:bg-secondary/40"
       >
@@ -271,6 +291,7 @@ function ProposalRow({ path, proposal, checksRequired }: { path: string; proposa
             </span>
           )}
           <span className="flex min-w-0 flex-wrap items-center gap-2 text-caption text-muted-foreground">
+            <RepoTag repo={proposal.repo} />
             <Badge size="sm" className="max-w-full truncate border-border font-bold">{proposal.source_ref} → {proposal.to_bookmark}</Badge>
             <span className="truncate">
               {proposal.head_change_id && `${shortId(proposal.head_change_id)} · `}{proposal.change_count ?? "?"} {plural(proposal.change_count ?? 0, "change")} · by {proposal.author} · updated <Time value={proposal.updated_at} />
@@ -283,7 +304,7 @@ function ProposalRow({ path, proposal, checksRequired }: { path: string; proposa
             <span aria-hidden>{proposal.next_group_mergeable ? "✓" : "·"}</span>
             {status}
           </span>
-          {isActiveState(proposal.state) && <span className="text-muted-foreground">{checksRequired ? "Checks required" : "Checks not required"}</span>}
+          {isActiveState(proposal.state) && <span className="text-muted-foreground">{proposal.checks_required ? "Checks required" : "Checks not required"}</span>}
         </span>
       </a>
     </li>
@@ -294,7 +315,7 @@ function ProposalRow({ path, proposal, checksRequired }: { path: string; proposa
 export async function NewProposal({ path, searchParams }: { path: string; searchParams: SearchParams }) {
   const bookmark = searchParams.get("bookmark")?.trim() ?? "";
   const target = searchParams.get("target") || null;
-  const candidates = bookmark ? [] : (await proposalIndex(path)).bookmarks;
+  const candidates = bookmark ? [] : (await proposalIndex(path, null)).bookmarks;
   const back = projectHref(path, "/proposals");
 
   return (

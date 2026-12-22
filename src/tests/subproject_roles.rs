@@ -32,7 +32,8 @@ use crate::server::ci_automation::evaluate_flake;
 use crate::server::entities::{project, project_collaborator, user};
 use crate::server::enums::ProjectRole;
 use crate::server::projects::{self, find_by_path, maintainer_ids, merge_rules};
-use crate::server::proposals::{indexer, rows, rpc, service};
+use crate::server::proposals::dto::ProposalRepo;
+use crate::server::proposals::{indexer, rows, service};
 use crate::server::settings::{self, GeneralSettings, SaveProjectSettings};
 use crate::server::signing_keys;
 use crate::server::typeid::ProjectCollaboratorId;
@@ -524,6 +525,7 @@ async fn a_wiki_never_waits_for_checks_and_queues_none() {
     .await;
     f.configure(|row| row.trunk_merge_checks_pass = Set(true)).await;
 
+    let mut numbers = Vec::new();
     // The parent and its wiki get the same trunk and proposal, with sandbox CI on.
     for (path, checks, expected) in [
         (WIKI, "not_required", &[][..]),
@@ -539,8 +541,10 @@ async fn a_wiki_never_waits_for_checks_and_queues_none() {
         let c = objects.commit_files(10, &[&t1], "docs", &[("a.md", "b\n")]);
         f.push(objects, vec![update("main", None, Some(&t1)), update("docs", None, Some(&c))])
             .await;
-        f.propose(&f.alice, json!({ "bookmark": "docs" })).await;
-        assert_eq!(f.gates(1).await["checks"]["status"], checks, "{path}");
+        let detail = f.propose(&f.alice, json!({ "bookmark": "docs" })).await;
+        let number = detail["proposal"]["number"].as_i64().unwrap();
+        numbers.push(number);
+        assert_eq!(f.gates(number).await["checks"]["status"], checks, "{path}");
 
         // Without CI on the test server the indexer queued nothing, so it runs again with it, on
         // the same operations.
@@ -560,19 +564,20 @@ async fn a_wiki_never_waits_for_checks_and_queues_none() {
             .await
             .unwrap();
         assert_eq!(jobs(&f).await, expected, "{path}");
-        assert_eq!(f.revisions(1).await.len(), 1, "{path}");
+        assert_eq!(f.revisions(number).await.len(), 1, "{path}");
         let indexed = row(&f.state, path).await.proposals_op_seq;
         assert_eq!(indexed as u64, project.current_op().seq, "{path}");
     }
 
     f.0.path = WIKI;
     let filter = service::ProposalFilter {
+        repo: Some(ProposalRepo::Wiki),
         ready_only: true,
         ..Default::default()
     };
     let ready = service::list(&f.state, &f.alice, &f.project_path(), filter).await.unwrap();
     assert_eq!(ready.proposals.len(), 1);
-    let (status, body) = f.merge(&f.alice, 1, false).await;
+    let (status, body) = f.merge(&f.alice, numbers[0], false).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
@@ -642,14 +647,6 @@ async fn the_settings_of_a_wiki_show_the_rules_of_its_parent_and_cannot_change_t
     assert!(!shown.checks);
     let flags = (shown.signed, shown.server_signed, shown.no_conflicts, shown.admin_push);
     assert_eq!(flags, (true, false, false, false));
-    let index = async |path: &str| {
-        rpc::proposal_index(&state, viewer().await, path.into())
-            .await
-            .unwrap()
-            .checks_required
-    };
-    assert!(!index(WIKI).await);
-    assert!(index(PARENT).await);
 
     // The owner of the parent may change the wiki's description, and none of the rules.
     let before = [row(&state, PARENT).await, row(&state, WIKI).await];

@@ -54,6 +54,25 @@ export function projectHref(path: string, route = "", params: object = {}): stri
   return build(`${PROJECT_ROUTE}${route}`, { owner, project, ...params });
 }
 
+/** The project whose pages show the project at `path`: the parent of a subproject (`nea/shelter` of `nea/shelter+wiki`), else itself. */
+export function rootPath(path: string): string {
+  return path.split("+", 1)[0] ?? path;
+}
+
+/** What follows the `+` in the path of a subproject, such as `wiki`; `null` for any other project. */
+export function subprojectSlug(path: string): string | null {
+  return path.split("+")[1] ?? null;
+}
+
+/**
+ * The URL of proposal `#number` of the project at `path`, or of its tab `tab`. A subproject numbers
+ * its proposals with its parent, whose URL their pages have.
+ */
+export function proposalHref(path: string, number: number, tab?: "files" | "changes" | "evolution" | "checks"): string {
+  const root = rootPath(path);
+  return tab ? projectHref(root, `/proposals/[number]/${tab}`, { number }) : projectHref(root, "/proposals/[number]", { number });
+}
+
 /**
  * The URL of `file` (a `/`-separated path, `""` for the root) of the revision `rev` in the Code
  * section, with the query `search` (the Changes rail's `revset` and `offset`) when it has any.

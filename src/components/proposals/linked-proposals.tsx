@@ -13,10 +13,11 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { projectHref } from "@/lib/project-route";
+import { proposalHref } from "@/lib/project-route";
 import { PROPOSAL_STATES } from "@/lib/proposal-states";
 import { cn } from "@/lib/utils";
 
+import { RepoTag, repoOf } from "./repo-tag";
 import { isActiveState, linkGroups, proposalRef } from "./review-data";
 import { useAction } from "./use-action";
 
@@ -81,9 +82,10 @@ function LinkRow({ path, link, remove }: {
     <li className="flex min-w-0 items-start gap-1.5">
       <div className="grid min-w-0 flex-1 gap-0.5">
         <a className="focus-ring line-clamp-2 rounded-sm wrap-anywhere hover:underline" title={link.title}
-          href={projectHref(link.path, "/proposals/[number]", { number: link.number })}>{link.title}</a>
+          href={proposalHref(link.path, link.number)}>{link.title}</a>
         <p className={cn(caption, "flex flex-wrap items-center gap-x-1.5 gap-y-0.5")}>
           <span className="wrap-anywhere">{ref}</span>
+          <RepoTag repo={repoOf(link.path)} />
           <Badge size="sm" tone={PROPOSAL_STATES[link.state].tone}>{PROPOSAL_STATES[link.state].label}</Badge>
           {link.checks
             ? <span className={cn(failed && "text-destructive")}>{CHECKS[link.checks]}</span>

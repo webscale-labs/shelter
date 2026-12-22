@@ -38,6 +38,10 @@
 //! | `nix-cache/{hash}.narinfo` | the `.narinfo` of a NAR the cache holds (`narinfo_not_found`, 404) |
 //! | `nix-cache/nar/{hash}.nar` | the NAR's bytes (`nar_not_found`, 404) |
 //!
+//! A project and its subprojects (`owner/name+wiki`) number their proposals together, but each
+//! path answers for its own repository only. The `404 proposal_not_found` of a number that another
+//! one of them has names that project in its message.
+//!
 //! A repeated query parameter takes its first value ([`api::param`]).
 //!
 //! Every request needs a caller ([`ApiCaller`](crate::server::auth::ApiCaller): a browser
@@ -141,6 +145,7 @@ use crate::server::enums::ProposalState;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::nix_cache;
+use crate::server::proposals::dto::ProposalRepo;
 use crate::server::proposals::evolution;
 use crate::server::proposals::links;
 use crate::server::proposals::links::{AddProposalLink, MergeSetRequest, Reference};
@@ -220,6 +225,7 @@ async fn resource(
     match parts.as_slice() {
         ["proposals"] => {
             let filter = ProposalFilter {
+                repo: Some(ProposalRepo::of(path.as_str())),
                 state: param(query, "state").map(proposal_state).transpose()?,
                 author: param(query, "author").map(|author| match author {
                     AUTHOR_CALLER => caller.username.clone(),

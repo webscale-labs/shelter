@@ -258,6 +258,12 @@ impl ProjectPath {
         split_subproject_path(&self.0).map(|(parent, _)| parent)
     }
 
+    /// The path of the project whose pages show this one: the parent of a subproject, else this
+    /// path.
+    pub fn root(&self) -> Self {
+        Self(self.parent().unwrap_or(&self.0).to_owned())
+    }
+
     /// The path of the subproject `slug` of this project. `None` if the slug is invalid, or if
     /// this path names a subproject itself.
     pub fn subproject(&self, slug: &str) -> Option<Self> {

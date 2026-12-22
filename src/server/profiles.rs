@@ -229,14 +229,17 @@ pub async fn user_profile(
             .order_by_asc(project::Column::Path)
             .all(db)
             .await?;
+        // The proposals of a subproject count for its parent, as in the project's header.
+        let counted_for = Expr::cust("coalesce(projects.parent_id, projects.id)");
         let open_counts = proposal::Entity::find()
             .inner_join(work_item::Entity)
+            .join(JoinType::InnerJoin, work_item::Relation::Project.def())
             .filter(proposal::Column::State.is_in([ProposalState::Draft, ProposalState::Open]))
-            .filter(work_item::Column::ProjectId.in_subquery(project_ids))
+            .filter(counted_for.clone().in_subquery(project_ids))
             .select_only()
-            .column(work_item::Column::ProjectId)
+            .column_as(counted_for.clone(), "project_id")
             .column_as(proposal::Column::Id.count(), "total")
-            .group_by(work_item::Column::ProjectId)
+            .group_by(counted_for)
             .into_tuple::<(ProjectId, i64)>()
             .all(db)
             .await?

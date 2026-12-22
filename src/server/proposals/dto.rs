@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
+use shelter_proto::http::{SubprojectKind, split_subproject_path};
 
 use super::stack::{CutProblem, MergeGates};
 use crate::server::entities::proposal_revision;
@@ -31,13 +32,35 @@ pub enum GateError {
     StackUnavailable,
 }
 
+/// The repository of a project that a proposal belongs to: the project's own or that of a
+/// subproject, as its slug names it.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalRepo {
+    Code,
+    Wiki,
+}
+
+impl ProposalRepo {
+    /// The repository at the project path `path`.
+    pub fn of(path: &str) -> Self {
+        let kind =
+            split_subproject_path(path).and_then(|(_, slug)| SubprojectKind::from_slug(slug));
+        match kind {
+            None => Self::Code,
+            Some(SubprojectKind::Wiki) => Self::Wiki,
+        }
+    }
+}
+
 /// A proposal in a list, and the head of its detail.
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProposalSummary {
     pub id: String,
-    /// The project-scoped number (`#N`).
+    /// The number (`#N`), which a project and its subprojects share.
     pub number: i64,
+    pub repo: ProposalRepo,
     pub title: String,
     pub state: ProposalState,
     pub source_kind: ProposalSourceKind,
@@ -63,6 +86,8 @@ pub struct ProposalSummary {
     pub merged_groups: i64,
     /// The next group to merge passes every gate for the caller.
     pub next_group_mergeable: bool,
+    /// Its repository requires checks to pass before merging.
+    pub checks_required: bool,
     pub gate_error: Option<GateError>,
     /// Numbers of the issues the proposal closes.
     pub closes: Vec<i64>,

@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Time } from "@/components/time";
 import { initial, plural } from "@/lib/format";
-import { projectHref } from "@/lib/project-route";
+import { projectHref, proposalHref } from "@/lib/project-route";
 import { PROPOSAL_STATES } from "@/lib/proposal-states";
 
 const caption = "text-caption text-muted-foreground";
@@ -92,7 +92,7 @@ export function UserProfile({ profile, section }: { profile: Profile; section: P
               <ul className="divide-y">
                 {profile.proposals.map((proposal) => (
                   <li key={`${proposal.path}#${proposal.number}`}>
-                    <a href={projectHref(proposal.path, "/proposals/[number]", { number: proposal.number })} className={row}>
+                    <a href={proposalHref(proposal.path, proposal.number)} className={row}>
                       <div className="min-w-0 flex-1">
                         <p className="wrap-anywhere text-label font-bold">{proposal.title}</p>
                         <p className={`wrap-anywhere ${caption}`}>{proposal.path} #{proposal.number} · Updated <Time value={proposal.updatedAt} /></p>
@@ -122,7 +122,7 @@ function Activity({ items, recent = false }: { items: ProfileActivity[]; recent?
             return (
               <li key={id} className="wrap-anywhere">
                 {verbs[kind]}{" "}
-                <a className="focus-ring rounded-sm hover:underline" href={projectHref(path, isIssue ? "/issues/[number]" : "/proposals/[number]", { number })}>
+                <a className="focus-ring rounded-sm hover:underline" href={isIssue ? projectHref(path, "/issues/[number]", { number }) : proposalHref(path, number)}>
                   {isIssue ? `#${number} ${title}` : `“${title}”`}
                 </a>{" "}
                 {kind === "merged_proposal" && <>into <a className="focus-ring rounded-sm hover:underline" href={projectHref(path)}>{path}</a>{" "}</>}

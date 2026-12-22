@@ -66,6 +66,9 @@ struct ServerState {
     rest: Vec<MockProposal>,
     /// The titles of the proposals of [`OTHER`], by number.
     others: BTreeMap<u64, String>,
+    /// The project that has the proposal, by number, for those that another
+    /// project of the same family has.
+    elsewhere: BTreeMap<u64, &'static str>,
     links: Vec<MockLink>,
     /// The pack lists of the accepted anonymous creates.
     created_packs: Vec<Vec<String>>,
@@ -428,7 +431,14 @@ impl ServerState {
             }
             ("GET", ["proposals", n]) => match find(n).and_then(|i| self.rest.get(i)) {
                 Some(proposal) => ("200 OK", self.detail(proposal)),
-                None => not_found(),
+                None => {
+                    let (status, mut error) = not_found();
+                    if let Some(path) = n.parse().ok().and_then(|n| self.elsewhere.get(&n)) {
+                        let message = format!("proposal #{n} is in {path}, not in {PROJECT}");
+                        error["message"] = message.into();
+                    }
+                    (status, error)
+                }
             },
             ("GET" | "POST", ["proposals", n, "links"]) => {
                 let Some(index) = find(n).filter(|i| *i < self.rest.len()) else {
@@ -1212,6 +1222,36 @@ fn checkout_groups() {
     );
     let stderr = shl.fails(&bob, &["describe", "-r", "main", "-m", "nope"]);
     assert!(stderr.contains("immutable"), "{stderr}");
+}
+
+/// The number of a proposal that the project's wiki has is refused, naming the
+/// wiki, by every command that takes a number.
+#[test]
+fn a_proposal_of_the_wiki_is_refused_by_name() {
+    let server = MockServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = Shl::new(tmp.path(), Some(TOKEN));
+    let alice = published_repo(&shl, &tmp, &server.project_url());
+    std::fs::write(alice.join("more.txt"), "more\n").unwrap();
+    shl.ok(&alice, &["describe", "-m", "more"]);
+    let elsewhere = BTreeMap::from([(7, "alice/demo+wiki")]);
+    server.state.lock().unwrap().elsewhere = elsewhere;
+    let before = server.writes();
+    for args in [
+        &["pr", "7"][..],
+        &["pr", "7", "--dry-run"],
+        &["pr", "view", "7"],
+        &["pr", "fetch", "7"],
+        &["pr", "checkout", "7"],
+    ] {
+        let stderr = shl.fails(&alice, args);
+        assert!(stderr.contains("proposal #7 is in alice/demo+wiki"), "{args:?}: {stderr}");
+    }
+    assert_eq!(server.writes(), before);
+    assert_eq!(tracking_file(&alice), None);
+    // A number that nobody has names no other project.
+    let stderr = shl.fails(&alice, &["pr", "8"]);
+    assert!(stderr.contains("no such proposal"), "{stderr}");
 }
 
 /// `shl pr -b` refuses what `shl push -b` refuses (an untracked remote

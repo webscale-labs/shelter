@@ -13,6 +13,7 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::enums::WorkItemKind;
+use crate::server::subprojects;
 use crate::server::typeid::ProjectId;
 
 const TITLE: &str = "title";
@@ -27,7 +28,8 @@ pub struct PaletteMatch {
     pub title: String,
 }
 
-/// Quick navigation to indexed work items. Empty for a project the viewer may not read.
+/// Quick navigation to indexed work items of the project at `path` and its subprojects. Empty for
+/// a project the viewer may not read.
 #[treat::rpc(browser)]
 pub async fn project_palette_matches(
     state: &AppState,
@@ -42,9 +44,14 @@ pub async fn project_palette_matches(
     let Some(project) = access::find(&state.db, &viewer.user().id, &path).await? else {
         return Ok(Vec::new());
     };
+    let family: Vec<ProjectId> = subprojects::family(&state.db, &project)
+        .await?
+        .into_iter()
+        .map(|project| project.id)
+        .collect();
     state
         .work_item_search
-        .palette(&project.id, text)
+        .palette(&family, text)
         .await
         .map_err(|err| treat::Error::internal(format!("Searching project palette: {err:#}")))
 }
@@ -181,26 +188,33 @@ impl WorkItemSearch {
 
     pub(crate) async fn issues(&self, project: &ProjectId, text: &str) -> anyhow::Result<Vec<Hit>> {
         self.0
-            .hits(&self.0.issues, project, text, with_snippets)
+            .hits(
+                &self.0.issues,
+                std::slice::from_ref(project),
+                text,
+                with_snippets,
+            )
             .await
     }
 
+    /// The proposals of `projects` that match, the best first.
     pub(crate) async fn proposals(
         &self,
-        project: &ProjectId,
+        projects: &[ProjectId],
         text: &str,
     ) -> anyhow::Result<Vec<Hit>> {
         self.0
-            .hits(&self.0.proposals, project, text, with_snippets)
+            .hits(&self.0.proposals, projects, text, with_snippets)
             .await
     }
 
+    /// The first matches among the issues and proposals of `projects`.
     pub(crate) async fn palette(
         &self,
-        project: &ProjectId,
+        projects: &[ProjectId],
         text: &str,
     ) -> anyhow::Result<Vec<PaletteMatch>> {
-        self.0.palette(project, text).await
+        self.0.palette(projects, text).await
     }
 }
 
@@ -209,7 +223,13 @@ fn with_snippets<'a>(query: Query<'a, (String,)>) -> Query<'a, (String,)> {
 }
 
 impl Store {
-    async fn palette(&self, project: &ProjectId, text: &str) -> anyhow::Result<Vec<PaletteMatch>> {
+    async fn palette(
+        &self,
+        projects: &[ProjectId],
+        text: &str,
+    ) -> anyhow::Result<Vec<PaletteMatch>> {
+        let ids: Vec<&str> = projects.iter().map(ProjectId::as_str).collect();
+        let ids = serde_json::to_string(&ids)?;
         let rows: Vec<(String, i32, String)> = if let Some(number) = text
             .strip_prefix('#')
             .and_then(|number| number.parse::<i32>().ok())
@@ -219,35 +239,41 @@ impl Store {
                 "SELECT w.kind, w.scoped_id, coalesce(i.name, p.name)
                  FROM work_items w LEFT JOIN issues i ON i.work_item_id = w.id
                  LEFT JOIN proposals p ON p.work_item_id = w.id
-                 WHERE w.project_id = ? AND w.scoped_id = ? AND (i.id IS NOT NULL OR p.id IS NOT NULL)",
+                 WHERE w.project_id IN (SELECT value FROM json_each(?)) AND w.scoped_id = ?
+                 AND (i.id IS NOT NULL OR p.id IS NOT NULL)",
             )
-            .bind(project.as_str())
+            .bind(ids)
             .bind(number)
             .fetch_all(&self.pool)
             .await?
         } else {
-            let (issues, proposals) = tokio::try_join!(
-                self.hits(&self.issues, project, text, |query| query
+            let (mut issues, mut proposals) = tokio::try_join!(
+                self.hits(&self.issues, projects, text, |query| query
                     .limit(PALETTE_LIMIT)),
-                self.hits(&self.proposals, project, text, |query| query
+                self.hits(&self.proposals, projects, text, |query| query
                     .limit(PALETTE_LIMIT)),
             )?;
+            // The limit held in each project.
+            issues.truncate(PALETTE_LIMIT as usize);
+            proposals.truncate(PALETTE_LIMIT as usize);
             if issues.is_empty() && proposals.is_empty() {
                 return Ok(Vec::new());
             }
             sqlx::query_as(
                 "SELECT w.kind, w.scoped_id, i.name, hit.key
                  FROM json_each(?1) hit CROSS JOIN issues i ON i.id = hit.value
-                 JOIN work_items w ON w.id = i.work_item_id WHERE w.project_id = ?3
+                 JOIN work_items w ON w.id = i.work_item_id
+                 WHERE w.project_id IN (SELECT value FROM json_each(?3))
                  UNION ALL
                  SELECT w.kind, w.scoped_id, p.name, hit.key
                  FROM json_each(?2) hit CROSS JOIN proposals p ON p.id = hit.value
-                 JOIN work_items w ON w.id = p.work_item_id WHERE w.project_id = ?3
+                 JOIN work_items w ON w.id = p.work_item_id
+                 WHERE w.project_id IN (SELECT value FROM json_each(?3))
                  ORDER BY 1, 4",
             )
             .bind(ranked_ids(&issues)?)
             .bind(ranked_ids(&proposals)?)
-            .bind(project.as_str())
+            .bind(ids)
             .fetch_all(&self.pool)
             .await?
         };
@@ -265,19 +291,28 @@ impl Store {
             .collect()
     }
 
+    /// The hits in `projects`, the best first. A query has one project as its scope, but the
+    /// ranks of all of them come from the same index, so they compare.
     async fn hits(
         &self,
         projection: &Projection,
-        project: &ProjectId,
+        projects: &[ProjectId],
         text: &str,
-        shape: impl for<'a> FnOnce(Query<'a, (String,)>) -> Query<'a, (String,)>,
+        shape: impl for<'a> Fn(Query<'a, (String,)>) -> Query<'a, (String,)>,
     ) -> anyhow::Result<Vec<Hit>> {
         self.flush(projection).await?;
-        let query = self
-            .service
-            .query(&projection.index, text)
-            .scope((project.as_str().to_owned(),));
-        Ok(shape(query).hits().await?)
+        let mut found = Vec::new();
+        for project in projects {
+            let query = self
+                .service
+                .query(&projection.index, text)
+                .scope((project.as_str().to_owned(),));
+            found.append(&mut shape(query).hits().await?);
+        }
+        if projects.len() > 1 {
+            found.sort_by(|a, b| b.rank.total_cmp(&a.rank));
+        }
+        Ok(found)
     }
 
     async fn flush(&self, projection: &Projection) -> anyhow::Result<()> {

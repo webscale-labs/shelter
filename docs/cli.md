@@ -497,7 +497,8 @@ Updates, options and subcommands:
 * `--depends-on REF` links the proposal to one that must merge first, and
   `--related REF` to one that is only context. Both can be repeated, and
   work when a proposal is opened and when it is updated. `REF` is
-  `owner/name#N`, or `#N` for a proposal of the same project. Put `'#N'` in
+  `owner/name#N`, or `#N` for a proposal of the same project, its parent, or
+  its subprojects ([below](#proposals-of-a-wiki)). Put `'#N'` in
   quotes (or write `--depends-on=#N`): a shell reads a word that starts
   with `#` as a comment and drops it.
   * A link that the proposal already has in the same kind is left as it is.
@@ -511,7 +512,8 @@ Updates, options and subcommands:
 * `--dry-run` pushes nothing and changes nothing on the server: it prints
   what would be sent and the proposal that would be opened or edited.
 * `--web` prints the proposal's web page,
-  `<server>/<owner>/<name>/proposals/<N>`.
+  `<server>/<owner>/<name>/proposals/<N>`. The page of a wiki proposal is
+  under the parent project.
 * `list` shows the project's proposals, most recently updated first;
   `--mine` keeps yours (the server resolves `author=@me` to the caller).
   `view` shows a proposal's state, body, changes and merge groups; the
@@ -583,6 +585,19 @@ shl pr untrack 42    # stop tracking it
   remote's tracked proposals.
 * `proposals.toml` is read and written under `.jj/repo/shelter/refs.lock`,
   so concurrent Shelter commands don't lose each other's changes.
+
+#### Proposals of a wiki
+
+A project and its subprojects, such as its wiki, number their issues and
+proposals together, so `#N` names one of them. Each proposal still belongs to
+one repository, and `shl pr` works on the repository of its remote:
+
+* In a clone of `nea/shelter+wiki`, `shl pr` proposes to the wiki, and
+  `shl pr list` shows the wiki's proposals only. In a clone of `nea/shelter`,
+  both leave the wiki's out. The web page shows all of them in one list.
+* `shl pr N`, `view N`, `fetch N`, and `checkout N` refuse the number of a
+  proposal that another repository of the project has, and name that one:
+  `proposal #7 is in nea/shelter+wiki, not in nea/shelter`.
 
 ### Configuration
 

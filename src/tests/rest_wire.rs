@@ -10,7 +10,8 @@ use crate::server::enums::{
     ProposalGroupState, ProposalLinkKind, ProposalSourceKind, ProposalState,
 };
 use crate::server::proposals::dto::{
-    GateError, ProposalCommit, ProposalDetail, ProposalGroup, ProposalPage, ProposalSummary,
+    GateError, ProposalCommit, ProposalDetail, ProposalGroup, ProposalPage, ProposalRepo,
+    ProposalSummary,
 };
 use crate::server::proposals::links::{
     self, FailedMerge, MergeFailure, MergeSetPlan, MergeSetResult, PlannedMerge, ProposalLink,
@@ -54,6 +55,7 @@ fn summary() -> ProposalSummary {
     ProposalSummary {
         id: "proposal_01".into(),
         number: 7,
+        repo: ProposalRepo::Code,
         title: "Title".into(),
         state: ProposalState::Open,
         source_kind: ProposalSourceKind::Anonymous,
@@ -68,6 +70,7 @@ fn summary() -> ProposalSummary {
         group_count: 1,
         merged_groups: 0,
         next_group_mergeable: true,
+        checks_required: false,
         gate_error: Some(GateError::StackUnavailable),
         closes: vec![],
         created_at: Utc::now(),

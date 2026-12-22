@@ -1,7 +1,10 @@
 //! SeaORM database connection wrapper, schema synchronization, and shared query helpers.
 
 use sea_orm::sea_query::Index;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, SqlxSqliteConnector};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, SqliteTransactionMode,
+    SqlxSqliteConnector, TransactionOptions, TransactionTrait,
+};
 use treat::assets::sqlx::SqlitePool;
 
 use crate::server::entities::{
@@ -13,7 +16,7 @@ use crate::server::entities::{
     thread_comment_revision, user, work_item, work_item_label,
 };
 use crate::server::query::statement;
-use crate::server::typeid::ProjectId;
+use crate::server::typeid::{ProjectId, WorkItemId};
 
 /// Wraps Shelter's existing SQLite pool (shared with Treat Assets and VCS storage) as a
 /// SeaORM [`DatabaseConnection`].
@@ -70,8 +73,8 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
             .if_not_exists(),
     )
     .await?;
-    // Project-local work item numbers come from a persistent sequence, so a deleted issue or
-    // proposal never frees its number for reuse. See [`next_work_item_scoped_id`].
+    // Work item numbers come from a persistent sequence, so a deleted issue or proposal never
+    // frees its number for reuse. See [`next_work_item_scoped_id`].
     db.execute_raw(statement(
         "CREATE TABLE IF NOT EXISTS work_item_numbers (
              project_id TEXT PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
@@ -80,26 +83,87 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         [],
     ))
     .await?;
-    db.execute_raw(statement(
+    share_work_item_numbers(db).await
+}
+
+/// Brings `work_item_numbers` up to date with the work items: one sequence for each project and
+/// its subprojects, in the row of the project.
+///
+/// A database from before the shared sequence can have a row for a subproject, and work items of
+/// it with numbers that the parent uses too. The row goes into the parent's, and those work items
+/// get new numbers, since `#N` names one work item of the family. A renumbered anonymous proposal
+/// keeps its ref, which `proposals.source_ref` names.
+async fn share_work_item_numbers(db: &DatabaseConnection) -> Result<(), DbErr> {
+    #[derive(FromQueryResult)]
+    struct Taken {
+        id: WorkItemId,
+        project_id: ProjectId,
+        path: String,
+        scoped_id: i32,
+    }
+    let txn = db
+        .begin_with_options(TransactionOptions {
+            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
+        .await?;
+    txn.execute_raw(statement(
         "INSERT INTO work_item_numbers (project_id, last_id)
-         SELECT project_id, max(scoped_id) FROM work_items GROUP BY project_id
+         SELECT coalesce(p.parent_id, p.id), max(n.last_id) FROM (
+             SELECT project_id, max(scoped_id) AS last_id FROM work_items GROUP BY project_id
+             UNION ALL SELECT project_id, last_id FROM work_item_numbers
+         ) n JOIN projects p ON p.id = n.project_id GROUP BY 1
          ON CONFLICT(project_id) DO UPDATE SET last_id = max(last_id, excluded.last_id)",
         [],
     ))
     .await?;
-    Ok(())
+    txn.execute_raw(statement(
+        "DELETE FROM work_item_numbers
+         WHERE project_id IN (SELECT id FROM projects WHERE parent_id IS NOT NULL)",
+        [],
+    ))
+    .await?;
+    let taken = Taken::find_by_statement(statement(
+        "SELECT w.id, w.project_id, p.path, w.scoped_id FROM projects p
+         JOIN work_items w ON w.project_id = p.id
+         JOIN work_items o ON o.project_id = p.parent_id AND o.scoped_id = w.scoped_id
+         ORDER BY p.path, w.scoped_id",
+        [],
+    ))
+    .all(&txn)
+    .await?;
+    for item in taken {
+        let number = next_work_item_scoped_id(&txn, &item.project_id).await?;
+        tracing::warn!(
+            project = item.path,
+            "renumbered #{} to #{number}, since the parent project has a #{0} too",
+            item.scoped_id
+        );
+        txn.execute_raw(statement(
+            "UPDATE work_items SET scoped_id = ? WHERE id = ?",
+            [number.into(), item.id.as_str().into()],
+        ))
+        .await?;
+    }
+    txn.commit().await
 }
 
-/// Allocates the next project-local `scoped_id` (`#1`, `#2`, ...) for `project_id`.
+/// Allocates the next `scoped_id` (`#1`, `#2`, ...) of a work item of `project_id`. A project
+/// and its subprojects share one sequence, in the row of the project, so `#N` names one work item
+/// of the family.
 ///
-/// The number is the larger of the project's highest existing number and its persistent
-/// sequence, plus one, and the sequence is then advanced to it. Inserting the sequence row
-/// first also takes SQLite's write lock, so two contributors cannot reserve the same number.
-/// A deleted work item keeps its number out of circulation, and projects predating the
-/// sequence adopt their highest existing number on the next allocation.
+/// `UNIQUE (project_id, scoped_id)` holds in each project alone. What keeps a number unique in the
+/// family is that every work item gets it here, in the transaction that inserts the item: this
+/// one statement finds the family's row and advances it, which takes SQLite's write lock until
+/// that transaction ends. So of two creations, in the project and in its wiki, the second one
+/// sees the number of the first.
+///
+/// The number is the larger of the family's highest existing number and its persistent
+/// sequence, plus one, and the sequence is then advanced to it. A deleted work item keeps its
+/// number out of circulation.
 ///
 /// Call inside a database transaction when inserting a new [`work_item::Model`] alongside its
-/// [`issue::Model`] or [`proposal::Model`].
+/// [`issue::Model`] or [`proposal::Model`], before anything else reads in it.
 pub async fn next_work_item_scoped_id<C: ConnectionTrait>(
     db: &C,
     project_id: &ProjectId,
@@ -110,15 +174,13 @@ pub async fn next_work_item_scoped_id<C: ConnectionTrait>(
     }
     Number::find_by_statement(statement(
         "INSERT INTO work_item_numbers (project_id, last_id)
-         SELECT ?, coalesce(max(scoped_id), 0) + 1 FROM work_items WHERE project_id = ?
-         ON CONFLICT(project_id) DO UPDATE SET last_id = max(last_id, (
-             SELECT coalesce(max(scoped_id), 0) FROM work_items WHERE project_id = ?)) + 1
+         SELECT family.id, 1 + coalesce((
+             SELECT max((SELECT max(w.scoped_id) FROM work_items w WHERE w.project_id = p.id))
+             FROM projects p WHERE p.id = family.id OR p.parent_id = family.id), 0)
+         FROM (SELECT coalesce(parent_id, id) AS id FROM projects WHERE id = ?) family WHERE true
+         ON CONFLICT(project_id) DO UPDATE SET last_id = max(last_id + 1, excluded.last_id)
          RETURNING last_id",
-        [
-            project_id.as_str().into(),
-            project_id.as_str().into(),
-            project_id.as_str().into(),
-        ],
+        [project_id.as_str().into()],
     ))
     .one(db)
     .await?

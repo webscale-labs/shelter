@@ -34,7 +34,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Snippet } from "@/components/ui/snippet";
 import { Textarea } from "@/components/ui/textarea";
 import { firstLine, plural, shortId } from "@/lib/format";
-import { commitRev } from "@/lib/project-route";
+import { commitRev, subprojectSlug } from "@/lib/project-route";
 
 import { ClosesField } from "./closes-field";
 import { groupNumber, isActiveState, unmergedGroups } from "./review-data";
@@ -44,7 +44,7 @@ function ActionError({ error }: { error: string | null }) {
   return error && <p role="alert" className="text-caption text-destructive">{error}</p>;
 }
 
-export function ProposalCheckout({ detail }: { detail: ProposalDetail }) {
+export function ProposalCheckout({ path, detail }: { path: string; detail: ProposalDetail }) {
   const { proposal: item } = detail;
   if (!item.head_commit_id) return null;
   const anonymous = isActiveState(item.state) && item.source_kind === "anonymous";
@@ -54,6 +54,7 @@ export function ProposalCheckout({ detail }: { detail: ProposalDetail }) {
       <PopoverTrigger render={<Button variant="secondary" size="sm" />}>Check out ▾</PopoverTrigger>
       <PopoverContent align="end" className="w-96 max-w-[90vw]">
         <p className="font-semibold">Check out proposal #{item.number}</p>
+        {subprojectSlug(path) && <p className="text-caption text-muted-foreground">Run this in a clone of <code>{path}</code>.</p>}
         {!anonymous && <Snippet prompt copyButton="text">shl fetch</Snippet>}
         <Snippet prompt copyButton="text">{command}</Snippet>
       </PopoverContent>

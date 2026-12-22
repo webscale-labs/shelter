@@ -1,10 +1,12 @@
 "use client";
 
 import type { ProposalState } from "$/enums";
+import type { ProposalRepo } from "$/proposals/dto";
 import { ListFilters, optionalFilterItems } from "@/components/list-filters";
 
 export function ProposalFilters({
   base,
+  repo,
   state,
   q,
   author,
@@ -14,6 +16,7 @@ export function ProposalFilters({
   authors,
 }: {
   base: string;
+  repo: ProposalRepo | null;
   state: ProposalState;
   q: string;
   author: string;
@@ -34,5 +37,5 @@ export function ProposalFilters({
       { value: "oldest", label: "Sort: Oldest" },
     ] },
   ];
-  return <ListFilters base={base} fields={{ state: state === "open" ? "" : state, q }} filters={filters} />;
+  return <ListFilters base={base} fields={{ repo: repo ?? "", state: state === "open" ? "" : state, q }} filters={filters} />;
 }

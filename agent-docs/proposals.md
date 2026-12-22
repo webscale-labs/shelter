@@ -176,6 +176,8 @@ flowchart LR
 
 Routes: `/{owner}/{name}/proposals`, `/{owner}/{name}/proposals/new?bookmark=<name>`, and `/{owner}/{name}/proposals/{scoped_id}`.
 
+These pages also show the proposals of the project's subprojects, such as its wiki, which share its numbers. Each of those has the tag of its subproject, and the list has the filter **All / Code / Wiki** when there is one. See [embedded-subprojects.md](embedded-subprojects.md#proposals).
+
 The Checks tab shows the selected merge group's boundary commit and, when enabled, its latest
 manual sandbox run and log. Reviewers are not assigned; the Reviewers card shows submitted reviews.
 

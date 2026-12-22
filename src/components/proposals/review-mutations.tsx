@@ -20,7 +20,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { shortId } from "@/lib/format";
-import { projectHref, withSearch } from "@/lib/project-route";
+import { proposalHref, withSearch } from "@/lib/project-route";
 import { cn, isEditableTarget } from "@/lib/utils";
 import type { DiffThread } from "$/proposals/threads";
 import {
@@ -71,7 +71,7 @@ function ThreadCard({
   const resolve = useAction({ toastErrors: true });
   const outdated = outdatedLabel(thread.outdated, thread.addressed_in);
   const anchorHref = withSearch(
-    projectHref(path, "/proposals/[number]/changes", { number }),
+    proposalHref(path, number, "changes"),
     new URLSearchParams({ change: thread.change_id }),
   );
 
@@ -656,7 +656,7 @@ export function InterdiffControls({
   const go = (nextFrom: number, nextTo: number, hide: boolean) => {
     const search = new URLSearchParams({ from: String(nextFrom), to: String(nextTo) });
     if (!hide) search.set("hide", "0");
-    void navigate(withSearch(projectHref(path, "/proposals/[number]/evolution", { number }), search));
+    void navigate(withSearch(proposalHref(path, number, "evolution"), search));
   };
   const older = versions.filter((version) => version < to);
   const newer = versions.filter((version) => version > from);

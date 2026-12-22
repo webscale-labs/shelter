@@ -35,7 +35,7 @@ use crate::server::project::Project;
 use crate::server::storage::Listing;
 use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::storage::ProjectPath;
-use crate::server::subprojects::is_wiki;
+use crate::server::subprojects::{self, is_wiki};
 use crate::server::typeid::{ProjectId, UserId};
 
 #[treat::schema]
@@ -82,14 +82,15 @@ pub async fn all_projects(
 }
 
 /// What the project header shows: the project, the counts on its section tabs, and whether the
-/// viewer may open its settings.
+/// viewer may open its settings. A subproject shows the header of its parent.
 #[treat::schema]
 pub struct ProjectHeader {
     pub path: String,
     pub description: String,
     /// Issues in the `open` state.
     pub open_issues: i64,
-    /// Proposals that are drafts or open, so not yet merged or closed.
+    /// Proposals of the project and its subprojects that are drafts or open, so not yet merged or
+    /// closed.
     pub open_proposals: i64,
     /// The viewer maintains the project ([`can_maintain`]).
     pub can_maintain: bool,
@@ -114,6 +115,7 @@ pub async fn read_project_header<C: ConnectionTrait>(
     let Some(row) = access::find(db, &viewer.id, path).await? else {
         return Ok(None);
     };
+    let row = governing(db, &row).await?.into_owned();
     let open_issues = issue::Entity::find()
         .inner_join(work_item::Entity)
         .filter(work_item::Column::ProjectId.eq(row.id.clone()))
@@ -122,7 +124,7 @@ pub async fn read_project_header<C: ConnectionTrait>(
         .await?;
     let open_proposals = proposal::Entity::find()
         .inner_join(work_item::Entity)
-        .filter(work_item::Column::ProjectId.eq(row.id.clone()))
+        .filter(work_item::Column::ProjectId.in_subquery(subprojects::family_ids(&row.id)))
         .filter(proposal::Column::State.is_in([ProposalState::Draft, ProposalState::Open]))
         .count(db)
         .await?;

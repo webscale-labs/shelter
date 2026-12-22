@@ -12,7 +12,7 @@ import { ChangeId } from "@/components/ui/change-id";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { SkeletonBox, SkeletonSuspense } from "@/components/ui/skeleton";
 import { firstLine, plural } from "@/lib/format";
-import { changeHref, commitRev, compareHref, projectHref, type SearchParams } from "@/lib/project-route";
+import { changeHref, commitRev, compareHref, projectHref, proposalHref, type SearchParams } from "@/lib/project-route";
 import { isRangeOperand, revsetRefs } from "@/lib/revset";
 import { cn } from "@/lib/utils";
 
@@ -461,7 +461,7 @@ function SectionCard({
     <Card size="sm" className="gap-0 overflow-hidden p-0">
       {group ? (
         <a
-          href={projectHref(path, "/proposals/[number]", { number: group.proposalNumber })}
+          href={proposalHref(path, group.proposalNumber)}
           title={`#${group.proposalNumber} ${group.proposalTitle}`}
           className={cn(headerClass, "focus-ring outline-transparent hover:underline focus-visible:outline-ring")}
         >

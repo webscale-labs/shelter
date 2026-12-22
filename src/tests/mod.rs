@@ -27,6 +27,7 @@ mod releases;
 mod rest_wire;
 mod server_signing;
 mod signing;
+mod subproject_proposals;
 mod subproject_roles;
 mod subprojects;
 mod visibility;
@@ -297,6 +298,11 @@ async fn project_pages_middleware(
     let context = Context::for_test(request_head(&state, &parts));
     project_pages::git_smart_http(State(state), context, Request::from_parts(parts, body), next)
         .await
+}
+
+/// The redirects of the pages of subprojects.
+async fn subproject_pages_middleware(request: Request, next: Next) -> treat::Result<Response> {
+    project_pages::subproject_pages(request, next).await
 }
 
 /// The header that sends a test request to the protocol or Git Smart HTTP without credentials:
@@ -617,6 +623,7 @@ fn router(state: AppState) -> Router {
             }),
         )
         .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(from_fn(subproject_pages_middleware))
         .layer(from_fn_with_state(state.clone(), project_pages_middleware))
         .layer(from_fn(protobuf_errors))
         .layer(from_fn_with_state(

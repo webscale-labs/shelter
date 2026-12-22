@@ -315,6 +315,10 @@ async fn server_and_client_links_reach_the_subproject() {
         print({
           overview,
           proposal: route.projectHref(path, "/proposals/[number]", { number: 7 }),
+          pages: [path, "nea/shelter"].flatMap((path) => [
+            route.proposalHref(path, 7),
+            route.proposalHref(path, 7, "files"),
+          ]),
           cache: route.projectCacheHref(path),
           path: route.projectPath({ owner, project }),
         });
@@ -322,6 +326,9 @@ async fn server_and_client_links_reach_the_subproject() {
     );
     assert_eq!(links["overview"], overview);
     assert_eq!(links["proposal"], proposal);
+    // The page of a proposal has the parent's URL.
+    let pages = ["/nea/shelter/proposals/7", "/nea/shelter/proposals/7/files"];
+    assert_eq!(links["pages"], serde_json::json!([pages, pages].concat()));
     assert_eq!(links["path"], WIKI);
 
     // The links lead back to the project: its address with Git, and its cache with REST.

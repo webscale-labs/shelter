@@ -5,7 +5,7 @@ use treat::extract::Extract;
 use treat::form::{ActionError, ActionResult, ValidatedForm};
 use treat::schema::{FieldPath, issue as field_issue};
 
-use super::dto::{ProposalDetail, ProposalPage};
+use super::dto::{ProposalDetail, ProposalPage, ProposalRepo};
 use super::evolution;
 use super::evolution::{ProposalEvolution, ProposalInterdiff};
 use super::links;
@@ -29,6 +29,7 @@ use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::enums::{ProposalLinkKind, ProposalReviewState, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::subprojects;
 
 /// `err` as an issue of the form field at `field`.
 fn issue_at<T>(err: ApiError, field: FieldPath<T>) -> ActionError {
@@ -43,13 +44,14 @@ fn body_error<T>(err: ApiError, field: FieldPath<T>) -> ActionError {
     }
 }
 
-/// The proposals of the project at `path`, filtered by state, author, source ref, readiness, or
-/// text.
+/// The proposals of the project at `path` and its subprojects, filtered by repository, state,
+/// author, source ref, readiness, or text.
 #[treat::rpc]
 pub async fn project_proposals(
     state: &AppState,
     signed_in: Extract<SignedIn>,
     path: String,
+    repo: Option<ProposalRepo>,
     proposal_state: Option<ProposalState>,
     author: Option<String>,
     source_ref: Option<String>,
@@ -60,6 +62,7 @@ pub async fn project_proposals(
     limit: Option<u64>,
 ) -> ApiResult<ProposalPage> {
     let filter = ProposalFilter {
+        repo,
         state: proposal_state,
         author,
         source_ref,
@@ -73,16 +76,34 @@ pub async fn project_proposals(
     service::list(state, signed_in.user(), &path, filter).await
 }
 
-/// The counts, authors, propose-able bookmarks, and recently merged proposals of the project at
-/// `path`.
+/// The counts, authors, and recently merged proposals of the project at `path` and its
+/// subprojects, or of the `repo` of them, and the propose-able bookmarks of the project.
 #[treat::rpc]
 pub async fn proposal_index(
     state: &AppState,
     signed_in: Extract<SignedIn>,
     path: String,
+    repo: Option<ProposalRepo>,
 ) -> ApiResult<ProposalIndexData> {
     let path = access::project_path(state, &signed_in.user().id, &path).await?;
-    web_index::index(state, signed_in.user(), &path).await
+    web_index::index(state, signed_in.user(), &path, repo).await
+}
+
+/// The path of the repository that holds proposal `#number` of the project at `path`: the project
+/// or one of its subprojects. The page of a proposal has the project's URL, and passes this path
+/// to every other function.
+#[treat::rpc]
+pub async fn locate_proposal(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i32,
+) -> ApiResult<String> {
+    let project = access::readable(&state.db, &signed_in.user().id, &path).await?;
+    let found = subprojects::locate(&state.db, &project, number).await?;
+    found
+        .map(|project| project.path)
+        .ok_or_else(|| service::not_found(&path, number, None))
 }
 
 /// The stack, derived title and body, and Tier 2 choke points of proposing `bookmark` to
@@ -156,10 +177,11 @@ pub async fn create_proposal(
         })?;
     let number = created.proposal.number;
     state.live.touch(path.as_str()).await;
+    let page = path.root();
     let href = treat::href!(
         "/[owner]/[project]/proposals/[number]",
-        owner = path.owner(),
-        project = path.name(),
+        owner = page.owner(),
+        project = page.name(),
         number = number
     )?;
     Err(treat::redirect_local(href).into())
@@ -297,7 +319,8 @@ pub async fn proposal_links(
     links::list(state, &path, number).await
 }
 
-/// Links proposal `#number` to `to`, which is `owner/name#N`, or `#N` in the same project.
+/// Links proposal `#number` to `to`, which is `owner/name#N`, or `#N` in the same project and its
+/// subprojects.
 #[treat::rpc(browser)]
 pub async fn add_proposal_link(
     state: &AppState,

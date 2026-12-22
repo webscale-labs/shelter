@@ -48,6 +48,10 @@ These show data of projects that the page isn't about, so they filter by the sam
   - the payloads of the `link_added` and `link_removed` events on the timeline
   - the plan of a set to merge (L4)
 
+The lists that cover a project and its subprojects (`service::list`, `web_index::index`, the counts of `project_header`, the palette, and `subprojects::locate`) check the project alone, because its subprojects are readable by the same users.
+
+The live stamp of a project counts its own touches only, so it doesn't show activity in others.
+
 A link to an unreadable proposal shows only "a proposal in a private project", without its path, number, title, or state. A dependency on one still blocks the merge.
 
 Adding a link needs read access to both projects. `Reference::find` answers the same `404` for an unreadable project, a missing project, and a missing proposal in an unreadable project, and it runs before the checks behind `link_cycle` and `link_exists`, which would confirm that a proposal exists.

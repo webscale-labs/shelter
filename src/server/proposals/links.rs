@@ -7,6 +7,8 @@
 //!   its project has no say. [`list`] shows a link from both ends.
 //! - A [`Reference`] names a proposal as `owner/name#N`, or `#N` in the `from` project
 //!   (`400 bad_reference` or `bad_project_path`; `404 project_not_found` or `proposal_not_found`).
+//!   A project and its subprojects share their numbers, so a reference to any of them finds the
+//!   proposal in the one that has it ([`subprojects::locate`]).
 //! - [`add`] refuses a link of a proposal to itself (`400 self_link`), a second link between the
 //!   same two proposals in the same direction, whatever its kind (`409 link_exists`), and a
 //!   `depends_on` link that closes a cycle (`409 link_cycle`). [`remove`] of a link that does not
@@ -78,6 +80,7 @@ use crate::server::projects;
 use crate::server::query::statement;
 use crate::server::reads;
 use crate::server::storage::ProjectPath;
+use crate::server::subprojects;
 use crate::server::typeid::ProposalId;
 
 /// The body of `POST …/proposals/{n}/links`.
@@ -120,20 +123,23 @@ impl Reference {
         Ok(Self { path, number })
     }
 
-    /// The proposal this names.
-    async fn find<C: ConnectionTrait>(&self, db: &C) -> ApiResult<ProposalId> {
+    /// The proposal this names, and the reference with the path of the project that holds it.
+    async fn find<C: ConnectionTrait>(&self, db: &C) -> ApiResult<(Self, ProposalId)> {
         let project = projects::find_by_path(db, self.path.as_str())
             .await?
             .ok_or_else(|| ApiError::project_not_found(&self.path))?;
-        let row = rows::by_number(db, &project.id, self.number)
+        let missing = || service::not_found(self.path.as_str(), self.number, None);
+        let holder = subprojects::locate(db, &project, self.number)
             .await?
-            .ok_or_else(|| {
-                ApiError::not_found(
-                    "proposal_not_found",
-                    format!("proposal #{} not found in {}", self.number, self.path),
-                )
-            })?;
-        Ok(row.proposal.id)
+            .ok_or_else(missing)?;
+        let row = rows::by_number(db, &holder.id, self.number)
+            .await?
+            .ok_or_else(missing)?;
+        let found = Self {
+            path: reads::project_path(&holder.path)?,
+            number: self.number,
+        };
+        Ok((found, row.proposal.id))
     }
 }
 
@@ -207,12 +213,12 @@ pub async fn add(
     input: AddProposalLink,
 ) -> ApiResult<ProposalLinks> {
     let to = Reference::parse(&input.to, path)?;
-    let from_id = {
+    let (from_id, to) = {
         let (_target, _guard, from) =
             service::lock_writable(state, caller, path, number, true).await?;
         let from_id = from.proposal.id;
         let txn = projects::write_txn(state).await?;
-        let to_id = to.find(&txn).await?;
+        let (to, to_id) = to.find(&txn).await?;
         if to_id == from_id {
             return Err(ApiError::bad_request(
                 "self_link",
@@ -257,7 +263,7 @@ pub async fn add(
         )
         .await?;
         txn.commit().await?;
-        from_id
+        (from_id, to)
     };
     touch(state, path, &to).await;
     Ok(links_of(state, &from_id).await?)
@@ -272,12 +278,13 @@ pub async fn remove(
     number: i32,
     to: &Reference,
 ) -> ApiResult<ProposalLinks> {
-    let from_id = {
+    let (from_id, to) = {
         let (_target, _guard, from) =
             service::lock_writable(state, caller, path, number, true).await?;
         let from_id = from.proposal.id;
         let txn = projects::write_txn(state).await?;
-        let id = (from_id.clone(), to.find(&txn).await?);
+        let (to, to_id) = to.find(&txn).await?;
+        let id = (from_id.clone(), to_id);
         let link = proposal_link::Entity::find_by_id(id.clone())
             .one(&txn)
             .await?
@@ -294,13 +301,13 @@ pub async fn remove(
             &from_id,
             ProposalEventKind::LinkRemoved,
             link.kind,
-            to,
+            &to,
         )
         .await?;
         txn.commit().await?;
-        from_id
+        (from_id, to)
     };
-    touch(state, path, to).await;
+    touch(state, path, &to).await;
     Ok(links_of(state, &from_id).await?)
 }
 

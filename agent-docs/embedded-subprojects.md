@@ -1,6 +1,6 @@
 # Embedded Subprojects and Wikis (Design)
 
-Status: Paths (S1), the lifecycle (S2), and roles and rules (S3) are implemented: a subproject path is valid everywhere, a subproject moves and goes with its parent, and it follows the parent's roles and merge rules, but nothing creates one for users yet. The rest is design. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
+Status: Paths (S1), the lifecycle (S2), roles and rules (S3), and shared proposals (S4) are implemented: a subproject path is valid everywhere, a subproject moves and goes with its parent, follows the parent's roles and merge rules, and shows its proposals with the parent's. Nothing creates one for users yet. The rest is design. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
 
 ## Decisions
 
@@ -22,8 +22,8 @@ Status: Paths (S1), the lifecycle (S2), and roles and rules (S3) are implemented
 - The kind follows from the slug while `wiki` is the only one. When a project may have two subprojects of one kind, `ProjectConfig` gains an optional kind that defaults to the slug, so existing wikis need no migration.
 - `is_valid_project_path` (`crates/shelter-proto/src/http.rs`) accepts one `+` with a valid slug after the name, and `SubprojectKind` maps the slug to its kind. `Registry::create` and `Registry::update` refuse to create a project with a `+`, to move one to such a path, and to move a subproject by itself. The path rules are in `docs/protocol/specification.md` §2.9.
 - `projects::governing` resolves a project to the one that holds its owner, collaborators, and merge rules: its parent, or itself. `projects::role_of` (and so `can_maintain` and `project_admin`), `maintainer_ids`, and `merge_rules` use it, and so does the list of people an issue can be assigned to. They read the parent's rows on each request, so a change there holds in the subproject at once.
-- The owner, collaborators, `trunk_merge_*`, and `trunk_moved_by_admin_push` of a subproject's own rows are never used. Adding a collaborator to a subproject fails, and so does saving a merge rule on its settings page. Both errors name the parent.
-- The description and the trunk bookmark are the subproject's own. As in any project, a maintainer changes the first, and a project admin the second.
+- The owner, collaborators, `trunk_merge_*`, and `trunk_moved_by_admin_push` of a subproject's own rows are never used. Adding a collaborator to a subproject fails, and so does saving a merge rule for it. Both errors name the parent.
+- The description and the trunk bookmark are the subproject's own. As in any project, a maintainer changes the first, and a project admin the second. The web has no page for them yet, because the settings page of a subproject leads to the parent's.
 - Project lists (home, command palette, profiles, and the protocol's listing) leave subprojects out in their queries, so pages stay full. Only the listing for `projects::reconcile` has them (`Listing::WithSubprojects`).
 
 ### Release pins
@@ -43,11 +43,29 @@ The release and the wiki bookmark live in different stores, so they can't share 
 
 ## Proposals
 
-- A subproject's proposals are its own work items, but it takes their numbers from the parent's sequence. The hidden ref `pr-N` lives in the subproject's repository. `closes #N` refers to the parent's issues.
-- The tag is derived from the project the proposal belongs to. It is not a `labels` row, so nobody can remove it or set it wrongly.
-- The parent's proposal list gains the filter **All / Code / Wiki**, with one entry per subproject.
-- `shl pr` in a subproject checkout works on that subproject. `shl pr N` for a proposal of another repository of the same parent is refused, naming the right one.
+- A subproject's proposals are its own work items, but it takes their numbers from the parent's sequence, so `#N` names one issue or proposal of the parent and its subprojects (`next_work_item_scoped_id` in `src/server/db.rs`). A subproject has no issues of its own: creating one there fails and names the parent, and `closes #N` refers to the parent's issues.
+- The hidden ref `pr-N` lives in the subproject's repository, with the proposal's number. A repository therefore has gaps in its `pr-N` refs, and a clone of the parent can't fetch the wiki's.
+- The tag is derived from the project the proposal belongs to (`ProposalSummary.repo`). It is not a `labels` row, so nobody can remove it or set it wrongly.
+- The parent's proposal list, with its counts, authors, search, and the count in the header, covers all of them. The filter **All / Code / Wiki** (`?repo=code` or `?repo=wiki`) narrows the list, the counts, and the authors. It shows only when the project has a subproject. "Ready to merge" evaluates each proposal with the gates of its own repository, so a wiki proposal never waits for checks.
+- "Ready to propose" lists the pushed bookmarks of the parent only, and is hidden under the filter Wiki. A bookmark of the wiki is proposed with `shl pr -b`.
+- `subprojects::locate` finds the repository of proposal `#N`. The page has the parent's URL, asks for that path first (`locate_proposal`), and passes it to every other RPC and form. `proposalHref` in `src/lib/project-route.ts` builds these URLs from either path.
+- REST and `shl pr` work on one repository, that of the path or the remote. For a proposal that another repository of the family has, the `404 proposal_not_found` names it: `proposal #7 is in nea/shelter+wiki, not in nea/shelter`. Who can't read the project gets `project_not_found`, as for a missing one.
+- A change in a subproject also touches the live stamp of the parent, so an open page of the parent refreshes.
 - A docs change that goes with a code change is a second proposal that depends on the first. See [linked-proposals.md](linked-proposals.md).
+
+### Pages of a subproject
+
+`subprojects::page_redirect` decides what a page under `/{owner}/{project}+wiki` does. It looks at the path only, so it doesn't tell whether the wiki exists.
+
+| Page | Result |
+| --- | --- |
+| `/code`, `/changes`, `/compare` | The wiki's own, under the parent's header, with a line that names the wiki |
+| `/` | The wiki's `/code`, until W1 adds the parent's `/wiki`. Then `home` in `src/server/subprojects.rs` returns that instead |
+| `/proposals`, `/proposals/new` | The parent's list with the filter Wiki |
+| `/proposals/N`, `/issues`, `/releases`, `/settings`, and below | The same page of the parent |
+| `/flake` and below | The parent's Flake page, without the revision, which is one of the wiki |
+
+Git, `shl`, and REST addresses of a subproject don't redirect.
 
 ### Merge rules
 

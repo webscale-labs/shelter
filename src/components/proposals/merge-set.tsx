@@ -9,9 +9,10 @@ import { errorMessage } from "@/components/problem";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { plural } from "@/lib/format";
-import { projectHref } from "@/lib/project-route";
+import { proposalHref } from "@/lib/project-route";
 
 import { Gate } from "./gate";
+import { RepoTag, repoOf } from "./repo-tag";
 import { missingToMerge, proposalRef } from "./review-data";
 import { useAction } from "./use-action";
 
@@ -152,8 +153,11 @@ function Row({ path, position, proposal, target, children }: {
       <span aria-hidden className="min-w-3 font-display text-caption text-muted-foreground">{position}</span>
       <div className="grid min-w-0 flex-1 gap-0.5">
         <a className="focus-ring line-clamp-2 rounded-sm font-semibold wrap-anywhere hover:underline" title={proposal.title}
-          href={projectHref(proposal.path, "/proposals/[number]", { number: proposal.number })}>{proposal.title}</a>
-        <p className={`${caption} wrap-anywhere`}>{proposalRef(path, proposal)}{target && ` → ${target}`}</p>
+          href={proposalHref(proposal.path, proposal.number)}>{proposal.title}</a>
+        <p className={`${caption} flex flex-wrap items-center gap-x-1.5 wrap-anywhere`}>
+          <span>{proposalRef(path, proposal)}{target && ` → ${target}`}</span>
+          <RepoTag repo={repoOf(proposal.path)} />
+        </p>
         <ul className="grid gap-0.5 text-caption">{children}</ul>
       </div>
     </li>

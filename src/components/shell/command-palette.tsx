@@ -22,7 +22,7 @@ import {
 } from "@/components/ui/command";
 import { DialogClose } from "@/components/ui/dialog";
 import { Kbd } from "@/components/ui/kbd";
-import { projectHref } from "@/lib/project-route";
+import { projectHref, proposalHref } from "@/lib/project-route";
 import { cn, isEditableTarget } from "@/lib/utils";
 
 import { PaletteContext } from "./palette-context";
@@ -133,10 +133,10 @@ function PaletteResults({ input, active, onRun }: { input: string; active: boole
         <CommandGroup heading="Issues and proposals">
           {matches.map(({ kind, number, title }) => {
             const id = `${MATCH_PREFIX}${kind}:${number}`;
-            const route = kind === "issue" ? "/issues/[number]" : "/proposals/[number]";
+            const href = kind === "issue" ? projectHref(projectPath, "/issues/[number]", { number }) : proposalHref(projectPath, number);
             const hint = `${kind === "issue" ? "Issue" : "Proposal"} #${number}`;
             return (
-              <CommandItem key={id} value={id} onSelect={() => run({ id, label: title, href: projectHref(projectPath, route, { number }) })}>
+              <CommandItem key={id} value={id} onSelect={() => run({ id, label: title, href })}>
                 <span className="truncate">{title}</span>
                 <span className="ms-auto shrink-0 ps-4 text-caption text-muted-foreground">{hint}</span>
               </CommandItem>

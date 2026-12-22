@@ -20,7 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { toDiffFile } from "@/lib/diff-files";
 import { plural, shortId } from "@/lib/format";
-import { commitRev, projectHref, withSearch } from "@/lib/project-route";
+import { commitRev, proposalHref, withSearch } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 import { ProposalReview } from "./conversation-controls";
@@ -203,7 +203,7 @@ export async function ProposalFiles({ path, detail, searchParams, progress }: Pr
     if (group) search.set("group", group);
     if (file) search.set("file", file);
     if (nextLayout === "split") search.set("layout", "split");
-    return withSearch(projectHref(path, "/proposals/[number]/files", { number }), search);
+    return withSearch(proposalHref(path, number, "files"), search);
   };
 
   const header = (
@@ -332,7 +332,7 @@ function ChangeRow({
 }) {
   const commit = commitOfChange(detail, changeId);
   if (!commit) return null;
-  const href = withSearch(projectHref(path, "/proposals/[number]/changes", { number }), new URLSearchParams({ change: changeId }));
+  const href = withSearch(proposalHref(path, number, "changes"), new URLSearchParams({ change: changeId }));
   return (
     <li>
       <a
@@ -428,7 +428,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
 
   const neighbours = selectedId ? changeNeighbours(detail, selectedId) : { older: null, newer: null };
   const href = (changeId: string, nextScope = scope) =>
-    withSearch(projectHref(path, "/proposals/[number]/changes", { number }), new URLSearchParams({ change: changeId, scope: nextScope }));
+    withSearch(proposalHref(path, number, "changes"), new URLSearchParams({ change: changeId, scope: nextScope }));
   const scopeHref = (nextScope: "this" | "upto" | "group") => href(selectedId ?? "", nextScope);
   const merged = mergedGroups(detail);
 
@@ -469,7 +469,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
             {merged.map((group) => (
               <li key={group.id} className="border-t border-border bg-card-muted px-3.5 py-2.5">
                 <a
-                  href={withSearch(projectHref(path, "/proposals/[number]/files", { number }), new URLSearchParams({ group: group.id }))}
+                  href={withSearch(proposalHref(path, number, "files"), new URLSearchParams({ group: group.id }))}
                   className="flex flex-col gap-0.5"
                 >
                   <span className="flex items-center gap-2 text-caption">
@@ -566,7 +566,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress }: 
                 {description && <p className="whitespace-pre-wrap text-label">{description}</p>}
                 <div className="flex flex-wrap items-center gap-3 text-caption text-muted-foreground">
                   <a
-                    href={projectHref(path, "/proposals/[number]/evolution", { number })}
+                    href={proposalHref(path, number, "evolution")}
                     className="text-accent"
                   >
                     View in Evolution

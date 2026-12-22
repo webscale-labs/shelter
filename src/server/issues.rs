@@ -7,6 +7,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult,
     QueryFilter, QueryOrder, QuerySelect, Set, TransactionSession, TransactionTrait, Value,
 };
+use shelter_proto::http::split_subproject_path;
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
 use treat::schema::issue as field_issue;
@@ -24,6 +25,7 @@ use crate::server::enums::{FormFieldType, IssueState, ProposalState, WorkItemKin
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::projects::{self, can_maintain, maintainer_ids};
 use crate::server::query::{PAGE_SIZE, Page, statement};
+use crate::server::subprojects;
 use crate::server::typeid::{
     IssueId, IssueTypeId, LabelId, ProjectId, ThreadCommentId, UserId, WorkItemId,
 };
@@ -298,23 +300,27 @@ fn issues_href(path: &str, number: Option<i32>) -> treat::Result<String> {
     }
 }
 
-/// The proposals of the project `project_id` that an issue page offers: those linked to the issue
-/// `issue_id` first, then the other open and draft ones. `bookmark` is each one's source ref.
+/// The proposals of the project `project_id` and its subprojects that an issue page offers: those
+/// linked to the issue `issue_id` first, then the other open and draft ones. `bookmark` is each
+/// one's source ref.
 async fn issue_proposals(
     db: &impl ConnectionTrait,
     project_id: &ProjectId,
     issue_id: &IssueId,
 ) -> Result<Vec<IssueDetailProposal>, DbErr> {
+    let family = subprojects::family_sql("?2");
     IssueDetailProposal::find_by_statement(statement(
-        "SELECT w.scoped_id AS number, p.name AS title, p.source_ref AS bookmark, p.state,
-         EXISTS(SELECT 1 FROM proposal_issues pi
-             WHERE pi.proposal_id = p.id AND pi.issue_id = ?1) AS linked,
-         (SELECT pi.created_at FROM proposal_issues pi
-             WHERE pi.proposal_id = p.id AND pi.issue_id = ?1) AS linked_at
-         FROM proposals p JOIN work_items w ON w.id = p.work_item_id
-         WHERE w.project_id = ?2 AND (p.state IN ('draft', 'open') OR EXISTS(
-             SELECT 1 FROM proposal_issues pi WHERE pi.proposal_id = p.id AND pi.issue_id = ?1))
-         ORDER BY linked DESC, p.updated_at DESC, w.scoped_id DESC",
+        format!(
+            "SELECT w.scoped_id AS number, p.name AS title, p.source_ref AS bookmark, p.state,
+             EXISTS(SELECT 1 FROM proposal_issues pi
+                 WHERE pi.proposal_id = p.id AND pi.issue_id = ?1) AS linked,
+             (SELECT pi.created_at FROM proposal_issues pi
+                 WHERE pi.proposal_id = p.id AND pi.issue_id = ?1) AS linked_at
+             FROM proposals p JOIN work_items w ON w.id = p.work_item_id
+             WHERE w.project_id IN {family} AND (p.state IN ('draft', 'open') OR EXISTS(
+                 SELECT 1 FROM proposal_issues pi WHERE pi.proposal_id = p.id AND pi.issue_id = ?1))
+             ORDER BY linked DESC, p.updated_at DESC, w.scoped_id DESC"
+        ),
         [issue_id.as_str().into(), project_id.as_str().into()],
     ))
     .all(db)
@@ -1102,6 +1108,16 @@ async fn insert_issue(
             .into());
     }
     let project = access::readable(db, viewer, &form.path).await?;
+    if let Some((parent, _)) = split_subproject_path(&project.path) {
+        return Err(ApiError::bad_request(
+            "no_issues",
+            format!(
+                "{} has no issues of its own. Open one in {parent}.",
+                project.path
+            ),
+        )
+        .into());
+    }
     let template = effective_templates(db, &project.id)
         .await
         .map_err(ApiError::from)?
@@ -1542,7 +1558,7 @@ async fn update_proposal_link(
         .map_err(|_| ApiError::bad_request("bad_proposal", "Choose a proposal of this project"))?;
     let proposal = proposal::Entity::find()
         .inner_join(work_item::Entity)
-        .filter(work_item::Column::ProjectId.eq(project.id.clone()))
+        .filter(work_item::Column::ProjectId.in_subquery(subprojects::family_ids(&project.id)))
         .filter(work_item::Column::ScopedId.eq(number))
         .one(db)
         .await?
@@ -1840,7 +1856,7 @@ mod tests {
         assert_eq!(results[0].number, 2);
         assert!(search.issues(&ids[0], "lon").await.unwrap().is_empty());
 
-        let matches = search.palette(&ids[0], "clon").await.unwrap();
+        let matches = search.palette(&ids[..1], "clon").await.unwrap();
         assert_eq!(
             matches
                 .iter()
@@ -1851,8 +1867,8 @@ mod tests {
                 (WorkItemKind::Issue, 2, "Server hangs"),
             ],
         );
-        assert!(search.palette(&ids[1], "#2").await.unwrap().is_empty());
-        let exact = search.palette(&ids[0], "#2").await.unwrap();
+        assert!(search.palette(&ids[1..2], "#2").await.unwrap().is_empty());
+        let exact = search.palette(&ids[..1], "#2").await.unwrap();
         assert_eq!(
             exact
                 .iter()

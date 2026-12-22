@@ -18,7 +18,7 @@ Status: Links, the merge gate, the card on the proposal page, the CLI flags, and
 - Links are to whole proposals. A dependency counts as merged when its final merge group lands. Until then it blocks every merge group of the dependent proposal.
 - The merge gates list the dependencies that still block, each with its state and the number of its groups that landed. A refused merge (`409 not_mergeable`) gives the same report, and the list filter "Ready to merge" leaves the proposal out.
 
-References are written `owner/name#41`, or `#41` within one project and its subprojects.
+References are written `owner/name#41`, or `#41` within one project and its subprojects. These share their numbers, so `nea/shelter#41` also finds a proposal of `nea/shelter+wiki`. A link always records and shows the path of the repository that has the proposal (`nea/shelter+wiki`), and the web links to its page under the parent.
 
 ```sh
 shl pr --depends-on nea/api#41

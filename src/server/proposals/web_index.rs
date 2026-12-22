@@ -16,7 +16,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use shelter_proto::pb;
 use shelter_proto::refs::is_reserved_bookmark_name;
 
-use super::dto::ProposalSummary;
+use super::dto::{ProposalRepo, ProposalSummary};
 use super::merge;
 use super::rows;
 use super::service::{self, ProposalFilter, Target};
@@ -27,14 +27,13 @@ use crate::server::entities::{proposal, user, work_item};
 use crate::server::enums::{ProposalSourceKind, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
-use crate::server::projects;
 use crate::server::reads;
 use crate::server::repo::diffs::FileDiff;
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
 use crate::server::storage::ProjectPath;
-use crate::server::typeid::UserId;
+use crate::server::typeid::{ProjectId, UserId};
 
-/// The proposals of a project, by state.
+/// The proposals of a list, by state.
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProposalCounts {
@@ -60,15 +59,16 @@ pub struct ProposalBookmark {
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProposalIndexData {
+    /// The repositories of the project and its subprojects, to filter by; empty without a
+    /// subproject.
+    pub repos: Vec<ProposalRepo>,
     pub counts: ProposalCounts,
-    /// Usernames with at least one proposal in the project, sorted.
+    /// Usernames with at least one proposal, sorted.
     pub authors: Vec<String>,
-    /// Pushed bookmarks without an active proposal, sorted by name.
+    /// Pushed bookmarks of the project itself without an active proposal, sorted by name.
     pub bookmarks: Vec<ProposalBookmark>,
     /// The last few merged proposals, most recently updated first.
     pub recently_merged: Vec<ProposalSummary>,
-    /// The project requires checks to pass before merging.
-    pub checks_required: bool,
 }
 
 /// One commit of a bookmark's stack, as the creation page shows it.
@@ -112,15 +112,24 @@ const MAX_COUNTED_COMMITS: usize = 12;
 /// Longest preview body, in bytes.
 const MAX_PREVIEW_BODY: usize = 20_000;
 
-/// The counts, authors, propose-able bookmarks, and recently merged proposals of the project at
-/// `path`.
+/// The counts, authors, and recently merged proposals of the project at `path` and its
+/// subprojects, or only of the `repo` of them, and the propose-able bookmarks of the project.
 pub(super) async fn index(
     state: &AppState,
     caller: &user::Model,
     path: &ProjectPath,
+    repo: Option<ProposalRepo>,
 ) -> ApiResult<ProposalIndexData> {
     let target = service::target(state, path).await?;
     let project_id = target.row.id.clone();
+    let family = service::repositories(state, path, None).await?;
+    let repos: Vec<ProposalRepo> = (family.iter())
+        .map(|project| ProposalRepo::of(&project.path))
+        .collect();
+    let ids: Vec<ProjectId> = (family.into_iter().zip(&repos))
+        .filter(|(_, of)| repo.is_none_or(|repo| repo == **of))
+        .map(|(project, _)| project.id)
+        .collect();
 
     let by_state: Vec<(ProposalState, i64)> = proposal::Entity::find()
         .select_only()
@@ -130,7 +139,7 @@ pub(super) async fn index(
             "count",
         )
         .inner_join(work_item::Entity)
-        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
+        .filter(work_item::Column::ProjectId.is_in(ids.clone()))
         .group_by(proposal::Column::State)
         .into_tuple()
         .all(&state.db)
@@ -150,7 +159,7 @@ pub(super) async fn index(
         .select_only()
         .column(proposal::Column::AuthorId)
         .inner_join(work_item::Entity)
-        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
+        .filter(work_item::Column::ProjectId.is_in(ids))
         .distinct()
         .into_tuple::<UserId>()
         .all(&state.db)
@@ -199,6 +208,7 @@ pub(super) async fn index(
         caller,
         path,
         ProposalFilter {
+            repo,
             state: Some(ProposalState::Merged),
             limit: Some(2),
             ..ProposalFilter::default()
@@ -208,13 +218,11 @@ pub(super) async fn index(
     .proposals;
 
     Ok(ProposalIndexData {
+        repos: if repos.len() > 1 { repos } else { Vec::new() },
         counts,
         authors,
         bookmarks,
         recently_merged,
-        checks_required: projects::merge_rules(&state.db, &target.row)
-            .await?
-            .checks_pass,
     })
 }
 

@@ -4,7 +4,7 @@ import type { ProposalLinks } from "$/proposals/links";
 import type { ProposalReviewProgress, ProposalTimelineItem } from "$/proposals/reviews";
 import { proposalCheck } from "$/ci";
 import type { MergeGates, UnmergedDependency } from "$/proposals/stack";
-import { proposalDetail, proposalLinks, proposalReviewProgress, proposalThreads, proposalTimeline } from "$/proposals/rpc";
+import { locateProposal, proposalDetail, proposalLinks, proposalReviewProgress, proposalThreads, proposalTimeline } from "$/proposals/rpc";
 import { userAvatars } from "$/profiles";
 import { projectLiveStamp } from "$/live";
 import { LiveRefresh } from "@/components/live-refresh";
@@ -18,7 +18,7 @@ import { Card } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
 import { SearchArea } from "@/components/shell/command-palette";
 import { plural, shortId } from "@/lib/format";
-import { changeHref, codeHref, commitRev, projectHref, rawHref, resolveRepoPath, scopedNumber, withSearch } from "@/lib/project-route";
+import { changeHref, codeHref, commitRev, projectHref, proposalHref, rawHref, resolveRepoPath, rootPath, scopedNumber, subprojectSlug, withSearch } from "@/lib/project-route";
 import { PROPOSAL_STATES } from "@/lib/proposal-states";
 import { cn } from "@/lib/utils";
 
@@ -28,6 +28,7 @@ import { Gate } from "./gate";
 import { LinkedProposals } from "./linked-proposals";
 import { MergeSetControls } from "./merge-set";
 import { PersonAvatar } from "./person-avatar";
+import { RepoTag } from "./repo-tag";
 import { CHECKS, conflictsLabel, groupNumber, isActiveState, pendingCommentCount, proposalRef, signaturesLabel, unmergedGroups } from "./review-data";
 import { ProposalChanges, ProposalEvolution, ProposalFiles } from "./review-tabs";
 import { CommitSignature } from "./signature";
@@ -50,28 +51,34 @@ const sidebar = "gap-2 p-3.5";
 export type ProposalTab = (typeof tabs)[number][0];
 type TabHrefs = Record<ProposalTab, string>;
 
-/** The page `tab` of the proposal `number` (as the route gives it) of the project at `path`. */
-export async function ProjectProposal({ path, number: id, tab: active, searchParams, notFound }: {
+/**
+ * The page `tab` of the proposal `number` (as the route gives it) of the project at `project` or of
+ * one of its subprojects. Everything below takes the path of the repository that has the proposal.
+ */
+export async function ProjectProposal({ path: project, number: id, tab: active, searchParams, notFound }: {
   path: string; number: string; tab: ProposalTab; searchParams: Query; notFound: () => React.ReactNode;
 }) {
   const number = scopedNumber(id);
   if (number === null) return notFound();
+  let path: string;
   let detail: ProposalDetail;
   try {
+    path = await locateProposal(project, number);
     detail = await proposalDetail(path, number);
   } catch (error) {
     if (error instanceof TreatServerError && error.code === "proposal-not-found") return notFound();
     throw error;
   }
   const item = detail.proposal;
-  const [progress, live] = await Promise.all([proposalReviewProgress(path, number), projectLiveStamp.reactive(path)]);
+  // A change in a subproject touches its parent too.
+  const [progress, live] = await Promise.all([proposalReviewProgress(path, number), projectLiveStamp.reactive(project)]);
   const props = { path, detail, progress, searchParams };
   const hrefs: TabHrefs = {
-    conversation: projectHref(path, "/proposals/[number]", { number }),
-    files: projectHref(path, "/proposals/[number]/files", { number }),
-    changes: projectHref(path, "/proposals/[number]/changes", { number }),
-    evolution: projectHref(path, "/proposals/[number]/evolution", { number }),
-    checks: projectHref(path, "/proposals/[number]/checks", { number }),
+    conversation: proposalHref(path, number),
+    files: proposalHref(path, number, "files"),
+    changes: proposalHref(path, number, "changes"),
+    evolution: proposalHref(path, number, "evolution"),
+    checks: proposalHref(path, number, "checks"),
   };
   const next = detail.groups.find((group) => group.gates?.is_next);
   const conflict = detail.commits.find((change) => change.conflicted);
@@ -81,7 +88,7 @@ export async function ProjectProposal({ path, number: id, tab: active, searchPar
       <SearchArea />
       <LiveRefresh seed={live} />
       <header className="grid min-w-0 gap-3">
-        <BackLink href={projectHref(path, "/proposals")}>← All proposals</BackLink>
+        <BackLink href={projectHref(project, "/proposals")}>← All proposals</BackLink>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="grid min-w-0 gap-2">
             <h1 className="text-xl wrap-break-word">{item.title} <span className="text-muted-foreground">#{item.number}</span></h1>
@@ -89,15 +96,16 @@ export async function ProjectProposal({ path, number: id, tab: active, searchPar
               <Badge size="sm" tone={PROPOSAL_STATES[item.state].tone}>
                 {PROPOSAL_STATES[item.state].label}{item.state !== "merged" && item.merged_groups > 0 && ` · ${item.merged_groups}/${item.group_count} groups merged`}
               </Badge>
+              <RepoTag repo={item.repo} />
               <Badge size="sm" className="max-w-full truncate font-mono">{item.source_ref} → {item.to_bookmark}</Badge>
               <span>proposed by <a className="hover:underline" href={siteLinks.profile(item.author)}>{item.author}</a> · <Time value={item.created_at} /></span>
               {item.change_count !== null && <span>· {item.change_count} {plural(item.change_count, "change")}</span>}
               {item.revision !== null && <span>· revision {item.revision}</span>}
-              {item.closes.map((issue) => <a key={issue} className="hover:underline" href={projectHref(path, "/issues/[number]", { number: issue })}>· closes #{issue}</a>)}
+              {item.closes.map((issue) => <a key={issue} className="hover:underline" href={projectHref(project, "/issues/[number]", { number: issue })}>· closes #{issue}</a>)}
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <ProposalCheckout detail={detail} />
+            <ProposalCheckout path={path} detail={detail} />
             <ProposalMenu key={item.updated_at} path={path} detail={detail} />
           </div>
         </div>
@@ -115,7 +123,7 @@ export async function ProjectProposal({ path, number: id, tab: active, searchPar
         <p className={caption}>Showing the last available revision. Merge gates can’t be evaluated until the current stack is readable.</p>
       </Card>}
       {conflict && isActiveState(item.state) && (
-        <ConflictNotice detail={detail} changeHref={withSearch(hrefs.changes, new URLSearchParams({ change: conflict.change_id }))} />
+        <ConflictNotice path={path} detail={detail} changeHref={withSearch(hrefs.changes, new URLSearchParams({ change: conflict.change_id }))} />
       )}
       {active === "files" ? <ProposalFiles {...props} />
         : active === "changes" ? <ProposalChanges {...props} />
@@ -135,7 +143,7 @@ function Actor({ name, avatarUrl }: { name: string | null; avatarUrl?: string | 
   );
 }
 
-function ConflictNotice({ detail, changeHref }: { detail: ProposalDetail; changeHref: string }) {
+function ConflictNotice({ path, detail, changeHref }: { path: string; detail: ProposalDetail; changeHref: string }) {
   const { proposal: item } = detail;
   const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   const fromCli = item.source_kind === "anonymous";
@@ -144,7 +152,7 @@ function ConflictNotice({ detail, changeHref }: { detail: ProposalDetail; change
   return (
     <Card className="border-destructive/65 bg-secondary">
       <strong>This proposal contains conflicts</strong>
-      <p>Resolve the conflicts locally and push a new revision. <a href={changeHref} className="underline">Inspect the conflicted change</a>.</p>
+      <p>Resolve the conflicts {subprojectSlug(path) ? <>in a clone of <code>{path}</code></> : "locally"} and push a new revision. <a href={changeHref} className="underline">Inspect the conflicted change</a>.</p>
       <Snippet prompt copyButton="text">{`${fetch}${fromCli ? "" : edit}\njj resolve\n${fromCli ? "shl pr" : `shl push -b ${quote(item.source_ref)}`}`}</Snippet>
     </Card>
   );
@@ -187,7 +195,7 @@ async function Conversation({ path, detail, progress, hrefs, next }: {
         </Card>
         {detail.issues.length > 0 && <Card className={sidebar}>
           <h2 className="font-semibold">Closes</h2>
-          <ul className="grid gap-1.5">{detail.issues.map((issue) => <li key={issue.number}><a className="hover:underline" href={projectHref(path, "/issues/[number]", { number: issue.number })}>#{issue.number} {issue.title}</a><span className={caption}> · {issue.state}</span></li>)}</ul>
+          <ul className="grid gap-1.5">{detail.issues.map((issue) => <li key={issue.number}><a className="hover:underline" href={projectHref(rootPath(path), "/issues/[number]", { number: issue.number })}>#{issue.number} {issue.title}</a><span className={caption}> · {issue.state}</span></li>)}</ul>
         </Card>}
         <LinkedProposals path={path} number={item.number} links={links} editable={detail.can_edit && active} />
       </aside>
@@ -363,7 +371,7 @@ function Blocking({ path, dependencies, canEdit }: { path: string; dependencies:
       <ul className="mt-1 grid gap-1">
         {dependencies.map((dependency) => (
           <li key={`${dependency.path}#${dependency.number}`} className="wrap-anywhere">
-            <a className="underline" title={dependency.title} href={projectHref(dependency.path, "/proposals/[number]", { number: dependency.number })}>{proposalRef(path, dependency)}</a>
+            <a className="underline" title={dependency.title} href={proposalHref(dependency.path, dependency.number)}>{proposalRef(path, dependency)}</a>
             {" "}{blockingReason(dependency, canEdit)}
           </li>
         ))}

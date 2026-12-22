@@ -281,7 +281,7 @@ async fn bookmark_and_anonymous_proposals_record_revisions_and_guard_pushes() {
     let matches = f
         .state
         .work_item_search
-        .palette(&project_id, "feat")
+        .palette(std::slice::from_ref(&project_id), "feat")
         .await
         .unwrap();
     assert_eq!(

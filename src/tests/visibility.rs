@@ -278,8 +278,9 @@ async fn rpcs_hide_a_private_project() {
             releases::project_release(path(), "v1".into());
             releases::release_builds(path(), main());
             releases::delete_release_draft(path(), "v1".into());
-            rpc::project_proposals(path(), None, None, None, None, None, false, None, None);
-            rpc::proposal_index(path());
+            rpc::project_proposals(path(), None, None, None, None, None, None, false, None, None);
+            rpc::proposal_index(path(), None);
+            rpc::locate_proposal(path(), 1);
             rpc::proposal_preview(path(), main(), None);
             rpc::proposal_detail(path(), 1);
             rpc::proposal_links(path(), 1);
