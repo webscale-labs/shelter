@@ -2,10 +2,7 @@ import type { WikiLink } from "$/wiki";
 
 import { type LinkTarget, Markdown, scanMarkdown } from "@/components/markdown";
 import { TypographyH1 } from "@/components/ui/typography";
-import { codeHref, commitRev, rawHref, wikiHref } from "@/lib/project-route";
-
-/** Before the ID of each heading of a page, so that a page can't take an ID of the site. */
-const ANCHOR_PREFIX = "doc-";
+import { WIKI_ANCHOR_PREFIX, codeHref, commitRev, rawHref, wikiHref } from "@/lib/project-route";
 
 /** What one call of `wikiLinks` takes (`src/server/wiki.rs`). A page with more shows the rest as text. */
 const MAX_LINKS = 1_000;
@@ -53,7 +50,7 @@ export function WikiDocument({
     }
     const href = wikiHref(path, version, link.path);
     if (link.kind === "missing") return { missing: true, href };
-    return href + (fragment ? `#${ANCHOR_PREFIX}${fragment}` : "");
+    return href + (fragment ? `#${WIKI_ANCHOR_PREFIX}${fragment}` : "");
   };
   const resolveImage = (target: string) => {
     const link = links.get(target);
@@ -65,7 +62,7 @@ export function WikiDocument({
       {text.trim() === "" ? (
         <p className="text-label text-muted-foreground">This page is empty.</p>
       ) : (
-        <Markdown text={text} resolveLink={resolveLink} resolveImage={resolveImage} anchorPrefix={ANCHOR_PREFIX} />
+        <Markdown text={text} resolveLink={resolveLink} resolveImage={resolveImage} anchorPrefix={WIKI_ANCHOR_PREFIX} />
       )}
     </div>
   );

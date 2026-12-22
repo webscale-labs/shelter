@@ -84,11 +84,16 @@ http-body-util = "0.1"
 # jj semantics for project reads (revsets, diffs, conflicts), through `src/server/repo/`.
 jj-lib.workspace = true
 lru.workspace = true
+memchr = "2"
 parking_lot.workspace = true
 percent-encoding.workspace = true
 prost.workspace = true
 # Renders protobuf responses as JSON for browsers.
 prost-reflect = { version = "0.16", features = ["serde"] }
+# Reads the text and the headings of wiki pages for search (`src/server/repo/page_text.rs`).
+pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1"
+unicode-normalization = "0.1"
 # Parses `flake.nix` into a syntax tree (rowan's) for the static flake read; nothing is evaluated.
 rnix = "0.15"
 rowan = "0.17"

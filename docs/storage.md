@@ -272,6 +272,7 @@ until the project is deleted.
 | Object index | ~150 bytes per object | active projects only (listing projects loads none) |
 | Commit graph | ~500 bytes + description per commit | active projects only |
 | Payload, tree and whole-pack caches | shared | `--cache-mib` (default 512) |
+| Text of searched wikis | about twice their Markdown files, shared | 128 MiB ([operations.md](operations.md#wiki-search)) |
 
 A project is loaded on first use and **unloaded after 10 minutes without
 requests** (`--project-idle-secs`). Server memory therefore scales with the

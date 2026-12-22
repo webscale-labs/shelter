@@ -1,6 +1,6 @@
 # Embedded Subprojects and Wikis (Design)
 
-Status: Paths (S1), the lifecycle (S2), roles and rules (S3), shared proposals (S4), release pins (R1), and setting up, reading (W1), and editing (W2) a wiki are implemented: a subproject path is valid everywhere, a subproject moves and goes with its parent, follows the parent's roles and merge rules, shows its proposals with the parent's, each release of the parent can pin a version of its wiki, and the parent's Wiki tab shows the pages of each version and edits them. Search is design. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
+Status: Paths (S1), the lifecycle (S2), roles and rules (S3), shared proposals (S4), release pins (R1), and setting up, reading (W1), editing (W2), and searching (W3) a wiki are implemented: a subproject path is valid everywhere, a subproject moves and goes with its parent, follows the parent's roles and merge rules, shows its proposals with the parent's, each release of the parent can pin a version of its wiki, and the parent's Wiki tab shows and searches the pages of each version and edits them. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
 
 ## Decisions
 
@@ -107,7 +107,7 @@ Subprojects use the parent's merge role, approval, signature, and conflict rules
 
 ## Wiki
 
-The code is `src/server/wiki.rs` (`$/wiki`), `src/server/wiki_edit.rs` (`$/wiki_edit`), `src/server/repo/pages.rs`, and `src/components/wiki/`.
+The code is `src/server/wiki.rs` (`$/wiki`), `src/server/wiki_edit.rs` (`$/wiki_edit`), `src/server/wiki_search.rs` (`$/wiki_search`), `src/server/repo/pages.rs`, `src/server/repo/page_text.rs`, and `src/components/wiki/`.
 
 ### Setting up
 
@@ -150,7 +150,27 @@ The page says so when its file has conflicts (with the conflict), isn't text, or
 
 An open page refreshes after a push to the wiki, a merge, a new release, and a change of a release's wiki version. REST has no pages of its own: read the files of `owner/name+wiki`.
 
-Search over the pages of a version is W3.
+### Search
+
+The sidebar of the wiki has a search field. Its results take the place of the page while there is text in the field, and clearing it returns to the page, at the same place. A result has the title, the heading that the match is under, the address, and a piece of the text, with the matches marked. It leads to that heading, in the same version. After opening a result, Enter in the field shows the results again.
+
+The search covers the version being read, at the commit that the version has when the reader types: titles, addresses, headings, and the text that the page shows. Markup, URLs, comments, and link definitions aren't searched.
+
+**Matching.** A page needs every word of the search.
+
+- A word matches the start of a word, so results come while it is typed. Letters after a `_`, `/` or `-` start a word too, and so do digits after letters: `page` finds `wiki_page`, and `0.4` finds `v0.4.2`. A word that starts with a symbol, such as `--draft`, matches as it is written. So does Chinese, Japanese, or Thai, anywhere in the text.
+- Upper and lower case, accents, and the different ways to write a character in Unicode don't matter: `resume` finds "Résumé".
+- A word in the title counts more than one in a heading or the address, and that more than one in the text. Then pages with the words in a row, as in the search, come first. Pages that match equally well are in the order of their files.
+
+**Pages found by name only.** A page that has a conflict, isn't text, or is over 1 MiB is found by its address and the title that comes from it. The results say how many there are.
+
+**Limits.** A search covers the 2,000 pages that the page tree lists, reads at most 16 MiB of them, starting near the root, and reads for at most 5 seconds. When a limit cut it short, the results say how many pages were searched. The pages beyond the size or the time are found by name. After the time ran out, "Search more pages" goes on from there. A search has at most 128 characters and shows the best 30 pages.
+
+**Kept texts.** There is no index. The first search at a commit reads its pages, and the server keeps their text in memory, for each project and commit, up to 128 MiB for all projects. Searches of one commit at the same time wait for one reading. At a new commit, only the files that changed are read. A wiki of 500 pages is fast enough this way: the first search reads it in well under a second.
+
+**Command palette.** The palette of a project lists up to five wiki pages below its other rows, with the version in the heading: the version being read in the wiki, and the latest one on other pages. They have a request of their own, so the other rows don't wait for them.
+
+Search has no REST or CLI command.
 
 ### Editing on the web
 

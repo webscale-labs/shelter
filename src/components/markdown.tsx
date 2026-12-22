@@ -211,20 +211,26 @@ function headingId(node: SyntaxNode, context: Context): string | undefined {
   return `${context.anchorPrefix}${used === 0 ? slug : `${slug}-${used}`}`;
 }
 
-/* The text of `node` as a reader sees it, without its markup and the URLs of its links. */
+/* The text of `node` as a reader sees it, without its markup and, for a link or an image, with its
+ * label only. */
 function plainText(node: SyntaxNode, source: string): string {
+  let { from: at, to } = node;
+  if (node.name === "Link" || node.name === "Image") {
+    const [open, close] = node.getChildren("LinkMark");
+    at = open?.to ?? at;
+    to = close?.from ?? to;
+  }
   let output = "";
-  let at = node.from;
   for (const child of children(node)) {
+    if (child.from < at || child.to > to) continue;
     output += source.slice(at, child.from);
     at = child.to;
-    if (MARKS.has(child.name) || child.name === "LinkTitle") continue;
-    if (child.name === "URL" && (node.name === "Link" || node.name === "Image")) continue;
+    if (MARKS.has(child.name)) continue;
     if (child.name === "Escape") output += source.slice(child.from + 1, child.to);
     else if (child.name === "Entity") output += decodeEntity(source.slice(child.from, child.to));
     else output += plainText(child, source);
   }
-  return output + source.slice(at, node.to);
+  return output + source.slice(at, to);
 }
 
 /* A list item's marker is left to the list; a tight item's paragraph renders inline. */

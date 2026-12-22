@@ -34,6 +34,7 @@ mod subprojects;
 mod visibility;
 mod wiki;
 mod wiki_edit;
+mod wiki_search;
 
 use std::collections::BTreeSet;
 use std::ops::Deref;

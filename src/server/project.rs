@@ -116,6 +116,13 @@ pub struct Limits {
     /// Lines of conflict regions that a conflict carries, and that all the conflicts of one
     /// diff carry together.
     pub max_conflict_lines: usize,
+    /// Bytes of Markdown files that a search reads of one version of a wiki. It reads files of at
+    /// most `max_file_text`, which is what a page shows.
+    pub wiki_search_bytes: u64,
+    /// How long a search reads the pages of a wiki before it answers with what it has.
+    pub wiki_search_time: std::time::Duration,
+    /// Memory of the texts of wikis that are kept for the next search, for all projects together.
+    pub wiki_text_cache_bytes: usize,
 }
 
 impl Default for Limits {
@@ -144,6 +151,9 @@ impl Default for Limits {
             max_patch_bytes: 512 << 10,
             max_diff_side_bytes: 8 << 20,
             max_conflict_lines: 20_000,
+            wiki_search_bytes: 16 << 20,
+            wiki_search_time: std::time::Duration::from_secs(5),
+            wiki_text_cache_bytes: 128 << 20,
         }
     }
 }
@@ -214,6 +224,8 @@ pub struct Caches {
     pub(crate) scratch: Arc<ScratchBudget>,
     /// Permits of the jj jobs of the process.
     pub(crate) jj_jobs: Arc<tokio::sync::Semaphore>,
+    /// The texts of wikis, for their search.
+    pub(crate) wiki_texts: crate::server::wiki_search::WikiTexts,
 }
 
 impl Caches {
@@ -232,6 +244,7 @@ impl Caches {
             reads: crate::server::cache::ReadCache::new(read_entries),
             scratch: Arc::new(ScratchBudget::new(limits.jj_scratch_bytes)),
             jj_jobs: Arc::new(tokio::sync::Semaphore::new(limits.jj_jobs.max(1))),
+            wiki_texts: crate::server::wiki_search::WikiTexts::new(limits.wiki_text_cache_bytes),
         }
     }
 }

@@ -59,7 +59,7 @@ impl Deref for Fixture {
 }
 
 impl Fixture {
-    pub(super) async fn with_limits(limits: Limits) -> Self {
+    pub async fn with_limits(limits: Limits) -> Self {
         let f = ProjectFixture::with_limits(PARENT, limits).await;
         let maintainer = user_with_token(&f.state, "maintainer", false).await;
         let contributor = user_with_token(&f.state, "contributor", false).await;
@@ -88,7 +88,7 @@ impl Fixture {
     }
 
     /// The project with a wiki whose trunk has `files`; gives the commit.
-    pub(super) async fn with_files(files: &[(&str, &str)]) -> (Self, Bytes) {
+    pub async fn with_files(files: &[(&str, &str)]) -> (Self, Bytes) {
         let mut objects = Objects::new();
         let commit = commit_nested(&mut objects, 1, &[], files);
         let f = Self::with_wiki(objects, vec![update("main", None, Some(&commit))]).await;
@@ -140,7 +140,7 @@ impl Fixture {
         Some((project.current_op().seq, trunk))
     }
 
-    pub(super) async fn publish(&self, tag: &str, wiki: Value) {
+    pub async fn publish(&self, tag: &str, wiki: Value) {
         let body = json!({ "tag": tag, "title": tag, "wiki": wiki, "publish": true });
         let (status, release) =
             self.rest(&self.alice, "POST", "releases", &[], Some(body)).await;
@@ -153,7 +153,7 @@ impl Fixture {
 }
 
 /// A tree of files by their paths, with directories. A content `-> target` is a symlink.
-fn nested(objects: &mut Objects, files: &[(&str, &str)]) -> Bytes {
+pub(super) fn nested(objects: &mut Objects, files: &[(&str, &str)]) -> Bytes {
     let mut folders: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
     let mut entries: Vec<(&str, &str, Bytes)> = Vec::new();
     for &(path, content) in files {
@@ -950,6 +950,8 @@ fn the_links_of_the_web_client_keep_version_and_page() {
           route.wikiHref(path, route.releaseWikiVersion("latest")),
           route.wikiHref(path, route.releaseWikiVersion("trunk"), "x"),
           route.wikiHref(path, route.releaseWikiVersion("v1")),
+          route.wikiHref(path, "trunk", "x", "größe-1"),
+          route.wikiHref(path, "latest", "", "top"),
           route.wikiEditHref(path),
           route.wikiEditHref(path, "docs/v1", "a/b"),
         ]);
@@ -965,6 +967,8 @@ fn the_links_of_the_web_client_keep_version_and_page() {
             "/nea/shelter/wiki/tag%3Alatest",
             "/nea/shelter/wiki/tag%3Atrunk/x",
             "/nea/shelter/wiki/v1",
+            "/nea/shelter/wiki/trunk/x#doc-gr%C3%B6%C3%9Fe-1",
+            "/nea/shelter/wiki#doc-top",
             "/nea/shelter/wiki?edit",
             "/nea/shelter/wiki/docs%2Fv1/a/b?edit",
         ])

@@ -76,11 +76,16 @@ export function proposalHref(path: string, number: number, tab?: "files" | "chan
 /** The version of a wiki that `/wiki` opens: what the newest release shows, or trunk. */
 export const LATEST_WIKI = "latest";
 
+/** Before the ID of each heading of a wiki page, so that a page can't take an ID of the site. */
+export const WIKI_ANCHOR_PREFIX = "doc-";
+
 /**
  * The URL of the page `page` (its address, `""` for the home page) of the wiki of the project at
- * `path`, in `version`: `latest`, `trunk`, a release (`releaseWikiVersion`), or a change ID.
+ * `path`, in `version`: `latest`, `trunk`, a release (`releaseWikiVersion`), or a change ID. With
+ * `anchor`, the ID of a heading without `WIKI_ANCHOR_PREFIX`, it leads to that heading.
  */
-export function wikiHref(path: string, version: string = LATEST_WIKI, page = ""): string {
+export function wikiHref(path: string, version: string = LATEST_WIKI, page = "", anchor = ""): string {
+  if (anchor !== "") return `${wikiHref(path, version, page)}#${WIKI_ANCHOR_PREFIX}${encodeURIComponent(anchor)}`;
   const root = rootPath(path);
   const parts = page.split("/").filter(Boolean);
   if (parts.length > 0) return projectHref(root, "/wiki/[version]/[...page]", { version, page: parts });

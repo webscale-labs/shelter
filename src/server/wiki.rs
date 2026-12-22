@@ -342,7 +342,7 @@ impl Wiki {
     }
 
     /// The pages of `commit`.
-    async fn pages(&self, state: &AppState, commit: &CommitId) -> ApiResult<Pages> {
+    pub(crate) async fn pages(&self, state: &AppState, commit: &CommitId) -> ApiResult<Pages> {
         let path = projects::storage_path(&self.row).map_err(ApiError::internal)?;
         let memoized = Memoized::of(state, &path).await?;
         let key = commit.hex();

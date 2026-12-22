@@ -156,6 +156,25 @@ curl -H "Authorization: Bearer $SHELTER_TOKEN" \
 git -c gpg.ssh.allowedSignersFile=shelter-signers verify-commit <commit>
 ```
 
+## Wiki search
+
+The server has no search index for wikis. The first search in a version of a
+wiki reads its pages, and the server keeps their text in memory for the next
+searches. These limits are fixed:
+
+| Limit | Value | Beyond it |
+| --- | --- | --- |
+| Pages of a version | 2,000 | Not searched |
+| Size of a page | 1 MiB | Found by name only |
+| Size of all pages of a version | 16 MiB | The rest is found by name only |
+| Time to read them | 5 seconds | The rest is found by name only until the next search, which reads on |
+| Kept text, for all projects | 128 MiB | The texts that were not searched for the longest time go |
+
+The results tell readers when one of the first four cut a search short. The kept
+text comes on top of `--cache-mib`. Text takes a little more than twice the size
+of its files there. The server reads at most four wikis at once, and the text of
+each can take up to 64 MiB more until it is read. A restart drops all of it.
+
 ## Crawlers, CI and heavy read traffic
 
 Read requests never make the server compress anything, so their cost is

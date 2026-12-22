@@ -144,7 +144,7 @@ export function ProjectShell({
 
   return (
     <AccountProvider>
-      <CommandPaletteProvider groups={paletteGroups} projectPath={path} placeholder="Find an issue, proposal, or command…">
+      <CommandPaletteProvider groups={paletteGroups} projectPath={path} hasWiki={project.hasWiki} placeholder={project.hasWiki ? "Find an issue, proposal, wiki page, or command…" : "Find an issue, proposal, or command…"}>
         <ShellFrame
           header={
             <ShellHeader

@@ -69,7 +69,7 @@ export function WikiFrame({ children }: { children: React.ReactNode }) {
  * to the heading that the URL names. So the next tab key and a screen reader start at the text
  * instead of the project's header.
  */
-function focusPage() {
+export function focusPage() {
   // The runtime moves the focus right after this commit.
   setTimeout(() => {
     if (document.activeElement !== null && document.activeElement !== document.body) return;

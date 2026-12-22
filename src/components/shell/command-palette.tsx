@@ -8,6 +8,7 @@ import Search01Icon from "@hugeicons/core-free-icons/Search01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { navigate } from "@treatjs/client";
 import { Command as CommandPrimitive, defaultFilter } from "cmdk";
+import { useRequest } from "$routes";
 import { projectPaletteMatches, type PaletteMatch } from "$/work_item_search";
 
 import { Button } from "@/components/ui/button";
@@ -22,8 +23,10 @@ import {
 } from "@/components/ui/command";
 import { DialogClose } from "@/components/ui/dialog";
 import { Kbd } from "@/components/ui/kbd";
+import { useWikiSearch } from "@/components/wiki/use-wiki-search";
+import { versionLabel } from "@/components/wiki/version-label";
 import { leavePage } from "@/lib/leave-guard";
-import { projectHref, proposalHref } from "@/lib/project-route";
+import { LATEST_WIKI, projectHref, proposalHref, wikiHref } from "@/lib/project-route";
 import { cn, isEditableTarget } from "@/lib/utils";
 
 import { PaletteContext } from "./palette-context";
@@ -56,11 +59,14 @@ export type ListSearch = {
 };
 
 const MATCH_PREFIX = "project-result:";
+const WIKI_PREFIX = "wiki-result:";
 
 // Indexed hits may match a description, not their visible title. Keep them in server
-// relevance order, below local commands, without applying cmdk's fuzzy filter a second time.
+// relevance order, below local commands, without applying cmdk's fuzzy filter a second time. The
+// pages of the wiki, which can arrive later, stay below the rest.
 function projectFilter(value: string, input: string, keywords?: string[]) {
   if (value.startsWith(MATCH_PREFIX)) return 0.25;
+  if (value.startsWith(WIKI_PREFIX)) return 0.2;
   const score = defaultFilter(value, input, keywords);
   return score > 0 ? 0.5 + score / 2 : 0;
 }
@@ -110,20 +116,45 @@ function useProjectMatches(projectPath: string | undefined, input: string, activ
     : { searching: enabled, matches: [] };
 }
 
-/** The rows of the palette for `input`: the shell's groups, then the project's matching issues and proposals. `onRun` runs before a row. */
+/** Most wiki pages that the palette lists. */
+const WIKI_ROWS = 5;
+
+/**
+ * The matching pages of the project's wiki: of the version being read, or of the latest one outside
+ * of the wiki. They have a request of their own, so the other rows never wait for them.
+ */
+function useWikiMatches(projectPath: string | undefined, hasWiki: boolean, input: string, active: boolean) {
+  const request = useRequest();
+  const reading = "version" in request.params && request.routeId?.startsWith("/[owner]/[project]/wiki/");
+  const version = reading && typeof request.params.version === "string" ? request.params.version : LATEST_WIKI;
+  const trimmed = input.trim();
+  const text = active && hasWiki && projectPath !== undefined && trimmed.length >= 2 ? trimmed : "";
+  const { last, searching } = useWikiSearch({ path: projectPath ?? "", version, text, limit: WIKI_ROWS, delay: 160 });
+  const failed = !searching && last !== null && "failed" in last;
+  return { version, searching, failed, answer: !searching && last !== null && "answer" in last ? last.answer : null };
+}
+
+/** The rows of the palette for `input`: the shell's groups, the project's matching issues and proposals, and its wiki pages. `onRun` runs before a row. */
 function PaletteResults({ input, active, onRun }: { input: string; active: boolean; onRun?: () => void }) {
   const palette = usePalette();
-  const { groups, projectPath } = palette;
+  const { groups, projectPath, hasWiki } = palette;
   const run = (item: PaletteItem) => {
     onRun?.();
     palette.run(item);
   };
   const { searching, matches } = useProjectMatches(projectPath, input, active);
+  const wiki = useWikiMatches(projectPath, hasWiki, input, active);
 
   return (
     <>
       <CommandEmpty role="status">
-        {searching ? "Searching issues and proposals…" : matches === null ? "Project search unavailable." : "Nothing matches."}
+        {searching
+          ? "Searching issues and proposals…"
+          : wiki.searching
+            ? "Searching the wiki…"
+            : matches === null || wiki.failed
+              ? "Project search unavailable."
+              : "Nothing matches."}
       </CommandEmpty>
       {groups.map((group) => (
         <CommandGroup key={group.heading} heading={group.heading}>
@@ -140,6 +171,22 @@ function PaletteResults({ input, active, onRun }: { input: string; active: boole
               <CommandItem key={id} value={id} onSelect={() => run({ id, label: title, href })}>
                 <span className="truncate">{title}</span>
                 <span className="ms-auto shrink-0 ps-4 text-caption text-muted-foreground">{hint}</span>
+              </CommandItem>
+            );
+          })}
+        </CommandGroup>
+      )}
+      {projectPath !== undefined && wiki.answer !== null && wiki.answer.matches.length > 0 && (
+        <CommandGroup heading={<>Wiki pages · <span className="normal-case">{versionLabel(wiki.answer.version)}</span></>}>
+          {wiki.answer.matches.map(({ path, title, heading }) => {
+            const id = `${WIKI_PREFIX}${path}`;
+            const label = title.map((part) => part.text).join("");
+            const below = heading?.text.map((part) => part.text).join("");
+            const href = wikiHref(projectPath, wiki.version, path, heading?.anchor);
+            return (
+              <CommandItem key={id} value={id} onSelect={() => run({ id, label, href })}>
+                <span className="truncate">{label}{below && <span className="text-muted-foreground"> › {below}</span>}</span>
+                <span className="ms-auto max-w-2/5 shrink-0 truncate ps-4 text-caption text-muted-foreground">{path}</span>
               </CommandItem>
             );
           })}
@@ -167,11 +214,13 @@ export function CommandPaletteProvider({
   groups,
   placeholder,
   projectPath,
+  hasWiki = false,
   children,
 }: {
   groups: readonly PaletteGroup[];
   placeholder: string;
   projectPath?: string;
+  hasWiki?: boolean;
   children: React.ReactNode;
 }) {
   const [open, setOpen] = React.useState(false);
@@ -210,9 +259,10 @@ export function CommandPaletteProvider({
     placeholder,
     groups,
     projectPath,
+    hasWiki,
     filter: projectPath === undefined ? undefined : projectFilter,
     maxLength: projectPath === undefined ? undefined : 128,
-  }), [placeholder, groups, projectPath]);
+  }), [placeholder, groups, projectPath, hasWiki]);
 
   return (
     <PaletteContext value={context}>

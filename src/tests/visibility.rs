@@ -53,7 +53,9 @@ use crate::server::typeid::{IssueId, ProjectCollaboratorId, ProjectId, UserId, W
 use crate::server::viewer::shell_viewer;
 use crate::server::wiki::{self, SetUpWikiForm};
 use crate::server::wiki_edit::{self, PageEdit, SaveTo};
-use crate::server::{ci, ci_automation, compare, live, reads, releases, work_item_search};
+use crate::server::{
+    ci, ci_automation, compare, live, reads, releases, wiki_search, work_item_search,
+};
 
 const SECRET: &str = "alice/secret";
 const MISSING: &str = "alice/absent";
@@ -293,10 +295,13 @@ async fn rpcs_hide_a_private_project() {
             ProjectVisibility::Members
         };
         set_visibility(&state, SECRET, visibility).await;
-        // Each fails with `project_not_found` exactly when the project is private.
+        // Each fails with `project_not_found` exactly when the project is private. The closure
+        // keeps the future of each call out of the stack frame of this test, which holds only so
+        // many of them.
         macro_rules! check {
             ($($module:ident::$rpc:ident($($arg:expr),*);)*) => {$(
-                let result = $module::$rpc(&state, viewer().await, $($arg),*).await;
+                let call = |viewer| Box::pin($module::$rpc(&state, viewer, $($arg),*));
+                let result = call(viewer().await).await;
                 let code = result.err().map(|err| err.code);
                 assert_eq!(code == Some("project_not_found"), private, "{}: {code:?}", stringify!($rpc));
             )*};
@@ -332,6 +337,7 @@ async fn rpcs_hide_a_private_project() {
             wiki::wiki_links(path(), ID.into(), "README.md".into(), Vec::new());
             wiki_edit::wiki_editor(path(), None, String::new());
             wiki_edit::wiki_source(path(), "main".into(), None, "README.md".into());
+            wiki_search::search_wiki(path(), "latest".into(), "plan".into(), 5);
             settings_wiki::wiki_settings(path());
             releases::delete_release_draft(path(), "v1".into());
             rpc::project_proposals(path(), None, None, None, None, None, None, false, None, None);
@@ -417,7 +423,8 @@ async fn rpcs_hide_a_private_project() {
         macro_rules! check_forms {
             ($($module:ident::$rpc:ident($form:expr);)*) => {$(
                 let form = ValidatedForm::validate($form, &state, &context).await.unwrap();
-                let result = $module::$rpc(&state, viewer().await, form).await;
+                let call = |viewer| Box::pin($module::$rpc(&state, viewer, form));
+                let result = call(viewer().await).await;
                 let refused = format!("{result:?}").contains(&hidden);
                 assert_eq!(refused, private, "{}: {result:?}", stringify!($rpc));
             )*};

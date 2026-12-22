@@ -49,9 +49,11 @@ import {
 import { AddPage } from "./add-page";
 import { PageTree, type TreeNode } from "./page-tree";
 import { FirstPageCommands, SetUpWiki } from "./set-up-wiki";
+import { versionLabel } from "./version-label";
 import { VersionSelector } from "./version-selector";
 import { WikiDocument, labelOf, linkTargets, pageTitle } from "./wiki-document";
 import { WIKI_PAGE_ID, WikiArrival } from "./wiki-frame";
+import { WikiSearchField, WikiSearchPane } from "./wiki-search";
 
 /**
  * The Wiki section: the page `page` (its address, `""` for the home page) of the wiki of the
@@ -128,6 +130,7 @@ function Wiki({ path, view, wiki, asked }: { path: string; view: WikiView; wiki:
           moreReleases={wiki.moreReleases}
         />
         <VersionNote path={path} wiki={wiki} canMaintain={view.canMaintain} />
+        {version.commit !== null && <WikiSearchField page={current} />}
         {wiki.pages.length > 0 && (
           <PageTree
             path={path}
@@ -138,28 +141,24 @@ function Wiki({ path, view, wiki, asked }: { path: string; view: WikiView; wiki:
           />
         )}
       </div>
-      <article id={WIKI_PAGE_ID} aria-label={pageTitle(current)} className="flex min-w-0 max-w-4xl flex-1 flex-col gap-4 outline-none">
-        {version.commit === null || page === null ? (
-          <VersionProblem path={path} view={view} wiki={wiki} page={asked} />
-        ) : (
-          <>
-            {version.outsideTrunk && <Unreviewed wiki={wiki} commit={version.commit} />}
-            <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
-              <PageBreadcrumb path={path} version={version.requested} page={current} file={page.state === "file"} />
-              <PageActions path={path} version={version} page={page} />
-            </div>
-            <Page path={path} wiki={wiki} page={page} commit={version.commit} />
-          </>
-        )}
-      </article>
+      <WikiSearchPane path={path} version={version.requested} commit={version.commit?.commitId ?? ""} page={current}>
+        <article id={WIKI_PAGE_ID} aria-label={pageTitle(current)} className="flex min-w-0 max-w-4xl flex-1 flex-col gap-4 outline-none">
+          {version.commit === null || page === null ? (
+            <VersionProblem path={path} view={view} wiki={wiki} page={asked} />
+          ) : (
+            <>
+              {version.outsideTrunk && <Unreviewed wiki={wiki} commit={version.commit} />}
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                <PageBreadcrumb path={path} version={version.requested} page={current} file={page.state === "file"} />
+                <PageActions path={path} version={version} page={page} />
+              </div>
+              <Page path={path} wiki={wiki} page={page} commit={version.commit} />
+            </>
+          )}
+        </article>
+      </WikiSearchPane>
     </div>
   );
-}
-
-function versionLabel(version: ShownVersion): string {
-  if (version.kind === "trunk") return "trunk";
-  if (version.kind === "release") return version.requested === LATEST_WIKI ? `Latest · ${version.name}` : version.name;
-  return version.commit === null ? version.requested : `Change ${shortId(version.name)}`;
 }
 
 /** What the shown version is, and why, if it isn't the one that `latest` promises. */
