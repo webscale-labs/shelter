@@ -24,9 +24,11 @@ import { cn } from "@/lib/utils";
 
 import { CiRunControls } from "./ci-run-controls";
 import { CutPoint, GroupReadiness, MergeProposalControls, ProposalCheckout, ProposalComposer, ProposalMenu } from "./conversation-controls";
+import { Gate } from "./gate";
 import { LinkedProposals } from "./linked-proposals";
+import { MergeSetControls } from "./merge-set";
 import { PersonAvatar } from "./person-avatar";
-import { groupNumber, isActiveState, pendingCommentCount, proposalRef, unmergedGroups } from "./review-data";
+import { CHECKS, conflictsLabel, groupNumber, isActiveState, pendingCommentCount, proposalRef, signaturesLabel, unmergedGroups } from "./review-data";
 import { ProposalChanges, ProposalEvolution, ProposalFiles } from "./review-tabs";
 import { CommitSignature } from "./signature";
 
@@ -302,42 +304,39 @@ function MergeStatus({ detail, path, next, links }: { detail: ProposalDetail; pa
   const gates = next?.gates;
   const grouped = detail.groups.length > 1;
   const nextNumber = next ? groupNumber(detail, next) : null;
+  // Merging the set refreshes this card while its dialog is open, so the key keeps the dialog
+  // mounted whatever else the card shows by then.
+  const mergeSet = <MergeSetControls key="merge-set" path={path} number={item.number} title={item.title}
+    offered={item.state === "open" && links.outgoing.some((link) => link.kind === "depends_on" && link.state !== "merged")} />;
   if (item.state === "merged") return (
     <Card className={sidebar}>
       <h2 className="font-semibold text-success">✓ Merged into {item.to_bookmark}</h2>
       <p className={caption}>{item.change_count ?? 0} {plural(item.change_count ?? 0, "change")} landed{item.merged_at && <> · <Time value={item.merged_at} /></>}.</p>
       {item.head_commit_id && <a className="font-mono text-caption hover:underline" href={changeHref(path, item.head_commit_id)}>{shortId(item.head_commit_id)} ↗</a>}
+      {mergeSet}
     </Card>
   );
   return (
     <Card className={sidebar}>
       <h2 className="font-semibold">{item.state === "closed" ? "Proposal closed" : item.state === "draft" ? "Draft proposal" : gates?.mergeable ? "Ready to merge" : "Merge status"}{grouped && nextNumber && <LiningFigures>{` · Group ${nextNumber}`}</LiningFigures>}</h2>
-      {gates ? <>
+      {gates ? (
         <ul className="grid gap-1.5 text-caption">
           <Gate pass={gates.checks.satisfied}>{CHECKS[gates.checks.status].label}</Gate>
           <Gate pass={gates.approvals.satisfied}>{gates.approvals.count}/{gates.approvals.required} required approvals{next.approved_by.length > 0 && ` · ${next.approved_by.join(", ")}`}</Gate>
-          <Gate pass={gates.conflicts.conflicted_change_ids.length === 0}>{gates.conflicts.conflicted_change_ids.length ? `${gates.conflicts.conflicted_change_ids.length} conflicted ${plural(gates.conflicts.conflicted_change_ids.length, "change")}${gates.conflicts.enforced ? " (merge blocked)" : " (allowed by policy)"}` : "No conflicts in the stack"}</Gate>
-          <Gate pass={gates.signatures.unverified_change_ids.length === 0}>{gates.signatures.unverified_change_ids.length ? `${gates.signatures.unverified_change_ids.length} ${plural(gates.signatures.unverified_change_ids.length, "change")} without an accepted signature${gates.signatures.required ? " (signatures required)" : " (signatures optional)"}` : "All changes have accepted signatures"}</Gate>
+          <Gate pass={gates.conflicts.conflicted_change_ids.length === 0}>{conflictsLabel(gates)}</Gate>
+          <Gate pass={gates.signatures.unverified_change_ids.length === 0}>{signaturesLabel(gates)}</Gate>
           {!gates.dependencies.satisfied
             ? <Gate pass={false}><Blocking path={path} dependencies={gates.dependencies.unmerged} canEdit={detail.can_edit} /></Gate>
             : links.outgoing.some((link) => link.kind === "depends_on") && <Gate pass>All dependencies merged</Gate>}
         </ul>
-        {item.state === "open" && <MergeProposalControls path={path} detail={detail} />}
-        {!gates.role.satisfied && <p className={caption}>Only {gates.role.required}s or users with a higher project role can merge.</p>}
-        {grouped && detail.groups.some((group) => group.state !== "merged" && group.id !== next.id) && <p className={caption}>Remaining groups rebase onto {item.to_bookmark}. The proposal stays open until all groups land.</p>}
-      </> : <p className={caption}>{item.state === "closed" ? "Reopen it to resume review and merging." : "Merge gates are unavailable for this stack."}</p>}
+      ) : <p className={caption}>{item.state === "closed" ? "Reopen it to resume review and merging." : "Merge gates are unavailable for this stack."}</p>}
+      {gates && item.state === "open" && <MergeProposalControls path={path} detail={detail} />}
+      {mergeSet}
+      {gates && !gates.role.satisfied && <p className={caption}>Only {gates.role.required}s or users with a higher project role can merge.</p>}
+      {gates && grouped && detail.groups.some((group) => group.state !== "merged" && group.id !== next.id) && <p className={caption}>Remaining groups rebase onto {item.to_bookmark}. The proposal stays open until all groups land.</p>}
     </Card>
   );
 }
-
-const CHECKS: Record<NonNullable<ProposalGroup["gates"]>["checks"]["status"], { label: string; caption: string }> = {
-  not_required: { label: "Checks not required", caption: "This project does not require checks to merge." },
-  not_configured: { label: "Checks required · no CI on this server", caption: "Checks are required, but this server runs no sandbox CI." },
-  passed: { label: "Checks passed for this candidate", caption: "The current candidate has a passing check." },
-  pending: { label: "Checks running", caption: "A check of this candidate is running." },
-  missing: { label: "Checks needed for this candidate", caption: "A passing check of this exact base and tip is needed before merging." },
-  failed: { label: "Checks failed", caption: "The check of this candidate failed; rerun it after a fix." },
-};
 
 /** The unmerged dependencies that block a merge, each with the reason. */
 function Blocking({ path, dependencies, canEdit }: { path: string; dependencies: UnmergedDependency[]; canEdit: boolean }) {
@@ -364,10 +363,6 @@ function blockingReason({ state, merged_groups: merged }: UnmergedDependency, ca
   }
   const waiting = state === "draft" ? "still a draft" : "still open";
   return landed ? `is partly merged: ${landed}, the rest is ${waiting}.` : `is ${waiting}.`;
-}
-
-function Gate({ pass, children }: { pass: boolean; children: React.ReactNode }) {
-  return <li className="flex items-baseline gap-1.5"><span aria-hidden className={pass ? "text-success" : "text-warning"}>{pass ? "✓" : "–"}</span>{children}</li>;
 }
 
 async function Checks({ path, number, detail, hrefs, groupId }: {

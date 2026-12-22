@@ -6,8 +6,10 @@ import type {
   OutdatedReason,
 } from "$/proposals/threads";
 import type { InterdiffStatus, ProposalInterdiff } from "$/proposals/evolution";
-import type { ProposalLink, ProposalLinks } from "$/proposals/links";
+import type { PlannedMerge, ProposalLink, ProposalLinks } from "$/proposals/links";
 import type { ProposalReviewProgress } from "$/proposals/reviews";
+import type { ChecksStatus, MergeGates } from "$/proposals/stack";
+import { plural } from "@/lib/format";
 
 /* The revision coordinates of a diff whose lines may carry threads. */
 type DiffAnchor = {
@@ -90,6 +92,63 @@ export function linkGroups(links: ProposalLinks): { label: string; items: Groupe
       ],
     },
   ].filter((group) => group.items.length > 0);
+}
+
+/** How each state of the checks gate reads, in a list of gates and on the Checks tab. */
+export const CHECKS: Record<ChecksStatus, { label: string; caption: string }> = {
+  not_required: { label: "Checks not required", caption: "This project does not require checks to merge." },
+  not_configured: { label: "Checks required · no CI on this server", caption: "Checks are required, but this server runs no sandbox CI." },
+  passed: { label: "Checks passed for this candidate", caption: "The current candidate has a passing check." },
+  pending: { label: "Checks running", caption: "A check of this candidate is running." },
+  missing: { label: "Checks needed for this candidate", caption: "A passing check of this exact base and tip is needed before merging." },
+  failed: { label: "Checks failed", caption: "The check of this candidate failed; rerun it after a fix." },
+};
+
+export function conflictsLabel({ conflicts }: MergeGates): string {
+  const count = conflicts.conflicted_change_ids.length;
+  if (count === 0) return "No conflicts in the stack";
+  return `${count} conflicted ${plural(count, "change")}${conflicts.enforced ? " (merge blocked)" : " (allowed by policy)"}`;
+}
+
+export function signaturesLabel({ signatures }: MergeGates): string {
+  const count = signatures.unverified_change_ids.length;
+  if (count === 0) return "All changes have accepted signatures";
+  return `${count} ${plural(count, "change")} without an accepted signature${signatures.required ? " (signatures required)" : " (signatures optional)"}`;
+}
+
+/** What a merge group lacks by itself; what an earlier group lacks is left to that group. */
+function missingGates(path: string, gates: MergeGates): string[] {
+  const missing = gates.dependencies.unmerged.map((dependency) => dependency.state === "closed"
+    ? `Depends on ${proposalRef(path, dependency)}, which was closed without merging. Remove or replace the link.`
+    : `Waiting for ${proposalRef(path, dependency)} to merge`);
+  if (!gates.role.satisfied) missing.push(`You need the ${gates.role.required} role in its project`);
+  if (!gates.checks.satisfied) missing.push(CHECKS[gates.checks.status].label);
+  if (!gates.approvals.satisfied) missing.push(`${gates.approvals.count}/${gates.approvals.required} required approvals`);
+  if (!gates.conflicts.satisfied) missing.push(conflictsLabel(gates));
+  if (!gates.signatures.satisfied) missing.push(signaturesLabel(gates));
+  if (gates.draft) missing.push("Still a draft");
+  return missing;
+}
+
+/**
+ * What a planned merge of a set lacks, on a page of the project at `path`; empty when it is ready.
+ * A reason that holds for only some of the proposal's groups names them.
+ */
+export function missingToMerge(path: string, planned: PlannedMerge): string[] {
+  if (!planned.error) return [];
+  if (planned.state === "closed") return ["Closed without merging"];
+  const groups = new Map<string, number[]>();
+  planned.gates.forEach((gates, index) => {
+    for (const reason of missingGates(path, gates)) {
+      groups.set(reason, [...(groups.get(reason) ?? []), planned.merged_groups + index + 1]);
+    }
+  });
+  if (groups.size === 0) {
+    const { message } = planned.error;
+    return [message.charAt(0).toUpperCase() + message.slice(1)];
+  }
+  return [...groups].map(([reason, numbers]) => numbers.length === planned.gates.length
+    ? reason : `${plural(numbers.length, "Group")} ${numbers.join(", ")}: ${reason}`);
 }
 
 /**

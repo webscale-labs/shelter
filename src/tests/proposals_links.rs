@@ -22,17 +22,17 @@ use crate::server::proposals::service::{self, ProposalFilter, ProposalSort};
 use crate::server::query::statement;
 use crate::server::storage::ProjectPath;
 
-const WEB: &str = "alice/web";
-const API: &str = "bob/api";
+pub(super) const WEB: &str = "alice/web";
+pub(super) const API: &str = "bob/api";
 /// The bookmarks of [`Fixture::open`], one per proposal.
 const BOOKMARKS: u8 = 6;
 
 /// Two projects on one server that merge without approvals: `web` of alice and `api` of bob.
 /// Each has the bookmarks `p1`, `p2`, …, with one change each, and `stack` with the changes 21
 /// and 22, on `main`.
-struct Fixture {
+pub(super) struct Fixture {
     web: ProjectFixture,
-    api: &'static str,
+    pub(super) api: &'static str,
 }
 
 impl Deref for Fixture {
@@ -44,7 +44,7 @@ impl Deref for Fixture {
 }
 
 impl Fixture {
-    async fn new(web: &'static str, api: &'static str) -> Self {
+    pub(super) async fn new(web: &'static str, api: &'static str) -> Self {
         let web = ProjectFixture::new(web).await;
         super::create_project(&web.app, api).await;
         super::set_owner(&web.state, api, &web.bob).await;
@@ -79,7 +79,7 @@ impl Fixture {
         Self { web, api }
     }
 
-    async fn at(
+    pub(super) async fn at(
         &self,
         path: &str,
         caller: &TestUser,
@@ -92,7 +92,7 @@ impl Fixture {
     }
 
     /// Opens the proposal `#n` of the project at `path` from its bookmark `pN`, by `author`.
-    async fn open(&self, path: &str, author: &TestUser, n: u8) {
+    pub(super) async fn open(&self, path: &str, author: &TestUser, n: u8) {
         let body = json!({ "title": format!("P{n} of {path}"), "source": { "bookmark": format!("p{n}") } });
         let (status, detail) = self.at(path, author, "POST", "proposals", Some(body)).await;
         assert_eq!(status, StatusCode::CREATED, "{detail}");
@@ -101,7 +101,7 @@ impl Fixture {
 
     /// Opens a proposal of `stack` in the project at `path` by `author`, with a merge group for
     /// each of its two changes.
-    async fn open_stack(&self, path: &str, author: &TestUser) {
+    pub(super) async fn open_stack(&self, path: &str, author: &TestUser) {
         let body = json!({
             "title": format!("Stack of {path}"),
             "source": { "bookmark": "stack" },
@@ -127,14 +127,14 @@ impl Fixture {
     }
 
     /// Like [`Self::link`] as dave (a server admin); the link must be accepted.
-    async fn linked(&self, path: &str, number: u8, to: &str, kind: &str) {
+    pub(super) async fn linked(&self, path: &str, number: u8, to: &str, kind: &str) {
         let (status, body) = self.link(path, &self.dave, number, to, kind).await;
         assert_eq!(status, StatusCode::CREATED, "{path}#{number} -> {to}: {body}");
     }
 
     /// Removes the link from proposal `#number` of the project at `path` to `to`
     /// (`owner/name/N`) as `caller`.
-    async fn unlink(
+    pub(super) async fn unlink(
         &self,
         path: &str,
         caller: &TestUser,
@@ -154,7 +154,7 @@ impl Fixture {
     }
 
     /// Moves proposal `#number` to `state` as dave.
-    async fn set_state(&self, path: &str, number: u8, state: &str) {
+    pub(super) async fn set_state(&self, path: &str, number: u8, state: &str) {
         let resource = format!("proposals/{number}");
         let body = json!({ "state": state });
         let (status, detail) = self
@@ -164,7 +164,7 @@ impl Fixture {
         assert_eq!(detail["proposal"]["state"], state);
     }
 
-    async fn detail(&self, path: &str, number: u8) -> Value {
+    pub(super) async fn detail(&self, path: &str, number: u8) -> Value {
         let resource = format!("proposals/{number}");
         let (status, detail) = self.at(path, &self.dave, "GET", &resource, None).await;
         assert_eq!(status, StatusCode::OK, "{detail}");
@@ -202,7 +202,7 @@ impl Fixture {
     }
 
     /// Merges the next group of proposal `#number`, which must work.
-    async fn merged(&self, path: &str, number: u8) {
+    pub(super) async fn merged(&self, path: &str, number: u8) {
         let (status, body) = self.merge(path, number).await;
         assert_eq!(status, StatusCode::OK, "{path}#{number}: {body}");
     }
@@ -272,7 +272,7 @@ fn names(links: &Value) -> Vec<String> {
 
 /// Asserts that a request failed with `status` and `code`.
 #[track_caller]
-fn assert_refused((status, body): (StatusCode, Value), expected: StatusCode, expected_code: &str) {
+pub(super) fn assert_refused((status, body): (StatusCode, Value), expected: StatusCode, expected_code: &str) {
     assert_eq!((status, code(&body)), (expected, expected_code), "{body}");
 }
 

@@ -12,7 +12,10 @@ use crate::server::enums::{
 use crate::server::proposals::dto::{
     GateError, ProposalCommit, ProposalDetail, ProposalGroup, ProposalPage, ProposalSummary,
 };
-use crate::server::proposals::links::{self, ProposalLink, ProposalLinks};
+use crate::server::proposals::links::{
+    self, FailedMerge, MergeFailure, MergeSetPlan, MergeSetResult, PlannedMerge, ProposalLink,
+    ProposalLinks, SetProposal,
+};
 use crate::server::proposals::service::{self, ProposalSource};
 
 /// `value` as JSON read back as `T`.
@@ -152,6 +155,56 @@ fn responses_read_as_the_client_types() {
     assert_eq!(&*links.incoming[0].path, "nea/web");
     assert_eq!(links.incoming[0].checks, Some(rest::CheckStatus::TimedOut));
     assert_eq!(links.incoming[0].kind, rest::ProposalLinkKind::Related);
+
+    let failure = || MergeFailure {
+        code: "merge_conflict".into(),
+        message: "landing proposal #41 conflicts in a.txt".into(),
+    };
+    let planned = |number, error| PlannedMerge {
+        path: "nea/api".into(),
+        number,
+        title: "Planned".into(),
+        state: ProposalState::Open,
+        to_bookmark: "main".into(),
+        head_commit_id: Some("ab".repeat(20)),
+        merged_groups: 0,
+        gates: vec![],
+        error,
+    };
+    let plan: rest::MergeSetPlan = reread(&MergeSetPlan {
+        proposals: vec![planned(41, Some(failure())), planned(42, None)],
+        ready: false,
+    });
+    assert!(!plan.ready);
+    let [blocked, ready] = plan.proposals.as_slice() else {
+        panic!("{plan:?}");
+    };
+    assert_eq!((&*blocked.path, blocked.number, &*blocked.title), ("nea/api", 41, "Planned"));
+    assert_eq!((blocked.state, &*blocked.to_bookmark), (rest::ProposalState::Open, "main"));
+    assert_eq!(blocked.head_commit_id, Some("ab".repeat(20)));
+    let error = blocked.error.as_ref().unwrap();
+    assert_eq!(&*error.code, "merge_conflict");
+    assert_eq!(&*error.message, "landing proposal #41 conflicts in a.txt");
+    assert!(ready.error.is_none());
+
+    let proposal = |number| SetProposal {
+        path: "nea/api".into(),
+        number,
+        title: "Merged".into(),
+    };
+    let result: rest::MergeSetResult = reread(&MergeSetResult {
+        merged: vec![proposal(40)],
+        failed: Some(FailedMerge {
+            proposal: proposal(41),
+            error: failure(),
+        }),
+        not_tried: vec![proposal(42)],
+    });
+    let merged = &result.merged[0];
+    assert_eq!((&*merged.path, merged.number, &*merged.title), ("nea/api", 40, "Merged"));
+    let failed = result.failed.unwrap();
+    assert_eq!((failed.proposal.number, &*failed.error.code), (41, "merge_conflict"));
+    assert_eq!(result.not_tried[0].number, 42);
 }
 
 #[test]
@@ -191,4 +244,20 @@ fn requests_read_as_the_server_types() {
     });
     assert_eq!(link.to, "nea/api#41");
     assert_eq!(link.kind, ProposalLinkKind::DependsOn);
+
+    let set: links::MergeSetRequest = reread(&rest::MergeSetRequest {
+        proposals: vec![rest::ConfirmedMerge {
+            path: "nea/api".into(),
+            number: 41,
+            head_commit_id: "ab".repeat(20),
+        }],
+    });
+    assert_eq!(
+        set.proposals,
+        [links::ConfirmedMerge {
+            path: "nea/api".into(),
+            number: 41,
+            head_commit_id: "ab".repeat(20),
+        }]
+    );
 }

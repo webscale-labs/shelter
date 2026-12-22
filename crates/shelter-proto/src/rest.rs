@@ -351,6 +351,78 @@ pub struct ProposalLink {
     pub checks: Option<CheckStatus>,
 }
 
+/// The plan of merging a proposal with everything it depends on
+/// (`POST …/proposals/{n}/merge-set?dry_run=true`).
+#[derive(Clone, Debug, Deserialize)]
+pub struct MergeSetPlan {
+    /// In merge order: the dependencies first, the proposal itself last.
+    pub proposals: Vec<PlannedMerge>,
+    /// Every one of them can merge.
+    pub ready: bool,
+}
+
+/// A proposal of a [`MergeSetPlan`].
+#[derive(Clone, Debug, Deserialize)]
+pub struct PlannedMerge {
+    /// The path of its project.
+    pub path: Text,
+    pub number: u64,
+    pub title: Text,
+    pub state: ProposalState,
+    pub to_bookmark: Text,
+    /// The head the merge lands (hex), for [`ConfirmedMerge`].
+    pub head_commit_id: Option<String>,
+    /// Why it can't merge; `None` when it is ready.
+    pub error: Option<MergeFailure>,
+}
+
+/// Why a proposal of a set can't merge or didn't: the error of a single merge.
+#[derive(Clone, Debug, Deserialize)]
+pub struct MergeFailure {
+    pub code: Text,
+    pub message: Text,
+}
+
+/// The body of `POST …/proposals/{n}/merge-set`: the proposals of the plan, in its order.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MergeSetRequest {
+    pub proposals: Vec<ConfirmedMerge>,
+}
+
+/// A proposal to merge at the head that the plan showed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConfirmedMerge {
+    pub path: String,
+    pub number: u64,
+    pub head_commit_id: String,
+}
+
+/// What `POST …/proposals/{n}/merge-set` did.
+#[derive(Clone, Debug, Deserialize)]
+pub struct MergeSetResult {
+    /// The proposals that merged, in that order.
+    pub merged: Vec<SetProposal>,
+    /// The merge that failed and stopped the set; `None` when the whole set merged.
+    pub failed: Option<FailedMerge>,
+    /// The proposals after the failed one.
+    pub not_tried: Vec<SetProposal>,
+}
+
+/// A proposal in a [`MergeSetResult`].
+#[derive(Clone, Debug, Deserialize)]
+pub struct SetProposal {
+    /// The path of its project.
+    pub path: Text,
+    pub number: u64,
+    pub title: Text,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct FailedMerge {
+    pub proposal: SetProposal,
+    pub error: MergeFailure,
+}
+
 /// A signing key of the caller (`…/user/signing-keys`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SigningKey {

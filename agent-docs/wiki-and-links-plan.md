@@ -1,6 +1,6 @@
 # Plan: Linked Proposals, Server Signing, Embedded Subprojects, and the Wiki
 
-Status: K1, L1, L2, L3, S1, and S2 are implemented, the rest is planned. It builds [linked-proposals.md](linked-proposals.md) and [embedded-subprojects.md](embedded-subprojects.md), which hold the design and its reasons. Server signing has its design here, in K1. All of it comes after the MVP, which is finished.
+Status: K1, L1 to L4, S1, and S2 are implemented, the rest is planned. It builds [linked-proposals.md](linked-proposals.md) and [embedded-subprojects.md](embedded-subprojects.md), which hold the design and its reasons. Server signing has its design here, in K1. All of it comes after the MVP, which is finished.
 
 ## Order
 
@@ -74,6 +74,8 @@ Implemented: `src/components/proposals/linked-proposals.tsx` and `crates/shelter
 **Done when** the card is checked in the browser as [visual-checks.md](visual-checks.md) describes, with no links, one link, ten links, and long titles, and a CLI test links proposals of two projects.
 
 ### L4: Merge a set
+
+Implemented: `links::plan`, `links::merge_set`, and `src/components/proposals/merge-set.tsx`, with tests in `src/tests/proposals_merge_set.rs`. When the first merge fails, nothing has merged, so the call fails with that merge's error instead of returning a result.
 
 - `links::plan` returns the unmerged dependencies in merge order, each with its head commit and gate report. It evaluates each gate as if the proposals before it had merged.
 - `links::merge_set` takes the proposals and the head commits the user confirmed. If the set or a head has changed, it returns `409 stale_state` before merging anything.

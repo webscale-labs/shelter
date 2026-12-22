@@ -23,8 +23,35 @@
 //!   the link is removed.
 //! - What changes the state of a proposal calls [`touch_linked`] after its commit, since the
 //!   pages of the proposals at the other ends of its links show it.
+//!
+//! # Merging a set
+//!
+//! A set is a draft or open proposal with every unmerged proposal it depends on, directly or
+//! through others. [`plan`] puts it in merge order, and [`merge_set`] merges it.
+//!
+//! - The order has dependencies first, and otherwise goes by project and number, so the same
+//!   set always gets the same order. Each proposal is in it once.
+//! - Each proposal is planned as a dry run ([`merge::check`]) of all its unmerged groups with the
+//!   `rebase` strategy. Its dependencies that come earlier in the plan count as merged. All other
+//!   gates are those of now, so a proposal can pass the plan and still fail once an earlier one
+//!   moved its target: it then conflicts, or lacks a check of the new candidate. A closed
+//!   dependency can't merge, so neither it nor the proposals that depend on it are ready.
+//! - [`merge_set`] plans again. If the proposals, their order, or a head differ from what the
+//!   caller confirmed, it is `409 stale_state`; if one isn't ready, `409 not_mergeable` with the
+//!   plan's proposals as `details.proposals`. Both come before anything merges.
+//! - It then merges one proposal after the other ([`merge::land`]), each at its confirmed head,
+//!   so a push in between stops the set (`stale_state`), also a push by the set itself when a
+//!   proposal's source is the target of an earlier one.
+//! - It stops at the first failure. When nothing merged yet, that failure is the error of the
+//!   call, as for a single merge, so a `409` always means that nothing merged. Once a proposal
+//!   merged, the call succeeds with a [`MergeSetResult`] that names what merged, what failed, and
+//!   what was not tried.
+//! - No two project locks are ever held at once: planning takes and releases each project's lock
+//!   to settle interrupted merges ([`indexer::index_locked`]), and each merge takes its own. An
+//!   interrupted set needs nothing else: the next plan has what is left of it.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::Utc;
 use sea_orm::{
@@ -33,14 +60,20 @@ use sea_orm::{
 use serde::Deserialize;
 use serde_json::json;
 
+use super::indexer;
+use super::merge;
+use super::merge::MergeRequest;
 use super::rows;
 use super::service;
-use super::stack::UnmergedDependency;
+use super::stack::{MergeGates, UnmergedDependency};
 use crate::AppState;
 use crate::server::ci::{self, CheckStatus};
 use crate::server::entities::{proposal, proposal_link, user};
-use crate::server::enums::{ProposalEventKind, ProposalLinkKind, ProposalState};
+use crate::server::enums::{
+    ProposalEventKind, ProposalGroupState, ProposalLinkKind, ProposalState,
+};
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::num::saturating_i64;
 use crate::server::projects;
 use crate::server::query::statement;
 use crate::server::reads;
@@ -386,4 +419,355 @@ async fn touch(state: &AppState, from: &ProjectPath, to: &Reference) {
     if to.path != *from {
         state.live.touch(to.path.as_str()).await;
     }
+}
+
+/// The merge of a proposal with everything it depends on, in merge order.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeSetPlan {
+    /// The dependencies first, the proposal itself last.
+    pub proposals: Vec<PlannedMerge>,
+    /// Every one of them can merge.
+    pub ready: bool,
+}
+
+/// A proposal of a [`MergeSetPlan`].
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedMerge {
+    /// The path of its project.
+    pub path: String,
+    pub number: i64,
+    pub title: String,
+    /// `draft`, `open`, or `closed`.
+    pub state: ProposalState,
+    pub to_bookmark: String,
+    /// The head the merge lands, for [`ConfirmedMerge`]; none when no revision is recorded.
+    pub head_commit_id: Option<String>,
+    /// How many of its merge groups landed already.
+    pub merged_groups: i64,
+    /// The gates of its unmerged groups in merge order, with the dependencies earlier in the
+    /// plan counted as merged; empty when they cannot be evaluated.
+    pub gates: Vec<MergeGates>,
+    /// Why it cannot merge; none when it is ready.
+    pub error: Option<MergeFailure>,
+}
+
+/// Why a proposal of a set cannot merge or did not: the error of a single merge.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeFailure {
+    pub code: String,
+    pub message: String,
+}
+
+impl From<ApiError> for MergeFailure {
+    fn from(err: ApiError) -> Self {
+        let message = if err.status.is_server_error() {
+            tracing::error!(code = err.code, "{}", err.message);
+            "the server failed to merge it; try again".to_owned()
+        } else {
+            err.message
+        };
+        Self {
+            code: err.code.to_owned(),
+            message,
+        }
+    }
+}
+
+/// The body of `POST …/proposals/{n}/merge-set`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeSetRequest {
+    /// The proposals of the plan the caller confirmed, in its order.
+    pub proposals: Vec<ConfirmedMerge>,
+}
+
+/// A proposal of a [`MergeSetPlan`], at the head the caller saw there.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmedMerge {
+    pub path: String,
+    pub number: i64,
+    pub head_commit_id: String,
+}
+
+impl ConfirmedMerge {
+    fn confirms(&self, planned: &PlannedMerge) -> bool {
+        self.path == planned.path
+            && self.number == planned.number
+            && planned
+                .head_commit_id
+                .as_ref()
+                .is_some_and(|head| head.eq_ignore_ascii_case(&self.head_commit_id))
+    }
+}
+
+/// What a merge of a set did.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeSetResult {
+    /// The proposals that merged, in that order. They stay merged, whatever failed later.
+    pub merged: Vec<SetProposal>,
+    /// The merge that failed and stopped the set; none when the whole set merged.
+    pub failed: Option<FailedMerge>,
+    /// The proposals after the failed one.
+    pub not_tried: Vec<SetProposal>,
+}
+
+/// A proposal in a [`MergeSetResult`].
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetProposal {
+    /// The path of its project.
+    pub path: String,
+    pub number: i64,
+    pub title: String,
+}
+
+impl From<PlannedMerge> for SetProposal {
+    fn from(planned: PlannedMerge) -> Self {
+        Self {
+            path: planned.path,
+            number: planned.number,
+            title: planned.title,
+        }
+    }
+}
+
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedMerge {
+    pub proposal: SetProposal,
+    pub error: MergeFailure,
+}
+
+/// Plans the merge of proposal `#number` of the project at `path` with everything it depends
+/// on, as `caller` (see the module documentation). It merges nothing.
+pub async fn plan(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+) -> ApiResult<MergeSetPlan> {
+    let root = service::find_row(state, path, number).await?.proposal.id;
+    // A merge that was interrupted may have landed while its proposal still counts as open.
+    let paths: BTreeSet<String> = (set_of(&state.db, &root).await?.into_iter())
+        .map(|member| member.path)
+        .collect();
+    for path in paths {
+        let target = service::target(state, &reads::project_path(&path)?).await?;
+        let _guard = indexer::lock(&target.row.id).await;
+        indexer::index_locked(state, &target.project, &target.row.id, None).await?;
+    }
+    service::ensure_mutable(&service::find_row(state, path, number).await?, true)?;
+
+    let mut projects: HashMap<String, (service::Target, service::Inputs)> = HashMap::new();
+    let mut proposals: Vec<PlannedMerge> = Vec::new();
+    for member in in_merge_order(set_of(&state.db, &root).await?) {
+        let (target, inputs) = match projects.entry(member.path) {
+            Entry::Occupied(found) => found.into_mut(),
+            Entry::Vacant(free) => {
+                let target = service::target(state, &reads::project_path(free.key())?).await?;
+                let inputs = service::Inputs::load(state, &target, caller).await?;
+                free.insert((target, inputs))
+            }
+        };
+        let row = service::find(state, target, member.number).await?;
+        let mut unmerged = unmerged_dependencies(&state.db, [&row.proposal])
+            .await?
+            .remove(&row.proposal.id)
+            .unwrap_or_default();
+        unmerged.retain(|dependency| {
+            dependency.state == ProposalState::Closed
+                || !proposals.iter().any(|earlier| {
+                    earlier.path == dependency.path && earlier.number == dependency.number
+                })
+        });
+        let loaded = service::load_with(state, target, inputs, row, unmerged).await?;
+        proposals.push(planned(state, caller, target, inputs, loaded).await?);
+    }
+    Ok(MergeSetPlan {
+        ready: proposals.iter().all(|proposal| proposal.error.is_none()),
+        proposals,
+    })
+}
+
+/// What a plan tells of the proposal `loaded` of the project `target`. Everything a set shows of
+/// a proposal, the results of its merge too, is read here.
+async fn planned(
+    state: &AppState,
+    caller: &user::Model,
+    target: &service::Target,
+    inputs: &service::Inputs,
+    loaded: service::Loaded,
+) -> ApiResult<PlannedMerge> {
+    let head = loaded.evaluation.head.clone();
+    let request = MergeRequest::whole(head.clone().unwrap_or_default());
+    let error = match merge::check(state, caller, target, inputs, &loaded, &request).await {
+        Ok(()) => None,
+        Err(err) if err.status.is_server_error() => return Err(err),
+        Err(err) => Some(err.into()),
+    };
+    let merged_groups = (loaded.groups.iter())
+        .filter(|group| group.state == ProposalGroupState::Merged)
+        .count();
+    let proposal = loaded.row.proposal;
+    Ok(PlannedMerge {
+        path: target.row.path.clone(),
+        number: i64::from(loaded.row.number),
+        title: proposal.name,
+        state: proposal.state,
+        to_bookmark: proposal.to_bookmark,
+        head_commit_id: head,
+        merged_groups: saturating_i64(merged_groups),
+        gates: loaded.evaluation.gates,
+        error,
+    })
+}
+
+/// Merges proposal `#number` of the project at `path` with everything it depends on, as
+/// `caller`, if [`plan`] still gives the proposals and heads of `confirmed` (see the module
+/// documentation).
+pub async fn merge_set(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+    confirmed: Vec<ConfirmedMerge>,
+) -> ApiResult<MergeSetResult> {
+    let plan = plan(state, caller, path, number).await?;
+    if plan.proposals.len() != confirmed.len()
+        || !(plan.proposals.iter().zip(&confirmed))
+            .all(|(planned, confirmed)| confirmed.confirms(planned))
+    {
+        return Err(ApiError::conflict(
+            "stale_state",
+            "the proposals to merge changed, so nothing merged; review them again",
+        ));
+    }
+    if !plan.ready {
+        let reasons: Vec<String> = (plan.proposals.iter())
+            .filter_map(|planned| {
+                let error = planned.error.as_ref()?;
+                Some(format!(
+                    "{}#{}: {}",
+                    planned.path, planned.number, error.message
+                ))
+            })
+            .collect();
+        return Err(ApiError::conflict("not_mergeable", reasons.join("; "))
+            .with_details(json!({ "proposals": plan.proposals })));
+    }
+
+    let steps = (plan.proposals.into_iter().zip(confirmed))
+        .map(|(planned, confirmed)| {
+            let to = Reference {
+                path: reads::project_path(&planned.path)?,
+                number: i32::try_from(planned.number).map_err(ApiError::internal)?,
+            };
+            let request = MergeRequest::whole(confirmed.head_commit_id);
+            Ok((to, request, SetProposal::from(planned)))
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    let mut steps = steps.into_iter();
+    let mut merged = Vec::with_capacity(steps.len());
+    while let Some((to, request, proposal)) = steps.next() {
+        match merge::land(state, caller, &to.path, to.number, &request).await {
+            Ok(_) => merged.push(proposal),
+            Err(mut err) if merged.is_empty() => {
+                err.message = format!("{to}: {}", err.message);
+                return Err(err);
+            }
+            Err(err) => {
+                return Ok(MergeSetResult {
+                    merged,
+                    failed: Some(FailedMerge {
+                        proposal,
+                        error: err.into(),
+                    }),
+                    not_tried: steps.map(|(_, _, proposal)| proposal).collect(),
+                });
+            }
+        }
+    }
+    Ok(MergeSetResult {
+        merged,
+        failed: None,
+        not_tried: Vec::new(),
+    })
+}
+
+/// A proposal of a set.
+struct Member {
+    id: ProposalId,
+    /// The path of its project.
+    path: String,
+    number: i32,
+    /// The unmerged proposals it depends on, which are members too.
+    needs: Vec<ProposalId>,
+}
+
+/// The proposal `root` and every unmerged proposal it depends on, directly or through others, by
+/// project and number.
+async fn set_of<C: ConnectionTrait>(db: &C, root: &ProposalId) -> Result<Vec<Member>, DbErr> {
+    #[derive(FromQueryResult)]
+    struct Found {
+        id: ProposalId,
+        path: String,
+        number: i32,
+        needs: Option<ProposalId>,
+    }
+    let found = Found::find_by_statement(statement(
+        "WITH RECURSIVE unmerged (from_id, to_id) AS (
+             SELECT l.from_proposal_id, l.to_proposal_id FROM proposal_links l
+             JOIN proposals q ON q.id = l.to_proposal_id
+             WHERE l.kind = 'depends_on' AND q.state <> 'merged'
+         ), needed (id) AS (
+             SELECT ?1 UNION
+             SELECT u.to_id FROM needed JOIN unmerged u ON u.from_id = needed.id
+         )
+         SELECT q.id, p.path, w.scoped_id AS number, u.to_id AS needs
+         FROM needed JOIN proposals q ON q.id = needed.id
+         JOIN work_items w ON w.id = q.work_item_id JOIN projects p ON p.id = w.project_id
+         LEFT JOIN unmerged u ON u.from_id = q.id ORDER BY p.path, w.scoped_id",
+        [root.as_str().into()],
+    ))
+    .all(db)
+    .await?;
+    let mut members: Vec<Member> = Vec::new();
+    for Found {
+        id,
+        path,
+        number,
+        needs,
+    } in found
+    {
+        match members.last_mut() {
+            Some(last) if last.id == id => last.needs.extend(needs),
+            _ => members.push(Member {
+                id,
+                path,
+                number,
+                needs: needs.into_iter().collect(),
+            }),
+        }
+    }
+    Ok(members)
+}
+
+/// Orders `members` so that each comes after those it needs, and otherwise stays in its place:
+/// the next one is always the first whose needs are met. [`add`] refuses cycles, so there is one.
+fn in_merge_order(mut members: Vec<Member>) -> Vec<Member> {
+    let mut placed: HashSet<ProposalId> = HashSet::with_capacity(members.len());
+    let mut ordered = Vec::with_capacity(members.len());
+    while let Some(next) = (members.iter())
+        .position(|member| member.needs.iter().all(|needed| placed.contains(needed)))
+    {
+        let member = members.remove(next);
+        placed.insert(member.id.clone());
+        ordered.push(member);
+    }
+    ordered
 }

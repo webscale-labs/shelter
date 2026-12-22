@@ -1,6 +1,6 @@
 # Linked Proposals
 
-Status: Links, the merge gate, the card on the proposal page, and the CLI flags are implemented. Merging a set is design, and checking a set together is still an experiment. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). Linked proposals connect work that spans repositories, such as an API change and the clients that need it. They work between any two projects on one Shelter instance. A wiki edit that goes with a code change ([embedded-subprojects.md](embedded-subprojects.md)) is one use of them.
+Status: Links, the merge gate, the card on the proposal page, the CLI flags, and merging a set are implemented. Checking a set together is still an experiment. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). Linked proposals connect work that spans repositories, such as an API change and the clients that need it. They work between any two projects on one Shelter instance. A wiki edit that goes with a code change ([embedded-subprojects.md](embedded-subprojects.md)) is one use of them.
 
 ## Links
 
@@ -50,13 +50,33 @@ If Shelter gains private projects, a viewer who can't see a linked project gets 
 
 ## Merging a set
 
-**Merge with dependencies** lands a proposal and its unmerged dependencies, dependencies first. The user must be allowed to merge every one of them.
+**Merge with dependencies** lands a proposal and its unmerged dependencies, dependencies first. The button is in the merge status card of an open proposal while a dependency hasn't merged. The user must be allowed to merge every proposal of the set.
 
-1. Plan every merge as a dry run. If any proposal isn't ready, nothing merges, and the dialog lists what is missing.
-2. Merge one by one. Each merge names the head commit that the dialog showed, so a push in between stops the set.
-3. Stop at the first failure. Proposals that already merged stay merged, and the rest stay open.
+1. The dialog plans every merge as a dry run and lists the proposals in merge order, each with what it still lacks. If one isn't ready, nothing can merge.
+2. The user confirms the plan. Shelter plans again, and refuses with `409 stale_state` if the proposals, their order, or a head commit changed. The dialog then shows the new plan and asks again.
+3. Shelter merges one by one, with all remaining groups of each proposal and the `rebase` strategy. Linked issues close, and source bookmarks stay. Each merge names the head commit that the dialog showed, so a push in between stops the set.
+4. It stops at the first failure. Proposals that already merged stay merged, and the rest stay open. The dialog shows which ones merged, which one failed and why, and which ones were not tried.
 
-This is not atomic. Each repository has its own operation log, and Shelter doesn't promise all-or-nothing across them. The dialog says so, and shows which proposals landed after a partial result. Each merge already recovers from a crash by itself, so an interrupted set needs no recovery of its own: the user runs it again for the rest.
+What the plan covers:
+
+- The set is the proposal and everything it depends on, directly or through others, without what has merged. Each proposal is in it once. Independent ones go by project and number, so the order is always the same. `related` links don't matter.
+- A dependency counts as merged when it comes earlier in the plan. Every other gate is evaluated as it is now.
+- A closed dependency can't merge, so the set isn't ready until its link is removed or replaced.
+- The plan can't see what an earlier merge of the set changes. When two of its proposals target the same bookmark, the second can still conflict, or need a new check if the project requires checks.
+- A proposal whose source bookmark is the target of an earlier one changes when that one lands. The set then stops there, and the user confirms the rest again.
+
+This is not atomic. Each repository has its own operation log, and Shelter doesn't promise all-or-nothing across them. The dialog says so. Each merge already recovers from a crash by itself, so an interrupted set needs no recovery of its own: the user runs it again for the rest.
+
+The REST calls are relative to `/api/v1/projects/{owner}/{name}`. The RPCs `plan_merge_set` and `merge_set` do the same.
+
+| Call | Effect |
+| --- | --- |
+| `POST proposals/{n}/merge-set?dry_run=true` | Answers the plan: `proposals` in merge order, and `ready` |
+| `POST proposals/{n}/merge-set` with `{ "proposals": [{ "path": "nea/api", "number": 41, "head_commit_id": "…" }, …] }` | Merges the set, which must be the whole plan in its order |
+
+Each proposal of a plan has its `path`, `number`, `title`, `state`, `to_bookmark`, `head_commit_id`, `merged_groups`, the `gates` of its unmerged groups, and an `error` with the `code` and `message` of why it can't merge, or `null`.
+
+The merge answers `200` with `merged`, `failed` (the proposal and its `error`, or `null`), and `not_tried` once at least one proposal has merged. A `409` means that nothing merged: `stale_state`, `not_mergeable` with the plan's proposals in `details.proposals`, or the error of the first merge, such as `merge_conflict`.
 
 ## Checking a set together
 

@@ -155,6 +155,10 @@ pub struct MergeRequest {
     pub delete_bookmark: bool,
     /// Closes the linked issues when the final group lands; defaults to true.
     pub close_issues: Option<bool>,
+    /// Lands every unmerged group the plan finds, whatever `groups` says. Only a merge of a set
+    /// asks for this ([`MergeRequest::whole`]).
+    #[serde(skip)]
+    whole: bool,
 }
 
 /// What the web asks of a merge: a [`MergeRequest`] without a squash message.
@@ -176,6 +180,7 @@ impl From<MergeOptions> for MergeRequest {
             message: None,
             delete_bookmark: options.delete_bookmark,
             close_issues: Some(options.close_issues),
+            whole: false,
         }
     }
 }
@@ -360,6 +365,16 @@ pub mod hooks {
 }
 
 impl MergeRequest {
+    /// Lands all remaining groups of a proposal at `head_commit_id` with `rebase`, as a merge of
+    /// a set does: its linked issues close, and its source bookmark stays.
+    pub(super) fn whole(head_commit_id: String) -> Self {
+        Self {
+            head_commit_id,
+            whole: true,
+            ..Self::default()
+        }
+    }
+
     fn strategy(&self) -> ProposalMergeStrategy {
         self.strategy.unwrap_or(ProposalMergeStrategy::Rebase)
     }
@@ -419,64 +434,73 @@ pub async fn merge(
     number: i32,
     request: MergeRequest,
 ) -> ApiResult<MergeResult> {
+    let (pending, seq) = land(state, caller, path, number, &request).await?;
+    result(state, caller, path, number, pending, Some(seq)).await
+}
+
+/// [`merge`] without its [`MergeResult`]: an error means that the merge did not finish. It holds
+/// the project's [`indexer::lock`], and no other, until it returns.
+pub(super) async fn land(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    number: i32,
+    request: &MergeRequest,
+) -> ApiResult<(PendingMerge, u64)> {
     request.check()?;
     let target = service::target(state, path).await?;
     let project_id = target.row.id.clone();
-    let (pending, seq) = {
-        let _guard = indexer::lock(&project_id).await;
-        let mut attempt = 1;
-        loop {
-            // Indexing first (which also finishes leftover intents) reconciles the cuts of every
-            // push the plan is about to see.
-            indexer::index_locked(state, &target.project, &project_id, None).await?;
-            let signer = Some(&state.signer);
-            let plan = plan(state, caller, &target, number, &request, signer).await?;
-            match publish(state, &target.project, &project_id, &plan).await? {
-                Published::Done(seq) => {
-                    let mut pending = plan.pending;
-                    pending.op_seq = Some(seq);
-                    finalize(state, &plan.proposal_id, &pending, seq).await?;
-                    tracing::info!(
-                        project = %path,
-                        number,
-                        user = %caller.id,
-                        seq,
-                        groups = pending.groups.len(),
-                        "merged proposal groups"
-                    );
-                    let actor = indexer::Actor {
-                        op_seq: seq,
-                        user: caller.id.clone(),
-                    };
-                    if let Err(err) =
-                        indexer::index_locked(state, &target.project, &project_id, Some(&actor))
-                            .await
-                    {
-                        tracing::warn!(project = %path, "proposal indexing failed: {err}");
-                    }
-                    state.live.touch(path.as_str()).await;
-                    break (pending, seq);
+    let _guard = indexer::lock(&project_id).await;
+    let mut attempt = 1;
+    loop {
+        // Indexing first (which also finishes leftover intents) reconciles the cuts of every
+        // push the plan is about to see.
+        indexer::index_locked(state, &target.project, &project_id, None).await?;
+        let signer = Some(&state.signer);
+        let plan = plan(state, caller, &target, number, request, signer).await?;
+        match publish(state, &target.project, &project_id, &plan).await? {
+            Published::Done(seq) => {
+                let mut pending = plan.pending;
+                pending.op_seq = Some(seq);
+                finalize(state, &plan.proposal_id, &pending, seq).await?;
+                tracing::info!(
+                    project = %path,
+                    number,
+                    user = %caller.id,
+                    seq,
+                    groups = pending.groups.len(),
+                    "merged proposal groups"
+                );
+                let actor = indexer::Actor {
+                    op_seq: seq,
+                    user: caller.id.clone(),
+                };
+                if let Err(err) =
+                    indexer::index_locked(state, &target.project, &project_id, Some(&actor)).await
+                {
+                    tracing::warn!(project = %path, "proposal indexing failed: {err}");
                 }
-                Published::TargetMoved if attempt < ATTEMPTS => attempt += 1,
-                Published::TargetMoved => {
-                    return Err(ApiError::conflict(
-                        "stale_state",
-                        format!(
-                            "the target of proposal #{number} kept changing during the merge; \
-                             try again"
-                        ),
-                    ));
-                }
-                Published::SourceMoved => {
-                    return Err(ApiError::conflict(
-                        "stale_state",
-                        format!("proposal #{number} changed during the merge; review it again"),
-                    ));
-                }
+                state.live.touch(path.as_str()).await;
+                return Ok((pending, seq));
+            }
+            Published::TargetMoved if attempt < ATTEMPTS => attempt += 1,
+            Published::TargetMoved => {
+                return Err(ApiError::conflict(
+                    "stale_state",
+                    format!(
+                        "the target of proposal #{number} kept changing during the merge; \
+                         try again"
+                    ),
+                ));
+            }
+            Published::SourceMoved => {
+                return Err(ApiError::conflict(
+                    "stale_state",
+                    format!("proposal #{number} changed during the merge; review it again"),
+                ));
             }
         }
-    };
-    result(state, caller, path, number, pending, Some(seq)).await
+    }
 }
 
 /// The [`MergeResult`] of `pending`, published as `op_seq` (`None`: a preview).
@@ -544,19 +568,49 @@ async fn plan(
     request: &MergeRequest,
     signer: Option<&Arc<ServerSigner>>,
 ) -> ApiResult<Plan> {
-    let strategy = request.strategy();
-    let project = &target.project;
-    project.refresh().await?;
+    target.project.refresh().await?;
     let row = service::find(state, target, number).await?;
     service::ensure_mutable(&row, true)?;
     let inputs = service::Inputs::load(state, target, caller).await?;
+    let loaded = service::load(state, target, &inputs, row).await?;
+    plan_loaded(state, caller, target, &inputs, &loaded, request, signer).await
+}
+
+/// Plans the merge `request` of the proposal `loaded`, which the caller evaluated, and throws
+/// the plan away: an error says why it can't merge.
+pub(super) async fn check(
+    state: &AppState,
+    caller: &user::Model,
+    target: &service::Target,
+    inputs: &service::Inputs,
+    loaded: &service::Loaded,
+    request: &MergeRequest,
+) -> ApiResult<()> {
+    service::ensure_mutable(&loaded.row, true)?;
+    plan_loaded(state, caller, target, inputs, loaded, request, None).await?;
+    Ok(())
+}
+
+/// [`plan`] of a draft or open proposal evaluated with `inputs`.
+async fn plan_loaded(
+    state: &AppState,
+    caller: &user::Model,
+    target: &service::Target,
+    inputs: &service::Inputs,
+    loaded: &service::Loaded,
+    request: &MergeRequest,
+    signer: Option<&Arc<ServerSigner>>,
+) -> ApiResult<Plan> {
+    let strategy = request.strategy();
+    let project = &target.project;
     let base_seq = inputs.view.op_seq;
     let service::Loaded {
         row,
         groups,
         evaluation,
         ..
-    } = service::load(state, target, &inputs, row).await?;
+    } = loaded;
+    let number = row.number;
     let snapshot = &inputs.snapshot;
     let proposal = &row.proposal;
     let unreadable = || {
@@ -567,7 +621,7 @@ async fn plan(
     };
     match evaluation.gate_error {
         Some(GateError::StackUnavailable) => return Err(unreadable()),
-        Some(missing) => return Err(service::gate_error(missing, &row)),
+        Some(missing) => return Err(service::gate_error(missing, row)),
         None => {}
     }
     let (Some(stack), Some(partition)) = (&evaluation.stack, &evaluation.partition) else {
@@ -583,7 +637,11 @@ async fn plan(
             ),
         ));
     }
-    let count = usize::try_from(request.count()).unwrap_or(usize::MAX);
+    let count = if request.whole {
+        partition.groups.len()
+    } else {
+        usize::try_from(request.count()).unwrap_or(usize::MAX)
+    };
     if count > partition.groups.len() {
         return Err(ApiError::bad_request(
             "bad_groups",
@@ -616,7 +674,7 @@ async fn plan(
     }
     let mut group_rows = Vec::with_capacity(count);
     for group in landed {
-        let found = service::row_of(&groups, group).ok_or_else(|| {
+        let found = service::row_of(groups, group).ok_or_else(|| {
             ApiError::internal(format!("proposal #{number} lacks the row of a merge group"))
         })?;
         group_rows.push(found.id.clone());
@@ -625,7 +683,7 @@ async fn plan(
         && request.delete_bookmark
         && proposal.source_kind == ProposalSourceKind::Bookmark
     {
-        ensure_deletable(state, target, row.number, &proposal.source_ref).await?;
+        ensure_deletable(state, target, number, &proposal.source_ref).await?;
     }
 
     let settings = MergeSettings::of(&target.row);

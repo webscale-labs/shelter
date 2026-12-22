@@ -9,7 +9,9 @@ use super::dto::{ProposalDetail, ProposalPage};
 use super::evolution;
 use super::evolution::{ProposalEvolution, ProposalInterdiff};
 use super::links;
-use super::links::{AddProposalLink, ProposalLinks, Reference};
+use super::links::{
+    AddProposalLink, ConfirmedMerge, MergeSetPlan, MergeSetResult, ProposalLinks, Reference,
+};
 use super::merge;
 use super::merge::{MergeOptions, MergeResult};
 use super::reviews;
@@ -666,4 +668,31 @@ pub async fn merge_proposal(
 ) -> ApiResult<MergeResult> {
     let path = reads::project_path(&path)?;
     merge::merge(state, signed_in.user(), &path, number, options.into()).await
+}
+
+/// Plans merging proposal `#number` after every unmerged proposal it depends on, without
+/// publishing anything.
+#[treat::rpc(browser)]
+pub async fn plan_merge_set(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i32,
+) -> ApiResult<MergeSetPlan> {
+    let path = reads::project_path(&path)?;
+    links::plan(state, signed_in.user(), &path, number).await
+}
+
+/// Merges proposal `#number` after every unmerged proposal it depends on, if `proposals` still
+/// are what [`plan_merge_set`] plans. It fails only when the first merge does.
+#[treat::rpc(browser)]
+pub async fn merge_set(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    path: String,
+    number: i32,
+    proposals: Vec<ConfirmedMerge>,
+) -> ApiResult<MergeSetResult> {
+    let path = reads::project_path(&path)?;
+    links::merge_set(state, signed_in.user(), &path, number, proposals).await
 }

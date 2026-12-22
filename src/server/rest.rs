@@ -93,6 +93,16 @@
 //! `bookmark_in_use`, or `stale_state` (also when the head is no longer `head_commit_id`)
 //! ([`merge`](crate::server::proposals::merge)).
 //!
+//! `POST proposals/{n}/merge-set?dry_run=true|false` merges a proposal after every unmerged one it
+//! depends on ([`links`](crate::server::proposals::links)). A dry run takes no body and answers the
+//! [`MergeSetPlan`](crate::server::proposals::links::MergeSetPlan). The merge takes a
+//! [`MergeSetRequest`](crate::server::proposals::links::MergeSetRequest) with `path`, `number`, and
+//! `head_commit_id` of each proposal in the order of that plan, and answers a
+//! [`MergeSetResult`](crate::server::proposals::links::MergeSetResult), also when a merge failed
+//! after others landed. A `409` means that nothing merged: `stale_state` when the plan changed,
+//! `not_mergeable` when a proposal isn't ready (`details.proposals` is the plan's), or the error
+//! of the first merge.
+//!
 //! Release writes ([`releases`](crate::server::releases)) need a maintainer (`403 forbidden`)
 //! and answer with a [`ReleaseView`](crate::server::releases::ReleaseView):
 //!
@@ -133,7 +143,7 @@ use crate::server::nix_cache;
 use crate::server::projects;
 use crate::server::proposals::evolution;
 use crate::server::proposals::links;
-use crate::server::proposals::links::{AddProposalLink, Reference};
+use crate::server::proposals::links::{AddProposalLink, MergeSetRequest, Reference};
 use crate::server::proposals::merge;
 use crate::server::proposals::merge::MergeRequest;
 use crate::server::proposals::reviews;
@@ -498,6 +508,16 @@ async fn write(
                 merge::merge(state, caller, &path, number, request).await?
             };
             Ok(json(&result))
+        }
+        (&Method::POST, ["proposals", n, "merge-set"]) => {
+            let number = proposal_number(n)?;
+            if flag(query, "dry_run")? {
+                return Ok(json(&links::plan(state, caller, &path, number).await?));
+            }
+            let request: MergeSetRequest = from_json(&body)?;
+            Ok(json(
+                &links::merge_set(state, caller, &path, number, request.proposals).await?,
+            ))
         }
         (&Method::POST, ["proposals", n, "threads"]) => {
             let input: threads::NewThread = from_json(&body)?;

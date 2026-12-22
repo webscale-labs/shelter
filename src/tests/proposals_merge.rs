@@ -617,7 +617,7 @@ async fn conflicts_block_landing_but_not_the_auto_rebase() {
 
 /// Moves `bookmark` through `targets`, one per call, by a protocol publish that bypasses the
 /// indexer (the merge holds its lock).
-fn concurrent_pusher(
+pub(super) fn concurrent_pusher(
     project: Arc<Project>,
     bookmark: &'static str,
     targets: Vec<Bytes>,

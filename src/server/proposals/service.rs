@@ -1389,8 +1389,8 @@ pub(super) async fn load(
 }
 
 /// [`load`] for a caller that read the proposal's `unmerged` dependencies
-/// ([`links::unmerged_dependencies`]).
-async fn load_with(
+/// ([`links::unmerged_dependencies`]), or that leaves out some that merge first.
+pub(super) async fn load_with(
     state: &AppState,
     target: &Target,
     inputs: &Inputs,
