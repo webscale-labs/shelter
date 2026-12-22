@@ -288,11 +288,15 @@ with S3 storage:
 | `public-cache/` | Public dependencies that jobs of any project downloaded | `--ci-public-cache-mib` (20480) |
 | `dependency-bundles/` | Sources of flake inputs | 8 GiB |
 
-The server removes the least recently used entries, only between jobs, so a
-job can exceed a limit until it ends. When the build caches need more than
-theirs, the projects with the largest ones give way. A limit of 0 turns that cache off. All
-three are caches: with the server stopped, you may delete them, and later jobs
-take longer once.
+The server brings the first two below their limits between jobs, removing the
+least recently used entries first, so a job can exceed a limit until it ends.
+When the build caches need more than theirs, the projects with the largest ones
+give way. A limit of 0 turns that cache off. Each cache also holds at most
+32,768 entries and 32 MiB of metadata. That limit applies at once, so a job that
+adds to a full cache removes the least recently used entries. A running job does
+not fail because of it: if something it wanted to reuse is gone, it downloads or
+builds it again. All three are caches: with the server stopped, you may delete
+them, and later jobs take longer once.
 
 On top of the limits, leave room for the files of the running job:
 
