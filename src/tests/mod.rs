@@ -154,6 +154,7 @@ impl TestStore {
             nix_cache: Arc::new(Cache::from_seed([9u8; 32])),
             auth,
             auth_runtime,
+            live: crate::server::live::Live::new(),
         };
         crate::server::projects::reconcile(&state).await.unwrap();
         state

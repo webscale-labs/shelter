@@ -11,7 +11,7 @@ Why: every page except `/sign-in` needs a session, GitHub OAuth redirects to the
 
    ```python
    import json
-   from http.server import BaseHTTPRequestHandler, HTTPServer
+   from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
    from urllib.parse import parse_qs, urlencode, urlparse
 
    USER = {"id": 38318241, "login": "nealol", "name": "nea", "avatar_url": None, "bio": None, "email": "git@nea.dev"}
@@ -34,7 +34,7 @@ Why: every page except `/sign-in` needs a session, GitHub OAuth redirects to the
                self.send_response(302)
                self.send_header("Location", target)
                self.end_headers()
-           elif url.path == "/user":
+           elif url.path in ("/user", f"/user/{USER['id']}"):
                self.send_json(200, USER)
            elif url.path == "/user/emails":
                self.send_json(200, [{"email": USER["email"], "primary": True, "verified": True}])
@@ -46,7 +46,7 @@ Why: every page except `/sign-in` needs a session, GitHub OAuth redirects to the
            self.send_json(200, {"access_token": "gho_verify", "token_type": "bearer", "scope": "read:user,user:email"})
 
 
-   HTTPServer(("127.0.0.1", 7392), Handler).serve_forever()
+   ThreadingHTTPServer(("127.0.0.1", 7392), Handler).serve_forever()
    ```
 
    Run it as a service: `exec python3 /tmp/mock_github.py` (ready on port 7392).
