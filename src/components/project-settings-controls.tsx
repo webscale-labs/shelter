@@ -209,7 +209,7 @@ function Visibility({ path, projectId, visibility }: { path: string; projectId: 
   );
 }
 
-function RenameProject({ path, projectId }: { path: string; projectId: string }) {
+function RenameProject({ path, projectId, wiki }: { path: string; projectId: string; wiki: string | null }) {
   const [owner = "", current = ""] = path.split("/");
   const form = useForm(renameProject, { initial: { path, projectId, name: current } });
   const name = useField(form.fields.name);
@@ -231,6 +231,7 @@ function RenameProject({ path, projectId }: { path: string; projectId: string })
               <AlertDialogTitle>Rename project</AlertDialogTitle>
               <AlertDialogDescription>
                 Links to <code className="font-mono break-all">{path}</code> stop working, and each clone needs its remote changed to the new URL. The old name becomes free for a new project.
+                {wiki !== null && " The wiki moves along, so its clones need the new URL too."}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <label htmlFor={name.id} className="flex flex-col gap-1.5 text-caption">
@@ -238,7 +239,10 @@ function RenameProject({ path, projectId }: { path: string; projectId: string })
               <Input {...name.input({ autoComplete: "off", autoCapitalize: "none", spellCheck: false })} className="font-mono" />
               <FieldIssues field={name} />
             </label>
-            <p className="text-caption text-muted-foreground">New path: <code className="font-mono break-all">{owner}/{next || "name"}</code></p>
+            <p className="text-caption text-muted-foreground">
+              New path: <code className="font-mono break-all">{owner}/{next || "name"}</code>
+              {wiki !== null && <>, wiki: <code className="font-mono break-all">{owner}/{next || "name"}+wiki</code></>}
+            </p>
             <FormErrors form={form} />
             <AlertDialogFooter>
               <AlertDialogCancel disabled={form.pending}>Cancel</AlertDialogCancel>
@@ -253,22 +257,42 @@ function RenameProject({ path, projectId }: { path: string; projectId: string })
 
 /** The Danger zone section: change who sees the project, rename it, and schedule or cancel its deletion. */
 export function DangerSettingsSection({ path, settings }: { path: string; settings: DangerSettings }) {
-  const pending = settings.deleteAt !== null;
-  const form = useForm(changeProjectDeletion, { initial: { path, projectId: settings.projectId, confirmation: "", cancel: pending } });
-  const confirmation = useField(form.fields.confirmation);
-
   return (
     <SettingsSection id="danger-zone" title="Danger zone">
     {/* The keys close the dialogs when a change lands on this page again. */}
     {settings.canChangeVisibility && <Visibility key={settings.visibility} path={path} projectId={settings.projectId} visibility={settings.visibility} />}
-    {settings.canRename && <RenameProject key={path} path={path} projectId={settings.projectId} />}
+    {settings.canRename && <RenameProject key={path} path={path} projectId={settings.projectId} wiki={settings.wiki} />}
+    <DeletionControls path={path} projectId={settings.projectId} deleteAt={settings.deleteAt} title="Delete permanently" trigger="Delete repository…"
+      scope={settings.wiki === null ? "the repository, its issues, and its other project data" : "the repository, its issues, its wiki, and its other project data"} />
+    </SettingsSection>
+  );
+}
+
+/**
+ * Schedules the deletion of the repository at `path`, or shows and cancels the scheduled one.
+ * `scope` is what goes, in the middle of a sentence. Key it by `deleteAt`, which the form starts from.
+ */
+export function DeletionControls({ path, projectId, deleteAt, title, trigger, scope }: {
+  path: string;
+  projectId: string;
+  deleteAt: string | null;
+  title: string;
+  trigger: string;
+  scope: string;
+}) {
+  const pending = deleteAt !== null;
+  // The settings page has this form for the project and for its wiki.
+  const form = useForm(changeProjectDeletion, { key: projectId, initial: { path, projectId, confirmation: "", cancel: pending } });
+  const confirmation = useField(form.fields.confirmation);
+
+  return (
     <div className="flex flex-col items-start justify-between gap-3 rounded-md border border-destructive p-3.5 md:flex-row md:items-center">
       <div>
-        <h3 className="font-semibold">Delete permanently</h3>
-        {settings.deleteAt ? (
-          <p className="text-caption text-muted-foreground">Deletion is scheduled for <Time value={settings.deleteAt} format="dateTime" />.</p>
+        <h3 className="font-semibold">{title}</h3>
+        {deleteAt ? (
+          <p className="text-caption text-muted-foreground">Deletion is scheduled for <Time value={deleteAt} format="dateTime" />. It removes {scope}.</p>
         ) : (
-          <p className="text-caption text-muted-foreground">Deletion waits 7 days, then permanently removes the repository and its project data. Download a backup first.</p>
+          <p className="text-caption text-muted-foreground">Deletion waits 7 days, then permanently removes {scope}. Download a backup first.</p>
         )}
       </div>
       {pending ? (
@@ -280,14 +304,14 @@ export function DangerSettingsSection({ path, settings }: { path: string; settin
         </form>
       ) : (
         <AlertDialog>
-          <AlertDialogTrigger render={<Button size="sm" variant="destructive" />}>Delete repository…</AlertDialogTrigger>
+          <AlertDialogTrigger render={<Button size="sm" variant="destructive" />}>{trigger}</AlertDialogTrigger>
           <AlertDialogContent>
             <form {...form.props} className="flex flex-col gap-3.5">
               {form.hidden}
               <HiddenFields fields={[form.fields.path, form.fields.projectId]} checks={[form.fields.cancel]} />
               <AlertDialogHeader>
                 <AlertDialogTitle>Schedule permanent deletion</AlertDialogTitle>
-                <AlertDialogDescription>The repository, its issues, and its other project data will be removed after 7 days. You can cancel before then.</AlertDialogDescription>
+                <AlertDialogDescription>This removes {scope} after 7 days. You can cancel before then.</AlertDialogDescription>
               </AlertDialogHeader>
               <label htmlFor={confirmation.id} className="flex flex-col gap-1.5 text-caption">
                 <span>Type <code className="font-mono">{path}</code> to confirm.</span>
@@ -304,6 +328,5 @@ export function DangerSettingsSection({ path, settings }: { path: string; settin
         </AlertDialog>
       )}
     </div>
-    </SettingsSection>
   );
 }

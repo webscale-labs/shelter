@@ -206,7 +206,7 @@ pub fn project_path(path: &str) -> ApiResult<ProjectPath> {
 /// the next caller runs it again (an error, such as a timeout, is not deterministic). A read
 /// whose result depends on more than its arguments and the operation — none below — must not
 /// run through this.
-struct Memoized {
+pub(crate) struct Memoized {
     project: Arc<Project>,
     op_seq: u64,
     cache_id: u64,
@@ -215,7 +215,7 @@ struct Memoized {
 
 impl Memoized {
     /// The state of the reads of the project at `path`, snapshot once for a request.
-    async fn of(state: &AppState, path: &ProjectPath) -> ApiResult<Self> {
+    pub(crate) async fn of(state: &AppState, path: &ProjectPath) -> ApiResult<Self> {
         let project = state.registry.get(path).await?;
         project.refresh().await?;
         let op = project.current_op();
@@ -231,7 +231,12 @@ impl Memoized {
     /// every caller that asks at this operation while it runs. `read` runs on the snapshot of
     /// this request, so a later operation answers through another entry, and an error answers
     /// directly, with nothing stored.
-    async fn read<T, A, F, E>(&self, method: &'static str, args: &A, read: F) -> ApiResult<T>
+    pub(crate) async fn read<T, A, F, E>(
+        &self,
+        method: &'static str,
+        args: &A,
+        read: F,
+    ) -> ApiResult<T>
     where
         A: serde::Serialize,
         T: Clone + serde::Serialize + serde::de::DeserializeOwned,
@@ -410,7 +415,7 @@ pub async fn commit(
 }
 
 /// Parses a full commit ID of `len` bytes from lower-case or upper-case hex.
-fn full_commit_id(text: &str, len: usize) -> ApiResult<CommitId> {
+pub(crate) fn full_commit_id(text: &str, len: usize) -> ApiResult<CommitId> {
     let bad = || {
         ApiError::bad_request(
             "bad_commit_id",
@@ -512,7 +517,7 @@ pub struct RawFile {
 
 /// A repository path from a client: `/`-separated, `""` for the root. `.` and `..` components
 /// are refused: no tree holds them.
-fn repo_path(text: &str) -> ApiResult<RepoPathBuf> {
+pub(crate) fn repo_path(text: &str) -> ApiResult<RepoPathBuf> {
     let trimmed = text.trim_matches('/');
     let bad = || ApiError::bad_request("bad_path", format!("invalid path {text:?}"));
     if trimmed
@@ -538,7 +543,7 @@ fn is_directory(path: &RepoPath) -> ApiError {
     )
 }
 
-fn file_view(data: FileData) -> FileView {
+pub(crate) fn file_view(data: FileData) -> FileView {
     let text = match data.kind {
         files::EntryKind::File | files::EntryKind::Conflict | files::EntryKind::Symlink
             if !data.too_large =>

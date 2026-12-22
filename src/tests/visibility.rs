@@ -47,9 +47,11 @@ use crate::server::proposals::threads::ThreadDraft;
 use crate::server::release_pins::WikiVersion;
 use crate::server::releases::{ReleaseForm, ReleaseWikiForm};
 use crate::server::settings::{self, ProjectVisibilityForm, RenameProjectForm};
+use crate::server::settings_wiki::{self, SaveWikiSettings};
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{IssueId, ProjectCollaboratorId, ProjectId, UserId, WorkItemId};
 use crate::server::viewer::shell_viewer;
+use crate::server::wiki::{self, SetUpWikiForm};
 use crate::server::{ci, ci_automation, compare, live, reads, releases, work_item_search};
 
 const SECRET: &str = "alice/secret";
@@ -325,6 +327,9 @@ async fn rpcs_hide_a_private_project() {
             releases::release_builds(path(), main());
             releases::release_wiki_bookmarks(path());
             releases::preview_release_wiki(path(), "v1".into(), WikiVersion::default());
+            wiki::wiki_page(path(), None, String::new());
+            wiki::wiki_links(path(), ID.into(), "README.md".into(), Vec::new());
+            settings_wiki::wiki_settings(path());
             releases::delete_release_draft(path(), "v1".into());
             rpc::project_proposals(path(), None, None, None, None, None, None, false, None, None);
             rpc::proposal_index(path(), None);
@@ -427,6 +432,13 @@ async fn rpcs_hide_a_private_project() {
                 path: path(),
                 tag: "v1".into(),
                 wiki: WikiVersion::default(),
+            });
+            wiki::set_up_wiki(SetUpWikiForm { path: path() });
+            settings_wiki::save_wiki_settings(SaveWikiSettings {
+                path: path(),
+                project_id: bogus(),
+                description: String::new(),
+                default_bookmark: main(),
             });
             rpc::create_proposal(NewProposalForm {
                 path: path(),

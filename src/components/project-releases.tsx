@@ -24,6 +24,8 @@ import {
   projectHref,
   releaseDownloadHref,
   releaseHref,
+  releaseWikiVersion,
+  wikiHref,
   withSearch,
 } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
@@ -119,12 +121,13 @@ async function maintainersWikiBookmarks(path: string): Promise<string[] | null> 
 }
 
 /**
- * The wiki version that a release shows, with a button to change it for a maintainer
- * (`bookmarks`). A release without one shows nothing to other readers.
+ * The wiki version that a release shows, which links to its docs, with a button to change it for a
+ * maintainer (`bookmarks`). A release without one shows nothing to other readers.
  */
 function ReleaseWiki({ path, release, bookmarks }: { path: string; release: ReleaseView; bookmarks: string[] | null }) {
   const { wiki, wikiCommit: commit } = release;
   if (wiki === null && bookmarks === null) return null;
+  const docs = wiki !== null && commit !== null ? wikiHref(path, releaseWikiVersion(release.tag)) : null;
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5 text-caption">
       <p className="flex min-w-0 flex-wrap items-baseline gap-x-1 text-muted-foreground">
@@ -154,6 +157,7 @@ function ReleaseWiki({ path, release, bookmarks }: { path: string; release: Rele
         )}
         {wiki?.kind === "change" && <span>· fixed</span>}
       </p>
+      {docs !== null && <a href={docs} className={ACCENT_LINK}>Read the wiki →</a>}
       {bookmarks && <ChangeWikiVersion path={path} tag={release.tag} wiki={wiki} bookmarks={bookmarks} />}
     </div>
   );

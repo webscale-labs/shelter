@@ -25,7 +25,7 @@ import { copyWithToast } from "@/lib/clipboard";
 import { type ProjectSection, projectHref } from "@/lib/project-route";
 
 import { AccountProvider } from "./account";
-import { CloneOptions, CloneSnippet, cloneCommand, projectAddress, useProjectAddress } from "./clone";
+import { CloneOptions, CloneSnippet, cloneCommand, cloneLabel, projectAddress, useProjectAddress } from "./clone";
 import { CommandPaletteProvider, type PaletteGroup } from "./command-palette";
 import { HomeLink, Identity, ShellFrame } from "./frame";
 import { ShellHeader } from "./header";
@@ -39,17 +39,22 @@ import type { NavItem } from "./types";
 export function ProjectShell({
   project,
   section,
+  clonePath,
   viewer,
   children,
 }: {
   project: ProjectHeader;
   /** The section of the page, or `null` for a page that the project lacks, such as its 404. */
   section: ProjectSection | null;
+  /** The repository that the header offers to clone: the project's own, or its wiki's. */
+  clonePath: string;
   viewer: ShellViewer;
   children: React.ReactNode;
 }) {
   const { path } = project;
   const name = path.split("/").join(" / ");
+  // Without a wiki, only those who can set one up see the tab.
+  const wiki = project.hasWiki || project.canMaintain;
 
   const navItems = React.useMemo<NavItem[]>(
     () => [
@@ -61,6 +66,7 @@ export function ProjectShell({
         count: project.openIssues,
         countLabel: "open issues",
       },
+      ...(wiki ? [{ id: "wiki", label: "Wiki", href: projectHref(path, "/wiki") }] : []),
       { id: "code", label: "Code", href: projectHref(path, "/code") },
       {
         id: "proposals",
@@ -71,7 +77,7 @@ export function ProjectShell({
       },
       { id: "flake", label: "Flake", href: projectHref(path, "/flake") },
     ],
-    [path, project.openIssues, project.openProposals],
+    [path, wiki, project.openIssues, project.openProposals],
   );
   // A change's page belongs to the Code section, whose rail and change rows link to it.
   const current = section === "changes" ? "code" : section;
@@ -89,8 +95,9 @@ export function ProjectShell({
         projectHref(path, "/proposals"),
         projectHref(path, "/releases"),
         projectHref(path, "/flake"),
+        ...(wiki ? [projectHref(path, "/wiki")] : []),
       ] as const,
-    [path],
+    [path, wiki],
   );
   React.useEffect(() => prefetchPages(prefetch), [prefetch]);
 
@@ -122,7 +129,7 @@ export function ProjectShell({
           {
             id: "copy-clone-command",
             label: "Copy clone command",
-            run: () => copyWithToast(cloneCommand(projectAddress(path)), "Copied the clone command"),
+            run: () => copyWithToast(cloneCommand(projectAddress(clonePath)), "Copied the clone command"),
           },
           {
             id: "copy-address",
@@ -132,7 +139,7 @@ export function ProjectShell({
         ],
       },
     ],
-    [actions, navItems, path],
+    [actions, navItems, path, clonePath],
   );
 
   return (
@@ -151,7 +158,7 @@ export function ProjectShell({
               </>}
               sheetTitle={name}
               sheet={<>
-                <CloneSnippet path={path} />
+                <CloneSnippet path={clonePath} />
                 <MenuSheetSection label="This project">
                   <MenuSheetRow title="Downloads" href={actions.releases} />
                   <MenuSheetRow title={actions.createIssue.label} href={actions.createIssue.href} />
@@ -169,8 +176,8 @@ export function ProjectShell({
                     Clone
                     <HugeiconsIcon icon={ArrowDown01Icon} strokeWidth={2} />
                   </PopoverTrigger>
-                  <PopoverContent align="end" aria-label="Clone this project" className="w-90 gap-0 p-1">
-                    <CloneOptions path={path} />
+                  <PopoverContent align="end" aria-label={cloneLabel(clonePath)} className="w-90 gap-0 p-1">
+                    <CloneOptions path={clonePath} />
                   </PopoverContent>
                 </Popover>
                 <ProjectMenu path={path} createIssue={actions.createIssue} settings={actions.settings} />

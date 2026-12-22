@@ -673,8 +673,10 @@ async fn pages_of_the_wiki_lead_to_those_of_its_parent() {
         }
     };
     for (page, to) in [
-        ("", "/nea/shelter%2Bwiki/code"),
-        ("/", "/nea/shelter%2Bwiki/code"),
+        ("", "/nea/shelter/wiki"),
+        ("/", "/nea/shelter/wiki"),
+        ("/wiki", "/nea/shelter/wiki"),
+        ("/wiki/docs%2Fv1/a%20b", "/nea/shelter/wiki/docs%2Fv1/a%20b"),
         ("/proposals", "/nea/shelter/proposals?repo=wiki"),
         ("/proposals?state=merged&q=a%26b", "/nea/shelter/proposals?repo=wiki&state=merged&q=a%26b"),
         ("/proposals/new?bookmark=p1", "/nea/shelter/proposals?repo=wiki"),

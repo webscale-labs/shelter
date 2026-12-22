@@ -254,7 +254,7 @@ async fn both_spellings_of_the_plus_reach_the_subproject() {
 
 /// Runs `script` in Node with the functions of `src/lib/project-route.ts` as `route`, and gives
 /// the JSON it passes to `print`. `$routes` is the client runtime's `href`, as in the web build.
-fn run_project_route(script: &str) -> serde_json::Value {
+pub(super) fn run_project_route(script: &str) -> serde_json::Value {
     let program = format!(
         r#"
         import {{ registerHooks }} from "node:module";

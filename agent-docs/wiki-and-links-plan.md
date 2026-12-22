@@ -1,6 +1,6 @@
 # Plan: Linked Proposals, Server Signing, Embedded Subprojects, and the Wiki
 
-Status: K1, L1 to L4, S1 to S4, and R1 are implemented, X1 has its experiment and design, and the rest is planned. It builds [linked-proposals.md](linked-proposals.md) and [embedded-subprojects.md](embedded-subprojects.md), which hold the design and its reasons. Server signing has its design here, in K1. All of it comes after the MVP, which is finished.
+Status: K1, L1 to L4, S1 to S4, R1, and W1 are implemented, X1 has its experiment and design, and the rest is planned. It builds [linked-proposals.md](linked-proposals.md) and [embedded-subprojects.md](embedded-subprojects.md), which hold the design and its reasons. Server signing has its design here, in K1. All of it comes after the MVP, which is finished.
 
 ## Order
 

@@ -29,6 +29,8 @@ use jj_lib::merge::Merge;
 use jj_lib::merge::MergedTreeValue;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
+use jj_lib::repo_path::RepoPathComponent;
+use jj_lib::repo_path::RepoPathComponentBuf;
 use jj_lib::store::Store;
 use jj_lib::tree::Tree;
 
@@ -346,29 +348,41 @@ fn decode(bytes: &[u8], cut: bool) -> Option<&str> {
     }
 }
 
-/// The entries of the merged directory `dir`, directories first: those of its first
-/// `max_entries` names, and whether there are more.
-fn list(dir: &Merge<Tree>, max_entries: usize) -> ApiResult<(Vec<DirEntry>, bool)> {
-    let names: BTreeSet<_> = dir
-        .iter()
+/// The names in the merged directory `dir`, sorted.
+pub(super) fn names(dir: &Merge<Tree>) -> BTreeSet<RepoPathComponentBuf> {
+    dir.iter()
         .flat_map(|tree| {
             tree.entries_non_recursive()
                 .map(|entry| entry.name().to_owned())
         })
-        .collect();
+        .collect()
+}
+
+/// What `name` is in the merged directory `dir`, and whether it is an executable file; `None` when
+/// the directory doesn't have it.
+pub(super) fn entry_kind(dir: &Merge<Tree>, name: &RepoPathComponent) -> Option<(EntryKind, bool)> {
+    let value = dir.value(name);
+    Some(match value.as_resolved() {
+        Some(None) => return None,
+        Some(Some(TreeValue::Tree(_))) => (EntryKind::Directory, false),
+        Some(Some(TreeValue::File { executable, .. })) => (EntryKind::File, *executable),
+        Some(Some(TreeValue::Symlink(_))) => (EntryKind::Symlink, false),
+        Some(Some(TreeValue::GitSubmodule(_))) => (EntryKind::Submodule, false),
+        None if value.is_tree() => (EntryKind::Directory, false),
+        None => (EntryKind::Conflict, false),
+    })
+}
+
+/// The entries of the merged directory `dir`, directories first: those of its first
+/// `max_entries` names, and whether there are more.
+fn list(dir: &Merge<Tree>, max_entries: usize) -> ApiResult<(Vec<DirEntry>, bool)> {
+    let names = names(dir);
     let mut entries = Vec::with_capacity(names.len().min(max_entries));
     let mut truncated = false;
     for name in names {
         job::check()?;
-        let value = dir.value(&name);
-        let (kind, executable) = match value.as_resolved() {
-            Some(None) => continue,
-            Some(Some(TreeValue::Tree(_))) => (EntryKind::Directory, false),
-            Some(Some(TreeValue::File { executable, .. })) => (EntryKind::File, *executable),
-            Some(Some(TreeValue::Symlink(_))) => (EntryKind::Symlink, false),
-            Some(Some(TreeValue::GitSubmodule(_))) => (EntryKind::Submodule, false),
-            None if value.is_tree() => (EntryKind::Directory, false),
-            None => (EntryKind::Conflict, false),
+        let Some((kind, executable)) = entry_kind(dir, &name) else {
+            continue;
         };
         if entries.len() == max_entries {
             truncated = true;

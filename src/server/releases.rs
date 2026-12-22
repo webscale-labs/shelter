@@ -443,7 +443,7 @@ async fn maintained(
 }
 
 /// The published releases of the project `row`, newest first.
-fn published(row: &project::Model) -> Select<release::Entity> {
+pub(crate) fn published(row: &project::Model) -> Select<release::Entity> {
     release::Entity::find()
         .filter(release::Column::ProjectId.eq(row.id.clone()))
         .filter(release::Column::State.eq(ReleaseState::Published))
@@ -927,6 +927,8 @@ async fn set_wiki(
     .update(&txn)
     .await?;
     txn.commit().await?;
+    // An open page of the wiki may show another version now.
+    state.live.touch(path.as_str()).await;
     tracing::info!(project = %path, tag = written.tag, user = %caller.id, "set the wiki version of a release");
     view(state, caller, path, row, written).await
 }
@@ -1060,6 +1062,10 @@ async fn save(
         release_pins::store(&txn, &written.id, planned.as_ref()).await?;
     }
     txn.commit().await?;
+    if publish {
+        // It is the latest version of the wiki now.
+        state.live.touch(path.as_str()).await;
+    }
     view(state, caller, path, row, written).await
 }
 

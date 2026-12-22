@@ -82,7 +82,13 @@ A **project reference** (`PROJECT`) names a project on a server:
 A project path has exactly two segments, `owner/name`. A subproject, such as a
 project's wiki, has the path `owner/name+wiki`; in a URL its `+` may also be
 written `%2B`. You can't create a subproject with `project create`, or move
-one with `project edit --path`.
+one with `project edit --path`. A maintainer sets up a project's wiki on its
+Wiki tab.
+
+`shl clone` clones into a directory with the name of the project, unless you
+give it a `DEST`. For a subproject the `+` becomes `-`, so
+`shl clone nea/shelter+wiki` clones into `shelter-wiki`. Cloning a project
+leaves its wiki out, and tells you the command that clones it.
 
 A `TARGET` is the name of a Shelter remote of the workspace, or a project
 reference. Without one, `project` commands use the workspace's default

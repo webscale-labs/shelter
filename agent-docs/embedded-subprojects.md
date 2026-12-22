@@ -1,6 +1,6 @@
 # Embedded Subprojects and Wikis (Design)
 
-Status: Paths (S1), the lifecycle (S2), roles and rules (S3), shared proposals (S4), and release pins (R1) are implemented: a subproject path is valid everywhere, a subproject moves and goes with its parent, follows the parent's roles and merge rules, shows its proposals with the parent's, and each release of the parent can pin a version of its wiki. Nothing creates a wiki for users yet. The rest is design. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
+Status: Paths (S1), the lifecycle (S2), roles and rules (S3), shared proposals (S4), release pins (R1), and setting up and reading a wiki (W1) are implemented: a subproject path is valid everywhere, a subproject moves and goes with its parent, follows the parent's roles and merge rules, shows its proposals with the parent's, each release of the parent can pin a version of its wiki, and the parent's Wiki tab shows the pages of each version. Editing on the web and search are design. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
 
 ## Decisions
 
@@ -18,13 +18,13 @@ Status: Paths (S1), the lifecycle (S2), roles and rules (S3), shared proposals (
 - The path says that a project is a subproject and which parent it has. `projects.parent_id` is derived from the path, because the server rebuilds missing `projects` rows from the stored paths at startup.
 - A subproject never exists without its parent. The storage insert requires the parent in the same statement. Moving or renaming the parent moves its subprojects, and deleting it deletes their stored repositories, in the same transaction, whatever deletion the subproject has scheduled or cancelled itself. The `projects` rows follow in a second transaction; after a stop between the two, `projects::reconcile` repairs them at the next start.
 - Creating, moving, and deleting any project runs in a task of its own (`projects::create`, `update`, `delete`, `delete_due`, and `subprojects::create`), so a request that is dropped still writes the rows. A project or subproject whose row can't be written is deleted again, so it can be created once more. The row of a deleted subproject can stay behind if its deletion fails. The parent's pages leave out a row that storage has no project for (`subprojects::family`), and a new wiki can take its path.
-- `subprojects::create` (`src/server/subprojects.rs`) creates an empty subproject in the parent's object format. It has no route or RPC; "Set up wiki" (W1) will call it.
+- `subprojects::create` (`src/server/subprojects.rs`) creates an empty subproject in the parent's object format. Only "Set up wiki" ([below](#setting-up)) calls it.
 - A maintainer of the parent can schedule the deletion of a subproject by itself, with the seven-day delay of a project.
 - The kind follows from the slug while `wiki` is the only one. When a project may have two subprojects of one kind, `ProjectConfig` gains an optional kind that defaults to the slug, so existing wikis need no migration.
 - `is_valid_project_path` (`crates/shelter-proto/src/http.rs`) accepts one `+` with a valid slug after the name, and `SubprojectKind` maps the slug to its kind. `Registry::create` and `Registry::update` refuse to create a project with a `+`, to move one to such a path, and to move a subproject by itself. The path rules are in `docs/protocol/specification.md` §2.9.
 - `projects::governing` resolves a project to the one that holds its owner, collaborators, and merge rules: its parent, or itself. `projects::role_of` (and so `can_maintain` and `project_admin`), `maintainer_ids`, and `merge_rules` use it, and so does the list of people an issue can be assigned to. They read the parent's rows on each request, so a change there holds in the subproject at once.
 - The owner, collaborators, `trunk_merge_*`, and `trunk_moved_by_admin_push` of a subproject's own rows are never used. Adding a collaborator to a subproject fails, and so does saving a merge rule for it. Both errors name the parent.
-- The description and the trunk bookmark are the subproject's own. As in any project, a maintainer changes the first, and a project admin the second. The web has no page for them yet, because the settings page of a subproject leads to the parent's.
+- The description and the trunk bookmark are the subproject's own. As in any project, a maintainer changes the first, and a project admin the second. The parent's settings page has a section for them, with the wiki's deletion (`src/server/settings_wiki.rs`, `src/components/settings-wiki.tsx`).
 - Project lists (home, command palette, profiles, and the protocol's listing) leave subprojects out in their queries, so pages stay full. Only the listing for `projects::reconcile` has them (`Listing::WithSubprojects`). The protocol's `GET` of a project names its subprojects, so `shl project delete` can say what goes too.
 
 ### Release pins
@@ -91,12 +91,12 @@ The other refusals are `400 bad_wiki_version`, `404 wiki_not_found`, and `404 wi
 | Page | Result |
 | --- | --- |
 | `/code`, `/changes`, `/compare` | The wiki's own, under the parent's header, with a line that names the wiki |
-| `/` | The wiki's `/code`, until W1 adds the parent's `/wiki`. Then `home` in `src/server/subprojects.rs` returns that instead |
+| `/` | The parent's Wiki tab |
 | `/proposals`, `/proposals/new` | The parent's list with the filter Wiki |
-| `/proposals/N`, `/issues`, `/releases`, `/settings`, and below | The same page of the parent |
+| `/proposals/N`, `/issues`, `/releases`, `/settings`, `/wiki`, and below | The same page of the parent |
 | `/flake` and below | The parent's Flake page, without the revision, which is one of the wiki |
 
-Git, `shl`, and REST addresses of a subproject don't redirect.
+Git, `shl`, and REST addresses of a subproject don't redirect. On the wiki's own pages and on the Wiki tab, the parent's header marks the Wiki tab, and its Clone button has the address of the wiki.
 
 ### Merge rules
 
@@ -107,11 +107,50 @@ Subprojects use the parent's merge role, approval, signature, and conflict rules
 
 ## Wiki
 
+The code is `src/server/wiki.rs` (`$/wiki`), `src/server/repo/pages.rs`, and `src/components/wiki/`.
+
+### Setting up
+
+Everyone sees the Wiki tab once the project has a wiki. Before that only maintainers see it, with the button "Set up wiki".
+
+- Setting up creates the wiki with the trunk bookmark `main` and one commit, which adds a home page (`README.md`) that says how pages work. Shelter signs the commit for the maintainer, like the first commit of a project. Trunk rules don't stop it: a maintainer who isn't a project admin can set up a wiki too, but only its first commit, and only onto a trunk that doesn't exist yet.
+- It does only what is missing. After a failure, the tab says that the wiki has no pages and offers "Add the first page", which finishes the job. Of two maintainers who set it up at once, both succeed, and there is one page.
+- With a signing key that was replaced, the server refuses before it creates anything.
+- A project that needs the signature of a user on each change gets a wiki without a page, and the tab shows the commands for the first push.
+
 ### Reading
 
-- The Wiki tab opens the latest release's pinned version, or trunk when there is no release.
-- The version selector lists releases, trunk, and a field for any change ID. All of them refer to the wiki's history.
-- The page tree comes from the folders and Markdown files. Search covers the selected version.
+The address of a page is `/{owner}/{project}/wiki/{version}/{page}`. `/wiki` is the home page of `latest`. Changing the version keeps the page.
+
+`Wiki::version` says what a version means, in this order:
+
+| Version | Shows |
+| --- | --- |
+| `latest` | The version that the newest release pins. Trunk when there is no release, or when that release has no wiki version; the page says which of them it is |
+| `trunk` | The wiki's trunk bookmark, whatever its name |
+| A release tag | The version that the release pins |
+| A change ID or commit ID, or a unique prefix | That commit |
+
+- A release with the tag `latest` or `trunk` is at `tag:latest` or `tag:trunk`. A tag with a `/` has it as `%2F`.
+- Bookmarks and revsets are no versions. Anyone can push a bookmark, and its name could look like a release.
+- A version that can't be read is never replaced with another one. The page says why: nothing has the name, the ID is ambiguous, the release has no wiki version, or its bookmark has conflicts or is gone.
+- A version outside the history of the wiki's trunk has a warning that nobody may have reviewed it, with a link that compares it with trunk.
+
+**Pages.** `repo/pages.rs` has the one rule for addresses, the page tree, and links between pages:
+
+- Each file that ends in `.md` is a page. Its address is its path without `.md`. The address of a `README.md` is its folder.
+- When two things would have one address, the page has the longer one. With `a/b.md` and `a/b/README.md`, the second is at `a/b/README`.
+- Names must match exactly, also in upper and lower case. Only `README.md` may be spelled in another case.
+- Symlinks aren't followed.
+- The page tree lists at most 2,000 pages. The others still open from links.
+
+The tree, the page, and its links are read at one commit. `wiki_page` returns the first two, and `wiki_links` resolves the links and images of the page. Images are shown from the same commit. A link to another file of the wiki opens it in the wiki's code page, and a broken link is marked as one.
+
+The page says so when its file has conflicts (with the conflict), isn't text, or is over 1 MiB. A page that the version doesn't have names the versions that have it, out of trunk and the newest 20 releases.
+
+An open page refreshes after a push to the wiki, a merge, a new release, and a change of a release's wiki version. REST has no pages of its own: read the files of `owner/name+wiki`.
+
+Search over the pages of a version is W3.
 
 ### Editing on the web
 
@@ -130,7 +169,7 @@ shl pr                 # propose to the wiki's trunk
 shl pr --to v0.4.2     # propose to an older release's docs
 ```
 
-The default destination is `shelter-wiki`. It is a separate checkout: cloning the parent doesn't download the wiki, and `shl clone` mentions that there is one.
+The default destination is `shelter-wiki`. It is a separate checkout: cloning the parent doesn't download the wiki, and `shl clone` names the command that does.
 
 ## Figma changes
 

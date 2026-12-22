@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
-use shelter_proto::http::{error_code, is_valid_project_segment};
+use shelter_proto::http::{error_code, is_valid_project_segment, split_subproject_path};
 use shelter_proto::pb;
 use treat::FailureStatus;
 use treat::IntoError as _;
@@ -16,12 +16,13 @@ use crate::AppState;
 use crate::server::auth::SignedIn;
 use crate::server::entities::{label, project, user};
 use crate::server::enums::{ProjectRole, ProjectVisibility};
-use crate::server::error::ApiError;
+use crate::server::error::{ApiError, ApiResult};
 use crate::server::new_project::bad_project_name;
 use crate::server::projects::{self, MergeRules, can_maintain};
 use crate::server::proposals::links;
 use crate::server::settings_deletion::{cancel_deletion, deletion_due, schedule_deletion};
 use crate::server::settings_issue_types::{self, IssueFieldInput, SettingsIssueType};
+use crate::server::subprojects;
 
 #[treat::schema]
 pub struct GeneralSettings {
@@ -63,6 +64,8 @@ pub struct DangerSettings {
     /// The viewer is a project admin, and the project no subproject, which follows its parent.
     pub can_change_visibility: bool,
     pub delete_at: Option<DateTime<Utc>>,
+    /// The path of the project's wiki, which moves and goes with it.
+    pub wiki: Option<String>,
 }
 
 async fn authorized_project(
@@ -114,18 +117,9 @@ pub async fn general_settings(
     let can_edit_trunk = projects::project_admin(&state.db, &project.id, viewer).await?;
     let rules = projects::merge_rules(&state.db, &project).await?;
     let path = projects::storage_path(&project)?;
-    let refs = crate::server::reads::refs(state, &path)
+    let bookmarks = bookmark_choices(state, &project)
         .await
         .map_err(ApiError::into_error)?;
-    let mut bookmarks: Vec<String> = refs
-        .bookmarks
-        .into_iter()
-        .filter(|r| !r.conflicted)
-        .map(|r| r.name)
-        .collect();
-    if !bookmarks.contains(&project.default_bookmark) {
-        bookmarks.insert(0, project.default_bookmark.clone());
-    }
     Ok(Some(GeneralSettings {
         id: project.id.into_string(),
         parent: path.parent().map(str::to_owned),
@@ -141,6 +135,26 @@ pub async fn general_settings(
         admin_push: rules.admin_push,
         can_edit_trunk,
     }))
+}
+
+/// The bookmarks that can be the trunk of `project`: those without a conflict, and the current one,
+/// which may not exist yet.
+pub(crate) async fn bookmark_choices(
+    state: &AppState,
+    project: &project::Model,
+) -> ApiResult<Vec<String>> {
+    let path = projects::storage_path(project).map_err(ApiError::internal)?;
+    let refs = crate::server::reads::refs(state, &path).await?;
+    let mut bookmarks: Vec<String> = refs
+        .bookmarks
+        .into_iter()
+        .filter(|r| !r.conflicted)
+        .map(|r| r.name)
+        .collect();
+    if !bookmarks.contains(&project.default_bookmark) {
+        bookmarks.insert(0, project.default_bookmark.clone());
+    }
+    Ok(bookmarks)
 }
 
 #[treat::schema]
@@ -209,46 +223,30 @@ async fn apply_settings(
         .with_status(FailureStatus::BAD_REQUEST)
         .into());
     }
-    if (rules_changed || form.default_bookmark != project.default_bookmark)
+    if rules_changed
         && !projects::project_admin(&state.db, &project.id, viewer)
             .await
             .map_err(treat::Error::from)?
     {
-        return Err(treat::Error::public(
-            "Only project admins can change trunk rules and the trunk bookmark",
-        )
-        .with_status(FailureStatus::FORBIDDEN)
-        .into());
+        return Err(admins_only().into());
     }
-    if form.default_bookmark != project.default_bookmark {
-        let refs = crate::server::reads::refs(state, &path).await?;
-        if !refs
-            .bookmarks
-            .iter()
-            .any(|r| r.name == form.default_bookmark && !r.conflicted)
-        {
-            return Err(field_issue(
-                "unknown_bookmark",
-                "Choose an existing, unconflicted bookmark",
-            )
-            .at(treat::field!(SaveProjectSettings.default_bookmark))
-            .into());
-        }
-    }
-    // An unchanged bookmark stays out of the update, so it cannot undo a concurrent change.
-    let default_bookmark =
-        (form.default_bookmark != project.default_bookmark).then_some(form.default_bookmark);
-    projects::update(
+    save_details(
         state,
-        &path,
-        Ok(Some(projects::storage_id(&project))),
-        pb::UpdateProjectRequest {
-            description: Some(form.description.trim().to_owned()),
-            default_bookmark,
-            ..Default::default()
-        },
+        viewer,
+        &project,
+        &form.description,
+        &form.default_bookmark,
     )
-    .await?;
+    .await
+    .map_err(|err| {
+        if err.code != "unknown_bookmark" {
+            return err.into();
+        }
+        treat::form::ActionError::from(
+            field_issue(err.code, err.message)
+                .at(treat::field!(SaveProjectSettings.default_bookmark)),
+        )
+    })?;
     if !rules_changed {
         return Ok(());
     }
@@ -267,6 +265,49 @@ async fn apply_settings(
     .update(&state.db)
     .await
     .map_err(treat::Error::from)?;
+    Ok(())
+}
+
+fn admins_only() -> ApiError {
+    ApiError::forbidden("Only project admins can change trunk rules and the trunk bookmark")
+}
+
+/// Saves the description and the trunk bookmark of `project`, which `viewer` maintains. Another
+/// bookmark needs a project admin (`forbidden`), and must exist without a conflict
+/// (`unknown_bookmark`).
+pub(crate) async fn save_details(
+    state: &AppState,
+    viewer: &user::Model,
+    project: &project::Model,
+    description: &str,
+    default_bookmark: &str,
+) -> ApiResult<()> {
+    let path = projects::storage_path(project).map_err(ApiError::internal)?;
+    let moved = default_bookmark != project.default_bookmark;
+    if moved {
+        if !projects::project_admin(&state.db, &project.id, viewer).await? {
+            return Err(admins_only());
+        }
+        let refs = crate::server::reads::refs(state, &path).await?;
+        if !refs
+            .bookmarks
+            .iter()
+            .any(|r| r.name == default_bookmark && !r.conflicted)
+        {
+            return Err(ApiError::bad_request(
+                "unknown_bookmark",
+                "Choose an existing, unconflicted bookmark",
+            ));
+        }
+    }
+    let request = pb::UpdateProjectRequest {
+        description: Some(description.trim().to_owned()),
+        // An unchanged bookmark stays out of the update, so it cannot undo a concurrent change.
+        default_bookmark: moved.then(|| default_bookmark.to_owned()),
+        ..Default::default()
+    };
+    let id = Ok(Some(projects::storage_id(project)));
+    projects::update(state, &path, id, request).await?;
     Ok(())
 }
 
@@ -320,9 +361,13 @@ pub async fn save_project_issue_type(
     Err(treat::redirect_local(settings_href(&project, "issue-types")?).into())
 }
 
-/// The settings page of `project`, at its part `section`.
+/// The settings page of `project`, at its part `section`. The settings of a subproject are the
+/// part of its parent's page that has the name of its slug.
 fn settings_href(project: &project::Model, section: &str) -> treat::Result<String> {
     let path = projects::storage_path(project)?;
+    let slug = split_subproject_path(path.as_str()).map(|(_, slug)| slug);
+    let section = slug.unwrap_or(section);
+    let path = path.root();
     let page = treat::href!(
         "/[owner]/[project]/settings",
         owner = path.owner(),
@@ -344,10 +389,12 @@ pub async fn danger_settings(
         && projects::can_move(&state.db, &project.id, viewer.user()).await?;
     let can_change_visibility = project.parent_id.is_none()
         && projects::project_admin(&state.db, &project.id, viewer.user()).await?;
+    let wiki = subprojects::wiki(&state.db, &project).await?;
     Ok(Some(DangerSettings {
         can_rename,
         visibility: project.visibility,
         can_change_visibility,
+        wiki: wiki.map(|wiki| wiki.path),
         delete_at: deletion_due(state, &project)
             .await
             .map_err(ApiError::into_error)?,

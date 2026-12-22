@@ -251,6 +251,9 @@ pub struct Page<T> {
     pub more: bool,
 }
 
+/// How long [`Snapshot::last_change`] looks.
+const LAST_CHANGE_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Most commits of a log's revset that [`Snapshot::log`] counts.
 pub const MAX_LOG_COUNT: usize = 10_000;
 
@@ -504,6 +507,35 @@ impl Snapshot {
             })
         })
         .await
+    }
+
+    /// The newest commit in the history of `commit` that changed `file`, or a path below it;
+    /// `None` also when it isn't found within [`LAST_CHANGE_TIMEOUT`].
+    pub async fn last_change(
+        &self,
+        commit: &CommitId,
+        file: &RepoPath,
+    ) -> Result<Option<CommitInfo>, ResolveError> {
+        let repo = self.repo.clone();
+        let revset = format!("::commit_id({})", commit.hex());
+        let file = file.to_owned();
+        let timeout = self.timeout().min(LAST_CHANGE_TIMEOUT);
+        let found = job::run(&self.project, Some(timeout), move || {
+            let expression = parse(&repo, &revset)?.filtered(RevsetFilterPredicate::File(
+                FilesetExpression::prefix_path(file),
+            ));
+            let evaluated = expression.evaluate(repo.repo.as_ref())?;
+            futures::executor::block_on(async {
+                match evaluated.stream().next().await {
+                    Some(id) => Ok(Some(commit_info(&repo, &id?).await?)),
+                    None => Ok(None),
+                }
+            })
+        });
+        match found.await {
+            Err(ResolveError::Timeout) => Ok(None),
+            found => found,
+        }
     }
 
     /// The number of commits of `revset`, counting no further than `max`: `(max, true)` when it

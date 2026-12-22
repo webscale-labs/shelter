@@ -14,8 +14,9 @@
 //! parent's pages show them together. [`locate`] finds the repository of a proposal by its number.
 //! A subproject has no issues of its own.
 //!
-//! The web shows a subproject under its parent's URL and header. Only its `code`, `changes`, and
-//! `compare` pages keep its own path; [`page_redirect`] leads the others to the parent's.
+//! The web shows a subproject under its parent's URL and header: the pages of the wiki are the
+//! parent's `/wiki` ([`crate::server::wiki`]). Only the `code`, `changes`, and `compare` pages keep
+//! the path of the subproject; [`page_redirect`] leads the others to the parent's.
 
 use std::sync::Arc;
 
@@ -118,13 +119,12 @@ pub async fn locate<C: ConnectionTrait>(
         .await
 }
 
-/// Where `/{owner}/{project}+wiki` leads: the wiki's code, until the parent has a Wiki tab. The
-/// tab then replaces it here.
-fn home(wiki: &ProjectPath, _parent: &ProjectPath) -> treat::Result<String> {
+/// The Wiki tab of the project at `parent`, where `/{owner}/{project}+wiki` leads too.
+pub fn home(parent: &ProjectPath) -> treat::Result<String> {
     treat::href!(
-        "/[owner]/[project]/code",
-        owner = wiki.owner(),
-        project = wiki.name()
+        "/[owner]/[project]/wiki",
+        owner = parent.owner(),
+        project = parent.name()
     )
 }
 
@@ -167,13 +167,13 @@ pub fn page_redirect(uri: &Uri) -> treat::Result<Option<String>> {
     };
     let (section, below) = page.split_once('/').unwrap_or((page, ""));
     Ok(Some(match (section, below) {
-        ("", _) => home(&path, &parent)?,
+        ("", _) => home(&parent)?,
         ("proposals", "") => with_query(format!("{base}/proposals?repo={slug}"), '&'),
         // The query names a bookmark of the subproject, and the web proposes only the parent's.
         ("proposals", "new") => format!("{base}/proposals?repo={slug}"),
         // The rest of the path is a revision of the subproject.
         ("flake", _) => format!("{base}/flake"),
-        ("issues" | "proposals" | "releases" | "settings", _) => {
+        ("issues" | "proposals" | "releases" | "settings" | "wiki", _) => {
             with_query(format!("{base}/{page}"), '?')
         }
         _ => return Ok(None),

@@ -158,9 +158,13 @@ fn git_format() -> pb::ObjectFormat {
     }
 }
 
-/// Writes one commit with `files` on the root commit of the new project at `path`, authored by
-/// `author` and signed by the server, and publishes the project's default bookmark at it.
-async fn first_commit(
+/// Writes one commit with `files` on the root commit of the project at `path`, which has no trunk
+/// yet, authored by `author` and signed by the server, and publishes the project's default
+/// bookmark at it. If the bookmark exists by then, it stays where it is (`409 stale_state`). The
+/// caller has checked that the server can sign ([`ServerSigner::ensure_current`]).
+///
+/// [`ServerSigner::ensure_current`]: crate::server::server_signing::ServerSigner::ensure_current
+pub(crate) async fn first_commit(
     state: &AppState,
     path: &ProjectPath,
     author: &user::Model,
@@ -263,7 +267,7 @@ async fn first_commit(
         return Err(ApiError::conflict(
             "stale_state",
             if stale {
-                format!("{bookmark} was pushed while the project was being created")
+                format!("{bookmark} was pushed to {path} in the meantime")
             } else {
                 response.message
             },
@@ -277,7 +281,7 @@ async fn first_commit(
     Ok(())
 }
 
-fn readme(name: &str, description: &str) -> String {
+pub(crate) fn readme(name: &str, description: &str) -> String {
     if description.is_empty() {
         format!("# {name}\n")
     } else {

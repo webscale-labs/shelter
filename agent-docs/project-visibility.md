@@ -29,7 +29,7 @@ Creating a project at a taken path, or moving one there, still fails with `proje
 
 | Surface | Code |
 | --- | --- |
-| Page and browser RPCs | `reads.rs`, `compare.rs`, `issues.rs`, `releases.rs`, `proposals/rpc.rs`, `ci.rs`, `ci_automation.rs`, `live.rs`, `work_item_search.rs`, `projects::project_header` |
+| Page and browser RPCs | `reads.rs`, `compare.rs`, `issues.rs`, `releases.rs`, `wiki.rs`, `settings_wiki.rs`, `proposals/rpc.rs`, `ci.rs`, `ci_automation.rs`, `live.rs`, `work_item_search.rs`, `projects::project_header` |
 | REST, with release downloads and the Nix cache | `rest.rs` (`project_get` and `write`) |
 | Protocol | `api.rs`: every endpoint, and the project list |
 | Git Smart HTTP | `git_http::serve` |

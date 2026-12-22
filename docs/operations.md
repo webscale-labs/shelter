@@ -47,6 +47,12 @@ never requires checks, and the server runs no sandbox jobs for it. A bookmark of
 the wiki that a release shows (its wiki version) takes direct pushes only under
 the same Trunk rules, and nobody can delete it until no release shows it.
 
+A project maintainer sets the wiki up on the project's Wiki tab, which writes
+its first page. If the project accepts signatures of users only, the wiki starts
+without a page, and the tab shows how a project admin pushes the first one. The
+project's settings page has a section for the wiki: its description, its trunk
+bookmark, and its deletion, which waits seven days like that of a project.
+
 ### API tokens
 
 An API token is a random 256-bit secret; the server keeps only its SHA-256
@@ -88,7 +94,7 @@ needs a token too.
 ### Commit signing key
 
 Shelter signs the commits it writes for users (the first commit of a new
-project, and signed changes that a merge rebases or squashes) with the
+project or wiki, and signed changes that a merge rebases or squashes) with the
 ed25519 key in `commit-signing.key` in the data directory, created on the
 first start. Back the file up with the database, and keep it secret: whoever
 has it can sign commits that verify with Shelter's public key. The server

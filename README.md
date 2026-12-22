@@ -50,7 +50,7 @@ Here is how the finished app compares to the End of Semester MVP and tech stack 
 
 ### Still out of scope
 
-- Intentional MVP exclusions that remain unbuilt: no wiki repositories or pages, no web file or README editing, no user or email notifications, no multi-tenancy, no homepage inbox or feedback form, no secret management, pipelines, or pushing to external Nix caches. The whole site remains invite-only behind GitHub OAuth sign-in.
+- Intentional MVP exclusions that remain unbuilt: no web editing of files, READMEs, or wiki pages, no user or email notifications, no multi-tenancy, no homepage inbox or feedback form, no secret management, pipelines, or pushing to external Nix caches. The whole site remains invite-only behind GitHub OAuth sign-in.
 - CI test formatting and release signing: sandboxed CI runs Nix flake evaluation, builds, and checks with captured logs and pass/fail status rather than parsing a custom structured unit-test JSON format. Release downloads don't yet have a separate release-signing key or `shelter verify` tool.
 
 ## Features

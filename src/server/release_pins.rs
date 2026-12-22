@@ -396,7 +396,7 @@ fn names_commit(revision: &str, commit: &CommitId) -> bool {
 
 /// Those of `commits` that aren't in the history of the wiki's trunk, so that nobody may have
 /// reviewed them. A wiki without a trunk has none of them there.
-async fn outside_trunk(
+pub(crate) async fn outside_trunk(
     snapshot: &Snapshot,
     commits: HashSet<CommitId>,
 ) -> ApiResult<HashSet<CommitId>> {
@@ -421,12 +421,12 @@ async fn outside_trunk(
     outside.await?.map_err(|err: IndexError| jj_err(err))
 }
 
-async fn snapshot(state: &AppState, wiki: &project::Model) -> ApiResult<Snapshot> {
+pub(crate) async fn snapshot(state: &AppState, wiki: &project::Model) -> ApiResult<Snapshot> {
     let path = projects::storage_path(wiki).map_err(ApiError::internal)?;
     state.registry.snapshot(&path).await
 }
 
-fn bookmarks(snapshot: &Snapshot) -> BTreeMap<String, RefTarget> {
+pub(crate) fn bookmarks(snapshot: &Snapshot) -> BTreeMap<String, RefTarget> {
     let bookmarks = snapshot.refs().bookmarks.into_iter();
     bookmarks.map(|found| (found.name, found.target)).collect()
 }
@@ -561,14 +561,7 @@ pub async fn shown(
     let Some(wiki) = subprojects::wiki(&state.db, project).await? else {
         return Ok(HashMap::new());
     };
-    let pins = release_subproject_pin::Entity::find()
-        .filter(release_subproject_pin::Column::SubprojectId.eq(wiki.id.clone()))
-        .filter(
-            release_subproject_pin::Column::ReleaseId
-                .is_in(releases.iter().map(|release| release.id.clone())),
-        )
-        .all(&state.db)
-        .await?;
+    let pins = pins(state, &wiki, releases).await?;
     if pins.is_empty() {
         return Ok(HashMap::new());
     }
@@ -584,7 +577,32 @@ pub async fn shown(
             None
         }
     };
-    let bookmarks = snapshot.as_ref().map(bookmarks).unwrap_or_default();
+    show(snapshot.as_ref(), pins).await
+}
+
+/// The pins of `releases` in the wiki `wiki`.
+pub(crate) async fn pins(
+    state: &AppState,
+    wiki: &project::Model,
+    releases: &[release::Model],
+) -> ApiResult<Vec<release_subproject_pin::Model>> {
+    Ok(release_subproject_pin::Entity::find()
+        .filter(release_subproject_pin::Column::SubprojectId.eq(wiki.id.clone()))
+        .filter(
+            release_subproject_pin::Column::ReleaseId
+                .is_in(releases.iter().map(|release| release.id.clone())),
+        )
+        .all(&state.db)
+        .await?)
+}
+
+/// What the releases of `pins` show of their wiki, read from its `snapshot`; without one, their
+/// commits are unknown.
+pub(crate) async fn show(
+    snapshot: Option<&Snapshot>,
+    pins: Vec<release_subproject_pin::Model>,
+) -> ApiResult<HashMap<ReleaseId, Shown>> {
+    let bookmarks = snapshot.map(bookmarks).unwrap_or_default();
     let mut found = Vec::with_capacity(pins.len());
     for pin in pins {
         let commit = match &pin.bookmark {
@@ -593,13 +611,13 @@ pub async fn shown(
                 .and_then(|target| target.as_normal().cloned()),
             None => pin.commit_id.as_deref().and_then(CommitId::try_from_hex),
         };
-        let commit = match (&snapshot, commit) {
+        let commit = match (snapshot, commit) {
             (Some(snapshot), Some(id)) => snapshot.commit(&id).await.ok(),
             _ => None,
         };
         found.push((pin, commit));
     }
-    let outside = match &snapshot {
+    let outside = match snapshot {
         Some(snapshot) => {
             let commits = found.iter().flat_map(|(_, commit)| commit);
             outside_trunk(snapshot, commits.map(|commit| commit.id.clone()).collect()).await?

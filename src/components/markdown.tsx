@@ -21,40 +21,82 @@ import {
  * HTML comments are left out, so a document can't run script or restyle the page.
  *
  * `resolveLink` and `resolveImage` turn a relative URL of the document into one the page can
- * use; they give `null` for a URL that must not be followed. Absolute `http`, `https` and
- * `mailto` URLs and `#` anchors are kept as they are.
+ * use; they give `null` for a URL that must not be followed. A link to something that doesn't
+ * exist can be marked as such (`MissingLink`). Absolute `http`, `https` and `mailto` URLs are kept
+ * as they are, and so are `#` anchors, unless `anchorPrefix` is set: then each heading gets an ID,
+ * its text as GitHub spells it after the prefix, and the anchors lead there. The prefix keeps the
+ * IDs that a document chooses apart from those of the page and from the browser's globals.
  */
 export function Markdown({
   text,
   resolveLink,
   resolveImage,
+  anchorPrefix,
 }: {
   text: string;
-  resolveLink: (url: string) => string | null;
+  resolveLink: (url: string) => LinkTarget;
   resolveImage: (url: string) => string | null;
+  anchorPrefix?: string;
 }) {
   const tree = markdownParser.parse(text);
-  const context: Context = { text, resolveLink, resolveImage };
+  const context: Context = { text, resolveLink, resolveImage, anchorPrefix, anchors: new Map() };
   return <div className="min-w-0 break-words">{blocks(tree.topNode, context)}</div>;
+}
+
+/** A link to something that doesn't exist; `href` is where it would be, if it can be anywhere. */
+export type MissingLink = { missing: true; href: string | null };
+
+export type LinkTarget = string | MissingLink | null;
+
+/**
+ * What a page has to know of the document `text` before it renders it: the relative URLs of its
+ * links and images, as `resolveLink` and `resolveImage` get them, and whether it starts with a
+ * heading of level 1.
+ */
+export function scanMarkdown(text: string): { targets: string[]; titled: boolean } {
+  const tree = markdownParser.parse(text);
+  const targets = new Set<string>();
+  tree.iterate({
+    enter: ({ name, node }) => {
+      if (name !== "Link" && name !== "Image") return;
+      const target = node.getChild("URL");
+      if (target === null) return;
+      const value = urlText(text.slice(target.from, target.to));
+      if (isRelative(value)) targets.add(value);
+    },
+  });
+  const first = children(tree.topNode).find((child) => child.name !== "CommentBlock");
+  return { targets: [...targets], titled: /^(ATX|Setext)Heading1$/.test(first?.name ?? "") };
 }
 
 const markdownParser = parser.configure(GFM);
 
 type Context = {
   text: string;
-  resolveLink: (url: string) => string | null;
+  resolveLink: (url: string) => LinkTarget;
   resolveImage: (url: string) => string | null;
+  anchorPrefix: string | undefined;
+  /** How often each heading ID was used so far. */
+  anchors: Map<string, number>;
 };
 
 const ABSOLUTE = /^(https?:|mailto:)/i;
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 
-function url(raw: string, resolve: (url: string) => string | null): string | null {
-  const value = raw.trim().replace(/^<|>$/g, "");
+function urlText(raw: string): string {
+  return raw.trim().replace(/^<|>$/g, "");
+}
+
+/** Whether `value` is relative to the document. `//host` is protocol-relative. */
+function isRelative(value: string): boolean {
+  return !value.startsWith("#") && !SCHEME.test(value) && !value.startsWith("//");
+}
+
+function url<T>(raw: string, resolve: (url: string) => T): T | string | null {
+  const value = urlText(raw);
   if (value.startsWith("#") || ABSOLUTE.test(value)) return value;
-  // Any other scheme (javascript:, data:, file:) is refused; `//host` is protocol-relative.
-  if (SCHEME.test(value) || value.startsWith("//")) return null;
-  return resolve(value);
+  // Any other scheme (javascript:, data:, file:) is refused, and so is another host.
+  return isRelative(value) ? resolve(value) : null;
 }
 
 const EMAIL = /^[\w.+-]+@[\w-]+(\.[\w-]+)+$/;
@@ -79,7 +121,9 @@ function children(node: SyntaxNode): SyntaxNode[] {
 
 /* The block-level children of a container: text between them is only whitespace. */
 function blocks(node: SyntaxNode, context: Context): React.ReactNode[] {
-  return children(node).map((child, index) => block(child, context, index));
+  return children(node)
+    .filter((child) => !MARKS.has(child.name))
+    .map((child, index) => block(child, context, index));
 }
 
 const HEADINGS = [TypographyH1, TypographyH2, TypographyH3, TypographyH4, TypographyH4, TypographyH4];
@@ -90,7 +134,7 @@ function block(node: SyntaxNode, context: Context, key: number): React.ReactNode
   if (heading) {
     const Heading = HEADINGS[Number(heading[1]) - 1];
     return (
-      <Heading key={key} className="mt-6 first:mt-0">
+      <Heading key={key} id={headingId(node, context)} className="mt-6 first:mt-0">
         {inline(node, context)}
       </Heading>
     );
@@ -151,6 +195,36 @@ function block(node: SyntaxNode, context: Context, key: number): React.ReactNode
     default:
       return <TypographyP key={key}>{inline(node, context)}</TypographyP>;
   }
+}
+
+/* The ID of a heading: its text in lower case, without punctuation, with `-` for each space, and a
+ * number after one that was used before, as on GitHub. */
+function headingId(node: SyntaxNode, context: Context): string | undefined {
+  if (context.anchorPrefix === undefined) return undefined;
+  const slug = plainText(node, context.text)
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\p{N}\p{Pc}\- ]/gu, "")
+    .replaceAll(" ", "-");
+  const used = context.anchors.get(slug) ?? 0;
+  context.anchors.set(slug, used + 1);
+  return `${context.anchorPrefix}${used === 0 ? slug : `${slug}-${used}`}`;
+}
+
+/* The text of `node` as a reader sees it, without its markup and the URLs of its links. */
+function plainText(node: SyntaxNode, source: string): string {
+  let output = "";
+  let at = node.from;
+  for (const child of children(node)) {
+    output += source.slice(at, child.from);
+    at = child.to;
+    if (MARKS.has(child.name) || child.name === "LinkTitle") continue;
+    if (child.name === "URL" && (node.name === "Link" || node.name === "Image")) continue;
+    if (child.name === "Escape") output += source.slice(child.from + 1, child.to);
+    else if (child.name === "Entity") output += decodeEntity(source.slice(child.from, child.to));
+    else output += plainText(child, source);
+  }
+  return output + source.slice(at, node.to);
 }
 
 /* A list item's marker is left to the list; a tight item's paragraph renders inline. */
@@ -294,12 +368,35 @@ function link(node: SyntaxNode, context: Context, key: number): React.ReactNode 
   const marks = children(node).filter((child) => child.name === "LinkMark");
   const target = node.getChild("URL");
   const label = inlineRange(node, context, marks[0]?.to ?? node.from, marks[1]?.from ?? node.to);
-  const href = target ? url(context.text.slice(target.from, target.to), context.resolveLink) : null;
-  if (!href) return <React.Fragment key={key}>{label}</React.Fragment>;
+  const found = target ? url(context.text.slice(target.from, target.to), context.resolveLink) : null;
+  if (!found) return <React.Fragment key={key}>{label}</React.Fragment>;
+  if (typeof found !== "string") return missingLink(found, label, key);
+  const { anchorPrefix } = context;
+  const anchor = anchorPrefix !== undefined && found.length > 1 && found.startsWith("#");
   return (
-    <TypographyLink key={key} href={href}>
+    <TypographyLink key={key} href={anchor ? `#${anchorPrefix}${found.slice(1)}` : found}>
       {label}
     </TypographyLink>
+  );
+}
+
+function missingLink({ href }: MissingLink, label: React.ReactNode[], key: number): React.ReactNode {
+  const className = "rounded-[2px] text-destructive underline decoration-dashed underline-offset-4 focus-ring";
+  const title = "This link leads nowhere";
+  const content = (
+    <>
+      {label}
+      <span className="sr-only"> (broken link)</span>
+    </>
+  );
+  return href === null ? (
+    <span key={key} title={title} className={className}>
+      {content}
+    </span>
+  ) : (
+    <a key={key} href={href} title={title} className={className}>
+      {content}
+    </a>
   );
 }
 

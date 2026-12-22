@@ -1,8 +1,8 @@
 //! The key this server signs commits with, and what is known of each signature.
 //!
-//! The server writes commits for signed-in users: the first commit of a new project, and the
-//! commits a merge rebases or squashes. It signs them with an ed25519 key of its own, in the form
-//! that Git and jj verify ([`crate::server::signing`]). A user's signature proves that the
+//! The server writes commits for signed-in users: the first commit of a new project or wiki, and
+//! the commits a merge rebases or squashes. It signs them with an ed25519 key of its own, in the
+//! form that Git and jj verify ([`crate::server::signing`]). A user's signature proves that the
 //! holder of their key signed that exact commit; the server's proves only that this server wrote
 //! the commit. [`crate::server::proposals::merge`] has the rule of which rewritten commits are
 //! signed.

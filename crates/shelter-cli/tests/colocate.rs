@@ -113,8 +113,8 @@ fn init_with_existing_git_repo() {
     assert_eq!(log.trim(), "initial");
 }
 
-/// Serves `alice/demo` (an empty project) and `alice/broken`, whose fetch
-/// fails.
+/// Serves `alice/demo` (an empty project), `alice/docs` with its wiki
+/// `alice/docs+wiki`, and `alice/broken`, whose fetch fails.
 fn start_mock_shelter_server() -> MockServer {
     const PROTOBUF: &str = "application/x-protobuf";
     let server_info = common::server_info(&["abort-record"]).encode_to_vec();
@@ -130,6 +130,13 @@ fn start_mock_shelter_server() -> MockServer {
     };
     let demo_info = project_info("alice/demo", 7);
     let broken_info = project_info("alice/broken", 8);
+    let wiki_info = project_info("alice/docs+wiki", 10);
+    let docs_info = pb::ProjectInfo {
+        // The hint uses the path of the wiki, and nothing else that a server sends.
+        subprojects: vec!["alice/docs+notes".into(), "alice/docs+wiki".into()],
+        ..pb::ProjectInfo::decode(&project_info("alice/docs", 9)[..]).unwrap()
+    }
+    .encode_to_vec();
     let mut empty_fetch = pb::FetchResponseHeader {
         view: Some(pb::View::default()),
         partial: false,
@@ -150,9 +157,18 @@ fn start_mock_shelter_server() -> MockServer {
                 ("GET", "/api/shelter/v1/projects/alice/broken") => {
                     ("200 OK", PROTOBUF, broken_info.clone())
                 }
-                ("POST", "/api/shelter/v1/projects/alice/demo/fetch") => {
-                    ("200 OK", "application/x-shelter-fetch", empty_fetch.clone())
+                ("GET", "/api/shelter/v1/projects/alice/docs") => {
+                    ("200 OK", PROTOBUF, docs_info.clone())
                 }
+                ("GET", "/api/shelter/v1/projects/alice/docs+wiki") => {
+                    ("200 OK", PROTOBUF, wiki_info.clone())
+                }
+                (
+                    "POST",
+                    "/api/shelter/v1/projects/alice/demo/fetch"
+                    | "/api/shelter/v1/projects/alice/docs/fetch"
+                    | "/api/shelter/v1/projects/alice/docs+wiki/fetch",
+                ) => ("200 OK", "application/x-shelter-fetch", empty_fetch.clone()),
                 ("POST", "/api/shelter/v1/projects/alice/broken/fetch") => {
                     ("500 Internal Server Error", "text/plain", b"boom".to_vec())
                 }
@@ -160,6 +176,39 @@ fn start_mock_shelter_server() -> MockServer {
             },
         )
     })
+}
+
+/// The hint takes the wiki from what cloning reads anyway.
+#[test]
+fn clone_names_the_wiki_and_puts_it_beside_the_project() {
+    let server = start_mock_shelter_server();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let shl = Shl::new(dir, Some(TOKEN));
+    let hint = |stderr: &str| {
+        let line = stderr.lines().find(|line| line.starts_with("Hint: This project has a wiki"));
+        line.map(str::to_owned)
+    };
+
+    let docs = format!("{}/alice/docs", server.url);
+    let (_, stderr) = shl.ok(dir, &["clone", &docs]);
+    let expected =
+        format!("Hint: This project has a wiki. Clone it with `shl clone {docs}+wiki`");
+    assert_eq!(hint(&stderr), Some(expected), "{stderr}");
+    assert!(dir.join("docs/.jj").is_dir());
+
+    let wiki = format!("{docs}+wiki");
+    let (_, stderr) = shl.ok(dir, &["clone", &wiki]);
+    assert_eq!(hint(&stderr), None, "{stderr}");
+    assert!(stderr.contains(r#"into "docs-wiki""#), "{stderr}");
+    assert!(dir.join("docs-wiki/.jj").is_dir());
+    assert!(!dir.join("docs+wiki").exists());
+    // A named destination is taken as it is, and `%2B` is the same project.
+    shl.ok(dir, &["clone", &wiki.replace('+', "%2B"), "a+b"]);
+    assert!(dir.join("a+b/.jj").is_dir());
+
+    let (_, stderr) = shl.ok(dir, &["clone", &format!("{}/alice/demo", server.url)]);
+    assert_eq!(hint(&stderr), None, "{stderr}");
 }
 
 #[test]

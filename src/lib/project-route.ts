@@ -18,7 +18,7 @@ type ProjectRoutes = {
 export type ProjectRoute = keyof ProjectRoutes;
 
 /** The sections of a project, each the first route segment of its pages. */
-const SECTIONS = ["issues", "code", "changes", "proposals", "flake", "releases", "settings"] as const;
+const SECTIONS = ["issues", "wiki", "code", "changes", "proposals", "flake", "releases", "settings"] as const;
 
 export type ProjectSection = "overview" | (typeof SECTIONS)[number];
 
@@ -71,6 +71,25 @@ export function subprojectSlug(path: string): string | null {
 export function proposalHref(path: string, number: number, tab?: "files" | "changes" | "evolution" | "checks"): string {
   const root = rootPath(path);
   return tab ? projectHref(root, `/proposals/[number]/${tab}`, { number }) : projectHref(root, "/proposals/[number]", { number });
+}
+
+/** The version of a wiki that `/wiki` opens: what the newest release shows, or trunk. */
+export const LATEST_WIKI = "latest";
+
+/**
+ * The URL of the page `page` (its address, `""` for the home page) of the wiki of the project at
+ * `path`, in `version`: `latest`, `trunk`, a release (`releaseWikiVersion`), or a change ID.
+ */
+export function wikiHref(path: string, version: string = LATEST_WIKI, page = ""): string {
+  const root = rootPath(path);
+  const parts = page.split("/").filter(Boolean);
+  if (parts.length > 0) return projectHref(root, "/wiki/[version]/[...page]", { version, page: parts });
+  return version === LATEST_WIKI ? projectHref(root, "/wiki") : projectHref(root, "/wiki/[version]", { version });
+}
+
+/** The wiki version of the release `tag`. A tag that is a version of its own needs the prefix `tag:`. */
+export function releaseWikiVersion(tag: string): string {
+  return tag === LATEST_WIKI || tag === "trunk" ? `tag:${tag}` : tag;
 }
 
 /**

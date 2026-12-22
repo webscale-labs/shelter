@@ -1,7 +1,9 @@
 import type { ReactNode } from "react";
 import type { DangerSettings, GeneralSettings, IssueTypeSettings } from "$/settings";
+import type { WikiSettings } from "$/settings_wiki";
 import { DangerSettingsSection, GeneralSettingsForm } from "@/components/project-settings-controls";
 import { SettingsNav, SettingsSection } from "@/components/settings-nav";
+import { WikiSettingsSection } from "@/components/settings-wiki";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -12,6 +14,7 @@ const sections = [
   ["general", "General"],
   ["trunk-rules", "Trunk rules"],
   ["issue-types", "Issue types"],
+  ["wiki", "Wiki"],
   ["danger-zone", "Danger zone"],
 ] as const;
 
@@ -38,16 +41,19 @@ export function ProjectSettings({ path, editingIssueType = false, children }: {
   );
 }
 
-export function SettingsPanel({ path, general, issueTypes, danger }: {
+export function SettingsPanel({ path, general, issueTypes, wiki, danger }: {
   path: string;
   general: GeneralSettings;
   issueTypes: IssueTypeSettings;
+  /** `null` without a wiki. */
+  wiki: WikiSettings | null;
   danger: DangerSettings;
 }) {
   return (
     <Card className="min-w-0 gap-0 divide-y p-0">
       <GeneralSettingsForm key={general.id} path={path} settings={general} />
       <IssueTypesSection path={path} settings={issueTypes} />
+      <WikiSettingsSection path={path} settings={wiki} />
       <DangerSettingsSection key={danger.deleteAt ?? danger.projectId} path={path} settings={danger} />
     </Card>
   );

@@ -1,7 +1,8 @@
 //! The live stamp of each project: a reactive value that changes at each committed change to the
 //! project's proposals or issues, or to the state of a proposal that one of them is linked with, so
-//! that open proposal and issue pages render again. A change in a subproject also changes the
-//! stamp of its parent, whose pages show the subproject's proposals.
+//! that open proposal and issue pages render again. It also changes with each push, and with what
+//! the releases show of the wiki. A change in a subproject also changes the stamp of its parent,
+//! whose pages show the subproject's proposals and the pages of the wiki.
 //!
 //! Each project counts by itself, so a stamp tells nothing about the activity in other projects,
 //! which its reader may not be allowed to read.
@@ -84,7 +85,8 @@ impl Default for Live {
     }
 }
 
-/// The live stamp of the project at `path`; it changes at each change to its proposals or issues.
+/// The live stamp of the project at `path`; it changes at each change to its proposals, issues, or
+/// wiki.
 #[treat::rpc(browser, reactive, tags = [live_tag(path)])]
 pub async fn project_live_stamp(
     state: &AppState,

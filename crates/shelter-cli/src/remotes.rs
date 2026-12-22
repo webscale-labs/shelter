@@ -373,6 +373,14 @@ pub fn check_object_format(store: &Store, entry: &RemoteEntry) -> anyhow::Result
 /// returns a client for it plus a remote entry describing it. Fails if the
 /// project doesn't exist.
 pub async fn discover_project(reference: &str) -> anyhow::Result<(Client, RemoteEntry)> {
+    let (client, entry, _) = discover_project_info(reference).await?;
+    Ok((client, entry))
+}
+
+/// [`discover_project`], with what the server said of the project.
+pub async fn discover_project_info(
+    reference: &str,
+) -> anyhow::Result<(Client, RemoteEntry, pb::ProjectInfo)> {
     let url = servers::project_url(reference)?;
     let (client, server) = net(Client::discover(&url)).await?;
     let project = net(client.project_info()).await?.with_context(|| {
@@ -383,7 +391,7 @@ pub async fn discover_project(reference: &str) -> anyhow::Result<(Client, Remote
         )
     })?;
     let entry = RemoteEntry::new(&client, &server, &project)?;
-    Ok((client, entry))
+    Ok((client, entry, project))
 }
 
 #[derive(clap::Subcommand, Clone, Debug)]

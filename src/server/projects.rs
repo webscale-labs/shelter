@@ -103,6 +103,8 @@ pub struct ProjectHeader {
     pub open_proposals: i64,
     /// The viewer maintains the project ([`can_maintain`]).
     pub can_maintain: bool,
+    /// The project has a wiki, with or without pages.
+    pub has_wiki: bool,
 }
 
 /// The header of the project at `path` for the signed-in viewer, or `None` when no project that
@@ -139,6 +141,7 @@ pub async fn read_project_header<C: ConnectionTrait>(
         .await?;
     Ok(Some(ProjectHeader {
         can_maintain: can_maintain(db, &row.id, viewer).await?,
+        has_wiki: subprojects::wiki(db, &row).await?.is_some(),
         path: row.path,
         description: row.description,
         open_issues: saturating_i64(open_issues),
@@ -537,7 +540,8 @@ pub async fn advance(state: &AppState, row: project::Model) -> Result<(), DbErr>
 /// or none of them. Their records are already committed, so a failure is only logged, and delays
 /// the rows until the next start. A move also refreshes the pages of the proposals linked with
 /// those of the moved projects, which show their paths, and the pages of a parent whose
-/// subprojects moved with it, at both paths.
+/// subprojects moved with it, at both paths. So does another trunk of a subproject for those of
+/// its parent, as the parent's wiki pages show it.
 async fn edit(state: &AppState, updated: &[(pb::ProjectInfo, i64)]) {
     #[cfg(test)]
     hooks::before_rows(&updated[0].0.path).await;
@@ -553,18 +557,22 @@ async fn edit(state: &AppState, updated: &[(pb::ProjectInfo, i64)]) {
             if stored.parent_id.is_some() {
                 subprojects.extend([stored.path.clone(), row.path.clone()]);
             }
+        } else if stored.parent_id.is_some() && stored.default_bookmark != row.default_bookmark {
+            subprojects.push(stored.path.clone());
         }
         Some(merged(stored, row))
     });
     if let Err(err) = written.await {
         let paths: Vec<_> = updated.iter().map(|(info, _)| &info.path).collect();
         tracing::warn!(projects = ?paths, "the projects table missed an update: {err}");
-    } else if !moved.is_empty() {
+        return;
+    }
+    if !moved.is_empty() {
         let linked = links::linked_projects(&state.db, &moved).await;
         links::touch_projects(state, linked).await;
-        for path in subprojects {
-            state.live.touch(&path).await;
-        }
+    }
+    for path in subprojects {
+        state.live.touch(&path).await;
     }
 }
 

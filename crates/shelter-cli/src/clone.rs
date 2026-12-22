@@ -13,6 +13,9 @@ use jj_lib::ref_name::RefName;
 use jj_lib::ref_name::RemoteName;
 use jj_lib::repo::Repo as _;
 use jj_lib::workspace::Workspace;
+use shelter_proto::http::SubprojectKind;
+use shelter_proto::http::split_subproject_path;
+use shelter_proto::pb;
 
 use crate::ColocateArgs;
 use crate::fetch;
@@ -27,7 +30,8 @@ pub struct CloneArgs {
     /// `SERVER:owner/name` (a server alias) or `owner/name` (on the default
     /// server)
     project: String,
-    /// The destination directory (default: the project's name)
+    /// The destination directory (default: the project's name, with `-` for
+    /// the `+` of a subproject: `shelter-wiki` for `nea/shelter+wiki`)
     #[arg(value_hint = clap::ValueHint::DirPath)]
     destination: Option<String>,
     /// Name of the Shelter remote
@@ -47,7 +51,7 @@ pub async fn cmd_clone(
     }
     remotes::check_remote_name(&args.remote_name).map_err(user_error)?;
     let colocate = args.colocate.resolve(command)?;
-    let (_, entry) = remotes::discover_project(&args.project)
+    let (_, entry, project) = remotes::discover_project_info(&args.project)
         .await
         .map_err(user_error)?;
     // New repositories use the default format; refuse before touching disk.
@@ -58,10 +62,13 @@ pub async fn cmd_clone(
     .map_err(user_error)?;
 
     let destination = match &args.destination {
-        Some(destination) => destination.as_str(),
-        None => entry.path.rsplit('/').next().unwrap_or(&entry.path),
+        Some(destination) => destination.clone(),
+        None => {
+            let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+            name.replace('+', "-")
+        }
     };
-    let wc_path = command.cwd().join(destination);
+    let wc_path = command.cwd().join(&destination);
     let wc_path_existed = wc_path.exists();
     if wc_path_existed && !jj_lib::file_util::is_empty_dir(&wc_path)? {
         return Err(user_error(
@@ -137,7 +144,26 @@ pub async fn cmd_clone(
         entry.url,
         jj_lib::file_util::relative_path(command.cwd(), &canonical_wc_path).display()
     )?;
+    if let Some(wiki) = wiki_url(&entry, &project) {
+        writeln!(
+            ui.hint_default(),
+            "This project has a wiki. Clone it with `shl clone {wiki}`"
+        )?;
+    }
     Ok(())
+}
+
+/// The URL of the wiki that the server lists for the cloned `project`. It is the
+/// URL of the clone with the path of the wiki, whatever path the server
+/// sends.
+fn wiki_url(entry: &RemoteEntry, project: &pb::ProjectInfo) -> Option<String> {
+    let is_wiki = |path: &String| {
+        split_subproject_path(path).is_some_and(|(parent, slug)| {
+            parent == entry.path && SubprojectKind::from_slug(slug) == Some(SubprojectKind::Wiki)
+        })
+    };
+    let wiki = project.subprojects.iter().any(is_wiki);
+    wiki.then(|| format!("{}+wiki", entry.url.trim_end_matches('/')))
 }
 
 async fn clone_into(
