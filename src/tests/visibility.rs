@@ -39,6 +39,7 @@ use crate::server::profiles::{ProfileSection, user_profile};
 use crate::server::project::Limits;
 use crate::server::projects::{self, all_projects, project_header};
 use crate::server::proposals::merge::MergeOptions;
+use crate::server::proposals::rows;
 use crate::server::proposals::rpc::{
     self, EditProposalForm, NewProposalForm, ProposalCommentForm, ProposalReviewForm,
     ThreadCommentEditForm, ThreadReplyForm,
@@ -1053,6 +1054,11 @@ async fn project_admins_change_the_visibility_in_the_settings() {
     }
 }
 
+async fn project_path_of(state: &AppState, project: &ProjectId) -> String {
+    let row = project::Entity::find_by_id(project.clone()).one(&state.db).await.unwrap();
+    row.unwrap().path
+}
+
 #[tokio::test]
 async fn an_open_check_stream_ends_when_its_reader_loses_access() {
     use futures::StreamExt as _;
@@ -1077,17 +1083,39 @@ async fn an_open_check_stream_ends_when_its_reader_loses_access() {
         state.db.execute_unprepared(&sql).await.unwrap();
     };
 
+    let project = rows::project_id(&*fixture.project().await);
     for (visibility, ends) in [
         (ProjectVisibility::Members, false),
         (ProjectVisibility::Private, true),
     ] {
         set_visibility(state, SECRET, ProjectVisibility::Members).await;
         run("running").await;
-        let events = ci::follow(state, &fixture.bob.user.id, SECRET, 1, &commit).await.unwrap();
+        let events = ci::follow(state, &fixture.bob.user.id, &project, 1, &commit).await.unwrap();
         let mut events = std::pin::pin!(events);
         assert!(events.next().await.is_some());
         set_visibility(state, SECRET, visibility).await;
         run("passed").await;
         assert_eq!(events.next().await.is_none(), ends, "{visibility:?}");
+    }
+
+    // The access that counts is that to the project of the check, not to one that took its path.
+    for (path, visibility, ends) in [
+        ("alice/moved", ProjectVisibility::Members, false),
+        ("alice/hidden", ProjectVisibility::Private, true),
+    ] {
+        let from = project_path_of(state, &project).await;
+        set_visibility(state, &from, ProjectVisibility::Members).await;
+        run("running").await;
+        let events = ci::follow(state, &fixture.bob.user.id, &project, 1, &commit).await.unwrap();
+        let mut events = std::pin::pin!(events);
+        assert!(events.next().await.is_some());
+        set_visibility(state, &from, visibility).await;
+        let request = pb::UpdateProjectRequest { path: Some(path.into()), ..Default::default() };
+        let key = ProjectPath::parse(&from).unwrap();
+        projects::update(state, &key, Ok(None), request).await.unwrap();
+        create_project(app, &from).await;
+        set_visibility(state, &from, ProjectVisibility::Members).await;
+        run("passed").await;
+        assert_eq!(events.next().await.is_none(), ends, "{path}");
     }
 }

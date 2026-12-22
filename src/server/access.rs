@@ -81,6 +81,16 @@ pub async fn find<'a, C: ConnectionTrait>(
         .await
 }
 
+/// Whether `user` may read the project with the ID `project`, wherever it is.
+pub async fn may_read<C: ConnectionTrait>(
+    db: &C,
+    user: &UserId,
+    project: &ProjectId,
+) -> Result<bool, DbErr> {
+    let readable = readable_ids(db, Some(user), [project.clone()]).await?;
+    Ok(!readable.is_empty())
+}
+
 /// The row of the project at `path`; `project_not_found` if it doesn't exist or `user` may not
 /// read it.
 pub async fn readable<'a, C: ConnectionTrait>(

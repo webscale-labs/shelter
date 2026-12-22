@@ -387,7 +387,6 @@ struct Job {
     commit_id: String,
     before_commit: Option<String>,
     proposal_id: Option<String>,
-    proposal_number: Option<i64>,
 }
 
 pub(crate) fn spawn(state: &AppState) {
@@ -413,7 +412,7 @@ pub(crate) fn spawn(state: &AppState) {
 
 async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr> {
     let Some(job) = Job::find_by_statement(statement(
-        "SELECT s.id, s.project_id, s.kind, p.path, s.commit_id, s.before_commit, s.proposal_id, s.proposal_number
+        "SELECT s.id, s.project_id, s.kind, p.path, s.commit_id, s.before_commit, s.proposal_id
          FROM sandbox_jobs s JOIN projects p ON p.id = s.project_id WHERE s.id = coalesce(
              (SELECT min(id) FROM sandbox_jobs WHERE kind IN ('trunk', 'proposal') AND status = 'queued'),
              (SELECT id FROM sandbox_jobs WHERE kind = 'eval' AND status = 'queued' ORDER BY id LIMIT 1)
@@ -485,9 +484,6 @@ impl Outcome {
 async fn execute(state: &AppState, runner: &Arc<Runner>, job: &Job) -> anyhow::Result<Outcome> {
     let path = ProjectPath::parse(&job.path).context("Invalid sandbox project path")?;
     if let Some(proposal) = &job.proposal_id {
-        let number = job
-            .proposal_number
-            .context("Missing sandbox proposal number")?;
         let base = job
             .before_commit
             .as_deref()
@@ -496,7 +492,7 @@ async fn execute(state: &AppState, runner: &Arc<Runner>, job: &Job) -> anyhow::R
             ci::claim(&state.db, proposal, &job.commit_id, base).await?,
             "Sandbox check slot is busy"
         );
-        let updates = ci::live_updates(runner, job.path.clone(), number, &job.commit_id);
+        let updates = ci::live_updates(runner, proposal.clone(), &job.commit_id);
         let status = ci::run(
             state,
             runner,

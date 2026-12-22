@@ -32,7 +32,7 @@ use crate::server::repo::archive::commit_mtime;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::storage::ProjectPath;
 use crate::server::subprojects::is_wiki;
-use crate::server::typeid::UserId;
+use crate::server::typeid::{ProjectId, ProposalId, UserId};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) use super::ci_guest as guest;
@@ -145,8 +145,7 @@ pub(super) mod guest {
 pub(super) type RunUpdates = tokio::sync::watch::Sender<Arc<CheckRun>>;
 
 struct LiveCheck {
-    path: String,
-    number: i64,
+    proposal: String,
     commit: String,
     updates: tokio::sync::watch::Receiver<Arc<CheckRun>>,
 }
@@ -348,11 +347,14 @@ pub async fn proposal_check(
     number: i64,
     commit: String,
 ) -> ApiResult<ProposalCheck> {
-    access::readable(&state.db, &viewer.user().id, &path).await?;
+    let project = access::readable(&state.db, &viewer.user().id, &path).await?;
     let wiki = is_wiki(&path);
     let enabled = state.ci.is_some() && !wiki;
     let can_run = enabled && can_maintain(state, &viewer.0, &path).await?;
-    let run = read_run(state, &path, number, &commit).await?;
+    let run = match proposal_id(&state.db, &project.id, number).await? {
+        Some(proposal) => read_run(state, &proposal, &commit).await?,
+        None => None,
+    };
     Ok(ProposalCheck {
         wiki,
         enabled,
@@ -361,30 +363,41 @@ pub async fn proposal_check(
     })
 }
 
+async fn proposal_id(
+    db: &DatabaseConnection,
+    project: &ProjectId,
+    number: i64,
+) -> Result<Option<ProposalId>, DbErr> {
+    let Ok(number) = i32::try_from(number) else {
+        return Ok(None);
+    };
+    let row = rows::by_number(db, project, number).await?;
+    Ok(row.map(|row| row.proposal.id))
+}
+
 async fn read_run(
     state: &AppState,
-    path: &str,
-    number: i64,
+    proposal: &ProposalId,
     commit: &str,
 ) -> Result<Option<CheckRun>, DbErr> {
     StoredRun::find_by_statement(statement(
-        "WITH target AS (
-             SELECT p.id FROM proposals p JOIN work_items w ON w.id = p.work_item_id
-             JOIN projects j ON j.id = w.project_id WHERE j.path = ?1 AND w.scoped_id = ?2
-         )
-         SELECT c.status, c.log, c.elapsed_ms, c.report FROM proposal_ci_runs c
-         JOIN target t ON t.id = c.proposal_id WHERE c.commit_id = ?3 AND c.status = 'running'
+        "SELECT status, log, elapsed_ms, report FROM proposal_ci_runs
+         WHERE proposal_id = ?1 AND commit_id = ?2 AND status = 'running'
          UNION ALL
-         SELECT 'queued', '', NULL, NULL FROM sandbox_jobs s JOIN target t ON t.id = s.proposal_id
-         WHERE s.commit_id = ?3 AND s.status IN ('queued', 'running') AND ?4
+         SELECT 'queued', '', NULL, NULL FROM sandbox_jobs
+         WHERE proposal_id = ?1 AND commit_id = ?2 AND status IN ('queued', 'running') AND ?3
          UNION ALL
-         SELECT c.status, c.log, c.elapsed_ms, c.report FROM proposal_ci_runs c
-         JOIN target t ON t.id = c.proposal_id WHERE c.commit_id = ?3
+         SELECT status, log, elapsed_ms, report FROM proposal_ci_runs
+         WHERE proposal_id = ?1 AND commit_id = ?2
          UNION ALL
-         SELECT s.status, coalesce(s.log, ''), NULL, NULL FROM sandbox_jobs s JOIN target t ON t.id = s.proposal_id
-         WHERE s.commit_id = ?3 AND s.status = 'error'
+         SELECT status, coalesce(log, ''), NULL, NULL FROM sandbox_jobs
+         WHERE proposal_id = ?1 AND commit_id = ?2 AND status = 'error'
          LIMIT 1",
-        [path.into(), number.into(), commit.into(), state.ci.is_some().into()],
+        [
+            proposal.as_str().into(),
+            commit.into(),
+            state.ci.is_some().into(),
+        ],
     ))
     .one(&state.db)
     .await
@@ -421,25 +434,29 @@ pub(crate) async fn recorded_run(
     .await
 }
 
-/// The events of the check of proposal `#number` at `commit` until it ends, or until `user` may no
-/// longer read the project. The caller has checked that they may now.
+/// The events of the check of proposal `#number` of `project` at `commit` until it ends, or until
+/// `user` may no longer read the project. The caller has checked that they may now. A move of the
+/// project changes nothing, whatever is at its path then.
 pub(crate) async fn follow(
     state: &AppState,
     user: &UserId,
-    path: &str,
+    project: &ProjectId,
     number: i64,
     commit: &str,
 ) -> treat::Result<impl futures::Stream<Item = treat::stream::StreamEvent<CheckRun>> + use<>> {
     use futures::StreamExt as _;
-    let initial = read_run(state, path, number, commit)
+    let proposal = proposal_id(&state.db, project, number)
+        .await?
+        .ok_or_else(treat::not_found)?;
+    let initial = read_run(state, &proposal, commit)
         .await?
         .ok_or_else(treat::not_found)?;
     let pending = initial.pending();
     let target = (
         state.clone(),
         user.clone(),
-        path.to_owned(),
-        number,
+        project.clone(),
+        proposal,
         commit.to_owned(),
     );
     type Receiver = tokio::sync::watch::Receiver<Arc<CheckRun>>;
@@ -447,7 +464,7 @@ pub(crate) async fn follow(
         pending.then_some((target, None::<Receiver>)),
         |next| async move {
             let (target, mut live) = next?;
-            let (state, user, path, number, commit) = &target;
+            let (state, user, project, proposal, commit) = &target;
             let run = if let Some(rx) = live.as_mut() {
                 rx.changed().await.ok()?;
                 rx.borrow_and_update().as_ref().clone()
@@ -459,21 +476,23 @@ pub(crate) async fn follow(
                             .lock()
                             .as_ref()
                             .filter(|job| {
-                                job.path == *path && job.number == *number && job.commit == *commit
+                                job.proposal == proposal.as_str() && job.commit == *commit
                             })
                             .map(|job| job.updates.clone())
                     });
                     if let Some(rx) = live.as_mut() {
                         break rx.borrow_and_update().as_ref().clone();
                     }
-                    let current = read_run(state, path, *number, commit).await.ok()??;
+                    let current = read_run(state, proposal, commit).await.ok()??;
                     if !current.pending() {
                         break current;
                     }
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             };
-            access::find(&state.db, user, path).await.ok()??;
+            if !access::may_read(&state.db, user, project).await.ok()? {
+                return None;
+            }
             let next = run.pending().then_some((target, live));
             Some((treat::stream::StreamEvent::new(run), next))
         },
@@ -540,7 +559,7 @@ pub async fn run_proposal_check(
         return Err(busy().into());
     }
     let state = state.clone();
-    let updates = live_updates(&runner, form.path, form.number.into(), &form.commit);
+    let updates = live_updates(&runner, detail.proposal.id.clone(), &form.commit);
     tokio::spawn(async move {
         let _permit = permit;
         run(
@@ -582,12 +601,11 @@ async fn project_ids(db: &DatabaseConnection) -> Result<HashSet<String>, DbErr> 
         .collect()
 }
 
-pub(super) fn live_updates(runner: &Runner, path: String, number: i64, commit: &str) -> RunUpdates {
+pub(super) fn live_updates(runner: &Runner, proposal: String, commit: &str) -> RunUpdates {
     let (updates, receive) =
         tokio::sync::watch::channel(Arc::new(CheckRun::running(String::new())));
     *runner.live.lock() = Some(LiveCheck {
-        path,
-        number,
+        proposal,
         commit: commit.to_owned(),
         updates: receive,
     });
