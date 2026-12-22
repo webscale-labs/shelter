@@ -6,9 +6,12 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use anyhow::Context as _;
+use anyhow::{Context as _, ensure};
+use sea_orm::{DatabaseConnection, FromQueryResult};
 
 use super::ci::guest;
+use crate::server::db;
+use crate::server::query::statement;
 use crate::server::storage::{ProjectId, ProjectPath, Storage};
 use crate::server::typeid;
 
@@ -53,11 +56,11 @@ pub struct CiOptions {
     pub ci_cgroup: CgroupChoice,
 
     /// Disk space for what trunk jobs built, shared by all projects, in MiB. The least recently
-    /// used builds go first.
+    /// used builds go first. 0 turns this cache off.
     #[arg(long, env = "SHELTER_CI_BUILD_CACHE_MIB", default_value_t = 20480)]
     pub ci_build_cache_mib: u64,
 
-    /// Disk space for the public dependencies that CI downloaded, in MiB.
+    /// Disk space for the public dependencies that CI downloaded, in MiB. 0 turns this cache off.
     #[arg(long, env = "SHELTER_CI_PUBLIC_CACHE_MIB", default_value_t = 20480)]
     pub ci_public_cache_mib: u64,
 }
@@ -111,18 +114,24 @@ pub async fn run_clear_build_cache(
 ) -> anyhow::Result<()> {
     let path = ProjectPath::parse(&args.project)
         .with_context(|| format!("invalid project path {:?}", args.project))?;
-    if clear_build_cache(&storage, data, &path).await? {
-        println!("{path}: cleared the build cache; the next CI job builds its dependencies again");
+    let db = db::connect_sqlite(storage.pool().clone());
+    db::sync_schema(&db).await?;
+    if clear_build_cache(&storage, &db, data, &path).await? {
+        println!(
+            "{path}: cleared the build cache. If trunk moved while this command ran, its job may \
+             have saved builds again: clear the cache once more when that job has finished."
+        );
     } else {
         println!("{path}: the build cache is empty, so there is nothing to clear");
     }
     Ok(())
 }
 
-/// Clears the build cache of the project at `path`, once its running CI job is over. Gives
-/// `false` when it had none.
+/// Clears the build cache of the project at `path`, once the CI job that reads it is over. Gives
+/// `false` when it had none, and fails while a trunk job is still to save builds.
 pub(crate) async fn clear_build_cache(
     storage: &Storage,
+    db: &DatabaseConnection,
     data: &Path,
     path: &ProjectPath,
 ) -> anyhow::Result<bool> {
@@ -133,13 +142,45 @@ pub(crate) async fn clear_build_cache(
     let project = ProjectId::from_bytes(&config.project_id)
         .with_context(|| format!("project {path} has a malformed ID"))?;
     let (state_dir, project) = (state_dir(data), cache_project(project));
-    let cache = state_dir.join("build-cache").join(&project);
     // Elsewhere the call below says that CI can't run.
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) && !cache.try_exists()? {
-        return Ok(false);
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let jobs = unfinished_trunk_jobs(db, &project).await?;
+        ensure!(
+            jobs.running + jobs.queued == 0,
+            "{path} has {} running and {} queued trunk jobs, which would save builds again after \
+             the build cache is cleared. Run this again when they have finished. Jobs run only \
+             while a server with sandbox CI does; if it crashed, it runs them again once started.",
+            jobs.running,
+            jobs.queued
+        );
+        if !state_dir.join("build-cache").join(&project).try_exists()? {
+            return Ok(false);
+        }
     }
     tokio::task::spawn_blocking(move || guest::clear_build_cache(&state_dir, &project)).await??;
     Ok(true)
+}
+
+#[derive(FromQueryResult)]
+struct UnfinishedJobs {
+    running: i64,
+    queued: i64,
+}
+
+/// The jobs that may still write to the build cache of `project`; only trunk jobs do.
+async fn unfinished_trunk_jobs(
+    db: &DatabaseConnection,
+    project: &str,
+) -> anyhow::Result<UnfinishedJobs> {
+    UnfinishedJobs::find_by_statement(statement(
+        "SELECT count(*) FILTER (WHERE status = 'running') AS running,
+                count(*) FILTER (WHERE status = 'queued') AS queued
+         FROM sandbox_jobs WHERE project_id = ? AND kind = 'trunk'",
+        [project.into()],
+    ))
+    .one(db)
+    .await?
+    .context("count the trunk jobs")
 }
 
 #[cfg(test)]

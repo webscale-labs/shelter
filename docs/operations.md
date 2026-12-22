@@ -217,6 +217,11 @@ checks in virtual machines, one job at a time. It needs x86-64 Linux, access
 to `/dev/kvm`, and unprivileged user namespaces. The README says how to build
 the two.
 
+Builds and checks run in Nix's own sandbox inside the virtual machine. A
+derivation sees only the inputs it declares, so a flake that reads undeclared
+files, such as tools in `/bin` or other store paths, fails even if it passes on a
+computer where the Nix sandbox is off.
+
 ### Limits
 
 | Option | Default | Limits |
@@ -284,10 +289,18 @@ with S3 storage:
 | `dependency-bundles/` | Sources of flake inputs | 8 GiB |
 
 The server removes the least recently used entries, only between jobs, so a
-job can exceed a limit until it ends. Allow another 16 GiB for the disk of each
-running virtual machine and 2 GiB of temporary files while a trunk job
-publishes its packages. All of these are caches: with the server stopped, you
-may delete them, and later jobs take longer once.
+job can exceed a limit until it ends. When the build caches need more than
+theirs, the projects with the largest ones give way. A limit of 0 turns that cache off. All
+three are caches: with the server stopped, you may delete them, and later jobs
+take longer once.
+
+On top of the limits, leave room for the files of the running job:
+
+* A disk of up to 16 GiB for each virtual machine, so 32 GiB while a second one
+  fetches dependencies. The files are sparse and take what the job writes.
+* Up to 8 GiB while the server stores downloads or a trunk job's builds: an
+  archive of up to 4 GiB, and its unpacked copy.
+* Up to 2 GiB while it publishes the packages of a trunk job.
 
 The project's [Nix binary cache](../agent-docs/nix-cache.md) is separate. It
 holds the packages that passing trunk jobs publish for users, it is stored with
@@ -301,23 +314,31 @@ project use it without building it again. So a malicious or broken trunk commit
 can leave a bad build that affects the project's later jobs, though never
 another project's.
 
-1. Clear the cache. The server may keep running; the command first waits for a
-   running job of the project.
+1. Keep others from moving trunk until step 4, and don't push the fix yet: its
+   job would use the bad builds.
+2. Wait until the bad commit's job has finished, and every trunk job after it.
+   The Flake page of a commit shows its job.
+3. Clear the cache. The server may keep running.
 
    ```sh
    shelter-server clear-build-cache alice/project --data /path/to/data
    ```
 
-2. Then push the fix or the revert, so that its job starts from the empty
-   cache. If a trunk job ran between the bad commit's removal and step 1, its
-   result may be affected too: push another commit to check again.
+   The command refuses while the project has queued or running trunk jobs,
+   since those would save builds again. Such jobs run only while a server with
+   sandbox CI does, and one that crashed runs them again after its next start.
+   The command can't stop a job that is queued while it runs: if trunk moved
+   meanwhile, wait for that job and clear the cache again.
+4. Push the fix or the revert. Its job starts from the empty cache.
 
-A bad commit whose trunk job passed has also published its packages, signed, to
-the project's Nix binary cache. Clearing the build cache doesn't take those
-back, and a later job doesn't replace them: a store path keeps its first entry
-until the project is deleted. Tell the users of that cache which packages not
-to use, and make sure that the fix gives them new store paths, for example with
-a new version.
+Then distrust what the project's [Nix binary
+cache](../agent-docs/nix-cache.md) got in the meantime. Every trunk job that
+passed between the bad commit and step 3 published signed packages, and any of
+them may be built from bad entries, not only the bad commit's own. Clearing the
+build cache doesn't take them back, and a new commit doesn't replace them: a
+store path keeps its first entry until the project is deleted. Tell the users
+of that cache which packages not to use, and make sure that the fix gives them
+new store paths, for example with a new version.
 
 ## Crawlers, CI and heavy read traffic
 
@@ -354,6 +375,11 @@ included), install the new binary, start again. Rolling upgrades are not
 supported. An older binary reads newer operations without the fields it
 doesn't know, such as proposal refs, and its next write (a push, compaction
 or prune) would drop them for good. See [storage.md](storage.md#records).
+
+With sandbox CI, build the VMM and the guest image from the same checkout as the
+new server, and set `--ci-vmm` and `--ci-image` to them before you start it. The
+three change together: with an older image, the server refuses to start. A new
+image starts with empty build caches, so the first jobs take longer.
 
 ## Removing a pushed secret
 

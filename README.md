@@ -214,7 +214,7 @@ For private caches, authenticate with a Shelter API token through Nix's `netrc-f
 | `--ci-cpus`, `--ci-memory-mib` | `SHELTER_CI_CPUS`, `SHELTER_CI_MEMORY_MIB` | `2`, `4096` | Virtual CPUs (1 to 16) and memory in MiB (at least 512) of each CI virtual machine |
 | `--ci-check-timeout-secs` | `SHELTER_CI_CHECK_TIMEOUT_SECS` | `300` | Time limit for the builds and checks of a CI job |
 | `--ci-cgroup` | `SHELTER_CI_CGROUP` | `off` | `off`, `self` or the path of a delegated cgroup that limits CI virtual machines ([setup](docs/operations.md#cgroups)) |
-| `--ci-build-cache-mib`, `--ci-public-cache-mib` | `SHELTER_CI_BUILD_CACHE_MIB`, `SHELTER_CI_PUBLIC_CACHE_MIB` | `20480`, `20480` | Disk budgets for what trunk jobs built and for downloaded dependencies, in MiB |
+| `--ci-build-cache-mib`, `--ci-public-cache-mib` | `SHELTER_CI_BUILD_CACHE_MIB`, `SHELTER_CI_PUBLIC_CACHE_MIB` | `20480`, `20480` | Disk budgets for what trunk jobs built and for downloaded dependencies, in MiB; `0` turns a cache off |
 | `--max-pack-mib`, `--max-inline-pack-mib` | `SHELTER_MAX_PACK_MIB`, `SHELTER_MAX_INLINE_PACK_MIB` | `1024`, `8` | Pack size limits in MiB |
 | `--clone-cache-mib`, `--cache-mib` | `SHELTER_CLONE_CACHE_MIB`, `SHELTER_CACHE_MIB` | `256`, `512` | Full-clone cache and shared object cache budgets in MiB |
 | `--project-idle-secs`, `--compact-min-packs` | `SHELTER_PROJECT_IDLE_SECS`, `SHELTER_COMPACT_MIN_PACKS` | `600`, `32` | Idle unload timeout and automatic pack compaction threshold |

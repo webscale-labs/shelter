@@ -96,7 +96,7 @@ Before D is complete, `build`/`start` are local-machine workflows, not distribut
 | `--ci-vmm`, `--ci-image` | `SHELTER_CI_VMM`, `SHELTER_CI_IMAGE` | unset: no sandbox CI ([agent-docs/proposals.md](agent-docs/proposals.md#running-sandbox-checks)) |
 | `--ci-cpus`, `--ci-memory-mib`, `--ci-check-timeout-secs` | `SHELTER_CI_CPUS`, `SHELTER_CI_MEMORY_MIB`, `SHELTER_CI_CHECK_TIMEOUT_SECS` | `2`, `4096`, `300` |
 | `--ci-cgroup` | `SHELTER_CI_CGROUP` | `off`; or `self`, or the absolute path of a delegated cgroup ([docs/operations.md](docs/operations.md#cgroups)) |
-| `--ci-build-cache-mib`, `--ci-public-cache-mib` | `SHELTER_CI_BUILD_CACHE_MIB`, `SHELTER_CI_PUBLIC_CACHE_MIB` | `20480`, `20480` |
+| `--ci-build-cache-mib`, `--ci-public-cache-mib` | `SHELTER_CI_BUILD_CACHE_MIB`, `SHELTER_CI_PUBLIC_CACHE_MIB` | `20480`, `20480`; `0` turns a cache off |
 
 ## Storage
 
