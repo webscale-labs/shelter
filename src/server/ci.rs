@@ -26,6 +26,7 @@ use crate::server::query::statement;
 use crate::server::reads::project_path;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::storage::ProjectPath;
+use crate::server::subprojects::is_wiki;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) use super::ci_guest as guest;
@@ -316,6 +317,8 @@ pub(super) fn prefix_tail(log: &mut String, head: &str) {
 
 #[treat::schema]
 pub struct ProposalCheck {
+    /// The project is a wiki, which has no checks, also on a server that runs them.
+    pub wiki: bool,
     pub enabled: bool,
     pub can_run: bool,
     pub run: Option<CheckRun>,
@@ -335,10 +338,12 @@ pub async fn proposal_check(
     number: i64,
     commit: String,
 ) -> ApiResult<ProposalCheck> {
-    let enabled = state.ci.is_some();
+    let wiki = is_wiki(&path);
+    let enabled = state.ci.is_some() && !wiki;
     let can_run = enabled && can_maintain(state, &viewer.0, &path).await?;
     let run = read_run(state, &path, number, &commit).await?;
     Ok(ProposalCheck {
+        wiki,
         enabled,
         can_run,
         run,
@@ -476,6 +481,9 @@ pub async fn run_proposal_check(
         .ok_or_else(|| ApiError::bad_request("ci_disabled", "Sandbox CI is not enabled"))?;
     let form = form.into_inner();
     let path = project_path(&form.path)?;
+    if is_wiki(path.as_str()) {
+        return Err(ApiError::bad_request("ci_disabled", "A wiki has no sandbox checks").into());
+    }
     if !can_maintain(state, &viewer.0, &form.path).await? {
         return Err(ApiError::forbidden("Only project maintainers can run checks").into());
     }

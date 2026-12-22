@@ -27,6 +27,7 @@ use crate::server::entities::{proposal, user, work_item};
 use crate::server::enums::{ProposalSourceKind, ProposalState};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
+use crate::server::projects;
 use crate::server::reads;
 use crate::server::repo::diffs::FileDiff;
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
@@ -211,7 +212,9 @@ pub(super) async fn index(
         authors,
         bookmarks,
         recently_merged,
-        checks_required: target.row.trunk_merge_checks_pass,
+        checks_required: projects::merge_rules(&state.db, &target.row)
+            .await?
+            .checks_pass,
     })
 }
 

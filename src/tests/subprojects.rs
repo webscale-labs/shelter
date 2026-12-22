@@ -712,16 +712,17 @@ async fn a_maintainer_of_the_parent_can_delete_the_wiki_by_itself() {
             .await
             .unwrap_err()
     };
+    // Not `ActiveModel::insert`, which refuses a collaborator of the wiki.
     let collaborate = async |project: &Project| {
-        project_collaborator::ActiveModel {
+        project_collaborator::Entity::insert(project_collaborator::ActiveModel {
             id: Set(ProjectCollaboratorId::new()),
             project_id: Set(project_id(project)),
             user_id: Set(leah.id.clone()),
             role: Set(ProjectRole::Maintainer),
             pending_invite: Set(false),
             created_at: Set(Utc::now()),
-        }
-        .insert(&state.db)
+        })
+        .exec(&state.db)
         .await
         .unwrap();
     };

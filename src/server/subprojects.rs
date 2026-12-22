@@ -4,16 +4,25 @@
 //! `projects.parent_id` follows from it. A subproject never exists without its parent: it moves
 //! and is deleted with the parent, in the same storage transaction (`Storage::update_project`,
 //! `Storage::delete_project`, `Storage::delete_due`). It can be deleted by itself, but not moved.
+//!
+//! Its roles and merge rules are its parent's ([`projects::governing`]).
 
 use std::sync::Arc;
 
-use shelter_proto::http::SubprojectKind;
+use shelter_proto::http::{SubprojectKind, split_subproject_path};
 
 use crate::AppState;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project::Project;
 use crate::server::projects;
 use crate::server::proposals::rows::project_id;
+
+/// Whether the project at `path` is a wiki. The server runs no sandbox checks for one.
+pub fn is_wiki(path: &str) -> bool {
+    split_subproject_path(path)
+        .and_then(|(_, slug)| SubprojectKind::from_slug(slug))
+        .is_some_and(|kind| kind == SubprojectKind::Wiki)
+}
 
 /// Creates the empty subproject `slug` of `parent`, with its row, which has no owner. The slug
 /// must name a [`SubprojectKind`]. The caller has checked that the user may do this.

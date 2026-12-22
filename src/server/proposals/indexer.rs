@@ -43,7 +43,7 @@
 //! that moves back still gets a fresh job). Rejected and unchanged pushes never appear in the
 //! operation log, so they queue nothing, and `group_merged` revisions run no proposal check. This
 //! walks projects without proposals too, so a trunk move is evaluated even when nobody opened a
-//! proposal on the project.
+//! proposal on the project. A wiki ([`is_wiki`]) queues no jobs.
 //!
 //! [`reconcile`] runs at startup: it deletes the `pr-N` refs no proposal owns, and the anonymous
 //! proposals whose create crashed between the database rows and the `pr-N` publish (no
@@ -86,6 +86,7 @@ use crate::server::project::Project;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::storage::ProjectPath;
+use crate::server::subprojects::is_wiki;
 use crate::server::typeid::{ProjectId, ProposalId, ProposalRevisionId, UserId};
 
 type Locks = parking_lot::Mutex<HashMap<ProjectId, Arc<tokio::sync::Mutex<()>>>>;
@@ -148,6 +149,7 @@ async fn index_locked_with(
     actor: Option<&Actor>,
     automation: bool,
 ) -> ApiResult<()> {
+    let automation = automation && !is_wiki(project.key.as_str());
     project.refresh().await?;
     merge::recover(state, project, project_id).await?;
     let current = project.current_op();
@@ -346,7 +348,7 @@ struct Run<'a> {
     project: &'a Project,
     actor: Option<&'a Actor>,
     /// Whether the run queues sandbox-CI jobs for the operations it walks (in production:
-    /// sandbox CI is configured).
+    /// sandbox CI is configured, and the project is no wiki).
     automation: bool,
     /// The draft and open proposals, updated as the run closes them.
     active: Vec<Row>,
@@ -915,6 +917,7 @@ async fn reconcile_project(
     // With sandbox CI, a backlog may hold trunk moves (a crash after publishing, before
     // indexing), so walk it even when no proposal needs catching up.
     let backlog = state.ci.is_some()
+        && !is_wiki(path.as_str())
         && u64::try_from(row.op_seq).unwrap_or(0)
             > u64::try_from(row.proposals_op_seq).unwrap_or(0);
     if active.is_empty() && pending.is_empty() && finished.is_empty() && !unowned && !backlog {

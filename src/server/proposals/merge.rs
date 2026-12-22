@@ -106,7 +106,7 @@ use super::indexer;
 use super::links;
 use super::rows;
 use super::service;
-use super::stack::{ChecksStatus, Group, MergeGates, MergeSettings, Stack};
+use super::stack::{ChecksStatus, Group, MergeGates, Stack};
 use crate::AppState;
 use crate::server::entities::{
     issue, proposal, proposal_issue, proposal_merge_group, proposal_review, proposal_review_commit,
@@ -686,7 +686,7 @@ async fn plan_loaded(
         ensure_deletable(state, target, number, &proposal.source_ref).await?;
     }
 
-    let settings = MergeSettings::of(&target.row);
+    let settings = &inputs.rules;
     if let Some(signer) = signer
         && !inputs.keys.trusts_server_key(&signer.fingerprint())
     {

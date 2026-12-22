@@ -1,6 +1,6 @@
 # Embedded Subprojects and Wikis (Design)
 
-Status: Paths (S1) and the lifecycle (S2) are implemented: a subproject path is valid everywhere, and a subproject moves and goes with its parent, but nothing creates one for users yet. The rest is design. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
+Status: Paths (S1), the lifecycle (S2), and roles and rules (S3) are implemented: a subproject path is valid everywhere, a subproject moves and goes with its parent, and it follows the parent's roles and merge rules, but nothing creates one for users yet. The rest is design. The steps to build it are in [wiki-and-links-plan.md](wiki-and-links-plan.md). An embedded subproject is a repository that belongs to a parent project and has its own changes, bookmarks, and operation log. The wiki is the first kind, and the only one planned so far.
 
 ## Decisions
 
@@ -21,7 +21,9 @@ Status: Paths (S1) and the lifecycle (S2) are implemented: a subproject path is 
 - A maintainer of the parent can schedule the deletion of a subproject by itself, with the seven-day delay of a project.
 - The kind follows from the slug while `wiki` is the only one. When a project may have two subprojects of one kind, `ProjectConfig` gains an optional kind that defaults to the slug, so existing wikis need no migration.
 - `is_valid_project_path` (`crates/shelter-proto/src/http.rs`) accepts one `+` with a valid slug after the name, and `SubprojectKind` maps the slug to its kind. `Registry::create` and `Registry::update` refuse to create a project with a `+`, to move one to such a path, and to move a subproject by itself. The path rules are in `docs/protocol/specification.md` §2.9.
-- Role checks (`projects::can_maintain`, `projects::maintainer_ids`) resolve a subproject to its parent first.
+- `projects::governing` resolves a project to the one that holds its owner, collaborators, and merge rules: its parent, or itself. `projects::role_of` (and so `can_maintain` and `project_admin`), `maintainer_ids`, and `merge_rules` use it, and so does the list of people an issue can be assigned to. They read the parent's rows on each request, so a change there holds in the subproject at once.
+- The owner, collaborators, `trunk_merge_*`, and `trunk_moved_by_admin_push` of a subproject's own rows are never used. Adding a collaborator to a subproject fails, and so does saving a merge rule on its settings page. Both errors name the parent.
+- The description and the trunk bookmark are the subproject's own. As in any project, a maintainer changes the first, and a project admin the second.
 - Project lists (home, command palette, profiles, and the protocol's listing) leave subprojects out in their queries, so pages stay full. Only the listing for `projects::reconcile` has them (`Listing::WithSubprojects`).
 
 ### Release pins
@@ -49,10 +51,10 @@ The release and the wiki bookmark live in different stores, so they can't share 
 
 ### Merge rules
 
-Subprojects use the parent's approval, signature, and conflict rules, with two differences:
+Subprojects use the parent's merge role, approval, signature, and conflict rules, and its rule for direct pushes to trunk, with two differences:
 
-- **Pinned bookmarks are protected.** Today only the default bookmark restricts direct pushes ([proposals.md](proposals.md), D1). A bookmark that a published release pins needs the same restriction. Otherwise any signed-in user could change published docs without review.
-- **A wiki doesn't require checks.** It may have no flake, so the parent's required checks could never pass.
+- **Pinned bookmarks are protected** (R1, not implemented). Today only the default bookmark restricts direct pushes ([proposals.md](proposals.md), D1). A bookmark that a published release pins needs the same restriction. Otherwise any signed-in user could change published docs without review.
+- **A wiki doesn't require checks.** It may have no flake, so the parent's required checks could never pass. The server queues no sandbox job for a wiki, neither for its trunk and proposals nor for its Flake page, and nobody can start one.
 
 ## Wiki
 

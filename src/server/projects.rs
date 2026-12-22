@@ -6,8 +6,11 @@
 //! `trunk_merge_*`).
 //!
 //! The row of a subproject names its parent in `parent_id`, which always follows from its path.
-//! Lists of projects leave these rows out.
+//! Lists of projects leave these rows out. A subproject has the roles and merge rules of its
+//! parent ([`governing`]); the owner, collaborators, and `trunk_merge_*` of its own row mean
+//! nothing.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
@@ -28,6 +31,7 @@ use crate::server::num::saturating_i64;
 use crate::server::storage::Listing;
 use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::storage::ProjectPath;
+use crate::server::subprojects::is_wiki;
 use crate::server::typeid::{ProjectId, UserId};
 
 #[treat::schema]
@@ -81,7 +85,7 @@ pub struct ProjectHeader {
     pub open_issues: i64,
     /// Proposals that are drafts or open, so not yet merged or closed.
     pub open_proposals: i64,
-    /// The viewer is a server admin, the owner, or an admin or maintainer collaborator.
+    /// The viewer maintains the project ([`can_maintain`]).
     pub can_maintain: bool,
 }
 
@@ -149,12 +153,67 @@ pub fn storage_id(project: &project::Model) -> StorageProjectId {
     StorageProjectId::new(project.id.uuid().into_bytes())
 }
 
+/// The ID of [`governing`]`(project)`, which needs no query.
+pub fn governing_id(project: &project::Model) -> &ProjectId {
+    project.parent_id.as_ref().unwrap_or(&project.id)
+}
+
+/// The project whose owner, collaborators, and merge rules hold for `project`: the parent of a
+/// subproject, as it is now, else `project` itself.
+pub async fn governing<'a, C: ConnectionTrait>(
+    db: &C,
+    project: &'a project::Model,
+) -> Result<Cow<'a, project::Model>, DbErr> {
+    let id = governing_id(project);
+    if *id == project.id {
+        return Ok(Cow::Borrowed(project));
+    }
+    let parent = project::Entity::find_by_id(id.clone()).one(db).await?;
+    parent
+        .map(Cow::Owned)
+        .ok_or_else(|| DbErr::RecordNotFound(format!("the parent of {} has no row", project.path)))
+}
+
+/// What a project requires of merges and of direct moves of its trunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MergeRules {
+    /// The role a merge needs.
+    pub role: ProjectRole,
+    pub approvals_required: i32,
+    pub checks_pass: bool,
+    pub changes_signed: bool,
+    /// Signatures by this server count.
+    pub server_signed: bool,
+    pub no_conflicts: bool,
+    /// Project admins may move trunk with a push.
+    pub admin_push: bool,
+}
+
+/// The merge rules of `project`: the `trunk_merge_*` and `trunk_moved_by_admin_push` of the
+/// project that governs it ([`governing`]). A wiki never requires checks: it may have no flake,
+/// so the checks its parent requires could never pass.
+pub async fn merge_rules<C: ConnectionTrait>(
+    db: &C,
+    project: &project::Model,
+) -> Result<MergeRules, DbErr> {
+    let governing = governing(db, project).await?;
+    Ok(MergeRules {
+        role: governing.trunk_merge_role,
+        approvals_required: governing.trunk_merge_approvals_required,
+        checks_pass: governing.trunk_merge_checks_pass && !is_wiki(&project.path),
+        changes_signed: governing.trunk_merge_changes_signed,
+        server_signed: governing.trunk_merge_server_signed,
+        no_conflicts: governing.trunk_merge_no_conflicts,
+        admin_push: governing.trunk_moved_by_admin_push,
+    })
+}
+
 /// The collaborator roles that maintain a project.
 const MAINTAINER_ROLES: [ProjectRole; 2] = [ProjectRole::Admin, ProjectRole::Maintainer];
 
 /// Whether `user` maintains the project `project_id`: a server admin, the project's owner, or an
-/// `admin` or `maintainer` collaborator whose invite is accepted. The one role check of RPCs,
-/// REST, and push.
+/// `admin` or `maintainer` collaborator whose invite is accepted, for a subproject those of its
+/// parent. The one role check of RPCs, REST, and push.
 pub async fn can_maintain<C: ConnectionTrait>(
     db: &C,
     project_id: &ProjectId,
@@ -165,12 +224,12 @@ pub async fn can_maintain<C: ConnectionTrait>(
         .is_some_and(|role| role >= ProjectRole::Maintainer))
 }
 
-/// Every user [`can_maintain`] accepts for `project`: the server admins, the owner, and the
-/// `admin` or `maintainer` collaborators whose invite is accepted.
+/// Every user [`can_maintain`] accepts for `project`.
 pub async fn maintainer_ids<C: ConnectionTrait>(
     db: &C,
     project: &project::Model,
 ) -> Result<HashSet<UserId>, DbErr> {
+    let project = governing(db, project).await?;
     let admins = user::Entity::find()
         .select_only()
         .column(user::Column::Id)
@@ -194,9 +253,8 @@ pub async fn maintainer_ids<C: ConnectionTrait>(
         .collect())
 }
 
-/// Whether `user` is an admin of the project `project_id`: a server admin, the project's owner,
-/// or an `admin` collaborator whose invite is accepted. Direct protocol pushes to the default
-/// bookmark need it (with `trunk_moved_by_admin_push`).
+/// Whether `user` is an admin of the project `project_id` ([`role_of`]). Direct protocol pushes to
+/// the default bookmark need it (with [`MergeRules::admin_push`]).
 pub async fn project_admin<C: ConnectionTrait>(
     db: &C,
     project_id: &ProjectId,
@@ -206,7 +264,8 @@ pub async fn project_admin<C: ConnectionTrait>(
 }
 
 /// The role of `user` in the project `project_id`: `admin` for a server admin or the project's
-/// owner, else the role of an accepted collaborator invite.
+/// owner, else the role of an accepted collaborator invite. A subproject has the owner and the
+/// collaborators of its parent ([`governing`]).
 pub async fn role_of<C: ConnectionTrait>(
     db: &C,
     project_id: &ProjectId,
@@ -215,16 +274,18 @@ pub async fn role_of<C: ConnectionTrait>(
     if user.is_admin {
         return Ok(Some(ProjectRole::Admin));
     }
-    let owns = project::Entity::find_by_id(project_id.clone())
-        .filter(project::Column::OwnerId.eq(user.id.clone()))
-        .count(db)
+    let Some(project) = project::Entity::find_by_id(project_id.clone())
+        .one(db)
         .await?
-        > 0;
-    if owns {
+    else {
+        return Ok(None);
+    };
+    let project = governing(db, &project).await?;
+    if project.owner_id.as_ref() == Some(&user.id) {
         return Ok(Some(ProjectRole::Admin));
     }
     let collaborator = project_collaborator::Entity::find()
-        .filter(project_collaborator::Column::ProjectId.eq(project_id.clone()))
+        .filter(project_collaborator::Column::ProjectId.eq(project.id.clone()))
         .filter(project_collaborator::Column::UserId.eq(user.id.clone()))
         .filter(project_collaborator::Column::PendingInvite.eq(false))
         .one(db)

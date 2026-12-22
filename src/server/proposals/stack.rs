@@ -63,13 +63,13 @@ use jj_lib::revset::ResolvedRevsetExpression;
 use sea_orm::FromQueryResult;
 use treat::axum::http::StatusCode;
 
-use crate::server::entities::project;
 use crate::server::enums::ProjectRole;
 use crate::server::enums::ProposalReviewState;
 use crate::server::enums::ProposalState;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::num::saturating_i64;
+use crate::server::projects::MergeRules;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::jj_repo::jj_err;
 use crate::server::repo::job;
@@ -540,31 +540,6 @@ pub fn approvals<U: Ord + Clone, K: Ord>(
         .collect()
 }
 
-/// A project's merge gates (`projects.trunk_merge_*`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MergeSettings {
-    pub role: ProjectRole,
-    pub approvals_required: u32,
-    pub checks_pass: bool,
-    pub no_conflicts: bool,
-    pub changes_signed: bool,
-    /// Signatures by this server count.
-    pub server_signed: bool,
-}
-
-impl MergeSettings {
-    pub fn of(project: &project::Model) -> Self {
-        Self {
-            role: project.trunk_merge_role,
-            approvals_required: u32::try_from(project.trunk_merge_approvals_required).unwrap_or(0),
-            checks_pass: project.trunk_merge_checks_pass,
-            no_conflicts: project.trunk_merge_no_conflicts,
-            changes_signed: project.trunk_merge_changes_signed,
-            server_signed: project.trunk_merge_server_signed,
-        }
-    }
-}
-
 /// What the database knows of a group, for [`gates`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupStatus {
@@ -755,7 +730,7 @@ pub fn gates(
     stack: &Stack,
     groups: &[Group],
     statuses: &[GroupStatus],
-    settings: &MergeSettings,
+    settings: &MergeRules,
     caller: Option<ProjectRole>,
     checks: &[ChecksGate],
     dependencies: &DependencyGate,
@@ -787,7 +762,8 @@ pub fn gates(
             count: saturating_i64(status.approvals),
             total: saturating_i64(status.total_approvals),
             required: i64::from(settings.approvals_required),
-            satisfied: status.approvals >= settings.approvals_required as usize,
+            satisfied: status.approvals
+                >= usize::try_from(settings.approvals_required).unwrap_or(0),
         };
         let conflicted_change_ids = changes(&|commit| commit.conflicted);
         let conflicts = ConflictGate {
@@ -1141,14 +1117,15 @@ mod tests {
         );
     }
 
-    fn settings() -> MergeSettings {
-        MergeSettings {
+    fn settings() -> MergeRules {
+        MergeRules {
             role: ProjectRole::Maintainer,
             approvals_required: 1,
             checks_pass: true,
             no_conflicts: true,
             changes_signed: false,
             server_signed: true,
+            admin_push: true,
         }
     }
 
@@ -1240,7 +1217,7 @@ mod tests {
                 total_approvals: 3,
             },
         ];
-        let settings = MergeSettings {
+        let settings = MergeRules {
             changes_signed: true,
             checks_pass: false,
             ..settings()

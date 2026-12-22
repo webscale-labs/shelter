@@ -16,13 +16,16 @@ use crate::server::auth::SignedIn;
 use crate::server::entities::{label, project, user};
 use crate::server::enums::ProjectRole;
 use crate::server::error::ApiError;
-use crate::server::projects::{self, can_maintain};
+use crate::server::projects::{self, MergeRules, can_maintain};
 use crate::server::settings_deletion::{cancel_deletion, deletion_due, schedule_deletion};
 use crate::server::settings_issue_types::{self, IssueFieldInput, SettingsIssueType};
 
 #[treat::schema]
 pub struct GeneralSettings {
     pub id: String,
+    /// The path of a subproject's parent, whose trunk rules hold here too. Only the settings of
+    /// the parent can change them.
+    pub parent: Option<String>,
     pub description: String,
     pub default_bookmark: String,
     pub bookmarks: Vec<String>,
@@ -65,39 +68,19 @@ async fn authorized_project(
     Ok(Some(project))
 }
 
-/// The project at `path`, if `viewer` may schedule and cancel its deletion: they maintain it, or
-/// the parent of a subproject, which has no owner or collaborators of its own.
-async fn deletable_project(
-    state: &AppState,
-    viewer: &user::Model,
-    path: &str,
-) -> treat::Result<Option<project::Model>> {
-    let Some(project) = projects::find_by_path(&state.db, path).await? else {
-        return Ok(None);
-    };
-    let maintained = project.parent_id.as_ref().unwrap_or(&project.id);
-    if !can_maintain(&state.db, maintained, viewer).await? {
-        return Ok(None);
-    }
-    Ok(Some(project))
-}
-
+/// The project at `path` that a form with the project ID `id` may change.
 async fn writable_project(
     state: &AppState,
     viewer: &user::Model,
     path: &str,
     id: &str,
 ) -> treat::Result<project::Model> {
-    require_unchanged(authorized_project(state, viewer, path).await?, id)
-}
-
-/// The project that a form with the project ID `id` may change; `None` is a project that the
-/// viewer doesn't maintain.
-fn require_unchanged(project: Option<project::Model>, id: &str) -> treat::Result<project::Model> {
-    let project = project.ok_or_else(|| {
-        treat::Error::public("Only project maintainers can change these settings")
-            .with_status(FailureStatus::FORBIDDEN)
-    })?;
+    let project = authorized_project(state, viewer, path)
+        .await?
+        .ok_or_else(|| {
+            treat::Error::public("Only project maintainers can change these settings")
+                .with_status(FailureStatus::FORBIDDEN)
+        })?;
     if project.id.as_str() != id {
         return Err(
             treat::Error::public("This project has changed. Reload its settings.")
@@ -118,7 +101,9 @@ pub async fn general_settings(
         return Ok(None);
     };
     let can_edit_trunk = projects::project_admin(&state.db, &project.id, viewer).await?;
-    let refs = crate::server::reads::refs(state, &projects::storage_path(&project)?)
+    let rules = projects::merge_rules(&state.db, &project).await?;
+    let path = projects::storage_path(&project)?;
+    let refs = crate::server::reads::refs(state, &path)
         .await
         .map_err(ApiError::into_error)?;
     let mut bookmarks: Vec<String> = refs
@@ -132,16 +117,17 @@ pub async fn general_settings(
     }
     Ok(Some(GeneralSettings {
         id: project.id.into_string(),
+        parent: path.parent().map(str::to_owned),
         description: project.description,
         default_bookmark: project.default_bookmark,
         bookmarks,
-        role: project.trunk_merge_role,
-        approvals: project.trunk_merge_approvals_required,
-        checks: project.trunk_merge_checks_pass,
-        signed: project.trunk_merge_changes_signed,
-        server_signed: project.trunk_merge_server_signed,
-        no_conflicts: project.trunk_merge_no_conflicts,
-        admin_push: project.trunk_moved_by_admin_push,
+        role: rules.role,
+        approvals: rules.approvals_required,
+        checks: rules.checks_pass,
+        signed: rules.changes_signed,
+        server_signed: rules.server_signed,
+        no_conflicts: rules.no_conflicts,
+        admin_push: rules.admin_push,
         can_edit_trunk,
     }))
 }
@@ -179,27 +165,40 @@ pub async fn save_project_settings(
 }
 
 /// Saves `form` over `project`. A maintainer may save the description; changing the trunk
-/// bookmark or a trunk rule (compared with the stored row) needs a project admin.
+/// bookmark or a trunk rule (compared with [`projects::merge_rules`]) needs a project admin. The
+/// rules of a subproject can't change, because they are its parent's.
 async fn apply_settings(
     state: &AppState,
     viewer: &user::Model,
     project: project::Model,
     form: SaveProjectSettings,
 ) -> ActionResult<()> {
-    let approvals = if form.require_approvals {
-        form.approvals
-    } else {
-        0
+    let path = projects::storage_path(&project)?;
+    let rules = MergeRules {
+        role: form.role,
+        approvals_required: if form.require_approvals {
+            form.approvals
+        } else {
+            0
+        },
+        checks_pass: form.checks,
+        changes_signed: form.signed,
+        server_signed: form.server_signed,
+        no_conflicts: form.no_conflicts,
+        admin_push: form.admin_push,
     };
-    let trunk_changed = form.default_bookmark != project.default_bookmark
-        || form.role != project.trunk_merge_role
-        || approvals != project.trunk_merge_approvals_required
-        || form.checks != project.trunk_merge_checks_pass
-        || form.signed != project.trunk_merge_changes_signed
-        || form.server_signed != project.trunk_merge_server_signed
-        || form.no_conflicts != project.trunk_merge_no_conflicts
-        || form.admin_push != project.trunk_moved_by_admin_push;
-    if trunk_changed
+    let current = projects::merge_rules(&state.db, &project)
+        .await
+        .map_err(treat::Error::from)?;
+    let rules_changed = rules != current;
+    if rules_changed && let Some(parent) = path.parent() {
+        return Err(treat::Error::public(format!(
+            "{path} has the trunk rules of {parent}. Change them in the settings of {parent}."
+        ))
+        .with_status(FailureStatus::BAD_REQUEST)
+        .into());
+    }
+    if (rules_changed || form.default_bookmark != project.default_bookmark)
         && !projects::project_admin(&state.db, &project.id, viewer)
             .await
             .map_err(treat::Error::from)?
@@ -210,7 +209,6 @@ async fn apply_settings(
         .with_status(FailureStatus::FORBIDDEN)
         .into());
     }
-    let path = projects::storage_path(&project)?;
     if form.default_bookmark != project.default_bookmark {
         let refs = crate::server::reads::refs(state, &path).await?;
         if !refs
@@ -242,19 +240,19 @@ async fn apply_settings(
             async |updated: &[(pb::ProjectInfo, i64)]| projects::edit(state, updated).await,
         )
         .await?;
-    if !trunk_changed {
+    if !rules_changed {
         return Ok(());
     }
     // The registry owns the description and bookmark; update only the policy columns here.
     project::ActiveModel {
         id: Set(project.id),
-        trunk_merge_role: Set(form.role),
-        trunk_merge_approvals_required: Set(approvals),
-        trunk_merge_checks_pass: Set(form.checks),
-        trunk_merge_changes_signed: Set(form.signed),
-        trunk_merge_server_signed: Set(form.server_signed),
-        trunk_merge_no_conflicts: Set(form.no_conflicts),
-        trunk_moved_by_admin_push: Set(form.admin_push),
+        trunk_merge_role: Set(rules.role),
+        trunk_merge_approvals_required: Set(rules.approvals_required),
+        trunk_merge_checks_pass: Set(rules.checks_pass),
+        trunk_merge_changes_signed: Set(rules.changes_signed),
+        trunk_merge_server_signed: Set(rules.server_signed),
+        trunk_merge_no_conflicts: Set(rules.no_conflicts),
+        trunk_moved_by_admin_push: Set(rules.admin_push),
         ..Default::default()
     }
     .update(&state.db)
@@ -330,7 +328,7 @@ pub async fn danger_settings(
     viewer: Extract<SignedIn>,
     path: String,
 ) -> treat::Result<Option<DangerSettings>> {
-    let Some(project) = deletable_project(state, viewer.user(), &path).await? else {
+    let Some(project) = authorized_project(state, viewer.user(), &path).await? else {
         return Ok(None);
     };
     Ok(Some(DangerSettings {
@@ -356,8 +354,7 @@ pub async fn change_project_deletion(
     form: ValidatedForm<ProjectDeletionForm>,
 ) -> ActionResult<()> {
     let form = form.into_inner();
-    let project = deletable_project(state, viewer.user(), &form.path).await?;
-    let project = require_unchanged(project, &form.project_id)?;
+    let project = writable_project(state, viewer.user(), &form.path, &form.project_id).await?;
     if form.cancel {
         cancel_deletion(state, &project).await?;
     } else if form.confirmation != project.path {

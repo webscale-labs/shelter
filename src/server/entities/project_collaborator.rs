@@ -1,4 +1,6 @@
 use sea_orm::entity::prelude::*;
+use sea_orm::{ActiveValue, QuerySelect};
+use shelter_proto::http::split_subproject_path;
 
 use crate::server::enums::ProjectRole;
 use crate::server::typeid::{ProjectCollaboratorId, ProjectId, UserId};
@@ -23,4 +25,26 @@ pub struct Model {
     pub user: BelongsTo<super::user::Entity>,
 }
 
-impl ActiveModelBehavior for ActiveModel {}
+#[async_trait::async_trait]
+impl ActiveModelBehavior for ActiveModel {
+    /// Refuses a collaborator of a subproject, whose roles are its parent's.
+    async fn before_save<C>(self, db: &C, _insert: bool) -> Result<Self, DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        if let ActiveValue::Set(id) = &self.project_id
+            && let Some(path) = super::project::Entity::find_by_id(id.clone())
+                .select_only()
+                .column(super::project::Column::Path)
+                .into_tuple::<String>()
+                .one(db)
+                .await?
+            && let Some((parent, _)) = split_subproject_path(&path)
+        {
+            return Err(DbErr::Custom(format!(
+                "{path} has the collaborators of {parent}; add them there"
+            )));
+        }
+        Ok(self)
+    }
+}

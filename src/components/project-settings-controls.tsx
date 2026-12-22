@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { SettingsSection } from "@/components/settings-nav";
 import { Time } from "@/components/time";
+import { projectHref } from "@/lib/project-route";
 
 const roleItems = { admin: "Admins", maintainer: "Maintainers", contributor: "Contributors" };
 const approvalCounts = Array.from({ length: 10 }, (_, i) => String(i + 1));
@@ -39,6 +40,8 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
   // Maintainers who are not project admins see the trunk values read-only. The hidden inputs
   // carry every value, so a description save leaves the trunk values unchanged.
   const locked = !settings.canEditTrunk;
+  // A subproject has the rules of its parent, for project admins too. Its trunk bookmark is its own.
+  const rulesLocked = locked || settings.parent !== null;
   const lockedCaption = locked && <p className="text-caption text-muted-foreground">Only project admins can change trunk rules and the trunk bookmark.</p>;
   const change = <T,>(field: { set: (value: T) => void }) => (value: T | null) => {
     if (value === null) return;
@@ -78,13 +81,15 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
         </div>
       </SettingsSection>
       <SettingsSection id="trunk-rules" title="Trunk rules" description={<>
-        <p className="text-caption text-muted-foreground">Set the project’s policy for operations that move trunk. Proposal merges follow these rules. A push that moves trunk directly needs “Let admins move trunk directly…” and a project admin, and its new changes must meet the signing and conflict rules.</p>
+        {settings.parent === null
+          ? <p className="text-caption text-muted-foreground">Set the project’s policy for operations that move trunk. Proposal merges follow these rules. A push that moves trunk directly needs “Let admins move trunk directly…” and a project admin, and its new changes must meet the signing and conflict rules.</p>
+          : <p className="text-caption text-muted-foreground">The wiki follows the trunk rules of {settings.parent}, but never requires checks. Change them in the <a className="underline" href={`${projectHref(settings.parent, "/settings")}#trunk-rules`}>settings of {settings.parent}</a>.</p>}
         {lockedCaption}
       </>}>
         <div className="flex flex-col gap-1.5">
           <div className="flex flex-wrap items-center gap-2 text-label">
             <label htmlFor={`${role.id}-trigger`}>Who can merge into or move trunk</label>
-            <Select<string> items={roleItems} value={role.value} onValueChange={change(role)} disabled={locked}>
+            <Select<string> items={roleItems} value={role.value} onValueChange={change(role)} disabled={rulesLocked}>
               <SelectTrigger id={`${role.id}-trigger`} fit="widest">
                 <SelectValue />
               </SelectTrigger>
@@ -97,10 +102,10 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
         </div>
         <div className="flex flex-wrap items-center gap-2.5 text-label">
           <label className="flex items-center gap-2.5 has-data-disabled:text-muted-foreground">
-            <Checkbox checked={requireApprovals.value} disabled={locked} aria-label="Require maintainer approval" onCheckedChange={change(requireApprovals)} />
+            <Checkbox checked={requireApprovals.value} disabled={rulesLocked} aria-label="Require maintainer approval" onCheckedChange={change(requireApprovals)} />
             Require
           </label>
-          <Select<string> value={approvals.value} onValueChange={change(approvals)} disabled={locked}>
+          <Select<string> value={approvals.value} onValueChange={change(approvals)} disabled={rulesLocked}>
             <SelectTrigger aria-label="Required approval count" fit="widest">
               <SelectValue />
             </SelectTrigger>
@@ -119,13 +124,13 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
         ] as const).map(([field, label]) => (
           <Fragment key={field.id}>
             <label className="flex items-center gap-2.5 text-label has-data-disabled:text-muted-foreground">
-              <Checkbox checked={field.value} disabled={locked} onCheckedChange={change(field)} />
+              <Checkbox checked={field.value} disabled={rulesLocked} onCheckedChange={change(field)} />
               {label}
             </label>
             {field === signed && signed.value && (
               <div className="flex flex-col gap-1 pl-7">
                 <label className="flex items-center gap-2.5 text-label has-data-disabled:text-muted-foreground">
-                  <Checkbox checked={serverSigned.value} disabled={locked} onCheckedChange={change(serverSigned)} />
+                  <Checkbox checked={serverSigned.value} disabled={rulesLocked} onCheckedChange={change(serverSigned)} />
                   Accept Shelter’s signature
                 </label>
                 <p className="text-caption text-muted-foreground">

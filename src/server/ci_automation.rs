@@ -23,6 +23,7 @@ use crate::server::query::statement;
 use crate::server::reads::project_path;
 use crate::server::repo::files::{EntryKind, PathRead};
 use crate::server::storage::{BuildArtifact, ProjectPath, now_millis};
+use crate::server::subprojects::is_wiki;
 use crate::server::typeid::{ProjectId, ProposalId};
 
 /// The flake output kind CI builds, for [`BUILD_SYSTEM`] only.
@@ -298,7 +299,8 @@ pub async fn flake_evaluation(
         .await
 }
 
-/// The exact revision's evaluation, queued on the first visit. It never queues a build.
+/// The exact revision's evaluation, queued on the first visit. It never queues a build, and
+/// nothing for a wiki.
 #[treat::rpc(browser)]
 pub async fn evaluate_flake(
     state: &AppState,
@@ -309,6 +311,12 @@ pub async fn evaluate_flake(
     let revision = Revision::resolve(state, &path, commit).await?;
     if let Some(evaluation) = revision.recorded(state).await? {
         return Ok(evaluation);
+    }
+    if is_wiki(revision.path.as_str()) {
+        return Ok(FlakeEvaluation::empty(
+            EvaluationStatus::Error,
+            Some("The flake of a wiki is not evaluated.".into()),
+        ));
     }
     if state.ci.is_none() {
         return Ok(FlakeEvaluation::empty(EvaluationStatus::Disabled, None));

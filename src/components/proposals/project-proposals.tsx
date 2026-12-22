@@ -373,11 +373,13 @@ async function Checks({ path, number, detail, hrefs, groupId }: {
     ?? detail.groups.find((entry) => entry.tip_commit_id === head);
   const scopeNumber = group ? groupNumber(detail, group) : null;
   const tip = group?.tip_commit_id ?? head;
-  const checksCaption = group?.gates ? CHECKS[group.gates.checks.status].caption : "Checks are required to merge.";
   const unreadable = detail.proposal.gate_error !== null;
   const active = isActiveState(detail.proposal.state);
   const eligible = active && !unreadable && Boolean(group?.id) && group?.state !== "merged" && Boolean(group?.gates) && tip !== null;
   const check = tip ? await proposalCheck(path, number, tip) : null;
+  const checksCaption = check?.wiki
+    ? CHECKS.not_required.caption
+    : group?.gates ? CHECKS[group.gates.checks.status].caption : "Checks are required to merge.";
   return (
     <section aria-label="Checks" className="grid min-w-0 gap-4">
       {detail.groups.length > 1 && <nav aria-label="Check scope" className="flex flex-wrap gap-2">
@@ -387,7 +389,7 @@ async function Checks({ path, number, detail, hrefs, groupId }: {
       </nav>}
       <div className={sideLayout}>
         {tip && check ? <CiRunControls key={tip} path={path} number={number} commit={tip} group={group?.id ?? ""} scope={scopeNumber ? <LiningFigures>{`Group ${scopeNumber}`}</LiningFigures> : "Proposal tip"}
-          enabled={check.enabled} canRun={check.canRun} eligible={eligible} run={check.run} />
+          wiki={check.wiki} enabled={check.enabled} canRun={check.canRun} eligible={eligible} run={check.run} />
           : <Card className="p-4">
             <h2 className="font-semibold">Sandbox check</h2>
             <p className={caption}>No check target: this group has no boundary commit.</p>
@@ -397,7 +399,7 @@ async function Checks({ path, number, detail, hrefs, groupId }: {
           <h2 className="font-semibold">Check target</h2>
           {tip ? <>
             <a className="font-mono text-caption break-all hover:underline" href={changeHref(path, tip)}>{tip}</a>
-            <p className={caption}>{!group ? "Automatic checks target the exact proposal tip." : unreadable ? "The stack cannot be read, so this target may be stale." : checksCaption}</p>
+            <p className={caption}>{!group && !check?.wiki ? "Automatic checks target the exact proposal tip." : unreadable ? "The stack cannot be read, so this target may be stale." : checksCaption}</p>
           </> : <p className={caption}>No boundary commit available.</p>}
         </Card>
       </div>

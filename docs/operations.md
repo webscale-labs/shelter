@@ -38,6 +38,10 @@ zone before the deadline. This does not change the CLI deletion command,
 which is immediate. Either way, the project's subprojects, such as its wiki,
 are deleted with it.
 
+A wiki has the owner, collaborators and Trunk rules of its project, and none of
+its own. Change them in the project; they apply to the wiki at once. A wiki
+never requires checks, and the server runs no sandbox jobs for it.
+
 ### API tokens
 
 An API token is a random 256-bit secret; the server keeps only its SHA-256

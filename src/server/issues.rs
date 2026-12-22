@@ -225,20 +225,21 @@ const ISSUE_SCOPE: &str =
 
 /// The people an issue can be assigned to: the project owner, accepted collaborators, whoever is
 /// already assigned, and the viewer when they maintain the project (a server admin may be none
-/// of the others). Its parameters are [`assignable_values`].
+/// of the others). Its parameters are [`assignable_values`], which take the owner and the
+/// collaborators from [`projects::governing_id`].
 const ASSIGNABLE_IDS: &str = "SELECT owner_id FROM projects WHERE id = ?1
     UNION SELECT user_id FROM project_collaborators WHERE project_id = ?1 AND pending_invite = 0
     UNION SELECT user_id FROM issue_assignees WHERE issue_id = ?2
     UNION SELECT ?3 WHERE ?4";
 
 fn assignable_values(
-    project: &ProjectId,
+    project: &project::Model,
     issue: &IssueId,
     viewer: &UserId,
     viewer_maintains: bool,
 ) -> [Value; 4] {
     [
-        project.as_str().into(),
+        projects::governing_id(project).as_str().into(),
         issue.as_str().into(),
         viewer.as_str().into(),
         viewer_maintains.into(),
@@ -869,7 +870,7 @@ pub async fn issue_detail(
             "SELECT u.username, u.avatar_url, NULL AS assigned_by FROM users u
              WHERE u.id IN ({ASSIGNABLE_IDS}) ORDER BY u.username"
         ),
-        assignable_values(&project.id, &issue.id, &viewer.id, viewer_maintains),
+        assignable_values(&project, &issue.id, &viewer.id, viewer_maintains),
     ))
     .all(db)
     .await?;
@@ -1469,8 +1470,7 @@ async fn update_assignee(
         ));
     }
     let viewer_maintains = can_maintain(db, &project.id, viewer).await?;
-    let mut values =
-        assignable_values(&project.id, &issue.id, &viewer.id, viewer_maintains).to_vec();
+    let mut values = assignable_values(project, &issue.id, &viewer.id, viewer_maintains).to_vec();
     values.push(assignee.id.as_str().into());
     let assignable = Found::find_by_statement(statement(
         format!("SELECT ?5 IN ({ASSIGNABLE_IDS}) AS found"),
@@ -2052,6 +2052,26 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(assignee.assigned_by, Some(owner.id.clone()));
+
+        // In a subproject it is the owner of the parent, not one of its own.
+        let wiki = project::ActiveModel {
+            id: Set(ProjectId::new()),
+            owner_id: Set(Some(outsider.id.clone())),
+            parent_id: Set(Some(project.id.clone())),
+            name: Set("home+wiki".into()),
+            path: Set("owner/home+wiki".into()),
+            trunk_merge_role: Set(ProjectRole::Maintainer),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        for (target, assignable) in [("owner", true), ("outsider", false)] {
+            let assigned = update_assignee(db, &owner, &wiki, &bug, target, true, true).await;
+            assert_eq!(assigned.is_ok(), assignable, "{target}");
+        }
 
         // Answering only applies to questions and only to replies of the same issue.
         let comment = thread_comment::ActiveModel {

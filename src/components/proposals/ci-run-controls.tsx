@@ -20,13 +20,15 @@ function elapsed(value: number | null) {
 }
 
 /** The sandbox check of one merge group tip: its status, log, and the controls to run it. */
-export function CiRunControls({ path, number, commit, group, scope, enabled, canRun, eligible, run: recordedRun }: {
+export function CiRunControls({ path, number, commit, group, scope, wiki, enabled, canRun, eligible, run: recordedRun }: {
   path: string;
   number: number;
   commit: string;
   group: string;
   /** The label of the group the commit is the tip of, such as `Group 2`. */
   scope: React.ReactNode;
+  /** The project is a wiki, which has no checks. */
+  wiki: boolean;
   enabled: boolean;
   canRun: boolean;
   /** The commit is the tip of an unmerged group whose stack is readable. */
@@ -62,7 +64,7 @@ export function CiRunControls({ path, number, commit, group, scope, enabled, can
         {run && duration && !running && <span className={caption}>· {duration}</span>}
         {enabled && <Button type="button" size="sm" variant="ghost" className="ms-auto" onClick={() => { refresh().catch(() => window.location.reload()); }}>Refresh</Button>}
       </div>
-      {!enabled && <p className={caption}>Sandbox CI is not enabled on this server.</p>}
+      {!enabled && <p className={caption}>{wiki ? "A wiki has no sandbox checks. Its proposals merge without them." : "Sandbox CI is not enabled on this server."}</p>}
       {!run ? (
         enabled && <p className={caption}>No sandbox check has run for this commit.</p>
       ) : run.log ? (
@@ -86,7 +88,7 @@ export function CiRunControls({ path, number, commit, group, scope, enabled, can
       {enabled && !eligible && <p className={caption}>Checks run only on the current tip of an unmerged merge group with a readable stack.</p>}
       {enabled && eligible && !canRun && <p className={caption}>Only project maintainers can manually run sandbox checks.</p>}
       {disconnected && pending && <p role="status" className={caption}>Live output disconnected. Refresh to reconnect.</p>}
-      <p className={caption}>Advisory unless the project requires checks to merge; a passing run of this exact candidate then satisfies the gate.</p>
+      {!wiki && <p className={caption}>Advisory unless the project requires checks to merge; a passing run of this exact candidate then satisfies the gate.</p>}
     </Card>
   );
 }

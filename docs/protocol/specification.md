@@ -452,7 +452,10 @@ is the only kind so far. Requests can't create a subproject (§5.4), move one by
 itself, or move a project to a subproject path (§5.13).
 
 A subproject always has its parent. It moves with the parent (§5.13) and is
-deleted with it (§5.14). Listings leave subprojects out (§5.2).
+deleted with it (§5.14). Listings leave subprojects out (§5.2). Its owner, its
+collaborators and its settings for pushes to the default bookmark (§5.11.6b)
+are those of the parent; wherever this document names them, the parent's are
+meant.
 
 In a URL, the `+` may be written `+` or `%2B`. A receiver percent-decodes each
 path segment exactly once, and never reads `+` as a space.

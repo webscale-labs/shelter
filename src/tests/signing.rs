@@ -16,7 +16,8 @@ use crate::AppState;
 use crate::server::entities::user;
 use crate::server::enums::ProjectRole;
 use crate::server::project::Limits;
-use crate::server::proposals::stack::{self, DependencyGate, GroupStatus, MergeSettings, Stack, StackCommit};
+use crate::server::projects::MergeRules;
+use crate::server::proposals::stack::{self, DependencyGate, GroupStatus, Stack, StackCommit};
 use crate::server::signing::{CommitSignature, KeyRing};
 use crate::server::signing_keys;
 
@@ -272,13 +273,14 @@ async fn signature_gate_needs_verified_signatures() {
         approvals: 1,
         total_approvals: 1,
     };
-    let settings = MergeSettings {
+    let settings = MergeRules {
         role: ProjectRole::Maintainer,
         approvals_required: 1,
         checks_pass: false,
         no_conflicts: true,
         changes_signed: true,
         server_signed: true,
+        admin_push: true,
     };
     let reports = stack::gates(
         &stack,

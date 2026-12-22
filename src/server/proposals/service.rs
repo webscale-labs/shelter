@@ -62,7 +62,7 @@ use super::rows::Row;
 use super::stack;
 use super::stack::{
     ChecksGate, ChecksStatus, CutProblem, DependencyGate, GroupStatus, MAX_STACK_COMMITS,
-    MergeGates, MergeSettings, Partition, Stack, StackCommit, UnmergedDependency,
+    MergeGates, Partition, Stack, StackCommit, UnmergedDependency,
 };
 use super::threads::timed_out;
 use crate::AppState;
@@ -80,7 +80,7 @@ use crate::server::num::saturating_i64;
 use crate::server::project::Project;
 use crate::server::project::SERVER_CLIENT;
 use crate::server::projects;
-use crate::server::projects::can_maintain;
+use crate::server::projects::{MergeRules, can_maintain};
 use crate::server::push;
 use crate::server::push::{Authority, PushContext};
 use crate::server::repo::snapshot::Snapshot;
@@ -1339,10 +1339,12 @@ impl Evaluation {
     }
 }
 
-/// What evaluating proposals of a project for one caller reads once: the caller's role, a
-/// snapshot with the view of its operation ([`snapshot_view`]), and the registered signing keys.
+/// What evaluating proposals of a project for one caller reads once: the caller's role, the merge
+/// rules, a snapshot with the view of its operation ([`snapshot_view`]), and the registered
+/// signing keys.
 pub(super) struct Inputs {
     pub(super) role: Option<ProjectRole>,
+    pub(super) rules: MergeRules,
     pub(super) snapshot: Snapshot,
     pub(super) view: pb::View,
     pub(super) keys: KeyRing,
@@ -1355,10 +1357,12 @@ impl Inputs {
         caller: &user::Model,
     ) -> ApiResult<Self> {
         let role = projects::role_of(&state.db, &target.row.id, caller).await?;
+        let rules = projects::merge_rules(&state.db, &target.row).await?;
         let (snapshot, view) = snapshot_view(state, &target.project).await?;
         let keys = KeyRing::load(&state.db).await?;
         Ok(Self {
             role,
+            rules,
             snapshot,
             view,
             keys,
@@ -1562,8 +1566,7 @@ async fn evaluate(
                     total_approvals: approvers.len(),
                 })
                 .collect();
-            let settings = MergeSettings::of(project_row);
-            let checks = if settings.checks_pass && state.ci.is_some() {
+            let checks = if inputs.rules.checks_pass && state.ci.is_some() {
                 checks_gates(state, &proposal.id, stack, &partition.groups).await?
             } else {
                 Vec::new()
@@ -1572,7 +1575,7 @@ async fn evaluate(
                 stack,
                 &partition.groups,
                 &statuses,
-                &settings,
+                &inputs.rules,
                 inputs.role,
                 &checks,
                 &DependencyGate::of(unmerged),

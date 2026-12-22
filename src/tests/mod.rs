@@ -27,6 +27,7 @@ mod releases;
 mod rest_wire;
 mod server_signing;
 mod signing;
+mod subproject_roles;
 mod subprojects;
 
 use std::collections::BTreeSet;
