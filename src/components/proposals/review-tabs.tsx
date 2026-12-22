@@ -525,7 +525,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
           </ul>
         </Card>
 
-        <div className="flex min-w-0 flex-1 flex-col gap-3">
+        <div className="flex min-w-0 flex-1 flex-col gap-3 max-lg:w-full">
           {"failed" in loaded && <ThreadsFailed message={loaded.failed} />}
           {selectedCommit === null || selectedId === null ? (
             <EmptyState title="No change selected">The proposal has no unmerged change to show.</EmptyState>
@@ -593,7 +593,8 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
                 <SectionNav
                   label="Diff scope"
                   size="lg"
-                  className="ms-auto"
+                  scroll
+                  className="ms-auto min-w-0 max-w-full"
                   active={scope}
                   items={[
                     { id: "this", label: "This change only", href: scopeHref("this") },
