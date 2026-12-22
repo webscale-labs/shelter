@@ -83,17 +83,17 @@
         "rom": "rom"
       },
       "locked": {
-        "lastModified": 1797977635,
+        "lastModified": 1797980208,
         "narHash": "sha256-mnlyH/MlywUlrOqNxZ4Z+oBCYFd+DWRT7j3lVKBFOt0=",
         "ref": "refs/heads/master",
-        "rev": "11ddc87d79de0531f6b4d9b045c577c929a6573f",
+        "rev": "edf95ed130f0facf31dc5b5d6ed0dc6c9bc0bf31",
         "revCount": 59,
         "type": "git",
         "url": "ssh://git@github.com/webscale-labs/playpen.git"
       },
       "original": {
         "ref": "refs/heads/master",
-        "rev": "11ddc87d79de0531f6b4d9b045c577c929a6573f",
+        "rev": "edf95ed130f0facf31dc5b5d6ed0dc6c9bc0bf31",
         "type": "git",
         "url": "ssh://git@github.com/webscale-labs/playpen.git"
       }
