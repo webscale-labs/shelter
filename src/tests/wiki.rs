@@ -459,12 +459,12 @@ async fn a_release_shows_its_pin_and_a_tag_comes_before_an_id() {
     };
     let own = f.version("docs/v1").await;
     assert_eq!(shows(&own, &second), release("docs/v1", Some("docs/v1")));
-    assert!(!own.outside_trunk);
+    assert!(!own.unreviewed);
     // A fixed change has no bookmark, so nobody can edit it.
     assert_eq!(shows(&f.version("fixed").await, &first), release("fixed", None));
     let beside = f.version(prefix).await;
     assert_eq!(shows(&beside, &side), release(prefix, Some("side")));
-    assert!(beside.outside_trunk);
+    assert!(beside.unreviewed);
 
     // The bookmark moves, and the release with it; the fixed change stays.
     let moved = vec![force("docs/v1", &side)];
@@ -485,12 +485,12 @@ async fn an_id_shows_its_commit_and_nothing_else_is_a_version() {
     for version in [id.clone(), id[..6].to_owned(), id.to_uppercase(), format!(" {id} ")] {
         let shown = f.version(&version).await;
         assert_eq!(shows(&shown, &first), (ShownKind::Commit, id.clone(), None, None), "{version}");
-        assert!(!shown.outside_trunk);
+        assert!(!shown.unreviewed);
     }
     for version in [&commit[..], &commit[..12]] {
         let shown = f.version(version).await;
         assert_eq!(shows(&shown, &side).1, change(3), "{version}");
-        assert!(shown.outside_trunk);
+        assert!(shown.unreviewed);
     }
     // Bookmarks, revsets, and the root commit aren't.
     let root = "z".repeat(32);

@@ -124,8 +124,8 @@ pub struct ShownVersion {
     /// The bookmark that the version follows; `None` for one that never changes.
     pub bookmark: Option<String>,
     pub commit: Option<CommitSummary>,
-    /// `commit` isn't in the history of the wiki's trunk, so nobody may have reviewed it.
-    pub outside_trunk: bool,
+    /// Nobody may have reviewed `commit` ([`release_pins::unreviewed`]).
+    pub unreviewed: bool,
     /// Why there is no `commit`.
     pub problem: Option<VersionProblem>,
     /// The tag of the newest release, if `latest` shows trunk because that release has no version.
@@ -239,7 +239,7 @@ impl Wiki {
                 }
                 match tag {
                     Some(_) => Ok(without(requested, VersionProblem::Unknown)),
-                    None => self.commit(requested).await,
+                    None => self.commit(state, requested).await,
                 }
             }
         }
@@ -270,7 +270,7 @@ impl Wiki {
         state: &AppState,
     ) -> ApiResult<ShownVersion> {
         let pins = release_pins::pins(state, &self.row, std::slice::from_ref(release)).await?;
-        let shown = release_pins::show(Some(&self.snapshot), pins).await?;
+        let shown = release_pins::show(state, Some(&self.snapshot), pins).await?;
         let shown = shown.into_values().next();
         let blank = ShownVersion {
             kind: ShownKind::Release,
@@ -281,7 +281,7 @@ impl Wiki {
         let Some(Shown {
             version,
             commit,
-            outside_trunk,
+            unreviewed,
         }) = shown
         else {
             return Ok(blank);
@@ -303,14 +303,14 @@ impl Wiki {
         Ok(ShownVersion {
             bookmark,
             commit,
-            outside_trunk,
+            unreviewed,
             problem,
             ..blank
         })
     }
 
     /// The version that the change ID or commit ID `requested`, or a prefix of one, names.
-    async fn commit(&self, requested: &str) -> ApiResult<ShownVersion> {
+    async fn commit(&self, state: &AppState, requested: &str) -> ApiResult<ShownVersion> {
         let id = requested.to_ascii_lowercase();
         // The letters of a change ID are no hex digits.
         let function = if id.len() > MAX_ID_LEN {
@@ -330,7 +330,8 @@ impl Wiki {
                 let commit = self.snapshot.commit(&id).await?;
                 if !commit.parents.is_empty() {
                     let outside =
-                        release_pins::outside_trunk(&self.snapshot, HashSet::from([id])).await?;
+                        release_pins::unreviewed(state, &self.snapshot, HashSet::from([id]))
+                            .await?;
                     return Ok(at_commit(requested, &commit, !outside.is_empty()));
                 }
                 // The root commit has no pages.
@@ -430,7 +431,7 @@ impl Wiki {
         let start = at.unwrap_or(0).saturating_sub(NEARBY_RELEASES / 2);
         let nearby = &releases[start..releases.len().min(start + NEARBY_RELEASES)];
         let pins = release_pins::pins(state, &self.row, nearby).await?;
-        let shown = release_pins::show(Some(&self.snapshot), pins).await?;
+        let shown = release_pins::show(state, Some(&self.snapshot), pins).await?;
         let trunk = self.trunk("trunk").await?.commit;
         let mut versions = Vec::with_capacity(nearby.len() + 1);
         versions.extend(trunk.map(|commit| (None, commit)));
@@ -495,17 +496,17 @@ fn without(requested: &str, problem: VersionProblem) -> ShownVersion {
         release: None,
         bookmark: None,
         commit: None,
-        outside_trunk: false,
+        unreviewed: false,
         problem: Some(problem),
         release_without: None,
     }
 }
 
-fn at_commit(requested: &str, commit: &CommitInfo, outside_trunk: bool) -> ShownVersion {
+fn at_commit(requested: &str, commit: &CommitInfo, unreviewed: bool) -> ShownVersion {
     ShownVersion {
         name: commit.change_id.reverse_hex(),
         commit: Some(CommitSummary::from(commit)),
-        outside_trunk,
+        unreviewed,
         problem: None,
         ..without(requested, VersionProblem::Unknown)
     }

@@ -1015,7 +1015,7 @@ async fn releases_say_when_their_docs_are_not_in_trunk() {
     let updates = [("v1", side), ("v2", first), ("v3", second)];
     let updates = updates.map(|(name, commit)| update(name, None, Some(commit)));
     f.pushes(&f.bob, updates.to_vec()).await;
-    let outside = |release: &Value| release["wikiOutsideTrunk"].as_bool().unwrap();
+    let outside = |release: &Value| release["wikiUnreviewed"].as_bool().unwrap();
     for (tag, wiki, expected) in [
         ("v1", Value::Null, true),
         ("v2", Value::Null, false),
@@ -1039,6 +1039,38 @@ async fn releases_say_when_their_docs_are_not_in_trunk() {
     for (tag, expected) in [("v1", false), ("v2", false), ("v3", true)] {
         assert_eq!(outside(&f.release(&f.bob, tag).await.1), expected, "{tag}");
     }
+}
+
+/// A merge into the bookmark of a release needs what one into trunk needs. What was pushed there
+/// directly stays unreviewed, also below a later merge.
+#[tokio::test]
+async fn docs_that_a_proposal_merged_are_reviewed() {
+    let f = Fixture::new().await;
+    let Pages { first, side, .. } = &f.pages;
+    assert_eq!(f.publish("v1", Value::Null).await["wikiUnreviewed"], false);
+    let mut objects = Objects::new();
+    let direct = objects.commit_files(11, &[side], "direct", &[("a.md", "direct\n")]);
+    let above = objects.commit_files(12, &[&direct], "above", &[("a.md", "above\n")]);
+    let fixes = [("fix", side), ("direct", &direct), ("above", &above)];
+    let fixes = fixes.map(|(name, commit)| update(name, None, Some(commit)));
+    push_pack(&f.app, WIKI, objects.finish(), fixes.to_vec()).await;
+    let unreviewed = async || f.release(&f.bob, "v1").await.1["wikiUnreviewed"].clone();
+    let merge = async |from: &str| {
+        let number = f.propose(&f.bob, from, "v1").await;
+        let (status, merged) = f.merge(&f.alice, number, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{merged}");
+    };
+
+    merge("fix").await;
+    assert_eq!(f.at("v1").await.as_ref(), Some(side));
+    assert_eq!(f.at("main").await.as_ref(), Some(first));
+    assert_eq!(unreviewed().await, false);
+
+    f.pushes(&f.alice, vec![update("v1", Some(side), Some(&direct))]).await;
+    assert_eq!(unreviewed().await, true);
+    merge("above").await;
+    assert_eq!(f.at("v1").await.as_ref(), Some(&above));
+    assert_eq!(unreviewed().await, true);
 }
 
 /// Another server process on the same data loaded both projects before another bookmark became
@@ -1078,13 +1110,13 @@ async fn a_release_through_a_stale_project_starts_at_todays_trunks() {
         assert_eq!(reply.status, StatusCode::CREATED, "{release}");
         assert_eq!(release["commit"]["commitId"], hex::encode(&code), "{tag}");
         assert_shows(&release, bookmark(tag), docs);
-        assert_eq!(release["wikiOutsideTrunk"], outside, "{tag}");
+        assert_eq!(release["wikiUnreviewed"], outside, "{tag}");
     }
 }
 
 /// What the dialog of a published release and the release form show.
 #[tokio::test]
-async fn a_preview_shows_a_rewritten_change_and_docs_outside_trunk() {
+async fn a_preview_shows_a_rewritten_change_and_unreviewed_docs() {
     let f = Fixture::new().await;
     let Pages { first, side, .. } = &f.pages;
     let updates = [("page", side), ("v2", side), ("v3", first)];
@@ -1106,11 +1138,11 @@ async fn a_preview_shows_a_rewritten_change_and_docs_outside_trunk() {
 
     for (tag, outside) in [("v2", true), ("v3", false), ("v4", false)] {
         let shown = preview(tag, WikiVersionKind::Tag, "").await;
-        assert_eq!((shown.creates, shown.outside_trunk), (tag == "v4", outside), "{tag}");
+        assert_eq!((shown.creates, shown.unreviewed), (tag == "v4", outside), "{tag}");
     }
 
     let same = preview("v1", WikiVersionKind::Change, &change(3)).await;
-    assert!(same.outside_trunk && same.rewritten.is_none());
+    assert!(same.unreviewed && same.rewritten.is_none());
     let mut objects = Objects::new();
     let rewritten = objects.commit_files(3, &[first], "side", &[("side.md", "rewritten\n")]);
     push_pack(&f.app, WIKI, objects.finish(), vec![force("page", &rewritten)]).await;

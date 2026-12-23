@@ -8,7 +8,8 @@ use jj_lib::backend::{ChangeId, CommitId};
 use jj_lib::object_id::ObjectId as _;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait, ConnectionTrait,
-    DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    DatabaseConnection, DbErr, EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect,
+    RelationTrait as _, TransactionTrait,
 };
 use shelter_proto::pb;
 
@@ -107,6 +108,35 @@ pub async fn opened<C: ConnectionTrait>(
     Ok(rows
         .into_iter()
         .filter_map(|row| heads.remove(&row.proposal.id).map(|head| (row, head)))
+        .collect())
+}
+
+/// The commits that merged proposals put on their bookmarks in a project, as the bookmark before
+/// and after each merge group landed. Oldest first.
+pub async fn merges<C: ConnectionTrait>(
+    db: &C,
+    project_id: &ProjectId,
+) -> Result<Vec<(CommitId, CommitId)>, DbErr> {
+    let found: Vec<(Option<String>, Option<String>)> = proposal_merge_group::Entity::find()
+        .select_only()
+        .column(proposal_merge_group::Column::MergedBaseCommitId)
+        .column(proposal_merge_group::Column::MergedHeadCommitId)
+        .join(
+            JoinType::InnerJoin,
+            proposal_merge_group::Relation::Proposal.def(),
+        )
+        .join(JoinType::InnerJoin, proposal::Relation::WorkItem.def())
+        .filter(work_item::Column::ProjectId.eq(project_id.clone()))
+        .filter(proposal_merge_group::Column::MergedOpSeq.is_not_null())
+        .order_by_asc(proposal_merge_group::Column::MergedOpSeq)
+        .order_by_asc(proposal_merge_group::Column::MergeOrder)
+        .into_tuple()
+        .all(db)
+        .await?;
+    let id = |id: Option<String>| id.as_deref().and_then(CommitId::try_from_hex);
+    Ok(found
+        .into_iter()
+        .filter_map(|(base, head)| id(base).zip(id(head)))
         .collect())
 }
 

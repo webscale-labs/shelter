@@ -151,7 +151,7 @@ function Wiki({ path, view, wiki, asked, visiting }: { path: string; view: WikiV
             <VersionProblem path={path} view={view} wiki={wiki} page={asked} />
           ) : (
             <>
-              {version.outsideTrunk && <Unreviewed wiki={wiki} commit={version.commit} />}
+              {version.unreviewed && <Unreviewed wiki={wiki} commit={version.commit} />}
               <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
                 <PageBreadcrumb path={path} version={version.requested} page={current} file={page.state === "file"} />
                 {!visiting && <PageActions path={path} version={version} page={page} />}
@@ -210,7 +210,7 @@ function Unreviewed({ wiki, commit }: { wiki: ShownWiki; commit: CommitSummary }
     <Alert tone="warning">
       <AlertTitle>These pages may not have been reviewed</AlertTitle>
       <AlertDescription>
-        This version isn’t in the history of the wiki’s trunk. <a href={compare}>Compare it with trunk</a>
+        This version has changes that didn’t come from the wiki’s trunk or a merged proposal. <a href={compare}>Compare it with trunk</a>
       </AlertDescription>
     </Alert>
   );

@@ -139,8 +139,9 @@ pub struct ReleaseView {
     /// The wiki's commit that a published release shows now; `None` without one, or if the server
     /// can't read it.
     pub wiki_commit: Option<CommitSummary>,
-    /// `wiki_commit` isn't in the history of the wiki's trunk, so nobody may have reviewed it.
-    pub wiki_outside_trunk: bool,
+    /// Nobody may have reviewed `wiki_commit`: neither the wiki's trunk nor merged proposals have
+    /// all of its history.
+    pub wiki_unreviewed: bool,
 }
 
 /// The release before another one, and the changes between them.
@@ -630,7 +631,7 @@ async fn published_views(
         if let Some(shown) = wiki.remove(&row.id) {
             view.wiki = Some(shown.version);
             view.wiki_commit = shown.commit;
-            view.wiki_outside_trunk = shown.outside_trunk;
+            view.wiki_unreviewed = shown.unreviewed;
         }
         views.push(view);
     }
@@ -720,7 +721,7 @@ fn base_view(
         has_flake: row.has_flake,
         wiki: None,
         wiki_commit: None,
-        wiki_outside_trunk: false,
+        wiki_unreviewed: false,
     }
 }
 
@@ -1368,8 +1369,8 @@ pub struct WikiPreview {
     /// The wiki doesn't have the bookmark yet, so publishing creates it at `commit`.
     pub creates: bool,
     pub commit: CommitSummary,
-    /// `commit` isn't in the history of the wiki's trunk, so nobody may have reviewed it.
-    pub outside_trunk: bool,
+    /// Nobody may have reviewed `commit`, as in [`ReleaseView::wiki_unreviewed`].
+    pub unreviewed: bool,
     /// The release shows this fixed change at another commit than the change has now. `commit` is
     /// one of the two.
     pub rewritten: Option<RewrittenChange>,
@@ -1408,7 +1409,7 @@ pub async fn preview_release_wiki(
         bookmark: planned.bookmark,
         creates: planned.creates,
         commit: CommitSummary::from(&planned.commit),
-        outside_trunk: planned.outside_trunk,
+        unreviewed: planned.unreviewed,
         rewritten: planned.rewritten.map(|commits| RewrittenChange {
             pinned: CommitSummary::from(&commits.pinned),
             current: CommitSummary::from(&commits.current),

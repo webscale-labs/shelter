@@ -14,8 +14,8 @@
 //! Maintainers name the version with a [`WikiVersion`]. The default is the wiki bookmark with the
 //! name of the release's tag, which publishing creates at the wiki's trunk. If the bookmark exists
 //! already, it is pinned where it is and never moved. Anyone may have pushed it there without a
-//! review, so previews and releases say when a commit isn't in the history of the wiki's trunk
-//! ([`outside_trunk`]).
+//! review, so previews and releases say when neither the wiki's trunk nor merged proposals have
+//! its commits ([`unreviewed`]).
 //!
 //! Setting a pin takes three steps, so that a failure leaves nothing that a second try can't use:
 //!
@@ -64,7 +64,7 @@ use crate::server::entities::{project, release, release_subproject_pin};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::project::Project;
 use crate::server::projects;
-use crate::server::proposals::rows::{project_id, view_target};
+use crate::server::proposals::rows::{self, project_id, view_target};
 use crate::server::proposals::service::publish_server;
 use crate::server::push::path_conflict;
 use crate::server::query::statement;
@@ -204,8 +204,8 @@ pub struct Planned {
     pub creates: bool,
     /// The commit that the release would show now.
     pub commit: CommitInfo,
-    /// `commit` isn't in the history of the wiki's trunk ([`outside_trunk`]).
-    pub outside_trunk: bool,
+    /// Nobody may have reviewed `commit` ([`unreviewed`]).
+    pub unreviewed: bool,
     /// The release shows a fixed change at another commit than the change has now.
     pub rewritten: Option<Rewritten>,
     /// The release shows `commit` as a fixed change already.
@@ -317,7 +317,7 @@ pub async fn plan(
         wiki: snapshot.project().clone(),
         bookmark,
         creates,
-        outside_trunk: outside_trunk(&snapshot, HashSet::from([commit.id.clone()]))
+        unreviewed: unreviewed(state, &snapshot, HashSet::from([commit.id.clone()]))
             .await?
             .contains(&commit.id),
         rewritten,
@@ -394,24 +394,69 @@ fn names_commit(revision: &str, commit: &CommitId) -> bool {
     !id.is_empty() && commit.hex().starts_with(&id.to_ascii_lowercase())
 }
 
-/// Those of `commits` that aren't in the history of the wiki's trunk, so that nobody may have
-/// reviewed them. A wiki without a trunk has none of them there.
-pub(crate) async fn outside_trunk(
+/// Those of `commits` that nobody may have reviewed: they, or something below them, are neither in
+/// the history of the wiki's trunk nor among the commits that merged proposals put on a bookmark.
+/// A merge into any bookmark needs the role, approvals, and checks of one into trunk.
+pub(crate) async fn unreviewed(
+    state: &AppState,
+    snapshot: &Snapshot,
+    commits: HashSet<CommitId>,
+) -> ApiResult<HashSet<CommitId>> {
+    let outside = outside_trunk(snapshot, commits).await?;
+    if outside.is_empty() {
+        return Ok(outside);
+    }
+    let merges = rows::merges(&state.db, &project_id(snapshot.project())).await?;
+    let ids = merges.iter().map(|(base, _)| base.clone()).collect();
+    let bases_outside = outside_trunk(snapshot, ids).await?;
+    // Each merge put `base..head` on its bookmark. So its head is reviewed if its base is, which
+    // trunk has, or a merge before it.
+    let mut reviewed = HashSet::new();
+    for (base, head) in merges {
+        if !bases_outside.contains(&base) || reviewed.contains(&base) {
+            reviewed.insert(head);
+        }
+    }
+    outside_of(snapshot, outside, reviewed.into_iter().collect()).await
+}
+
+/// Those of `commits` that aren't in the history of the wiki's trunk. A wiki without a trunk has
+/// none of them there.
+async fn outside_trunk(
     snapshot: &Snapshot,
     commits: HashSet<CommitId>,
 ) -> ApiResult<HashSet<CommitId>> {
     let trunk = bookmarks(snapshot)
         .remove(snapshot.trunk())
         .unwrap_or_default();
+    outside_of(snapshot, commits, trunk.added_ids().cloned().collect()).await
+}
+
+/// Those of `commits` that aren't in the history of any of the `heads`.
+async fn outside_of(
+    snapshot: &Snapshot,
+    commits: HashSet<CommitId>,
+    heads: Vec<CommitId>,
+) -> ApiResult<HashSet<CommitId>> {
     let outside = snapshot.with_repo(move |repo| {
         let index = repo.index();
+        // jj panics on a commit that the index doesn't have.
+        let mut known = Vec::with_capacity(heads.len());
+        for head in heads {
+            if index.has_id(&head)? {
+                known.push(head);
+            }
+        }
         let mut outside = HashSet::new();
         for commit in commits {
             let mut inside = false;
-            for head in trunk.added_ids() {
-                // jj panics on a commit that the index doesn't have.
-                inside |= index.has_id(&commit)?
-                    && futures::executor::block_on(index.is_ancestor(&commit, head))?;
+            if index.has_id(&commit)? {
+                for head in &known {
+                    if futures::executor::block_on(index.is_ancestor(&commit, head))? {
+                        inside = true;
+                        break;
+                    }
+                }
             }
             if !inside {
                 outside.insert(commit);
@@ -548,8 +593,8 @@ pub struct Shown {
     /// The commit it shows now; `None` if the server can't read it, such as one that an operator
     /// unpinned and pruned.
     pub commit: Option<CommitSummary>,
-    /// `commit` isn't in the history of the wiki's trunk ([`outside_trunk`]).
-    pub outside_trunk: bool,
+    /// Nobody may have reviewed `commit` ([`unreviewed`]).
+    pub unreviewed: bool,
 }
 
 /// What each of the published `releases` of `project` shows of its wiki; those without a pin are
@@ -578,7 +623,7 @@ pub async fn shown(
             None
         }
     };
-    show(snapshot.as_ref(), pins).await
+    show(state, snapshot.as_ref(), pins).await
 }
 
 /// The pins of `releases` in the wiki `wiki`.
@@ -600,6 +645,7 @@ pub(crate) async fn pins(
 /// What the releases of `pins` show of their wiki, read from its `snapshot`; without one, their
 /// commits are unknown.
 pub(crate) async fn show(
+    state: &AppState,
     snapshot: Option<&Snapshot>,
     pins: Vec<release_subproject_pin::Model>,
 ) -> ApiResult<HashMap<ReleaseId, Shown>> {
@@ -618,17 +664,22 @@ pub(crate) async fn show(
         };
         found.push((pin, commit));
     }
-    let outside = match snapshot {
+    let unreviewed = match snapshot {
         Some(snapshot) => {
             let commits = found.iter().flat_map(|(_, commit)| commit);
-            outside_trunk(snapshot, commits.map(|commit| commit.id.clone()).collect()).await?
+            unreviewed(
+                state,
+                snapshot,
+                commits.map(|commit| commit.id.clone()).collect(),
+            )
+            .await?
         }
         None => HashSet::new(),
     };
     let shown = found.into_iter().map(|(pin, commit)| {
         let shown = Shown {
             version: WikiVersion::of_pin(&pin),
-            outside_trunk: (commit.as_ref()).is_some_and(|commit| outside.contains(&commit.id)),
+            unreviewed: (commit.as_ref()).is_some_and(|commit| unreviewed.contains(&commit.id)),
             commit: commit.as_ref().map(CommitSummary::from),
         };
         (pin.release_id, shown)

@@ -227,9 +227,9 @@ export function WikiVersionField({
             {lookup === null ? MEANINGS[chosen] : (lookup.problem ?? <Meaning kind={chosen} preview={lookup.preview} action={action} />)}
           </p>
         )}
-        {preview?.outsideTrunk && (
+        {preview?.unreviewed && (
           <p className="mt-1 text-caption text-warning-text">
-            This commit isn’t in the history of the wiki’s trunk, so it may not have been reviewed.
+            This commit has changes that didn’t come from the wiki’s trunk or a merged proposal, so they may not have been reviewed.
           </p>
         )}
       </div>

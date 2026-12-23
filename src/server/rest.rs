@@ -130,8 +130,8 @@
 //! A published release that shows a change keeps its commit (`wikiCommit`) when `wiki` names the
 //! same change again, so writing back what was read changes nothing. To move it to another commit
 //! of the change, name that commit: `{ "kind": "change", "name": "<commit ID>" }`.
-//! `wikiOutsideTrunk` says that `wikiCommit` isn't in the history of the wiki's trunk, so nobody
-//! may have reviewed it.
+//! `wikiUnreviewed` says that nobody may have reviewed `wikiCommit`: neither the wiki's trunk nor
+//! merged proposals have all of its history.
 //!
 //! Other writes answer `404 not_found`.
 //!

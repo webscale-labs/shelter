@@ -509,9 +509,10 @@ pub struct Release {
     pub wiki: Option<WikiVersion>,
     /// The commit of the wiki that a published release shows now.
     pub wiki_commit: Option<ReleaseCommit>,
-    /// `wiki_commit` isn't in the history of the wiki's trunk, so nobody may have reviewed it.
+    /// Nobody may have reviewed `wiki_commit`: neither the wiki's trunk nor merged proposals have
+    /// all of its history.
     #[serde(default)]
-    pub wiki_outside_trunk: bool,
+    pub wiki_unreviewed: bool,
 }
 
 /// A commit of a [`Release`].

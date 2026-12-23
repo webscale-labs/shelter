@@ -60,7 +60,7 @@ A draft keeps the choice as JSON in `releases.wiki`, and it is checked when the 
 
 The other refusals are `400 bad_wiki_version`, `404 wiki_not_found`, and `404 wiki_version_not_found`.
 
-**Unreviewed docs.** Any signed-in user can push a bookmark with the name of a future tag, and publishing takes it as it is. So the form and the dialog warn when the commit isn't in the history of the wiki's trunk. The preview has this as `outsideTrunk`, and a release as `wikiOutsideTrunk`, for every kind of version. It doesn't look at reviews: a fix that was merged only into the release's bookmark is outside trunk too.
+**Unreviewed docs.** Any signed-in user can push a bookmark with the name of a future tag, and publishing takes it as it is. So the form, the dialog, and the wiki page warn when the version has a commit that is neither in the history of the wiki's trunk nor came in by a merged proposal, whatever bookmark that went to: each merge needs the same role, approvals, and checks. A direct push to a release's bookmark brings the warning back, also below later merges. The preview has this as `unreviewed`, and a release as `wikiUnreviewed`, for every kind of version.
 
 **Releases of the wiki.** A subproject has no releases of its own. Writing one is `400 no_releases`, and its list is empty.
 
