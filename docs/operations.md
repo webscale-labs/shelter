@@ -222,6 +222,35 @@ derivation sees only the inputs it declares, so a flake that reads undeclared
 files, such as tools in `/bin` or other store paths, fails even if it passes on a
 computer where the Nix sandbox is off.
 
+### Test results
+
+A check can write its test results into `test-results/` in any of its outputs,
+as JUnit XML (`*.xml`) or [CTRF](https://ctrf.io) JSON (`*.json`). The Checks
+tab of a proposal then shows them above the log: a count for each status, the
+failed tests with their messages, and the others on demand.
+
+Nix keeps no output of a build that fails. A check whose tests fail must
+therefore still succeed in Nix, and write the file `nix-support/failed` to
+count as failed, as on Hydra. Its content doesn't matter. Without that file the
+check passes, whatever its results say.
+
+```nix
+checks.x86_64-linux.unit = pkgs.runCommand "unit" { nativeBuildInputs = [ pkgs.python3Packages.pytest ]; } ''
+  mkdir -p $out/test-results $out/nix-support
+  pytest -p no:cacheprovider --junitxml=$out/test-results/unit.xml ${./tests} ||
+    touch $out/nix-support/failed
+'';
+```
+
+Only files directly in `test-results/` count. For each run, Shelter keeps up to
+2,000 tests in at most 256 KiB, with up to 256 bytes of each name, suite and
+file path, 1 KiB of each message and 4 KiB of each failure text. Passed tests
+are left out first, then skipped ones, and only then are the texts of failures
+shortened; the counts still include every test. Results that cannot be read
+leave a line in the log. Playpen's
+[docs/NIX_CI.md](https://github.com/webscale-labs/playpen/blob/master/docs/NIX_CI.md)
+describes the formats and limits in full.
+
 ### Limits
 
 | Option | Default | Limits |

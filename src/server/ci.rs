@@ -241,23 +241,74 @@ pub enum CheckResultStatus {
     Error,
 }
 
-/// One unit a check reported from its `report.json`.
+/// One test of the test results that a check wrote.
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckResult {
-    /// The flake check that reported it.
+    /// The flake check that wrote it.
     pub check: String,
+    pub suite: Option<String>,
     pub name: String,
     pub status: CheckResultStatus,
-    pub duration_ms: Option<i64>,
+    pub duration_ms: Option<u32>,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    /// Whether it passed after a failed attempt.
+    pub flaky: bool,
     pub message: Option<String>,
+    pub details: Option<String>,
 }
 
-/// The structured results of a run, aggregated from each check's `report.json`.
+/// How many tests of a run had each status, also those that [`CheckReport::results`] lacks.
 #[treat::schema]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckSummary {
+    pub passed: u32,
+    pub failed: u32,
+    pub skipped: u32,
+    pub error: u32,
+    /// Those of `passed` that failed first.
+    pub flaky: u32,
+}
+
+impl CheckSummary {
+    pub(super) fn is_empty(&self) -> bool {
+        [self.passed, self.failed, self.skipped, self.error] == [0; 4]
+    }
+}
+
+/// The test results of a run, which the guest gathers from the files its checks wrote.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckReport {
+    pub summary: CheckSummary,
     pub results: Vec<CheckResult>,
+}
+
+/// What a [`CheckRun`] tells about its [`CheckReport`]. A report can take 256 KiB, and an open page
+/// renders again at each change in its project, so it asks for the results with
+/// [`proposal_check_report`], once for each `id`.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckReportHead {
+    /// The hash of the report.
+    pub id: String,
+    pub summary: CheckSummary,
+}
+
+impl CheckReportHead {
+    /// The head of a report as stored, or `None` for one from before reports had a summary.
+    fn of(json: &str) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct Report {
+            summary: CheckSummary,
+        }
+        let Report { summary } = serde_json::from_str(json).ok()?;
+        Some(Self {
+            id: blake3::hash(json.as_bytes()).to_hex().to_string(),
+            summary,
+        })
+    }
 }
 
 #[treat::schema]
@@ -266,7 +317,7 @@ pub struct CheckRun {
     pub status: CheckStatus,
     pub log: String,
     pub elapsed_ms: Option<i32>,
-    pub report: Option<CheckReport>,
+    pub report: Option<CheckReportHead>,
 }
 
 impl CheckRun {
@@ -284,7 +335,7 @@ impl CheckRun {
     }
 }
 
-/// A run as stored, before its report JSON is decoded.
+/// A run as stored, with the JSON of its report.
 #[derive(Clone, FromQueryResult)]
 struct StoredRun {
     status: CheckStatus,
@@ -299,7 +350,7 @@ impl From<StoredRun> for CheckRun {
             status: run.status,
             log: run.log,
             elapsed_ms: run.elapsed_ms,
-            report: run.report.and_then(|json| serde_json::from_str(&json).ok()),
+            report: run.report.as_deref().and_then(CheckReportHead::of),
         }
     }
 }
@@ -363,6 +414,46 @@ pub async fn proposal_check(
         can_run,
         run,
     })
+}
+
+/// The test results of the run of proposal `#number` at `commit`, for a run with a
+/// [`CheckRun::report`].
+#[treat::rpc(browser)]
+pub async fn proposal_check_report(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    number: i64,
+    commit: String,
+) -> ApiResult<CheckReport> {
+    let project = access::readable(&state.db, &viewer.user().id, &path).await?;
+    let report = match proposal_id(&state.db, &project.id, number).await? {
+        Some(proposal) => stored_report(&state.db, proposal.as_str(), &commit).await?,
+        None => None,
+    };
+    report.ok_or_else(|| {
+        ApiError::not_found(
+            "report_not_found",
+            "This run was replaced by a newer one. Refresh to see it.",
+        )
+    })
+}
+
+async fn stored_report(
+    db: &DatabaseConnection,
+    proposal: &str,
+    commit: &str,
+) -> Result<Option<CheckReport>, DbErr> {
+    let row = db
+        .query_one_raw(statement(
+            "SELECT report FROM proposal_ci_runs
+             WHERE proposal_id = ? AND commit_id = ? AND report IS NOT NULL",
+            [proposal.into(), commit.into()],
+        ))
+        .await?;
+    let Some(row) = row else { return Ok(None) };
+    let json: String = row.try_get_by_index(0)?;
+    Ok(serde_json::from_str(&json).ok())
 }
 
 async fn proposal_id(
@@ -622,7 +713,7 @@ pub(super) async fn claim(
     let result = db.execute_raw(statement(
         "INSERT INTO proposal_ci_runs (proposal_id, commit_id, base_commit_id, status)
          SELECT ?, ?, ?, 'running' WHERE NOT EXISTS (SELECT 1 FROM proposal_ci_runs WHERE status = 'running')
-         ON CONFLICT (proposal_id, commit_id) DO UPDATE SET status = 'running', log = '', elapsed_ms = NULL, base_commit_id = ?",
+         ON CONFLICT (proposal_id, commit_id) DO UPDATE SET status = 'running', log = '', elapsed_ms = NULL, report = NULL, base_commit_id = ?",
         [proposal.into(), commit.into(), base.into(), base.into()],
     )).await?;
     Ok(result.rows_affected() == 1)
@@ -646,35 +737,42 @@ pub(super) async fn run(
         }
     };
     let elapsed = i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX);
-    let encoded = report
-        .as_ref()
-        .map(|report| serde_json::to_string(report).expect("a report is plain data"));
-    if let Err(error) = state
-        .db
-        .execute_raw(statement(
-            "UPDATE proposal_ci_runs SET status = ?, log = ?, elapsed_ms = ?, report = ?
-         WHERE proposal_id = ? AND commit_id = ? AND status = 'running'",
-            [
-                sea_orm::ActiveEnum::to_value(&status).into(),
-                log.as_str().into(),
-                elapsed.into(),
-                encoded.into(),
-                proposal.into(),
-                commit.into(),
-            ],
-        ))
-        .await
-    {
-        tracing::error!(%error, "failed to persist sandbox check result");
-    }
-    updates.send_replace(Arc::new(CheckRun {
+    let finished = StoredRun {
         status,
         log,
         elapsed_ms: Some(elapsed),
-        report,
-    }));
+        report: report
+            .map(|report| serde_json::to_string(&report).expect("a report is plain data")),
+    };
+    if let Err(error) = store(&state.db, &proposal, &commit, &finished).await {
+        tracing::error!(%error, "failed to persist sandbox check result");
+    }
+    updates.send_replace(Arc::new(finished.into()));
     *runner.live.lock() = None;
     status
+}
+
+/// Ends the running check of `commit` with `run`.
+async fn store(
+    db: &DatabaseConnection,
+    proposal: &str,
+    commit: &str,
+    run: &StoredRun,
+) -> Result<(), DbErr> {
+    db.execute_raw(statement(
+        "UPDATE proposal_ci_runs SET status = ?, log = ?, elapsed_ms = ?, report = ?
+         WHERE proposal_id = ? AND commit_id = ? AND status = 'running'",
+        [
+            sea_orm::ActiveEnum::to_value(&run.status).into(),
+            run.log.as_str().into(),
+            run.elapsed_ms.into(),
+            run.report.as_deref().into(),
+            proposal.into(),
+            commit.into(),
+        ],
+    ))
+    .await?;
+    Ok(())
 }
 
 async fn run_isolated(
@@ -999,28 +1097,71 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_stored_report_is_read_back() {
-        let result = |duration_ms, message| CheckResult {
+    #[tokio::test]
+    async fn a_stored_report_is_read_back_until_the_next_run() {
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        db.execute_unprepared("CREATE TABLE proposals (id TEXT PRIMARY KEY); INSERT INTO proposals VALUES ('proposal')")
+            .await.unwrap();
+        sync_schema(&db).await.unwrap();
+        let summary = CheckSummary {
+            passed: 5_000,
+            failed: 1,
+            skipped: 0,
+            error: 0,
+            flaky: 1,
+        };
+        let passed = CheckResult {
             check: "unit".into(),
+            suite: None,
             name: "a".into(),
+            status: CheckResultStatus::Passed,
+            duration_ms: None,
+            file: None,
+            line: None,
+            flaky: true,
+            message: None,
+            details: None,
+        };
+        let failed = CheckResult {
+            suite: Some("shelter::ci".into()),
             status: CheckResultStatus::Failed,
-            duration_ms,
-            message,
+            duration_ms: Some(12),
+            file: Some("src/ci.rs".into()),
+            line: Some(40),
+            flaky: false,
+            message: Some("left != right".into()),
+            details: Some("a trace".into()),
+            ..passed.clone()
         };
         let report = CheckReport {
-            results: vec![
-                result(None, None),
-                result(Some(12), Some("off by one".into())),
-            ],
+            summary,
+            results: vec![failed, passed],
         };
-        let stored = StoredRun {
-            status: CheckStatus::Failed,
-            log: String::new(),
-            elapsed_ms: None,
-            report: Some(serde_json::to_string(&report).unwrap()),
-        };
-        assert_eq!(CheckRun::from(stored).report, Some(report));
+        let json = serde_json::to_string(&report).unwrap();
+        let old = r#"{"results":[{"check":"unit","name":"a","status":"passed"}]}"#;
+        for (stored, expected) in [
+            (Some(json.as_str()), Some(&report)),
+            (Some(old), None),
+            (None, None),
+        ] {
+            assert!(claim(&db, "proposal", "tip", "base").await.unwrap());
+            let left = stored_report(&db, "proposal", "tip").await.unwrap();
+            assert_eq!(left, None, "the previous run's");
+            let run = StoredRun {
+                status: CheckStatus::Failed,
+                log: String::new(),
+                elapsed_ms: Some(1),
+                report: stored.map(str::to_owned),
+            };
+            store(&db, "proposal", "tip", &run).await.unwrap();
+            let read = stored_report(&db, "proposal", "tip").await.unwrap();
+            assert_eq!(read.as_ref(), expected, "{stored:?}");
+            let head = CheckRun::from(run).report;
+            assert_eq!(
+                head.map(|head| head.summary),
+                expected.map(|report| report.summary)
+            );
+        }
     }
 
     #[test]

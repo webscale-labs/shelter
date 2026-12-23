@@ -296,12 +296,18 @@ Builds and checks also run in the Nix sandbox inside the VM. A build sees only t
 declares, so one that reads other files fails here even if it passes on a computer without the
 Nix sandbox.
 
-Jobs have bounded fetch, build and log sizes. A check may write a `report.json` into its output
-path: a list of results, or `{"results": [...]}`, each with a `name`, a `status` (`passed`,
-`failed`, `skipped` or `error`) and optionally `duration_ms` and `message`. The guest combines them
-within limits, `ci_guest.rs` checks those again, and `proposalCheck` returns them as the run's
-`report`. The Checks tab does not show them yet, only the status and the log. A report never changes
-the status, and one that is dropped leaves a line in the log.
+Jobs have bounded fetch, build and log sizes. Checks may write test results in JUnit XML or CTRF
+JSON, and `nix-support/failed` to fail although Nix built them; [docs/operations.md](../docs/operations.md#test-results)
+has the rules for their authors. The guest's `playpen-nix-report` turns the results into one JSON of
+at most 256 KiB, a summary and up to 2,000 tests, and `ci_guest.rs` checks its limits again. A report
+never changes the status, and one that is dropped leaves a line in the log. One without any test is
+not stored.
+
+A report belongs to its run: the next run of the commit clears it. `proposalCheck` and the live
+stream (`ci::follow`) carry only its summary and hash (`CheckReportHead`), since an open proposal
+page renders again at each change in the project. The Checks tab (`check-results.tsx`) asks for the
+tests with `proposalCheckReport` once it shows the run, and again only for another hash. The names
+and texts in a report are the project's: show them as plain text, without links.
 
 #### 6. Review Popover, Merge Dialog & Conflict View
 - **Review popover (`306:10934`, `412:3389`):** Shows revision & reviewed-change count, optional **Scope** radio box when >1 group exists (`Group N` vs `All unmerged`), verdict radios (`Comment`, `Approve`, `Request changes`), optional summary textarea, pending inline comment count, and `Submit review`.

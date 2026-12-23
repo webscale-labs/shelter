@@ -21,6 +21,11 @@ export function formatSize(bytes: number): string {
   return `${value.toFixed(1)} ${units[unit]}`;
 }
 
+/** A duration in seconds: "3.2s", "48s". */
+export function formatSeconds(ms: number): string {
+  return `${(ms / 1_000).toFixed(ms < 10_000 ? 1 : 0)}s`;
+}
+
 /** The title of a commit: the first line of its description. */
 export function firstLine(commit: { readonly description: string }): string {
   return commit.description.split("\n")[0] || "(no description set)";

@@ -158,7 +158,7 @@ Without a required check, nothing stops a merge with an old lock file. The page 
 The code of `nea/api#41` runs in a check of `nea/web`.
 
 - **Secrets:** The VM has none. The source is read-only, and there is no network beside loopback (observed). The proposal's author can already run any code there, so linked code gains nothing new.
-- **The result:** Linked code can make a check pass, for example by changing what a build helper returns. It can also write to the log and to `report.json`. This is one more reason that a combined result never opens the gate.
+- **The result:** Linked code can make a check pass, for example by changing what a build helper returns. It can also write to the log and to the test results. This is one more reason that a combined result never opens the gate.
 - **Signing keys and the Nix cache:** Keys stay on the host. Only trunk builds publish. Combined checks must never call the export or `publish_cache`, and the runner's result for them should have no outputs to publish. After the lock update, code of `nea/api` ends up in the cache of `nea/web`, signed by this server. That is the same as with a GitHub input.
 - **Shared caches:** The cache of source bundles is keyed by the GitHub pins, and Nix verifies their hashes. Linked trees must not go into it. They live in the job's directory and are deleted with it.
 - **Unmerged commits:** Shelter's Git endpoint serves a commit that no bookmark names, if one knows its ID (observed). A lock file can therefore pin a proposal that never merges. The page warns if a pinned commit is not in the history of any bookmark or tag of its project. The commit could disappear later.

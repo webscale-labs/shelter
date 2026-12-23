@@ -9,17 +9,14 @@ import { CheckRun, runProposalCheck } from "$/ci";
 import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { formatSeconds } from "@/lib/format";
 import { withSearch } from "@/lib/project-route";
 import { SANDBOX_STATUS } from "@/lib/sandbox-status";
+import { CheckResults } from "./check-results";
 
 const caption = "text-caption text-muted-foreground";
 
-function elapsed(value: number | null) {
-  if (value === null) return null;
-  return `${(value / 1_000).toFixed(value < 10_000 ? 1 : 0)}s`;
-}
-
-/** The sandbox check of one merge group tip: its status, log, and the controls to run it. */
+/** The sandbox check of one merge group tip: its status, test results, log, and the controls to run it. */
 export function CiRunControls({ path, number, commit, group, scope, wiki, enabled, canRun, eligible, run: recordedRun }: {
   path: string;
   number: number;
@@ -53,7 +50,7 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
   const numberField = useField(form.fields.number);
   const commitField = useField(form.fields.commit);
   const groupField = useField(form.fields.group);
-  const duration = elapsed(run?.elapsedMs ?? null);
+  const duration = run && run.elapsedMs !== null ? formatSeconds(run.elapsedMs) : null;
 
   return (
     <Card className="min-w-0 p-4">
@@ -65,6 +62,10 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
         {enabled && <Button type="button" size="sm" variant="ghost" className="ms-auto" onClick={() => { refresh().catch(() => window.location.reload()); }}>Refresh</Button>}
       </div>
       {!enabled && <p className={caption}>{wiki ? "A wiki has no sandbox checks. Its proposals merge without them." : "Sandbox CI is not enabled on this server."}</p>}
+      {run?.report && <>
+        <CheckResults key={run.report.id} path={path} number={number} commit={commit} summary={run.report.summary} />
+        <h3 className="font-semibold">Log</h3>
+      </>}
       {!run ? (
         enabled && <p className={caption}>No sandbox check has run for this commit.</p>
       ) : run.log ? (

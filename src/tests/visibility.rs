@@ -498,6 +498,7 @@ async fn visitors_neither_see_nor_start_checks() {
     let _calls = async |user: fn() -> Extract<SignedIn>, form: ValidatedForm<ci::RunProposalCheckForm>| {
         let (path, commit) = (|| SECRET.to_owned(), String::new);
         let _ = ci::proposal_check(state, user(), path(), 1, commit()).await;
+        let _ = ci::proposal_check_report(state, user(), path(), 1, commit()).await;
         let _ = ci::run_proposal_check(state, user(), form).await;
         let _ = ci_automation::flake_evaluation(state, user(), path(), commit()).await;
         let _ = ci_automation::evaluate_flake(state, user(), path(), commit()).await;
@@ -669,6 +670,7 @@ async fn rpcs_hide_a_private_project() {
             reads::flake_info(path(), None);
             compare::compare_changes(path(), main(), main());
             ci::proposal_check(path(), 1, ID.into());
+            ci::proposal_check_report(path(), 1, ID.into());
             ci_automation::flake_evaluation(path(), ID.into());
             ci_automation::evaluate_flake(path(), ID.into());
             live::project_live_stamp(path());
