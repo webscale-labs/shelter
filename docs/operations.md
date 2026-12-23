@@ -237,10 +237,14 @@ check passes, whatever its results say.
 ```nix
 checks.x86_64-linux.unit = pkgs.runCommand "unit" { nativeBuildInputs = [ pkgs.python3Packages.pytest ]; } ''
   mkdir -p $out/test-results $out/nix-support
-  pytest -p no:cacheprovider --junitxml=$out/test-results/unit.xml ${./tests} ||
+  pytest --color=no -p no:cacheprovider --junitxml=$out/test-results/unit.xml ${./tests} ||
     touch $out/nix-support/failed
 '';
 ```
+
+Turn colors off in the test runner if it writes them into its results, as pytest
+does. cargo-nextest leaves tests with `#[ignore]` out of its file, so they don't
+show as skipped.
 
 Only files directly in `test-results/` count. For each run, Shelter keeps up to
 2,000 tests in at most 256 KiB, with up to 256 bytes of each name, suite and
