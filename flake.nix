@@ -4,7 +4,7 @@
   inputs = {
     # The checkout that setup links into Cargo (README "Set up a computer"). Update with
     # `nix flake update treat`, then run the setup diagnostic's exact `=version` pins.
-    treat.url = "git+ssh://git@github.com/nasnasnasnas/treat-rewrite?ref=refs/heads/main&rev=cb8132240502e1a2e77a4c05fe2a596180d81d72";
+    treat.url = "git+ssh://git@github.com/nasnasnasnas/treat-rewrite?ref=refs/heads/main&rev=19a0e08e0cef07aac0c52c94d3c4795f080ffa89";
     # The runner the server embeds; its revision is also the one in `Cargo.toml`.
     playpen.url = "git+ssh://git@github.com/webscale-labs/playpen.git?ref=refs/heads/master&rev=edf95ed130f0facf31dc5b5d6ed0dc6c9bc0bf31";
     nixpkgs.follows = "treat/nixpkgs";
