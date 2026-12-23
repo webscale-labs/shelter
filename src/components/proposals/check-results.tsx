@@ -10,6 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleChevron, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { formatSeconds, plural } from "@/lib/format";
+import { cn } from "@/lib/utils";
 
 const caption = "text-caption text-muted-foreground";
 
@@ -120,6 +121,9 @@ function TestList({ results }: { results: CheckResult[] }) {
 /** One test. The browser lays out only the ones on screen, since a list can have 2,000. */
 function Test({ result }: { result: CheckResult }) {
   const { check, suite, name, status, durationMs, file, line, flaky, message, details } = result;
+  // Whether the details may not fit their block, also on a phone. Others must not scroll: for a row
+  // off screen, the browser would take their block for one that does, and stop the Tab key at it.
+  const long = details !== null && (details.length > 400 || details.split("\n").length > 12);
   const place = file && (line === null ? file : `${file}:${line}`);
   const duration = durationMs === null ? null : durationMs < 1_000 ? `${durationMs}ms` : formatSeconds(durationMs);
   const facts = [`check ${check}`, suite, place, duration].filter((fact) => fact !== null);
@@ -133,8 +137,9 @@ function Test({ result }: { result: CheckResult }) {
         {facts.map((fact, index) => <React.Fragment key={index}>{index > 0 && "\u00a0· "}<bdi>{fact}</bdi></React.Fragment>)}
       </p>
       {message && <p className="whitespace-pre-wrap wrap-anywhere">{message}</p>}
-      {details && <pre role="group" aria-label={`Details of ${name}`}
-        className="focus-ring max-h-72 overflow-auto rounded-md border bg-card-muted px-3 py-2 font-mono text-[13px]/[20px] whitespace-pre-wrap wrap-anywhere outline-transparent focus-visible:outline-ring">{details}</pre>}
+      {details && <pre role="group" aria-label={`Details of ${name}`} tabIndex={long ? 0 : undefined}
+        className={cn("rounded-md border bg-card-muted px-3 py-2 font-mono text-[13px]/[20px] whitespace-pre-wrap wrap-anywhere",
+          long && "focus-ring max-h-72 overflow-auto outline-transparent focus-visible:outline-ring")}>{details}</pre>}
     </li>
   );
 }
