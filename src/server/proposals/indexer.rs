@@ -64,9 +64,10 @@ use std::sync::LazyLock;
 use chrono::Utc;
 use jj_lib::backend::ChangeId;
 use jj_lib::backend::CommitId;
+use jj_lib::object_id::ObjectId as _;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait, EntityTrait,
+    ActiveModelTrait, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait, DbErr, EntityTrait,
     QueryFilter, TransactionTrait,
 };
 use serde_json::json;
@@ -644,6 +645,42 @@ impl Run<'_> {
             .collect())
     }
 
+    /// Clears the test results of the commits of a proposal that end none of its groups since its
+    /// revision `latest`: the Checks tab shows only those tips. A check that is still running then
+    /// may store its results after this; they stay until the next revision.
+    async fn clear_reports(
+        &mut self,
+        proposal_id: &ProposalId,
+        latest: &Latest,
+    ) -> Result<(), DbErr> {
+        let db = &self.state.db;
+        let mut old = ci::reported_commits(db, proposal_id).await?;
+        old.retain(|commit| *commit != latest.head);
+        if old.is_empty() {
+            return Ok(());
+        }
+        let groups = rows::groups(db, proposal_id).await?;
+        let mut tips: Vec<String> = groups
+            .iter()
+            .filter_map(|group| group.merged_head_commit_id.clone())
+            .collect();
+        let cuts: Vec<ChangeId> = rows::cut_rows(&groups)
+            .filter_map(|group| rows::change_id(group.boundary_change_id.as_deref()?))
+            .collect();
+        if !cuts.is_empty() {
+            let Some(stack) = self.stack(&latest.base, &latest.head).await else {
+                return Ok(());
+            };
+            tips.extend(
+                cuts.iter()
+                    .filter_map(|change| stack.commit_of(change))
+                    .map(|commit| commit.hex()),
+            );
+        }
+        old.retain(|commit| !tips.contains(commit));
+        ci::clear_reports(&self.state.db, proposal_id, &old).await
+    }
+
     /// The stack `base..head` (hex commit IDs), or `None` (logged) when it cannot be loaded.
     async fn stack(&mut self, base: &str, head: &str) -> Option<Stack> {
         let (Some(base_id), Some(head_id)) =
@@ -800,6 +837,9 @@ impl Run<'_> {
                     latest,
                     ..
                 } => {
+                    if let Err(err) = self.clear_reports(&proposal_id, &latest).await {
+                        tracing::warn!(project = %self.project.key, "cannot clear old check reports: {err}");
+                    }
                     self.latest.insert(proposal_id, Some(latest));
                 }
                 Step::Close {

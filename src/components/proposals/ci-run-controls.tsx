@@ -63,7 +63,7 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
       </div>
       {!enabled && <p className={caption}>{wiki ? "A wiki has no sandbox checks. Its proposals merge without them." : "Sandbox CI is not enabled on this server."}</p>}
       {run?.report && <>
-        <CheckResults key={run.report.id} path={path} number={number} commit={commit} summary={run.report.summary} />
+        <CheckResults key={run.report.id} path={path} number={number} commit={commit} head={run.report} />
         <h3 className="font-semibold">Log</h3>
       </>}
       {!run ? (

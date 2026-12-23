@@ -1,8 +1,9 @@
 "use client";
 
 import * as React from "react";
+import { refresh, TreatServerError } from "@treatjs/client";
 import { proposalCheckReport } from "$/ci";
-import type { CheckReport, CheckResult, CheckSummary } from "$/ci_report";
+import type { CheckReport, CheckReportHead, CheckResult } from "$/ci_report";
 import { LiningFigures } from "@/components/lining-figures";
 import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
@@ -34,26 +35,27 @@ const format = (count: number) => count.toLocaleString("en");
  * mount, so a page that renders again doesn't send them again. All text in them is the project's:
  * it shows as plain text, without links.
  */
-export function CheckResults({ path, number, commit, summary }: {
+export function CheckResults({ path, number, commit, head: { id, summary } }: {
   path: string;
   number: number;
   commit: string;
-  summary: CheckSummary;
+  head: CheckReportHead;
 }) {
   const [report, setReport] = React.useState<CheckReport | null>(null);
-  const [failure, setFailure] = React.useState<string | null>(null);
+  const [failure, setFailure] = React.useState<unknown>(null);
   const [attempt, setAttempt] = React.useState(0);
   const heading = React.useId();
 
   React.useEffect(() => {
     let active = true;
-    proposalCheckReport(path, number, commit).then(
+    proposalCheckReport(path, number, commit, id).then(
       (result) => { if (active) setReport(result); },
-      (error: unknown) => { if (active) setFailure(errorMessage(error)); },
+      (error: unknown) => { if (active) setFailure(error); },
     );
     return () => { active = false; };
-  }, [path, number, commit, attempt]);
+  }, [path, number, commit, id, attempt]);
 
+  const replaced = failure instanceof TreatServerError && failure.code === "report-not-found";
   const counts: Record<Kind, number> = { ...summary, passed: summary.passed - summary.flaky };
   const groups = GROUPS.filter(({ kind }) => counts[kind] > 0).map((group) => {
     const results = report?.results.filter((result) => kindOf(result) === group.kind) ?? [];
@@ -97,8 +99,10 @@ export function CheckResults({ path, number, commit, summary }: {
         })}
       </> : failure !== null ? (
         <div className="flex flex-wrap items-center gap-2">
-          <p role="alert" className={caption}>The tests could not be loaded: {failure}</p>
-          <Button type="button" size="sm" variant="secondary" onClick={() => { setFailure(null); setAttempt((count) => count + 1); }}>Try again</Button>
+          <p role="alert" className={caption}>{replaced ? "Another run has replaced this one." : `The tests could not be loaded: ${errorMessage(failure)}`}</p>
+          {replaced
+            ? <Button type="button" size="sm" variant="secondary" onClick={() => { refresh().catch(() => window.location.reload()); }}>Refresh</Button>
+            : <Button type="button" size="sm" variant="secondary" onClick={() => { setFailure(null); setAttempt((count) => count + 1); }}>Try again</Button>}
         </div>
       ) : <p role="status" className={caption}>Loading the tests…</p>}
     </section>
@@ -129,7 +133,7 @@ function Test({ result }: { result: CheckResult }) {
         {facts.map((fact, index) => <React.Fragment key={index}>{index > 0 && "\u00a0· "}<bdi>{fact}</bdi></React.Fragment>)}
       </p>
       {message && <p className="whitespace-pre-wrap wrap-anywhere">{message}</p>}
-      {details && <pre tabIndex={0} role="group" aria-label={`Details of ${name}`}
+      {details && <pre role="group" aria-label={`Details of ${name}`}
         className="focus-ring max-h-72 overflow-auto rounded-md border bg-card-muted px-3 py-2 font-mono text-[13px]/[20px] whitespace-pre-wrap wrap-anywhere outline-transparent focus-visible:outline-ring">{details}</pre>}
     </li>
   );

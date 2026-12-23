@@ -220,6 +220,7 @@ const TREAT_CODES: &[(&str, ErrorCode)] = &[
     ("release_conflicted", ErrorCode::new("release-conflicted")),
     ("release_exists", ErrorCode::new("release-exists")),
     ("release_published", ErrorCode::new("release-published")),
+    ("report_not_found", ErrorCode::new("report-not-found")),
     ("revision_not_found", ErrorCode::new("revision-not-found")),
     ("signature_required", ErrorCode::new("signature-required")),
     ("source_missing", ErrorCode::new("source-missing")),

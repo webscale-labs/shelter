@@ -304,10 +304,12 @@ at most 256 KiB, a summary and up to 2,000 tests, and `ci_report.rs` checks its 
 never changes the status, and one that is dropped leaves a line in the log. One without any test is
 not stored, and the others are stored as printed.
 
-A report belongs to its run: the next run of the commit clears it. `proposalCheck` and the live
+A report belongs to its run: the next run of the commit clears it, and so does a revision of the
+proposal in which the commit is no longer the tip of a group. `proposalCheck` and the live
 stream (`ci::follow`) carry only its summary and hash (`CheckReportHead`), since an open proposal
 page renders again at each change in the project. The Checks tab (`check-results.tsx`) asks for the
-tests with `proposalCheckReport` once it shows the run, and again only for another hash. The names
+tests with `proposalCheckReport` once it shows the run, and again only for another hash; if another
+run has replaced that report, it offers a refresh. The names
 and texts in a report are the project's: show them as plain text, without links.
 
 #### 6. Review Popover, Merge Dialog & Conflict View

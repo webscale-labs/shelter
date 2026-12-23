@@ -338,8 +338,8 @@ pub async fn proposal_check(
     })
 }
 
-/// The test results of the run of proposal `#number` at `commit`, for a run with a
-/// [`CheckRun::report`].
+/// The test results of the run of proposal `#number` at `commit`, whose [`CheckRun::report`] has
+/// the `id`. Another run may have replaced it.
 #[treat::rpc(browser)]
 pub async fn proposal_check_report(
     state: &AppState,
@@ -347,17 +347,15 @@ pub async fn proposal_check_report(
     path: String,
     number: i64,
     commit: String,
+    id: String,
 ) -> ApiResult<CheckReport> {
     let project = access::readable(&state.db, &viewer.user().id, &path).await?;
     let report = match proposal_id(&state.db, &project.id, number).await? {
-        Some(proposal) => stored_report(&state.db, proposal.as_str(), &commit).await?,
+        Some(proposal) => stored_report(&state.db, proposal.as_str(), &commit, &id).await?,
         None => None,
     };
     report.ok_or_else(|| {
-        ApiError::not_found(
-            "report_not_found",
-            "This run was replaced by a newer one. Refresh to see it.",
-        )
+        ApiError::not_found("report_not_found", "This run was replaced by a newer one")
     })
 }
 
@@ -365,6 +363,7 @@ async fn stored_report(
     db: &DatabaseConnection,
     proposal: &str,
     commit: &str,
+    id: &str,
 ) -> Result<Option<CheckReport>, DbErr> {
     let row = db
         .query_one_raw(statement(
@@ -375,6 +374,9 @@ async fn stored_report(
         .await?;
     let Some(row) = row else { return Ok(None) };
     let json: String = row.try_get_by_index(0)?;
+    if CheckReportHead::of(&json).is_none_or(|head| head.id != id) {
+        return Ok(None);
+    }
     Ok(CheckReport::parse(&json).ok())
 }
 
@@ -671,6 +673,37 @@ pub(super) async fn run(
     updates.send_replace(Arc::new(finished.into()));
     *runner.live.lock() = None;
     status
+}
+
+/// The commits of `proposal` whose runs have a report.
+pub(crate) async fn reported_commits(
+    db: &DatabaseConnection,
+    proposal: &ProposalId,
+) -> Result<Vec<String>, DbErr> {
+    db.query_all_raw(statement(
+        "SELECT commit_id FROM proposal_ci_runs WHERE proposal_id = ? AND report IS NOT NULL",
+        [proposal.as_str().into()],
+    ))
+    .await?
+    .into_iter()
+    .map(|row| row.try_get_by_index(0))
+    .collect()
+}
+
+/// Clears the reports of the runs of `commits`, which keep their status and log.
+pub(crate) async fn clear_reports(
+    db: &DatabaseConnection,
+    proposal: &ProposalId,
+    commits: &[String],
+) -> Result<(), DbErr> {
+    for commit in commits {
+        db.execute_raw(statement(
+            "UPDATE proposal_ci_runs SET report = NULL WHERE proposal_id = ? AND commit_id = ?",
+            [proposal.as_str().into(), commit.as_str().into()],
+        ))
+        .await?;
+    }
+    Ok(())
 }
 
 /// Ends the running check of `commit` with `run`.
@@ -1019,6 +1052,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_tips_of_groups_keep_their_reports() {
+        use crate::tests::fixture::ProjectFixture;
+        use crate::tests::objects::{Objects, change};
+        use crate::tests::update;
+
+        let f = ProjectFixture::new("alice/props").await;
+        f.configure(|row| row.trunk_merge_approvals_required = sea_orm::Set(0))
+            .await;
+        let mut objects = Objects::new();
+        let base = objects.commit_files(1, &[], "base", &[("a.txt", "a\n")]);
+        let first = objects.commit_files(2, &[&base], "first", &[("a.txt", "b\n")]);
+        let second = objects.commit_files(3, &[&first], "second", &[("a.txt", "c\n")]);
+        let bookmarks = vec![
+            update("main", None, Some(&base)),
+            update("feature", None, Some(&second)),
+        ];
+        f.push(objects, bookmarks).await;
+        let body = serde_json::json!({ "title": "t", "cuts": [change(2)],
+            "source": { "bookmark": "feature" } });
+        let (status, detail) = f.rest(&f.alice, "POST", "proposals", &[], Some(body)).await;
+        assert_eq!(status, 201, "{detail}");
+        let proposal = f.row(1).await.unwrap().proposal.id;
+        let report = async |commit: &[u8]| {
+            let sql = "INSERT INTO proposal_ci_runs (proposal_id, commit_id, status, report)
+                 VALUES (?, ?, 'passed', '{}')";
+            let values = [proposal.as_str().into(), hex::encode(commit).into()];
+            f.state
+                .db
+                .execute_raw(statement(sql, values))
+                .await
+                .unwrap();
+        };
+        let reported = async || {
+            let mut commits = reported_commits(&f.state.db, &proposal).await.unwrap();
+            commits.sort();
+            commits
+        };
+        let ids = |commits: &[&[u8]]| {
+            let mut ids: Vec<String> = commits.iter().map(hex::encode).collect();
+            ids.sort();
+            ids
+        };
+        report(&first).await;
+        report(&second).await;
+
+        // The first group stays as it is.
+        let mut objects = Objects::new();
+        let amended = objects.commit_files(3, &[&first], "second", &[("a.txt", "d\n")]);
+        let moved = vec![update("feature", Some(&second), Some(&amended))];
+        f.push(objects, moved).await;
+        assert_eq!(reported().await, ids(&[&first]));
+
+        // It lands: its tip is that of a merged group now.
+        report(&amended).await;
+        let body = serde_json::json!({ "head_commit_id": hex::encode(&amended), "groups": 1 });
+        let (status, merged) = f
+            .rest(&f.alice, "POST", "proposals/1/merge", &[], Some(body))
+            .await;
+        assert_eq!(status, 200, "{merged}");
+        assert_eq!(reported().await, ids(&[&first, &amended]));
+
+        let mut objects = Objects::new();
+        let last = objects.commit_files(3, &[&first], "second", &[("a.txt", "e\n")]);
+        let moved = vec![update("feature", Some(&amended), Some(&last))];
+        f.push(objects, moved).await;
+        assert_eq!(reported().await, ids(&[&first]));
+    }
+
+    #[tokio::test]
     async fn a_stored_report_is_read_back_until_the_next_run() {
         let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
         db.execute_unprepared("CREATE TABLE proposals (id TEXT PRIMARY KEY); INSERT INTO proposals VALUES ('proposal')")
@@ -1028,9 +1130,10 @@ mod tests {
             "results":[{"check":"unit","name":"a","status":"passed"}]}"#;
         let report = CheckReport::parse(json).unwrap();
         let old = r#"{"results":[{"check":"unit","name":"a","status":"passed"}]}"#;
+        let id = CheckReportHead::of(json).unwrap().id;
         for (stored, expected) in [(Some(json), Some(&report)), (Some(old), None), (None, None)] {
             assert!(claim(&db, "proposal", "tip", "base").await.unwrap());
-            let left = stored_report(&db, "proposal", "tip").await.unwrap();
+            let left = stored_report(&db, "proposal", "tip", &id).await.unwrap();
             assert_eq!(left, None, "the previous run's");
             let run = StoredRun {
                 status: CheckStatus::Failed,
@@ -1039,8 +1142,10 @@ mod tests {
                 report: stored.map(str::to_owned),
             };
             store(&db, "proposal", "tip", &run).await.unwrap();
-            let read = stored_report(&db, "proposal", "tip").await.unwrap();
+            let read = stored_report(&db, "proposal", "tip", &id).await.unwrap();
             assert_eq!(read.as_ref(), expected, "{stored:?}");
+            let other = stored_report(&db, "proposal", "tip", "another run").await;
+            assert_eq!(other.unwrap(), None, "{stored:?}");
             let head = CheckRun::from(run).report;
             assert_eq!(
                 head.map(|head| head.summary),
