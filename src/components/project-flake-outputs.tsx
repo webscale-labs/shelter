@@ -105,6 +105,9 @@ function checkCount(row: Row): number {
  * renders without it; this card asks for the evaluation on mount and polls while it is queued or
  * running, so reading the static parts of the flake never waits for Nix. Only x86_64-linux is
  * built, so a tick means the output evaluates, not that a build ran.
+ *
+ * Without `evaluate`, the revision has no flake, which the page says. The card then shows only for
+ * a push that removed outputs, or for a job that is not done or failed.
  */
 export function FlakeOutputs({
   path,
@@ -157,18 +160,20 @@ export function FlakeOutputs({
   const rows = rowsOf(outputs);
   const systems = systemsOf(outputs);
   const caption = "text-caption text-muted-foreground";
+  const removed = !evaluate && (evaluation?.changes?.length ?? 0) > 0;
+  if (!evaluate && !pending && !failed && !removed) return null;
 
   return (
     <Card className="min-w-0 gap-0 overflow-clip p-0">
       <div className="flex min-w-0 flex-wrap items-center gap-2 px-3.5 py-2.5">
         <h2 className="text-label font-bold text-foreground">Outputs</h2>
-        {status && (
+        {status && !removed && (
           <Badge tone={SANDBOX_STATUS[status].tone} size="sm">
             {pending && <BadgeDot pulse />}
             {SANDBOX_STATUS[status].label}
           </Badge>
         )}
-        <span className={caption}>offline · x86_64-linux built</span>
+        {evaluate && <span className={caption}>offline · x86_64-linux built</span>}
         {failure && (
           <Button
             type="button"
@@ -198,7 +203,11 @@ export function FlakeOutputs({
         )}
         {status === "running" && <p className={caption}>The sandbox job is running. This table updates itself.</p>}
         {status === "passed" && outputs.length === 0 && (
-          <p className={caption}>The flake evaluates to no packages, checks, dev shells or apps.</p>
+          <p className={caption}>
+            {evaluate
+              ? "The flake evaluates to no packages, checks, dev shells or apps."
+              : "The flake was removed, and its outputs with it."}
+          </p>
         )}
 
         {rows.length > 0 && (
@@ -262,7 +271,7 @@ export function FlakeOutputs({
         )}
 
         {evaluation && evaluation.changes !== null && (
-          <details className="text-caption">
+          <details open={removed || undefined} className="text-caption">
             <summary className="cursor-pointer text-muted-foreground">
               Changed outputs{evaluation.changes.length > 0 ? ` (${evaluation.changes.length})` : ""}
             </summary>

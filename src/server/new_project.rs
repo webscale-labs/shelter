@@ -121,6 +121,7 @@ pub async fn create_project(
         }
         if form.flake {
             files.push(("flake.nix", flake(name, description)));
+            files.push(("flake.lock", FLAKE_LOCK.to_owned()));
         }
         first_commit(state, &path, viewer, files).await?;
     }
@@ -226,6 +227,10 @@ pub(crate) fn readme(name: &str, description: &str) -> String {
     }
 }
 
+/// The lock of [`flake`]: a revision of its nixpkgs. Sandbox CI evaluates offline and fetches only
+/// locked inputs. To move it, run `nix flake update` beside a `flake.nix` with the same input.
+const FLAKE_LOCK: &str = include_str!("starter/flake.lock");
+
 /// A flake whose `checks` build on each common system, for `nix flake check`.
 fn flake(name: &str, description: &str) -> String {
     let description = nix_string(if description.is_empty() {
@@ -245,7 +250,6 @@ fn flake(name: &str, description: &str) -> String {
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "x86_64-darwin"
         "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${{system}});
@@ -307,6 +311,7 @@ mod tests {
         let files = vec![
             ("README.md", readme("paws", "Dogs")),
             ("flake.nix", flake("paws", "Dogs")),
+            ("flake.lock", FLAKE_LOCK.to_owned()),
         ];
         first_commit(&state, &path, &alice, files).await.unwrap();
 
@@ -332,6 +337,34 @@ mod tests {
         crate::server::reads::raw(&state, &path, "main", "flake.nix")
             .await
             .unwrap();
+        // The lock has each input as the flake names it, or an offline evaluation would fetch it.
+        let info = crate::server::reads::flake(&state, &path, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(info.problems.is_empty(), "{:?}", info.problems);
+        let inputs: Vec<_> = info
+            .nix
+            .unwrap()
+            .inputs
+            .into_iter()
+            .map(|input| input.name)
+            .collect();
+        assert_eq!(inputs, ["nixpkgs"]);
+        let nixpkgs = info
+            .lock
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|node| node.key == "nixpkgs");
+        let original = nixpkgs.unwrap().original.unwrap();
+        let url = format!(
+            "\"github:{}/{}/{}\"",
+            original.owner.unwrap(),
+            original.repo.unwrap(),
+            original.ref_name.unwrap()
+        );
+        assert!(flake("paws", "Dogs").contains(&url), "{url}");
     }
 
     #[test]
