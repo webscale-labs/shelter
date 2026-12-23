@@ -139,8 +139,8 @@ uuid = { version = "1", default-features = false, features = ["v7"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 libc = "0.2"
-playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "edf95ed130f0facf31dc5b5d6ed0dc6c9bc0bf31" }
-playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "edf95ed130f0facf31dc5b5d6ed0dc6c9bc0bf31" }
+playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "c5051bce389bd01f57200592154050a622002e16" }
+playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "c5051bce389bd01f57200592154050a622002e16" }
 
 [dev-dependencies]
 # Tests compare `ShelterBackend` with jj's Git backend on the same objects.
