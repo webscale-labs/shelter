@@ -1,4 +1,5 @@
 import { type DiffView as Diff, resolveRevision, revisionDiff } from "$/reads";
+import { WithAccount } from "@/components/shell/visiting";
 import { EmptyState } from "@/components/empty-state";
 import { Problem, settle } from "@/components/problem";
 import { CommitLine } from "@/components/commit-line";
@@ -44,17 +45,19 @@ export async function CommitDiff({ path, rev }: { path: string; rev: string }) {
           Browse files
         </a>
         {trunkId && trunkId !== commit.commitId && (
-          <a
-            href={compareHref(path, {
-              from: commit.commitId.slice(0, Math.max(12, commit.commitPrefixLen)),
-              fromId: commit.commitId,
-              to: "trunk()",
-              toId: trunkId,
-            })}
-            className="text-accent"
-          >
-            Compare with trunk
-          </a>
+          <WithAccount>
+            <a
+              href={compareHref(path, {
+                from: commit.commitId.slice(0, Math.max(12, commit.commitPrefixLen)),
+                fromId: commit.commitId,
+                to: "trunk()",
+                toId: trunkId,
+              })}
+              className="text-accent"
+            >
+              Compare with trunk
+            </a>
+          </WithAccount>
         )}
       </div>
       <DiffFiles

@@ -2,6 +2,7 @@ import Download01Icon from "@hugeicons/core-free-icons/Download01Icon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { resolveRevision } from "$/reads";
 import { type ReleaseView, projectRelease, projectReleases, releaseWikiBookmarks } from "$/releases";
+import { WithAccount } from "@/components/shell/visiting";
 import { EmptyState } from "@/components/empty-state";
 import { Markdown } from "@/components/markdown";
 import { Problem, settle } from "@/components/problem";
@@ -235,17 +236,19 @@ export function ReleaseCard({
               {release.previous.tag}
             </span>
           )}
-          <a
-            href={compareHref(path, {
-              from: release.previous.tag,
-              to: release.tag,
-              fromId: release.previous.commitId,
-              toId: commit.commitId,
-            })}
-            className={ACCENT_LINK}
-          >
-            Compare with {release.previous.tag} →
-          </a>
+          <WithAccount>
+            <a
+              href={compareHref(path, {
+                from: release.previous.tag,
+                to: release.tag,
+                fromId: release.previous.commitId,
+                toId: commit.commitId,
+              })}
+              className={ACCENT_LINK}
+            >
+              Compare with {release.previous.tag} →
+            </a>
+          </WithAccount>
         </p>
       )}
       <ReleaseWiki path={path} release={release} bookmarks={wikiBookmarks} />

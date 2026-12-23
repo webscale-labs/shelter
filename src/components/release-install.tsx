@@ -1,6 +1,7 @@
 "use client";
 
 import { useOrigin } from "@/components/shell/clone";
+import { WithAccount } from "@/components/shell/visiting";
 import { Snippet } from "@/components/ui/snippet";
 import type { ReleaseDownload } from "$/releases";
 
@@ -8,7 +9,7 @@ import type { ReleaseDownload } from "$/releases";
  * How to install a release's pinned packages. A package download is the NAR of a Nix output at
  * the release's exact commit, so `nix copy` it from the project's binary cache and install the
  * store path; the source archive installs as a flake at its absolute URL, with an API token as
- * the password of a `netrc` entry for this server.
+ * the password of a `netrc` entry for this server. A visitor reads a public project, which needs none.
  */
 export function NixInstall({ href, cacheHref, packages }: { href: string; cacheHref: string; packages: ReleaseDownload[] }) {
   const origin = useOrigin();
@@ -37,11 +38,13 @@ export function NixInstall({ href, cacheHref, packages }: { href: string; cacheH
         <Snippet prompt copyButton="text">
           {origin === null ? "" : `nix profile install ${origin}${href}`}
         </Snippet>
-        <p className="text-caption text-muted-foreground">
-          Nix signs in with an API token: add{" "}
-          <span className="font-mono">machine {host} password &lt;token&gt;</span> to the netrc file that{" "}
-          <span className="font-mono">netrc-file</span> in nix.conf names.
-        </p>
+        <WithAccount>
+          <p className="text-caption text-muted-foreground">
+            Nix signs in with an API token: add{" "}
+            <span className="font-mono">machine {host} password &lt;token&gt;</span> to the netrc file that{" "}
+            <span className="font-mono">netrc-file</span> in nix.conf names.
+          </p>
+        </WithAccount>
       </div>
     </div>
   );

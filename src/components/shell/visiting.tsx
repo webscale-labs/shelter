@@ -13,6 +13,11 @@ export function useVisiting(): boolean {
   return React.useContext(ViewerContext) === null;
 }
 
+/** What needs an account, which a visitor doesn't see. A visitor gets `otherwise` in its place. */
+export function WithAccount({ children, otherwise = null }: { children: React.ReactNode; otherwise?: React.ReactNode }) {
+  return useVisiting() ? otherwise : children;
+}
+
 /** The sign-in page, which leads back to this page. */
 export function useSignInHref(): string {
   const { pathname, searchParams } = useRequest();

@@ -10,6 +10,7 @@ import {
   projectRefs,
 } from "$/reads";
 import { type ReleaseView, latestRelease } from "$/releases";
+import { WithAccount } from "@/components/shell/visiting";
 import { EmptyState } from "@/components/empty-state";
 import { type Failed, settle } from "@/components/problem";
 import { Markdown } from "@/components/markdown";
@@ -114,17 +115,19 @@ function RepositoryState({
                 What’s new →
               </a>
               {trunk && releaseCommit && trunk.commitId !== releaseCommit.commitId && (
-                <a
-                  href={compareHref(path, {
-                    from: release.tag,
-                    to: "trunk()",
-                    fromId: releaseCommit.commitId,
-                    toId: trunk.commitId,
-                  })}
-                  className={ACCENT_LINK}
-                >
-                  Compare with trunk →
-                </a>
+                <WithAccount>
+                  <a
+                    href={compareHref(path, {
+                      from: release.tag,
+                      to: "trunk()",
+                      fromId: releaseCommit.commitId,
+                      toId: trunk.commitId,
+                    })}
+                    className={ACCENT_LINK}
+                  >
+                    Compare with trunk →
+                  </a>
+                </WithAccount>
               )}
             </>
           }
@@ -283,9 +286,17 @@ function ProjectSummary({ path, root, flake }: { path: string; root: PathView; f
             ) : (
               <FlakeSummary flake={flake} inputs={inputs} />
             )}
-            <a href={projectHref(path, "/flake")} className={cn("w-fit text-caption", ACCENT_LINK)}>
-              View flake.nix →
-            </a>
+            <WithAccount
+              otherwise={
+                <a href={codeHref(path, "trunk()", "flake.nix")} className={cn("w-fit text-caption", ACCENT_LINK)}>
+                  View flake.nix →
+                </a>
+              }
+            >
+              <a href={projectHref(path, "/flake")} className={cn("w-fit text-caption", ACCENT_LINK)}>
+                View flake.nix →
+              </a>
+            </WithAccount>
           </Card>
         )}
       </aside>
