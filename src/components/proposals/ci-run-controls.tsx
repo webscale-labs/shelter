@@ -1,6 +1,6 @@
 "use client";
 
-import type * as React from "react";
+import * as React from "react";
 import { refresh } from "@treatjs/client";
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import { useEventStream } from "@treatjs/stream";
@@ -33,8 +33,10 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
   run: CheckRun | null;
 }) {
   const follow = recordedRun?.status === "running" || recordedRun?.status === "queued";
+  const [attempt, setAttempt] = React.useState(0);
+  // The fragment is not sent: it only makes the URL of the next stream another one.
   const stream = useEventStream(
-    follow ? withSearch(href("/api/ci/events"), new URLSearchParams({ path, number: String(number), commit })) : null,
+    follow ? `${withSearch(href("/api/ci/events"), new URLSearchParams({ path, number: String(number), commit }))}#${attempt}` : null,
     { schema: CheckRun },
   );
   const live = stream.events.at(-1)?.value ?? null;
@@ -42,6 +44,17 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
   const running = run?.status === "running";
   const pending = running || run?.status === "queued";
   const disconnected = stream.error !== undefined || (stream.done && pending);
+  const ended = stream.done && !pending;
+  const over = stream.done || stream.error !== undefined;
+  // The page still says that the run it was rendered with is pending, so its next render must tell
+  // whether another one has started.
+  React.useEffect(() => {
+    if (ended) refresh().catch(() => {});
+  }, [ended]);
+  // A page rendered after its stream was over shows a run that the stream doesn't.
+  React.useEffect(() => {
+    if (follow && over) setAttempt((count) => count + 1);
+  }, [recordedRun]);
   const form = useForm(runProposalCheck, {
     key: `${group}#${commit}`,
     initial: { path, number, commit, group },
