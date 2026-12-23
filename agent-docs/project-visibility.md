@@ -58,9 +58,22 @@ Adding a link needs read access to both projects. `Reference::find` answers the 
 
 ## Page caching
 
-`src/server/page_cache.rs` keeps the rendered pages of visitors without an account in memory: the home page, and the pages of public projects, both as HTML and as the output for a navigation. A visitor's page holds nothing of its reader, so every visitor may get the same one. A request with a session cookie or an `Authorization` header skips the cache, and its page renders for its user as before.
+`src/server/page_cache.rs` keeps the rendered pages of visitors without an account in memory: the home page, and the pages of public projects, both as HTML and as the output for a navigation. A visitor's page holds nothing of its reader, so every visitor may get the same one. A request with an `Authorization` header skips the cache, and so does one with a session cookie, except for a shared page.
 
-Treat's own page cache (DR-60) isn't used. It has one render for everybody, so the pages would have to render without knowing the viewer, and a signed-in user's votes, drafts, and controls would load after the page.
+### Shared pages
+
+The Overview of a public project is one page for visitors and users, so that a CDN can answer users too (user decision). Code and Releases may follow, then issues and proposals.
+
+- The server renders it as for a visitor, and removes the cookies from the request first. So the render can't know its reader, and nothing personal can get into the page by mistake. If that render fails, a user gets one of their own.
+- The browser adds what is the reader's. `useAccount` (`src/components/shell/account-store.ts`) loads the viewer and whether they maintain the project (`viewer::page_viewer`). It keeps them for the next shared page, so moving between pages shows no gap.
+- The cookie `shelter-account` only says that this browser signed in. The server sets and clears it with the session (`page_cache::hint_account`), and the browser corrects it. The document reads it before the first paint, so a user never sees "Sign in" flash.
+- What is the same for every user, such as a link to a page that needs an account, is in the page for everyone, and shows at once in a browser that is signed in (`WithAccount`, `NavItem.account`, the CSS variant `account:`). Only what depends on who it is waits: the avatar has an outline in its place, and the search bar shows its text late.
+- Never put data that only some may see into a shared page, not even hidden.
+- The Overview of a project that isn't public renders for each user, as every other page does.
+
+Treat's own page cache (DR-60) isn't used. It refuses a render that calls a function that reads the request, which nearly all of ours do.
+
+### How the cache works
 
 - It is an application layer, not route middleware: the mark of a failed read (below) reaches the reads of a render only from there.
 - **Access:** each request reads the project's row and checks that it is public, before the cache. A project that becomes private is closed at once.
@@ -71,7 +84,7 @@ Treat's own page cache (DR-60) isn't used. It has one render for everybody, so t
 
 ### Shared caches
 
-- A page from the cache carries `Cache-Control: public, max-age=0, s-maxage=60`, an `Age` that counts from its render, and `Vary: Cookie`. So a CDN and Shelter together show a page for 60 seconds at most. All other pages stay `private, no-store`.
+- A page from the cache carries `Cache-Control: public, max-age=0, s-maxage=60`, an `Age` that counts from its render, and, unless it is a shared page, `Vary: Cookie`. So a CDN and Shelter together show a page for 60 seconds at most. All other pages stay `private, no-store`.
 - A CDN can keep a page for that minute after its project becomes private. Don't add `stale-while-revalidate`, which lengthens that time.
 - What never changes (objects, clones, NARs, release files, raw files at a commit) is `private` for a user, and `public` with `s-maxage=60` for a visitor (`visitors::hold`), as its project is public then. A browser keeps it for a year.
 
@@ -111,8 +124,8 @@ The first visit to each URL misses the cache, so caching protects only as far as
   Project admins manage collaborators in the project settings (`src/server/collaborators.rs`): they invite a user of this server with a role, and the invite gives no access before that user accepts it on their home page, which names the project even when it is private. A subproject has no list of its own.
 - **V2: Anonymous access.** Public becomes available. A signed-out shell, public pages, and `git clone` and `shl clone` without a token.
   **Done when** the entry point tests also run without credentials, and the signed-out pages are checked in the browser.
-- **V3: Page cache.** For the pages of visitors.
-  **Done when** tests show a hit for a second visitor, a new render after a change, that a signed-in user neither gets nor fills a cached page, and a refusal right after a project becomes private.
+- **V3: Page cache.** For the pages of visitors, and the Overview for everyone.
+  **Done when** tests show a hit for a second visitor, a new render after a change, that a signed-in user neither gets nor fills one that isn't shared, that a shared render gets no cookies, and a refusal right after a project becomes private.
 - **V4: Shared cache headers.**
 
 V1 comes after S3 of [wiki-and-links-plan.md](wiki-and-links-plan.md) and before S4 and R1, which change `issues.rs`, the compare pages, and `releases.rs`.

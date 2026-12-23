@@ -23,7 +23,8 @@ use crate::server::error::ApiError;
 use crate::server::page_cache::{self, Fill};
 
 const PATH: &str = "alice/demo";
-const PAGE: &str = "/alice/demo";
+const PAGE: &str = "/alice/demo/code";
+const OVERVIEW: &str = "/alice/demo";
 const SHARED: &str = "public, max-age=0, s-maxage=60";
 
 struct Pages {
@@ -42,13 +43,18 @@ impl Pages {
         let render = async move |request: Request| -> Response {
             let render = count.fetch_add(1, Ordering::SeqCst) + 1;
             let html = [(header::CONTENT_TYPE, "text/html; charset=utf-8")];
-            let body = format!("render {render}");
+            let reader = request.headers().get(header::COOKIE).map(|cookie| cookie.to_str().unwrap());
+            let body = format!("render {render}{}", reader.map(|cookie| format!(" for {cookie}")).unwrap_or_default());
             match request.uri().query().unwrap_or_default() {
                 "slow" => tokio::time::sleep(Duration::from_millis(200)).await,
                 "busy" if render > 1 => request.extensions().get::<Fill>().unwrap().fail(),
                 "timeout" => {
                     let status = StatusCode::SERVICE_UNAVAILABLE;
                     let _ = ApiError::new(status, "timeout", "timed out").into_error();
+                }
+                // Only the page of a user knows who reads it.
+                "own" if !request.headers().contains_key(header::COOKIE) => {
+                    request.extensions().get::<Fill>().unwrap().fail();
                 }
                 "missing" => return (StatusCode::NOT_FOUND, html, body).into_response(),
                 "error" => return (StatusCode::INTERNAL_SERVER_ERROR, html, body).into_response(),
@@ -105,7 +111,7 @@ async fn visitors_share_a_page_until_its_project_changes() {
     assert_eq!(body, "render 1");
     assert_eq!(headers[header::CACHE_CONTROL], SHARED);
     // The output for a navigation has a URL of its own.
-    assert_eq!(pages.body("/alice/demo?treat-build=x").await, "render 2");
+    assert_eq!(pages.body("/alice/demo/code?treat-build=x").await, "render 2");
 
     let mut objects = Objects::new();
     let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
@@ -182,6 +188,65 @@ async fn nobody_else_gets_or_fills_a_page_of_visitors() {
         let (body, headers) = pages.get(PAGE).await;
         assert_eq!(body, format!("render {}", pages.renders()));
         assert!(!headers.contains_key(header::CACHE_CONTROL), "{visibility:?}");
+    }
+}
+
+/// The Overview is one page for visitors and users. Its render never learns who reads it, unless it
+/// fails: then a user gets one of their own.
+#[tokio::test]
+async fn everyone_shares_the_overview_of_a_public_project() {
+    let pages = Pages::new().await;
+    let state = &pages.fixture.state;
+    let session = "__Host-treat-auth=x";
+    let user = async |uri: &str| {
+        let request = Request::builder().uri(uri).header(header::COOKIE, session);
+        let request = request.body(Body::empty()).unwrap();
+        let response = tower::ServiceExt::oneshot(pages.app.clone(), request).await.unwrap();
+        let headers = response.headers().clone();
+        let body = http_body_util::BodyExt::collect(response.into_body()).await.unwrap().to_bytes();
+        (String::from_utf8(body.to_vec()).unwrap(), headers)
+    };
+    let (body, headers) = user(OVERVIEW).await;
+    assert_eq!(body, "render 1");
+    assert_eq!(headers[header::CACHE_CONTROL], SHARED);
+    assert!(!headers.contains_key(header::VARY));
+    assert_eq!(pages.body(OVERVIEW).await, "render 1");
+    assert_eq!(user("/alice/demo/").await.0, "render 2");
+
+    let own = format!("{OVERVIEW}?own");
+    let (body, headers) = user(&own).await;
+    assert_eq!(body, format!("render 4 for {session}"));
+    assert!(!headers.contains_key(header::CACHE_CONTROL));
+
+    // Another page, and the Overview of a project that isn't public, are theirs from the start.
+    assert_eq!(user(PAGE).await.0, format!("render 5 for {session}"));
+    set_visibility(state, PATH, Members).await;
+    let (body, headers) = user(OVERVIEW).await;
+    assert_eq!(body, format!("render 6 for {session}"));
+    assert!(!headers.contains_key(header::CACHE_CONTROL));
+}
+
+/// The browser learns with its session that it has one, and with the end of it that it has none.
+#[tokio::test]
+async fn the_account_cookie_follows_the_session() {
+    let app = |cookie: &'static str| {
+        Router::new()
+            .fallback(move || async move { [(header::SET_COOKIE, cookie)] })
+            .layer(treat::axum::middleware::from_fn(page_cache::hint_account))
+    };
+    let set = "shelter-account=1; Path=/; Max-Age=31536000; SameSite=Lax";
+    let clear = "shelter-account=; Path=/; Max-Age=0; SameSite=Lax";
+    for (session, hint) in [
+        ("__Host-treat-auth=x; Path=/; Secure", Some(set)),
+        ("treat-auth=x; Path=/", Some(set)),
+        ("__Host-treat-auth=; Path=/; Max-Age=0", Some(clear)),
+        ("__Host-treat-auth-signup=x; Path=/", None),
+        ("other=x", None),
+    ] {
+        let reply = send_as(&app(session), "GET", "/", None, Vec::new()).await;
+        let cookies: Vec<_> = reply.headers.get_all(header::SET_COOKIE).iter().collect();
+        assert_eq!(cookies[0], session);
+        assert_eq!(cookies.get(1).map(|value| value.to_str().unwrap()), hint, "{session}");
     }
 }
 

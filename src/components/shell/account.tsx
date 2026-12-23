@@ -80,18 +80,21 @@ function useSignOutNow() {
 /**
  * Holds the one sign-out form of a shell. The menus that submit it unmount when they close, so
  * the form lives here, outside them, and they call `signOut`. It also tells the page whose
- * unsaved text it may show.
+ * unsaved text it may show. `viewer` is `null` for a visitor, and until the browser knows better; the
+ * page stays mounted when that changes.
  */
-export function AccountProvider({ viewer, children }: { viewer: ShellViewer; children: React.ReactNode }) {
+export function AccountProvider({ viewer, children }: { viewer: ShellViewer | null; children: React.ReactNode }) {
   const form = useForm(signOut);
   const { signOut: signOutNow, question } = useSignOut(() => form.submit(), shownMenu);
 
   return (
     <SignOutContext value={signOutNow}>
-      <form {...form.props} hidden>
-        {form.hidden}
-      </form>
-      <ViewerContext value={viewer.id}>{children}</ViewerContext>
+      {viewer && (
+        <form {...form.props} hidden>
+          {form.hidden}
+        </form>
+      )}
+      <ViewerContext value={viewer?.id ?? null}>{children}</ViewerContext>
       {question}
     </SignOutContext>
   );
@@ -217,12 +220,18 @@ export function AccountMenu({ viewer }: { viewer: ShellViewer }) {
   );
 }
 
-/** What a visitor without an account has in place of the account menu. */
+/** What a visitor without an account has in place of the account menu, or its outline until it loads. */
 export function SignInButton() {
   return (
-    <Button variant="secondary" size="xl" render={<a href={useSignInHref()} />}>
-      Sign in
-    </Button>
+    <>
+      <Button variant="secondary" size="xl" className="account:hidden" render={<a href={useSignInHref()} />}>
+        Sign in
+      </Button>
+      <span aria-hidden className="hidden items-center gap-2 account:flex">
+        <Separator orientation="vertical" className="mx-1.5 h-6 data-[orientation=vertical]:self-center" />
+        <span className="size-10 animate-pulse rounded-full bg-muted motion-reduce:animate-none" />
+      </span>
+    </>
   );
 }
 
@@ -232,7 +241,9 @@ export function VisitorSheetSections() {
       <MenuSheetSection label="Theme">
         <ThemeSheetChoice />
       </MenuSheetSection>
-      <MenuSheetRow title="Sign in" href={useSignInHref()} />
+      <div className="contents account:hidden">
+        <MenuSheetRow title="Sign in" href={useSignInHref()} />
+      </div>
     </>
   );
 }

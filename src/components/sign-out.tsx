@@ -13,6 +13,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { forgetShapes } from "@/components/ui/skeleton";
+import { forgetAccount } from "@/components/shell/account-store";
 import { forgetDrafts, stillSignedIn, unsavedText } from "@/lib/drafts";
 
 /**
@@ -29,7 +30,8 @@ export function useSignOut(submit: () => Promise<{ readonly type: string }>, ope
     forgetShapes();
     forgetDrafts();
     const outcome = await submit();
-    if (outcome.type !== "redirect") stillSignedIn();
+    if (outcome.type === "redirect") forgetAccount();
+    else stillSignedIn();
   }
 
   async function signOut() {

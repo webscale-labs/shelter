@@ -1,8 +1,11 @@
 //! The pages of visitors without an account, kept in memory for the next visitor.
 //!
 //! Such a page holds nothing of its reader, so everyone without a session may get the same one: the
-//! home page, and the pages of public projects. A request with a session never reaches the cache.
+//! home page, and the pages of public projects.
 //!
+//! - **Shared pages:** the Overview is one page for users too. Its render gets no cookies, so it
+//!   can't hold anything of its reader, and the browser adds that
+//!   (`src/components/shell/account-store.ts`). The other pages render for each user.
 //! - **Access** is checked for each request, before the cache, so a project that is no longer
 //!   public closes at once.
 //! - **Changes:** a page answers only while its project is as it was when the page rendered
@@ -149,107 +152,130 @@ impl Page {
         self.rendered.elapsed() < FRESH
     }
 
-    fn respond(&self) -> Response {
+    /// The answer to a request for `target`.
+    fn respond(&self, target: &Target) -> Response {
         let mut response = Response::new(Body::from(self.body.clone()));
         let headers = response.headers_mut();
         headers.clone_from(&self.headers);
         headers.insert(header::CACHE_CONTROL, SHARED);
         headers.insert(header::AGE, self.rendered.elapsed().as_secs().into());
-        // Someone with a session gets a page of their own.
-        headers.append(header::VARY, HeaderValue::from_static("Cookie"));
+        if !target.shared() {
+            // Someone with a session gets a page of their own.
+            headers.append(header::VARY, HeaderValue::from_static("Cookie"));
+        }
         response
     }
 }
 
 /// The application layer that answers from the cache, and fills it.
-pub async fn serve(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
-    let version = match target(&request) {
-        Some(target) => version(&state, target).await,
-        None => None,
+pub async fn serve(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let Some(target) = target(&request) else {
+        return next.run(request).await;
     };
-    let Some(version) = version else {
+    let Some(version) = version(&state, &target).await else {
         return next.run(request).await;
     };
     let cache = &state.registry.caches().pages;
     let key = request.uri().to_string();
     let old = cache.get(&key, version);
     if let Some(page) = old.as_ref().filter(|page| page.is_fresh()) {
-        return page.respond();
+        return page.respond(&target);
     }
     let fill = cache.fill(&key);
     let filling = fill.try_lock();
     if filling.is_err() {
         if let Some(old) = old {
-            return old.respond();
+            return old.respond(&target);
         }
         // When that render gives no page to keep, each request that waited renders its own.
         drop(fill.lock().await);
     }
     if let Some(page) = cache.get(&key, version).filter(|page| page.is_fresh()) {
-        return page.respond();
+        return page.respond(&target);
     }
 
+    let (mut parts, _) = request.into_parts();
+    // A user doesn't get the failed page of a visitor, whose limits don't hold for them.
+    let own = has_session(&parts.headers).then(|| (parts.clone(), next.clone()));
+    parts.headers.remove(header::COOKIE);
     let mark = Fill::default();
-    request.extensions_mut().insert(mark.clone());
+    parts.extensions.insert(mark.clone());
     let errors = error::server_errors();
     let rendered = Instant::now();
-    let response = next.run(request).await;
+    let response = next.run(Request::from_parts(parts, Body::empty())).await;
     let failed = response.status().is_server_error();
     let (response, body) = read(response).await;
-    if failed || mark.failed() || errors != error::server_errors() {
-        return old.map_or(response, |old| old.respond());
+    let failed = failed || mark.failed() || errors != error::server_errors();
+    if let Some(body) = body.filter(|_| !failed) {
+        let page = Arc::new(Page {
+            version,
+            rendered,
+            headers: response.headers().clone(),
+            body,
+        });
+        cache.insert(key, page.clone());
+        return page.respond(&target);
     }
-    let Some(body) = body else {
-        return response;
-    };
-    let page = Arc::new(Page {
-        version,
-        rendered,
-        headers: response.headers().clone(),
-        body,
-    });
-    cache.insert(key, page.clone());
-    page.respond()
+    match (old.filter(|_| failed), own) {
+        (Some(old), _) => old.respond(&target),
+        (None, Some((parts, next))) => next.run(Request::from_parts(parts, Body::empty())).await,
+        (None, None) => response,
+    }
 }
 
 /// A page that the cache may answer.
 enum Target {
     Home,
+    /// The Overview of a project.
+    Overview(ProjectPath),
+    /// Another page of a project.
     Project(ProjectPath),
 }
 
-/// The page that `request` asks for. `None` for one with credentials, and for anything but the home
-/// page and what is below the path of a project.
+impl Target {
+    /// Users get the page too, and add in the browser what is theirs.
+    fn shared(&self) -> bool {
+        matches!(self, Self::Overview(_))
+    }
+}
+
+/// The page that `request` asks for, if the cache may answer it.
 fn target(request: &Request) -> Option<Target> {
     let headers = request.headers();
-    let session = |cookies: &HeaderValue| {
+    if request.method() != Method::GET || headers.contains_key(header::AUTHORIZATION) {
+        return None;
+    }
+    let target = if request.uri().path() == "/" {
+        Target::Home
+    } else {
+        match subprojects::page_project(request.uri())? {
+            (path, "") => Target::Overview(path),
+            (path, _) => Target::Project(path),
+        }
+    };
+    (target.shared() || !has_session(headers)).then_some(target)
+}
+
+/// Whether a request with `headers` may be of a user.
+fn has_session(headers: &HeaderMap) -> bool {
+    headers.get_all(header::COOKIE).iter().any(|cookies| {
         // An unreadable one counts too.
         cookies
             .to_str()
             .map_or(true, |text| text.contains("treat-auth"))
-    };
-    if request.method() != Method::GET
-        || headers.contains_key(header::AUTHORIZATION)
-        || headers.get_all(header::COOKIE).iter().any(session)
-    {
-        return None;
-    }
-    if request.uri().path() == "/" {
-        return Some(Target::Home);
-    }
-    subprojects::page_project(request.uri()).map(|(path, _)| Target::Project(path))
+    })
 }
 
 /// What the page `target` shows, as a number that changes with it. `None` for a page of a project
 /// that isn't public.
-async fn version(state: &AppState, target: Target) -> Option<u64> {
+async fn version(state: &AppState, target: &Target) -> Option<u64> {
     let mut hasher = DefaultHasher::new();
     match target {
         Target::Home => {
             let listed = projects::listed(&state.db, None).await.ok()?;
             format!("{listed:?}").hash(&mut hasher);
         }
-        Target::Project(path) => {
+        Target::Overview(path) | Target::Project(path) => {
             let project = access::readable(&state.db, None, path.as_str())
                 .await
                 .ok()?;
@@ -261,6 +287,36 @@ async fn version(state: &AppState, target: Target) -> Option<u64> {
         }
     }
     Some(hasher.finish())
+}
+
+/// The cookie that tells the browser that it is signed in, before a shared page knows its reader
+/// (`src/components/shell/account-store.ts`). It proves nothing.
+const HINT: &str = "shelter-account";
+
+/// The application layer that sets and clears [`HINT`] with the cookie of the session.
+pub async fn hint_account(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let session = |cookie: &HeaderValue| {
+        let (name, value) = cookie.to_str().ok()?.split_once('=')?;
+        let ends = value.starts_with(';') || value.is_empty();
+        matches!(name, "__Host-treat-auth" | "treat-auth").then_some(!ends)
+    };
+    let headers = response.headers_mut();
+    let signed_in = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(session)
+        .last();
+    if let Some(signed_in) = signed_in {
+        let cookie = if signed_in {
+            format!("{HINT}=1; Path=/; Max-Age=31536000; SameSite=Lax")
+        } else {
+            format!("{HINT}=; Path=/; Max-Age=0; SameSite=Lax")
+        };
+        let cookie = HeaderValue::from_str(&cookie).expect("the cookie is ASCII");
+        headers.append(header::SET_COOKIE, cookie);
+    }
+    response
 }
 
 /// `response`, with its whole body if it is a page to keep. A body that is too large or that

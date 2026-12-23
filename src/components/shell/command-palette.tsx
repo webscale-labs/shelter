@@ -30,6 +30,7 @@ import { LATEST_WIKI, projectHref, proposalHref, wikiHref } from "@/lib/project-
 import { cn, isEditableTarget } from "@/lib/utils";
 
 import { PaletteContext } from "./palette-context";
+import { useVisiting } from "./visiting";
 
 /** A palette row: a link to follow, or a command to run. */
 export type PaletteItem = {
@@ -343,6 +344,7 @@ export function SearchArea({ className, list }: { className?: string; list?: Lis
 }
 
 function PageSearchBar({ className }: { className?: string }) {
+  const visiting = useVisiting();
   const { placeholder, filter, maxLength } = usePalette();
   const inputRef = React.useRef<HTMLInputElement>(null);
   const [open, setOpen] = React.useState(false);
@@ -377,7 +379,8 @@ function PageSearchBar({ className }: { className?: string }) {
           placeholder={placeholder}
           aria-keyshortcuts="/"
           maxLength={maxLength}
-          className={barInputClass}
+          // Its text differs with an account, so it shows once the page knows whose it is.
+          className={cn(barInputClass, "placeholder:transition-opacity", visiting && "account:placeholder:opacity-0")}
         />
         <Kbd aria-hidden>{open ? "esc" : "/"}</Kbd>
       </div>

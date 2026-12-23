@@ -36,6 +36,9 @@ const robotoMono = fontsource("@fontsource-variable/roboto-mono", {
 
 const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem("dogwoman-theme");document.documentElement.dataset.theme=t==="light"||t==="dark"?t:matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}catch(e){}})();`;
 
+/** Says before the first paint whether this browser is signed in (`src/components/shell/account-store.ts`). */
+const ACCOUNT_INIT_SCRIPT = `if(/(?:^|; )shelter-account=1/.test(document.cookie))document.documentElement.dataset.account="";`;
+
 /** The site section of each route of the site shell that has one. */
 const SITE_SECTIONS: Partial<Record<string, SiteSection>> = {
   "/": "projects",
@@ -75,7 +78,7 @@ export default async function Layout({ request, response, children }: LayoutProp
             a late swap would push the section nav. Roboto Mono's fallback, Courier New, has its
             advance width. */}
         <FontPreload fonts={[inika, robotoSlab]} />
-        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
+        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT + ACCOUNT_INIT_SCRIPT }} />
       </head>
       <body className="min-h-dvh">
         <AppProviders>{page}</AppProviders>

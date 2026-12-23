@@ -415,6 +415,9 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
             server::page_cache::serve,
         ))
         .layer(auth.layer(&app))
+        .layer(treat::axum::middleware::from_fn(
+            server::page_cache::hint_account,
+        ))
         .layer(treat::axum::middleware::from_fn(api::protobuf_errors))
         .layer(treat::axum::middleware::from_fn(deny_framing))
         .layer(TraceLayer::new_for_http());

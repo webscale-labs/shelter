@@ -182,6 +182,7 @@ export function SectionNav({
                 scroll && "grow basis-0",
                 box === null && current && "border-border bg-background",
                 linkClassName,
+                item.account && "hidden account:inline-flex",
               )}
             >
               {item.label}

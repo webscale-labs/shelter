@@ -8,14 +8,24 @@ import { ViewerContext } from "@/components/wiki/drafts";
 
 import { signInHref } from "./links";
 
-/** Whether the page is shown to a visitor without an account, who can only read. */
+/** Whether the page is shown to a visitor without an account, who can only read, or has yet to load whose it is. */
 export function useVisiting(): boolean {
   return React.useContext(ViewerContext) === null;
 }
 
-/** What needs an account, which a visitor doesn't see. A visitor gets `otherwise` in its place. */
-export function WithAccount({ children, otherwise = null }: { children: React.ReactNode; otherwise?: React.ReactNode }) {
-  return useVisiting() ? otherwise : children;
+/**
+ * What needs an account, which a visitor doesn't see. A visitor gets `otherwise` in its place. A
+ * browser that is signed in shows `children` at once, before the page knows whose it is, so they
+ * have to be the same for every user.
+ */
+export function WithAccount({ children, otherwise }: { children: React.ReactNode; otherwise?: React.ReactNode }) {
+  if (!useVisiting()) return children;
+  return (
+    <>
+      <span className="hidden account:contents">{children}</span>
+      {otherwise !== undefined && <span className="contents account:hidden">{otherwise}</span>}
+    </>
+  );
 }
 
 /** The sign-in page, which leads back to this page. */

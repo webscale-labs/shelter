@@ -1108,6 +1108,9 @@ html:root {
 }
 
 /* Slider: the value bubble opens while its thumb is keyboard-focused or dragged. */
+/* This browser is signed in, also while the page has yet to load whose it is (`account-store.ts`). */
+@custom-variant account (html[data-account] &);
+
 @custom-variant slider-bubble-open {
   [data-slot="slider-thumb"]:is(:has(input:focus-visible), [data-dragging]:has(input:focus)) & {
     @slot;

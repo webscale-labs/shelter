@@ -25,6 +25,7 @@ import { copyWithToast } from "@/lib/clipboard";
 import { type ProjectSection, projectHref } from "@/lib/project-route";
 
 import { AccountProvider } from "./account";
+import { useAccount } from "./account-store";
 import { CloneOptions, CloneSnippet, cloneCommand, cloneLabel, projectAddress, useProjectAddress } from "./clone";
 import { CommandPaletteProvider, type PaletteGroup } from "./command-palette";
 import { HomeLink, Identity, ShellFrame } from "./frame";
@@ -40,7 +41,7 @@ export function ProjectShell({
   project,
   section,
   clonePath,
-  viewer,
+  viewer: rendered,
   children,
 }: {
   project: ProjectHeader;
@@ -48,24 +49,19 @@ export function ProjectShell({
   section: ProjectSection | null;
   /** The repository that the header offers to clone: the project's own, or its wiki's. */
   clonePath: string;
-  /** `null` for a visitor without an account, who gets the sections open to everyone. */
+  /** `null` for a visitor without an account, who gets the sections open to everyone, and on a page that is the same for everybody. */
   viewer: ShellViewer | null;
   children: React.ReactNode;
 }) {
   const { path } = project;
+  const { viewer, canMaintain } = useAccount(rendered, path, project.canMaintain);
   const name = path.split("/").join(" / ");
   // Without a wiki, only those who can set one up see the tab.
   const visiting = viewer === null;
-  const wiki = project.hasWiki || project.canMaintain;
+  const wiki = project.hasWiki || canMaintain;
 
   const navItems = React.useMemo<NavItem[]>(
-    () => visiting ? [
-      { id: "overview", label: "Overview", href: projectHref(path) },
-      { id: "issues", label: "Issues", href: projectHref(path, "/issues"), count: project.openIssues, countLabel: "open issues" },
-      ...(wiki ? [{ id: "wiki", label: "Wiki", href: projectHref(path, "/wiki") }] : []),
-      { id: "code", label: "Code", href: projectHref(path, "/code") },
-      { id: "proposals", label: "Proposals", href: projectHref(path, "/proposals"), count: project.openProposals, countLabel: "open proposals" },
-    ] : [
+    () => [
       { id: "overview", label: "Overview", href: projectHref(path) },
       {
         id: "issues",
@@ -83,7 +79,7 @@ export function ProjectShell({
         count: project.openProposals,
         countLabel: "open proposals",
       },
-      { id: "flake", label: "Flake", href: projectHref(path, "/flake") },
+      { id: "flake", label: "Flake", href: projectHref(path, "/flake"), account: visiting },
     ],
     [path, visiting, wiki, project.openIssues, project.openProposals],
   );
@@ -113,9 +109,9 @@ export function ProjectShell({
     () => ({
       releases: projectHref(path, "/releases"),
       createIssue: visiting ? null : { id: "create-issue", label: "Create issue…", href: projectHref(path, "/issues/new") },
-      settings: project.canMaintain ? { id: "settings", label: "Project settings", href: projectHref(path, "/settings") } : null,
+      settings: canMaintain ? { id: "settings", label: "Project settings", href: projectHref(path, "/settings") } : null,
     }),
-    [path, visiting, project.canMaintain],
+    [path, visiting, canMaintain],
   );
 
   const paletteGroups = React.useMemo<PaletteGroup[]>(
@@ -123,7 +119,7 @@ export function ProjectShell({
       {
         heading: "Go to",
         items: [
-          ...navItems.map(({ id, label, href }) => ({ id, label, href })),
+          ...navItems.filter((item) => !item.account).map(({ id, label, href }) => ({ id, label, href })),
           { id: "releases", label: "Releases", href: actions.releases },
           ...(actions.settings ? [actions.settings] : []),
         ],
@@ -197,7 +193,7 @@ export function ProjectShell({
         </ShellFrame>
       </CommandPaletteProvider>
   );
-  return viewer ? <AccountProvider viewer={viewer}>{shell}</AccountProvider> : shell;
+  return <AccountProvider viewer={viewer}>{shell}</AccountProvider>;
 }
 
 type ShellLink = { label: string; href: string };

@@ -158,6 +158,19 @@ pub async fn read_project_header<'a, C: ConnectionTrait>(
     }))
 }
 
+/// Whether `user` maintains the project at `path`, or the parent of the subproject there, as
+/// [`ProjectHeader::can_maintain`] says. `false` for one that they can't read.
+pub async fn maintained<C: ConnectionTrait>(
+    db: &C,
+    user: &user::Model,
+    path: &str,
+) -> Result<bool, DbErr> {
+    let Some(row) = access::find(db, &user.id, path).await? else {
+        return Ok(false);
+    };
+    maintains(db, &governing(db, &row).await?.id, Some(user)).await
+}
+
 /// The `projects` row of the project at `path`; a missing one is the caller's
 /// [`ApiError::project_not_found`](crate::server::error::ApiError::project_not_found).
 pub async fn find_by_path<C: ConnectionTrait>(
