@@ -62,7 +62,7 @@ Adding a link needs read access to both projects. `Reference::find` answers the 
 
 ### Shared documents
 
-These pages of a public project are one document for visitors and users, so that a CDN can answer users too (user decision): Overview, Code, Releases, the list and the page of issues, and the list, Conversation, Files, and Changes of proposals. `page_cache::shared` lists them. The wiki and the page of one change aren't shared yet.
+These pages of a public project are one document for visitors and users, so that a CDN can answer users too (user decision): Overview, Code, Releases, the wiki, the page of one change, the list and the page of issues, and the list, Conversation, Files, and Changes of proposals. `page_cache::shared` lists them. So these are all the pages of a project that a visitor has.
 
 - The server renders one as for a visitor, and removes the cookies from the request first. So the render can't know its reader, and nothing personal can get into the page by mistake. If that render fails, or a visitor may not name the revision, a user gets a page of their own at once.
 - A browser that is signed in shows the document, and then loads its own version of the page, which React puts in its place (`useOwnPage` in `src/components/shell/own-page.ts`). That brings the account menu, the rail and file tree of Code, and what a maintainer has. It also corrects a document that a CDN kept from before a push.
@@ -83,6 +83,7 @@ Treat's own page cache (DR-60) isn't used. It refuses a render that calls a func
 - It is an application layer, not route middleware: the mark of a failed read (below) reaches the reads of a render only from there.
 - **Access:** each request reads the project's row and checks that it is public, before the cache. A project that becomes private is closed at once.
 - **Changes:** a page belongs to one state of its project: its row, whose operation number each push raises, and its live stamp, which `Live::touch` moves. The home page belongs to the rows of the public projects. Anything else that a page shows, such as a user's name or the result of a check, is up to 60 seconds old. A new kind of change that visitors should see at once has to touch the stamp.
+- **Not stored:** a read whose answer depends on the moment, or on who asks, calls `Visitor::fail_page` first. Then nobody else gets the page, and a user gets one of their own.
 - **Failures:** pages show a failed read inside a `200`, so the status doesn't tell. A read that a visitor's limit refuses marks the page (`Visitor::fail_page`), and any other server error of a Treat call that ends meanwhile counts too (`error::server_errors`). Such a page isn't kept. The one from before stays, if the project hasn't changed.
 - One request at a time renders a page. Others wait, or get the page that has just become too old. If that render gives no page to keep, those who waited each render their own.
 - The pages take up to 64 MiB together, and one of more than 4 MiB isn't kept.

@@ -18,6 +18,7 @@ import { EmptyState } from "@/components/empty-state";
 import { LiveRefresh } from "@/components/live-refresh";
 import { Problem, settle } from "@/components/problem";
 import { SearchArea } from "@/components/shell/command-palette";
+import { WithAccount } from "@/components/shell/visiting";
 import { Time } from "@/components/time";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -78,7 +79,7 @@ export async function ProjectWiki({ path, version, page }: { path: string; versi
       ) : view.wiki.version.problem === "no_pages" && view.wiki.releases.every((release) => !release.hasVersion) ? (
         <NoPages path={path} view={view} wiki={view.wiki} />
       ) : (
-        <Wiki path={path} view={view} wiki={view.wiki} asked={page} visiting={visiting} />
+        <Wiki path={path} view={view} wiki={view.wiki} asked={page} />
       )}
     </>
   );
@@ -116,7 +117,7 @@ function NoPages({ path, view, wiki }: { path: string; view: WikiView; wiki: Sho
   );
 }
 
-function Wiki({ path, view, wiki, asked, visiting }: { path: string; view: WikiView; wiki: ShownWiki; asked: string; visiting: boolean }) {
+function Wiki({ path, view, wiki, asked }: { path: string; view: WikiView; wiki: ShownWiki; asked: string }) {
   const { version, page } = wiki;
   const current = page?.path ?? asked;
   const label = versionLabel(version);
@@ -134,7 +135,11 @@ function Wiki({ path, view, wiki, asked, visiting }: { path: string; view: WikiV
           moreReleases={wiki.moreReleases}
         />
         <VersionNote path={path} wiki={wiki} canMaintain={view.canMaintain} />
-        {version.commit !== null && !visiting && <WikiSearchField page={current} />}
+        {version.commit !== null && (
+          <WithAccount>
+            <WikiSearchField page={current} />
+          </WithAccount>
+        )}
         {wiki.pages.length > 0 && (
           <PageTree
             path={path}
@@ -154,9 +159,11 @@ function Wiki({ path, view, wiki, asked, visiting }: { path: string; view: WikiV
               {version.unreviewed && <Unreviewed wiki={wiki} commit={version.commit} />}
               <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2">
                 <PageBreadcrumb path={path} version={version.requested} page={current} file={page.state === "file"} />
-                {!visiting && <PageActions path={path} version={version} page={page} />}
+                <WithAccount>
+                  <PageActions path={path} version={version} page={page} />
+                </WithAccount>
               </div>
-              <Page path={path} wiki={wiki} page={page} commit={version.commit} editable={!visiting && followsBookmark(version)} />
+              <Page path={path} wiki={wiki} page={page} commit={version.commit} editable={followsBookmark(version)} />
             </>
           )}
         </article>
@@ -344,7 +351,7 @@ function PageActions({ path, version, page }: { path: string; version: ShownVers
 }
 
 type PageProps = { path: string; wiki: ShownWiki; page: WikiPage; commit: CommitSummary };
-/** `editable`: the viewer can add the page where it is missing. */
+/** `editable`: a user can add the page where it is missing. */
 type Editable = { editable: boolean };
 
 function Page({ path, wiki, page, commit, editable }: PageProps & Editable) {
@@ -481,10 +488,12 @@ function Folder({ path, wiki, page, editable }: { path: string; wiki: ShownWiki;
     <>
       <TypographyH1 className="wrap-anywhere">{pageTitle(page.path)}</TypographyH1>
       {editable && (
-        <p className="text-label text-muted-foreground">
-          This folder has no page of its own.{" "}
-          <TypographyLink href={wikiEditHref(path, wiki.version.requested, page.path)}>Write one</TypographyLink>
-        </p>
+        <WithAccount>
+          <p className="text-label text-muted-foreground">
+            This folder has no page of its own.{" "}
+            <TypographyLink href={wikiEditHref(path, wiki.version.requested, page.path)}>Write one</TypographyLink>
+          </p>
+        </WithAccount>
       )}
       {nodes.length === 0 ? (
         <p className="text-label text-muted-foreground">This folder has no pages.</p>
@@ -515,7 +524,9 @@ function MissingPage({ path, wiki, page, editable }: { path: string; wiki: Shown
       action={
         <div className="flex flex-wrap justify-center gap-2">
           {editable && (
-            <Button render={<a href={wikiEditHref(path, version.requested, page.path)} />}>Create this page</Button>
+            <WithAccount>
+              <Button render={<a href={wikiEditHref(path, version.requested, page.path)} />}>Create this page</Button>
+            </WithAccount>
           )}
           <Button variant="secondary" render={<a href={wikiHref(path, version.requested)} />}>
             Go to the home page

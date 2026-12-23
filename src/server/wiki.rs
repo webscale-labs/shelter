@@ -43,6 +43,7 @@ use jj_lib::op_store::RefTarget;
 use percent_encoding::percent_decode_str;
 use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _, QuerySelect as _};
 use shelter_proto::http::error_code;
+use treat::axum::http::StatusCode;
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
 
@@ -592,7 +593,14 @@ pub async fn wiki_page(
 ) -> ApiResult<WikiView> {
     let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     let version = version.unwrap_or_default();
-    view(state, visitor.user(), path.as_str(), &version, &page).await
+    view(state, visitor.user(), path.as_str(), &version, &page)
+        .await
+        // A user may read the version that a visitor may not.
+        .inspect_err(|err| {
+            if err.status == StatusCode::UNAUTHORIZED {
+                visitor.fail_page();
+            }
+        })
 }
 
 /// [`wiki_page`] for `viewer`. A visitor (`None`) reads the trunk and the versions of releases: every

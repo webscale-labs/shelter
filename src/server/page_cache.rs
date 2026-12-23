@@ -258,7 +258,9 @@ fn shared(page: &str) -> bool {
     let (section, below) = page.split_once('/').unwrap_or((page, ""));
     let number = |text: &str| text.chars().all(|c| c.is_ascii_digit());
     match section {
-        "" | "code" => true,
+        "" | "code" | "wiki" => true,
+        // One change.
+        "changes" => !below.is_empty(),
         // A form, for maintainers only.
         "releases" => below != "new",
         // The list, or one issue. The forms need an account.
