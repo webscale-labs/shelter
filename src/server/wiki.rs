@@ -589,7 +589,7 @@ pub async fn wiki_page(
     version: Option<String>,
     page: String,
 ) -> ApiResult<WikiView> {
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     let version = version.unwrap_or_default();
     view(state, visitor.user(), path.as_str(), &version, &page).await
 }
@@ -692,7 +692,7 @@ pub async fn wiki_links(
     file: String,
     targets: Vec<String>,
 ) -> ApiResult<Vec<WikiLink>> {
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     let project = project_of(state, visitor.user(), path.as_str()).await?;
     let mut texts = targets.iter().chain([&file]);
     if targets.len() > MAX_LINKS || texts.any(|text| text.len() > MAX_LINK_BYTES) {

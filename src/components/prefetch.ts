@@ -3,8 +3,8 @@
  * buffered, and served to the next client navigation of that page, which then renders at once.
  *
  * Treat's client navigation requests `flightUrl(url, buildId())` and renders the Flight stream it
- * answers (DR-55, DR-65). A page's Flight response is `Cache-Control: private, no-store`, so the
- * HTTP cache never answers a navigation; this buffer does. It is keyed by the page URL without
+ * answers (DR-55, DR-65). A page's Flight response is `Cache-Control: private, no-store`, or
+ * `max-age=0` for a visitor, so the HTTP cache of the browser never answers a navigation; this buffer does. It is keyed by the page URL without
  * its build parameter, and each entry answers one navigation: a later navigation of the same
  * page prefetches it again on idle.
  *

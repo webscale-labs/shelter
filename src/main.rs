@@ -390,6 +390,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     let artifact = unsafe { treat::Artifact::load(Path::new(&path), fingerprint) }?;
     let auth = state.auth.clone();
     let live = state.live.clone();
+    let page_state = state.clone();
     let tracker = treat::Tracker::new(auth.clone());
     // A fresh key per start: one process, and a restart already drops every older grant.
     let mut reactive_key = [0u8; 32];
@@ -409,6 +410,10 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         .await?;
     live.set_cache(app.cache());
     let router = router
+        .layer(treat::axum::middleware::from_fn_with_state(
+            page_state,
+            server::page_cache::serve,
+        ))
         .layer(auth.layer(&app))
         .layer(treat::axum::middleware::from_fn(api::protobuf_errors))
         .layer(treat::axum::middleware::from_fn(deny_framing))

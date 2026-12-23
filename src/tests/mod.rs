@@ -16,6 +16,7 @@ mod git_http;
 mod markdown;
 mod nix_cache;
 pub(crate) mod objects;
+mod page_cache;
 mod parent_limits;
 mod projects;
 mod proposals;

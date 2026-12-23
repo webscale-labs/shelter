@@ -1,6 +1,6 @@
 # Project Visibility, Anonymous Access, and Page Caching
 
-Status: the column, the read check, and the filtered lists are implemented (`src/server/access.rs`). Linked proposals hide unreadable projects ([linked-proposals.md](linked-proposals.md#private-projects)). Project admins change the level in the Danger zone of the project settings (`settings::change_project_visibility`), which offers `members` and `private`. V2 is implemented too: visitors without an account read public projects over the protocol, Git, and REST, and on every page that [Crawlers](#crawlers) leaves open. The setting still refuses `public`, for the reasons there. Still design: V3 and V4.
+Status: the column, the read check, and the filtered lists are implemented (`src/server/access.rs`). Linked proposals hide unreadable projects ([linked-proposals.md](linked-proposals.md#private-projects)). Project admins change the level in the Danger zone of the project settings (`settings::change_project_visibility`), which offers `members` and `private`. V2 is implemented too: visitors without an account read public projects over the protocol, Git, and REST, and on every page that [Crawlers](#crawlers) leaves open. The setting still refuses `public`, for the reasons there. V3 and V4 are implemented ([Page caching](#page-caching)).
 
 ## Levels
 
@@ -58,20 +58,22 @@ Adding a link needs read access to both projects. `Reference::find` answers the 
 
 ## Page caching
 
-Treat's page cache (DR-60) serves one render to many requests, and refuses a render that calls a function that reads the request. So project pages render **without knowing the viewer**.
+`src/server/page_cache.rs` keeps the rendered pages of visitors without an account in memory: the home page, and the pages of public projects, both as HTML and as the output for a navigation. A visitor's page holds nothing of its reader, so every visitor may get the same one. A request with a session cookie or an `Authorization` header skips the cache, and its page renders for its user as before.
 
-- **Access:** the route middleware of `[owner]/[project]` checks read access on every request. It runs outside the page cache, so also on hits, and a project that becomes private is closed at once. The cached render may then belong to a private project, since nobody gets it without passing the middleware.
-- **Render functions:** they take no `Extract<…>`. They must not be `#[treat::rpc(browser)]`, because a browser call skips the page's middleware. A function that browsers call keeps its own check.
-- **Viewer data** loads in the browser after hydration: the account menu, `can_maintain`, votes, viewed files, reviewed changes, and draft releases. Drafts never enter a cached render.
-- **Invalidation:** one tag per project path. `Live::touch` covers changes to proposals and issues. Pushes, settings, releases, CI results, moves, and deletions need to invalidate too.
-- **Expiry:** changing the visibility, moving, and deleting use `Cache::expire`, not `invalidate`, which would serve the old page once more.
+Treat's own page cache (DR-60) isn't used. It has one render for everybody, so the pages would have to render without knowing the viewer, and a signed-in user's votes, drafts, and controls would load after the page.
+
+- It is an application layer, not route middleware: the mark of a failed read (below) reaches the reads of a render only from there.
+- **Access:** each request reads the project's row and checks that it is public, before the cache. A project that becomes private is closed at once.
+- **Changes:** a page belongs to one state of its project: its row, whose operation number each push raises, and its live stamp, which `Live::touch` moves. The home page belongs to the rows of the public projects. Anything else that a page shows, such as a user's name or the result of a check, is up to 60 seconds old. A new kind of change that visitors should see at once has to touch the stamp.
+- **Failures:** pages show a failed read inside a `200`, so the status doesn't tell. A read that a visitor's limit refuses marks the page (`Visitor::fail_page`), and any other server error of a Treat call that ends meanwhile counts too (`error::server_errors`). Such a page isn't kept. The one from before stays, if the project hasn't changed.
+- One request at a time renders a page. Others wait, or get the page that has just become too old. If that render gives no page to keep, those who waited each render their own.
+- The pages take up to 64 MiB together, and one of more than 4 MiB isn't kept.
 
 ### Shared caches
 
-- Responses for public projects carry `Cache-Control: public, max-age=0, s-maxage=60`. All others stay `private, no-store`.
-- The middleware sets the header from the visibility it just checked.
+- A page from the cache carries `Cache-Control: public, max-age=0, s-maxage=60`, an `Age` that counts from its render, and `Vary: Cookie`. So a CDN and Shelter together show a page for 60 seconds at most. All other pages stay `private, no-store`.
 - A CDN can keep a page for that minute after its project becomes private. Don't add `stale-while-revalidate`, which lengthens that time.
-- Immutable objects, clones, and NARs are `private` today. For public projects they can become `public`, but their year-long `max-age` would outlive a change to private. They get a shorter `s-maxage`, or the CDN is purged on the change.
+- What never changes (objects, clones, NARs, release files, raw files at a commit) is `private` for a user, and `public` with `s-maxage=60` for a visitor (`visitors::hold`), as its project is public then. A browser keeps it for a year.
 
 ## Crawlers
 
@@ -108,8 +110,8 @@ The first visit to each URL misses the cache, so caching protects only as far as
   Project admins manage collaborators in the project settings (`src/server/collaborators.rs`): they invite a user of this server with a role, and the invite gives no access before that user accepts it on their home page, which names the project even when it is private. A subproject has no list of its own.
 - **V2: Anonymous access.** Public becomes available. A signed-out shell, public pages, and `git clone` and `shl clone` without a token.
   **Done when** the entry point tests also run without credentials, and the signed-out pages are checked in the browser.
-- **V3: Page cache.** Overview, Code, and Releases first, then issues and proposals.
-  **Done when** tests show a hit for a second viewer, a new render after each kind of change, no viewer data or drafts in the cached output, and a refusal right after a project becomes private.
+- **V3: Page cache.** For the pages of visitors.
+  **Done when** tests show a hit for a second visitor, a new render after a change, that a signed-in user neither gets nor fills a cached page, and a refusal right after a project becomes private.
 - **V4: Shared cache headers.**
 
 V1 comes after S3 of [wiki-and-links-plan.md](wiki-and-links-plan.md) and before S4 and R1, which change `issues.rs`, the compare pages, and `releases.rs`.

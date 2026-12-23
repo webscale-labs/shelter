@@ -4,6 +4,8 @@
 //! in the `shelter-error-code` header (see `docs/protocol/specification.md`
 //! §4.5).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use prost::Message as _;
 use shelter_proto::http::CONTENT_TYPE_PROTOBUF;
 use shelter_proto::http::ERROR_CODE_HEADER;
@@ -20,6 +22,28 @@ use treat::{ErrorCode, FailureStatus};
 use crate::server::api::MessageName;
 use crate::server::repo::job::{Cancelled, JobError};
 use crate::server::visitors;
+
+/// The server errors of all Treat calls since the start, but not those of [`visitors::BUSY`].
+#[cfg(not(test))]
+static SERVER_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+// Each test has a thread of its own, so the failures of one don't reach another.
+#[cfg(test)]
+thread_local!(static SERVER_ERRORS: &'static AtomicU64 = Box::leak(Box::default()));
+
+fn error_count() -> &'static AtomicU64 {
+    #[cfg(not(test))]
+    return &SERVER_ERRORS;
+    #[cfg(test)]
+    SERVER_ERRORS.with(|count| *count)
+}
+
+/// A count that changes when a Treat call fails with a server error, such as a read that took too
+/// long. A page that rendered meanwhile may show it ([`crate::server::page_cache`]). A visitor who
+/// had to wait too long marks their own page instead, as many may at once.
+pub fn server_errors() -> u64 {
+    error_count().load(Ordering::Relaxed)
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("{status} ({code}): {message}")]
@@ -104,6 +128,9 @@ impl From<sea_orm::DbErr> for ApiError {
 impl treat::IntoError for ApiError {
     fn into_error(self) -> treat::Error {
         let error = if self.status.is_server_error() {
+            if self.code != visitors::BUSY {
+                error_count().fetch_add(1, Ordering::Relaxed);
+            }
             tracing::error!(code = self.code, "{}", self.message);
             treat::Error::internal(self.message)
         } else {

@@ -128,6 +128,15 @@ pub fn home(parent: &ProjectPath) -> treat::Result<treat::LocalPath> {
     )
 }
 
+/// The project path that the page at `uri` is below, if it is one, and the rest of the page's path.
+pub fn page_project(uri: &Uri) -> Option<(ProjectPath, &str)> {
+    let mut segments = uri.path().trim_start_matches('/').splitn(3, '/');
+    let path = format!("{}/{}", segments.next()?, segments.next()?);
+    let page = segments.next().unwrap_or_default().trim_end_matches('/');
+    let path = percent_decode_str(&path).decode_utf8().ok()?;
+    Some((ProjectPath::parse(&path)?, page))
+}
+
 /// The location that the page at `uri` of a subproject redirects to. `None` for a page that the
 /// subproject shows itself, for a page that no project has, and for any other project.
 ///
@@ -135,17 +144,7 @@ pub fn home(parent: &ProjectPath) -> treat::Result<treat::LocalPath> {
 /// or a proposal keeps its number, which is the same in the parent. The list of proposals opens
 /// with the subproject's alone.
 pub fn page_redirect(uri: &Uri) -> treat::Result<Option<String>> {
-    let mut segments = uri.path().trim_start_matches('/').splitn(3, '/');
-    let (Some(owner), Some(name)) = (segments.next(), segments.next()) else {
-        return Ok(None);
-    };
-    let page = segments.next().unwrap_or_default().trim_end_matches('/');
-    let path = format!("{owner}/{name}");
-    let Some(path) = percent_decode_str(&path)
-        .decode_utf8()
-        .ok()
-        .and_then(|path| ProjectPath::parse(&path))
-    else {
+    let Some((path, page)) = page_project(uri) else {
         return Ok(None);
     };
     let Some((_, slug)) = split_subproject_path(path.as_str()) else {

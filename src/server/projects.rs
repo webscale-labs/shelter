@@ -81,13 +81,21 @@ pub async fn all_projects(
     state: &AppState,
     visitor: treat::extract::Extract<Visitor>,
 ) -> treat::Result<Vec<ProjectSummary>> {
-    let rows = project::Entity::find()
-        .filter(project::Column::ParentId.is_null())
-        .filter(access::readable_by(visitor.id()))
-        .order_by_asc(project::Column::Path)
-        .all(&state.db)
-        .await?;
+    let rows = listed(&state.db, visitor.id()).await?;
     Ok(rows.into_iter().map(ProjectSummary::from).collect())
+}
+
+/// The rows of [`all_projects`] for `user`.
+pub async fn listed(
+    db: &sea_orm::DatabaseConnection,
+    user: Option<&UserId>,
+) -> Result<Vec<project::Model>, DbErr> {
+    project::Entity::find()
+        .filter(project::Column::ParentId.is_null())
+        .filter(access::readable_by(user))
+        .order_by_asc(project::Column::Path)
+        .all(db)
+        .await
 }
 
 /// What the project header shows: the project, the counts on its section tabs, and whether the

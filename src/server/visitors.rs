@@ -13,6 +13,8 @@ use treat::axum::response::Response;
 
 use crate::AppState;
 use crate::server::access;
+use crate::server::api::{IMMUTABLE_PRIVATE, IMMUTABLE_SHARED};
+use crate::server::auth::Visitor;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::UserId;
@@ -45,15 +47,17 @@ pub async fn admit(
     }
 }
 
-/// `path` as the path of a project that `user` may read ([`access::project_path`]), with the
+/// `path` as the path of a project that `visitor` may read ([`access::project_path`]), with the
 /// permit of a page's read, to hold while it runs.
 pub async fn page_read(
     state: &AppState,
-    user: Option<&UserId>,
+    visitor: &Visitor,
     path: &str,
 ) -> ApiResult<(ProjectPath, Option<OwnedSemaphorePermit>)> {
-    let path = access::project_path(state, user, path).await?;
-    let permit = admit(&state.registry.caches().visitor_reads, user).await?;
+    let path = access::project_path(state, visitor.id(), path).await?;
+    let permit = admit(&state.registry.caches().visitor_reads, visitor.id())
+        .await
+        .inspect_err(|_| visitor.fail_page())?;
     Ok((path, permit))
 }
 
@@ -79,12 +83,18 @@ pub fn check_rev(user: Option<&UserId>, rev: Option<&str>) -> ApiResult<()> {
     }
 }
 
-/// `response`, which keeps `permit` until its body is sent or dropped.
+/// `response`, which keeps `permit` until its body is sent or dropped. Only a visitor has a permit,
+/// so what never changes is of a public project then, and shared caches may keep it.
 pub fn hold(response: Response, permit: Option<OwnedSemaphorePermit>) -> Response {
     let Some(permit) = permit else {
         return response;
     };
     let (mut parts, body) = response.into_parts();
+    if let Some(value) = parts.headers.get_mut(header::CACHE_CONTROL)
+        && value == IMMUTABLE_PRIVATE
+    {
+        *value = HeaderValue::from_static(IMMUTABLE_SHARED);
+    }
     // A stream has no length of its own.
     if let Some(length) = body.size_hint().exact() {
         parts

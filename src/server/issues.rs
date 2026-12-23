@@ -517,7 +517,7 @@ pub async fn project_issues(
     if narrowed && visitor.user().is_none() {
         return Err(access::sign_in_required());
     }
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     let db = &state.db;
     let project = access::readable(db, visitor.id(), path.as_str()).await?;
     let rows = issue_rows(
@@ -836,7 +836,7 @@ pub async fn issue_detail(
     path: String,
     number: i32,
 ) -> ApiResult<Option<IssueDetail>> {
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     let db = &state.db;
     let viewer = visitor.user();
     let project = access::readable(db, visitor.id(), path.as_str()).await?;

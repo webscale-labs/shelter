@@ -238,6 +238,8 @@ pub struct Caches {
     pub(crate) visitor_reads: Arc<tokio::sync::Semaphore>,
     /// Permits of the protocol, Git, and REST requests of visitors.
     pub(crate) visitor_transfers: Arc<tokio::sync::Semaphore>,
+    /// The pages of visitors.
+    pub(crate) pages: crate::server::page_cache::PageCache,
     /// The texts of wikis, for their search.
     pub(crate) wiki_texts: crate::server::wiki_search::WikiTexts,
 }
@@ -260,6 +262,7 @@ impl Caches {
             jj_jobs: Arc::new(tokio::sync::Semaphore::new(limits.jj_jobs.max(1))),
             visitor_reads: Arc::new(tokio::sync::Semaphore::new(limits.visitor_reads)),
             visitor_transfers: Arc::new(tokio::sync::Semaphore::new(limits.visitor_transfers)),
+            pages: crate::server::page_cache::PageCache::new(),
             wiki_texts: crate::server::wiki_search::WikiTexts::new(limits.wiki_text_cache_bytes),
         }
     }

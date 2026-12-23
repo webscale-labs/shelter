@@ -179,6 +179,7 @@ use crate::server::reads;
 use crate::server::releases;
 use crate::server::releases::{ReleaseBody, ReleasePatch};
 use crate::server::repo::files;
+use crate::server::storage::ProjectPath;
 use crate::server::visitors;
 
 pub const MAX_JSON_BODY: u64 = 1 << 20;
@@ -487,52 +488,67 @@ async fn write(
         resource = resource.join("/"),
         "REST write"
     );
+    let response = apply(state, caller, &path, (&method, resource), &body, query).await?;
+    // The open pages of the project render again, and so do those kept for visitors.
+    state.live.touch(path.as_str()).await;
+    Ok(response)
+}
+
+/// The write `method` of the resource `resource` of the project at `path`, which `caller` may read.
+async fn apply(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    (method, resource): (&Method, &[String]),
+    body: &Bytes,
+    query: &QueryPairs,
+) -> ApiResult<Response> {
     let parts: Vec<&str> = resource.iter().map(String::as_str).collect();
-    match (&method, parts.as_slice()) {
+    match (method, parts.as_slice()) {
         (&Method::POST, ["releases"]) => {
-            let body: ReleaseBody = from_json(&body)?;
-            let view = releases::create(state, caller, &path, body).await?;
+            let body: ReleaseBody = from_json(body)?;
+            let view = releases::create(state, caller, path, body).await?;
             Ok((StatusCode::CREATED, Json(view)).into_response())
         }
         (&Method::PATCH, ["releases", tag]) => {
-            let patch: ReleasePatch = from_json(&body)?;
+            let patch: ReleasePatch = from_json(body)?;
             Ok(json(
-                &releases::update(state, caller, &path, tag, patch).await?,
+                &releases::update(state, caller, path, tag, patch).await?,
             ))
         }
         (&Method::DELETE, ["releases", tag]) => {
-            releases::delete(state, caller, &path, tag).await?;
+            releases::delete(state, caller, path, tag).await?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         (&Method::POST, ["proposals"]) => {
-            let input: CreateProposal = from_json(&body)?;
-            let detail = service::create(state, caller, &path, input).await?;
+            let input: CreateProposal = from_json(body)?;
+            let detail = service::create(state, caller, path, input).await?;
             Ok((StatusCode::CREATED, Json(detail)).into_response())
         }
         (&Method::PATCH, ["proposals", n]) => {
-            let patch: ProposalPatch = from_json(&body)?;
+            let patch: ProposalPatch = from_json(body)?;
             let number = proposal_number(n)?;
             Ok(json(
-                &service::update(state, caller, &path, number, patch).await?,
+                &service::update(state, caller, path, number, patch).await?,
             ))
         }
         (&Method::PUT, ["proposals", n, "cuts", change]) => {
-            let body: CutBody = from_json(&body)?;
+            let body: CutBody = from_json(body)?;
             let number = proposal_number(n)?;
             let replaces = body.replaces.as_deref();
-            let detail = service::set_cut(state, caller, &path, number, change, replaces).await?;
+            let detail = service::set_cut(state, caller, path, number, change, replaces).await?;
             Ok(json(&detail))
         }
         (&Method::DELETE, ["proposals", n, "cuts", change]) => {
             let number = proposal_number(n)?;
             Ok(json(
-                &service::remove_cut(state, caller, &path, number, change).await?,
+                &service::remove_cut(state, caller, path, number, change).await?,
             ))
         }
         (&Method::POST, ["proposals", n, "links"]) => {
-            let input: AddProposalLink = from_json(&body)?;
+            let input: AddProposalLink = from_json(body)?;
             let number = proposal_number(n)?;
-            let links = links::add(state, caller, &path, number, input).await?;
+            let links = links::add(state, caller, path, number, input).await?;
             Ok((StatusCode::CREATED, Json(links)).into_response())
         }
         (&Method::DELETE, ["proposals", n, "links", "hidden", kind]) => {
@@ -541,7 +557,7 @@ async fn write(
                 ApiError::bad_request("bad_link_kind", format!("{kind:?} is no kind of link"))
             })?;
             Ok(json(
-                &links::remove_hidden(state, caller, &path, number, kind).await?,
+                &links::remove_hidden(state, caller, path, number, kind).await?,
             ))
         }
         (&Method::DELETE, ["proposals", n, "links", owner, name, linked]) => {
@@ -551,66 +567,65 @@ async fn write(
                 number: proposal_number(linked)?,
             };
             Ok(json(
-                &links::remove(state, caller, &path, number, &to).await?,
+                &links::remove(state, caller, path, number, &to).await?,
             ))
         }
         (&Method::POST, ["proposals", n, "merge"]) => {
-            let request: MergeRequest = from_json(&body)?;
+            let request: MergeRequest = from_json(body)?;
             let number = proposal_number(n)?;
             let result = if flag(query, "dry_run")? {
-                merge::preview(state, caller, &path, number, request).await?
+                merge::preview(state, caller, path, number, request).await?
             } else {
-                merge::merge(state, caller, &path, number, request).await?
+                merge::merge(state, caller, path, number, request).await?
             };
             Ok(json(&result))
         }
         (&Method::POST, ["proposals", n, "merge-set"]) => {
             let number = proposal_number(n)?;
             if flag(query, "dry_run")? {
-                return Ok(json(&links::plan(state, caller, &path, number).await?));
+                return Ok(json(&links::plan(state, caller, path, number).await?));
             }
-            let request: MergeSetRequest = from_json(&body)?;
+            let request: MergeSetRequest = from_json(body)?;
             Ok(json(
-                &links::merge_set(state, caller, &path, number, request.proposals).await?,
+                &links::merge_set(state, caller, path, number, request.proposals).await?,
             ))
         }
         (&Method::POST, ["proposals", n, "threads"]) => {
-            let input: threads::NewThread = from_json(&body)?;
+            let input: threads::NewThread = from_json(body)?;
             let number = proposal_number(n)?;
-            let thread = threads::create(state, caller, &path, number, input).await?;
+            let thread = threads::create(state, caller, path, number, input).await?;
             Ok((StatusCode::CREATED, Json(thread)).into_response())
         }
         (&Method::POST, ["proposals", n, "threads", thread, "comments"]) => {
-            let input: threads::NewComment = from_json(&body)?;
+            let input: threads::NewComment = from_json(body)?;
             let number = proposal_number(n)?;
-            let comment = threads::reply(state, caller, &path, number, thread, input).await?;
+            let comment = threads::reply(state, caller, path, number, thread, input).await?;
             Ok((StatusCode::CREATED, Json(comment)).into_response())
         }
         (&Method::PATCH, ["proposals", n, "threads", thread, "comments", comment]) => {
-            let input: threads::CommentEdit = from_json(&body)?;
+            let input: threads::CommentEdit = from_json(body)?;
             let number = proposal_number(n)?;
             Ok(json(
-                &threads::edit_comment(state, caller, &path, number, thread, comment, input)
-                    .await?,
+                &threads::edit_comment(state, caller, path, number, thread, comment, input).await?,
             ))
         }
         (&Method::DELETE, ["proposals", n, "threads", thread, "comments", comment]) => {
             let number = proposal_number(n)?;
             Ok(json(
-                &threads::delete_comment(state, caller, &path, number, thread, comment).await?,
+                &threads::delete_comment(state, caller, path, number, thread, comment).await?,
             ))
         }
         (&Method::PUT | &Method::DELETE, ["proposals", n, "threads", thread, "resolved"]) => {
             let number = proposal_number(n)?;
             let resolved = method == Method::PUT;
             Ok(json(
-                &threads::set_resolved(state, caller, &path, number, thread, resolved).await?,
+                &threads::set_resolved(state, caller, path, number, thread, resolved).await?,
             ))
         }
         (&Method::POST, ["proposals", n, "reviews"]) => {
-            let input: SubmitReview = from_json(&body)?;
+            let input: SubmitReview = from_json(body)?;
             let number = proposal_number(n)?;
-            let review = reviews::submit(state, caller, &path, number, input).await?;
+            let review = reviews::submit(state, caller, path, number, input).await?;
             Ok((StatusCode::CREATED, Json(review)).into_response())
         }
         (&Method::PUT | &Method::DELETE, ["proposals", n, "files", "viewed", file @ ..])
@@ -620,17 +635,17 @@ async fn write(
             let mark = method == Method::PUT;
             let file = file.join("/");
             let progress =
-                reviews::set_file_viewed(state, caller, &path, number, &file, mark).await?;
+                reviews::set_file_viewed(state, caller, path, number, &file, mark).await?;
             Ok(json(&progress))
         }
         (&Method::PUT | &Method::DELETE, ["proposals", n, "changes", change, "reviewed"]) => {
             let number = proposal_number(n)?;
             let mark = method == Method::PUT;
             let progress =
-                reviews::set_change_reviewed(state, caller, &path, number, change, mark).await?;
+                reviews::set_change_reviewed(state, caller, path, number, change, mark).await?;
             Ok(json(&progress))
         }
-        _ => Err(unknown_resource(&method, resource)),
+        _ => Err(unknown_resource(method, resource)),
     }
 }
 
@@ -698,7 +713,7 @@ fn unknown_resource(method: &Method, resource: &[String]) -> ApiError {
 ///
 /// Only a revision that can name nothing but the commit it resolved to (its full ID, or
 /// `commit_id(<full ID>)`) is cached as immutable: a bookmark may have a name like a commit ID.
-/// Every response needs a session or a token, so no shared cache may keep it.
+/// A shared cache may keep only an immutable one of a visitor ([`visitors::hold`]).
 fn raw_response(rev: &str, file_path: &str, raw: reads::RawFile) -> Response {
     let name = file_path.rsplit('/').next().unwrap_or(file_path);
     let content_type = raw_content_type(name, &raw.bytes);

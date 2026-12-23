@@ -361,13 +361,29 @@ that:
   memory.
 * **Objects are immutable URLs.** `GET …/objects/{kind}/{id}` responses
   carry `Cache-Control: private, max-age=31536000, immutable` and an `ETag`,
-  and are sent zstd-compressed as stored to clients that accept it. Every
-  request needs an API token, so they are `private`: a CDN or caching proxy
-  must not store them.
-* **The web UI is behind sign-in.** Generic crawlers can't reach its pages.
-  Costly views (blame, per-path history, archives) should stay cached or
-  precomputed even so, and a public deployment belongs behind rate limiting
-  or a proof-of-work gate such as Anubis.
+  and are sent zstd-compressed as stored to clients that accept it. Without
+  credentials, which works for public projects only, they are `public` with
+  `s-maxage=60`, so a CDN may keep them for a minute at a time.
+* **Pages of visitors are cached.** The server keeps the pages that it renders
+  for people without an account in memory (up to 64 MiB), until the project
+  changes or for 60 seconds, and renders each once however many ask for it.
+  Pages of signed-in users always render anew.
+* **A CDN or caching proxy** in front can keep those pages too. They carry
+  `Cache-Control: public, max-age=0, s-maxage=60`, and all others
+  `private, no-store`. Two rules:
+  * It must not answer a request with a session from its cache, or signed-in
+    people see the pages of visitors. The pages say so with `Vary: Cookie`. For
+    a CDN that ignores it, such as Cloudflare, add a rule that bypasses the
+    cache for requests with a cookie whose name contains `treat-auth`, or with
+    an `Authorization` header.
+  * It must key on the whole URL with its query, and not lengthen the times.
+
+  After a project becomes private, the CDN can still show its pages for up to a
+  minute. Purge it to close them at once.
+* **Most of the web UI is behind sign-in.** Without an account, only the home
+  page and most pages of public projects open. Costly views (blame, per-path
+  history, search, archives) need an account. A public deployment still belongs
+  behind rate limiting or a proof-of-work gate such as Anubis.
 * **Rate limiting** per client IP belongs in the reverse proxy, e.g. Caddy's
   `rate_limit` or nginx `limit_req`.
 

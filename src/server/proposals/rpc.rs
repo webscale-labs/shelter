@@ -84,7 +84,7 @@ pub async fn project_proposals(
         offset: offset.unwrap_or(0),
         limit,
     };
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     service::list(state, visitor.user(), &path, filter).await
 }
 
@@ -97,7 +97,7 @@ pub async fn proposal_index(
     path: String,
     repo: Option<ProposalRepo>,
 ) -> ApiResult<ProposalIndexData> {
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     web_index::index(state, visitor.user(), &path, repo).await
 }
 
@@ -111,7 +111,7 @@ pub async fn locate_proposal(
     path: String,
     number: i32,
 ) -> ApiResult<String> {
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     let project = access::readable(&state.db, visitor.id(), path.as_str()).await?;
     let found = subprojects::locate(&state.db, &project, number).await?;
     found
@@ -141,7 +141,7 @@ pub async fn proposal_detail(
     path: String,
     number: i32,
 ) -> ApiResult<ProposalDetail> {
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     service::detail(state, visitor.user(), &path, number).await
 }
 
@@ -328,7 +328,7 @@ pub async fn proposal_links(
     path: String,
     number: i32,
 ) -> ApiResult<ProposalLinks> {
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     links::list(state, visitor.user(), &path, number).await
 }
 
@@ -436,7 +436,7 @@ pub async fn proposal_review_progress(
     path: String,
     number: i32,
 ) -> ApiResult<ProposalReviewProgress> {
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     reviews::progress(state, visitor.user(), &path, number).await
 }
 
@@ -509,7 +509,7 @@ pub async fn proposal_timeline(
     path: String,
     number: i32,
 ) -> ApiResult<Vec<ProposalTimelineItem>> {
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     reviews::timeline(state, visitor.user(), &path, number).await
 }
 
@@ -554,7 +554,7 @@ pub async fn proposal_threads(
     if revision.is_some() && visitor.user().is_none() {
         return Err(access::sign_in_required());
     }
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     threads::list(state, visitor.user(), &path, number, revision).await
 }
 
@@ -606,7 +606,7 @@ pub async fn proposal_diff(
     from: String,
     to: String,
 ) -> ApiResult<DiffView> {
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     check_range(state, visitor.user(), &path, number, [&from, &to]).await?;
     let commit = |id: &str| format!("commit_id({id})");
     reads::compare(state, &path, &commit(&from), &commit(&to)).await
@@ -622,7 +622,7 @@ pub async fn proposal_range_threads(
     from: String,
     to: String,
 ) -> ApiResult<RangeThreads> {
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     check_range(state, visitor.user(), &path, number, [&from, &to]).await?;
     threads::list_range(state, visitor.user(), &path, number, &from, &to).await
 }

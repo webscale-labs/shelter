@@ -214,6 +214,10 @@ async fn visitors_read_public_projects_only() {
                     None => reply,
                 };
                 assert_eq!(reply.status, StatusCode::OK, "{path} {request:?}");
+                if let Some(value) = reply.headers.get("cache-control").filter(|_| request.1.ends_with("/fetch")) {
+                    // A clone never changes, but its project may close.
+                    assert_eq!(value, "public, max-age=31536000, s-maxage=60, immutable");
+                }
             }
             let missing = send(request, MISSING, None).await;
             assert_eq!(missing.status, StatusCode::UNAUTHORIZED, "{request:?}");

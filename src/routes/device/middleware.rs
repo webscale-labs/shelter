@@ -40,7 +40,7 @@ pub async fn device_entry(
         .as_deref()
         .map(str::trim)
         .filter(|code| !code.is_empty());
-    let Some(session) = visitor.0.0.as_ref() else {
+    let Some(session) = visitor.session() else {
         return Err(treat::redirect_local(sign_in_location(user_code)));
     };
     let entry = matches!(*request.method(), Method::GET | Method::HEAD);

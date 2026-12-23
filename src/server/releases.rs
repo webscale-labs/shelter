@@ -1271,7 +1271,7 @@ pub async fn project_releases(
     visitor: Extract<Visitor>,
     path: String,
 ) -> ApiResult<ReleaseList> {
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     list(state, visitor.user(), &path).await
 }
 
@@ -1281,7 +1281,7 @@ pub async fn latest_release(
     visitor: Extract<Visitor>,
     path: String,
 ) -> ApiResult<Option<ReleaseView>> {
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     let row = project_row(state, &path).await?;
     let newest = published(&row).one(&state.db).await?;
     match newest {
@@ -1301,7 +1301,7 @@ pub async fn project_release(
     path: String,
     tag: String,
 ) -> ApiResult<Option<ReleaseView>> {
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     match detail(state, visitor.user(), &path, &tag).await {
         Ok(view) => Ok(Some(view)),
         Err(err) if err.code == "release_not_found" => Ok(None),
@@ -1349,7 +1349,7 @@ pub async fn release_wiki_bookmarks(
     visitor: Extract<Visitor>,
     path: String,
 ) -> ApiResult<Option<Vec<String>>> {
-    let (path, _permit) = visitors::page_read(state, visitor.id(), &path).await?;
+    let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     let row = project_row(state, &path).await?;
     if !maintains(&state.db, &row.id, visitor.user()).await? {
         return Ok(None);

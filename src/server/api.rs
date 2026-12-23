@@ -119,6 +119,10 @@ pub fn param<'a>(query: &'a QueryPairs, name: &str) -> Option<&'a str> {
 /// every request needs a session or a token, so no shared cache may keep it.
 pub const IMMUTABLE_PRIVATE: &str = "private, max-age=31536000, immutable";
 
+/// [`IMMUTABLE_PRIVATE`] for a visitor, so of a public project ([`visitors::hold`]). A shared cache
+/// checks no access, so it asks again after a minute, in case the project isn't public any more.
+pub const IMMUTABLE_SHARED: &str = "public, max-age=31536000, s-maxage=60, immutable";
+
 /// The `Content-Disposition` that downloads a file as `name`, with quotes and backslashes
 /// replaced; `None` when the name is no valid header value.
 pub fn attachment(name: &str) -> Option<HeaderValue> {

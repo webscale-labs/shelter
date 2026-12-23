@@ -30,6 +30,7 @@ use treat_auth::{
 use crate::AppState;
 use crate::server::entities::{server_invite, user};
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::page_cache::Fill;
 use crate::server::tokens;
 use crate::server::typeid::{ServerInviteId, UserId};
 
@@ -326,14 +327,40 @@ treat_auth::guard!(SignedIn, Session<ShelterUsers>, AppState);
 
 /// Optional signed-in user; never rejects.
 #[derive(Clone)]
-pub struct Visitor(pub MaybeSignedIn<ShelterUsers>);
+pub struct Visitor {
+    session: MaybeSignedIn<ShelterUsers>,
+    /// The page that the request renders for the cache.
+    fill: Option<Fill>,
+}
 
-treat_auth::guard!(Visitor, MaybeSignedIn<ShelterUsers>, AppState);
+impl FromTreatRequest<AppState> for Visitor {
+    type Rejection = treat::Error;
+
+    const RUN: Run<Self> = Run::per_request();
+
+    async fn from_treat_request(context: &RequestContext, _: &AppState) -> treat::Result<Self> {
+        Ok(Self {
+            session: MaybeSignedIn::from_request_context(context).await?,
+            fill: context.extensions().get::<Fill>().cloned(),
+        })
+    }
+}
 
 impl Visitor {
+    pub fn session(&self) -> Option<&Session<ShelterUsers>> {
+        self.session.0.as_ref()
+    }
+
+    /// Keeps the page that the request renders out of the cache.
+    pub fn fail_page(&self) {
+        if let Some(fill) = &self.fill {
+            fill.fail();
+        }
+    }
+
     /// The user, or `None` without an account.
     pub fn user(&self) -> Option<&user::Model> {
-        self.0.0.as_ref().map(|session| session.user())
+        self.session().map(|session| session.user())
     }
 
     pub fn id(&self) -> Option<&UserId> {
