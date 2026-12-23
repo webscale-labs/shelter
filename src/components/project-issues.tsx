@@ -9,6 +9,7 @@ import { IssueStateNav } from "@/components/issue-lists";
 import { PageLinks } from "@/components/page-links";
 import { IssueFilters, IssueVote } from "@/components/project-issue-controls";
 import { SearchArea } from "@/components/shell/command-palette";
+import { WithAccount } from "@/components/shell/visiting";
 import { SearchHighlight } from "@/components/search-highlight";
 import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
@@ -62,14 +63,16 @@ export async function ProjectIssues({ path, searchParams, renderDialog }: {
   return (
     <section aria-label="Project issues" className="flex min-w-0 flex-col gap-5">
       {live && <LiveRefresh seed={live} />}
-      <SearchArea list={visiting ? undefined : {
-        noun: "issues",
-        base,
-        value: query.search,
-        fields: { state: query.state === "closed" ? "closed" : "", label: query.labels, author: query.author, sort: selectedSort === sort ? sort : "" },
-        placeholder: "Filter issues by text, label:, author:, or votes:>10…",
-        maxLength: 128,
-      }} />
+      <WithAccount otherwise={<SearchArea />}>
+        <SearchArea list={{
+          noun: "issues",
+          base,
+          value: query.search,
+          fields: { state: query.state === "closed" ? "closed" : "", label: query.labels, author: query.author, sort: selectedSort === sort ? sort : "" },
+          placeholder: "Filter issues by text, label:, author:, or votes:>10…",
+          maxLength: 128,
+        }} />
+      </WithAccount>
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
         {page.templates.map((template) => <StarterCard key={template.key} template={template} href={newHref(template.key)} />)}
@@ -82,7 +85,9 @@ export async function ProjectIssues({ path, searchParams, renderDialog }: {
           closed={page.closed}
           href={(state) => `${base}${params({ state, offset: 0 })}`}
         />
-        {!visiting && <IssueFilters key={base} base={base} query={query} labels={page.labels} authors={page.authors} />}
+        <WithAccount>
+          <IssueFilters key={base} base={base} query={query} labels={page.labels} authors={page.authors} />
+        </WithAccount>
       </div>
 
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">

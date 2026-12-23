@@ -8,7 +8,7 @@ import { changeIssueState, commentOnIssue, voteOnIssue, type IssueLabel, type Is
 import { HiddenFields } from "@/components/hidden-fields";
 import { ISSUE_SORT_ITEMS } from "@/components/issue-lists";
 import { ListFilters, optionalFilterItems } from "@/components/list-filters";
-import { SignInCard, useSignInHref, useVisiting } from "@/components/shell/visiting";
+import { SignInCard, WithAccount, hasAccount, useSignInHref, useVisiting } from "@/components/shell/visiting";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Upvote } from "@/components/ui/upvote";
@@ -36,7 +36,8 @@ export function AssignmentFilters({ base, query, projects }: { base: string; que
   return <ListFilters base={base} fields={{ state: query.state === "closed" ? "closed" : "" }} filters={filters} />;
 }
 
-/** The votes of an issue, with the viewer's own to change. For a visitor, the button leads to sign in. */
+/** The votes of an issue, with the viewer's own to change. For a visitor, the button leads to sign in.
+ * Until the page of a user loads, it only adds their vote: a second one changes nothing. */
 export function IssueVote({
   path,
   item,
@@ -64,7 +65,7 @@ export function IssueVote({
       <span className={cn("contents", className)}>
         <Upvote type="button" pressed={item.voted} count={item.votes - Number(item.voted)} disabled={form.pending}
           size={size}
-          onPressedChange={() => { void (visiting ? navigate(signIn) : form.submit()); }} />
+          onPressedChange={() => { void (visiting && !hasAccount() ? navigate(signIn) : form.submit()); }} />
       </span>
       <FormErrors form={form} />
     </form>
@@ -97,14 +98,19 @@ export function IssueStateButton({
   );
 }
 
-/** The reply composer of the detail page, or for a visitor the way to sign in. */
+/** The reply composer of the detail page, or for a visitor the way to sign in. The pinned phone bar jumps to it. */
 export function IssueReply(props: ComponentProps<typeof IssueCommentForm>) {
-  return useVisiting() ? <SignInCard id="reply">Sign in to reply or vote.</SignInCard> : <IssueCommentForm {...props} />;
+  return (
+    <div id="reply" className="flex min-w-0 scroll-mt-24 flex-col">
+      <WithAccount otherwise={<SignInCard>Sign in to reply or vote.</SignInCard>}>
+        <IssueCommentForm {...props} />
+      </WithAccount>
+    </div>
+  );
 }
 
 /**
- * The detail page's reply composer. The reply form is `#reply`, so the pinned phone bar can jump
- * to it and focus the textarea; close/reopen sits outside the form and submits its own action.
+ * The detail page's reply composer. A jump to `#reply` focuses the textarea; close/reopen sits outside the form and submits its own action.
  */
 function IssueCommentForm({
   path,
@@ -131,7 +137,7 @@ function IssueCommentForm({
   const reply = (
     <Button
       type="submit"
-      form="reply"
+      form="reply-form"
       variant="primary"
       className="h-9 px-3.5 disabled:bg-primary/75 disabled:text-primary-foreground"
       disabled={form.pending || !body.value.trim()}
@@ -141,7 +147,7 @@ function IssueCommentForm({
   );
   return (
     <div className="flex flex-col gap-2.5 rounded-md border border-border bg-card p-4">
-      <form {...form.props} id="reply" className="flex scroll-mt-24 flex-col gap-2.5">
+      <form {...form.props} id="reply-form" className="flex flex-col gap-2.5">
         {form.hidden}
         <HiddenFields fields={[form.fields.path, form.fields.number]} />
         <Textarea

@@ -260,6 +260,8 @@ fn shared(page: &str) -> bool {
         "" | "code" => true,
         // A form, for maintainers only.
         "releases" => below != "new",
+        // The list, or one issue. The forms need an account.
+        "issues" => below.chars().all(|c| c.is_ascii_digit()),
         _ => false,
     }
 }

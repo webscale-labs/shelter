@@ -23,7 +23,7 @@ use crate::server::error::ApiError;
 use crate::server::page_cache::{self, Fill};
 
 const PATH: &str = "alice/demo";
-const PAGE: &str = "/alice/demo/issues";
+const PAGE: &str = "/alice/demo/proposals";
 const OVERVIEW: &str = "/alice/demo";
 const SHARED: &str = "public, max-age=0, s-maxage=60";
 
@@ -108,7 +108,7 @@ async fn visitors_share_a_page_until_its_project_changes() {
     assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
     assert_eq!(pages.body(PAGE).await, "render 1");
     // The output for a navigation has a URL of its own.
-    assert_eq!(pages.body("/alice/demo/issues?treat-build=x").await, "render 2");
+    assert_eq!(pages.body("/alice/demo/proposals?treat-build=x").await, "render 2");
 
     let mut objects = Objects::new();
     let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
@@ -205,7 +205,7 @@ async fn everyone_shares_some_documents_of_a_public_project() {
         (String::from_utf8(body.to_vec()).unwrap(), headers)
     };
     let shared = [
-        "", "/code", "/code/main", "/code/main/src/a.rs", "/releases", "/releases/v1", "/releases/new/1",
+        "", "/code", "/code/main", "/code/main/src/a.rs", "/releases", "/releases/v1", "/releases/new/1", "/issues", "/issues/12",
     ];
     for page in shared {
         let uri = format!("{OVERVIEW}{page}");
@@ -223,7 +223,9 @@ async fn everyone_shares_some_documents_of_a_public_project() {
         assert!(!headers.contains_key(header::CACHE_CONTROL), "{page}");
         assert!(!pages.get(&own).await.1.contains_key(header::CACHE_CONTROL), "{page}");
     }
-    let own = ["/releases/new", "/issues", "/issues/1", "/proposals/1", "/wiki", "/changes/code", "/codes"];
+    let own = [
+        "/releases/new", "/issues/new", "/issues/new/bug", "/issues/1/edit", "/proposals/1", "/wiki", "/changes/code", "/codes",
+    ];
     for page in own {
         let (body, headers) = user(&format!("{OVERVIEW}{page}")).await;
         assert_eq!(body, format!("render {} for {session}", pages.renders()), "{page}");

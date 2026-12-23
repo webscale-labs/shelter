@@ -172,8 +172,12 @@ function IssueSidebar({ path, detail }: { path: string; detail: IssueDetail }) {
     selected: proposal.linked, state: proposal.state,
   }));
   const shared = { path, number: issue.number };
-  const picker = (kind: "assignee" | "label" | "proposal", items: IssueDetailPickerItem[]) => viewer !== null && <IssueDetailPicker {...shared} kind={kind} items={items} viewer={viewer} />;
-  const voted = issue.voted ? "You upvoted" : "Not upvoted";
+  const picker = (kind: "assignee" | "label" | "proposal", items: IssueDetailPickerItem[]) => viewer !== null
+    ? <IssueDetailPicker {...shared} kind={kind} items={items} viewer={viewer} />
+    // Where the control of a user will be, once their page loads.
+    : <span aria-hidden className="hidden text-caption text-muted-foreground account:inline">{kind === "proposal" ? "+ Link" : "Edit"}</span>;
+  // Only the page of a user knows it.
+  const voted = <span className={cn(viewer === null && "account:invisible")}>{issue.voted ? "You upvoted" : "Not upvoted"}</span>;
   const rank = detail.rank === null ? null : `#${detail.rank} of ${detail.openCount}`;
 
   return (
