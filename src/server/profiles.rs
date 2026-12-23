@@ -17,7 +17,7 @@ use treat::schema::issue as field_issue;
 
 use crate::AppState;
 use crate::server::access;
-use crate::server::auth::SignedIn;
+use crate::server::auth::{SignedIn, Visitor};
 use crate::server::entities::{
     issue, project, project_collaborator, proposal, proposal_event, proposal_review, signing_key,
     user, work_item,
@@ -137,12 +137,12 @@ pub struct UserAvatar {
 }
 
 /// The avatars of the users among `usernames`, for pages that name people (a proposal's author,
-/// reviewers, and timeline). Names that match no user are left out; past
+/// reviewers, and timeline), also to a visitor. Names that match no user are left out; past
 /// [`MAX_AVATAR_LOOKUPS`] names, the rest are ignored.
 #[treat::rpc]
 pub async fn user_avatars(
     state: &AppState,
-    _viewer: Extract<SignedIn>,
+    _visitor: Extract<Visitor>,
     mut usernames: Vec<String>,
 ) -> treat::Result<Vec<UserAvatar>> {
     usernames.truncate(MAX_AVATAR_LOOKUPS);

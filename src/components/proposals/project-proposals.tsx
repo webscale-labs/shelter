@@ -12,7 +12,8 @@ import { LiveRefresh } from "@/components/live-refresh";
 import { LiningFigures } from "@/components/lining-figures";
 import { Markdown } from "@/components/markdown";
 import { siteLinks } from "@/components/shell/links";
-import { SignInCard } from "@/components/shell/visiting";
+import { OutlineBar } from "@/components/shell/outline";
+import { SignInCard, WithAccount } from "@/components/shell/visiting";
 import { BackLink } from "@/components/text-links";
 import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
@@ -119,9 +120,9 @@ export async function ProjectProposal({ path: project, number: id, tab: active, 
         </div>
       </header>
       <nav aria-label="Proposal sections" className="flex gap-3 overflow-x-auto border-b sm:gap-4">
-        {tabs.filter(([tab]) => !visiting || VISITOR_TABS.includes(tab)).map(([tab, label]) => (
+        {tabs.map(([tab, label]) => (
           <a key={tab} href={hrefs[tab]} aria-current={tab === active ? "page" : undefined}
-            className={cn("focus-ring flex shrink-0 items-center gap-1.5 border-b-2 border-transparent px-1.5 py-2 text-label text-muted-foreground hover:text-foreground", tab === active && "border-primary text-foreground")}>
+            className={cn("focus-ring flex shrink-0 items-center gap-1.5 border-b-2 border-transparent px-1.5 py-2 text-label text-muted-foreground hover:text-foreground", tab === active && "border-primary text-foreground", visiting && !VISITOR_TABS.includes(tab) && "hidden account:flex")}>
             {label}{counts[tab] !== null && <span className={caption}>{counts[tab]}</span>}
           </a>
         ))}
@@ -180,7 +181,7 @@ async function Conversation({ path, detail, progress, hrefs, next, visiting }: {
   const reviews = new Map<string, NonNullable<ProposalTimelineItem["review"]>>();
   for (const { review } of timeline) if (review) reviews.set(`${review.author}\0${review.group_id ?? ""}`, review);
   const people = new Set([item.author, ...timeline.flatMap((entry) => [entry.actor, entry.review?.author].filter((name) => name != null))]);
-  const avatars = new Map((visiting ? [] : await userAvatars([...people])).map((person) => [person.username, person.avatarUrl]));
+  const avatars = new Map((await userAvatars([...people])).map((person) => [person.username, person.avatarUrl]));
   return (
     <div className={sideLayout}>
       <div className="flex min-w-0 flex-col gap-3.5">
@@ -190,8 +191,9 @@ async function Conversation({ path, detail, progress, hrefs, next, visiting }: {
         </Card>
         <MergeStack path={path} detail={detail} hrefs={hrefs} />
         {timeline.map((entry, index) => <Activity key={`${entry.created_at}:${index}`} path={path} entry={entry} detail={detail} hrefs={hrefs} avatars={avatars} />)}
-        {visiting ? <SignInCard>Sign in to comment or review.</SignInCard>
-          : <Card className="p-4"><ProposalComposer path={path} detail={detail} progress={progress} pendingCount={pendingCount} /></Card>}
+        <WithAccount otherwise={<SignInCard>Sign in to comment or review.</SignInCard>}>
+          <Card className="p-4"><ProposalComposer path={path} detail={detail} progress={progress} pendingCount={pendingCount} /></Card>
+        </WithAccount>
       </div>
       <aside className="grid min-w-0 gap-2.5" aria-label="Proposal information">
         <MergeStatus detail={detail} path={path} next={next} links={links} hrefs={hrefs} visiting={visiting} />
@@ -326,8 +328,8 @@ function MergeStatus({ detail, path, next, links, hrefs, visiting }: { detail: P
   const nextNumber = next ? groupNumber(detail, next) : null;
   // Merging the set refreshes this card while its dialog is open, so the key keeps the dialog
   // mounted whatever else the card shows by then.
-  const mergeSet = !visiting && <MergeSetControls key="merge-set" path={path} number={item.number} title={item.title} headingId={MERGE_HEADING}
-    offered={item.state === "open" && links.outgoing.some((link) => link.kind === "depends_on" && link.state !== "merged")} />;
+  const mergeSet = <WithAccount key="merge-set"><MergeSetControls path={path} number={item.number} title={item.title} headingId={MERGE_HEADING}
+    offered={item.state === "open" && links.outgoing.some((link) => link.kind === "depends_on" && link.state !== "merged")} /></WithAccount>;
   if (item.state === "merged") return (
     <Card className={sidebar}>
       <h2 id={MERGE_HEADING} tabIndex={-1} className="font-semibold text-success outline-none">✓ Merged into {item.to_bookmark}</h2>
@@ -350,9 +352,12 @@ function MergeStatus({ detail, path, next, links, hrefs, visiting }: { detail: P
             : (links.hidden.depends_on > 0 || links.outgoing.some((link) => link.kind === "depends_on")) && <Gate pass>All dependencies merged</Gate>}
         </ul>
       ) : <p className={caption}>{item.state === "closed" ? "Reopen it to resume review and merging." : "Merge gates are unavailable for this stack."}</p>}
-      {gates && !visiting && item.state === "open" && <MergeProposalControls path={path} detail={detail} />}
+      {gates && item.state === "open" && (visiting
+        // Whether a user can merge shows with their page.
+        ? <OutlineBar className="hidden h-7 w-full rounded-sm account:block" />
+        : <MergeProposalControls path={path} detail={detail} />)}
       {mergeSet}
-      {gates && !gates.role.satisfied && <p className={caption}>Only {gates.role.required}s or users with a higher project role can merge.</p>}
+      {gates && !gates.role.satisfied && <p className={cn(caption, visiting && "account:hidden")}>Only {gates.role.required}s or users with a higher project role can merge.</p>}
       {gates && grouped && detail.groups.some((group) => group.state !== "merged" && group.id !== next.id) && <p className={caption}>Remaining groups rebase onto {item.to_bookmark}. The proposal stays open until all groups land.</p>}
     </Card>
   );

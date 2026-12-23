@@ -8,6 +8,8 @@ import type {
 import type { DiffThread, DiffThreads } from "$/proposals/threads";
 import type { ProposalReviewProgress } from "$/proposals/reviews";
 import { proposalDiff, proposalEvolution, proposalInterdiff, proposalRangeThreads, proposalThreads } from "$/proposals/rpc";
+import { OutlineBar } from "@/components/shell/outline";
+import { WithAccount } from "@/components/shell/visiting";
 import { EmptyState } from "@/components/empty-state";
 import { FileIcon, fileIconName } from "@/components/file-icon";
 import { LiningFigures } from "@/components/lining-figures";
@@ -194,8 +196,8 @@ export async function ProposalFiles({ path, detail, searchParams, progress, visi
   const files = diff.files.map((file) => toDiffFile(file));
   // Only the unmerged combined diff of an active proposal is the stack the Viewed marks belong
   // to: groups (merged or not), merged ranges, and closed proposals show the diff read-only.
-  const reviewable = !visiting && isActiveState(detail.proposal.state) && !mergedOnly && (scope === null || scope.state !== "merged");
-  const viewedEditable = reviewable && scope === null;
+  const reviewable = isActiveState(detail.proposal.state) && !mergedOnly && (scope === null || scope.state !== "merged");
+  const viewedEditable = !visiting && reviewable && scope === null;
   const viewed = viewedEditable ? progress.viewed_files : undefined;
   const unresolved = Object.fromEntries(diff.files.map(({ path }) => [path, 0]));
   for (const thread of threads) if (!thread.resolved) unresolved[thread.file_path]++;
@@ -257,14 +259,16 @@ export async function ProposalFiles({ path, detail, searchParams, progress, visi
           ]}
         />
         {reviewable && (
-          <ProposalReview
-            path={path}
-            detail={detail}
-            progress={progress}
-            group={scope ?? undefined}
-            pendingCount={pendingCommentCount(threadList)}
-            size="xl"
-          />
+          <WithAccount>
+            <ProposalReview
+              path={path}
+              detail={detail}
+              progress={progress}
+              group={scope ?? undefined}
+              pendingCount={pendingCommentCount(threadList)}
+              size="xl"
+            />
+          </WithAccount>
         )}
       </div>
     </div>
@@ -426,7 +430,9 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
     ? displayedThreadLines(diff.files, threadsInDiff, loaded.lines)
     : undefined;
   const reviewed = new Set(progress.reviewed_changes);
-  const active = !visiting && isActiveState(detail.proposal.state);
+  const active = isActiveState(detail.proposal.state);
+  // A visitor has none. A user sees the text once their page loads, in the place that it keeps free.
+  const reviewedSoFar = <span className={visiting ? "invisible hidden account:inline" : undefined}>{progressLabel(progress)}</span>;
 
   const neighbours = selectedId ? changeNeighbours(detail, selectedId) : { older: null, newer: null };
   const href = (changeId: string, nextScope = scope) =>
@@ -441,17 +447,19 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
           <h2 className="text-label font-bold text-foreground">
             {groups.length} {plural(groups.length, "group")} · oldest first
           </h2>
-          {!visiting && <p className="text-caption text-muted-foreground">{progressLabel(progress)}</p>}
+          <p className="text-caption text-muted-foreground">{reviewedSoFar}</p>
         </div>
         {active && groups.length > 0 && selectedGroup?.state !== "merged" && (
-          <ProposalReview
-            path={path}
-            detail={detail}
-            progress={progress}
-            group={selectedGroup ?? undefined}
-            pendingCount={pendingCommentCount(threadList)}
-            size="xl"
-          />
+          <WithAccount>
+            <ProposalReview
+              path={path}
+              detail={detail}
+              progress={progress}
+              group={selectedGroup ?? undefined}
+              pendingCount={pendingCommentCount(threadList)}
+              size="xl"
+            />
+          </WithAccount>
         )}
       </div>
 
@@ -459,7 +467,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
         <Card size="sm" className="w-full gap-0 p-0 lg:w-[300px] lg:shrink-0">
           <div className="flex items-center gap-2 px-3.5 py-2.5">
             <span className="text-label font-bold">{groups.length} {plural(groups.length, "group")}</span>
-            {!visiting && <span className="ms-auto text-caption text-muted-foreground">{progressLabel(progress)}</span>}
+            <span className="ms-auto text-caption text-muted-foreground">{reviewedSoFar}</span>
           </div>
           <div className="border-t border-border px-3.5 py-2.5 text-caption text-muted-foreground">
             All unmerged changes ({changes.length})
@@ -567,21 +575,23 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
                 <h3 className="text-body font-bold text-foreground">{selectedCommit.description || "(no description)"}</h3>
                 {description && <p className="whitespace-pre-wrap text-label">{description}</p>}
                 <div className="flex flex-wrap items-center gap-3 text-caption text-muted-foreground">
-                  {!visiting && <a
-                    href={proposalHref(path, number, "evolution")}
-                    className="text-accent"
-                  >
-                    View in Evolution
-                  </a>}
+                  <WithAccount>
+                    <a
+                      href={proposalHref(path, number, "evolution")}
+                      className="text-accent"
+                    >
+                      View in Evolution
+                    </a>
+                  </WithAccount>
                   <span className="ms-auto" />
-                  {active && (
+                  {active && (visiting ? <OutlineBar className="hidden h-7 w-38 rounded-sm account:block" /> : (
                     <MarkReviewedButton
                       path={path}
                       number={number}
                       changeId={selectedId}
                       reviewed={reviewed.has(selectedId)}
                     />
-                  )}
+                  ))}
                 </div>
               </Card>
 

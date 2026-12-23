@@ -53,6 +53,7 @@ import {
 import { commitAuthor, firstLine } from "@/lib/format";
 import { rangeSides, revsetRefs, type RevsetRefs } from "@/lib/revset";
 import { cn } from "@/lib/utils";
+import { OutlineBar } from "@/components/shell/outline";
 
 /** Changes of a page of the rail and of the History tab. */
 const RAIL_ROWS = 20;
@@ -261,10 +262,6 @@ function SideOutline({ title }: { title: string | null }) {
       </div>
     </Card>
   );
-}
-
-function OutlineBar({ className }: { className: string }) {
-  return <span className={cn("block animate-pulse bg-muted motion-reduce:animate-none", className)} />;
 }
 
 /**

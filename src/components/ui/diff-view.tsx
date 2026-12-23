@@ -113,6 +113,13 @@ function hunkTargets(diff: FileDiffMetadata | null) {
 }
 
 /* The latest callback behind a stable identity, so Pierre's options object stays the same. */
+/** Whether the reader has scrolled, and `file` is on the screen. */
+function beingRead(file: HTMLElement | null): boolean {
+  if (file === null || window.scrollY === 0) return false
+  const { top, bottom } = file.getBoundingClientRect()
+  return bottom > 0 && top < window.innerHeight
+}
+
 function useLatest<T>(value: T) {
   const ref = React.useRef(value)
   React.useLayoutEffect(() => {
@@ -367,8 +374,11 @@ function DiffFile<T = unknown>({
   const previousViewed = React.useRef(viewed)
   React.useEffect(() => {
     if (previousViewed.current === viewed) return
+    const arrived = previousViewed.current === undefined
     previousViewed.current = viewed
-    if (viewed !== undefined) followViewed(viewed)
+    // Marks that arrive after the page never fold the file that someone is reading.
+    if (viewed === undefined || (arrived && viewed && beingRead(outerRef.current))) return
+    followViewed(viewed)
   }, [viewed])
 
   // Rendering thousands of lines blocks the page for a moment, so the spinner paints first. The

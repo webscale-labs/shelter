@@ -62,7 +62,7 @@ Adding a link needs read access to both projects. `Reference::find` answers the 
 
 ### Shared documents
 
-The Overview, Code, and Releases pages of a public project are one document for visitors and users, so that a CDN can answer users too (user decision). Issues and proposals may follow. `page_cache::shared` lists them.
+These pages of a public project are one document for visitors and users, so that a CDN can answer users too (user decision): Overview, Code, Releases, the list and the page of issues, and the list, Conversation, Files, and Changes of proposals. `page_cache::shared` lists them. The wiki and the page of one change aren't shared yet.
 
 - The server renders one as for a visitor, and removes the cookies from the request first. So the render can't know its reader, and nothing personal can get into the page by mistake. If that render fails, or a visitor may not name the revision, a user gets a page of their own at once.
 - A browser that is signed in shows the document, and then loads its own version of the page, which React puts in its place (`useOwnPage` in `src/components/shell/own-page.ts`). That brings the account menu, the rail and file tree of Code, and what a maintainer has. It also corrects a document that a CDN kept from before a push.
@@ -71,7 +71,9 @@ The Overview, Code, and Releases pages of a public project are one document for 
 - The runtime loads the document again when it can't refresh. With a shared document, that would never end. So `refreshInPlace` (`prefetch.ts`) fetches the output first, and `useOwnPage` doesn't try the same document twice in 10 seconds. Never call `refresh` for this directly.
 - The cookie `shelter-account` only says that this browser signed in. The server sets and clears it with the session (`page_cache::hint_account`), and the browser corrects it. The document reads it before the first paint, so a user never sees "Sign in" flash.
 - What is the same for every user, such as a link to a page that needs an account, is in the document, and shows at once in a browser that is signed in (`WithAccount`, `NavItem.account`, the CSS variant `account:`). What depends on who it is has an outline of its size.
-- Never put data that only some may see into a shared document, not even hidden.
+- A form that is the same for every user, such as a reply, is in the document too and works at once. `WithAccount` keeps it at its place when the own page loads, so what someone typed stays. In an event handler, `hasAccount` tells a waiting user from a visitor.
+- The "Viewed" marks of a proposal arrive with the own page. They fold their files then, but not one that the reader has scrolled to (`beingRead` in `diff-view.tsx`).
+- Never put data that only some may see into a shared document, not even hidden. Pending comments, the choices of the pickers of an issue, and the bookmarks that are ready to propose come with the own page.
 - The pages of a project that isn't public render for each user.
 
 Treat's own page cache (DR-60) isn't used. It refuses a render that calls a function that reads the request, which nearly all of ours do.

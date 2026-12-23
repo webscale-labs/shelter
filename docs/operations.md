@@ -368,8 +368,8 @@ that:
   for people without an account in memory (up to 64 MiB), until the project
   changes or for 60 seconds, and renders each once however many ask for it.
   Pages of signed-in users render anew, except for the ones that a CDN may keep.
-* **A CDN or caching proxy** in front can keep the overview, code, and releases
-  pages of public projects, also for signed-in users, whose browsers add what
+* **A CDN or caching proxy** in front can keep the overview, code, releases,
+  issue, and proposal pages of public projects, also for signed-in users, whose browsers add what
   is theirs. Those pages and the public downloads say so with
   `Cache-Control: public` and `s-maxage=60`. Everything else is `private`. So
   the CDN needs no rule about cookies, but it must follow these headers, and

@@ -7,6 +7,7 @@ import { navigate, refresh } from "@treatjs/client";
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import { toast } from "sonner";
 
+import { WithAccount, hasAccount, useVisiting } from "@/components/shell/visiting";
 import { FieldIssues } from "@/components/field-issues";
 import { LiningFigures } from "@/components/lining-figures";
 import { errorMessage } from "@/components/problem";
@@ -100,10 +101,12 @@ function ThreadCard({
         )}
         <Time value={thread.created_at} className="ms-auto text-caption text-muted-foreground" />
         {!readOnly && (
-          <Button size="sm" variant="ghost" status={resolve.pending ? "loading" : "idle"}
-            onClick={() => void resolve.run(() => resolveProposalThread(path, number, thread.id, !thread.resolved))}>
-            {thread.resolved ? "Unresolve" : "Resolve"}
-          </Button>
+          <WithAccount>
+            <Button size="sm" variant="ghost" status={resolve.pending ? "loading" : "idle"}
+              onClick={() => void resolve.run(() => resolveProposalThread(path, number, thread.id, !thread.resolved))}>
+              {thread.resolved ? "Unresolve" : "Resolve"}
+            </Button>
+          </WithAccount>
         )}
       </div>
 
@@ -126,7 +129,11 @@ function ThreadCard({
         </a>
       )}
 
-      {!readOnly && <ThreadReply path={path} number={number} thread={thread} />}
+      {!readOnly && (
+        <WithAccount>
+          <ThreadReply path={path} number={number} thread={thread} />
+        </WithAccount>
+      )}
     </Card>
   );
 }
@@ -292,8 +299,10 @@ export function ReviewDiff({
   /** Whether the Viewed checkbox may write. */
   viewedEditable?: boolean;
   layout: DiffLayout;
+  /** Users may comment here. A visitor never can. */
   commentable?: boolean;
 }) {
+  const visiting = useVisiting();
   const anchor = React.useMemo(() => diffAnchor(toCommit, commitDiff), [commitDiff, toCommit]);
   const [selection, setSelection] = React.useState<DiffSelection | null>(null);
   // The marks of this page's render, with the clicks since on top until the next render has them.
@@ -305,7 +314,8 @@ export function ReviewDiff({
     setViewedList(viewed ?? []);
   }
 
-  const composerOwner = commentable && selection && (selection.side === "additions" || commitDiff) ? threadAnchor : undefined;
+  // A selection is made in the browser, which knows by then whether it has an account.
+  const composerOwner = commentable && selection && (!visiting || hasAccount()) && (selection.side === "additions" || commitDiff) ? threadAnchor : undefined;
 
   const annotations = React.useMemo(() => {
     const out: Record<string, DiffAnnotation<ReviewAnnotation>[]> = Object.create(null);

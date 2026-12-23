@@ -256,12 +256,18 @@ fn target(request: &Request) -> Option<Target> {
 /// The page must show nothing that only some may see, and its shell loads what a user has besides.
 fn shared(page: &str) -> bool {
     let (section, below) = page.split_once('/').unwrap_or((page, ""));
+    let number = |text: &str| text.chars().all(|c| c.is_ascii_digit());
     match section {
         "" | "code" => true,
         // A form, for maintainers only.
         "releases" => below != "new",
         // The list, or one issue. The forms need an account.
-        "issues" => below.chars().all(|c| c.is_ascii_digit()),
+        "issues" => number(below),
+        // The list, or a tab of one proposal that a visitor has.
+        "proposals" => {
+            let (proposal, tab) = below.split_once('/').unwrap_or((below, ""));
+            number(proposal) && matches!(tab, "" | "files" | "changes")
+        }
         _ => false,
     }
 }

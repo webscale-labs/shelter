@@ -12,6 +12,8 @@ import { ProposalFilters } from "@/components/proposals/proposal-filters";
 import { SearchHighlight } from "@/components/search-highlight";
 import { SearchArea } from "@/components/shell/command-palette";
 import { SectionNav } from "@/components/shell/section-nav";
+import { OutlineBar } from "@/components/shell/outline";
+import { WithAccount } from "@/components/shell/visiting";
 import { BackLink } from "@/components/text-links";
 import { Time } from "@/components/time";
 import { Badge } from "@/components/ui/badge";
@@ -113,20 +115,22 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
   return (
     <section aria-label="Project proposals" className="flex min-w-0 flex-col gap-5">
       {live && <LiveRefresh seed={live} />}
-      <SearchArea list={visiting ? undefined : {
-        noun: "proposals",
-        base,
-        value: q,
-        fields: {
-          repo: repo ?? "",
-          state: state === "open" ? "" : state,
-          author: searchParams.get("author") ?? "",
-          sort: selectedSort ?? "",
-          ready: searchParams.get("ready") === "1" ? "1" : "",
-        },
-        placeholder: "Filter proposals by text, author:, bookmark:, or status:ready…",
-        maxLength: 160,
-      }} />
+      <WithAccount otherwise={<SearchArea />}>
+        <SearchArea list={{
+          noun: "proposals",
+          base,
+          value: q,
+          fields: {
+            repo: repo ?? "",
+            state: state === "open" ? "" : state,
+            author: searchParams.get("author") ?? "",
+            sort: selectedSort ?? "",
+            ready: searchParams.get("ready") === "1" ? "1" : "",
+          },
+          placeholder: "Filter proposals by text, author:, bookmark:, or status:ready…",
+          maxLength: 160,
+        }} />
+      </WithAccount>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <SectionNav
@@ -159,9 +163,11 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
             ]}
           />
         )}
-        {!visiting && <ProposalFilters base={base} repo={repo} state={state}
-          q={[parsed.text, parsed.bookmark && `bookmark:${parsed.bookmark}`].filter(Boolean).join(" ")}
-          author={author} authors={index.authors} sort={sort} ready={ready} hasText={Boolean(parsed.text)} />}
+        <WithAccount>
+          <ProposalFilters base={base} repo={repo} state={state}
+            q={[parsed.text, parsed.bookmark && `bookmark:${parsed.bookmark}`].filter(Boolean).join(" ")}
+            author={author} authors={index.authors} sort={sort} ready={ready} hasText={Boolean(parsed.text)} />
+        </WithAccount>
       </div>
 
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
@@ -222,9 +228,12 @@ export async function ProposalIndex({ path, searchParams }: { path: string; sear
             </div>
           </Card>
           {/* These bookmarks are the project's own. A subproject's are proposed with the CLI. */}
-          {!visiting && (repo === null || repo === "code") && <Card size="sm" className="gap-2 p-3.5">
+          {(repo === null || repo === "code") && <Card size="sm" className={cn("gap-2 p-3.5", visiting && "hidden account:flex")}>
             <h2 className="font-bold">Ready to propose</h2>
-            {index.bookmarks.length > 0 ? (
+            {visiting ? (
+              // A visitor doesn't get them, so a user sees this until their page loads.
+              <OutlineBar className="h-8 w-full rounded-sm" />
+            ) : index.bookmarks.length > 0 ? (
               <ul className="flex flex-col gap-3">
                 {index.bookmarks.map((bookmark) => (
                   <li key={bookmark.name} className="flex items-center justify-between gap-2">
