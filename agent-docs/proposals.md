@@ -251,6 +251,7 @@ The work is split between two repositories:
 | VMs, guest image and scripts, dependency fetches, dependency caches, step limits | Playpen's `crates/playpen-nix` and its `docs/NIX_CI.md` |
 | Which GitHub inputs of `flake.lock` may be fetched | `src/server/ci_lock_pins.rs` |
 | The call into `playpen-nix`, and its results as Shelter's statuses, reports and log text | `src/server/ci_guest.rs` |
+| The test results of checks and their limits | `src/server/ci_report.rs` |
 | Proposal checks: the one slot, stored runs, live logs, the checkout a VM gets | `src/server/ci.rs` |
 | The job queue, manifests and their diff, publishing | `src/server/ci_automation.rs` |
 | Signing and serving the published packages | `src/server/nix_cache.rs` ([nix-cache.md](nix-cache.md)) |
@@ -299,9 +300,9 @@ Nix sandbox.
 Jobs have bounded fetch, build and log sizes. Checks may write test results in JUnit XML or CTRF
 JSON, and `nix-support/failed` to fail although Nix built them; [docs/operations.md](../docs/operations.md#test-results)
 has the rules for their authors. The guest's `playpen-nix-report` turns the results into one JSON of
-at most 256 KiB, a summary and up to 2,000 tests, and `ci_guest.rs` checks its limits again. A report
+at most 256 KiB, a summary and up to 2,000 tests, and `ci_report.rs` checks its limits again. A report
 never changes the status, and one that is dropped leaves a line in the log. One without any test is
-not stored.
+not stored, and the others are stored as printed.
 
 A report belongs to its run: the next run of the commit clears it. `proposalCheck` and the live
 stream (`ci::follow`) carry only its summary and hash (`CheckReportHead`), since an open proposal

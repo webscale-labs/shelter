@@ -1,7 +1,8 @@
 "use client";
 
 import * as React from "react";
-import { type CheckReport, type CheckResult, type CheckSummary, proposalCheckReport } from "$/ci";
+import { proposalCheckReport } from "$/ci";
+import type { CheckReport, CheckResult, CheckSummary } from "$/ci_report";
 import { LiningFigures } from "@/components/lining-figures";
 import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";

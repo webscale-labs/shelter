@@ -9,28 +9,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 use playpen::CgroupMode;
 use playpen_nix::{
     CacheLimits, CacheScope, Limits, NixRunner, NixSession, RunnerConfig, SessionSpec,
 };
 use tokio::io::AsyncWriteExt as _;
 
-use super::ci::{
-    CacheAccess, CheckReport, CheckResult, CheckResultStatus, CheckRun, CheckStatus, CheckSummary,
-    RunUpdates, Runner,
-};
+use super::ci::{CacheAccess, CheckRun, CheckStatus, RunUpdates, Runner};
 use super::ci_lock_pins::github_pins;
 use super::ci_options::{CgroupChoice, CiOptions};
-
-/// The limits of a report, the same as in the guest's `playpen-nix-report`.
-const MAX_REPORT_BYTES: usize = 256 << 10;
-const MAX_RESULTS: usize = 2_000;
-const MAX_RESULT_NAME_BYTES: usize = 256;
-const MAX_RESULT_MESSAGE_BYTES: usize = 1024;
-const MAX_RESULT_DETAILS_BYTES: usize = 4096;
-const MAX_RESULT_DURATION_MS: u32 = 86_400_000;
-const MAX_RESULT_LINE: u32 = 10_000_000;
+use super::ci_report::CheckReport;
 
 /// The Nix runner and the directory its files live in.
 pub(crate) struct Machine {
@@ -139,90 +128,45 @@ impl From<playpen_nix::CheckStatus> for CheckStatus {
     }
 }
 
-/// Reads the test results that the guest's `playpen-nix-report` printed. The project controls all
-/// of them, so a report outside the limits, which that program keeps, is refused.
-fn parse_report(bytes: &[u8]) -> anyhow::Result<CheckReport> {
-    #[derive(serde::Deserialize)]
-    struct Report {
-        summary: CheckSummary,
-        results: Vec<Entry>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Entry {
-        check: String,
-        suite: Option<String>,
-        name: String,
-        status: CheckResultStatus,
-        duration_ms: Option<u32>,
-        file: Option<String>,
-        line: Option<u32>,
-        #[serde(default)]
-        flaky: bool,
-        message: Option<String>,
-        details: Option<String>,
-    }
+/// How much of the reason why a report was refused goes to the log. It can quote the report.
+const MAX_REFUSAL_CHARS: usize = 300;
 
-    ensure!(
-        bytes.len() <= MAX_REPORT_BYTES,
-        "check report is larger than {MAX_REPORT_BYTES} bytes"
-    );
-    let report: Report = serde_json::from_slice(bytes).context("invalid check report")?;
-    ensure!(
-        report.summary.flaky <= report.summary.passed,
-        "check report has more flaky than passed tests"
-    );
-    ensure!(
-        report.results.len() <= MAX_RESULTS,
-        "check report has more than {MAX_RESULTS} results"
-    );
-    let results = report.results.into_iter().map(|result| {
-        let texts = [
-            ("check", Some(&result.check), MAX_RESULT_NAME_BYTES),
-            ("suite", result.suite.as_ref(), MAX_RESULT_NAME_BYTES),
-            ("name", Some(&result.name), MAX_RESULT_NAME_BYTES),
-            ("file", result.file.as_ref(), MAX_RESULT_NAME_BYTES),
-            ("message", result.message.as_ref(), MAX_RESULT_MESSAGE_BYTES),
-            ("details", result.details.as_ref(), MAX_RESULT_DETAILS_BYTES),
+/// The JSON of a report as Shelter stores it, or `None` for one without a test: most checks write
+/// no results. What is wrong with a refused one goes to `log`.
+fn read_report(bytes: Vec<u8>, log: &mut String) -> Option<String> {
+    let read = || {
+        let json = String::from_utf8(bytes).context("invalid check report")?;
+        let summary = CheckReport::parse(&json)?.summary;
+        let counts = [
+            summary.passed,
+            summary.failed,
+            summary.skipped,
+            summary.error,
         ];
-        for (field, text, limit) in texts {
-            ensure!(
-                text.map_or(0, String::len) <= limit,
-                "check report has a {field} of more than {limit} bytes"
-            );
-        }
-        ensure!(
-            result.duration_ms.unwrap_or(0) <= MAX_RESULT_DURATION_MS,
-            "check report has a duration over {MAX_RESULT_DURATION_MS} ms"
+        anyhow::Ok((counts != [0; 4]).then_some(json))
+    };
+    read().unwrap_or_else(|error| {
+        let error = format!("{error:#}");
+        let end = error
+            .char_indices()
+            .nth(MAX_REFUSAL_CHARS)
+            .map_or(error.len(), |(index, _)| index);
+        let _ = writeln!(
+            log,
+            "\nShelter CI: ignoring check report: {}",
+            &error[..end]
         );
-        ensure!(
-            (1..=MAX_RESULT_LINE).contains(&result.line.unwrap_or(1)),
-            "check report has a line outside 1 to {MAX_RESULT_LINE}"
-        );
-        Ok(CheckResult {
-            check: result.check,
-            suite: result.suite,
-            name: result.name,
-            status: result.status,
-            duration_ms: result.duration_ms,
-            file: result.file,
-            line: result.line,
-            flaky: result.flaky,
-            message: result.message,
-            details: result.details,
-        })
-    });
-    Ok(CheckReport {
-        summary: report.summary,
-        results: results.collect::<anyhow::Result<_>>()?,
+        None
     })
 }
 
-/// Builds `packages` and runs the flake checks, streaming the log to `updates` when given.
+/// Builds `packages` and runs the flake checks, streaming the log to `updates` when given: the
+/// status, the log, and the JSON of a [`CheckReport`].
 pub(crate) async fn check(
     guest: &PreparedGuest,
     packages: &[&str],
     updates: Option<&RunUpdates>,
-) -> (CheckStatus, String, Option<CheckReport>) {
+) -> (CheckStatus, String, Option<String>) {
     let outcome = guest
         .0
         .check(packages, |log| {
@@ -232,14 +176,9 @@ pub(crate) async fn check(
         })
         .await;
     let mut log = outcome.log;
-    let report = outcome.report.and_then(|bytes| match parse_report(&bytes) {
-        // Most checks write no test results.
-        Ok(report) => (!report.summary.is_empty()).then_some(report),
-        Err(error) => {
-            let _ = writeln!(log, "\nShelter CI: ignoring check report: {error:#}");
-            None
-        }
-    });
+    let report = outcome
+        .report
+        .and_then(|bytes| read_report(bytes, &mut log));
     (outcome.status.into(), log, report)
 }
 
@@ -270,129 +209,29 @@ pub(crate) async fn export_cache(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
-
     use super::*;
 
-    const SUMMARY: &str = r#"{"passed":612,"failed":3,"skipped":2,"error":0,"flaky":1}"#;
-
-    fn parse(results: &[Value]) -> anyhow::Result<CheckReport> {
-        let results = serde_json::to_string(results).unwrap();
-        parse_report(format!(r#"{{"summary":{SUMMARY},"results":{results}}}"#).as_bytes())
-    }
-
-    /// A passed test with `fields` on top.
-    fn entry(fields: Value) -> Value {
-        let mut entry = json!({ "check": "unit", "name": "a", "status": "passed" });
-        let fields = fields.as_object().unwrap().clone();
-        entry.as_object_mut().unwrap().extend(fields);
-        entry
-    }
-
     #[test]
-    fn reads_the_reports_the_guest_prints() {
-        let report = parse_report(
-            br#"{
-                "failed": ["check unit", "package greet"],
-                "summary": {"passed": 612, "failed": 3, "skipped": 2, "error": 0, "flaky": 1},
-                "results": [
-                    {"check": "unit", "suite": "shelter::ci", "name": "reads_a_report",
-                     "status": "failed", "duration_ms": 12, "file": "src/ci.rs", "line": 40,
-                     "flaky": true, "message": "left != right", "details": "a trace"},
-                    {"check": "unit", "name": "b", "status": "error"},
-                    {"check": "unit", "name": "c", "status": "skipped"},
-                    {"check": "unit", "name": "d", "status": "passed"}
-                ]
-            }"#,
-        )
-        .unwrap();
-        let bare = |name: &str, status| CheckResult {
-            check: "unit".into(),
-            suite: None,
-            name: name.into(),
-            status,
-            duration_ms: None,
-            file: None,
-            line: None,
-            flaky: false,
-            message: None,
-            details: None,
+    fn keeps_a_report_as_printed_and_logs_little_of_a_refused_one() {
+        let read = |json: &str| {
+            let mut log = String::new();
+            (read_report(json.as_bytes().to_vec(), &mut log), log)
         };
-        let full = CheckResult {
-            suite: Some("shelter::ci".into()),
-            duration_ms: Some(12),
-            file: Some("src/ci.rs".into()),
-            line: Some(40),
-            flaky: true,
-            message: Some("left != right".into()),
-            details: Some("a trace".into()),
-            ..bare("reads_a_report", CheckResultStatus::Failed)
+        let report = |passed: u32, status: &str| {
+            format!(
+                r#"{{"failed":[],"summary":{{"passed":{passed},"failed":0,"skipped":0,"error":0,"flaky":0}},"results":[{{"check":"unit","name":"a","status":"{status}"}}]}}"#
+            )
         };
-        let expected = CheckReport {
-            summary: CheckSummary {
-                passed: 612,
-                failed: 3,
-                skipped: 2,
-                error: 0,
-                flaky: 1,
-            },
-            results: vec![
-                full,
-                bare("b", CheckResultStatus::Error),
-                bare("c", CheckResultStatus::Skipped),
-                bare("d", CheckResultStatus::Passed),
-            ],
-        };
-        assert_eq!(report, expected);
-    }
+        let good = report(1, "passed");
+        assert_eq!(read(&good), (Some(good.clone()), String::new()));
+        let empty = good.replace("\"passed\":1", "\"passed\":0");
+        assert_eq!(read(&empty), (None, String::new()));
 
-    #[test]
-    fn refuses_a_report_over_a_limit() {
-        for (field, limit) in [
-            ("check", MAX_RESULT_NAME_BYTES),
-            ("suite", MAX_RESULT_NAME_BYTES),
-            ("name", MAX_RESULT_NAME_BYTES),
-            ("file", MAX_RESULT_NAME_BYTES),
-            ("message", MAX_RESULT_MESSAGE_BYTES),
-            ("details", MAX_RESULT_DETAILS_BYTES),
-        ] {
-            let text = |bytes: usize| entry(json!({ field: "é".repeat(bytes / 2) }));
-            assert!(parse(&[text(limit)]).is_ok(), "{field}");
-            assert!(parse(&[text(limit + 2)]).is_err(), "{field}");
-        }
-        for (field, value, accepted) in [
-            ("duration_ms", json!(0), true),
-            ("duration_ms", json!(MAX_RESULT_DURATION_MS), true),
-            ("duration_ms", json!(MAX_RESULT_DURATION_MS + 1), false),
-            ("duration_ms", json!(-1), false),
-            ("line", json!(1), true),
-            ("line", json!(MAX_RESULT_LINE), true),
-            ("line", json!(MAX_RESULT_LINE + 1), false),
-            ("line", json!(0), false),
-            ("status", json!("pending"), false),
-        ] {
-            let read = parse(&[entry(json!({ field: value }))]);
-            assert_eq!(read.is_ok(), accepted, "{field}: {value}");
-        }
-        let passed = entry(json!({}));
-        assert!(parse(&vec![passed.clone(); MAX_RESULTS]).is_ok());
-        assert!(parse(&vec![passed; MAX_RESULTS + 1]).is_err());
-
-        let mut report = format!(r#"{{"summary":{SUMMARY},"results":[]}}"#).into_bytes();
-        report.resize(MAX_REPORT_BYTES, b' ');
-        assert!(parse_report(&report).is_ok());
-        report.push(b' ');
-        assert!(parse_report(&report).is_err());
-    }
-
-    #[test]
-    fn refuses_a_report_without_a_sound_summary() {
-        for report in [
-            r#"{"results":[{"check":"unit","name":"a","status":"passed"}]}"#,
-            r#"{"summary":{"passed":1,"failed":0,"skipped":0,"error":0,"flaky":2},"results":[]}"#,
-            r#"{"summary":{"passed":-1,"failed":0,"skipped":0,"error":0,"flaky":0},"results":[]}"#,
-        ] {
-            assert!(parse_report(report.as_bytes()).is_err(), "{report}");
-        }
+        let prefix = "\nShelter CI: ignoring check report: ";
+        let (stored, log) = read(&report(1, &"é".repeat(100_000)));
+        assert_eq!(stored, None);
+        let reason = log.strip_prefix(prefix).unwrap().trim_end();
+        assert_eq!(reason.chars().count(), MAX_REFUSAL_CHARS);
+        assert!(reason.starts_with("invalid check report: "), "{reason}");
     }
 }

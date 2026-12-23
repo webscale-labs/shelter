@@ -3,6 +3,7 @@
 use super::ci_automation as automation;
 pub(crate) use super::ci_automation::{queue_proposal, queue_trunk};
 use super::ci_options::{CiOptions, cache_project};
+use super::ci_report::{CheckReport, CheckReportHead};
 
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -82,7 +83,7 @@ pub(super) mod guest {
     use std::collections::HashSet;
     use std::path::Path;
 
-    use super::{CacheAccess, CheckReport, CheckStatus, CiOptions, RunUpdates, Runner};
+    use super::{CacheAccess, CheckStatus, CiOptions, RunUpdates, Runner};
 
     pub(crate) enum Machine {}
 
@@ -125,7 +126,7 @@ pub(super) mod guest {
         guest: &PreparedGuest,
         _: &[&str],
         _: Option<&RunUpdates>,
-    ) -> (CheckStatus, String, Option<CheckReport>) {
+    ) -> (CheckStatus, String, Option<String>) {
         match *guest {}
     }
 
@@ -230,85 +231,6 @@ pub enum CheckStatus {
     Failed,
     TimedOut,
     Error,
-}
-
-#[treat::schema(rename_all = "snake_case")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckResultStatus {
-    Passed,
-    Failed,
-    Skipped,
-    Error,
-}
-
-/// One test of the test results that a check wrote.
-#[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckResult {
-    /// The flake check that wrote it.
-    pub check: String,
-    pub suite: Option<String>,
-    pub name: String,
-    pub status: CheckResultStatus,
-    pub duration_ms: Option<u32>,
-    pub file: Option<String>,
-    pub line: Option<u32>,
-    /// Whether it passed after a failed attempt.
-    pub flaky: bool,
-    pub message: Option<String>,
-    pub details: Option<String>,
-}
-
-/// How many tests of a run had each status, also those that [`CheckReport::results`] lacks.
-#[treat::schema]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CheckSummary {
-    pub passed: u32,
-    pub failed: u32,
-    pub skipped: u32,
-    pub error: u32,
-    /// Those of `passed` that failed first.
-    pub flaky: u32,
-}
-
-impl CheckSummary {
-    pub(super) fn is_empty(&self) -> bool {
-        [self.passed, self.failed, self.skipped, self.error] == [0; 4]
-    }
-}
-
-/// The test results of a run, which the guest gathers from the files its checks wrote.
-#[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckReport {
-    pub summary: CheckSummary,
-    pub results: Vec<CheckResult>,
-}
-
-/// What a [`CheckRun`] tells about its [`CheckReport`]. A report can take 256 KiB, and an open page
-/// renders again at each change in its project, so it asks for the results with
-/// [`proposal_check_report`], once for each `id`.
-#[treat::schema]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckReportHead {
-    /// The hash of the report.
-    pub id: String,
-    pub summary: CheckSummary,
-}
-
-impl CheckReportHead {
-    /// The head of a report as stored, or `None` for one from before reports had a summary.
-    fn of(json: &str) -> Option<Self> {
-        #[derive(serde::Deserialize)]
-        struct Report {
-            summary: CheckSummary,
-        }
-        let Report { summary } = serde_json::from_str(json).ok()?;
-        Some(Self {
-            id: blake3::hash(json.as_bytes()).to_hex().to_string(),
-            summary,
-        })
-    }
 }
 
 #[treat::schema]
@@ -453,7 +375,7 @@ async fn stored_report(
         .await?;
     let Some(row) = row else { return Ok(None) };
     let json: String = row.try_get_by_index(0)?;
-    Ok(serde_json::from_str(&json).ok())
+    Ok(CheckReport::parse(&json).ok())
 }
 
 async fn proposal_id(
@@ -741,8 +663,7 @@ pub(super) async fn run(
         status,
         log,
         elapsed_ms: Some(elapsed),
-        report: report
-            .map(|report| serde_json::to_string(&report).expect("a report is plain data")),
+        report,
     };
     if let Err(error) = store(&state.db, &proposal, &commit, &finished).await {
         tracing::error!(%error, "failed to persist sandbox check result");
@@ -781,7 +702,7 @@ async fn run_isolated(
     proposal: &str,
     commit: &str,
     updates: &RunUpdates,
-) -> anyhow::Result<(CheckStatus, String, Option<CheckReport>)> {
+) -> anyhow::Result<(CheckStatus, String, Option<String>)> {
     let checkout = export_proposal(state, proposal, commit).await?;
     if !checkout.has_flake()? {
         return Ok((CheckStatus::Passed, NO_FLAKE.into(), None));
@@ -1103,47 +1024,11 @@ mod tests {
         db.execute_unprepared("CREATE TABLE proposals (id TEXT PRIMARY KEY); INSERT INTO proposals VALUES ('proposal')")
             .await.unwrap();
         sync_schema(&db).await.unwrap();
-        let summary = CheckSummary {
-            passed: 5_000,
-            failed: 1,
-            skipped: 0,
-            error: 0,
-            flaky: 1,
-        };
-        let passed = CheckResult {
-            check: "unit".into(),
-            suite: None,
-            name: "a".into(),
-            status: CheckResultStatus::Passed,
-            duration_ms: None,
-            file: None,
-            line: None,
-            flaky: true,
-            message: None,
-            details: None,
-        };
-        let failed = CheckResult {
-            suite: Some("shelter::ci".into()),
-            status: CheckResultStatus::Failed,
-            duration_ms: Some(12),
-            file: Some("src/ci.rs".into()),
-            line: Some(40),
-            flaky: false,
-            message: Some("left != right".into()),
-            details: Some("a trace".into()),
-            ..passed.clone()
-        };
-        let report = CheckReport {
-            summary,
-            results: vec![failed, passed],
-        };
-        let json = serde_json::to_string(&report).unwrap();
+        let json = r#"{"summary":{"passed":5000,"failed":0,"skipped":0,"error":0,"flaky":0},
+            "results":[{"check":"unit","name":"a","status":"passed"}]}"#;
+        let report = CheckReport::parse(json).unwrap();
         let old = r#"{"results":[{"check":"unit","name":"a","status":"passed"}]}"#;
-        for (stored, expected) in [
-            (Some(json.as_str()), Some(&report)),
-            (Some(old), None),
-            (None, None),
-        ] {
+        for (stored, expected) in [(Some(json), Some(&report)), (Some(old), None), (None, None)] {
             assert!(claim(&db, "proposal", "tip", "base").await.unwrap());
             let left = stored_report(&db, "proposal", "tip").await.unwrap();
             assert_eq!(left, None, "the previous run's");
