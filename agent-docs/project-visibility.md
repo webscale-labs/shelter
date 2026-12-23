@@ -87,11 +87,12 @@ The first visit to each URL misses the cache, so caching protects only as far as
 | The wiki at the trunk and at releases | Yes; at any other commit it needs an account |
 | Files at the trunk, a bookmark, or a tag | Yes |
 | The diff of one commit against its parents | Yes: one page per commit, which never changes |
-| A file at any other commit | The plain file only, so that permalinks work |
+| A file or directory at any other commit | Yes, but nothing beside it, so that permalinks work |
 | The log beside a file or directory, file history, custom revsets, Compare, search | No: slow, or endless combinations |
 | Flake evaluation | No: it starts a VM |
 
 - The Code page of a visitor shows the file or directory without the Changes rail and the file's sidebar. The file at a commit never changes, but what stands beside it does.
+- A visitor who knows its ID can open any commit of a public project: its diff, its directories, and its files. That includes a commit that only a draft proposal has (user decision). Draft releases stay hidden.
 - `visitors::check_rev` decides which revisions a visitor may name: the trunk, or one bookmark, tag, change, or commit by its name, and no other revset. `rest::check_visitor` lists the REST resources open to them. The project layout sends a visitor to sign in, and back, for the pages that aren't in its `OPEN_ROUTES`.
 - Reads for visitors run under limits of their own (`visitor_reads` for pages, `visitor_transfers` for the protocol, Git, and REST), so a crawler slows down only other visitors. When it is full, the answer is `503` with `Retry-After`, and the page offers to sign in.
 - Files at any commit are every file times every commit, the one endless set that stays open. If crawlers get through the limit, this read is the first to need an account.
