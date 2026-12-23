@@ -23,7 +23,7 @@ use crate::server::error::ApiError;
 use crate::server::page_cache::{self, Fill};
 
 const PATH: &str = "alice/demo";
-const PAGE: &str = "/alice/demo/code";
+const PAGE: &str = "/alice/demo/issues";
 const OVERVIEW: &str = "/alice/demo";
 const SHARED: &str = "public, max-age=0, s-maxage=60";
 
@@ -103,15 +103,12 @@ async fn visitors_share_a_page_until_its_project_changes() {
     let state = &pages.fixture.state;
     let (body, headers) = pages.get(PAGE).await;
     assert_eq!(body, "render 1");
-    assert_eq!(headers[header::CACHE_CONTROL], SHARED);
-    assert_eq!(headers[header::VARY], "Cookie");
-    assert_eq!(headers[header::AGE], "0");
+    // It keeps the headers of its render, which keep it out of shared caches.
+    assert!(!headers.contains_key(header::CACHE_CONTROL));
     assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
-    let (body, headers) = pages.get(PAGE).await;
-    assert_eq!(body, "render 1");
-    assert_eq!(headers[header::CACHE_CONTROL], SHARED);
+    assert_eq!(pages.body(PAGE).await, "render 1");
     // The output for a navigation has a URL of its own.
-    assert_eq!(pages.body("/alice/demo/code?treat-build=x").await, "render 2");
+    assert_eq!(pages.body("/alice/demo/issues?treat-build=x").await, "render 2");
 
     let mut objects = Objects::new();
     let trunk = objects.commit_files(1, &[], "trunk", &[("a.txt", "a\n")]);
@@ -180,8 +177,9 @@ async fn nobody_else_gets_or_fills_a_page_of_visitors() {
         assert_eq!(pages.renders(), before + 2, "{method} {uri} {value}");
     }
     // Another cookie is no session.
-    let response = send("GET", PAGE, header::COOKIE, "theme=dark").await;
-    assert_eq!(response.headers()[header::CACHE_CONTROL], SHARED);
+    let before = pages.renders();
+    send("GET", PAGE, header::COOKIE, "theme=dark").await;
+    assert_eq!(pages.renders(), before);
 
     for visibility in [Members, Private] {
         set_visibility(state, PATH, visibility).await;
@@ -191,10 +189,10 @@ async fn nobody_else_gets_or_fills_a_page_of_visitors() {
     }
 }
 
-/// The Overview is one page for visitors and users. Its render never learns who reads it, unless it
-/// fails: then a user gets one of their own.
+/// Some documents are the same for visitors and users. Their render never learns who reads them,
+/// unless it fails: then a user gets a page of their own.
 #[tokio::test]
-async fn everyone_shares_the_overview_of_a_public_project() {
+async fn everyone_shares_some_documents_of_a_public_project() {
     let pages = Pages::new().await;
     let state = &pages.fixture.state;
     let session = "__Host-treat-auth=x";
@@ -206,24 +204,42 @@ async fn everyone_shares_the_overview_of_a_public_project() {
         let body = http_body_util::BodyExt::collect(response.into_body()).await.unwrap().to_bytes();
         (String::from_utf8(body.to_vec()).unwrap(), headers)
     };
-    let (body, headers) = user(OVERVIEW).await;
-    assert_eq!(body, "render 1");
-    assert_eq!(headers[header::CACHE_CONTROL], SHARED);
-    assert!(!headers.contains_key(header::VARY));
-    assert_eq!(pages.body(OVERVIEW).await, "render 1");
-    assert_eq!(user("/alice/demo/").await.0, "render 2");
+    let shared = [
+        "", "/code", "/code/main", "/code/main/src/a.rs", "/releases", "/releases/v1", "/releases/new/1",
+    ];
+    for page in shared {
+        let uri = format!("{OVERVIEW}{page}");
+        let (body, headers) = user(&uri).await;
+        assert_eq!(body, format!("render {}", pages.renders()), "{page}");
+        assert_eq!(headers[header::CACHE_CONTROL], SHARED, "{page}");
+        assert_eq!(headers[header::AGE], "0", "{page}");
+        let visitor = pages.get(&uri).await;
+        assert_eq!((visitor.0, &visitor.1), (body, &headers), "{page}");
 
-    let own = format!("{OVERVIEW}?own");
-    let (body, headers) = user(&own).await;
-    assert_eq!(body, format!("render 4 for {session}"));
+        // The output for a navigation is of its reader.
+        let own = format!("{uri}?x=1&treat-build=y");
+        let (body, headers) = user(&own).await;
+        assert_eq!(body, format!("render {} for {session}", pages.renders()), "{page}");
+        assert!(!headers.contains_key(header::CACHE_CONTROL), "{page}");
+        assert!(!pages.get(&own).await.1.contains_key(header::CACHE_CONTROL), "{page}");
+    }
+    let own = ["/releases/new", "/issues", "/issues/1", "/proposals/1", "/wiki", "/changes/code", "/codes"];
+    for page in own {
+        let (body, headers) = user(&format!("{OVERVIEW}{page}")).await;
+        assert_eq!(body, format!("render {} for {session}", pages.renders()), "{page}");
+        assert!(!headers.contains_key(header::CACHE_CONTROL), "{page}");
+    }
+
+    let (body, headers) = user(&format!("{OVERVIEW}?own")).await;
+    assert_eq!(body, format!("render {} for {session}", pages.renders()));
     assert!(!headers.contains_key(header::CACHE_CONTROL));
 
-    // Another page, and the Overview of a project that isn't public, are theirs from the start.
-    assert_eq!(user(PAGE).await.0, format!("render 5 for {session}"));
     set_visibility(state, PATH, Members).await;
-    let (body, headers) = user(OVERVIEW).await;
-    assert_eq!(body, format!("render 6 for {session}"));
-    assert!(!headers.contains_key(header::CACHE_CONTROL));
+    for page in shared {
+        let (body, headers) = user(&format!("{OVERVIEW}{page}")).await;
+        assert_eq!(body, format!("render {} for {session}", pages.renders()), "{page}");
+        assert!(!headers.contains_key(header::CACHE_CONTROL), "{page}");
+    }
 }
 
 /// The browser learns with its session that it has one, and with the end of it that it has none.
@@ -273,7 +289,7 @@ async fn failed_and_other_answers_are_not_kept() {
 async fn a_failed_render_leaves_the_page_from_before() {
     let pages = Pages::new().await;
     let state = &pages.fixture.state;
-    let uri = &format!("{PAGE}?busy");
+    let uri = &format!("{OVERVIEW}?busy");
     assert_eq!(pages.body(uri).await, "render 1");
     state.registry.caches().pages.expire();
     let (body, headers) = pages.get(uri).await;

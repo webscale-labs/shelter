@@ -13,7 +13,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { forgetShapes } from "@/components/ui/skeleton";
-import { forgetAccount } from "@/components/shell/account-store";
+import { forgetAccount } from "@/components/shell/own-page";
 import { forgetDrafts, stillSignedIn, unsavedText } from "@/lib/drafts";
 
 /**

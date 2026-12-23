@@ -25,12 +25,12 @@ import { copyWithToast } from "@/lib/clipboard";
 import { type ProjectSection, projectHref } from "@/lib/project-route";
 
 import { AccountProvider } from "./account";
-import { useAccount } from "./account-store";
 import { CloneOptions, CloneSnippet, cloneCommand, cloneLabel, projectAddress, useProjectAddress } from "./clone";
 import { CommandPaletteProvider, type PaletteGroup } from "./command-palette";
 import { HomeLink, Identity, ShellFrame } from "./frame";
 import { ShellHeader } from "./header";
 import { MenuSheetRow, MenuSheetSection } from "./menu-sheet";
+import { useOwnPage } from "./own-page";
 import type { NavItem } from "./types";
 
 /**
@@ -41,7 +41,7 @@ export function ProjectShell({
   project,
   section,
   clonePath,
-  viewer: rendered,
+  viewer,
   children,
 }: {
   project: ProjectHeader;
@@ -53,8 +53,8 @@ export function ProjectShell({
   viewer: ShellViewer | null;
   children: React.ReactNode;
 }) {
-  const { path } = project;
-  const { viewer, canMaintain } = useAccount(rendered, path, project.canMaintain);
+  const { path, canMaintain } = project;
+  useOwnPage(viewer);
   const name = path.split("/").join(" / ");
   // Without a wiki, only those who can set one up see the tab.
   const visiting = viewer === null;

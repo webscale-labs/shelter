@@ -12,7 +12,6 @@ use crate::server::access;
 use crate::server::auth::{SignedIn, Visitor};
 use crate::server::entities::{issue, issue_assignee, proposal, proposal_review, user, work_item};
 use crate::server::enums::{IssueState, ProposalState};
-use crate::server::projects;
 
 #[treat::schema]
 pub struct ShellViewer {
@@ -46,35 +45,6 @@ pub async fn visiting_viewer(
         Some(viewer) => Ok(Some(read_shell_viewer(&state.db, viewer).await?)),
         None => Ok(None),
     }
-}
-
-/// The viewer of a page that the server renders without knowing them.
-#[treat::schema]
-pub struct PageViewer {
-    pub viewer: ShellViewer,
-    /// They maintain the project of the page.
-    pub can_maintain: bool,
-}
-
-/// Who reads a page that is the same for everybody, and whether they maintain the project at
-/// `path`, for the browser to add to it. `None` without an account.
-#[treat::rpc(browser)]
-pub async fn page_viewer(
-    state: &AppState,
-    visitor: Extract<Visitor>,
-    path: Option<String>,
-) -> treat::Result<Option<PageViewer>> {
-    let Some(user) = visitor.user() else {
-        return Ok(None);
-    };
-    let can_maintain = match path {
-        Some(path) => projects::maintained(&state.db, user, &path).await?,
-        None => false,
-    };
-    Ok(Some(PageViewer {
-        viewer: read_shell_viewer(&state.db, user).await?,
-        can_maintain,
-    }))
 }
 
 /// The counts cover the projects that the viewer may read, like the lists they link to.

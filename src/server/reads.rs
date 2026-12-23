@@ -1298,7 +1298,7 @@ pub async fn resolve_revision(
     path: String,
     rev: String,
 ) -> ApiResult<CommitView> {
-    visitors::check_rev(visitor.id(), Some(&rev))?;
+    visitors::page_rev(&visitor, Some(&rev))?;
     let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     resolve(state, &path, &rev).await
 }
@@ -1399,7 +1399,7 @@ pub async fn browse_files(
     rev: Option<String>,
     file: String,
 ) -> ApiResult<PathView> {
-    visitors::check_rev(visitor.id(), rev.as_deref())?;
+    visitors::page_rev(&visitor, rev.as_deref())?;
     let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     dev_read_delay().await;
     browse(state, &path, rev.as_deref(), &file).await
@@ -1426,7 +1426,7 @@ pub async fn revision_diff(
     path: String,
     rev: String,
 ) -> ApiResult<DiffView> {
-    visitors::check_rev(visitor.id(), Some(&rev))?;
+    visitors::page_rev(&visitor, Some(&rev))?;
     let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     diff(state, &path, &rev).await
 }
@@ -1477,7 +1477,7 @@ pub async fn conflict_file(
     rev: String,
     file: String,
 ) -> ApiResult<ConflictDetail> {
-    visitors::check_rev(visitor.id(), Some(&rev))?;
+    visitors::page_rev(&visitor, Some(&rev))?;
     let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     conflict(state, &path, &rev, &file).await
 }
@@ -1492,7 +1492,7 @@ pub async fn flake_info(
     path: String,
     rev: Option<String>,
 ) -> ApiResult<Option<FlakeView>> {
-    visitors::check_rev(visitor.id(), rev.as_deref())?;
+    visitors::page_rev(&visitor, rev.as_deref())?;
     let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     dev_read_delay().await;
     flake(state, &path, rev.as_deref()).await

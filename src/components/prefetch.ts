@@ -37,6 +37,8 @@ interface Buffered {
 }
 
 const buffered = new Map<string, Buffered>();
+/** The answer that the next refresh of its page gets (`refreshFrom`). */
+let fresh: { page: string; answer: Buffered } | null = null;
 /** The page whose buffered answer a navigation took, until that navigation commits. */
 let pending: { page: string; at: number } | null = null;
 /** The pages the mounted shell wants filled: refilled after a served navigation commits. */
@@ -132,6 +134,10 @@ function committed(url: unknown) {
   }, 0);
 }
 
+function responseOf({ body, status, statusText, headers }: Buffered): Response {
+  return new Response(body, { status, statusText, headers });
+}
+
 /** Patches `fetch` and the history writes once, for the life of the document. */
 function install() {
   if (installed) return;
@@ -140,20 +146,20 @@ function install() {
   const fetchBase = globalThis.fetch.bind(globalThis);
   globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-    if (method !== "GET" || init?.cache === "no-cache") return fetchBase(input, init);
+    if (method !== "GET") return fetchBase(input, init);
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     const page = flightPage(url);
     if (page === null) return fetchBase(input, init);
+    if (init?.cache === "no-cache") {
+      if (fresh?.page !== page) return fetchBase(input, init);
+      const { answer } = fresh;
+      fresh = null;
+      return Promise.resolve(responseOf(answer));
+    }
     const entry = take(page, Date.now());
     if (entry === null) return fetchBase(input, init);
     pending = { page, at: entry.at };
-    return Promise.resolve(
-      new Response(entry.body, {
-        status: entry.status,
-        statusText: entry.statusText,
-        headers: entry.headers,
-      }),
-    );
+    return Promise.resolve(responseOf(entry));
   };
 
   // The runtime also rewrites the current entry to keep its scroll position and entry identity,
@@ -201,26 +207,44 @@ async function prefetchOne(url: string, signal: AbortSignal) {
   const page = pageUrl(url);
   if (page === "" || buffered.has(page)) return;
   try {
-    const response = await fetch(flightUrl(page), {
-      redirect: "manual",
-      signal,
-      cache: "default",
-    });
-    if (!response.ok) return;
-    const media = response.headers.get("content-type") ?? "";
-    if (!media.startsWith(FLIGHT_TYPE)) return;
-    const body = await response.arrayBuffer();
-    if (signal.aborted) return;
-    const now = Date.now();
-    buffered.set(page, {
-      at: now,
-      status: response.status,
-      statusText: response.statusText,
-      headers: [...response.headers],
-      body,
-    });
-    prune(now);
+    const answer = await read(page, { signal, cache: "default" });
+    if (answer === null || answer.status !== 200 || signal.aborted) return;
+    buffered.set(page, answer);
+    prune(answer.at);
   } catch {
     // A canceled or failed prefetch leaves the page to its navigation.
+  }
+}
+
+/** The complete Flight output of `page`; `null` for an answer without one, such as a redirect. */
+async function read(page: string, init: RequestInit): Promise<Buffered | null> {
+  const response = await fetch(flightUrl(page), { redirect: "manual", ...init });
+  const media = response.headers.get("content-type") ?? "";
+  if (!media.startsWith(FLIGHT_TYPE)) return null;
+  const body = await response.arrayBuffer();
+  const { status, statusText } = response;
+  return { at: Date.now(), status, statusText, headers: [...response.headers], body };
+}
+
+/**
+ * Refreshes the page, but only once its new output is here, and tells whether it did. `refresh`
+ * alone loads the document again when the request fails, or when it runs before the runtime is
+ * ready. This leaves the page as it is.
+ */
+export async function refreshInPlace(signal: AbortSignal): Promise<boolean> {
+  install();
+  const page = pageUrl(location.href);
+  try {
+    // `no-store` gets past the browser's cache, and past `fresh` of the `fetch` above.
+    const answer = await read(page, { signal, cache: "no-store" });
+    // A project can be gone by now, which its not-found page says.
+    if (answer === null || (answer.status !== 200 && answer.status !== 404)) return false;
+    if (signal.aborted || pageUrl(location.href) !== page) return false;
+    fresh = { page, answer };
+    return await refresh();
+  } catch {
+    return false;
+  } finally {
+    fresh = null;
   }
 }

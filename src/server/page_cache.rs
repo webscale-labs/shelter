@@ -3,9 +3,10 @@
 //! Such a page holds nothing of its reader, so everyone without a session may get the same one: the
 //! home page, and the pages of public projects.
 //!
-//! - **Shared pages:** the Overview is one page for users too. Its render gets no cookies, so it
-//!   can't hold anything of its reader, and the browser adds that
-//!   (`src/components/shell/account-store.ts`). The other pages render for each user.
+//! - **Shared documents** ([`shared`]) are for users too, and for shared caches. Their render gets
+//!   no cookies, so it can't hold anything of its reader. The browser of a user shows one at once,
+//!   and then loads the page of its user (`src/components/shell/own-page.ts`), which is a request
+//!   for a navigation and never shared. Every other page renders for each user.
 //! - **Access** is checked for each request, before the cache, so a project that is no longer
 //!   public closes at once.
 //! - **Changes:** a page answers only while its project is as it was when the page rendered
@@ -30,7 +31,7 @@ use parking_lot::Mutex;
 use shelter_proto::http::split_subproject_path;
 use treat::axum::body::{Body, BodyDataStream};
 use treat::axum::extract::{Request, State};
-use treat::axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use treat::axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use treat::axum::middleware::Next;
 use treat::axum::response::Response;
 
@@ -41,7 +42,7 @@ use crate::server::{access, error, projects, subprojects};
 /// How long a page answers without a new render, here and in a shared cache together.
 const FRESH: Duration = Duration::from_secs(60);
 
-/// The `Cache-Control` of a page that a shared cache may keep, for [`FRESH`]. Its `Age` counts
+/// The `Cache-Control` of a document that a shared cache may keep, for [`FRESH`]. Its `Age` counts
 /// from the render. Without `stale-while-revalidate`, which would show a project for longer after
 /// it became private.
 const SHARED: HeaderValue = HeaderValue::from_static("public, max-age=0, s-maxage=60");
@@ -157,11 +158,10 @@ impl Page {
         let mut response = Response::new(Body::from(self.body.clone()));
         let headers = response.headers_mut();
         headers.clone_from(&self.headers);
-        headers.insert(header::CACHE_CONTROL, SHARED);
-        headers.insert(header::AGE, self.rendered.elapsed().as_secs().into());
-        if !target.shared() {
-            // Someone with a session gets a page of their own.
-            headers.append(header::VARY, HeaderValue::from_static("Cookie"));
+        // Another page keeps the header of Treat, which keeps it out of shared caches.
+        if target.shared {
+            headers.insert(header::CACHE_CONTROL, SHARED);
+            headers.insert(header::AGE, self.rendered.elapsed().as_secs().into());
         }
         response
     }
@@ -224,36 +224,50 @@ pub async fn serve(State(state): State<AppState>, request: Request, next: Next) 
 }
 
 /// A page that the cache may answer.
-enum Target {
-    Home,
-    /// The Overview of a project.
-    Overview(ProjectPath),
-    /// Another page of a project.
-    Project(ProjectPath),
-}
-
-impl Target {
-    /// Users get the page too, and add in the browser what is theirs.
-    fn shared(&self) -> bool {
-        matches!(self, Self::Overview(_))
-    }
+struct Target {
+    /// The project that the page is of; `None` for the home page.
+    project: Option<ProjectPath>,
+    /// It is a shared document.
+    shared: bool,
 }
 
 /// The page that `request` asks for, if the cache may answer it.
 fn target(request: &Request) -> Option<Target> {
-    let headers = request.headers();
+    let (uri, headers) = (request.uri(), request.headers());
     if request.method() != Method::GET || headers.contains_key(header::AUTHORIZATION) {
         return None;
     }
-    let target = if request.uri().path() == "/" {
-        Target::Home
+    let target = if uri.path() == "/" {
+        Target {
+            project: None,
+            shared: false,
+        }
     } else {
-        match subprojects::page_project(request.uri())? {
-            (path, "") => Target::Overview(path),
-            (path, _) => Target::Project(path),
+        let (path, page) = subprojects::page_project(uri)?;
+        Target {
+            project: Some(path),
+            shared: shared(page) && !for_navigation(uri),
         }
     };
-    (target.shared() || !has_session(headers)).then_some(target)
+    (target.shared || !has_session(headers)).then_some(target)
+}
+
+/// Whether the document at `page`, below the path of a public project, is the same for everybody.
+/// The page must show nothing that only some may see, and its shell loads what a user has besides.
+fn shared(page: &str) -> bool {
+    let (section, below) = page.split_once('/').unwrap_or((page, ""));
+    match section {
+        "" | "code" => true,
+        // A form, for maintainers only.
+        "releases" => below != "new",
+        _ => false,
+    }
+}
+
+/// Whether the browser asks for the output for a navigation, and not for a document (DR-65).
+fn for_navigation(uri: &Uri) -> bool {
+    let query = uri.query().unwrap_or_default();
+    query.split('&').any(|pair| pair.starts_with("treat-build"))
 }
 
 /// Whether a request with `headers` may be of a user.
@@ -270,12 +284,12 @@ fn has_session(headers: &HeaderMap) -> bool {
 /// that isn't public.
 async fn version(state: &AppState, target: &Target) -> Option<u64> {
     let mut hasher = DefaultHasher::new();
-    match target {
-        Target::Home => {
+    match &target.project {
+        None => {
             let listed = projects::listed(&state.db, None).await.ok()?;
             format!("{listed:?}").hash(&mut hasher);
         }
-        Target::Overview(path) | Target::Project(path) => {
+        Some(path) => {
             let project = access::readable(&state.db, None, path.as_str())
                 .await
                 .ok()?;
@@ -289,8 +303,8 @@ async fn version(state: &AppState, target: &Target) -> Option<u64> {
     Some(hasher.finish())
 }
 
-/// The cookie that tells the browser that it is signed in, before a shared page knows its reader
-/// (`src/components/shell/account-store.ts`). It proves nothing.
+/// The cookie that tells the browser that it is signed in, before a shared document gives way to its own page
+/// (`src/components/shell/own-page.ts`). It proves nothing.
 const HINT: &str = "shelter-account";
 
 /// The application layer that sets and clears [`HINT`] with the cookie of the session.

@@ -36,7 +36,7 @@ const robotoMono = fontsource("@fontsource-variable/roboto-mono", {
 
 const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem("dogwoman-theme");document.documentElement.dataset.theme=t==="light"||t==="dark"?t:matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}catch(e){}})();`;
 
-/** Says before the first paint whether this browser is signed in (`src/components/shell/account-store.ts`). */
+/** Says before the first paint whether this browser is signed in (`src/components/shell/own-page.ts`). */
 const ACCOUNT_INIT_SCRIPT = `if(/(?:^|; )shelter-account=1/.test(document.cookie))document.documentElement.dataset.account="";`;
 
 /** The site section of each route of the site shell that has one. */

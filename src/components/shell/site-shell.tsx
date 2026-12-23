@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { projectHref } from "@/lib/project-route";
 
 import { AccountProvider, accountSections } from "./account";
-import { useAccount } from "./account-store";
+import { useOwnPage } from "./own-page";
 import { CommandPaletteProvider, type PaletteGroup } from "./command-palette";
 import { Identity, ShellFrame } from "./frame";
 import { ShellHeader } from "./header";
@@ -21,7 +21,7 @@ export type SiteSection = "projects" | "proposals" | "issues";
  * site nav stays mounted between its pages.
  */
 export function SiteShell({
-  viewer: rendered,
+  viewer,
   active,
   projects,
   children,
@@ -32,7 +32,7 @@ export function SiteShell({
   projects: readonly { path: string; description: string }[];
   children: React.ReactNode;
 }) {
-  const { viewer } = useAccount(rendered, null, false);
+  useOwnPage(viewer);
   const navItems = React.useMemo<NavItem[]>(
     () => [
       { id: "projects", label: "Projects", href: siteLinks.home },

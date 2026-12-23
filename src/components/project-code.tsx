@@ -177,7 +177,7 @@ export async function ProjectCode({
     );
   }
 
-  const { view, conflict } = read;
+  const { view } = read;
   const top = <CommitLine commit={view.commit} href={changeHref(path, view.commit.commitId)} />;
   const breadcrumb = <CodeBreadcrumb path={path} rev={view.rev} file={view.path} search={pathSearch} />;
 
@@ -206,12 +206,7 @@ export async function ProjectCode({
       aside={<FileSidebar path={path} here={here} view={view} state={state} symbols={symbols} history={history} />}
     >
       {top}
-      {view.file &&
-        (conflict ? (
-          <ConflictView file={conflict} changeId={view.commit.changeId} />
-        ) : (
-          <FileContent path={path} view={view} file={view.file} search={pathSearch} />
-        ))}
+      <FileOrConflict path={path} read={read} search={pathSearch} />
     </CodeLayout>
   );
 }
@@ -219,32 +214,57 @@ export async function ProjectCode({
 /**
  * The Code page of a visitor without an account: the entries or the file alone. A crawler would
  * otherwise follow every row of the rail for every file, and each of those pages reads a log.
+ *
+ * It is also what a user sees first. So it has the elements of their own page at the same places,
+ * which then keeps the code as it is, and outlines where that has the rail and the file tree.
  */
 async function VisitorCode({ path, rev, file }: { path: string; rev: string | null; file: string }) {
   const read = await settle(readPath(path, rev, file));
   const failed = "failed" in read;
   const search = new URLSearchParams();
+  const isFile = !failed && read.view.file !== null;
   return (
     <CodeLayout
+      waiting
       breadcrumb={<CodeBreadcrumb path={path} rev={failed ? (rev ?? DEFAULT_REV) : read.view.rev} file={failed ? file : read.view.path} search={search} />}
+      tree={isFile && <SideOutline title="Files" />}
+      aside={<SideOutline title={isFile ? null : "Changes"} />}
     >
-      {failed ? (
-        <Problem message={read.failed} />
-      ) : (
-        <>
-          <CommitLine commit={read.view.commit} href={changeHref(path, read.view.commit.commitId)} />
-          {read.view.entries && <Entries path={path} view={read.view} search={search} />}
-          {read.view.file &&
-            (read.conflict ? (
-              <ConflictView file={read.conflict} changeId={read.view.commit.changeId} />
-            ) : (
-              <FileContent path={path} view={read.view} file={read.view.file} search={search} />
-            ))}
-        </>
-      )}
-      <p className="text-caption text-muted-foreground">Sign in to see the history of this path and browse other changes.</p>
+      {failed ? <Problem message={read.failed} /> : <CommitLine commit={read.view.commit} href={changeHref(path, read.view.commit.commitId)} />}
+      {!failed && (read.view.entries ? <Entries path={path} view={read.view} search={search} /> : <FileOrConflict path={path} read={read} search={search} />)}
+      <p className="text-caption text-muted-foreground account:hidden">Sign in to see the history of this path and browse other changes.</p>
     </CodeLayout>
   );
+}
+
+/** The file that the page shows, or the sides of its conflict. */
+function FileOrConflict({ path, read: { view, conflict }, search }: { path: string; read: { view: PathView; conflict: ConflictFile | null }; search: URLSearchParams }) {
+  if (!view.file) return null;
+  return conflict ? <ConflictView file={conflict} changeId={view.commit.changeId} /> : <FileContent path={path} view={view} file={view.file} search={search} />;
+}
+
+/** The outline of the rail or of the file tree, until the own page of a user has them. */
+function SideOutline({ title }: { title: string | null }) {
+  return (
+    <Card size="sm" aria-hidden className="min-h-0 flex-1 gap-0 p-0">
+      {title === null ? (
+        <div className="p-3">
+          <OutlineBar className="h-9 w-full rounded-md" />
+        </div>
+      ) : (
+        <h2 className="px-3 pt-3 pb-2 text-label font-bold text-foreground">{title}</h2>
+      )}
+      <div className="flex flex-col gap-3 px-3 pt-1 pb-4">
+        {["w-3/5", "w-4/5", "w-1/2", "w-2/3", "w-3/4", "w-2/5", "w-3/5", "w-1/2"].map((width, index) => (
+          <OutlineBar key={index} className={cn("h-3.5 rounded-sm", width)} />
+        ))}
+      </div>
+    </Card>
+  );
+}
+
+function OutlineBar({ className }: { className: string }) {
+  return <span className={cn("block animate-pulse bg-muted motion-reduce:animate-none", className)} />;
 }
 
 /**
@@ -276,11 +296,14 @@ function CodeLayout({
   breadcrumb,
   tree,
   aside,
+  waiting = false,
   children,
 }: {
   breadcrumb: ReactNode;
   tree?: ReactNode;
   aside?: ReactNode;
+  /** The sidebars are outlines, for a browser that is signed in. */
+  waiting?: boolean;
   children: ReactNode;
 }) {
   return (
@@ -290,7 +313,7 @@ function CodeLayout({
         {tree && (
           <nav
             aria-label="Files"
-            className="hidden w-[260px] shrink-0 xl:sticky xl:top-3 xl:flex xl:h-[calc(100dvh-3.25rem)] xl:flex-col"
+            className={cn("hidden w-[260px] shrink-0 xl:sticky xl:top-3 xl:h-[calc(100dvh-3.25rem)] xl:flex-col", waiting ? "xl:account:flex" : "xl:flex")}
           >
             {tree}
           </nav>
@@ -299,7 +322,7 @@ function CodeLayout({
           {children}
         </div>
         {aside && (
-          <aside className="w-full shrink-0 lg:sticky lg:top-3 lg:flex lg:max-h-[calc(100dvh-2.75rem)] lg:w-[300px] lg:flex-col xl:max-h-[calc(100dvh-3.25rem)]">
+          <aside className={cn("w-full shrink-0 lg:sticky lg:top-3 lg:max-h-[calc(100dvh-2.75rem)] lg:w-[300px] lg:flex-col xl:max-h-[calc(100dvh-3.25rem)]", waiting ? "hidden account:block lg:account:flex" : "lg:flex")}>
             {aside}
           </aside>
         )}

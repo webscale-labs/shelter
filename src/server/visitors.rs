@@ -83,6 +83,12 @@ pub fn check_rev(user: Option<&UserId>, rev: Option<&str>) -> ApiResult<()> {
     }
 }
 
+/// [`check_rev`] for a page. A user may name the `rev` that a visitor may not, so a refusal keeps the
+/// page from both.
+pub fn page_rev(visitor: &Visitor, rev: Option<&str>) -> ApiResult<()> {
+    check_rev(visitor.id(), rev).inspect_err(|_| visitor.fail_page())
+}
+
 /// `response`, which keeps `permit` until its body is sent or dropped. Only a visitor has a permit,
 /// so what never changes is of a public project then, and shared caches may keep it.
 pub fn hold(response: Response, permit: Option<OwnedSemaphorePermit>) -> Response {

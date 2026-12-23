@@ -8,7 +8,7 @@ import { ViewerContext } from "@/components/wiki/drafts";
 
 import { signInHref } from "./links";
 
-/** Whether the page is shown to a visitor without an account, who can only read, or has yet to load whose it is. */
+/** Whether the page is shown to a visitor without an account, who can only read, or waits for the page of its user (`own-page.ts`). */
 export function useVisiting(): boolean {
   return React.useContext(ViewerContext) === null;
 }

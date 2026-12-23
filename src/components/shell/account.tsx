@@ -80,8 +80,8 @@ function useSignOutNow() {
 /**
  * Holds the one sign-out form of a shell. The menus that submit it unmount when they close, so
  * the form lives here, outside them, and they call `signOut`. It also tells the page whose
- * unsaved text it may show. `viewer` is `null` for a visitor, and until the browser knows better; the
- * page stays mounted when that changes.
+ * unsaved text it may show. `viewer` is `null` for a visitor, and until the own page of a user loads;
+ * the page stays mounted when it does.
  */
 export function AccountProvider({ viewer, children }: { viewer: ShellViewer | null; children: React.ReactNode }) {
   const form = useForm(signOut);

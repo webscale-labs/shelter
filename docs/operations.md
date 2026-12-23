@@ -367,29 +367,21 @@ that:
 * **Pages of visitors are cached.** The server keeps the pages that it renders
   for people without an account in memory (up to 64 MiB), until the project
   changes or for 60 seconds, and renders each once however many ask for it.
-  Pages of signed-in users render anew, except for the overview.
-* **A CDN or caching proxy** in front can keep those pages too. They carry
-  `Cache-Control: public, max-age=0, s-maxage=60`, and all others
-  `private, no-store`. It must follow these headers, and key on the whole URL
-  with its query.
+  Pages of signed-in users render anew, except for the ones that a CDN may keep.
+* **A CDN or caching proxy** in front can keep the overview, code, and releases
+  pages of public projects, also for signed-in users, whose browsers add what
+  is theirs. Those pages and the public downloads say so with
+  `Cache-Control: public` and `s-maxage=60`. Everything else is `private`. So
+  the CDN needs no rule about cookies, but it must follow these headers, and
+  key on the whole URL with its query.
 
-  The overview of a public project (`/<owner>/<project>`) is the same page for
-  everyone, and the browser adds what belongs to a signed-in user. Every other
-  page differs with a session, which it says with `Vary: Cookie`. A CDN that
-  ignores `Vary` would show signed-in people the pages of visitors, so it must
-  skip its cache for them there. In Cloudflare, add a Cache Rule with
-  **Eligible for cache** and the edge TTL **Use cache-control header if
-  present, bypass cache if not** for this expression:
+  Cloudflare doesn't cache pages by default. Add a Cache Rule for the whole
+  host with **Eligible for cache**, and the edge TTL **Use cache-control header
+  if present, bypass cache if not**. Leave the browser TTL on **Respect origin
+  TTL**.
 
-  ```txt
-  (not http.cookie contains "treat-auth"
-    or (http.request.uri.path wildcard "/*/*" and not http.request.uri.path wildcard "/*/*/*"))
-  and not any(http.request.headers.names[*] == "authorization")
-  ```
-
-  Cloudflare doesn't cache pages without such a rule. After a project becomes
-  private, the CDN can still show its pages for up to a minute. Purge it to
-  close them at once.
+  After a project becomes private, the CDN can still show its pages for up to a
+  minute. Purge it to close them at once.
 * **Most of the web UI is behind sign-in.** Without an account, only the home
   page and most pages of public projects open. Costly views (blame, per-path
   history, search, archives) need an account. A public deployment still belongs
