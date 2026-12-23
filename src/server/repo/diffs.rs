@@ -1,16 +1,16 @@
 //! Diffs between trees, as jj computes and shows them.
 //!
 //! A commit's diff is `jj diff -r`: from the merge of its parents' trees
-//! ([`merge_commit_trees`], which resolves what jj resolves) to its own tree. A comparison is
+//! ([`merges::parent_tree`], which resolves what jj resolves) to its own tree. A comparison is
 //! `jj diff --from --to`: from one commit's tree to the other's. Each changed file gets a unified
-//! patch made from jj's line diff ([`unified_diff_hunks`], three lines of context) under a
+//! patch made from jj's line diff ([`hunks`], three lines of context) under a
 //! `diff --git` header whose paths are quoted as Git quotes them; a conflicted side diffs as its
 //! materialized text with jj's conflict markers, as `jj diff --git` shows it, and a file whose
 //! new side is conflicted and that has a patch also gets the conflict's regions
 //! ([`conflict_data`]) while they fit the diff's budget of conflict lines. Moves show as a
 //! deletion and an addition: there is no copy detection.
 //!
-//! The work is bounded by [`Limits`]: a side whose content is over
+//! The work is bounded by [`Limits`]: a merge past the limits of [`merges`] is `too_complex`, a side whose content is over
 //! [`Limits::max_diff_side_bytes`] is not read (the file is `too_large`), a patch stops growing
 //! once it passes [`Limits::max_patch_bytes`], files past [`Limits::max_diff_files`] are only
 //! counted, and a diff that is still running after three quarters of
@@ -24,29 +24,23 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
-use bstr::BStr;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use jj_lib::backend::CommitId;
-use jj_lib::commit::Commit;
 use jj_lib::conflict_labels::ConflictLabels;
-use jj_lib::diff_presentation::LineCompareMode;
+use jj_lib::diff::ContentDiff;
+use jj_lib::diff::DiffHunkKind;
 use jj_lib::diff_presentation::unified::DiffLineType;
-use jj_lib::diff_presentation::unified::UnifiedDiffHunk;
-use jj_lib::diff_presentation::unified::unified_diff_hunks;
 use jj_lib::matchers::EverythingMatcher;
-use jj_lib::merge::Diff;
 use jj_lib::merge::MergedTreeValue;
 use jj_lib::merged_tree::MergedTree;
-use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
-use jj_lib::rewrite::merge_commit_trees;
-use jj_lib::rewrite::rebase_to_dest_parent;
 use jj_lib::store::Store;
 
 use crate::server::error::ApiResult;
 use crate::server::project::Limits;
+use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::conflicts::ConflictFileData;
 use crate::server::repo::conflicts::conflict_data;
 use crate::server::repo::files::diff_content;
@@ -54,6 +48,8 @@ use crate::server::repo::files::file_terms_size;
 use crate::server::repo::files::is_binary;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
+use crate::server::repo::lines;
+use crate::server::repo::merges;
 use crate::server::repo::snapshot::Snapshot;
 
 /// Lines of context around each change of a patch.
@@ -159,9 +155,10 @@ pub struct LineCounts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffStats {
     /// The comparison's changed paths and lines (`files` is empty); `truncated` when it ran
-    /// out of time.
-    pub compare: TreeDiff,
-    /// The lines of each commit's diff, in the order asked; `None` once out of time.
+    /// out of time, and `None` when it is too complex.
+    pub compare: Option<TreeDiff>,
+    /// The lines of each commit's diff, in the order asked; `None` for one that is too complex, and
+    /// once out of time.
     pub commits: Vec<Option<LineCounts>>,
 }
 
@@ -178,7 +175,9 @@ impl Snapshot {
                     .get_commit_async(&commit)
                     .await
                     .map_err(backend_err)?;
-                let base = parent_tree(&repo, &commit).await?;
+                let base = merges::parent_tree(repo.as_ref(), &commit)
+                    .await
+                    .map_err(backend_err)?;
                 diff_trees(repo.store(), &base, &commit.tree(), limits).await
             }
         })
@@ -213,7 +212,7 @@ impl Snapshot {
                 let store = repo.store();
                 let from = store.get_commit_async(&from).await.map_err(backend_err)?;
                 let to = store.get_commit_async(&to).await.map_err(backend_err)?;
-                let rebased = rebase_to_dest_parent(repo.as_ref(), &[from], &to)
+                let rebased = merges::rebase_to_dest_parent(repo.as_ref(), &from, &to)
                     .await
                     .map_err(backend_err)?;
                 diff_trees(store, &rebased, &to.tree(), limits).await
@@ -241,19 +240,27 @@ impl Snapshot {
                 let store = repo.store();
                 let from = store.get_commit_async(&from).await.map_err(backend_err)?;
                 let to = store.get_commit_async(&to).await.map_err(backend_err)?;
-                let compare = diff_trees(store, &from.tree(), &to.tree(), limits).await?;
+                let comparable = |diff: ApiResult<TreeDiff>| match diff {
+                    Err(err) if merges::is_too_complex(&err) => Ok(None),
+                    diff => diff.map(Some),
+                };
+                let compare = diff_trees(store, &from.tree(), &to.tree(), limits).await;
+                let compare = comparable(compare)?;
                 let mut counts = Vec::with_capacity(commits.len());
                 for id in &commits {
                     if limits.out_of_time() {
                         break;
                     }
                     let commit = store.get_commit_async(id).await.map_err(backend_err)?;
-                    let base = parent_tree(&repo, &commit).await?;
-                    let diff = diff_trees(store, &base, &commit.tree(), limits).await?;
-                    if diff.truncated {
+                    let diff = match merges::parent_tree(repo.as_ref(), &commit).await {
+                        Ok(base) => diff_trees(store, &base, &commit.tree(), limits).await,
+                        Err(err) => Err(backend_err(err)),
+                    };
+                    let diff = comparable(diff)?;
+                    if diff.as_ref().is_some_and(|diff| diff.truncated) {
                         break;
                     }
-                    counts.push(Some(LineCounts {
+                    counts.push(diff.map(|diff| LineCounts {
                         additions: diff.additions,
                         deletions: diff.deletions,
                     }));
@@ -269,14 +276,6 @@ impl Snapshot {
     }
 }
 
-/// The merge of the trees of `commit`'s parents, which its diff starts from.
-pub(super) async fn parent_tree(repo: &ReadonlyRepo, commit: &Commit) -> ApiResult<MergedTree> {
-    let parents = commit.parents().await.map_err(backend_err)?;
-    merge_commit_trees(repo, &parents)
-        .await
-        .map_err(backend_err)
-}
-
 /// The diff from `from` to `to`; with [`DiffLimits::patches`] off, only its counts.
 async fn diff_trees(
     store: &Arc<Store>,
@@ -284,6 +283,10 @@ async fn diff_trees(
     to: &MergedTree,
     limits: DiffLimits,
 ) -> ApiResult<TreeDiff> {
+    job::count_reads(job::Reads::Diff);
+    for tree in [from, to] {
+        merges::check_width(tree).await.map_err(backend_err)?;
+    }
     let mut stream = from.diff_stream(to, &EverythingMatcher);
     let mut diff = TreeDiff::default();
     let mut conflict_lines = limits.max_conflict_lines;
@@ -375,8 +378,26 @@ impl Sides<'_> {
             }
         }
         let after_value = conflicted.then(|| after.clone());
-        let before = side(store, path, before, before_labels).await?;
-        let after = side(store, path, after, after_labels).await?;
+        let sides = async {
+            let before = side(store, path, before, before_labels).await?;
+            let after = side(store, path, after, after_labels).await?;
+            if !before.binary && !after.binary {
+                let project = ShelterBackend::of(store).project().map_err(backend_err)?;
+                lines::Work::default().compare(
+                    project.limits(),
+                    &before.content,
+                    &after.content,
+                )?;
+            }
+            Ok((before, after))
+        };
+        let (before, after) = match sides.await {
+            Err(err) if merges::is_too_complex(&err) => {
+                diff.too_large = true;
+                return Ok(Some(diff));
+            }
+            sides => sides?,
+        };
         diff.binary = before.binary || after.binary;
         if !diff.binary {
             let counts = if limits.patches {
@@ -387,10 +408,7 @@ impl Sides<'_> {
                 diff.patch = patch.text;
                 patch.counts
             } else {
-                let Some(counts) = line_counts(&before, &after, limits)? else {
-                    return Ok(None);
-                };
-                counts
+                line_counts(&before, &after)
             };
             diff.additions = counts.additions;
             diff.deletions = counts.deletions;
@@ -437,32 +455,88 @@ async fn side(
     })
 }
 
-/// The lines of the diff of two sides, with `context` lines around each change.
-fn hunks<'a>(before: &'a Side, after: &'a Side, context: usize) -> Vec<UnifiedDiffHunk<'a>> {
-    unified_diff_hunks(
-        Diff::new(BStr::new(&before.content), BStr::new(&after.content)),
-        context,
-        LineCompareMode::Exact,
-    )
+/// A stretch of changes with the lines around it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Hunk<'a> {
+    before: Range<usize>,
+    after: Range<usize>,
+    lines: Vec<(DiffLineType, &'a [u8])>,
 }
 
-/// The added and removed lines from `before` to `after`; `None` when the diff ran out of time.
-fn line_counts(before: &Side, after: &Side, limits: &DiffLimits) -> ApiResult<Option<LineCounts>> {
-    let mut counts = LineCounts::default();
-    for hunk in &hunks(before, after, 0) {
-        job::check()?;
-        if limits.out_of_time() {
-            return Ok(None);
+impl<'a> Hunk<'a> {
+    fn push(&mut self, kind: DiffLineType, line: &'a [u8]) {
+        self.before.end += usize::from(kind != DiffLineType::Added);
+        self.after.end += usize::from(kind != DiffLineType::Removed);
+        self.lines.push((kind, line));
+    }
+}
+
+fn split_lines(text: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
+    text.split_inclusive(|&byte| byte == b'\n')
+}
+
+/// The changes from `before` to `after` with `context` lines around each: jj's
+/// `unified_diff_hunks`, without the comparison of the words in changed lines, which a patch
+/// doesn't show and which has no bound.
+fn hunks<'a>(before: &'a [u8], after: &'a [u8], context: usize) -> Vec<Hunk<'a>> {
+    let mut hunks = Vec::new();
+    let mut hunk = Hunk::default();
+    let diff = ContentDiff::by_line([before, after]);
+    let mut parts = diff.hunks().peekable();
+    while let Some(part) = parts.next() {
+        let [old, new] = [part.contents[0], part.contents[1]];
+        if part.kind == DiffHunkKind::Different {
+            split_lines(old).for_each(|line| hunk.push(DiffLineType::Removed, line));
+            split_lines(new).for_each(|line| hunk.push(DiffLineType::Added, line));
+            continue;
         }
-        for (kind, _) in &hunk.lines {
-            match kind {
-                DiffLineType::Context => {}
-                DiffLineType::Removed => counts.deletions += 1,
-                DiffLineType::Added => counts.additions += 1,
+        let mut lines = split_lines(new).fuse();
+        if !hunk.lines.is_empty() {
+            for line in lines.by_ref().take(context) {
+                hunk.push(DiffLineType::Context, line);
             }
         }
+        let mut next: Vec<&[u8]> = match parts.peek() {
+            Some(_) => lines.by_ref().rev().take(context).collect(),
+            None => Vec::new(),
+        };
+        next.reverse();
+        let skipped = lines.count();
+        if skipped > 0 {
+            let (before, after) = (hunk.before.end + skipped, hunk.after.end + skipped);
+            let done = std::mem::replace(
+                &mut hunk,
+                Hunk {
+                    before: before..before,
+                    after: after..after,
+                    lines: Vec::new(),
+                },
+            );
+            if !done.lines.is_empty() {
+                hunks.push(done);
+            }
+        }
+        for line in next {
+            hunk.push(DiffLineType::Context, line);
+        }
     }
-    Ok(Some(counts))
+    if !hunk.lines.is_empty() {
+        hunks.push(hunk);
+    }
+    hunks
+}
+
+/// The added and removed lines from `before` to `after`.
+fn line_counts(before: &Side, after: &Side) -> LineCounts {
+    let mut counts = LineCounts::default();
+    let diff = ContentDiff::by_line([&before.content, &after.content]);
+    for hunk in diff.hunks() {
+        if hunk.kind == DiffHunkKind::Different {
+            counts.deletions += split_lines(hunk.contents[0]).count();
+            counts.additions += split_lines(hunk.contents[1]).count();
+        }
+    }
+    counts
 }
 
 /// A file's unified patch and its line counts.
@@ -478,7 +552,7 @@ struct Patch {
 fn patch(path: &str, before: &Side, after: &Side, limits: &DiffLimits) -> ApiResult<Option<Patch>> {
     let mut counts = LineCounts::default();
     let mut text = Some(git_header(path, before.mode, after.mode));
-    for hunk in &hunks(before, after, CONTEXT_LINES) {
+    for hunk in &hunks(&before.content, &after.content, CONTEXT_LINES) {
         job::check()?;
         if limits.out_of_time() {
             return Ok(None);
@@ -487,11 +561,11 @@ fn patch(path: &str, before: &Side, after: &Side, limits: &DiffLimits) -> ApiRes
             let _ = writeln!(
                 text,
                 "@@ -{} +{} @@",
-                hunk_range(&hunk.left_line_range),
-                hunk_range(&hunk.right_line_range)
+                hunk_range(&hunk.before),
+                hunk_range(&hunk.after)
             );
         }
-        for (kind, tokens) in &hunk.lines {
+        for (kind, line) in &hunk.lines {
             let prefix = match kind {
                 DiffLineType::Context => ' ',
                 DiffLineType::Removed => {
@@ -507,14 +581,8 @@ fn patch(path: &str, before: &Side, after: &Side, limits: &DiffLimits) -> ApiRes
                 continue;
             };
             patch.push(prefix);
-            let mut ends_with_newline = false;
-            for (_, bytes) in tokens {
-                patch.push_str(&String::from_utf8_lossy(bytes));
-                if !bytes.is_empty() {
-                    ends_with_newline = bytes.ends_with(b"\n");
-                }
-            }
-            if !ends_with_newline {
+            patch.push_str(&String::from_utf8_lossy(line));
+            if !line.ends_with(b"\n") {
                 patch.push_str("\n\\ No newline at end of file\n");
             }
             if patch.len() > limits.max_patch_bytes {
@@ -607,8 +675,57 @@ fn hunk_range(range: &Range<usize>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use bstr::BStr;
+    use jj_lib::diff_presentation::LineCompareMode;
+    use jj_lib::diff_presentation::unified::unified_diff_hunks;
+    use jj_lib::merge::Diff;
+
     use super::git_header;
+    use super::hunks;
     use super::quote_path;
+
+    /// All pairs of short texts, with every context that matters.
+    #[test]
+    fn hunks_are_those_of_jj() {
+        let mut texts = vec![String::new()];
+        for _ in 0..4 {
+            for at in 0..texts.len() {
+                for line in ["a b\n", "a c\n", "\n"] {
+                    texts.push(format!("{}{line}", texts[at]));
+                }
+            }
+            texts.sort();
+            texts.dedup();
+        }
+        let unfinished: Vec<String> = (texts.iter().step_by(7))
+            .map(|text| format!("{text}a b"))
+            .collect();
+        texts.extend(unfinished);
+        let pairs = (texts.iter()).flat_map(|old| texts.iter().map(move |new| (old, new)));
+        for (before, after) in pairs {
+            for context in [0, 1, 3] {
+                let (old, new) = (BStr::new(before), BStr::new(after));
+                let theirs =
+                    unified_diff_hunks(Diff::new(old, new), context, LineCompareMode::Exact);
+                let ours = hunks(before.as_bytes(), after.as_bytes(), context);
+                assert_eq!(ours.len(), theirs.len(), "{before:?} {after:?}");
+                for (ours, theirs) in ours.iter().zip(&theirs) {
+                    assert_eq!(ours.before, theirs.left_line_range);
+                    assert_eq!(ours.after, theirs.right_line_range);
+                    let lines: Vec<_> = (theirs.lines.iter())
+                        .map(|(kind, tokens)| {
+                            let text: Vec<&[u8]> = tokens.iter().map(|(_, text)| *text).collect();
+                            (*kind, text.concat())
+                        })
+                        .collect();
+                    let ours: Vec<_> = (ours.lines.iter())
+                        .map(|(kind, line)| (*kind, line.to_vec()))
+                        .collect();
+                    assert_eq!(ours, lines, "{before:?} {after:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn paths_are_quoted_as_git_quotes_them() {

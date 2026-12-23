@@ -720,6 +720,26 @@ impl Default for DependencyGate {
     }
 }
 
+/// Whether the server can rebase the stack.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComplexityGate {
+    /// The changes of the stack that merge more than the server does
+    /// ([`merges`](crate::server::repo::merges)), when a merge has to rebase them.
+    pub complex_change_ids: Vec<String>,
+    /// There are none, and no attempt or preview of a merge found the rebase too complex.
+    pub satisfied: bool,
+}
+
+impl Default for ComplexityGate {
+    fn default() -> Self {
+        Self {
+            complex_change_ids: Vec::new(),
+            satisfied: true,
+        }
+    }
+}
+
 /// The merge gates of one unmerged group.
 #[treat::schema(rename_all = "snake_case")]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -731,6 +751,8 @@ pub struct MergeGates {
     pub signatures: SignatureGate,
     /// The same for every group: a dependency blocks the whole proposal.
     pub dependencies: DependencyGate,
+    /// The same for every group: a merge rebases the groups after it too.
+    pub complexity: ComplexityGate,
     /// The group is the first unmerged one.
     pub is_next: bool,
     pub draft: bool,
@@ -752,7 +774,8 @@ fn meets(caller: Option<ProjectRole>, required: ProjectRole) -> bool {
 /// The merge gates of each group of `stack` (Section 4, step 6), for a caller with the role
 /// `caller` (see [`meets`]). `statuses` lines up with `groups`, which are in merge order;
 /// `checks` does too, holding each group's checks gate when the project's checks run here (empty
-/// otherwise). `dependencies` holds for every group.
+/// otherwise). `dependencies` and `complexity` hold for every group.
+#[expect(clippy::too_many_arguments)]
 pub fn gates(
     stack: &Stack,
     groups: &[Group],
@@ -761,6 +784,7 @@ pub fn gates(
     caller: Option<ProjectRole>,
     checks: &[ChecksGate],
     dependencies: &DependencyGate,
+    complexity: &ComplexityGate,
 ) -> Vec<MergeGates> {
     debug_assert_eq!(groups.len(), statuses.len());
     let role = RoleGate {
@@ -809,6 +833,7 @@ pub fn gates(
         reports.push(MergeGates {
             mergeable: role.satisfied
                 && dependencies.satisfied
+                && complexity.satisfied
                 && ready
                 && !status.draft
                 && !draft_above
@@ -820,6 +845,7 @@ pub fn gates(
             conflicts,
             signatures,
             dependencies: dependencies.clone(),
+            complexity: complexity.clone(),
             is_next: index == 0,
             draft: status.draft,
             draft_above,
@@ -1201,6 +1227,7 @@ mod tests {
                 ChecksGate::not_configured(),
             ],
             &DependencyGate::default(),
+            &ComplexityGate::default(),
         );
 
         let first = &reports[0];
@@ -1269,6 +1296,7 @@ mod tests {
             Some(ProjectRole::Contributor),
             &[],
             &no_dependencies,
+            &ComplexityGate::default(),
         );
         assert!(!reports[0].role.satisfied && !reports[0].approvals.satisfied);
         assert!(!reports[0].signatures.satisfied);
@@ -1284,6 +1312,7 @@ mod tests {
             None,
             &[],
             &no_dependencies,
+            &ComplexityGate::default(),
         );
         assert!(!anonymous[1].role.satisfied);
         let maintainer = gates(
@@ -1294,6 +1323,7 @@ mod tests {
             Some(ProjectRole::Maintainer),
             &[],
             &no_dependencies,
+            &ComplexityGate::default(),
         );
         assert!(maintainer[0].mergeable);
     }

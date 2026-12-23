@@ -39,6 +39,8 @@ use crate::server::error::ApiResult;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
+use crate::server::repo::lines;
+use crate::server::repo::merges;
 use crate::server::repo::snapshot::Snapshot;
 
 /// Leading bytes of a file that are checked for a NUL byte, as Git does.
@@ -147,6 +149,7 @@ impl Snapshot {
         self.job(limits.revset_timeout, move |repo| async move {
             let store = repo.store();
             let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
+            job::count_reads(job::Reads::Diff);
             let tree = commit.tree();
             let trees = tree.trees().await.map_err(backend_err)?;
             if let Some(dir) = trees.sub_tree_recursive(&path).await.map_err(backend_err)? {
@@ -224,12 +227,16 @@ async fn conflict(
         .await
         .map_err(backend_err)?
     {
-        MaterializedTreeValue::FileConflict(file) => Ok(FileData::cut(
-            EntryKind::Conflict,
-            executable,
-            conflict_text(store, &file),
-            cap,
-        )),
+        MaterializedTreeValue::FileConflict(file) => match conflict_text(store, &file) {
+            Err(err) if merges::is_too_complex(&err) => {
+                let size = file.contents.iter().map(|text| text.len() as u64).sum();
+                Ok(FileData {
+                    too_large: true,
+                    ..FileData::head(EntryKind::Conflict, executable, Bytes::new(), size)
+                })
+            }
+            text => Ok(FileData::cut(EntryKind::Conflict, executable, text?, cap)),
+        },
         MaterializedTreeValue::OtherConflict { id, labels } => Ok(FileData {
             kind_conflict: true,
             ..FileData::cut(EntryKind::Conflict, false, id.describe(&labels).into(), cap)
@@ -242,15 +249,17 @@ async fn conflict(
 }
 
 /// The text of a file conflict with jj's diff-style conflict markers, as `jj file show` and
-/// `jj diff --git` show it.
-fn conflict_text(store: &Store, conflict: &MaterializedFileConflictValue) -> Bytes {
+/// `jj diff --git` show it; fails as `too_complex` where that takes too long.
+fn conflict_text(store: &Store, conflict: &MaterializedFileConflictValue) -> ApiResult<Bytes> {
+    let project = ShelterBackend::of(store).project().map_err(backend_err)?;
+    lines::Work::default().conflict(project.limits(), &conflict.contents, store.merge_options())?;
     let options = ConflictMaterializeOptions {
         marker_style: ConflictMarkerStyle::Diff,
         marker_len: None,
         merge: store.merge_options().clone(),
     };
     let text = materialize_merge_result_to_bytes(&conflict.contents, &conflict.labels, &options);
-    Bytes::from(Vec::from(text))
+    Ok(Bytes::from(Vec::from(text)))
 }
 
 fn unreadable(path: &RepoPath, err: &dyn std::error::Error) -> ApiError {
@@ -290,7 +299,7 @@ pub(super) async fn diff_content(
             (format!("Subproject commit {id}\n").into(), Some("160000"))
         }
         MaterializedTreeValue::FileConflict(file) => (
-            conflict_text(store, &file),
+            conflict_text(store, &file)?,
             Some(file_mode(file.executable == Some(true))),
         ),
         MaterializedTreeValue::OtherConflict { id, labels } => {

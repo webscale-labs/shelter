@@ -81,6 +81,9 @@ clap.workspace = true
 filetime = "0.2"
 futures.workspace = true
 getrandom = "0.4"
+# Numbers the lines of files before each diff, where the hash of the standard library is too slow
+# (`src/server/repo/lines.rs`).
+hashbrown = "0.17"
 hex.workspace = true
 http-body-util = "0.1"
 # jj semantics for project reads (revsets, diffs, conflicts), through `src/server/repo/`.
@@ -89,6 +92,8 @@ lru.workspace = true
 memchr = "2"
 parking_lot.workspace = true
 percent-encoding.workspace = true
+# Blocks inside jj's revset filters, as jj does there.
+pollster = "1"
 prost.workspace = true
 # Renders protobuf responses as JSON for browsers.
 prost-reflect = { version = "0.16", features = ["serde"] }

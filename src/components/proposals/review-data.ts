@@ -118,6 +118,9 @@ export const CHECKS: Record<ChecksStatus, { label: string; caption: string }> = 
   failed: { label: "Checks failed", caption: "The check of this candidate failed; rerun it after a fix." },
 };
 
+/** Why the server can't merge a stack whose merges are too complex to rebase. */
+export const COMPLEXITY = "Too complex to rebase here: rebase it in a clone, with simpler merges, and push it";
+
 export function conflictsLabel({ conflicts }: MergeGates): string {
   const count = conflicts.conflicted_change_ids.length;
   if (count === 0) return "No conflicts in the stack";
@@ -143,6 +146,7 @@ function missingGates(path: string, gates: MergeGates): string[] {
   if (!gates.approvals.satisfied) missing.push(`${gates.approvals.count}/${gates.approvals.required} required approvals`);
   if (!gates.conflicts.satisfied) missing.push(conflictsLabel(gates));
   if (!gates.signatures.satisfied) missing.push(signaturesLabel(gates));
+  if (!gates.complexity.satisfied) missing.push(COMPLEXITY);
   if (gates.draft) missing.push("Still a draft");
   return missing;
 }

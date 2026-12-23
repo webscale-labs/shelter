@@ -77,6 +77,10 @@ use crate::server::project::Project;
 use crate::server::repo::backend::BACKEND_NAME;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::job;
+use crate::server::repo::job::Busy;
+use crate::server::repo::job::Cancelled;
+use crate::server::repo::job::JobError;
+use crate::server::repo::merges::TooComplex;
 use crate::server::repo::snapshot::RevsetContext;
 
 /// The operation metadata attribute that names the mirrored Shelter operation.
@@ -182,9 +186,16 @@ pub fn jj_err(err: impl std::error::Error) -> ApiError {
     ApiError::internal(format!("jj: {}", error_chain(&err)))
 }
 
-/// A backend error: `object_not_found` for a missing object, internal otherwise.
+/// A backend error: `object_not_found` for a missing object, `too_complex` for a merge that the
+/// server doesn't do ([`TooComplex`]), `timeout` for work that had to stop, `merges_busy` for
+/// work that found no room ([`Busy`]), internal otherwise.
 pub fn backend_err(err: BackendError) -> ApiError {
+    if let Some(err) = TooComplex::of(&err) {
+        return err.into();
+    }
     match &err {
+        BackendError::Other(other) if other.is::<Cancelled>() => JobError::TimedOut.into(),
+        BackendError::Other(other) if other.is::<Busy>() => Busy::new().into(),
         BackendError::ObjectNotFound {
             object_type, hash, ..
         } => ApiError::not_found(

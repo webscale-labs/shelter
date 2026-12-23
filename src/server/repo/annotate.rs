@@ -3,7 +3,7 @@
 //!
 //! - [`Snapshot::file_texts`]: the text of a path on either side of a commit's diff, as the diff
 //!   shows it: the `new` side is the commit's tree, the `old` side the merge of its parents' trees
-//!   ([`merge_commit_trees`]). A conflicted side is materialized with jj's diff-style markers, a
+//!   ([`merges::parent_tree`]), and too large where that is too complex. A conflicted side is materialized with jj's diff-style markers, a
 //!   symlink is its target, an absent path is empty. A side whose file terms are over
 //!   [`Limits::max_diff_side_bytes`](crate::server::project::Limits::max_diff_side_bytes) is not
 //!   read ([`FileText::TooLarge`]).
@@ -20,7 +20,9 @@
 //!
 //! Lines are 0-based here; the API numbers them from 1.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -36,18 +38,19 @@ use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::revset::ResolvedRevsetExpression;
-use jj_lib::revset::RevsetFilterPredicate;
 use jj_lib::store::Store;
 
 use crate::server::enums::DiffSide;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
-use crate::server::repo::diffs::parent_tree;
 use crate::server::repo::files::diff_content;
 use crate::server::repo::files::file_terms_size;
 use crate::server::repo::files::is_binary;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
+use crate::server::repo::lines;
+use crate::server::repo::merges;
+use crate::server::repo::merges::TooComplex;
 use crate::server::repo::snapshot::Snapshot;
 
 /// A path on one side of a commit's diff.
@@ -66,7 +69,7 @@ pub enum FileText {
     /// Binary content (see [`is_binary`]): it has no lines.
     Binary,
     /// Over [`Limits::max_diff_side_bytes`](crate::server::project::Limits::max_diff_side_bytes),
-    /// so it was not read.
+    /// or on a side that is too complex to merge ([`merges`]), so it was not read.
     TooLarge,
 }
 
@@ -94,7 +97,7 @@ pub enum Mapped {
     Line(usize),
     /// Changed or removed.
     Gone,
-    /// A side is binary or too large to read.
+    /// A side is binary or too large to read, or their lines are too complex to compare.
     Unreadable,
 }
 
@@ -149,7 +152,12 @@ impl Snapshot {
                 job::check()?;
                 mapped.push(match (&texts[0], &texts[1]) {
                     (FileText::Text(from), FileText::Text(to)) => {
-                        map_line(from, to, query.line).map_or(Mapped::Gone, Mapped::Line)
+                        match lines::Work::default().compare(&limits, from, to) {
+                            Ok(()) => {
+                                map_line(from, to, query.line).map_or(Mapped::Gone, Mapped::Line)
+                            }
+                            Err(_) => Mapped::Unreadable,
+                        }
                     }
                     _ => Mapped::Unreadable,
                 });
@@ -182,8 +190,11 @@ impl Snapshot {
                 .range(&ResolvedRevsetExpression::commits(vec![commit.clone()]));
             // The commits of the range that touched the path, newest first: the ones blame
             // visits besides `commit`.
-            let touching = domain.filtered(RevsetFilterPredicate::File(
+            let complex = Arc::new(AtomicBool::new(false));
+            let touching = domain.intersection(&merges::changes_noting_complex(
+                &repo,
                 FilesetExpression::file_path(path.clone()),
+                complex.clone(),
             ));
             let evaluated = touching.evaluate(repo.as_ref())?;
             let mut touched = Vec::new();
@@ -193,6 +204,9 @@ impl Snapshot {
                 touched.push(id?);
             }
             drop(stream);
+            if complex.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
 
             let head = store.get_commit_async(&commit).await.map_err(backend_err)?;
             let value = head.tree().path_value(&path).await.map_err(backend_err)?;
@@ -203,27 +217,68 @@ impl Snapshot {
                 return Ok(touched.into_iter().next().map(|origin| (origin, line)));
             }
 
-            // Every version blame reads: the parents of each commit it visits.
-            let mut checked = HashSet::from([commit.clone()]);
-            for id in std::iter::once(&commit).chain(&touched) {
-                let visited = store.get_commit_async(id).await.map_err(backend_err)?;
-                for parent in visited.parent_ids() {
-                    if !checked.insert(parent.clone()) {
+            // Every pair of versions that blame compares: a commit with the nearest ones below it
+            // that touched the path or are outside the range, which needn't be its parents.
+            job::stop_counting();
+            let visited = ResolvedRevsetExpression::commits(
+                std::iter::once(&commit).chain(&touched).cloned().collect(),
+            );
+            let visited = visited.evaluate(repo.as_ref())?;
+            let mut graph = visited.stream_graph();
+            let mut merged = 0u64;
+            while let Some(node) = graph.next().await {
+                let (id, edges) = node?;
+                let visited = store.get_commit_async(&id).await.map_err(backend_err)?;
+                let value = visited
+                    .tree()
+                    .path_value(&path)
+                    .await
+                    .map_err(backend_err)?;
+                let mut own = None;
+                for edge in &edges {
+                    job::check()?;
+                    let below = store
+                        .get_commit_async(&edge.target)
+                        .await
+                        .map_err(backend_err)?;
+                    let of_below = below.tree().path_value(&path).await.map_err(backend_err)?;
+                    let size = file_terms_size(store, &of_below).await?.unwrap_or(0);
+                    // Blame holds the versions below a merge all at once.
+                    merged += if edges.len() > 1 { size } else { 0 };
+                    if size > limits.max_diff_side_bytes || merged > limits.max_merge_path_bytes {
+                        return Ok(None);
+                    }
+                    if of_below == value {
                         continue;
                     }
-                    job::check()?;
-                    let parent = store.get_commit_async(parent).await.map_err(backend_err)?;
-                    let value = parent.tree().path_value(&path).await.map_err(backend_err)?;
-                    if file_terms_size(store, &value).await?.unwrap_or(0)
-                        > limits.max_diff_side_bytes
-                    {
-                        return Ok(None);
+                    let texts = async {
+                        if own.is_none() {
+                            let labels = visited.tree().labels().clone();
+                            own = Some(diff_content(store, &path, value.clone(), &labels).await?.0);
+                        }
+                        let labels = below.tree().labels().clone();
+                        diff_content(store, &path, of_below, &labels).await
+                    };
+                    match texts.await {
+                        Err(err) if merges::is_too_complex(&err) => return Ok(None),
+                        text => {
+                            let own = own.as_ref().expect("read above");
+                            if lines::Work::default()
+                                .compare(&limits, own, &text?.0)
+                                .is_err()
+                            {
+                                return Ok(None);
+                            }
+                        }
                     }
                 }
             }
+            drop(graph);
 
             let mut annotator = FileAnnotator::with_file_content(&commit, &path, text.to_vec());
-            annotator.compute(repo.as_ref(), &domain).await?;
+            annotator
+                .compute(repo.as_ref(), &ResolvedRevsetExpression::commits(touched))
+                .await?;
             job::check()?;
             let annotation = annotator.to_annotation();
             let (origin, _) = annotation.line_origins().nth(line).ok_or_else(|| {
@@ -246,7 +301,10 @@ async fn read_text(repo: &ReadonlyRepo, read: &TextRead, max_side: u64) -> ApiRe
         .map_err(backend_err)?;
     let tree = match read.side {
         DiffSide::New => commit.tree(),
-        DiffSide::Old => parent_tree(repo, &commit).await?,
+        DiffSide::Old => match merges::parent_tree(repo, &commit).await {
+            Err(err) if TooComplex::of(&err).is_some() => return Ok(FileText::TooLarge),
+            tree => tree.map_err(backend_err)?,
+        },
     };
     tree_text(store, &tree, &read.path, max_side).await
 }
@@ -262,7 +320,10 @@ async fn tree_text(
     if file_terms_size(store, &value).await?.unwrap_or(0) > max_side {
         return Ok(FileText::TooLarge);
     }
-    let (content, _) = diff_content(store, path, value, tree.labels()).await?;
+    let (content, _) = match diff_content(store, path, value, tree.labels()).await {
+        Err(err) if merges::is_too_complex(&err) => return Ok(FileText::TooLarge),
+        content => content?,
+    };
     if is_binary(&content) {
         return Ok(FileText::Binary);
     }

@@ -65,6 +65,8 @@ use crate::server::repo::files::file_terms_size;
 use crate::server::repo::files::is_binary_head;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
+use crate::server::repo::lines;
+use crate::server::repo::merges;
 use crate::server::repo::snapshot;
 use crate::server::repo::snapshot::ResolveError;
 use crate::server::repo::snapshot::Snapshot;
@@ -177,6 +179,10 @@ impl Snapshot {
         self.job(limits.revset_timeout, move |repo| async move {
             let store = repo.store();
             let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
+            job::count_reads(job::Reads::Diff);
+            merges::check_width(&commit.tree())
+                .await
+                .map_err(backend_err)?;
             let mut paths = Vec::new();
             for (path, value) in commit.tree().conflicts() {
                 job::check()?;
@@ -214,6 +220,7 @@ impl Snapshot {
         self.job(limits.revset_timeout, move |repo| async move {
             let store = repo.store();
             let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
+            job::count_reads(job::Reads::Diff);
             let tree = commit.tree();
             let value = tree.path_value(&path).await.map_err(backend_err)?;
             if value.is_resolved() || value.is_tree() {
@@ -285,12 +292,16 @@ pub(super) async fn conflict_data(
                     .ok_or_else(|| {
                         ApiError::internal(format!("{path:?} is not a conflict of files"))
                     })?;
-                content_regions(
-                    &file.contents,
-                    &file.labels,
-                    store.merge_options(),
-                    max_lines,
-                )?
+                let project = ShelterBackend::of(store).project().map_err(backend_err)?;
+                match lines::Work::default().merge(project.limits(), &file.contents) {
+                    Ok(()) => content_regions(
+                        &file.contents,
+                        &file.labels,
+                        store.merge_options(),
+                        max_lines,
+                    )?,
+                    Err(_) => (Vec::new(), true),
+                }
             }
         }
         ConflictKind::ModifyDelete

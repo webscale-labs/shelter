@@ -19,6 +19,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Weak;
+use std::task::Poll;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -102,7 +103,8 @@ impl ShelterBackend {
         }
     }
 
-    fn project(&self) -> BackendResult<Arc<Project>> {
+    /// The project whose objects it reads.
+    pub fn project(&self) -> BackendResult<Arc<Project>> {
         self.project
             .upgrade()
             .ok_or_else(|| BackendError::Other("the project was unloaded".into()))
@@ -129,6 +131,22 @@ impl ShelterBackend {
     /// An object the current job wrote.
     fn scratch(kind: ObjectKind, id: &[u8]) -> Option<Bytes> {
         job::current().and_then(|job| job.scratch().get(kind, id))
+    }
+
+    /// Counts the blob `id` of `path`, which jj is about to read, for the current job.
+    async fn count(&self, path: &RepoPath, id: &[u8]) -> BackendResult<()> {
+        let Some(job) = job::current() else {
+            return Ok(());
+        };
+        let project = self.project()?;
+        let size = match Self::stored_blob_kind(&project, id) {
+            Some(kind) => {
+                (project.payload_size(kind, id).await).map_err(|err| read_err(kind, id, err))?
+            }
+            // If it is nowhere, the read says so.
+            None => Self::scratch(ObjectKind::File, id).map_or(0, |payload| payload.len() as u64),
+        };
+        job.read(path, size)
     }
 
     /// The payload of an object, from the project if it has it, else from the scratch session.
@@ -211,10 +229,17 @@ impl ShelterBackend {
         let project = self.project()?;
         let id = Bytes::copy_from_slice(id);
         if project.has_object(ObjectKind::Tree, &id) {
-            return project
-                .read_tree(None, &id)
-                .await
-                .map_err(|err| read_err(ObjectKind::Tree, &id, err));
+            let of_tree = id.clone();
+            let mut read = Box::pin(async move { project.read_tree(None, &of_tree).await });
+            // jj reads trees ahead of what it diffs, and doesn't go on with those reads while it
+            // waits for a file. As a task of its own, a read that has to wait never keeps the
+            // database connection that the file needs.
+            let tree = match futures::poll!(&mut read) {
+                Poll::Ready(tree) => tree,
+                Poll::Pending => (tokio::spawn(read).await)
+                    .map_err(|err| read_err(ObjectKind::Tree, &id, err.to_string()))?,
+            };
+            return tree.map_err(|err| read_err(ObjectKind::Tree, &id, err));
         }
         let payload =
             Self::scratch(ObjectKind::Tree, &id).ok_or_else(|| not_found(ObjectKind::Tree, &id))?;
@@ -238,9 +263,7 @@ impl ShelterBackend {
                 "jj may only write objects inside a job (see `crate::server::repo::job`)",
             )
         })?;
-        job.scratch()
-            .insert(kind, &id, Bytes::from(payload))
-            .map_err(|err| write_err(kind, err))?;
+        job.scratch().insert(kind, &id, Bytes::from(payload))?;
         Ok(id)
     }
 
@@ -397,11 +420,17 @@ impl Backend for ShelterBackend {
 
     async fn read_file(
         &self,
-        _path: &RepoPath,
+        path: &RepoPath,
         id: &FileId,
     ) -> BackendResult<Pin<Box<dyn AsyncRead + Send>>> {
         self.check_id(id.as_bytes(), "file")?;
+        let job = job::current();
+        let version = job.as_ref().and_then(|job| job.next_version(path));
+        self.count(path, id.as_bytes()).await?;
         let payload = self.read_object(ObjectKind::File, id.as_bytes()).await?;
+        if let (Some(job), Some(version)) = (job, version) {
+            job.version(path, version, payload.clone())?;
+        }
         Ok(Box::pin(Cursor::new(payload)))
     }
 
@@ -418,8 +447,9 @@ impl Backend for ShelterBackend {
         Ok(FileId::new(self.keep(ObjectKind::File, bytes)?))
     }
 
-    async fn read_symlink(&self, _path: &RepoPath, id: &SymlinkId) -> BackendResult<String> {
+    async fn read_symlink(&self, path: &RepoPath, id: &SymlinkId) -> BackendResult<String> {
         self.check_id(id.as_bytes(), "symlink")?;
+        self.count(path, id.as_bytes()).await?;
         let payload = self.read_object(ObjectKind::Symlink, id.as_bytes()).await?;
         String::from_utf8(payload.to_vec()).map_err(|err| BackendError::InvalidUtf8 {
             object_type: "symlink".to_owned(),
@@ -465,6 +495,10 @@ impl Backend for ShelterBackend {
             ));
         }
         let tree = self.read_pb_tree(id.as_bytes()).await?;
+        if let Some(job) = job::current() {
+            let entry = |entry: &pb::TreeEntry| (entry.name.len() + self.id_len()) as u64;
+            job.read(path, tree.entries.iter().map(entry).sum())?;
+        }
         let mut entries = tree
             .entries
             .iter()

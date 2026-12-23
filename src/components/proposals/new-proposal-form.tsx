@@ -123,9 +123,11 @@ export function NewProposalForm({ path, bookmark, target, targets, preview, prev
           </div>
           <span role="status" className={cn(
             "text-caption",
-            switchingTo || !preview ? "text-muted-foreground" : preview.conflicted ? "text-destructive" : "text-success",
+            switchingTo || !preview ? "text-muted-foreground" : preview.conflicted || preview.too_complex ? "text-destructive" : "text-success",
           )}>
-            {switchingTo ? "Checking for conflicts…" : preview ? (preview.conflicted ? "Conflicts detected" : "No conflicts detected") : null}
+            {switchingTo ? "Checking for conflicts…" : !preview ? null
+              : preview.too_complex ? "Too complex to check for conflicts, or to merge here"
+              : preview.conflicted ? "Conflicts detected" : "No conflicts detected"}
           </span>
         </div>
         {previewError && !switchingTo && <p role="alert" className="text-caption text-destructive">{previewError}</p>}

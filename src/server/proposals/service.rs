@@ -69,8 +69,8 @@ use super::rows;
 use super::rows::Row;
 use super::stack;
 use super::stack::{
-    ChecksGate, ChecksStatus, CutProblem, DependencyGate, GroupStatus, MAX_STACK_COMMITS,
-    MergeGates, Partition, Stack, StackCommit,
+    ChecksGate, ChecksStatus, ComplexityGate, CutProblem, DependencyGate, GroupStatus,
+    MAX_STACK_COMMITS, MergeGates, Partition, Stack, StackCommit,
 };
 use super::threads::timed_out;
 use crate::AppState;
@@ -1561,15 +1561,18 @@ async fn evaluate(
     }
     head = head.or_else(|| latest.map(|revision| revision.head_commit_id.clone()));
     base = base.or_else(|| latest.map(|revision| revision.base_commit_id.clone()));
+    let mut complexity = ComplexityGate::default();
     let stack = match (&head, &base) {
         (Some(head), Some(base)) => {
-            let loaded = stack::load(
-                &inputs.snapshot,
-                &rows::commit_id(base)?,
-                &rows::commit_id(head)?,
-            )
-            .await;
-            match loaded {
+            let (base, head) = (rows::commit_id(base)?, rows::commit_id(head)?);
+            let loaded = async {
+                let stack = stack::load(&inputs.snapshot, &base, &head).await?;
+                if active {
+                    complexity = merge::complexity(&inputs.snapshot, &stack).await?;
+                }
+                Ok(stack)
+            };
+            match loaded.await {
                 Ok(mut stack) => {
                     stack
                         .verify_signatures(&state.db, &inputs.keys, &project_row.id)
@@ -1640,6 +1643,7 @@ async fn evaluate(
                 inputs.role,
                 &checks,
                 dependencies,
+                &complexity,
             );
         }
     }

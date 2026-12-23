@@ -40,7 +40,6 @@ use jj_lib::revset::RevsetAliasesMap;
 use jj_lib::revset::RevsetDiagnostics;
 use jj_lib::revset::RevsetEvaluationError;
 use jj_lib::revset::RevsetExtensions;
-use jj_lib::revset::RevsetFilterPredicate;
 use jj_lib::revset::RevsetParseContext;
 use jj_lib::revset::RevsetResolutionError;
 use jj_lib::revset::SymbolResolver;
@@ -58,7 +57,8 @@ use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::jj_repo::error_chain;
 use crate::server::repo::jj_repo::jj_err;
 use crate::server::repo::job;
-use crate::server::repo::job::{Cancelled, JobError};
+use crate::server::repo::job::{Cancelled, JobError, MERGES_BUSY};
+use crate::server::repo::merges;
 use crate::server::storage::{ProjectId, ProjectPath};
 
 /// Revset aliases, extensions and the ID prefix index of one jj repository.
@@ -188,7 +188,7 @@ impl From<JobError> for ResolveError {
     fn from(err: JobError) -> Self {
         match err {
             JobError::TimedOut => Self::Timeout,
-            err @ JobError::Failed(_) => Self::Internal(err.into()),
+            err @ (JobError::Failed(_) | JobError::Read(_)) => Self::Internal(err.into()),
         }
     }
 }
@@ -449,7 +449,8 @@ impl Snapshot {
     /// it is cheap to count ([`LogRead::count`]). With a `file`, the revset is narrowed to the
     /// commits that change that path or a path below it, as `jj log -r REVSET PATH` does; the
     /// filter is built from the repository path itself, so it needs no workspace (see the
-    /// module documentation of [`crate::server::reads`]). The root path narrows nothing.
+    /// module documentation of [`crate::server::reads`]). The root path narrows nothing. A merge
+    /// too complex for that ([`merges`]) is listed when it differs from each of its parents.
     pub async fn log(
         &self,
         revset: &str,
@@ -481,9 +482,8 @@ impl Snapshot {
             let started = Instant::now();
             let mut expression = parse(&repo, &revset)?;
             if let Some(file) = file {
-                expression = expression.filtered(RevsetFilterPredicate::File(
-                    FilesetExpression::prefix_path(file),
-                ));
+                let files = FilesetExpression::prefix_path(file);
+                expression = expression.intersection(&merges::changes(&repo.repo, files));
             }
             let evaluated = expression.evaluate(repo.repo.as_ref())?;
             futures::executor::block_on(async {
@@ -543,9 +543,9 @@ impl Snapshot {
         let file = file.to_owned();
         let timeout = self.timeout().min(LAST_CHANGE_TIMEOUT);
         let found = job::run(&self.project, Some(timeout), move || {
-            let expression = parse(&repo, &revset)?.filtered(RevsetFilterPredicate::File(
-                FilesetExpression::prefix_path(file),
-            ));
+            let files = FilesetExpression::prefix_path(file);
+            let expression =
+                parse(&repo, &revset)?.intersection(&merges::changes(&repo.repo, files));
             let evaluated = expression.evaluate(repo.repo.as_ref())?;
             futures::executor::block_on(async {
                 match evaluated.stream().next().await {
@@ -556,6 +556,7 @@ impl Snapshot {
         });
         match found.await {
             Err(ResolveError::Timeout) => Ok(None),
+            Err(ResolveError::Internal(err)) if err.code == MERGES_BUSY => Ok(None),
             found => found,
         }
     }
@@ -613,7 +614,8 @@ const MAX_REVSET_COST: u64 = 250_000;
 
 /// Parses `text` and resolves its symbols in `repo`. A revset longer than [`MAX_REVSET_LEN`],
 /// deeper than [`MAX_REVSET_DEPTH`], or costlier to parse than [`MAX_REVSET_COST`] is refused
-/// before jj sees it.
+/// before jj sees it. The filters of the result merge no more than the server allows
+/// ([`merges::guard`]).
 pub(super) fn parse(
     repo: &JjRepo,
     text: &str,
@@ -651,7 +653,8 @@ pub(super) fn parse(
         .map_err(|err| ResolveError::Parse(error_chain(&err)))?;
     let resolver = SymbolResolver::new(repo.repo.as_ref(), context.extensions.symbol_resolvers())
         .with_id_prefix_context(&context.id_prefix);
-    Ok(expression.resolve_user_expression(repo.repo.as_ref(), &resolver)?)
+    let expression = expression.resolve_user_expression(repo.repo.as_ref(), &resolver)?;
+    Ok(merges::guard(&repo.repo, &expression))
 }
 
 /// What [`measure`] tells of a revset.

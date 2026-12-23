@@ -176,9 +176,12 @@ use crate::server::proposals::service::ProposalPatch;
 use crate::server::proposals::service::{ProposalFilter, ProposalSort};
 use crate::server::proposals::threads;
 use crate::server::reads;
+use crate::server::reads::DiffView;
 use crate::server::releases;
 use crate::server::releases::{ReleaseBody, ReleasePatch};
 use crate::server::repo::files;
+use crate::server::repo::job::MERGES_BUSY;
+use crate::server::repo::merges;
 use crate::server::storage::ProjectPath;
 use crate::server::visitors;
 
@@ -202,7 +205,12 @@ pub fn error_response(err: ApiError) -> Response {
         message: &err.message,
         details: err.details.as_ref(),
     };
-    (err.status, Json(body)).into_response()
+    let mut response = (err.status, Json(body)).into_response();
+    if err.code == MERGES_BUSY {
+        let headers = response.headers_mut();
+        headers.insert(header::RETRY_AFTER, visitors::RETRY_AFTER);
+    }
+    response
 }
 
 fn json<T: Serialize>(value: &T) -> Response {
@@ -347,15 +355,17 @@ async fn resource(
             Ok(json(&reads::resolve(state, &path, &rev.join("/")).await?))
         }
         ["commits", id] => Ok(json(&reads::commit(state, &path, id).await?)),
-        ["diff", rev @ ..] if !rev.is_empty() => {
-            Ok(json(&reads::diff(state, &path, &rev.join("/")).await?))
-        }
+        ["diff", rev @ ..] if !rev.is_empty() => Ok(json(&comparison(
+            reads::diff(state, &path, &rev.join("/")).await?,
+        )?)),
         ["conflicts", rev] => Ok(json(&reads::conflicts(state, &path, rev).await?)),
         ["conflicts", rev, file @ ..] => {
             let detail = reads::conflict(state, &path, rev, &file.join("/")).await?;
             Ok(json(&detail))
         }
-        ["compare", from, to] => Ok(json(&reads::compare(state, &path, from, to).await?)),
+        ["compare", from, to] => Ok(json(&comparison(
+            reads::compare(state, &path, from, to).await?,
+        )?)),
         ["compare", from, to, "changes"] => {
             Ok(json(&compare::changes(state, &path, from, to).await?))
         }
@@ -388,6 +398,18 @@ fn check_visitor(parts: &[&str]) -> ApiResult<()> {
         ["files" | "raw" | "flake", rev, ..] => visitors::check_rev(None, Some(rev)),
         _ => Err(access::sign_in_required()),
     }
+}
+
+/// `diff`, or `422 too_complex` if the server doesn't compute it.
+fn comparison(diff: DiffView) -> ApiResult<DiffView> {
+    if diff.too_complex {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            merges::TOO_COMPLEX,
+            "too complex to compare here; `jj diff` in a clone shows it",
+        ));
+    }
+    Ok(diff)
 }
 
 /// The REST writes (`POST`, `PATCH`, `PUT`, `DELETE`) by `caller`, which the method files of

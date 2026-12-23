@@ -32,7 +32,7 @@ import { LinkedProposals } from "./linked-proposals";
 import { MergeSetControls } from "./merge-set";
 import { PersonAvatar } from "./person-avatar";
 import { RepoTag } from "./repo-tag";
-import { CHECKS, conflictsLabel, groupNumber, hiddenProposals, isActiveState, pendingCommentCount, proposalRef, signaturesLabel, unmergedGroups } from "./review-data";
+import { CHECKS, COMPLEXITY, conflictsLabel, groupNumber, hiddenProposals, isActiveState, pendingCommentCount, proposalRef, signaturesLabel, unmergedGroups } from "./review-data";
 import { ProposalChanges, ProposalEvolution, ProposalFiles } from "./review-tabs";
 import { CommitSignature } from "./signature";
 
@@ -347,6 +347,7 @@ function MergeStatus({ detail, path, next, links, hrefs, visiting }: { detail: P
           <Gate pass={gates.approvals.satisfied}>{gates.approvals.count}/{gates.approvals.required} required approvals{next.approved_by.length > 0 && ` · ${next.approved_by.join(", ")}`}</Gate>
           <Gate pass={gates.conflicts.conflicted_change_ids.length === 0}>{conflictsLabel(gates)}</Gate>
           <Gate pass={gates.signatures.unverified_change_ids.length === 0}><Signatures gates={gates} hrefs={hrefs} /></Gate>
+          {!gates.complexity.satisfied && <Gate pass={false}>{COMPLEXITY}</Gate>}
           {!gates.dependencies.satisfied
             ? <Gate pass={false}><Blocking path={path} gate={gates.dependencies} canEdit={detail.can_edit} /></Gate>
             : (links.hidden.depends_on > 0 || links.outgoing.some((link) => link.kind === "depends_on")) && <Gate pass>All dependencies merged</Gate>}

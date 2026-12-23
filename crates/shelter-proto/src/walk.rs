@@ -265,6 +265,82 @@ pub struct Planner<'a, S: ?Sized> {
 /// The trees at one path of the base roots, without the empty one.
 type BaseTrees = Arc<[Arc<pb::Tree>]>;
 
+/// From how many base trees on the walk collects [`InBases`] first: a lookup of each entry in each
+/// of them takes longer than one pass over all, as most of their entries are the same.
+const MANY_BASES: usize = 16;
+
+/// What the base trees have of the same kind at the name of one entry.
+#[derive(Clone, Default)]
+struct InBases {
+    /// The first file.
+    file: Option<Bytes>,
+    /// A symlink.
+    symlink: bool,
+    /// The same file or symlink.
+    same: bool,
+    /// The subtrees, without repeats that follow each other.
+    trees: Vec<Bytes>,
+}
+
+impl InBases {
+    fn all(tree: &pb::Tree, base_trees: &BaseTrees) -> Option<Vec<Self>> {
+        if base_trees.len() < MANY_BASES {
+            return None;
+        }
+        let mut found = vec![Self::default(); tree.entries.len()];
+        for_each_new_entry(base_trees, |base| {
+            let Some(index) = find_index(tree, &base.name, is_tree_entry(base)) else {
+                return;
+            };
+            let found = &mut found[index];
+            match (&tree.entries[index].value, &base.value) {
+                (Some(Value::File(file)), Some(Value::File(base))) => {
+                    found.same |= file.id == base.id;
+                    found.file.get_or_insert_with(|| base.id.clone());
+                }
+                (Some(Value::SymlinkId(id)), Some(Value::SymlinkId(base))) => {
+                    found.same |= id == base;
+                    found.symlink = true;
+                }
+                (Some(Value::TreeId(_)), Some(Value::TreeId(base))) => {
+                    found.trees.push(base.clone());
+                }
+                _ => {}
+            }
+        });
+        Some(found)
+    }
+}
+
+/// Visits the entries of `trees`, except those that the tree before has too.
+fn for_each_new_entry<'t>(trees: &'t [Arc<pb::Tree>], mut visit: impl FnMut(&'t pb::TreeEntry)) {
+    let mut before: &[pb::TreeEntry] = &[];
+    for tree in trees {
+        let mut rest = before.iter().peekable();
+        for entry in &tree.entries {
+            while let Some(old) = rest.peek() {
+                if *old == entry {
+                    break;
+                }
+                let order = git_name_cmp(
+                    old.name.as_bytes(),
+                    is_tree_entry(old),
+                    entry.name.as_bytes(),
+                    is_tree_entry(entry),
+                );
+                if order != std::cmp::Ordering::Less {
+                    break;
+                }
+                rest.next();
+            }
+            if rest.next_if(|old| *old == entry).is_none() {
+                visit(entry);
+            }
+        }
+        before = &tree.entries;
+    }
+}
+
 /// Tree reads spent per commit on expanding removed trees into
 /// [`MoveSources`].
 const MOVE_SOURCE_TREE_READS: usize = 4096;
@@ -339,6 +415,8 @@ struct Frame {
     /// Its delta base: the first of `base_trees`.
     base: Option<Bytes>,
     base_trees: BaseTrees,
+    /// What the base trees have for each entry, if they are many.
+    in_bases: Option<Vec<InBases>>,
     room: Room,
     /// Whether it is the Git tree of a conflicted commit.
     conflict: bool,
@@ -552,26 +630,23 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
                 Some(bases) => self.base_trees(&bases).await?,
                 None => known_trees.clone(),
             };
-            for base_tree in base_trees.iter() {
-                for base_entry in &base_tree.entries {
-                    let Some(base_value) = &base_entry.value else {
-                        continue;
-                    };
-                    let new_value =
-                        find_entry(&tree, &base_entry.name).and_then(|e| e.value.as_ref());
-                    let moved = match (base_value, new_value) {
-                        (_, None) => true,
-                        (Value::TreeId(_), Some(Value::TreeId(_))) => false,
-                        (Value::File(old), Some(Value::File(new))) => old.id != new.id,
-                        (Value::SymlinkId(old), Some(Value::SymlinkId(new))) => old != new,
-                        (Value::SubmoduleId(_), _) => false,
-                        _ => true,
-                    };
-                    if moved {
-                        moves.add(&base_entry.name, base_value, room);
-                    }
+            for_each_new_entry(&base_trees, |base_entry| {
+                let Some(base_value) = &base_entry.value else {
+                    return;
+                };
+                let new_value = find_entry(&tree, &base_entry.name).and_then(|e| e.value.as_ref());
+                let moved = match (base_value, new_value) {
+                    (_, None) => true,
+                    (Value::TreeId(_), Some(Value::TreeId(_))) => false,
+                    (Value::File(old), Some(Value::File(new))) => old.id != new.id,
+                    (Value::SymlinkId(old), Some(Value::SymlinkId(new))) => old != new,
+                    (Value::SubmoduleId(_), _) => false,
+                    _ => true,
+                };
+                if moved {
+                    moves.add(&base_entry.name, base_value, room);
                 }
-            }
+            });
             for entry in &tree.entries {
                 if let Some(Value::TreeId(tree_id)) = &entry.value {
                     stack.push((
@@ -594,11 +669,13 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
         Ok(self.known_trees.insert(trees).clone())
     }
 
-    /// Reads the trees `bases`, except the empty one.
+    /// Reads the trees `bases`, each once, except the empty one. Many parents often share a few
+    /// trees, and what the walk keeps of them ([`InBases`]) grows with each tree.
     async fn base_trees(&self, bases: &[Bytes]) -> Result<BaseTrees, WalkError> {
-        let mut trees = Vec::with_capacity(bases.len());
+        let mut trees = Vec::new();
+        let mut seen = HashSet::new();
         for base in bases {
-            if *base != self.empty_tree_id {
+            if *base != self.empty_tree_id && seen.insert(base) {
                 trees.push(self.source.tree(base).await?);
             }
         }
@@ -623,10 +700,13 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
             return Ok(());
         }
         let mut above: Vec<Frame> = Vec::new();
+        let tree = self.source.tree(&id).await?;
+        let base_trees = self.known_trees().await?;
         let mut frame = Frame {
-            tree: self.source.tree(&id).await?,
+            in_bases: InBases::all(&tree, &base_trees),
+            tree,
             base: self.first_base(&self.known_roots.ids),
-            base_trees: self.known_trees().await?,
+            base_trees,
             id,
             room: Room::ROOT,
             conflict,
@@ -651,10 +731,13 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
     }
 
     async fn open(&self, child: Child) -> Result<Frame, WalkError> {
+        let tree = self.source.tree(&child.id).await?;
+        let base_trees = self.base_trees(&child.bases).await?;
         Ok(Frame {
-            tree: self.source.tree(&child.id).await?,
+            in_bases: InBases::all(&tree, &base_trees),
+            tree,
             base: self.first_base(&child.bases),
-            base_trees: self.base_trees(&child.bases).await?,
+            base_trees,
             id: child.id,
             room: child.room,
             conflict: false,
@@ -679,6 +762,7 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
     ) -> Result<Option<Child>, WalkError> {
         let tree = frame.tree.clone();
         while let Some(entry) = tree.entries.get(frame.next) {
+            let in_bases = (frame.in_bases.as_mut()).map(|all| std::mem::take(&mut all[frame.next]));
             frame.next += 1;
             let name = &entry.name;
             let Some(value) = &entry.value else {
@@ -695,7 +779,10 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
             }
             match value {
                 Value::TreeId(id) => {
-                    let bases = subtrees_named(&frame.base_trees, name);
+                    let bases = match in_bases {
+                        Some(found) => found.trees,
+                        None => subtrees_named(&frame.base_trees, name),
+                    };
                     if bases.contains(id) {
                         continue;
                     }
@@ -734,18 +821,21 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
                     if self.emitted.contains_key(&key) {
                         continue;
                     }
-                    let mut base = None;
-                    let mut unchanged = false;
-                    for base_tree in frame.base_trees.iter() {
-                        if let Some(Value::File(base_file)) = find_value(base_tree, name) {
-                            if base_file.id == file.id {
-                                unchanged = true;
-                                break;
+                    let found = in_bases.unwrap_or_else(|| {
+                        let mut found = InBases::default();
+                        for base_tree in frame.base_trees.iter() {
+                            if let Some(Value::File(base)) = find_value(base_tree, name) {
+                                if base.id == file.id {
+                                    found.same = true;
+                                    break;
+                                }
+                                found.file.get_or_insert_with(|| base.id.clone());
                             }
-                            base.get_or_insert_with(|| base_file.id.clone());
                         }
-                    }
-                    if unchanged
+                        found
+                    });
+                    let base = found.file;
+                    if found.same
                         || (base.is_none() && self.move_source(key.0, &key.1).await?.is_some())
                     {
                         continue;
@@ -757,15 +847,19 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
                     if self.emitted.contains_key(&key) {
                         continue;
                     }
-                    let mut added = true;
-                    let mut unchanged = false;
-                    for base_tree in frame.base_trees.iter() {
-                        if let Some(Value::SymlinkId(base)) = find_value(base_tree, name) {
-                            added = false;
-                            unchanged |= base == id;
+                    let found = in_bases.unwrap_or_else(|| {
+                        let mut found = InBases::default();
+                        for base_tree in frame.base_trees.iter() {
+                            if let Some(Value::SymlinkId(base)) = find_value(base_tree, name) {
+                                found.symlink = true;
+                                found.same |= base == id;
+                            }
                         }
-                    }
-                    if unchanged || (added && self.move_source(key.0, &key.1).await?.is_some()) {
+                        found
+                    });
+                    if found.same
+                        || (!found.symlink && self.move_source(key.0, &key.1).await?.is_some())
+                    {
                         continue;
                     }
                     self.emit_blob(above, frame, key, None)?;
@@ -902,21 +996,27 @@ fn subtrees_named(trees: &[Arc<pb::Tree>], name: &str) -> Vec<Bytes> {
 
 /// Looks up an entry by name in a Git-ordered tree.
 fn find_entry<'t>(tree: &'t pb::Tree, name: &str) -> Option<&'t pb::TreeEntry> {
+    find_index(tree, name, false)
+        .or_else(|| find_index(tree, name, true))
+        .map(|index| &tree.entries[index])
+}
+
+/// The index of the entry `name` of a Git-ordered tree: of a tree, which sorts as `name/`, or of
+/// anything else.
+fn find_index(tree: &pb::Tree, name: &str, as_tree: bool) -> Option<usize> {
     if name.contains('/') {
         return None;
     }
-    let name = name.as_bytes();
-    // A tree sorts as `name/`, anything else as `name`.
-    let search = |as_tree: bool| {
-        tree.entries
-            .binary_search_by(|entry| {
-                git_name_cmp(entry.name.as_bytes(), is_tree_entry(entry), name, as_tree)
-            })
-            .ok()
-    };
-    search(false)
-        .or_else(|| search(true))
-        .map(|index| &tree.entries[index])
+    tree.entries
+        .binary_search_by(|entry| {
+            git_name_cmp(
+                entry.name.as_bytes(),
+                is_tree_entry(entry),
+                name.as_bytes(),
+                as_tree,
+            )
+        })
+        .ok()
 }
 
 /// The value of the entry `name` of a Git-ordered tree.

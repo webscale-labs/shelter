@@ -68,6 +68,7 @@ use crate::server::num::saturating_i64;
 use crate::server::projects::can_maintain;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
+use crate::server::repo::merges;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{ProposalReviewId, ThreadCommentId, UserId};
@@ -132,8 +133,9 @@ pub struct ProposalReviewProgress {
     /// Paths of the combined diff marked viewed whose content has not changed since.
     pub viewed_files: Vec<String>,
     pub files_viewed: i64,
-    /// Paths of the combined diff.
-    pub file_count: i64,
+    /// Paths of the combined diff; `None` when that is too complex
+    /// ([`merges`](crate::server::repo::merges)), or without a stack.
+    pub file_count: Option<i64>,
     /// Change IDs marked reviewed at their current commit, oldest first.
     pub reviewed_changes: Vec<String>,
     pub changes_reviewed: i64,
@@ -498,6 +500,12 @@ async fn combined_files(snapshot: &Snapshot, stack: &Stack) -> ApiResult<BTreeMa
             let store = repo.store();
             let base = store.get_commit_async(&base).await.map_err(backend_err)?;
             let head = store.get_commit_async(&head).await.map_err(backend_err)?;
+            job::count_reads(job::Reads::Diff);
+            for commit in [&base, &head] {
+                merges::check_width(&commit.tree())
+                    .await
+                    .map_err(backend_err)?;
+            }
             let mut stream = base.tree().diff_stream(&head.tree(), &EverythingMatcher);
             let mut files = BTreeMap::new();
             while let Some(entry) = stream.next().await {
@@ -528,12 +536,18 @@ async fn progress_of(
     let Some(stack) = &current.stack else {
         return Ok(ProposalReviewProgress::default());
     };
-    let files = combined_files(&current.snapshot, stack).await?;
+    let files = match combined_files(&current.snapshot, stack).await {
+        // The Files tab says so, and has no files to mark.
+        Err(err) if merges::is_too_complex(&err) => None,
+        files => Some(files?),
+    };
+    let file_count = files.as_ref().map(|files| saturating_i64(files.len()));
+    let files = files.unwrap_or_default();
     let mut changes: Vec<_> = stack.commits().iter().map(|c| &c.change_id).collect();
     changes.sort();
     changes.dedup();
     let totals = ProposalReviewProgress {
-        file_count: saturating_i64(files.len()),
+        file_count,
         change_count: saturating_i64(changes.len()),
         ..ProposalReviewProgress::default()
     };

@@ -16,6 +16,7 @@ import { LiningFigures } from "@/components/lining-figures";
 import { type Failed, Problem, errorMessage, settle } from "@/components/problem";
 import { SectionNav } from "@/components/shell/section-nav";
 import { Time } from "@/components/time";
+import { TooComplex } from "@/components/too-complex";
 import { ChangeId } from "@/components/ui/change-id";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -229,8 +230,8 @@ export async function ProposalFiles({ path, detail, searchParams, progress, visi
           <ChangeId id={range.from} prefixLength={0} aria-label="Copy base commit ID" className="text-caption" />
           <span aria-hidden>→</span>
           <ChangeId id={range.to} prefixLength={0} aria-label="Copy head commit ID" className="text-caption" />
-          <span aria-hidden>·</span>
-          {diffStats(diff)}
+          {!diff.tooComplex && <span aria-hidden>·</span>}
+          {!diff.tooComplex && diffStats(diff)}
         </p>
       </div>
       {(detail.groups.length > 1 || merged.length > 0) && (
@@ -277,7 +278,7 @@ export async function ProposalFiles({ path, detail, searchParams, progress, visi
   return (
     <StickyReviewHeader header={header}>
       <div className="flex min-w-0 flex-col items-start gap-4 lg:flex-row">
-        <FileTreePanel
+        {!diff.tooComplex && <FileTreePanel
           files={diff.files.map((file) => ({
             path: file.path,
             additions: file.additions,
@@ -291,10 +292,10 @@ export async function ProposalFiles({ path, detail, searchParams, progress, visi
           focus={focus}
           title={`${diff.files.length} ${plural(diff.files.length, "file")}`}
           summary={viewedEditable ? viewedLabel(progress) : undefined}
-        />
-        <div className="flex min-w-0 flex-1 flex-col gap-3">
+        />}
+        <div className="flex min-w-0 flex-1 flex-col gap-3 max-lg:w-full">
           {"failed" in loaded && <ThreadsFailed message={loaded.failed} />}
-          {diff.files.length === 0 ? (
+          {diff.tooComplex ? <TooComplex diff={diff} /> : diff.files.length === 0 ? (
             <EmptyState title="No changes">This scope changes no files against its base.</EmptyState>
           ) : (
             <ReviewDiff
@@ -597,9 +598,9 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
 
               <div className="flex flex-wrap items-center gap-3">
                 <span className="text-caption text-muted-foreground">
-                  {diff ? `${diff.files.length} ${plural(diff.files.length, "file")} in this view` : "No diff"}
+                  {diff && !diff.tooComplex ? `${diff.files.length} ${plural(diff.files.length, "file")} in this view` : "No diff"}
                 </span>
-                {diff && diffStats(diff)}
+                {diff && !diff.tooComplex && diffStats(diff)}
                 <SectionNav
                   label="Diff scope"
                   size="lg"
@@ -616,6 +617,8 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
 
               {diffError ? (
                 <Problem message={errorMessage(diffError)} />
+              ) : diff?.tooComplex ? (
+                <TooComplex diff={diff} />
               ) : diff ? (
                 <ReviewDiff
                   key={`${scope}:${toCommit}`}
@@ -733,7 +736,7 @@ function InterdiffCard({
           {interdiffStatusLabel(change.status)}
         </Badge>
         <span className="ms-auto text-caption text-muted-foreground">
-          {diff ? `${diff.files.length} ${plural(diff.files.length, "file")}` : "no diff"}
+          {diff && !diff.tooComplex ? `${diff.files.length} ${plural(diff.files.length, "file")}` : "no diff"}
         </span>
       </div>
       {diff === null ? (
@@ -742,6 +745,8 @@ function InterdiffCard({
             ? "No interdiff: the commit is unchanged apart from its parents."
             : "The interdiff stopped before this change."}
         </p>
+      ) : diff.tooComplex ? (
+        <div className="p-2.5"><TooComplex diff={diff} interdiff={diff.from !== null} /></div>
       ) : (
         <div className="p-2.5">
           <ReviewDiff

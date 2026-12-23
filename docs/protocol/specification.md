@@ -1973,7 +1973,10 @@ pushed to. A planner that builds a fetch response has no such limits.
 The work to merge parents or to simplify a conflict grows with the square of
 their number, and nothing can interrupt it. With 1,000 parents, the diff of a
 merge takes the server about 0.1 s, and with 10,000 it takes 8 s. The largest
-merge in the history of Linux has 66 parents. A merge of 1,000 commits that all
+merge in the history of Linux has 66 parents. Merges of other merges can
+still take more than that. No push is refused for it, but the server doesn't
+show or rebase what goes past its [limits of merges](../operations.md#limits-of-merges):
+its REST API answers `422 too_complex`. A merge of 1,000 commits that all
 change the same line is a conflict of 1,000 sides, so the second limit has the
 same number.
 

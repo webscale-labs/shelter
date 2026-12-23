@@ -34,7 +34,6 @@ use std::collections::HashSet;
 use jj_lib::backend::{ChangeId, CommitId};
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::Repo as _;
-use jj_lib::rewrite::rebase_to_dest_parent;
 
 use super::dto::ProposalRevisionView;
 use super::reviews;
@@ -49,6 +48,7 @@ use crate::server::error::{ApiError, ApiResult};
 use crate::server::reads::{CommitSummary, DiffView, diff_view};
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
+use crate::server::repo::merges::{self, TooComplex};
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
 
@@ -203,11 +203,14 @@ async fn classify(
                 let new = store.get_commit_async(&new).await.map_err(backend_err)?;
                 let moved = old.parent_ids() != new.parent_ids();
                 let same = old.description() == new.description()
-                    && rebase_to_dest_parent(repo.as_ref(), &[old], &new)
-                        .await
-                        .map_err(backend_err)?
-                        .tree_ids()
-                        == new.tree().tree_ids();
+                    && match merges::rebase_to_dest_parent(repo.as_ref(), &old, &new).await {
+                        // Nobody can tell, so it counts as changed.
+                        Err(err) if TooComplex::of(&err).is_some() => false,
+                        rebased => {
+                            let rebased = rebased.map_err(backend_err)?;
+                            rebased.tree_ids() == new.tree().tree_ids()
+                        }
+                    };
                 relations.push(Relation { moved, same });
             }
             let mut descriptions = Vec::with_capacity(describe.len());
@@ -410,26 +413,21 @@ enum Entry<'a> {
 /// The diff of an `added` change.
 async fn added_diff(snapshot: &Snapshot, new: &CommitId) -> ApiResult<DiffView> {
     let info = snapshot.commit(new).await?;
-    let diff = snapshot.commit_diff(new).await?;
-    Ok(diff_view(
-        snapshot.op_seq(),
-        None,
-        CommitSummary::from(&info),
-        diff,
-    ))
+    let diff = snapshot.commit_diff(new).await;
+    diff_view(snapshot.op_seq(), None, CommitSummary::from(&info), diff)
 }
 
 /// The interdiff of a `changed` change.
 async fn changed_diff(snapshot: &Snapshot, old: &CommitId, new: &CommitId) -> ApiResult<DiffView> {
     let old_info = snapshot.commit(old).await?;
     let new_info = snapshot.commit(new).await?;
-    let diff = snapshot.interdiff(old, new).await?;
-    Ok(diff_view(
+    let diff = snapshot.interdiff(old, new).await;
+    diff_view(
         snapshot.op_seq(),
         Some(CommitSummary::from(&old_info)),
         CommitSummary::from(&new_info),
         diff,
-    ))
+    )
 }
 
 /// The interdiff of proposal `#number` from revision `from` (default: the one before `to`) to

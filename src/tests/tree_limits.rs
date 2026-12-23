@@ -401,7 +401,8 @@ async fn a_path_that_no_commit_can_have_is_refused() {
 /// merges their two common ancestors, and so on down to the root.
 #[tokio::test]
 async fn a_history_of_crossing_merges_is_read() {
-    const LEVELS: usize = 10_000;
+    // Each level adds two terms to the merge of the sides: this is the most that fits.
+    const LEVELS: usize = 1_998;
     let f = ProjectFixture::new(PATH).await;
     let mut objects = Objects::new();
     let trees = [["f", "one\n"], ["f", "two\n"]]
@@ -418,4 +419,13 @@ async fn a_history_of_crossing_merges_is_read() {
     f.push(objects, vec![update("main", None, Some(&merge))]).await;
     let (status, diff) = f.rest(&f.alice, "GET", "diff/main", &[], None).await;
     assert_eq!(status, StatusCode::OK, "{diff}");
+    // One level more has two terms more than the server merges.
+    let [one, two] = &sides;
+    let mut objects = Objects::new();
+    let next = objects.commit(3, &[one, two], &trees[0], "one more");
+    let other = objects.commit(3, &[two, one], &trees[1], "two more");
+    let over = objects.commit(4, &[&next, &other], &trees[0], "over");
+    f.push(objects, vec![update("over", None, Some(&over))]).await;
+    let (status, diff) = f.rest(&f.alice, "GET", "diff/over", &[], None).await;
+    assert_eq!((status, &diff["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &"too_complex".into()));
 }

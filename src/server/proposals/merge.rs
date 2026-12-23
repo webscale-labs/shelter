@@ -24,7 +24,7 @@
 //!    sit where they belong are kept: a group whose base is the target is fast-forwarded, so its
 //!    commits (and signatures) stay; so does a root of the stack that has the target among its
 //!    parents. With `rebase`, every other commit of the landed groups is
-//!    rebased with `jj_lib::rewrite` (change IDs kept): a commit with no parent in the stack
+//!    rebased as jj does it ([`merges::rebase`], change IDs kept): a commit with no parent in the stack
 //!    moves onto the target, the others onto their rewritten parents. With `squash`, each group
 //!    becomes one new commit on the target whose tree is the 3-way merge of the target with the
 //!    group's changes (its tip against the merged parents outside the group), described by the
@@ -37,7 +37,8 @@
 //!    `409 merge_conflict` (`details.paths`); with `trunk_merge_changes_signed` but not
 //!    `trunk_merge_server_signed`, a merge that rewrites a landed commit is
 //!    `409 signature_required`. The job's scratch session ends with it, so the job hands back
-//!    the objects it wrote.
+//!    the objects it wrote. A merge or rebase past the limits of [`merges`] is `422 too_complex`,
+//!    and nothing lands; where the stack alone shows that, the gates already say so.
 //! 3. **Publish**: the objects are packed and ingested, the intent is stored in
 //!    `proposals.pending_merge` ([`PendingMerge`], G5), and one operation is published with
 //!    [`Authority::Server`]: the target bookmark moves (compare-and-swap) to the new target; the
@@ -95,11 +96,9 @@ use chrono::Utc;
 use jj_lib::backend::{CommitId, Signature, Timestamp};
 use jj_lib::commit::Commit;
 use jj_lib::commit_builder::CommitBuilder;
-use jj_lib::merge::Merge;
-use jj_lib::merged_tree::MergedTree;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo::{MutableRepo, Repo as _};
-use jj_lib::rewrite::{CommitRewriter, merge_commit_trees};
+use jj_lib::rewrite::CommitRewriter;
 use jj_lib::signing::SignBehavior;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
@@ -119,7 +118,7 @@ use super::indexer;
 use super::links;
 use super::rows;
 use super::service;
-use super::stack::{ChecksStatus, Group, MergeGates, Stack};
+use super::stack::{ChecksStatus, ComplexityGate, Group, MergeGates, Stack, StackCommit};
 use crate::AppState;
 use crate::server::auth;
 use crate::server::entities::{
@@ -137,8 +136,11 @@ use crate::server::project::Project;
 use crate::server::project::SERVER_CLIENT;
 use crate::server::push;
 use crate::server::push::{Authority, PushContext};
+use crate::server::reads::Memoized;
 use crate::server::repo::jj_repo::{backend_err, jj_err};
 use crate::server::repo::job;
+use crate::server::repo::merges;
+use crate::server::repo::merges::TooComplex;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::server_signing::{self, ServerSigner};
 use crate::server::storage::ProjectPath;
@@ -1048,6 +1050,9 @@ fn blockers(gates: &MergeGates) -> Vec<Cow<'static, str>> {
             .into(),
         );
     }
+    if !gates.complexity.satisfied {
+        reasons.push("is too complex to rebase here".into());
+    }
     if gates.draft {
         reasons.push("is a draft".into());
     }
@@ -1138,6 +1143,25 @@ fn pending_commit(old: &Commit, new: &Commit) -> PendingCommit {
 /// Lands `landed` (the first groups of `stack`) and rebases the rest, as a job on `snapshot`
 /// (step 2 of the module documentation).
 async fn rewrite(
+    snapshot: &Snapshot,
+    stack: &Stack,
+    landed: &[Group],
+    strategy: ProposalMergeStrategy,
+    message: Option<String>,
+    committer: Signature,
+    signing: Option<SigningPlan>,
+) -> ApiResult<Rewritten> {
+    let rewritten = rewrite_now(
+        snapshot, stack, landed, strategy, message, committer, signing,
+    );
+    match strategy {
+        ProposalMergeStrategy::Rebase => remembered(snapshot, stack, rewritten).await,
+        // It merges the groups as a whole, which may work where a rebase doesn't.
+        ProposalMergeStrategy::Squash => rewritten.await,
+    }
+}
+
+async fn rewrite_now(
     snapshot: &Snapshot,
     stack: &Stack,
     landed: &[Group],
@@ -1277,6 +1301,9 @@ async fn rewrite(
             let mut paths = BTreeSet::new();
             let mut truncated = false;
             for commit in landed_new.iter().filter(|commit| commit.has_conflict()) {
+                merges::check_width(&commit.tree())
+                    .await
+                    .map_err(backend_err)?;
                 for (path, _) in commit.tree().conflicts() {
                     job::check()?;
                     if paths.len() == max_paths {
@@ -1318,7 +1345,7 @@ pub(super) async fn preview_conflicts(snapshot: &Snapshot, stack: &Stack) -> Api
     let base = stack.base().clone();
     let repo = snapshot.repo().clone();
     let project = snapshot.project();
-    job::run(project, Some(project.limits().revset_timeout), move || {
+    let rebased = job::run(project, Some(project.limits().revset_timeout), move || {
         futures::executor::block_on(async {
             let mut tx = repo.start_transaction();
             let in_stack: HashSet<&CommitId> = ids.iter().collect();
@@ -1349,8 +1376,8 @@ pub(super) async fn preview_conflicts(snapshot: &Snapshot, stack: &Stack) -> Api
             }
             Ok(false)
         })
-    })
-    .await
+    });
+    remembered(snapshot, stack, rebased).await
 }
 
 /// Whether landing all of `stack` with the `rebase` strategy keeps every commit: each one has a
@@ -1360,6 +1387,73 @@ pub(super) fn keeps_commits(stack: &Stack) -> bool {
         (commit.parents.iter())
             .any(|parent| parent == stack.base() || stack.index_of(parent).is_some())
     })
+}
+
+/// Whether a merge can rebase `stack`: not if the parents of one of its changes are too complex to
+/// merge ([`merges::too_complex`]), or if a rebase of it was refused before ([`remembered`]). It
+/// can if it keeps every commit.
+pub(super) async fn complexity(snapshot: &Snapshot, stack: &Stack) -> ApiResult<ComplexityGate> {
+    let is_merge = |commit: &StackCommit| commit.parents.len() > 1;
+    if keeps_commits(stack) {
+        return Ok(ComplexityGate::default());
+    }
+    let mut complex = Vec::new();
+    if stack.commits().iter().any(is_merge) {
+        let args = (stack.base().hex(), stack.head().hex());
+        let memoized = Memoized::at(snapshot);
+        let found = memoized.read("complex_merges", &args, async {
+            let (ids, changes): (Vec<_>, Vec<_>) = (stack.commits().iter())
+                .filter(|commit| is_merge(commit))
+                .map(|commit| (commit.commit_id.clone(), commit.change_id.reverse_hex()))
+                .unzip();
+            let repo = snapshot.repo().clone();
+            let project = snapshot.project();
+            let timeout = project.limits().revset_timeout;
+            let found = job::run(project, Some(timeout), move || {
+                futures::executor::block_on(merges::too_complex(repo.as_ref(), &ids))
+                    .map_err(backend_err)
+            });
+            let found = found.await?;
+            Ok::<Vec<String>, ApiError>(
+                (changes.into_iter().zip(found))
+                    .filter_map(|(change, complex)| complex.then_some(change))
+                    .collect(),
+            )
+        });
+        complex = found.await?;
+    }
+    Ok(ComplexityGate {
+        satisfied: complex.is_empty() && !is_refused(snapshot, stack),
+        complex_change_ids: complex,
+    })
+}
+
+fn refused_key(stack: &Stack) -> (CommitId, CommitId) {
+    (stack.base().clone(), stack.head().clone())
+}
+
+fn is_refused(snapshot: &Snapshot, stack: &Stack) -> bool {
+    let refused = &snapshot.project().caches().refused_rebases;
+    refused.lock().contains(&refused_key(stack))
+}
+
+/// Runs `rebase`, which rebases all of `stack`, unless it was refused as too complex before, which
+/// is remembered: how large the files are and how their lines differ only shows on the way.
+async fn remembered<T>(
+    snapshot: &Snapshot,
+    stack: &Stack,
+    rebase: impl Future<Output = ApiResult<T>>,
+) -> ApiResult<T> {
+    let refused = &snapshot.project().caches().refused_rebases;
+    let before = refused.lock().get(&refused_key(stack)).copied();
+    if let Some(reason) = before {
+        return Err(reason.into());
+    }
+    let result = rebase.await;
+    if let Some(reason) = result.as_ref().err().and_then(TooComplex::of_api) {
+        refused.lock().put(refused_key(stack), reason);
+    }
+    result
 }
 
 /// Rebases `old` onto the rewritten versions of its parents in the stack (`mapping`), or onto
@@ -1400,8 +1494,8 @@ async fn rebase(
     if !rewriter.parents_changed() {
         return Ok(None);
     }
-    let builder = rewriter
-        .rebase()
+    let new_parents = rewriter.new_parents().to_vec();
+    let builder = merges::rebase(mut_repo, old, new_parents)
         .await
         .map_err(backend_err)?
         .set_committer(committer.clone());
@@ -1455,21 +1549,24 @@ async fn squash(
     for id in &outside {
         outside_commits.push(store.get_commit_async(id).await.map_err(backend_err)?);
     }
-    let base_tree = merge_commit_trees(mut_repo, &outside_commits)
+    let base_tree = merges::merge_commit_trees(mut_repo, &outside_commits)
         .await
         .map_err(backend_err)?;
     let target = store.get_commit_async(onto).await.map_err(backend_err)?;
-    let tree = MergedTree::merge(Merge::from_vec(vec![
-        (
-            target.tree(),
-            format!("{} (merge target)", target.conflict_label()),
-        ),
-        (base_tree, "parents of the merge group".to_owned()),
-        (
-            tip.tree(),
-            format!("{} (merge group)", tip.conflict_label()),
-        ),
-    ]))
+    let tree = merges::merge_three(
+        mut_repo,
+        [
+            (
+                target.tree(),
+                format!("{} (merge target)", target.conflict_label()),
+            ),
+            (base_tree, "parents of the merge group".to_owned()),
+            (
+                tip.tree(),
+                format!("{} (merge group)", tip.conflict_label()),
+            ),
+        ],
+    )
     .await
     .map_err(backend_err)?;
     let description = match message {

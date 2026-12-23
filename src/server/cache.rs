@@ -10,6 +10,7 @@ use bytes::Bytes;
 use lru::LruCache;
 use parking_lot::Mutex;
 
+use crate::server::error::{ApiError, ApiResult};
 use crate::server::storage::ProjectId;
 
 /// An LRU cache of [`Bytes`] values that evicts by total size.
@@ -68,7 +69,8 @@ impl<K: Hash + Eq> ByteLru<K> {
 /// invalidation pass runs: a stale entry only takes memory until its eviction.
 ///
 /// One read of each key runs at a time: a caller that finds a running fill awaits its result
-/// instead of starting its own. The fill's sender lives only in the future that runs the read:
+/// instead of starting its own, also when that is an error. An error is not stored, so the next
+/// caller after that runs the read again. The fill's sender lives only in the future that runs the read:
 /// when a caller is canceled, its strong reference dies with it, so the next caller finds no
 /// running fill and runs the read itself.
 pub struct ReadCache {
@@ -78,7 +80,7 @@ pub struct ReadCache {
 
 struct ReadCacheInner {
     map: LruCache<ReadKey, ReadEntry>,
-    fills: HashMap<ReadKey, Weak<tokio::sync::watch::Sender<Option<ReadEntry>>>>,
+    fills: HashMap<ReadKey, Weak<tokio::sync::watch::Sender<Option<Fill>>>>,
 }
 
 /// One memoized read: which method of which project with which JSON arguments.
@@ -95,6 +97,24 @@ struct ReadEntry {
     op_seq: u64,
     cache_id: u64,
     value: serde_json::Value,
+}
+
+/// How a fill ended, for those who wait for it: the entry it stored, or the error of a read at that
+/// operation and generation.
+#[derive(Clone)]
+enum Fill {
+    Stored(ReadEntry),
+    Failed(u64, u64, ApiError),
+}
+
+impl Fill {
+    /// The answer to a caller at `op_seq` of `cache_id`; `None` if the fill was for another one.
+    fn answer(self, op_seq: u64, cache_id: u64) -> Option<ApiResult<serde_json::Value>> {
+        match self {
+            Self::Stored(entry) => entry.at(op_seq, cache_id).then_some(Ok(entry.value)),
+            Self::Failed(seq, id, err) => ((seq, id) == (op_seq, cache_id)).then_some(Err(err)),
+        }
+    }
 }
 
 impl ReadEntry {
@@ -126,34 +146,29 @@ impl ReadCache {
 
     /// The memoized JSON of the read `key` at the operation `op_seq` of `cache_id`: its stored
     /// entry, or the result of running `read` once for every caller that asks while it runs.
-    /// `read` answers `None` for a result to give the caller directly rather than memoize, such
-    /// as an error the caller rethrows.
+    /// They all get its error too.
     pub async fn once(
         &self,
         key: ReadKey,
         op_seq: u64,
         cache_id: u64,
-        read: impl Future<Output = Option<serde_json::Value>>,
-    ) -> Option<serde_json::Value> {
+        read: impl Future<Output = ApiResult<serde_json::Value>>,
+    ) -> ApiResult<serde_json::Value> {
         let mut inner = self.inner.lock().await;
         if let Some(entry) = inner.entry(&key, op_seq, cache_id) {
-            return Some(entry.value);
+            return Ok(entry.value);
         }
         let running = inner.fills.get(&key).and_then(Weak::upgrade);
         if let Some(running) = running {
             drop(inner);
             let mut receive = running.subscribe();
             loop {
-                if let Some(entry) = receive
-                    .borrow_and_update()
-                    .clone()
-                    .filter(|entry| entry.at(op_seq, cache_id))
-                {
-                    return Some(entry.value);
+                let ended = receive.borrow_and_update().clone();
+                if let Some(answer) = ended.and_then(|fill| fill.answer(op_seq, cache_id)) {
+                    return answer;
                 }
-                // A fill that ends without an entry for this operation sends `None`, which the
-                // borrow above does not match; a canceled fill drops its sender, which `changed`
-                // reports as an error. Either way, the read runs again below.
+                // A fill for another operation doesn't match; a canceled fill drops its sender,
+                // which `changed` reports as an error. Either way, the read runs again below.
                 if receive.changed().await.is_err() {
                     break;
                 }
@@ -162,7 +177,7 @@ impl ReadCache {
             // an entry this caller can use.
             inner = self.inner.lock().await;
             if let Some(entry) = inner.entry(&key, op_seq, cache_id) {
-                return Some(entry.value);
+                return Ok(entry.value);
             }
         }
         // The fill is recorded under the guard this caller holds, so no second caller can start
@@ -173,11 +188,14 @@ impl ReadCache {
         inner.fills.insert(key.clone(), Arc::downgrade(&send));
         drop(inner);
         let value = read.await;
-        let stored = value.clone().map(|value| ReadEntry {
-            op_seq,
-            cache_id,
-            value,
-        });
+        let fill = match &value {
+            Ok(value) => Fill::Stored(ReadEntry {
+                op_seq,
+                cache_id,
+                value: value.clone(),
+            }),
+            Err(err) => Fill::Failed(op_seq, cache_id, err.clone()),
+        };
         let mut inner = self.inner.lock().await;
         if inner
             .fills
@@ -186,8 +204,8 @@ impl ReadCache {
             .is_some_and(|running| Arc::ptr_eq(&running, &send))
         {
             inner.fills.remove(&key);
-            let _ = send.send(stored.clone());
-            if let Some(entry) = stored {
+            let _ = send.send(Some(fill.clone()));
+            if let Fill::Stored(entry) = fill {
                 inner.map.put(key, entry);
                 while inner.map.len() > self.entries {
                     inner.map.pop_lru();
@@ -237,12 +255,12 @@ mod tests {
         let value = cache
             .once(key("outer"), 1, 1, async {
                 let inner = cache
-                    .once(key("inner"), 1, 1, async { Some(serde_json::json!(2)) })
+                    .once(key("inner"), 1, 1, async { Ok(serde_json::json!(2)) })
                     .await;
-                Some(serde_json::json!(inner.unwrap().as_i64().unwrap() + 1))
+                Ok(serde_json::json!(inner?.as_i64().unwrap() + 1))
             })
             .await;
-        assert_eq!(value, Some(serde_json::json!(3)));
+        assert_eq!(value.unwrap(), serde_json::json!(3));
     }
 
     /// Concurrent askers of one key run the read once and share its answer.
@@ -253,15 +271,33 @@ mod tests {
         let read = async || {
             runs.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            Some(serde_json::json!("done"))
+            Ok(serde_json::json!("done"))
         };
         let (a, b) = tokio::join!(
             cache.once(key("shared"), 1, 1, read()),
             cache.once(key("shared"), 1, 1, read()),
         );
-        assert_eq!(a, Some(serde_json::json!("done")));
-        assert_eq!(b, Some(serde_json::json!("done")));
+        assert_eq!(a.unwrap(), serde_json::json!("done"));
+        assert_eq!(b.unwrap(), serde_json::json!("done"));
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// Those who wait for a read that fails get its error, and the next one runs it again.
+    #[tokio::test]
+    async fn a_failed_fill_answers_those_who_wait() {
+        let cache = ReadCache::new(8);
+        let runs = AtomicUsize::new(0);
+        let read = async || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Err(ApiError::internal("no"))
+        };
+        let ask = || cache.once(key("shared"), 1, 1, read());
+        let (a, b, c) = tokio::join!(ask(), ask(), ask());
+        assert!([a, b, c].iter().all(Result::is_err));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(ask().await.is_err());
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
     /// An entry answers only at the operation and generation it read.
@@ -269,14 +305,14 @@ mod tests {
     async fn a_later_operation_misses() {
         let cache = ReadCache::new(8);
         let first = cache
-            .once(key("refs"), 1, 1, async { Some(serde_json::json!("one")) })
+            .once(key("refs"), 1, 1, async { Ok(serde_json::json!("one")) })
             .await;
-        assert_eq!(first, Some(serde_json::json!("one")));
+        assert_eq!(first.unwrap(), serde_json::json!("one"));
         let second = cache
-            .once(key("refs"), 2, 1, async { Some(serde_json::json!("two")) })
+            .once(key("refs"), 2, 1, async { Ok(serde_json::json!("two")) })
             .await;
-        assert_eq!(second, Some(serde_json::json!("two")));
-        let again = cache.once(key("refs"), 2, 1, async { None }).await;
-        assert_eq!(again, Some(serde_json::json!("two")));
+        assert_eq!(second.unwrap(), serde_json::json!("two"));
+        let again = cache.once(key("refs"), 2, 1, async { Err(ApiError::internal("no")) });
+        assert_eq!(again.await.unwrap(), serde_json::json!("two"));
     }
 }

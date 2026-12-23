@@ -30,6 +30,7 @@ use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
 use crate::server::reads;
 use crate::server::repo::diffs::FileDiff;
+use crate::server::repo::merges;
 use crate::server::repo::snapshot::{CommitInfo, Snapshot};
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{ProjectId, UserId};
@@ -104,6 +105,9 @@ pub struct ProposalPreview {
     pub body: String,
     /// An existing change is conflicted or rebasing the stack onto the target introduces a conflict.
     pub conflicted: bool,
+    /// Rebasing the stack onto the target is too complex for the server
+    /// ([`merges`](crate::server::repo::merges)), so nobody can merge it here as it is.
+    pub too_complex: bool,
 }
 
 /// Most bookmarks [`index`] offers to propose.
@@ -254,7 +258,10 @@ pub(super) async fn preview(
             format!("the changes are already in {to_bookmark}"),
         ));
     }
-    let conflicted = merge::preview_conflicts(&snapshot, &stack).await?;
+    let (conflicted, too_complex) = match merge::preview_conflicts(&snapshot, &stack).await {
+        Err(err) if merges::is_too_complex(&err) => (false, true),
+        conflicted => (conflicted?, false),
+    };
     let (commits, title, body) = preview_commits(&snapshot, &stack).await?;
     Ok(ProposalPreview {
         bookmark: bookmark.to_owned(),
@@ -263,6 +270,7 @@ pub(super) async fn preview(
         title,
         body,
         conflicted,
+        too_complex,
     })
 }
 

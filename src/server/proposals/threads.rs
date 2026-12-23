@@ -79,7 +79,7 @@ use crate::server::enums::{DiffSide, ProposalGroupState, ProposalMergeStrategy};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
 use crate::server::repo::annotate::{FileText, LineQuery, Mapped, TextRead, line_count};
-use crate::server::repo::job::JobError;
+use crate::server::repo::job::{JobError, MERGES_BUSY};
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
 use crate::server::typeid::{ProposalDiffCommentId, ProposalDiffThreadId, ProposalId, UserId};
@@ -151,7 +151,7 @@ impl Budget {
 
 /// Whether `err` is a deadline that passed.
 pub(super) fn timed_out(err: &ApiError) -> bool {
-    err.code == "timeout"
+    ["timeout", MERGES_BUSY].contains(&err.code)
 }
 
 /// One comment of a thread.

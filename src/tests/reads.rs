@@ -42,6 +42,7 @@ use crate::server::project::Limits;
 use crate::server::project::Project;
 use crate::server::repo::backend::ShelterBackend;
 use crate::server::repo::jj_repo;
+use crate::server::repo::merges::TooComplex;
 use crate::server::repo::job;
 use crate::server::repo::snapshot::ResolveError;
 use crate::server::repo::snapshot::Snapshot;
@@ -1073,11 +1074,14 @@ async fn scratch_writes_stay_within_one_budget_and_end_with_the_job() {
             assert_eq!(backend.write_file(root, &mut again).await.unwrap(), id);
             let mut second: &[u8] = &[b'y'; 600];
             let err = backend.write_file(root, &mut second).await.unwrap_err();
-            assert!(
-                jj_repo::error_chain(&err).contains("scratch budget"),
-                "{}",
-                jj_repo::error_chain(&err)
-            );
+            assert_eq!(TooComplex::of(&err), Some(TooComplex::Bytes));
+            // Room that others take may be free the next time.
+            let other = inside.clone();
+            let mut third: &[u8] = &[b'z'; 300];
+            other.reserve(200).unwrap();
+            let err = backend.write_file(root, &mut third).await.unwrap_err();
+            assert_eq!(jj_repo::backend_err(err).code, "merges_busy");
+            other.release(200);
             // Nothing was evicted.
             let mut read = Vec::new();
             backend

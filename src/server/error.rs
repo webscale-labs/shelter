@@ -20,10 +20,12 @@ use treat::axum::response::Response;
 use treat::{ErrorCode, FailureStatus};
 
 use crate::server::api::MessageName;
-use crate::server::repo::job::{Cancelled, JobError};
+use crate::server::repo::job::{Cancelled, JobError, MERGES_BUSY};
+use crate::server::repo::merges::TOO_COMPLEX;
 use crate::server::visitors;
 
-/// The server errors of all Treat calls since the start, but not those of [`visitors::BUSY`].
+/// The server errors of all Treat calls since the start, but not those of [`visitors::BUSY`], and
+/// each [`Busy`](crate::server::repo::job::Busy).
 #[cfg(not(test))]
 static SERVER_ERRORS: AtomicU64 = AtomicU64::new(0);
 
@@ -38,6 +40,11 @@ fn error_count() -> &'static AtomicU64 {
     SERVER_ERRORS.with(|count| *count)
 }
 
+/// Changes [`server_errors`] for a failure that a read may show without failing itself.
+pub fn count_server_error() {
+    error_count().fetch_add(1, Ordering::Relaxed);
+}
+
 /// A count that changes when a Treat call fails with a server error, such as a read that took too
 /// long. A page that rendered meanwhile may show it ([`crate::server::page_cache`]). A visitor who
 /// had to wait too long marks their own page instead, as many may at once.
@@ -45,7 +52,7 @@ pub fn server_errors() -> u64 {
     error_count().load(Ordering::Relaxed)
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[error("{status} ({code}): {message}")]
 pub struct ApiError {
     pub status: StatusCode,
@@ -129,7 +136,7 @@ impl treat::IntoError for ApiError {
     fn into_error(self) -> treat::Error {
         let error = if self.status.is_server_error() {
             if self.code != visitors::BUSY {
-                error_count().fetch_add(1, Ordering::Relaxed);
+                count_server_error();
             }
             tracing::error!(code = self.code, "{}", self.message);
             treat::Error::internal(self.message)
@@ -199,6 +206,7 @@ const TREAT_CODES: &[(&str, ErrorCode)] = &[
     ("issue_not_found", ErrorCode::new("issue-not-found")),
     (error_code::KEY_EXISTS, ErrorCode::new("key-exists")),
     ("merge_conflict", ErrorCode::new("merge-conflict")),
+    (MERGES_BUSY, ErrorCode::new("merges-busy")),
     ("no_changes", ErrorCode::new("no-changes")),
     ("no_flake", ErrorCode::new("no-flake")),
     ("not_allowed", ErrorCode::new("not-allowed")),
@@ -231,6 +239,7 @@ const TREAT_CODES: &[(&str, ErrorCode)] = &[
     ("thread_limit", ErrorCode::new("thread-limit")),
     ("thread_not_found", ErrorCode::new("thread-not-found")),
     ("timeout", ErrorCode::new("timeout")),
+    (TOO_COMPLEX, ErrorCode::new("too-complex")),
     ("too_many_keys", ErrorCode::new("too-many-keys")),
     (
         error_code::TOO_MANY_PARENTS,
@@ -265,7 +274,7 @@ impl IntoResponse for ApiError {
             body.encode_to_vec(),
         )
             .into_response();
-        if self.code == visitors::BUSY {
+        if [visitors::BUSY, MERGES_BUSY].contains(&self.code) {
             let headers = response.headers_mut();
             headers.insert(header::RETRY_AFTER, visitors::RETRY_AFTER);
         }

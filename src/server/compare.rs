@@ -66,6 +66,9 @@ pub struct CompareChanges {
     pub deletions: i64,
     /// The stats stopped early (time budget); counts cover what was diffed.
     pub stats_truncated: bool,
+    /// The two trees are too complex to compare ([`merges`](crate::server::repo::merges)), so
+    /// that their counts are 0.
+    pub too_complex: bool,
     /// Distinct proposals of the sections' merged groups.
     pub proposals_merged: i64,
     /// Issues linked to those proposals that are closed now.
@@ -106,8 +109,8 @@ pub struct MergedGroupRef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompareChange {
     pub commit: CommitSummary,
-    /// Line counts of the commit's own diff (`jj diff -r`); `None` when the stats time budget
-    /// ran out first.
+    /// Line counts of the commit's own diff (`jj diff -r`); `None` when that is too complex, or
+    /// the stats time budget ran out first.
     pub additions: Option<i64>,
     pub deletions: Option<i64>,
 }
@@ -205,7 +208,8 @@ pub async fn changes(
     contributors.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
     contributors.dedup();
 
-    let compare = &stats.compare;
+    let too_complex = stats.compare.is_none();
+    let compare = stats.compare.unwrap_or_default();
     Ok(CompareChanges {
         op_seq: saturating_i64(snapshot.op_seq()),
         from: CommitSummary::from(&from_info),
@@ -220,6 +224,7 @@ pub async fn changes(
         additions: saturating_i64(compare.additions),
         deletions: saturating_i64(compare.deletions),
         stats_truncated: compare.truncated,
+        too_complex,
         proposals_merged: saturating_i64(proposal_ids.len()),
         issues_closed,
         contributors,

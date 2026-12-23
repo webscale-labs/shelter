@@ -191,6 +191,45 @@ show an error. To get rid of it, delete the folder in a commit.
 A commit with more parents or sides from an older version keeps working too, as
 slowly as before, and pushes on top of it are accepted.
 
+## Limits of merges
+
+To show the changes of a merge commit, to list the commits that change a path, or
+to rebase a proposal, the server first merges the parents of a commit. A
+history can be made so that this takes minutes or many gigabytes, for example
+with merges that cross each other over and over. So the server counts the
+work, and stops at these limits:
+
+| What | Limit | Most in real projects |
+| --- | --- | --- |
+| Versions of the tree in one merge | 4,000 | 5 |
+| Steps through the history to find them | 10 million | 1,881 |
+| All versions of one file or folder in one merge | 64 MiB | 3.3 MiB |
+| All files and folders read for one merge | 256 MiB | 18.2 MiB |
+| Steps to compare the lines of one file | 2 billion | 7.7 million |
+
+They are fixed. The last column is the most that any merge took in six
+repositories with 575 merges among 11,774 commits.
+
+A conflict counts with each of its sides: its entries times its sides may take
+256 MiB. So a commit whose conflict has hundreds of sides in thousands of files
+isn't shown either. A result
+within the limits is the same as that of `jj`. Beyond them:
+
+* The page of the commit or the proposal shows everything but the diff, and says
+  that it is too complex to compare here, with the `jj` command that shows
+  it in a clone. The REST API answers `422 too_complex`.
+* The history of a path lists such a merge if its version differs from that of
+  each parent, as `git log` does.
+* A single file whose lines take too long to compare is "too large to show", and
+  the rest of the diff is there.
+* A proposal with such a merge can't be merged on the server if that means to
+  rebase it. The merge card says so. Other proposals are not affected.
+
+Merges and diffs that hold more than 8 MiB of files wait for each other: two
+run at once, in all projects together, and one that waits longer than 5
+seconds answers `503 merges_busy` with `Retry-After`. So all of them take about 0.5 GiB of file contents at
+most, plus what `jj` needs to compare the lines.
+
 ## Wiki search
 
 The server has no search index for wikis. The first search in a version of a

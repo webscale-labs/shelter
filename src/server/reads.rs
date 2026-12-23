@@ -51,6 +51,7 @@ use crate::server::repo::files;
 use crate::server::repo::files::FileData;
 use crate::server::repo::files::PathRead;
 use crate::server::repo::job;
+use crate::server::repo::merges;
 use crate::server::repo::snapshot::CommitInfo;
 use crate::server::repo::snapshot::NamedRef;
 use crate::server::repo::snapshot::Snapshot;
@@ -206,8 +207,9 @@ pub fn project_path(path: &str) -> ApiResult<ProjectPath> {
 /// one read saw, so the same key at another operation is another entry: an answer never crosses
 /// a push, a proposal publish, a prune, or a pack rebuild.
 ///
-/// Reads answer their DTO; a failed read answers its error directly, and nothing is stored, so
-/// the next caller runs it again (an error, such as a timeout, is not deterministic). A read
+/// Reads answer their DTO; a failed read answers its error to all who wait for it, and nothing is
+/// stored, so the next caller runs it again (an error, such as a timeout, is not deterministic). A
+/// diff that is too complex always is, so that is an answer ([`DiffView::too_complex`]). A read
 /// whose result depends on more than its arguments and the operation — none below — must not
 /// run through this.
 pub(crate) struct Memoized {
@@ -218,6 +220,17 @@ pub(crate) struct Memoized {
 }
 
 impl Memoized {
+    /// The state of the reads of `snapshot`.
+    pub(crate) fn at(snapshot: &Snapshot) -> Self {
+        let project = snapshot.project();
+        Self {
+            op_seq: snapshot.op_seq(),
+            cache_id: project.index_generation(),
+            caches: project.caches().clone(),
+            project: project.clone(),
+        }
+    }
+
     /// The state of the reads of the project at `path`, snapshot once for a request.
     pub(crate) async fn of(state: &AppState, path: &ProjectPath) -> ApiResult<Self> {
         let project = state.registry.get(path).await?;
@@ -233,8 +246,8 @@ impl Memoized {
 
     /// The answer of the read `method` with `args`: its memoized result, or `read` run once for
     /// every caller that asks at this operation while it runs. `read` runs on the snapshot of
-    /// this request, so a later operation answers through another entry, and an error answers
-    /// directly, with nothing stored.
+    /// this request, so a later operation answers through another entry. An error answers those who
+    /// wait for it, with nothing stored.
     pub(crate) async fn read<T, A, F, E>(
         &self,
         method: &'static str,
@@ -256,45 +269,15 @@ impl Memoized {
             method,
             args: serde_json::to_string(args).map_err(ApiError::internal)?,
         };
-        let op_seq = self.op_seq;
-        let cache_id = self.cache_id;
-        let mut read = Some(read);
-        let mut failed = None;
+        let lost = |err| ApiError::internal(format!("a memoized read lost its shape: {err}"));
         let answer = self
             .caches
             .reads
-            .once(key, op_seq, cache_id, async {
-                let read = read.take().expect("the read runs once");
-                let value = match read.await {
-                    Ok(value) => value,
-                    Err(err) => {
-                        failed = Some(err.into());
-                        return None;
-                    }
-                };
-                match serde_json::to_value(&value) {
-                    Ok(json) => Some(json),
-                    Err(err) => {
-                        failed = Some(ApiError::internal(format!(
-                            "a memoized read lost its shape: {err}"
-                        )));
-                        None
-                    }
-                }
+            .once(key, self.op_seq, self.cache_id, async {
+                serde_json::to_value(&read.await.map_err(Into::into)?).map_err(lost)
             })
-            .await;
-        match (answer, failed) {
-            (Some(json), _) => serde_json::from_value(json).map_err(|err| {
-                ApiError::internal(format!("a memoized read lost its shape: {err}"))
-            }),
-            (None, Some(err)) => Err(err),
-            // Another caller's fill answered this key at another operation: run the read here.
-            (None, None) => read
-                .take()
-                .expect("the read runs once")
-                .await
-                .map_err(Into::into),
-        }
+            .await?;
+        serde_json::from_value(answer).map_err(lost)
     }
 }
 
@@ -888,6 +871,10 @@ pub struct DiffView {
     /// The diff stopped before its last changed path, out of time; `changed` counts the paths
     /// up to there.
     pub truncated: bool,
+    /// The server does not compare these versions, because that needs a merge past the limits of
+    /// [`merges`](crate::server::repo::merges). Nothing else of the diff is known then: it lists no
+    /// files, and counts none.
+    pub too_complex: bool,
     /// Added and deleted lines of the listed files.
     pub additions: i64,
     pub deletions: i64,
@@ -897,8 +884,12 @@ pub(crate) fn diff_view(
     op_seq: u64,
     from: Option<CommitSummary>,
     commit: CommitSummary,
-    diff: TreeDiff,
-) -> DiffView {
+    diff: ApiResult<TreeDiff>,
+) -> ApiResult<DiffView> {
+    let (diff, too_complex) = match diff {
+        Err(err) if merges::is_too_complex(&err) => (TreeDiff::default(), true),
+        diff => (diff?, false),
+    };
     let files: Vec<DiffFile> = diff
         .files
         .into_iter()
@@ -915,7 +906,7 @@ pub(crate) fn diff_view(
             conflict: file.conflict.map(ConflictFileView::from),
         })
         .collect();
-    DiffView {
+    Ok(DiffView {
         op_seq: saturating_i64(op_seq),
         from,
         commit,
@@ -923,25 +914,24 @@ pub(crate) fn diff_view(
         deletions: files.iter().map(|file| file.deletions).sum(),
         changed: saturating_i64(diff.changed),
         truncated: diff.truncated,
+        too_complex,
         files,
-    }
+    })
 }
 
 /// The changes of the one commit `rev` names, against the merge of its parents.
+///
+/// Every name of the commit shares one memoized diff.
 pub async fn diff(state: &AppState, path: &ProjectPath, rev: &str) -> ApiResult<DiffView> {
+    let commit = resolve(state, path, rev).await?.commit;
     let memoized = Memoized::of(state, path).await?;
+    let commit_id = commit.commit_id.clone();
     memoized
-        .read("diff", &(rev,), async {
+        .read("diff", &(commit_id.as_str(),), async {
             let snapshot = state.registry.snapshot(path).await?;
-            let id = snapshot.resolve(rev).await?;
-            let info = snapshot.commit(&id).await?;
-            let diff = snapshot.commit_diff(&id).await?;
-            Ok::<_, ApiError>(diff_view(
-                snapshot.op_seq(),
-                None,
-                CommitSummary::from(&info),
-                diff,
-            ))
+            let id = full_commit_id(&commit_id, snapshot.repo().store().commit_id_length())?;
+            let diff = snapshot.commit_diff(&id).await;
+            diff_view(snapshot.op_seq(), None, commit, diff)
         })
         .await
 }
@@ -953,21 +943,17 @@ pub async fn compare(
     from: &str,
     to: &str,
 ) -> ApiResult<DiffView> {
+    let from = resolve(state, path, from).await?.commit;
+    let to = resolve(state, path, to).await?.commit;
     let memoized = Memoized::of(state, path).await?;
+    let (from_id, to_id) = (from.commit_id.clone(), to.commit_id.clone());
     memoized
-        .read("compare", &(from, to), async {
+        .read("compare", &(from_id.as_str(), to_id.as_str()), async {
             let snapshot = state.registry.snapshot(path).await?;
-            let from_id = snapshot.resolve(from).await?;
-            let to_id = snapshot.resolve(to).await?;
-            let from_info = snapshot.commit(&from_id).await?;
-            let to_info = snapshot.commit(&to_id).await?;
-            let diff = snapshot.compare(&from_id, &to_id).await?;
-            Ok::<_, ApiError>(diff_view(
-                snapshot.op_seq(),
-                Some(CommitSummary::from(&from_info)),
-                CommitSummary::from(&to_info),
-                diff,
-            ))
+            let len = snapshot.repo().store().commit_id_length();
+            let (from_id, to_id) = (full_commit_id(&from_id, len)?, full_commit_id(&to_id, len)?);
+            let diff = snapshot.compare(&from_id, &to_id).await;
+            diff_view(snapshot.op_seq(), Some(from), to, diff)
         })
         .await
 }

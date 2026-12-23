@@ -14,6 +14,7 @@ mod entities;
 pub(crate) mod fixture;
 mod git_http;
 mod markdown;
+mod merge_limits;
 mod nix_cache;
 pub(crate) mod objects;
 mod page_cache;

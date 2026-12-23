@@ -349,8 +349,12 @@ function Summary({ data }: { data: CompareChanges }) {
   const parts = [
     `${count(data.changeCount)}${data.more ? "+" : ""} ${plural(data.changeCount, "change")}`,
     `${count(data.proposalsMerged)} ${plural(data.proposalsMerged, "proposal")}`,
-    `${count(data.filesChanged)}${data.statsTruncated ? "+" : ""} ${plural(data.filesChanged, "file")}`,
-    `+${count(data.additions)} −${count(data.deletions)}`,
+    ...(data.tooComplex
+      ? ["too complex to compare the files here"]
+      : [
+          `${count(data.filesChanged)}${data.statsTruncated ? "+" : ""} ${plural(data.filesChanged, "file")}`,
+          `+${count(data.additions)} −${count(data.deletions)}`,
+        ]),
   ];
   return (
     <p className="mb-2 text-caption text-muted-foreground">
@@ -362,9 +366,9 @@ function Summary({ data }: { data: CompareChanges }) {
 
 /** The Changes and Files tabs: links that keep the pins and switch `tab`. */
 function CompareTabs({ path, query, data }: { path: string; query: CompareQuery; data: CompareChanges }) {
-  const tabs: [CompareTab, string, string][] = [
+  const tabs: [CompareTab, string, string | null][] = [
     ["changes", "Changes", `${count(data.changeCount)}${data.more ? "+" : ""}`],
-    ["files", "Files", `${count(data.filesChanged)}${data.statsTruncated ? "+" : ""}`],
+    ["files", "Files", data.tooComplex ? null : `${count(data.filesChanged)}${data.statsTruncated ? "+" : ""}`],
   ];
   return (
     <nav aria-label="Comparison views" className="inline-flex w-fit gap-0.5 rounded-md bg-secondary p-0.5">
@@ -385,7 +389,7 @@ function CompareTabs({ path, query, data }: { path: string; query: CompareQuery;
             )}
           >
             {label}
-            <span className="text-caption text-muted-foreground tabular-nums">{total}</span>
+            {total !== null && <span className="text-caption text-muted-foreground tabular-nums">{total}</span>}
           </a>
         );
       })}
@@ -609,6 +613,7 @@ const SAMPLE: CompareChanges = {
   additions: 1000,
   deletions: 100,
   statsTruncated: false,
+  tooComplex: false,
   proposalsMerged: 2,
   issuesClosed: 1,
   contributors: ["Xxxxx", "Xxxxx"],

@@ -15,7 +15,10 @@
 //!   [`prefetch_signatures`]);
 //! * while [`sign_with`] is in effect, the key that signs the commits jj writes;
 //! * the tracing span of the caller;
-//! * stack for the merges of the project's history, over which jj recurses.
+//! * stack for the merges of the project's history, over which jj recurses;
+//! * a count of what jj reads for one merge or diff ([`count_reads`]), so that it never holds more
+//!   in memory than [`Limits`](crate::server::project::Limits) allow, neither one job nor all
+//!   together.
 //!
 //! The job is reachable from the backend through a thread-local ([`current`]).
 //!
@@ -23,8 +26,10 @@
 //! [`Limits::jj_project_jobs`]: crate::server::project::Limits::jj_project_jobs
 //! [`Limits::jj_scratch_bytes`]: crate::server::project::Limits::jj_scratch_bytes
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
@@ -33,15 +38,25 @@ use std::time::Duration;
 use std::time::Instant;
 
 use bytes::Bytes;
+use jj_lib::backend::BackendError;
+use jj_lib::backend::BackendResult;
 use jj_lib::backend::SecureSig;
+use jj_lib::repo_path::RepoPath;
+use jj_lib::repo_path::RepoPathBuf;
+use parking_lot::Condvar;
 use parking_lot::Mutex;
 use shelter_proto::ObjectKind;
 use shelter_proto::git;
 use treat::axum::http::StatusCode;
 
+use crate::server::error;
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::project::Limits;
 use crate::server::project::Project;
+use crate::server::repo::lines;
+use crate::server::repo::merges::NewCommits;
+use crate::server::repo::merges::TooComplex;
 use crate::server::server_signing::ServerSigner;
 
 /// The stack of a job: that of a blocking thread, as Tokio makes them by default.
@@ -69,6 +84,37 @@ pub enum JobError {
     TimedOut,
     #[error("the jj work failed: {0}")]
     Failed(String),
+    /// What [`fail`] was given.
+    #[error("{0:?}")]
+    Read(ApiError),
+}
+
+/// The code of [`Busy`].
+pub const MERGES_BUSY: &str = "merges_busy";
+
+/// Other jobs hold the memory this one needs ([`LargeMerges`], [`ScratchBudget`]). Unlike
+/// [`TooComplex`], that passes, so nothing may keep it as the answer.
+#[derive(Debug, thiserror::Error)]
+#[error("the server is busy with other large merges and diffs; try again in a moment")]
+pub struct Busy(());
+
+impl Busy {
+    /// Also keeps the pages that render now out of the page cache: some reads show less instead
+    /// of failing, and the job doesn't know its page.
+    pub fn new() -> Self {
+        error::count_server_error();
+        Self(())
+    }
+}
+
+impl From<Busy> for ApiError {
+    fn from(err: Busy) -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            MERGES_BUSY,
+            err.to_string(),
+        )
+    }
 }
 
 impl From<JobError> for ApiError {
@@ -78,6 +124,7 @@ impl From<JobError> for ApiError {
                 ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "timeout", err.to_string())
             }
             JobError::Failed(_) => ApiError::internal(err),
+            JobError::Read(err) => err,
         }
     }
 }
@@ -101,7 +148,7 @@ impl ScratchBudget {
         self.used.load(Ordering::Relaxed)
     }
 
-    fn reserve(&self, bytes: usize) -> Result<(), String> {
+    pub fn reserve(&self, bytes: usize) -> Result<(), String> {
         let mut used = self.used.load(Ordering::Relaxed);
         loop {
             let Some(total) = used.checked_add(bytes).filter(|total| *total <= self.limit) else {
@@ -121,7 +168,7 @@ impl ScratchBudget {
         }
     }
 
-    fn release(&self, bytes: usize) {
+    pub fn release(&self, bytes: usize) {
         self.used.fetch_sub(bytes, Ordering::Relaxed);
     }
 }
@@ -161,14 +208,21 @@ impl Session {
     }
 
     /// Keeps an object. A write that exceeds the remaining budget fails; nothing is evicted, so
-    /// every object written in a job stays readable until the job ends.
-    pub fn insert(&self, kind: ObjectKind, id: &[u8], payload: Bytes) -> Result<(), String> {
+    /// every object written in a job stays readable until the job ends. A job that needs more than all of
+    /// the budget does too much; one that finds it used by others may try again.
+    pub fn insert(&self, kind: ObjectKind, id: &[u8], payload: Bytes) -> BackendResult<()> {
         let mut kept = self.kept.lock();
         let key = Self::key(kind, id);
         if kept.objects.contains_key(&key) {
             return Ok(());
         }
-        self.budget.reserve(payload.len())?;
+        if let Err(err) = self.budget.reserve(payload.len()) {
+            if kept.bytes + payload.len() > self.budget.limit {
+                return Err(TooComplex::Bytes.into());
+            }
+            tracing::warn!("{err}");
+            return Err(BackendError::Other(Busy::new().into()));
+        }
         kept.bytes += payload.len();
         kept.objects.insert(key, payload);
         Ok(())
@@ -192,13 +246,119 @@ impl Drop for Session {
     }
 }
 
+/// The merges and diffs that may hold much memory at once ([`Limits::large_merges`]).
+pub struct LargeMerges {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl LargeMerges {
+    pub fn new(count: usize) -> Self {
+        Self {
+            free: Mutex::new(count),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Blocks the thread until one is free, or the caller has to `give_up`.
+    pub fn take(&self, give_up: impl Fn() -> bool) -> Result<(), Busy> {
+        let mut free = self.free.lock();
+        while *free == 0 {
+            if give_up() {
+                return Err(Busy::new());
+            }
+            self.freed.wait_for(&mut free, Duration::from_millis(100));
+        }
+        *free -= 1;
+        Ok(())
+    }
+
+    pub fn give_back(&self) {
+        *self.free.lock() += 1;
+        self.freed.notify_one();
+    }
+}
+
+/// What the bytes that jj reads are for, which decides how long it holds them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reads {
+    /// A merge of trees: everything read may stay until it is done.
+    Merge,
+    /// A diff of two trees, or a look at one: each path goes when the next one comes.
+    Diff,
+}
+
+/// The bytes read for the current merge or diff.
+struct Counted {
+    reads: Reads,
+    paths: HashMap<RepoPathBuf, PathReads>,
+    total: u64,
+}
+
+impl Counted {
+    fn of(&mut self, path: &RepoPath) -> &mut PathReads {
+        if !self.paths.contains_key(path) {
+            self.paths.insert(path.to_owned(), PathReads::default());
+        }
+        self.paths.get_mut(path).expect("inserted above")
+    }
+}
+
+/// What a merge or diff read for one path.
+#[derive(Default)]
+struct PathReads {
+    bytes: u64,
+    /// The files asked for so far.
+    files: usize,
+    /// The first base of a merge of files, once it is read, and before that the versions to
+    /// compare with it.
+    base: Option<Bytes>,
+    early: Vec<Bytes>,
+    work: lines::Work,
+}
+
+impl PathReads {
+    /// Counts what jj does with version `n` of a merge: it compares each with the first base, which
+    /// comes second.
+    fn version(&mut self, limits: &Limits, n: usize, text: Bytes) -> Result<(), TooComplex> {
+        match &self.base {
+            Some(base) => self.work.compare(limits, base, &text),
+            None if n == 1 => {
+                for early in std::mem::take(&mut self.early) {
+                    self.work.compare(limits, &text, &early)?;
+                }
+                self.base = Some(text);
+                Ok(())
+            }
+            None => {
+                self.early.push(text);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// The context of the job running on this thread.
 pub struct Job {
+    limits: Arc<Limits>,
+    counted: Mutex<Option<Counted>>,
+    large_merges: Arc<LargeMerges>,
+    /// Whether the current merge or diff is one of `large_merges`.
+    large: AtomicBool,
+    timeout: Option<Duration>,
     deadline: Option<Instant>,
     cancelled: Arc<AtomicBool>,
+    /// The error that ends the job ([`fail`]).
+    failed: Mutex<Option<JobError>>,
     scratch: Session,
     signatures: Mutex<HashMap<Bytes, Option<SecureSig>>>,
     signer: Mutex<Option<Arc<ServerSigner>>>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.forget_large();
+    }
 }
 
 impl Job {
@@ -231,6 +391,71 @@ impl Job {
         self.signer.lock().clone()
     }
 
+    /// Counts `bytes` that jj is about to read for `path`, if the job counts ([`count_reads`]).
+    /// Waits while too many others hold as much. That blocks the thread, which is the job's own: jj
+    /// has several reads in progress, and doesn't always go on with the one that would be next.
+    pub fn read(&self, path: &RepoPath, bytes: u64) -> BackendResult<()> {
+        let held = {
+            let mut counted = self.counted.lock();
+            let Some(counted) = &mut *counted else {
+                return Ok(());
+            };
+            counted.total = counted.total.saturating_add(bytes);
+            let of_path = &mut counted.of(path).bytes;
+            *of_path = of_path.saturating_add(bytes);
+            let of_path = *of_path;
+            let held = match counted.reads {
+                Reads::Merge => counted.total,
+                Reads::Diff => of_path,
+            };
+            if of_path > self.limits.max_merge_path_bytes || held > self.limits.max_merge_bytes {
+                return Err(TooComplex::Bytes.into());
+            }
+            held
+        };
+        if held > self.limits.large_merge_bytes && !self.large.load(Ordering::Relaxed) {
+            // The rest of the time is for the work, and for saying that there was no room.
+            let until = self.timeout.map(|timeout| Instant::now() + timeout / 2);
+            let last = self
+                .timeout
+                .zip(self.deadline)
+                .map(|(timeout, end)| end - timeout / 10);
+            let give_up = || {
+                let now = Instant::now();
+                self.stopped()
+                    || until.is_some_and(|at| now >= at)
+                    || last.is_some_and(|at| now >= at)
+            };
+            (self.large_merges.take(give_up)).map_err(|err| BackendError::Other(err.into()))?;
+            self.large.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn forget_large(&self) {
+        if self.large.swap(false, Ordering::Relaxed) {
+            self.large_merges.give_back();
+        }
+    }
+
+    /// The number of the file that jj asks for next at `path`, if it is for a merge: jj asks for all
+    /// versions in order.
+    pub fn next_version(&self, path: &RepoPath) -> Option<usize> {
+        let mut counted = self.counted.lock();
+        let counted = (counted.as_mut()).filter(|counted| counted.reads == Reads::Merge)?;
+        let of_path = counted.of(path);
+        of_path.files += 1;
+        Some(of_path.files - 1)
+    }
+
+    /// Counts what comparing the lines of version `n` of `path` takes.
+    pub fn version(&self, path: &RepoPath, n: usize, text: Bytes) -> BackendResult<()> {
+        match &mut *self.counted.lock() {
+            Some(counted) => Ok(counted.of(path).version(&self.limits, n, text)?),
+            None => Ok(()),
+        }
+    }
+
     /// Forgets the prefetched signatures.
     pub fn clear_signatures(&self) {
         self.signatures.lock().clear();
@@ -239,6 +464,60 @@ impl Job {
 
 thread_local! {
     static CURRENT: RefCell<Option<Arc<Job>>> = const { RefCell::new(None) };
+    /// The commits the job wrote, as far as [`merges`](crate::server::repo::merges) met them.
+    static NEW_COMMITS: Rc<RefCell<NewCommits>> = Rc::default();
+    /// What the merges of the job walked of the history.
+    static MERGE_STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts from here on what jj reads for the next merge or diff of the job on this thread, apart
+/// from the one before.
+pub fn count_reads(reads: Reads) {
+    let Some(job) = current() else {
+        return;
+    };
+    *job.counted.lock() = Some(Counted {
+        reads,
+        paths: HashMap::new(),
+        total: 0,
+    });
+    job.forget_large();
+}
+
+/// What the current merge or diff of the job on this thread read so far: the most for one path, all
+/// together, and the most steps of comparing lines.
+#[cfg(test)]
+pub fn counted() -> (u64, u64, u64) {
+    let job = current().expect("a job");
+    let counted = job.counted.lock();
+    let counted = counted.as_ref().expect("a job that counts");
+    let most = |of: fn(&PathReads) -> u64| counted.paths.values().map(of).max().unwrap_or(0);
+    (
+        most(|path| path.bytes),
+        counted.total,
+        most(|path| path.work.steps()),
+    )
+}
+
+/// Ends the counting of [`count_reads`], for jj work that reads one version after another.
+pub fn stop_counting() {
+    if let Some(job) = current() {
+        *job.counted.lock() = None;
+    }
+}
+
+/// The new commits of the job on this thread.
+pub(super) fn new_commits() -> Rc<RefCell<NewCommits>> {
+    NEW_COMMITS.with(Rc::clone)
+}
+
+/// How many steps the merges of the job on this thread took.
+pub fn merge_steps() -> usize {
+    MERGE_STEPS.get()
+}
+
+pub(super) fn add_merge_steps(steps: usize) {
+    MERGE_STEPS.set(MERGE_STEPS.get() + steps);
 }
 
 /// The job running on this thread, if any.
@@ -250,6 +529,18 @@ pub fn current() -> Option<Arc<Job>> {
 /// outside a job never stops.
 pub fn check() -> Result<(), Cancelled> {
     current().map_or(Ok(()), |job| job.check())
+}
+
+/// Ends the job on this thread with `err`, for code that jj calls and that can't answer with an
+/// error. Whatever the job answers is dropped, and it stops at its next [`check`].
+pub fn fail(err: ApiError) {
+    let job = current().expect("filters run in jobs");
+    let err = match job.stopped() {
+        true => JobError::TimedOut,
+        false => JobError::Read(err),
+    };
+    job.failed.lock().get_or_insert(err);
+    job.cancelled.store(true, Ordering::Relaxed);
 }
 
 /// Ends [`sign_with`] when it is dropped.
@@ -280,6 +571,8 @@ struct Enter;
 impl Enter {
     fn new(job: Arc<Job>) -> Self {
         CURRENT.with(|current| *current.borrow_mut() = Some(job));
+        NEW_COMMITS.with(|new| *new.borrow_mut() = NewCommits::default());
+        MERGE_STEPS.set(0);
         Self
     }
 }
@@ -287,6 +580,7 @@ impl Enter {
 impl Drop for Enter {
     fn drop(&mut self) {
         CURRENT.with(|current| *current.borrow_mut() = None);
+        NEW_COMMITS.with(|new| *new.borrow_mut() = NewCommits::default());
     }
 }
 
@@ -345,15 +639,23 @@ where
     let local = project.jj.jobs().acquire_owned().await.map_err(closed)?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let job = Arc::new(Job {
+        limits: project.limits.clone(),
+        counted: Mutex::new(None),
+        large_merges: project.caches().large_merges.clone(),
+        large: AtomicBool::new(false),
+        timeout,
         deadline: timeout.map(|timeout| Instant::now() + timeout),
         cancelled: cancelled.clone(),
+        failed: Mutex::new(None),
         scratch: Session::new(project.caches().scratch.clone()),
         signatures: Mutex::new(HashMap::new()),
         signer: Mutex::new(None),
     });
     let span = tracing::Span::current();
     let running = job.clone();
-    let merges = project.with_graph(|graph| graph.merge_depth());
+    // A merge that recurses deeper has too many terms, and never gets to jj.
+    let deepest = u32::try_from(project.limits().max_merge_terms / 2).unwrap_or(u32::MAX);
+    let merges = project.with_graph(|graph| graph.merge_depth().min(deepest));
     let mut handle = tokio::task::spawn_blocking(move || {
         let _permits = (process, local);
         let work = || {
@@ -382,6 +684,9 @@ where
     // The job has ended: whether it was stopped is settled before the guard sets the flag.
     let stopped = job.stopped();
     drop(cancel);
+    if let (Ok(_), Some(err)) = (&joined, job.failed.lock().take()) {
+        return Err(err.into());
+    }
     match joined {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(_)) if stopped => Err(JobError::TimedOut.into()),

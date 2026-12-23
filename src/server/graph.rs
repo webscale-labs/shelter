@@ -11,6 +11,8 @@ use std::collections::BinaryHeap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use shelter_proto::pb;
@@ -27,6 +29,7 @@ struct Node {
 }
 
 pub struct CommitGraph {
+    identity: u64,
     index: HashMap<Bytes, NodeIndex>,
     nodes: Vec<Node>,
     /// The largest `merges` of a node.
@@ -47,7 +50,9 @@ impl CommitGraph {
             root_tree: vec![empty_tree_id],
             ..Default::default()
         };
+        static GRAPHS: AtomicU64 = AtomicU64::new(1);
         let mut graph = Self {
+            identity: GRAPHS.fetch_add(1, Ordering::Relaxed),
             index: HashMap::new(),
             nodes: Vec::new(),
             merges: 0,
@@ -61,6 +66,11 @@ impl CommitGraph {
             commit: Arc::new(root),
         });
         graph
+    }
+
+    /// What tells this graph from every other: the indexes of its nodes mean nothing in another.
+    pub fn identity(&self) -> u64 {
+        self.identity
     }
 
     /// Commits of the graph, the root commit included.
@@ -263,6 +273,11 @@ impl CommitGraph {
         }
         result.sort_by_key(|&node| (self.nodes[node as usize].generation, node));
         result
+    }
+
+    /// The parents of `node`, which all have a lower index.
+    pub fn parent_nodes(&self, node: NodeIndex) -> &[NodeIndex] {
+        &self.nodes[node as usize].parents
     }
 
     /// The parents of `node`, without the root commit.

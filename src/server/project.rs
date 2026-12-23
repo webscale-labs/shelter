@@ -22,6 +22,7 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use jj_lib::backend::CommitId;
 use lru::LruCache;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
@@ -50,7 +51,9 @@ use crate::server::pack_file::PackFile;
 use crate::server::repo::jj_repo;
 use crate::server::repo::jj_repo::JjCache;
 use crate::server::repo::job;
+use crate::server::repo::job::LargeMerges;
 use crate::server::repo::job::ScratchBudget;
+use crate::server::repo::merges::TooComplex;
 use crate::server::storage::Listing;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
@@ -102,6 +105,23 @@ pub struct Limits {
     /// Protocol, Git, and REST requests of visitors without an account that run at once in the process,
     /// each until its response is sent.
     pub visitor_transfers: usize,
+    /// Terms of one merge of trees that jj does for the server (`crate::server::repo::merges`).
+    pub max_merge_terms: usize,
+    /// Commits that finding those terms may look at in the history, some of them many times.
+    pub max_merge_steps: usize,
+    /// Bytes that jj may read for one path in one merge or diff: the versions of a file or of a
+    /// directory's listing on all sides.
+    pub max_merge_path_bytes: u64,
+    /// Bytes that jj may read for all paths of one merge.
+    pub max_merge_bytes: u64,
+    /// Steps of comparing the lines of the versions of one file, each about a nanosecond
+    /// (`crate::server::repo::lines`).
+    pub max_line_steps: u64,
+    /// A merge or diff that holds more than this many bytes at once waits for one of
+    /// `large_merges` permits.
+    pub large_merge_bytes: u64,
+    /// Such merges and diffs running at once in the process.
+    pub large_merges: usize,
     /// Largest page of a revset evaluation.
     pub revset_page_rows: usize,
     /// How long a revset resolution or evaluation may run, and a diff or a conflict read.
@@ -152,6 +172,13 @@ impl Default for Limits {
             jj_project_jobs: 4,
             visitor_reads: 16,
             visitor_transfers: 16,
+            max_merge_terms: 4_000,
+            max_merge_steps: 10_000_000,
+            max_merge_path_bytes: 64 << 20,
+            max_merge_bytes: 256 << 20,
+            max_line_steps: 2_000_000_000,
+            large_merge_bytes: 8 << 20,
+            large_merges: 2,
             revset_page_rows: 1000,
             revset_timeout: std::time::Duration::from_secs(10),
             max_file_text: 1 << 20,
@@ -219,6 +246,9 @@ pub const SERVER_CLIENT: &str = "shelter-server";
 
 pub type ObjKey = (ObjectKind, Bytes);
 
+/// How many refused rebases the server remembers.
+const REFUSED_REBASES: std::num::NonZeroUsize = std::num::NonZeroUsize::new(4096).unwrap();
+
 /// Caches shared by every project in the process, so that memory use is
 /// bounded by one budget no matter how many projects are served.
 pub struct Caches {
@@ -234,6 +264,11 @@ pub struct Caches {
     pub(crate) scratch: Arc<ScratchBudget>,
     /// Permits of the jj jobs of the process.
     pub(crate) jj_jobs: Arc<tokio::sync::Semaphore>,
+    /// Permits of the merges and diffs that hold much in memory ([`Limits::large_merges`]).
+    pub(crate) large_merges: Arc<LargeMerges>,
+    /// The stacks whose rebase turned out too complex, by target and head: that depends on nothing
+    /// else.
+    pub(crate) refused_rebases: Mutex<LruCache<(CommitId, CommitId), TooComplex>>,
     /// Permits of the reads for the pages of visitors ([`crate::server::visitors`]).
     pub(crate) visitor_reads: Arc<tokio::sync::Semaphore>,
     /// Permits of the protocol, Git, and REST requests of visitors.
@@ -260,6 +295,8 @@ impl Caches {
             reads: crate::server::cache::ReadCache::new(read_entries),
             scratch: Arc::new(ScratchBudget::new(limits.jj_scratch_bytes)),
             jj_jobs: Arc::new(tokio::sync::Semaphore::new(limits.jj_jobs.max(1))),
+            large_merges: Arc::new(LargeMerges::new(limits.large_merges.max(1))),
+            refused_rebases: Mutex::new(LruCache::new(REFUSED_REBASES)),
             visitor_reads: Arc::new(tokio::sync::Semaphore::new(limits.visitor_reads)),
             visitor_transfers: Arc::new(tokio::sync::Semaphore::new(limits.visitor_transfers)),
             pages: crate::server::page_cache::PageCache::new(),

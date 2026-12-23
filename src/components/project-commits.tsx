@@ -3,6 +3,7 @@ import { WithAccount } from "@/components/shell/visiting";
 import { EmptyState } from "@/components/empty-state";
 import { Problem, settle } from "@/components/problem";
 import { CommitLine } from "@/components/commit-line";
+import { TooComplex } from "@/components/too-complex";
 import { Card } from "@/components/ui/card";
 import { DiffView } from "@/components/ui/diff-view";
 import { toDiffFile } from "@/lib/diff-files";
@@ -31,11 +32,15 @@ export async function CommitDiff({ path, rev }: { path: string; rev: string }) {
         </Card>
       )}
       <div className="flex flex-wrap items-center gap-3 text-caption text-muted-foreground">
-        <span>
-          {diff.changed} {plural(diff.changed, "file")} changed
-        </span>
-        <span className="text-success">+{diff.additions}</span>
-        <span className="text-destructive">−{diff.deletions}</span>
+        {!diff.tooComplex && (
+          <>
+            <span>
+              {diff.changed} {plural(diff.changed, "file")} changed
+            </span>
+            <span className="text-success">+{diff.additions}</span>
+            <span className="text-destructive">−{diff.deletions}</span>
+          </>
+        )}
         {commit.parents.map((parent) => (
           <a key={parent} href={changeHref(path, parent)} className="font-mono text-accent">
             parent {shortId(parent)}
@@ -71,10 +76,11 @@ export async function CommitDiff({ path, rev }: { path: string; rev: string }) {
 
 /**
  * The changed files of `diff` in a `DiffView`, with a note when the diff stopped early or lists
- * only some of its files, and `empty` when no file changed. `changeId` is the change the whole
+ * only some of its files, and `empty` when no file changed. A diff that is too complex says so. `changeId` is the change the whole
  * diff belongs to, when there is one.
  */
 export function DiffFiles({ diff, changeId, empty }: { diff: Diff; changeId?: string; empty: string }) {
+  if (diff.tooComplex) return <TooComplex diff={diff} />;
   return (
     <>
       {diff.truncated ? (
