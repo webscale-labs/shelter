@@ -64,6 +64,7 @@ use sea_orm::{
 use serde::Deserialize;
 use treat::axum::http::StatusCode;
 
+use super::ranges;
 use super::rows;
 use super::rows::Row;
 use super::service;
@@ -79,6 +80,7 @@ use crate::server::enums::{DiffSide, ProposalGroupState, ProposalMergeStrategy};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
 use crate::server::repo::annotate::{FileText, LineQuery, Mapped, TextRead, line_count};
+use crate::server::repo::diffs::CommitRange;
 use crate::server::repo::job::{JobError, MERGES_BUSY};
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
@@ -959,12 +961,8 @@ pub async fn list_range<'a>(
     to: &str,
 ) -> ApiResult<RangeThreads> {
     let caller = caller.into();
-    let commit = |hex: &str| {
-        CommitId::try_from_hex(hex)
-            .ok_or_else(|| ApiError::bad_request("bad_commit_id", "invalid diff bound"))
-    };
-    let (from, to) = (commit(from)?, commit(to)?);
-    list_positioned(state, caller, path, number, None, Some((&from, &to))).await
+    let ranges = ranges::of(state, path, number, from, to).await?;
+    list_positioned(state, caller, path, number, None, Some(ranges)).await
 }
 
 async fn list_positioned(
@@ -973,7 +971,7 @@ async fn list_positioned(
     path: &ProjectPath,
     number: i32,
     revision: Option<i64>,
-    range: Option<(&CommitId, &CommitId)>,
+    ranges: Option<Vec<CommitRange>>,
 ) -> ApiResult<RangeThreads> {
     let ctx = context(state, path, number).await?;
     let revisions = rows::revisions(&state.db, &ctx.row.proposal.id).await?;
@@ -1005,8 +1003,8 @@ async fn list_positioned(
     let loaded = load(state, &ctx.row, None, caller).await?;
     let mut positioner = Positioner::new(state, &ctx.snapshot, &ctx.row, revisions).await?;
     let threads = render(state, &mut positioner, loaded, at).await?;
-    let lines = match range {
-        Some((base, head)) => project_range_lines(&mut positioner, &threads, base, head).await?,
+    let lines = match ranges {
+        Some(ranges) => project_range_lines(&mut positioner, &threads, ranges).await?,
         None => Vec::new(),
     };
     let mut files: BTreeMap<&str, FileThreads> = BTreeMap::new();
@@ -1032,23 +1030,34 @@ async fn list_positioned(
     })
 }
 
-/// Converts each anchor commit's coordinates to the displayed range. A changed/removed line
-/// stays available as a file-level thread, rather than appearing on an unrelated line.
+/// Converts each anchor commit's coordinates to the combined diff of `ranges`. A changed/removed
+/// line stays available as a file-level thread, rather than appearing on an unrelated line, as does
+/// one on the old side of a diff that starts from no single commit.
 async fn project_range_lines(
     positioner: &mut Positioner<'_>,
     threads: &[DiffThread],
-    base: &CommitId,
-    head: &CommitId,
+    ranges: Vec<CommitRange>,
 ) -> ApiResult<Vec<RangeThreadLine>> {
+    let (_, head) = ranges.last().expect("a combined diff has a range").clone();
+    let old = threads.iter().any(|thread| thread.side == DiffSide::Old);
+    let base = if old {
+        let base = positioner.snapshot.combined_base(ranges);
+        match positioner.budget.run(base).await {
+            Err(error) if timed_out(&error) => None,
+            base => base?,
+        }
+    } else {
+        None
+    };
     let queries: Vec<_> = threads
         .iter()
         .filter_map(|thread| {
             let current = thread.position.as_ref()?;
             let path = RepoPathBuf::from_internal_string(&thread.file_path).ok()?;
             let target = if thread.side == DiffSide::Old {
-                base
+                base.as_ref()?
             } else {
-                head
+                &head
             };
             Some((
                 thread,

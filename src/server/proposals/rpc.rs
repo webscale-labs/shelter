@@ -17,6 +17,7 @@ use super::links::{
 };
 use super::merge;
 use super::merge::{MergeOptions, MergeResult};
+use super::ranges;
 use super::reviews;
 use super::reviews::{
     ProposalReviewProgress, ProposalReviewView, ProposalTimelineItem, ReviewScope, SubmitReview,
@@ -595,8 +596,8 @@ async fn check_range(
     }
 }
 
-/// The changes from the commit `from` to the commit `to` of proposal `#number`: of its stack, of a
-/// group, or of what landed.
+/// What the commits `from..to` of proposal `#number` changed: of its stack, of a group, or of what
+/// landed. The changes start where `to` left the history of `from` ([`ranges`]).
 #[treat::rpc]
 pub async fn proposal_diff(
     state: &AppState,
@@ -608,8 +609,8 @@ pub async fn proposal_diff(
 ) -> ApiResult<DiffView> {
     let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;
     check_range(state, visitor.user(), &path, number, [&from, &to]).await?;
-    let commit = |id: &str| format!("commit_id({id})");
-    reads::compare(state, &path, &commit(&from), &commit(&to)).await
+    let ranges = ranges::of(state, &path, number, &from, &to).await?;
+    reads::combined(state, &path, ranges).await
 }
 
 /// Positions visible threads on the old and new sides of a displayed combined diff.

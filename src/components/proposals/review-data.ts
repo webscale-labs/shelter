@@ -51,7 +51,10 @@ export function mergedRange(detail: ProposalDetail): { from: string; to: string 
   return from && to ? { from, to } : null;
 }
 
-/** The current target bookmark tree → the unmerged proposal head. */
+/**
+ * The current target bookmark → the unmerged proposal head. The server starts the diff of this range,
+ * as of every other, where the head left the target's history.
+ */
 export function unmergedRange(detail: ProposalDetail): { from: string; to: string } | null {
   const from = detail.proposal.base_commit_id;
   const to = detail.proposal.head_commit_id;
@@ -173,7 +176,7 @@ export function missingToMerge(path: string, planned: PlannedMerge): string[] {
 }
 
 /**
- * The trees a group's combined diff covers. A merged group keeps the range it landed as; an
+ * The commits a group's combined diff covers. A merged group keeps the range it landed as; an
  * unmerged group starts after the previous group's tip (or the stack base) and ends at its tip.
  */
 export function groupRange(

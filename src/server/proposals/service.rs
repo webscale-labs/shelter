@@ -1779,7 +1779,7 @@ async fn linked_issues(
 }
 
 /// The merged groups among `groups`, in merge order.
-fn frozen(groups: &[proposal_merge_group::Model]) -> Vec<&proposal_merge_group::Model> {
+pub(super) fn frozen(groups: &[proposal_merge_group::Model]) -> Vec<&proposal_merge_group::Model> {
     let mut merged: Vec<&proposal_merge_group::Model> = groups
         .iter()
         .filter(|group| group.state == ProposalGroupState::Merged)
@@ -2301,8 +2301,23 @@ pub async fn detail<'a>(
         })
         .unwrap_or_default();
 
+    let fork_commit_id = if proposal.state == ProposalState::Merged {
+        frozen(groups)
+            .first()
+            .and_then(|group| group.merged_base_commit_id.clone())
+    } else if let Some(stack) = &evaluation.stack {
+        let range = (stack.base().clone(), stack.head().clone());
+        match snapshot.combined_base(vec![range]).await {
+            Err(err) if timed_out(&err) => None,
+            base => base?.map(|id| id.hex()),
+        }
+    } else {
+        None
+    };
+
     Ok(ProposalDetail {
         proposal: summary(&target.row.path, &inputs.rules, &loaded, &names, &issues),
+        fork_commit_id,
         body: proposal.body.clone(),
         issues: issues
             .iter()

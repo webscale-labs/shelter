@@ -310,21 +310,19 @@ impl<'a> Terms<'a> {
     }
 }
 
-/// jj's `MergedTree::merge` of `add`, `remove`, `add`.
-pub async fn merge_three(
+/// jj's `MergedTree::merge` of `terms`, which are added and removed in turn.
+pub async fn merge_terms(
     repo: &dyn Repo,
-    terms: [(MergedTree, String); 3],
+    terms: impl Into<Vec<(MergedTree, String)>>,
 ) -> BackendResult<MergedTree> {
+    let terms = terms.into();
     let project = project_of(repo)?;
     let mut count = Terms::new(project.limits());
     for term in &terms {
         count.add(term)?;
     }
     job::count_reads(job::Reads::Merge);
-    resolve(MergedTree::merge_no_resolve(Merge::from_vec(Vec::from(
-        terms,
-    ))))
-    .await
+    resolve(MergedTree::merge_no_resolve(Merge::from_vec(terms))).await
 }
 
 /// jj's `CommitRewriter::rebase`: `old` with its changes on `parents`, not yet written.
@@ -352,7 +350,7 @@ pub async fn rebase<'r>(
         let labels =
             [&new_parents, &old_parents].map(|parents| conflict_label_for_commits(parents));
         let [onto, from] = labels;
-        merge_three(
+        merge_terms(
             repo,
             [
                 (new_base, format!("{onto} (rebase destination)")),
@@ -384,7 +382,7 @@ pub async fn rebase_to_dest_parent(
         destination.parents_conflict_label().await?,
         source.parents_conflict_label().await?,
     );
-    merge_three(
+    merge_terms(
         repo,
         [
             (new_base, format!("{onto} (new parents)")),

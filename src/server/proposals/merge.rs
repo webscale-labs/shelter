@@ -1553,7 +1553,7 @@ async fn squash(
         .await
         .map_err(backend_err)?;
     let target = store.get_commit_async(onto).await.map_err(backend_err)?;
-    let tree = merges::merge_three(
+    let tree = merges::merge_terms(
         mut_repo,
         [
             (

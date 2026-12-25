@@ -46,6 +46,7 @@ use crate::server::repo::conflicts::ConflictKind;
 use crate::server::repo::conflicts::ConflictSummary;
 use crate::server::repo::conflicts::ConflictTerm;
 use crate::server::repo::diffs::Change;
+use crate::server::repo::diffs::CommitRange;
 use crate::server::repo::diffs::TreeDiff;
 use crate::server::repo::files;
 use crate::server::repo::files::FileData;
@@ -855,11 +856,14 @@ pub struct DiffFile {
     pub conflict: Option<ConflictFileView>,
 }
 
-/// The changes of a commit (from the merge of its parents) or between two commits (`from`).
+/// The changes of a commit (from the merge of its parents), between two commits (`from`), or of a
+/// proposal ([`combined`]).
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffView {
     pub op_seq: i64,
+    /// The commit whose tree the changes start from; `None` for the changes of one commit, and
+    /// where those of a proposal start from the merge of several commits.
     pub from: Option<CommitSummary>,
     pub commit: CommitSummary,
     /// At most [`Limits::max_diff_files`] files, in path order.
@@ -954,6 +958,44 @@ pub async fn compare(
             let (from_id, to_id) = (full_commit_id(&from_id, len)?, full_commit_id(&to_id, len)?);
             let diff = snapshot.compare(&from_id, &to_id).await;
             diff_view(snapshot.op_seq(), Some(from), to, diff)
+        })
+        .await
+}
+
+/// What the commits of `ranges` (oldest first, at least one) changed together
+/// ([`Snapshot::combined_diff`]).
+pub(crate) async fn combined(
+    state: &AppState,
+    path: &ProjectPath,
+    ranges: Vec<CommitRange>,
+) -> ApiResult<DiffView> {
+    let memoized = Memoized::of(state, path).await?;
+    let key: Vec<_> = ranges
+        .iter()
+        .map(|(from, to)| (from.hex(), to.hex()))
+        .collect();
+    memoized
+        .read("combined", &key, async {
+            let snapshot = state.registry.snapshot(path).await?;
+            let (base, diff) = match snapshot.combined_diff(ranges.clone()).await {
+                // The page names the commits whose diff is missing.
+                Err(err) if merges::is_too_complex(&err) => {
+                    (snapshot.combined_base(ranges.clone()).await?, Err(err))
+                }
+                diff => diff.map(|(base, diff)| (base, Ok(diff)))?,
+            };
+            let (_, head) = ranges.last().expect("a combined diff has a range");
+            let head = snapshot.commit(head).await?;
+            let base = match base {
+                Some(id) => Some(snapshot.commit(&id).await?),
+                None => None,
+            };
+            diff_view(
+                snapshot.op_seq(),
+                base.as_ref().map(CommitSummary::from),
+                CommitSummary::from(&head),
+                diff,
+            )
         })
         .await
 }

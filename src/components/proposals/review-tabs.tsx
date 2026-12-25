@@ -227,7 +227,11 @@ export async function ProposalFiles({ path, detail, searchParams, progress, visi
           <span>
             {mergedOnly && `What landed in ${detail.proposal.to_bookmark} · `}{changesInScope.size} {plural(changesInScope.size, "change")} ·
           </span>
-          <ChangeId id={range.from} prefixLength={0} aria-label="Copy base commit ID" className="text-caption" />
+          {diff.from ? (
+            <ChangeId id={diff.from.commitId} prefixLength={0} aria-label="Copy base commit ID" className="text-caption" />
+          ) : (
+            <span>several bases</span>
+          )}
           <span aria-hidden>→</span>
           <ChangeId id={range.to} prefixLength={0} aria-label="Copy head commit ID" className="text-caption" />
           {!diff.tooComplex && <span aria-hidden>·</span>}
@@ -295,11 +299,11 @@ export async function ProposalFiles({ path, detail, searchParams, progress, visi
         />}
         <div className="flex min-w-0 flex-1 flex-col gap-3 max-lg:w-full">
           {"failed" in loaded && <ThreadsFailed message={loaded.failed} />}
-          {diff.tooComplex ? <TooComplex diff={diff} /> : diff.files.length === 0 ? (
+          {diff.tooComplex ? <TooComplex diff={diff} since={range.from} /> : diff.files.length === 0 ? (
             <EmptyState title="No changes">This scope changes no files against its base.</EmptyState>
           ) : (
             <ReviewDiff
-              key={`${range.from}:${range.to}`}
+              key={`${diff.from?.commitId}:${range.to}`}
               path={path}
               number={number}
               files={files}
@@ -474,7 +478,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
             All unmerged changes ({changes.length})
           </div>
           <div className="border-t border-border px-3.5 py-2.5 font-mono text-caption text-muted-foreground">
-            {detail.proposal.to_bookmark}{detail.proposal.base_commit_id && ` · base ${shortId(detail.proposal.base_commit_id)}`}
+            {detail.proposal.to_bookmark}{detail.fork_commit_id && ` · base ${shortId(detail.fork_commit_id)}`}
           </div>
           <ul className="flex flex-col">
             {merged.map((group) => (
@@ -618,7 +622,7 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
               {diffError ? (
                 <Problem message={errorMessage(diffError)} />
               ) : diff?.tooComplex ? (
-                <TooComplex diff={diff} />
+                <TooComplex diff={diff} since={range?.from} />
               ) : diff ? (
                 <ReviewDiff
                   key={`${scope}:${toCommit}`}

@@ -24,6 +24,7 @@ mod proposals;
 mod proposals_links;
 mod proposals_merge;
 mod proposals_merge_set;
+mod proposals_ranges;
 mod proposals_reviews;
 mod proposals_stack;
 mod proposals_threads;

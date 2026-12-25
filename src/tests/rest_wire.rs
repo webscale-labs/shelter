@@ -100,6 +100,7 @@ fn responses_read_as_the_client_types() {
 
     let detail: rest::ProposalDetail = reread(&ProposalDetail {
         proposal: summary(),
+        fork_commit_id: None,
         body: "Body".into(),
         issues: vec![],
         latest_revision: None,

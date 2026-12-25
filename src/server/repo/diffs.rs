@@ -16,6 +16,9 @@
 //! counted, and a diff that is still running after three quarters of
 //! [`Limits::revset_timeout`] ends there, `truncated`, rather than timing out.
 //!
+//! [`Snapshot::combined_diff`] is what ranges of commits changed: it starts where the commits left
+//! the history they are compared with ([`combined_base_tree`]), not at the tip of that history.
+//!
 //! [`Snapshot::diff_stats`] only counts lines: the same diff without patches, file entries, or
 //! conflict regions, for many commits and a comparison in one job under one such deadline.
 
@@ -32,12 +35,16 @@ use jj_lib::diff::ContentDiff;
 use jj_lib::diff::DiffHunkKind;
 use jj_lib::diff_presentation::unified::DiffLineType;
 use jj_lib::matchers::EverythingMatcher;
+use jj_lib::merge::Merge;
 use jj_lib::merge::MergedTreeValue;
 use jj_lib::merged_tree::MergedTree;
+use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::ReadonlyRepo;
 use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::store::Store;
 
+use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::project::Limits;
 use crate::server::repo::backend::ShelterBackend;
@@ -47,6 +54,7 @@ use crate::server::repo::files::diff_content;
 use crate::server::repo::files::file_terms_size;
 use crate::server::repo::files::is_binary;
 use crate::server::repo::jj_repo::backend_err;
+use crate::server::repo::jj_repo::jj_err;
 use crate::server::repo::job;
 use crate::server::repo::lines;
 use crate::server::repo::merges;
@@ -162,7 +170,46 @@ pub struct DiffStats {
     pub commits: Vec<Option<LineCounts>>,
 }
 
+/// The commits `from..to`.
+pub type CommitRange = (CommitId, CommitId);
+
 impl Snapshot {
+    /// What the commits of `ranges` (oldest first, at least one) changed together: the diff from
+    /// [`combined_base_tree`] to the tree of the last range's end. Also gives the commit it starts
+    /// from, `None` when that tree is not the tree of one commit.
+    pub async fn combined_diff(
+        &self,
+        ranges: Vec<CommitRange>,
+    ) -> ApiResult<(Option<CommitId>, TreeDiff)> {
+        let limits = self.project.limits().clone();
+        self.job(limits.revset_timeout, move |repo| {
+            let limits = DiffLimits::new(&limits);
+            async move {
+                let (commit, base) = combined_base_tree(&repo, &ranges).await?;
+                let (_, head) = ranges.last().expect("a combined diff has a range");
+                let store = repo.store();
+                let head = store.get_commit_async(head).await.map_err(backend_err)?;
+                let diff = diff_trees(store, &base, &head.tree(), limits).await?;
+                Ok((commit, diff))
+            }
+        })
+        .await
+    }
+
+    /// The commit that [`Snapshot::combined_diff`] of `ranges` starts from. Merges nothing.
+    pub async fn combined_base(&self, ranges: Vec<CommitRange>) -> ApiResult<Option<CommitId>> {
+        let timeout = self.project.limits().revset_timeout;
+        self.job(timeout, move |repo| async move {
+            let joined = join(&ranges);
+            let [range] = joined.as_slice() else {
+                return Ok(None);
+            };
+            let bases = <[CommitId; 1]>::try_from(merge_bases(&repo, range)?);
+            Ok(bases.ok().map(|[id]| id))
+        })
+        .await
+    }
+
     /// The diff of `commit` against the merge of its parents, as `jj diff -r` shows it.
     pub async fn commit_diff(&self, commit: &CommitId) -> ApiResult<TreeDiff> {
         let commit = commit.clone();
@@ -274,6 +321,87 @@ impl Snapshot {
         })
         .await
     }
+}
+
+/// The tree that a combined diff of `ranges` (oldest first, at least one) starts from, and the
+/// commit whose tree it is, when it is the tree of one.
+///
+/// A range `from..to` starts at the merge base of its ends, so what `from` gained since `to` left
+/// its history is no change of the range. Several merge bases merge as the parents of a commit do.
+/// With several ranges, what landed between them is no change of theirs either: the tree is the
+/// start of the last range with the changes of the earlier ones undone, in conflict where they
+/// overlap what landed between.
+pub(in crate::server) async fn combined_base_tree(
+    repo: &ReadonlyRepo,
+    ranges: &[CommitRange],
+) -> ApiResult<(Option<CommitId>, MergedTree)> {
+    let joined = join(ranges);
+    let (last, earlier) = joined.split_last().expect("a combined diff has a range");
+    let (commit, tree) = merge_base_tree(repo, last).await?;
+    if earlier.is_empty() {
+        return Ok((commit, tree));
+    }
+    let mut removes = Vec::with_capacity(earlier.len());
+    let mut adds = vec![(tree, "the last base".to_owned())];
+    for range in earlier {
+        let end = repo.store().get_commit_async(&range.1).await;
+        let end = end.map_err(backend_err)?;
+        removes.push((end.tree(), end.conflict_label()));
+        let (_, start) = merge_base_tree(repo, range).await?;
+        adds.push((start, "an earlier base".to_owned()));
+    }
+    let terms: Vec<_> = Merge::from_removes_adds(removes, adds)
+        .into_iter()
+        .collect();
+    let merged = merges::merge_terms(repo, terms).await;
+    Ok((None, merged.map_err(backend_err)?))
+}
+
+/// `ranges` with those joined that follow each other.
+fn join(ranges: &[CommitRange]) -> Vec<CommitRange> {
+    let mut joined: Vec<CommitRange> = Vec::with_capacity(ranges.len());
+    for (from, to) in ranges {
+        match joined.last_mut() {
+            Some((_, end)) if end == from => *end = to.clone(),
+            _ => joined.push((from.clone(), to.clone())),
+        }
+    }
+    joined
+}
+
+/// The merge bases of the ends of a range.
+fn merge_bases(repo: &ReadonlyRepo, (from, to): &CommitRange) -> ApiResult<Vec<CommitId>> {
+    let index = repo.index();
+    for id in [from, to] {
+        // jj's index panics at an ID it doesn't have.
+        if !index.has_id(id).map_err(jj_err)? {
+            return Err(ApiError::not_found(
+                "object_not_found",
+                format!("commit {} not found", id.hex()),
+            ));
+        }
+    }
+    index
+        .common_ancestors(std::slice::from_ref(from), std::slice::from_ref(to))
+        .map_err(jj_err)
+}
+
+/// The tree of the merge base of the ends of a range, and the commit when there is only one.
+async fn merge_base_tree(
+    repo: &ReadonlyRepo,
+    range: &CommitRange,
+) -> ApiResult<(Option<CommitId>, MergedTree)> {
+    let ids = merge_bases(repo, range)?;
+    let mut commits = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let commit = repo.store().get_commit_async(id).await;
+        commits.push(commit.map_err(backend_err)?);
+    }
+    let tree = merges::merge_commit_trees(repo, &commits)
+        .await
+        .map_err(backend_err)?;
+    let commit = <[CommitId; 1]>::try_from(ids).ok().map(|[id]| id);
+    Ok((commit, tree))
 }
 
 /// The diff from `from` to `to`; with [`DiffLimits::patches`] off, only its counts.

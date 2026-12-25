@@ -227,7 +227,7 @@ function MergeStack({ path, detail, hrefs }: { path: string; detail: ProposalDet
     <Card className="gap-0 overflow-hidden p-0">
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-3">
         <h2 className="font-semibold">{grouped ? `Merge stack · ${detail.groups.length} groups` : item.state === "merged" ? `Merged into ${item.to_bookmark}` : `Merges ${item.change_count ?? 0} ${plural(item.change_count ?? 0, "change")} into ${item.to_bookmark}`}</h2>
-        <p className={caption}>Oldest first{item.base_commit_id && <> · based on {item.to_bookmark} <code>{shortId(item.base_commit_id)}</code></>}</p>
+        <p className={caption}>Oldest first{detail.fork_commit_id && <> · based on {item.to_bookmark} <code>{shortId(detail.fork_commit_id)}</code></>}</p>
       </div>
       {detail.groups.length === 0 && <p className={`border-t p-4 ${caption}`}>No merge groups to show.</p>}
       {detail.groups.map((group, index) => {

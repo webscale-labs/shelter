@@ -17,12 +17,13 @@
 //!   only those of project maintainers ([`can_maintain`]) other than the author count toward
 //!   `trunk_merge_approvals_required`, the others are recorded and shown
 //!   ([`ProposalReviewView::counts`]).
-//! - A `Viewed` mark keys a file of the stack's combined diff (the tree of `base` to the tree of
-//!   `head`) by a content fingerprint stored in `proposal_file_views.commit_id`: a BLAKE3 hash of
-//!   the path's tree values (content IDs, executable bits, conflict terms) on both sides. It
-//!   stays valid exactly while neither side of the file in the combined diff changes, so a push
-//!   rewriting another file keeps it and a push changing this file (or the target moving under
-//!   it) drops it. Only a path of the combined diff can be marked (`404 file_not_changed`).
+//! - A `Viewed` mark keys a file of the stack's combined diff (from the merge base of `base` and
+//!   `head` to `head`, see [`super::ranges`]) by a content fingerprint stored in
+//!   `proposal_file_views.commit_id`: a BLAKE3 hash of the path's tree values (content IDs,
+//!   executable bits, conflict terms) on both sides. It stays valid exactly while neither side of
+//!   the file in the combined diff changes, so a push rewriting another file and a target that
+//!   moves on keep it, and a push changing this file (or rebasing the stack onto another version
+//!   of it) drops it. Only a path of the combined diff can be marked (`404 file_not_changed`).
 //! - A change marked reviewed stores the change's current commit ID; it stays valid while the
 //!   stack holds that commit, so any rewrite or rebase of the change drops it. Only a change of
 //!   the stack can be marked (`404 change_not_found`).
@@ -66,6 +67,7 @@ use crate::server::enums::{ProposalEventKind, ProposalReviewState};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::num::saturating_i64;
 use crate::server::projects::can_maintain;
+use crate::server::repo::diffs::combined_base_tree;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::repo::merges;
@@ -488,8 +490,8 @@ fn side_key(value: &MergedTreeValue, key: &mut String) {
     }
 }
 
-/// The paths of the stack's combined diff (the tree of `base` to the tree of `head`) with the
-/// content fingerprint of each (see the module documentation).
+/// The paths of the stack's combined diff with the content fingerprint of each (see the module
+/// documentation).
 async fn combined_files(snapshot: &Snapshot, stack: &Stack) -> ApiResult<BTreeMap<String, String>> {
     let project = snapshot.project().clone();
     let repo = snapshot.repo().clone();
@@ -497,16 +499,14 @@ async fn combined_files(snapshot: &Snapshot, stack: &Stack) -> ApiResult<BTreeMa
     let timeout = project.limits().revset_timeout;
     job::run(&project.clone(), Some(timeout), move || {
         futures::executor::block_on(async {
-            let store = repo.store();
-            let base = store.get_commit_async(&base).await.map_err(backend_err)?;
-            let head = store.get_commit_async(&head).await.map_err(backend_err)?;
+            let head_commit = repo.store().get_commit_async(&head).await;
+            let head_tree = head_commit.map_err(backend_err)?.tree();
+            let (_, base_tree) = combined_base_tree(&repo, &[(base, head)]).await?;
             job::count_reads(job::Reads::Diff);
-            for commit in [&base, &head] {
-                merges::check_width(&commit.tree())
-                    .await
-                    .map_err(backend_err)?;
+            for tree in [&base_tree, &head_tree] {
+                merges::check_width(tree).await.map_err(backend_err)?;
             }
-            let mut stream = base.tree().diff_stream(&head.tree(), &EverythingMatcher);
+            let mut stream = base_tree.diff_stream(&head_tree, &EverythingMatcher);
             let mut files = BTreeMap::new();
             while let Some(entry) = stream.next().await {
                 job::check()?;

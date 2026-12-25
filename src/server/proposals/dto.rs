@@ -238,6 +238,11 @@ pub struct ProposalCutIssue {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProposalDetail {
     pub proposal: ProposalSummary,
+    /// The commit where the proposal starts, which its combined diff is against: the merge base of
+    /// `base_commit_id` and `head_commit_id`, however far the target has moved on since, or for a
+    /// merged proposal the target before its first group landed. `None` when there are several
+    /// merge bases, or the stack could not be read.
+    pub fork_commit_id: Option<String>,
     pub body: String,
     pub issues: Vec<LinkedIssue>,
     pub latest_revision: Option<ProposalRevisionView>,
