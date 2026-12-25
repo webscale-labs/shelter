@@ -157,7 +157,8 @@ const ELLIPSIS = "…"
  * `keepEnd` characters at the end, such as a file extension. Text that fits comes back unchanged.
  */
 export function middleTruncate(text: string, style: TextStyle, maxWidth: number, keepEnd = 0) {
-  if (naturalWidth(text, style) <= maxWidth) return text
+  // Browsers give the width of a box rounded down to 1/64px, so one that fits the text can seem too narrow.
+  if (naturalWidth(text, style) <= maxWidth + 1 / 64) return text
   const graphemes = Array.from(new Intl.Segmenter().segment(text), (part) => part.segment)
   const end = Math.min(keepEnd, graphemes.length)
 
