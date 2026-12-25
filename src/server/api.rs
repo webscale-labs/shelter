@@ -441,7 +441,12 @@ async fn read_project(
             Ok(Proto(info).into_response())
         }
         Some(Endpoint::View) => view(access::project(state, caller, &key).await?, headers).await,
-        Some(Endpoint::Ops) => ops(access::project(state, caller, &key).await?, params).await,
+        Some(Endpoint::Ops) => {
+            let project = access::project(state, caller, &key).await?;
+            // It names the commits that were removed, which who knows their IDs can read.
+            caller.ok_or_else(access::sign_in_required)?;
+            ops(project, params).await
+        }
         Some(Endpoint::Clones(hash)) => {
             fetch::clone_body(access::project(state, caller, &key).await?, hash, headers).await
         }
@@ -502,19 +507,19 @@ pub async fn project_post(
             Ok((StatusCode::CREATED, Proto(project.info())).into_response())
         }
         Some(Endpoint::Packs) => {
+            let project = access::project(state, &caller.id, &key).await?;
             let body = read_body(body, limits.max_pack_size).await?;
             let bases: Vec<String> = params
                 .into_iter()
                 .filter(|(name, _)| name == "base")
                 .map(|(_, value)| value)
                 .collect();
-            let project = access::project(state, &caller.id, &key).await?;
             let ingested = ingest::ingest_pack(&project, body, &bases).await?;
             Ok(Proto(ingested.response).into_response())
         }
         Some(Endpoint::Push) => {
-            let request: pb::PushRequest = decode(read_body(body, inline_limit).await?)?;
             let project = access::project(state, &caller.id, &key).await?;
+            let request: pb::PushRequest = decode(read_body(body, inline_limit).await?)?;
             let response = push(state, project.clone(), request, caller).await?;
             if response.accepted {
                 let updated_at = project.current_op().timestamp_millis;

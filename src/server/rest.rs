@@ -206,7 +206,7 @@ pub fn error_response(err: ApiError) -> Response {
         details: err.details.as_ref(),
     };
     let mut response = (err.status, Json(body)).into_response();
-    if err.code == MERGES_BUSY {
+    if [visitors::BUSY, MERGES_BUSY].contains(&err.code) {
         let headers = response.headers_mut();
         headers.insert(header::RETRY_AFTER, visitors::RETRY_AFTER);
     }

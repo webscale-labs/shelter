@@ -1096,7 +1096,7 @@ Push, `has` and uploads define no response capabilities in version 1.
 ## 5. Endpoints
 
 `…` stands for `/api/shelter/v1/projects/{path}`. Reads of a
-public project (`GET`, fetch, and `has`) work without credentials; every other
+public project (`GET` except `ops`, fetch, and `has`) work without credentials; every other
 request needs an authenticated caller (§7.2), and fails with
 `401 unauthorized` before anything else is checked. Wrong credentials fail
 the same way on every endpoint.
@@ -2073,7 +2073,7 @@ wins.
 
 ### 7.2 Credentials
 
-* `info`, and reads of a public project (`GET`, fetch, `has`, Git), need no
+* `info`, and reads of a public project (`GET` except `ops`, fetch, `has`, Git), need no
   credentials. Every other request needs an API token as
   `Authorization: Bearer {token}`, or as the password of HTTP `Basic` (the
   user name is ignored), which is how `git` sends it to the Git Smart HTTP

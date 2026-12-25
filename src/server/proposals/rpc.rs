@@ -72,6 +72,7 @@ pub async fn project_proposals(
     // Each search, and each set of filters, is a page of its own.
     let narrowed = ready_only || author.is_some() || source_ref.is_some() || search.is_some();
     if narrowed && visitor.user().is_none() {
+        visitor.fail_page();
         return Err(access::sign_in_required());
     }
     let filter = ProposalFilter {
@@ -553,6 +554,7 @@ pub async fn proposal_threads(
     revision: Option<i64>,
 ) -> ApiResult<DiffThreads> {
     if revision.is_some() && visitor.user().is_none() {
+        visitor.fail_page();
         return Err(access::sign_in_required());
     }
     let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;

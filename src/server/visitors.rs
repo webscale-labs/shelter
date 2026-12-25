@@ -73,6 +73,8 @@ pub fn check_rev(user: Option<&UserId>, rev: Option<&str>) -> ApiResult<()> {
     let name = commit.unwrap_or(rev);
     let plain = !name.is_empty()
         && !name.contains("..")
+        // At the end, jj reads these as the parents and the children, again for each one.
+        && !name.ends_with(['-', '+'])
         && name
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '@' | '+'));
@@ -145,6 +147,10 @@ mod tests {
             "commit_id(all())",
             "x & y",
             "~x",
+            "main-",
+            "main+",
+            "main-+-",
+            "commit_id(main-)",
         ] {
             assert!(check_rev(None, Some(rev)).is_err(), "{rev}");
             assert!(check_rev(Some(&UserId::new()), Some(rev)).is_ok(), "{rev}");

@@ -195,6 +195,11 @@ function Visibility({ path, projectId, visibility }: { path: string; projectId: 
                 </label>
               ))}
             </RadioGroup>
+            {chosen.value === "public" && visibility !== "public" && (
+              <p className="text-caption text-muted-foreground">
+                All commits become public with the names and email addresses of their authors, also those of closed proposals.
+              </p>
+            )}
             <FieldIssues field={chosen} />
             <FormErrors form={form} />
             <AlertDialogFooter>

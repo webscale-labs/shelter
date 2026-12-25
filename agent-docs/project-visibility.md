@@ -109,6 +109,7 @@ The first visit to each URL misses the cache, so caching protects only as far as
 | A file or directory at any other commit | Yes, but nothing beside it, so that permalinks work |
 | The log beside a file or directory, file history, custom revsets, Compare, search | No: slow, or endless combinations |
 | Flake evaluation | No: it starts a VM |
+| The operation log (`ops`) | No: it names commits that were removed |
 
 - The Code page of a visitor shows the file or directory without the Changes rail and the file's sidebar. The file at a commit never changes, but what stands beside it does.
 - A visitor who knows its ID can open any commit of a public project: its diff, its directories, and its files. That includes a commit that only a draft proposal has (user decision). Draft releases stay hidden.

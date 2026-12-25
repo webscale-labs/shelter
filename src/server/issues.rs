@@ -515,6 +515,7 @@ pub async fn project_issues(
     // Each search, and each set of filters, is a page of its own.
     let narrowed = !query.search.is_empty() || !query.author.is_empty() || query.labels.len() > 1;
     if narrowed && visitor.user().is_none() {
+        visitor.fail_page();
         return Err(access::sign_in_required());
     }
     let (path, _permit) = visitors::page_read(state, &visitor, &path).await?;

@@ -171,12 +171,12 @@ async fn visitors_read_public_projects_only() {
     let reads: &[(&str, &str)] = &[
         ("GET", "/api/shelter/v1/projects/{}"),
         ("GET", "/api/shelter/v1/projects/{}/view"),
-        ("GET", "/api/shelter/v1/projects/{}/ops"),
         ("POST", "/api/shelter/v1/projects/{}/fetch"),
         ("POST", "/api/shelter/v1/projects/{}/has"),
         ("GET", "/{}.git/info/refs?service=git-upload-pack"),
     ];
-    let writes: &[(&str, &str)] = &[
+    let with_account: &[(&str, &str)] = &[
+        ("GET", "/api/shelter/v1/projects/{}/ops"),
         ("POST", "/api/shelter/v1/projects/{}"),
         ("POST", "/api/shelter/v1/projects/{}/packs"),
         ("POST", "/api/shelter/v1/projects/{}/push"),
@@ -228,7 +228,7 @@ async fn visitors_read_public_projects_only() {
             let wrong = send(request, SECRET, Some("Bearer wrong")).await;
             assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "{visibility:?} {request:?}");
         }
-        for &request in writes {
+        for &request in with_account {
             let status = send(request, SECRET, None).await.status;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{visibility:?} {request:?}");
         }
@@ -239,7 +239,7 @@ async fn visitors_read_public_projects_only() {
     let all = u32::try_from(limit.available_permits()).unwrap();
     let taken = limit.clone().acquire_many_owned(all).await.unwrap();
     let bob = fixture.bob.bearer();
-    for request in [reads[1], reads[5]] {
+    for request in [reads[1], reads[4]] {
         let busy = send(request, SECRET, None).await;
         assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE, "{request:?}");
         assert!(busy.headers.contains_key("retry-after"), "{request:?}");
