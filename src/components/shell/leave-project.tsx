@@ -30,7 +30,7 @@ export function LeaveProjectDialog({ path, projectId, open, onOpenChange }: {
           <AlertDialogHeader>
             <AlertDialogTitle>Leave {path}?</AlertDialogTitle>
             <AlertDialogDescription>
-              You lose your role, and can’t open the project while it is private. Your work stays. Only a project admin can invite you again.
+              You lose your role, and can’t open the project while it is private. Your work stays, but you are unassigned from its open issues. Only a project admin can invite you again.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <FormErrors form={form} />

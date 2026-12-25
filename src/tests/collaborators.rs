@@ -6,7 +6,7 @@ use treat::extract::{Extract, FromTreatRequest as _};
 use treat::form::ValidatedForm;
 
 use super::subprojects::create_wiki;
-use super::visibility::{can_view, set_visibility, signed_in_member};
+use super::visibility::{can_view, insert_issue, set_visibility, signed_in_member};
 use super::{TestStore, create_project, set_owner, user_with_token};
 use crate::server::access;
 use crate::server::auth::SignedIn;
@@ -15,8 +15,8 @@ use crate::server::collaborators::{
     RemoveCollaboratorForm,
 };
 use crate::server::entities::project_collaborator::{self, Entity as Collaborators};
-use crate::server::entities::user;
-use crate::server::enums::{ProjectRole, ProjectVisibility};
+use crate::server::entities::{issue, issue_assignee, user};
+use crate::server::enums::{IssueState, ProjectRole, ProjectVisibility};
 use crate::server::projects;
 use crate::server::typeid::{ProjectCollaboratorId, ProjectId};
 
@@ -301,4 +301,121 @@ async fn collaborators_leave_and_the_owner_stays() {
     let refused = leave().await;
     assert!(refused.contains("You own alice/secret"), "{refused}");
     assert_eq!(Collaborators::find().all(&state.db).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn whoever_goes_is_unassigned_from_the_open_issues_they_no_longer_qualify_for() {
+    let store = TestStore::new().await;
+    let (state, leah, context) = signed_in_member(&store).await;
+    let app = super::router(state.clone());
+    let alice = user_with_token(&state, "alice", false).await;
+    let bob = user_with_token(&state, "bob", false).await;
+    let carol = user_with_token(&state, "carol", false).await;
+    let dave = user_with_token(&state, "dave", true).await;
+    create_project(&app, PATH).await;
+    set_owner(&state, PATH, &alice).await;
+    create_wiki(&state, PATH).await;
+    create_project(&app, "alice/other").await;
+    let wiki = format!("{PATH}+wiki");
+    let project_id = async |path: &str| {
+        projects::find_by_path(&state.db, path).await.unwrap().unwrap().id
+    };
+    let id = project_id(PATH).await;
+    let own = add(&state, &id, &leah, ProjectRole::Admin, false).await;
+    let bobs = add(&state, &id, &bob, ProjectRole::Maintainer, false).await;
+    let carols = add(&state, &id, &carol, ProjectRole::Contributor, true).await;
+    let daves = add(&state, &id, &dave, ProjectRole::Contributor, false).await;
+
+    let long_ago = chrono::DateTime::from_timestamp(1, 0).unwrap();
+    let mut issues = Vec::new();
+    for (path, name, state_of) in [
+        (PATH, "open", IssueState::Open),
+        (PATH, "closed", IssueState::Closed),
+        (&*wiki, "wiki", IssueState::Open),
+        ("alice/other", "other", IssueState::Open),
+    ] {
+        let issue = insert_issue(&state, &project_id(path).await, &alice.id, name).await;
+        issue::ActiveModel {
+            id: Set(issue.clone()),
+            state: Set(state_of),
+            updated_at: Set(long_ago),
+            ..Default::default()
+        }
+        .update(&state.db)
+        .await
+        .unwrap();
+        for person in [&leah, &*alice, &*bob, &*carol, &*dave] {
+            issue_assignee::ActiveModel {
+                issue_id: Set(issue.clone()),
+                user_id: Set(person.id.clone()),
+                assigned_by: Set(None),
+                created_at: Set(long_ago),
+            }
+            .insert(&state.db)
+            .await
+            .unwrap();
+        }
+        issues.push((name, issue));
+    }
+    let assigned = async |person: &user::Model| {
+        let rows = issue_assignee::Entity::find()
+            .filter(issue_assignee::Column::UserId.eq(person.id.clone()))
+            .all(&state.db)
+            .await
+            .unwrap();
+        let names = issues.iter().filter(|(_, id)| rows.iter().any(|row| row.issue_id == *id));
+        names.map(|(name, _)| *name).collect::<Vec<_>>()
+    };
+    let all = ["open", "closed", "wiki", "other"];
+    let remove = async |collaborator_id: &ProjectCollaboratorId| {
+        let form = RemoveCollaboratorForm {
+            path: PATH.into(),
+            project_id: id.to_string(),
+            collaborator_id: collaborator_id.clone(),
+        };
+        submit!(state, context, remove_collaborator, form)
+    };
+
+    // Every role can be assigned, so a lower one changes nothing.
+    let form = CollaboratorRoleForm {
+        path: PATH.into(),
+        project_id: id.to_string(),
+        collaborator_id: bobs.clone(),
+        role: ProjectRole::Contributor,
+    };
+    let changed = submit!(state, context, change_collaborator_role, form);
+    assert!(changed.contains("#collaborators"), "{changed}");
+    assert_eq!(assigned(&bob).await, all);
+
+    // Neither does a cancelled invite, nor a server admin's collaborator row, whose holder can
+    // assign themselves anyway.
+    remove(&carols).await;
+    assert_eq!(assigned(&carol).await, all);
+    remove(&daves).await;
+    assert_eq!(assigned(&dave).await, all);
+    let updated = async |at: usize| {
+        let row = issue::Entity::find_by_id(issues[at].1.clone()).one(&state.db).await.unwrap();
+        row.unwrap().updated_at
+    };
+    assert_eq!(updated(0).await, long_ago);
+
+    let before = state.live.stamp(&wiki);
+    remove(&bobs).await;
+    assert_eq!(assigned(&bob).await, ["closed", "other"]);
+    assert!(state.live.stamp(&wiki) > before);
+    for (at, touched) in [(0, true), (1, false), (2, true), (3, false)] {
+        assert_eq!(updated(at).await > long_ago, touched, "{}", issues[at].0);
+    }
+
+    let form = LeaveProjectForm {
+        path: PATH.into(),
+        project_id: id.to_string(),
+    };
+    let left = submit!(state, context, leave_project, form);
+    assert!(left.contains("/alice/secret"), "{left}");
+    assert!(Collaborators::find_by_id(own).one(&state.db).await.unwrap().is_none());
+    assert_eq!(assigned(&leah).await, ["closed", "other"]);
+    for person in [&*alice, &*carol, &*dave] {
+        assert_eq!(assigned(person).await, all, "{}", person.username);
+    }
 }

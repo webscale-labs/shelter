@@ -3,8 +3,8 @@
 
 use prost::Message as _;
 use sea_orm::{
-    ActiveModelTrait as _, ActiveValue::Set, ActiveValue::Unchanged, ConnectionTrait as _,
-    EntityTrait as _,
+    ActiveModelTrait as _, ActiveValue::Set, ActiveValue::Unchanged, ColumnTrait as _,
+    ConnectionTrait as _, EntityTrait as _, QueryFilter as _,
 };
 use serde_json::json;
 use shelter_proto::pb;
@@ -866,12 +866,21 @@ async fn rpcs_hide_a_private_project() {
     }
 }
 
-async fn insert_issue(state: &AppState, project: &ProjectId, by: &UserId, name: &str) -> IssueId {
+pub(super) async fn insert_issue(
+    state: &AppState,
+    project: &ProjectId,
+    by: &UserId,
+    name: &str,
+) -> IssueId {
     let now = chrono::Utc::now();
+    let issues = work_item::Entity::find()
+        .filter(work_item::Column::ProjectId.eq(project.clone()))
+        .filter(work_item::Column::Kind.eq(WorkItemKind::Issue));
+    let number = 50 + issues.all(&state.db).await.unwrap().len() as i32;
     let item = work_item::ActiveModel {
         id: Set(WorkItemId::new()),
         project_id: Set(project.clone()),
-        scoped_id: Set(50),
+        scoped_id: Set(number),
         kind: Set(WorkItemKind::Issue),
         created_at: Set(now),
     }

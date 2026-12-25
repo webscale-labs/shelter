@@ -143,7 +143,7 @@ function Remove({ path, projectId, person }: { path: string; projectId: string; 
             <AlertDialogDescription>
               {pendingInvite
                 ? "They can no longer accept it. You can invite them again."
-                : "They lose their role, and can’t open the project while it is private. Their work stays, and so do clones they already have."}
+                : "They lose their role, and can’t open the project while it is private. They are unassigned from its open issues. Their work stays, and so do clones they already have."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <FormErrors form={form} />

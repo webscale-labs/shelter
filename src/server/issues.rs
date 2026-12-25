@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, Utc};
+use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult,
-    QueryFilter, QueryOrder, QuerySelect, Set, TransactionSession, TransactionTrait, Value,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, JoinType,
+    QueryFilter, QueryOrder, QuerySelect, RelationTrait, Set, TransactionSession,
+    TransactionTrait, Value,
 };
 use shelter_proto::http::split_subproject_path;
 use shelter_proto::rest::breaks_line;
@@ -1547,6 +1549,53 @@ async fn update_assignee(
             .await?;
     }
     touch_issue(db, issue).await
+}
+
+/// Unassigns `user`, who left the people of `project` (no subproject), from its open issues and
+/// those of its subprojects, unless they can still be assigned: a role is what [`ASSIGNABLE_IDS`]
+/// asks of whoever isn't assigned yet, and the owner and server admins always have one. Closed
+/// issues keep their assignees. Returns the paths of the projects whose issues changed.
+pub(crate) async fn unassign_outsider(
+    db: &impl ConnectionTrait,
+    project: &project::Model,
+    user: &UserId,
+) -> Result<Vec<String>, DbErr> {
+    let Some(user) = user::Entity::find_by_id(user.clone()).one(db).await? else {
+        return Ok(Vec::new());
+    };
+    if projects::role_of(db, &project.id, &user).await?.is_some() {
+        return Ok(Vec::new());
+    }
+    let assigned: Vec<(IssueId, String)> = issue_assignee::Entity::find()
+        .inner_join(issue::Entity)
+        .join(JoinType::InnerJoin, issue::Relation::WorkItem.def())
+        .join(JoinType::InnerJoin, work_item::Relation::Project.def())
+        .filter(issue_assignee::Column::UserId.eq(user.id.clone()))
+        .filter(issue::Column::State.eq(IssueState::Open))
+        .filter(work_item::Column::ProjectId.in_subquery(subprojects::family_ids(&project.id)))
+        .select_only()
+        .column(issue_assignee::Column::IssueId)
+        .column(project::Column::Path)
+        .into_tuple()
+        .all(db)
+        .await?;
+    if assigned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (issues, mut paths): (Vec<_>, Vec<_>) = assigned.into_iter().unzip();
+    issue_assignee::Entity::delete_many()
+        .filter(issue_assignee::Column::UserId.eq(user.id))
+        .filter(issue_assignee::Column::IssueId.is_in(issues.iter().cloned()))
+        .exec(db)
+        .await?;
+    issue::Entity::update_many()
+        .col_expr(issue::Column::UpdatedAt, Expr::value(Utc::now()))
+        .filter(issue::Column::Id.is_in(issues))
+        .exec(db)
+        .await?;
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(paths)
 }
 
 async fn update_label(

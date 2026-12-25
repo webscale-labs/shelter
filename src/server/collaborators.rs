@@ -21,6 +21,7 @@ use crate::server::entities::project_collaborator::{Column, Entity as Collaborat
 use crate::server::entities::{project, project_collaborator, user};
 use crate::server::enums::ProjectRole;
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::issues;
 use crate::server::projects;
 use crate::server::proposals::links;
 use crate::server::typeid::ProjectCollaboratorId;
@@ -143,8 +144,11 @@ fn check_no_subproject(project: &project::Model) -> ApiResult<()> {
     ))
 }
 
-/// Deletes the row `person` selects among the collaborators and open invites of `project`, and
+/// Deletes the row `person` selects among the collaborators and open invites of `project`,
+/// unassigns a collaborator from the open issues they can't be assigned to any more, and
 /// refreshes the open pages. Returns the row, or `None` when there is none.
+///
+/// A change of the role needs no such step, as every role can be assigned.
 async fn remove_person(
     state: &AppState,
     project: &project::Model,
@@ -162,8 +166,16 @@ async fn remove_person(
     Collaborators::delete_by_id(row.id.clone())
         .exec(&txn)
         .await?;
+    let unassigned = if row.pending_invite {
+        Vec::new()
+    } else {
+        issues::unassign_outsider(&txn, project, &row.user_id).await?
+    };
     txn.commit().await?;
     touch(state, project).await;
+    for path in unassigned.iter().filter(|path| **path != project.path) {
+        state.live.touch(path).await;
+    }
     Ok(Some(row))
 }
 

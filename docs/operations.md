@@ -46,8 +46,9 @@ which is immediate. Either way, the project's subprojects, such as its wiki,
 are deleted with it.
 
 Every collaborator can leave a project from the menu of its header ("Leave
-project…"), except its owner. Who leaves a private project can't open it any
-more.
+project…"), except its owner. Whoever leaves or is
+removed is unassigned from the open issues of the project and its wiki, and
+can't open the project any more while it is private.
 
 A wiki has the owner, collaborators and Trunk rules of its project, and none of
 its own. Change them in the project; they apply to the wiki at once. A wiki
