@@ -3,7 +3,6 @@ import type { ProposalDetail, ProposalGroup } from "$/proposals/dto";
 import type {
   EvolutionRevision,
   InterdiffChange,
-  ProposalEvolution as Evolution,
 } from "$/proposals/evolution";
 import type { DiffThread, DiffThreads } from "$/proposals/threads";
 import type { ProposalReviewProgress } from "$/proposals/reviews";
@@ -13,7 +12,7 @@ import { WithAccount } from "@/components/shell/visiting";
 import { EmptyState } from "@/components/empty-state";
 import { FileIcon, fileIconName } from "@/components/file-icon";
 import { LiningFigures } from "@/components/lining-figures";
-import { type Failed, Problem, errorMessage, settle } from "@/components/problem";
+import { type Failed, Problem, settle } from "@/components/problem";
 import { SectionNav } from "@/components/shell/section-nav";
 import { Time } from "@/components/time";
 import { TooComplex } from "@/components/too-complex";
@@ -177,17 +176,12 @@ export async function ProposalFiles({ path, detail, searchParams, progress, visi
       ? mergedRange(detail)
       : unmergedRange(detail);
   if (!range) return <Problem message="The proposal's stack could not be read." />;
-  const threadsPromise = loadRangeThreads(path, number, range);
-
-  let diff: Diff;
-  try {
-    // The same exact commit IDs are used for the diff and the thread coordinates.
-    diff = await proposalDiff(path, number, range.from, range.to);
-  } catch (error) {
-    return <Problem message={errorMessage(error)} />;
-  }
-
-  const loaded = await threadsPromise;
+  // The same exact commit IDs are used for the diff and the thread coordinates.
+  const [diff, loaded] = await Promise.all([
+    settle(proposalDiff(path, number, range.from, range.to)),
+    loadRangeThreads(path, number, range),
+  ]);
+  if ("failed" in diff) return <Problem message={diff.failed} />;
   const threadList = "failed" in loaded ? null : loaded.threads;
   const scopeGroups = scope ? [scope] : mergedOnly ? merged : unmerged;
   const changesInScope = new Set(scopeGroups.flatMap((group) => group.change_ids));
@@ -393,27 +387,25 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
   const scope = scopeParam === "upto" ? "upto" : scopeParam === "group" ? "group" : "this";
 
   let diff: Diff | null = null;
-  let diffError: unknown = null;
+  let problem: string | null = null;
   const commitDiff = scope === "this";
   let range: { from: string; to: string } | null = null;
   if (selectedCommit) {
-    try {
-      if (scope === "this") {
-        diff = await revisionDiff(path, commitRev(selectedCommit.commit_id));
-      } else if (scope === "group") {
-        if (selectedGroup === null) throw new Error("The selected change is in no group.");
-        range = groupRange(detail, selectedGroup);
-        if (range === null) throw new Error("This group's stack could not be read.");
-        diff = await proposalDiff(path, number, range.from, range.to);
-      } else {
-        // The stack up to and including the selected change: proposal base → the change's commit.
-        const from = detail.proposal.base_commit_id;
-        if (!from) throw new Error("The proposal's base could not be read.");
-        range = { from, to: selectedCommit.commit_id };
-        diff = await proposalDiff(path, number, from, range.to);
-      }
-    } catch (error) {
-      diffError = error;
+    if (scope === "group") {
+      range = selectedGroup && groupRange(detail, selectedGroup);
+      if (range === null) problem = "This group's stack could not be read.";
+    } else if (scope === "upto") {
+      // The stack up to and including the selected change, against the target.
+      const from = detail.proposal.base_commit_id;
+      if (from) range = { from, to: selectedCommit.commit_id };
+      else problem = "The proposal's base could not be read.";
+    }
+    if (problem === null) {
+      const read = await settle(range
+        ? proposalDiff(path, number, range.from, range.to)
+        : revisionDiff(path, commitRev(selectedCommit.commit_id)));
+      if ("failed" in read) problem = read.failed;
+      else diff = read;
     }
   }
 
@@ -619,8 +611,8 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
                 />
               </div>
 
-              {diffError ? (
-                <Problem message={errorMessage(diffError)} />
+              {problem ? (
+                <Problem message={problem} />
               ) : diff?.tooComplex ? (
                 <TooComplex diff={diff} since={range?.from} />
               ) : diff ? (
@@ -774,12 +766,8 @@ function InterdiffCard({
 
 export async function ProposalEvolution({ path, detail, searchParams }: ProposalTabProps) {
   const number = detail.proposal.number;
-  let evolution: Evolution;
-  try {
-    evolution = await proposalEvolution(path, number);
-  } catch (error) {
-    return <Problem message={errorMessage(error)} />;
-  }
+  const evolution = await settle(proposalEvolution(path, number));
+  if ("failed" in evolution) return <Problem message={evolution.failed} />;
 
   const versions = evolution.revisions.map((revision) => revision.revision.version);
   const latest = versions.at(-1) ?? 1;

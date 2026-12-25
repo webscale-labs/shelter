@@ -15,7 +15,7 @@ import {
   resolveRevision,
   type SymbolKind,
 } from "$/reads";
-import { type Failed, Problem, errorMessage, settle } from "@/components/problem";
+import { type Failed, Problem, callFailure, settle } from "@/components/problem";
 import { CodeFileTree, type TreeDir } from "@/components/code-file-tree";
 import { FileIcon, treeItem } from "@/components/file-icon";
 import type { FileIconName } from "@/components/file-icons.generated";
@@ -163,18 +163,17 @@ export async function ProjectCode({
   try {
     read = await readPath(path, rev, file);
   } catch (error) {
+    const failed = callFailure(error);
     // The revision may hold no such path; it still has a change, which the rail shows.
-    const selected = await resolveRevision(path, rev ?? DEFAULT_REV).then(
-      (view) => view.commit,
-      () => null,
-    );
+    const revision = await settle(resolveRevision(path, rev ?? DEFAULT_REV));
+    const selected = "failed" in revision ? null : revision.commit;
     const rail = await loadRail(path, state, null, selected);
     return (
       <CodeLayout
         breadcrumb={<CodeBreadcrumb path={path} rev={rev ?? DEFAULT_REV} file={file} search={pathSearch} />}
         aside={<ChangesRail path={path} here={here} file={file} state={state} rail={rail} selected={selected} />}
       >
-        <Problem message={errorMessage(error)} />
+        <Problem message={failed} />
       </CodeLayout>
     );
   }

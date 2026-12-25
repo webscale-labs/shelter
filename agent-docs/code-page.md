@@ -54,7 +54,7 @@ Each renders in place, the rest of the page still there:
 | Empty directory | `Entries`' empty state |
 | A render that fails anyway | `src/routes/root-error.tsx`: the status, the message, and the error digest of the server's log record |
 
-Server components pass a failed read on as its message (`Problem`, `errorMessage`, `settle`, and `Failed` in `src/components/problem.tsx`), never as the error: in a development build React serializes a server component's props, and a Treat call's error among them broke the Flight stream (`chunk.reason.enqueueModel is not a function`) on a page whose read failed. The Code, change, Compare, Releases, Overview (flake summary), and proposal review pages follow it.
+Server components pass a failed read on as its message (`Problem`, `errorMessage`, `settle`, and `Failed` in `src/components/problem.tsx`), never as the error: in a development build React serializes a server component's props, and a Treat call's error among them broke the Flight stream (`chunk.reason.enqueueModel is not a function`) on a page whose read failed. `settle` keeps only the failures of calls (`callFailure`) and throws anything else again, such as the end of the render when the browser left before the page was complete, so that a page doesn't go on asking for reads. The Code, change, Compare, Releases, Overview (flake summary), and proposal review pages follow it.
 
 ## Not here
 

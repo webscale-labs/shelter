@@ -12,11 +12,14 @@ use clap::Subcommand;
 use sea_orm::DatabaseConnection;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::server::api;
 use crate::server::auth::{self, AuthConfig, AuthRuntime, GitHubEndpoints, ShelterUsers};
 use crate::server::ci_options::{self, CgroupChoice, CiOptions};
 use crate::server::db;
+use crate::server::disconnects::Disconnects;
 use crate::server::project::Limits;
 use crate::server::project::Registry;
 use crate::server::projects;
@@ -274,6 +277,8 @@ async fn main() -> anyhow::Result<()> {
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("info,tower_http=info,jj_lib=warn")),
         )
+        .finish()
+        .with(Disconnects)
         .init();
     let cli = Cli::parse();
     if let Some(Command::SigningKey(_) | Command::ClearBuildCache(_)) = &cli.command {
