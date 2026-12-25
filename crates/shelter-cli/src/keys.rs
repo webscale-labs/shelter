@@ -23,6 +23,8 @@ use shelter_proto::rest::SigningKey;
 
 use crate::client::Client;
 use crate::client::is_server_error;
+use crate::display::date;
+use crate::display::print_table;
 use crate::project::has_workspace;
 use crate::remotes::RemotesFile;
 use crate::runtime::net;
@@ -170,7 +172,8 @@ fn default_title(public_key: &str) -> String {
     }
 }
 
-async fn key_client(
+/// A client for the server that `args` choose.
+pub async fn server_client(
     ui: &Ui,
     command: &CommandHelper,
     args: &ServerArgs,
@@ -200,42 +203,16 @@ async fn key_client(
     Client::for_server(&server_url).map_err(user_error)
 }
 
-/// The date of an RFC 3339 time, or the time as given.
-fn added_date(created_at: &str) -> String {
-    chrono::DateTime::parse_from_rfc3339(created_at)
-        .map(|time| time.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|_| created_at.to_owned())
-}
-
 fn print_keys(ui: &Ui, keys: &[SigningKey]) -> std::io::Result<()> {
-    let rows: Vec<[String; 4]> = keys
-        .iter()
-        .map(|key| {
-            [
-                key.fingerprint.to_string(),
-                key.key_type.to_string(),
-                key.title.to_string(),
-                added_date(&key.created_at),
-            ]
-        })
-        .collect();
-    let header = ["FINGERPRINT", "TYPE", "TITLE", "ADDED"].map(str::to_owned);
-    let mut widths = [0; 4];
-    for row in std::iter::once(&header).chain(&rows) {
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(cell.chars().count());
-        }
-    }
-    let mut stdout = ui.stdout();
-    for row in std::iter::once(&header).chain(&rows) {
-        let line = row
-            .iter()
-            .zip(widths)
-            .map(|(cell, width)| format!("{cell:width$}"))
-            .join("  ");
-        writeln!(stdout, "{}", line.trim_end())?;
-    }
-    Ok(())
+    let rows = keys.iter().map(|key| {
+        [
+            key.fingerprint.to_string(),
+            key.key_type.to_string(),
+            key.title.to_string(),
+            date(&key.created_at),
+        ]
+    });
+    print_table(ui, ["FINGERPRINT", "TYPE", "TITLE", "ADDED"], rows)
 }
 
 pub async fn cmd_key(
@@ -260,7 +237,7 @@ pub async fn cmd_key(
             };
             let public_key = load_key(spec).map_err(user_error)?;
             let title = title.unwrap_or_else(|| default_title(&public_key));
-            let client = key_client(ui, command, &server).await?;
+            let client = server_client(ui, command, &server).await?;
             let key = match net(client.add_signing_key(&title, &public_key)).await {
                 Ok(key) => key,
                 Err(err) if is_server_error(&err, error_code::KEY_EXISTS) => {
@@ -280,7 +257,7 @@ pub async fn cmd_key(
             )?;
         }
         KeyCommand::List { server } => {
-            let client = key_client(ui, command, &server).await?;
+            let client = server_client(ui, command, &server).await?;
             let keys = net(client.signing_keys()).await.map_err(user_error)?;
             if keys.is_empty() {
                 writeln!(ui.status(), "No signing keys on {}", client.server())?;
@@ -293,7 +270,7 @@ pub async fn cmd_key(
             }
         }
         KeyCommand::Remove { key, server } => {
-            let client = key_client(ui, command, &server).await?;
+            let client = server_client(ui, command, &server).await?;
             let keys = net(client.signing_keys()).await.map_err(user_error)?;
             let Some(found) = keys
                 .iter()

@@ -6,8 +6,12 @@ use serde_json::json;
 use shelter_proto::rest;
 
 use crate::server::ci::CheckStatus;
+use crate::server::collaborators::{
+    Collaborator, CollaboratorPatch, CollaboratorSettings, NewCollaborator, ProjectInvite,
+    ProjectOwner,
+};
 use crate::server::enums::{
-    ProposalGroupState, ProposalLinkKind, ProposalSourceKind, ProposalState, ReleaseState,
+    ProjectRole, ProposalGroupState, ProposalLinkKind, ProposalSourceKind, ProposalState, ReleaseState,
 };
 use crate::server::proposals::dto::{
     GateError, ProposalCommit, ProposalDetail, ProposalGroup, ProposalPage, ProposalRepo,
@@ -21,6 +25,7 @@ use crate::server::proposals::service::{self, ProposalSource};
 use crate::server::reads::{CommitSummary, Person};
 use crate::server::release_pins::{WikiVersion, WikiVersionKind};
 use crate::server::releases::{ReleasePatch, ReleaseView};
+use crate::server::typeid::ProjectCollaboratorId;
 
 /// `value` as JSON read back as `T`.
 fn reread<T: serde::de::DeserializeOwned>(value: &impl serde::Serialize) -> T {
@@ -44,6 +49,10 @@ fn enums_match() {
     }
     for status in CheckStatus::iter() {
         assert_eq!(reread::<rest::CheckStatus>(&status).as_str(), status.to_value());
+    }
+    for role in ProjectRole::iter() {
+        assert_eq!(reread::<rest::ProjectRole>(&role).as_str(), role.as_str());
+        assert_eq!(reread::<ProjectRole>(&reread::<rest::ProjectRole>(&role)), role);
     }
     for error in [
         GateError::TargetMissing,
@@ -347,4 +356,48 @@ fn requests_read_as_the_server_types() {
             head_commit_id: "ab".repeat(20),
         }]
     );
+}
+
+#[test]
+fn collaborators_read_as_the_client_types() {
+    let people: rest::Collaborators = reread(&CollaboratorSettings {
+        project_id: "project_01".into(),
+        owner: Some(ProjectOwner {
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            avatar_url: None,
+        }),
+        people: vec![Collaborator {
+            id: ProjectCollaboratorId::new(),
+            username: "bob".into(),
+            display_name: "Bob".into(),
+            avatar_url: None,
+            role: ProjectRole::Maintainer,
+            pending_invite: true,
+        }],
+        can_manage: true,
+    });
+    let owner = people.owner.unwrap();
+    assert_eq!((&*owner.username, &*owner.display_name), ("alice", "Alice"));
+    let bob = &people.people[0];
+    assert_eq!((&*bob.username, &*bob.display_name), ("bob", "Bob"));
+    assert_eq!((bob.role, bob.pending_invite), (rest::ProjectRole::Maintainer, true));
+
+    let id = ProjectCollaboratorId::new();
+    let invite: rest::ProjectInvite = reread(&ProjectInvite {
+        id: id.clone(),
+        path: "alice/web".into(),
+        role: ProjectRole::Admin,
+        created_at: Utc::now(),
+    });
+    assert_eq!((&*invite.id, &*invite.path), (id.as_str(), "alice/web"));
+    assert_eq!(invite.role, rest::ProjectRole::Admin);
+
+    reread::<NewCollaborator>(&rest::InviteCollaborator {
+        username: "bob".into(),
+        role: rest::ProjectRole::Admin,
+    });
+    reread::<CollaboratorPatch>(&rest::ChangeCollaborator {
+        role: rest::ProjectRole::Admin,
+    });
 }

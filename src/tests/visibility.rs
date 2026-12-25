@@ -131,6 +131,11 @@ async fn a_private_project_answers_like_a_missing_one() {
         ("PATCH", "/api/v1/projects/{}/proposals/1", b"{}"),
         ("PATCH", "/api/v1/projects/{}/releases/v1", b"{\"wiki\":{\"kind\":\"none\"}}"),
         ("DELETE", "/api/v1/projects/{}/releases/v1", b""),
+        ("GET", "/api/v1/projects/{}/collaborators", b""),
+        ("POST", "/api/v1/projects/{}/collaborators", b"{\"username\":\"bob\",\"role\":\"admin\"}"),
+        ("PATCH", "/api/v1/projects/{}/collaborators/erin", b"{\"role\":\"admin\"}"),
+        ("DELETE", "/api/v1/projects/{}/collaborators/erin", b""),
+        ("DELETE", "/api/v1/projects/{}/collaborators/@me", b""),
     ];
     for &request in requests {
         for outsider in [&fixture.bob, &fixture.carol] {

@@ -21,6 +21,9 @@ use shelter_proto::rest::one_line;
 use crate::client::Client;
 use crate::client::is_server_error;
 use crate::client::normalize_server_url;
+use crate::collaborators;
+use crate::collaborators::CollaboratorsCommand;
+use crate::collaborators::InvitesCommand;
 use crate::remotes;
 use crate::remotes::RemoteEntry;
 use crate::remotes::RemotesFile;
@@ -97,6 +100,12 @@ pub enum ProjectCommand {
         #[arg(long, value_name = "NEW_PATH")]
         path: Option<String>,
     },
+    /// Manage who works on a project
+    #[command(subcommand)]
+    Collaborators(CollaboratorsCommand),
+    /// Answer invites to work on projects
+    #[command(subcommand)]
+    Invites(InvitesCommand),
     /// Delete a project and all its history from the server
     ///
     /// Asks to type the project path to confirm, unless --yes is given.
@@ -119,8 +128,8 @@ pub(crate) fn has_workspace(command: &CommandHelper) -> bool {
         || find_workspace_dir(command.cwd()).join(".jj").is_dir()
 }
 
-struct Target {
-    client: Client,
+pub(crate) struct Target {
+    pub(crate) client: Client,
     /// The Shelter remote TARGET named: its name and entry.
     remote: Option<(String, RemoteEntry)>,
     /// The workspace's repository path, if it was loaded to resolve TARGET.
@@ -129,7 +138,7 @@ struct Target {
 
 /// Resolves TARGET: a bare word names a Shelter remote, anything else is a
 /// project reference; no TARGET means the workspace's default remote.
-async fn resolve_target(
+pub(crate) async fn resolve_target(
     ui: &Ui,
     command: &CommandHelper,
     target: Option<&str>,
@@ -220,7 +229,7 @@ fn mismatch_error(target: &Target) -> CommandError {
 }
 
 /// Explains the server errors of a guarded change to TARGET.
-fn change_error(err: anyhow::Error, target: &Target, new_path: Option<&str>) -> CommandError {
+pub(crate) fn change_error(err: anyhow::Error, target: &Target, new_path: Option<&str>) -> CommandError {
     let client = &target.client;
     if is_server_error(&err, error_code::PROJECT_ID_MISMATCH) {
         mismatch_error(target)
@@ -608,6 +617,12 @@ pub async fn cmd_project(
                     }
                 }
             }
+        }
+        ProjectCommand::Collaborators(subcommand) => {
+            collaborators::cmd_collaborators(ui, command, subcommand).await?;
+        }
+        ProjectCommand::Invites(subcommand) => {
+            collaborators::cmd_invites(ui, command, subcommand).await?;
         }
         ProjectCommand::Delete { target, yes } => {
             let target = resolve_target(ui, command, target.as_deref()).await?;

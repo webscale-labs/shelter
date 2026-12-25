@@ -1,5 +1,6 @@
 //! The JSON REST API below [`REST_PREFIX`]: the request bodies a client sends and the response
-//! fields it reads. Names are snake_case on the wire, except in a [`Release`]. Responses carry
+//! fields it reads. Names are snake_case on the wire, except in a [`Release`], a [`Collaborator`],
+//! and a [`ProjectInvite`]. Responses carry
 //! more fields than these types declare; deserializing ignores the rest.
 
 use std::fmt;
@@ -217,6 +218,15 @@ wire_enum! {
         DependsOn => "depends_on",
         /// For context only.
         Related => "related",
+    }
+}
+
+wire_enum! {
+    /// The role of a collaborator, whose rights include those of the ones after it.
+    ProjectRole ("role") {
+        Admin => "admin",
+        Maintainer => "maintainer",
+        Contributor => "contributor",
     }
 }
 
@@ -522,6 +532,64 @@ pub struct ReleaseCommit {
     pub commit_id: Text,
     /// Reverse hex.
     pub change_id: Text,
+}
+
+/// The username that names the caller in `DELETE …/collaborators/{username}`, which leaves.
+pub const COLLABORATOR_CALLER: &str = "@me";
+
+/// Who works on a project (`…/collaborators`).
+#[derive(Clone, Debug, Deserialize)]
+pub struct Collaborators {
+    pub owner: Option<ProjectOwner>,
+    /// The collaborators, then the open invites, each by username.
+    pub people: Vec<Collaborator>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectOwner {
+    pub username: Text,
+    pub display_name: Text,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Collaborator {
+    pub username: Text,
+    pub display_name: Text,
+    pub role: ProjectRole,
+    /// The invite isn't accepted, so the role gives no access yet.
+    pub pending_invite: bool,
+}
+
+/// The body of `POST …/collaborators`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InviteCollaborator {
+    pub username: String,
+    pub role: ProjectRole,
+}
+
+/// The body of `PATCH …/collaborators/{username}`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChangeCollaborator {
+    pub role: ProjectRole,
+}
+
+/// An open invite of the caller to a project (`…/user/project-invites`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectInvite {
+    pub id: Text,
+    pub path: Text,
+    pub role: ProjectRole,
+    /// RFC 3339.
+    pub created_at: Text,
+}
+
+/// The body of `POST …/user/project-invites/{id}`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AnswerInvite {
+    pub accept: bool,
 }
 
 /// A signing key of the caller (`…/user/signing-keys`).

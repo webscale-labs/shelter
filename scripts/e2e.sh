@@ -9,8 +9,8 @@
 # Requires a completed `npm run setup`, plus `jj` (same version as the jj-lib
 # this workspace depends on), `git` and `lsof` on PATH.
 #
-# Every request is made by alice, a server admin. Bob, Carol, and Dave are only
-# the authors of commits.
+# Every request is made by alice, a server admin, or for the collaborators by
+# Erin. Bob, Carol, and Dave are only the authors of commits.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -359,6 +359,36 @@ git -C git-clone-shallow fsck --full --strict --no-progress
 if git -C git-clone-v2 push origin main 2>/dev/null; then
   fail "git push over read-only Git HTTP succeeded"
 fi
+
+step "collaborators"
+cd "$TMP/alice"
+node --disable-warning=ExperimentalWarning - "$TMP/server-data/shelter.db" <<'JS'
+const { DatabaseSync } = require("node:sqlite");
+const db = new DatabaseSync(process.argv[2], { timeout: 10_000 });
+const id = "user_01mafyd7jve1sr2b1hebsq25sm";
+db.prepare(
+  `INSERT INTO users (id, display_name, username, email, is_admin, created_at)
+   VALUES (?, 'Erin', 'erin', 'erin@example.com', FALSE, ?)`,
+).run(id, new Date().toISOString().replace("Z", "+00:00"));
+db.prepare(
+  `INSERT INTO treat_auth_accounts (user_id, session_version, email_verified, banned)
+   VALUES (?, randomblob(16), FALSE, FALSE)`,
+).run(id);
+JS
+ERIN="$("$ROOT/target/release/shelter-server" token create --user erin --data "$TMP/server-data")"
+people() { "$SH" project collaborators list | contains "$1"; }
+"$SH" project collaborators invite erin
+people "erin *contributor (invited)" || fail "the invite is not listed"
+if SHELTER_TOKEN="$ERIN" "$SH" project collaborators list 2>/dev/null; then fail "an invitee lists the people"; fi
+SHELTER_TOKEN="$ERIN" "$SH" project invites list --server local | contains "alice/demo" || fail "erin has no invite"
+SHELTER_TOKEN="$ERIN" "$SH" project invites accept local:alice/demo
+"$SH" project collaborators role erin maintainer
+SHELTER_TOKEN="$ERIN" "$SH" project collaborators list | contains "erin *maintainer" || fail "erin is no maintainer"
+SHELTER_TOKEN="$ERIN" "$SH" project collaborators leave --yes
+if people erin; then fail "erin is still listed"; fi
+"$SH" project collaborators invite erin
+"$SH" project collaborators remove erin
+if people erin; then fail "the cancelled invite is still listed"; fi
 
 step "server state survives a restart"
 cd "$TMP/alice"

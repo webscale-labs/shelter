@@ -2,12 +2,19 @@
 
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait as _, ColumnTrait as _, EntityTrait as _, QueryFilter as _};
+use serde_json::{Value, json};
+use treat::axum::body::Body;
+use treat::axum::http::StatusCode;
+use treat::axum::response::Response;
 use treat::extract::{Extract, FromTreatRequest as _};
 use treat::form::ValidatedForm;
 
+use super::fixture::ProjectFixture;
 use super::subprojects::create_wiki;
 use super::visibility::{can_view, insert_issue, set_visibility, signed_in_member};
-use super::{TestStore, create_project, set_owner, user_with_token};
+use super::{
+    TestStore, TestUser, body_bytes, code, create_project, set_owner, user_with_token,
+};
 use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::collaborators::{
@@ -418,4 +425,131 @@ async fn whoever_goes_is_unassigned_from_the_open_issues_they_no_longer_qualify_
     for person in [&*alice, &*carol, &*dave] {
         assert_eq!(assigned(person).await, all, "{}", person.username);
     }
+}
+
+/// The JSON of `response`, with its status.
+async fn json_reply(response: Response) -> (StatusCode, Value) {
+    let status = response.status();
+    let body = body_bytes(response).await;
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn the_rest_api_follows_the_rules_of_the_settings_page() {
+    let f = ProjectFixture::new(PATH).await;
+    let (state, app) = (&f.state, &f.app);
+    create_wiki(state, PATH).await;
+    let wiki = format!("{PATH}+wiki");
+    set_visibility(state, PATH, ProjectVisibility::Private).await;
+    let erin = user_with_token(state, "erin", false).await;
+    let mona = user_with_token(state, "mona", false).await;
+    f.collaborate(&mona, ProjectRole::Maintainer, false).await;
+    f.collaborate(&erin, ProjectRole::Contributor, false).await;
+    let at = async |path: &str, caller: &TestUser, method: &str, resource: &str, body: Value| {
+        let body = (!body.is_null()).then_some(body);
+        let resource = format!("collaborators{resource}");
+        let reply = super::rest(app, caller, method, path, &resource, &[], body).await;
+        (reply.status, reply.json())
+    };
+    let send = async |caller: &TestUser, method: &str, resource: &str, body: Value| {
+        at(PATH, caller, method, resource, body).await
+    };
+    let listed = async |caller: &TestUser| {
+        let (status, body) = send(caller, "GET", "", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let people = body["people"].as_array().unwrap().iter().map(|person| {
+            let pending = if person["pendingInvite"] == true { " invited" } else { "" };
+            format!("{} {}{pending}", person["username"].as_str().unwrap(), person["role"].as_str().unwrap())
+        });
+        (body["owner"]["username"].as_str().unwrap().to_owned(), people.collect::<Vec<_>>())
+    };
+    let invite = |username: &str| json!({ "username": username, "role": "maintainer" });
+    let admin = json!({ "role": "admin" });
+
+    // A maintainer lists the people and changes nothing; a contributor does neither.
+    let people = ["erin contributor", "mona maintainer"].map(str::to_owned);
+    assert_eq!(listed(&mona).await, ("alice".to_owned(), people.to_vec()));
+    let writes = [
+        ("POST", "", invite("bob")),
+        ("PATCH", "/erin", admin.clone()),
+        ("DELETE", "/erin", Value::Null),
+    ];
+    for caller in [&mona, &erin] {
+        for (method, resource, body) in &writes {
+            let (status, body) = send(caller, method, resource, body.clone()).await;
+            assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "forbidden"), "{method}");
+        }
+    }
+    let (status, body) = send(&erin, "GET", "", Value::Null).await;
+    assert_eq!((status, code(&body)), (StatusCode::FORBIDDEN, "forbidden"));
+    // Nobody changes the people of a wiki.
+    for (method, resource, body) in writes.iter().chain([&("GET", "", Value::Null)]) {
+        let (status, body) = at(&wiki, &f.alice, method, resource, body.clone()).await;
+        assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "follows_parent"), "{method}");
+    }
+
+    for (username, status, expected) in [
+        ("nobody", StatusCode::NOT_FOUND, "unknown_user"),
+        ("@Alice", StatusCode::CONFLICT, "is_owner"),
+        ("erin", StatusCode::CONFLICT, "already_listed"),
+    ] {
+        let refused = send(&f.alice, "POST", "", invite(username)).await;
+        assert_eq!((refused.0, code(&refused.1)), (status, expected), "{username}");
+    }
+    let bad = json!({ "username": "bob", "role": "owner" });
+    let (status, body) = send(&f.alice, "POST", "", bad).await;
+    assert_eq!((status, code(&body)), (StatusCode::BAD_REQUEST, "bad_json"));
+
+    // An invite waits for its answer.
+    let (status, body) = send(&f.alice, "POST", "", invite("Bob")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!((&body["username"], &body["pendingInvite"]), (&json!("bob"), &json!(true)));
+    let (status, body) = send(&f.alice, "PATCH", "/@BOB", admin.clone()).await;
+    assert_eq!((status, &body["role"]), (StatusCode::OK, &json!("admin")), "{body}");
+    assert!(!can_view(app, &f.bob, PATH).await);
+    let (status, body) = send(&f.bob, "DELETE", "/@me", Value::Null).await;
+    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "project_not_found"));
+    let invites = async |user: &TestUser| {
+        let (status, body) = json_reply(collaborators::rest_invites(state, user).await).await;
+        assert_eq!(status, StatusCode::OK);
+        body.as_array().unwrap().clone()
+    };
+    let answer = async |user: &TestUser, id: &str, body: Value| {
+        let body = Body::from(body.to_string());
+        json_reply(collaborators::rest_answer(state, user, id, body).await).await
+    };
+    let (accept, decline) = (json!({ "accept": true }), json!({ "accept": false }));
+    let open = invites(&f.bob).await;
+    assert_eq!((open.len(), &open[0]["path"], &open[0]["role"]), (1, &json!(PATH), &json!("admin")));
+    let id = open[0]["id"].as_str().unwrap();
+    assert!(invites(&f.carol).await.is_empty());
+    for (user, id, body, expected) in [
+        (&f.carol, id, &accept, "invite_not_found"),
+        (&f.bob, "nonsense", &accept, "invite_not_found"),
+        (&f.bob, id, &json!({}), "bad_json"),
+    ] {
+        assert_eq!(code(&answer(user, id, body.clone()).await.1), expected);
+    }
+    assert_eq!(answer(&f.bob, id, accept.clone()).await.0, StatusCode::NO_CONTENT);
+    assert!(can_view(app, &f.bob, PATH).await);
+    assert_eq!(code(&answer(&f.bob, id, decline.clone()).await.1), "invite_not_found");
+
+    let (status, _) = send(&f.alice, "POST", "", invite("carol")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let open = invites(&f.carol).await;
+    let id = open[0]["id"].as_str().unwrap();
+    assert_eq!(answer(&f.carol, id, decline).await.0, StatusCode::NO_CONTENT);
+    assert!(invites(&f.carol).await.is_empty());
+
+    // Bob is an admin now, removes others, and leaves.
+    let (status, body) = send(&f.bob, "DELETE", "/erin", Value::Null).await;
+    assert_eq!((status, &body["username"]), (StatusCode::OK, &json!("erin")), "{body}");
+    assert!(!can_view(app, &erin, PATH).await);
+    let (status, body) = send(&f.bob, "DELETE", "/erin", Value::Null).await;
+    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "collaborator_not_found"));
+    assert_eq!(send(&f.bob, "DELETE", "/@me", Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert!(!can_view(app, &f.bob, PATH).await);
+    let (status, body) = send(&f.alice, "DELETE", "/@me", Value::Null).await;
+    assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "is_owner"));
+    assert_eq!(listed(&f.alice).await.1, ["mona maintainer"]);
 }

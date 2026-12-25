@@ -26,7 +26,14 @@ use shelter_proto::pb;
 use shelter_proto::rest;
 use shelter_proto::rest::AddProposalLink;
 use shelter_proto::rest::AddSigningKey;
+use shelter_proto::rest::AnswerInvite;
+use shelter_proto::rest::ChangeCollaborator;
+use shelter_proto::rest::Collaborator;
+use shelter_proto::rest::Collaborators;
 use shelter_proto::rest::CreateProposal;
+use shelter_proto::rest::InviteCollaborator;
+use shelter_proto::rest::ProjectInvite;
+use shelter_proto::rest::ProjectRole;
 use shelter_proto::rest::ProposalDetail;
 use shelter_proto::rest::ProposalLinks;
 use shelter_proto::rest::ProposalPatch;
@@ -690,6 +697,13 @@ impl Client {
         serde_json::from_slice(&bytes).with_context(|| format!("malformed response from {url}"))
     }
 
+    /// Sends a REST request whose response has no body.
+    async fn send_rest(&self, request: RequestBuilder, url: &str) -> anyhow::Result<()> {
+        let request = request.header(header::ACCEPT, "application/json");
+        self.send(request, url).await?;
+        Ok(())
+    }
+
     /// Every proposal `query` matches, most recently updated first.
     pub async fn proposals(&self, query: &ProposalQuery) -> anyhow::Result<Vec<ProposalSummary>> {
         let url = self.rest_url("proposals");
@@ -784,6 +798,69 @@ impl Client {
         Ok(url.into())
     }
 
+    /// `…/projects/{owner}/{name}/collaborators/{username}`.
+    fn collaborator_url(&self, username: &str) -> anyhow::Result<String> {
+        let mut url = Url::parse(&self.rest_url("collaborators"))?;
+        url.path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("invalid server URL {}", self.server))?
+            .push(username);
+        Ok(url.into())
+    }
+
+    pub async fn collaborators(&self) -> anyhow::Result<Collaborators> {
+        let url = self.rest_url("collaborators");
+        self.rest(self.request(Method::GET, &url), &url).await
+    }
+
+    pub async fn invite_collaborator(
+        &self,
+        username: &str,
+        role: ProjectRole,
+    ) -> anyhow::Result<Collaborator> {
+        let url = self.rest_url("collaborators");
+        let body = InviteCollaborator {
+            username: username.to_owned(),
+            role,
+        };
+        self.rest(self.json_request(Method::POST, &url, &body)?, &url)
+            .await
+    }
+
+    pub async fn change_collaborator(
+        &self,
+        username: &str,
+        role: ProjectRole,
+    ) -> anyhow::Result<Collaborator> {
+        let url = self.collaborator_url(username)?;
+        let body = ChangeCollaborator { role };
+        self.rest(self.json_request(Method::PATCH, &url, &body)?, &url)
+            .await
+    }
+
+    /// Removes a collaborator or cancels an open invite; returns whom.
+    pub async fn remove_collaborator(&self, username: &str) -> anyhow::Result<Collaborator> {
+        let url = self.collaborator_url(username)?;
+        self.rest(self.request(Method::DELETE, &url), &url).await
+    }
+
+    /// Takes the caller off the project's collaborators.
+    pub async fn leave_project(&self) -> anyhow::Result<()> {
+        let url = self.collaborator_url(rest::COLLABORATOR_CALLER)?;
+        self.send_rest(self.request(Method::DELETE, &url), &url).await
+    }
+
+    /// The caller's open invites, newest first.
+    pub async fn project_invites(&self) -> anyhow::Result<Vec<ProjectInvite>> {
+        let url = self.user_url(&["project-invites"])?;
+        self.rest(self.request(Method::GET, &url), &url).await
+    }
+
+    pub async fn answer_project_invite(&self, id: &str, accept: bool) -> anyhow::Result<()> {
+        let url = self.user_url(&["project-invites", id])?;
+        let request = self.json_request(Method::POST, &url, &AnswerInvite { accept })?;
+        self.send_rest(request, &url).await
+    }
+
     pub async fn signing_keys(&self) -> anyhow::Result<Vec<SigningKey>> {
         let url = self.user_url(&["signing-keys"])?;
         self.rest(self.request(Method::GET, &url), &url).await
@@ -803,11 +880,7 @@ impl Client {
 
     pub async fn remove_signing_key(&self, id: &str) -> anyhow::Result<()> {
         let url = self.user_url(&["signing-keys", id])?;
-        let request = self
-            .request(Method::DELETE, &url)
-            .header(header::ACCEPT, "application/json");
-        self.send(request, &url).await?;
-        Ok(())
+        self.send_rest(self.request(Method::DELETE, &url), &url).await
     }
 }
 

@@ -10,6 +10,7 @@
 mod auth;
 mod client;
 mod clone;
+mod collaborators;
 mod convert;
 mod credentials;
 mod display;

@@ -3,6 +3,15 @@
 //! A project admin invites a user of this server, who gets no access before accepting
 //! (`pending_invite`). Every collaborator can leave again ([`leave_project`]), but not the owner. A
 //! subproject has the people of its parent, so it takes no collaborators.
+//!
+//! The project settings and the home page do this with RPCs, and `shl` with the REST API: the
+//! resource `collaborators` of a project ([`crate::server::rest`]), and the caller's open invites,
+//! which name projects that the caller may not read yet:
+//!
+//! | Request | Answer |
+//! | --- | --- |
+//! | `GET /api/v1/user/project-invites` | `200`, the caller's open invites ([`ProjectInvite`]), newest first |
+//! | `POST /api/v1/user/project-invites/{id}` `{"accept"}` | `204`; `404 invite_not_found` |
 
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Expr, IntoCondition};
@@ -10,12 +19,20 @@ use sea_orm::{
     ColumnTrait, Condition, EntityTrait, ExprTrait, FromQueryResult, JoinType, QueryFilter,
     QueryOrder, QuerySelect, RelationTrait, Set, TryInsertResult,
 };
+use serde::Deserialize;
+use shelter_proto::http::error_code;
+use shelter_proto::rest::COLLABORATOR_CALLER;
+use treat::axum::Json;
+use treat::axum::body::Body;
+use treat::axum::http::{Method, StatusCode};
+use treat::axum::response::{IntoResponse as _, Response};
 use treat::extract::Extract;
-use treat::form::{ActionResult, ValidatedForm};
+use treat::form::{ActionError, ActionResult, ValidatedForm};
 use treat::schema::issue as field_issue;
 
 use crate::AppState;
 use crate::server::access;
+use crate::server::api;
 use crate::server::auth::{SignedIn, normalize_github_login};
 use crate::server::entities::project_collaborator::{Column, Entity as Collaborators, Relation};
 use crate::server::entities::{project, project_collaborator, user};
@@ -24,7 +41,12 @@ use crate::server::error::{ApiError, ApiResult};
 use crate::server::issues;
 use crate::server::projects;
 use crate::server::proposals::links;
-use crate::server::typeid::ProjectCollaboratorId;
+use crate::server::rest;
+use crate::server::storage::ProjectPath;
+use crate::server::typeid::{ProjectCollaboratorId, ProjectId};
+
+const FOLLOWS_PARENT: &str = "follows_parent";
+const COLLABORATOR_NOT_FOUND: &str = "collaborator_not_found";
 
 #[treat::schema]
 #[derive(FromQueryResult)]
@@ -64,12 +86,27 @@ pub async fn collaborator_settings(
     signed_in: Extract<SignedIn>,
     path: String,
 ) -> ApiResult<Option<CollaboratorSettings>> {
-    let viewer = signed_in.user();
-    let project = access::readable(&state.db, &viewer.id, &path).await?;
-    let role = projects::role_of(&state.db, &project.id, viewer).await?;
-    if project.parent_id.is_some() || role.is_none_or(|role| role < ProjectRole::Maintainer) {
-        return Ok(None);
+    match list(state, signed_in.user(), &path).await {
+        Ok(settings) => Ok(Some(settings)),
+        Err(err) if matches!(err.code, error_code::FORBIDDEN | FOLLOWS_PARENT) => Ok(None),
+        Err(err) => Err(err),
     }
+}
+
+/// The people of the project at `path`, for a `viewer` who maintains it.
+pub async fn list(
+    state: &AppState,
+    viewer: &user::Model,
+    path: &str,
+) -> ApiResult<CollaboratorSettings> {
+    let project = access::readable(&state.db, &viewer.id, path).await?;
+    let role = projects::role_of(&state.db, &project.id, viewer).await?;
+    if role.is_none_or(|role| role < ProjectRole::Maintainer) {
+        return Err(ApiError::forbidden(
+            "Only project maintainers can see who works on the project",
+        ));
+    }
+    check_no_subproject(&project)?;
     let owner = match &project.owner_id {
         Some(id) => {
             user::Entity::find_by_id(id.clone())
@@ -79,8 +116,18 @@ pub async fn collaborator_settings(
         }
         None => None,
     };
-    let people = Collaborators::find()
-        .filter(Column::ProjectId.eq(project.id.clone()))
+    Ok(CollaboratorSettings {
+        people: people(state, &project.id).await?,
+        project_id: project.id.into_string(),
+        owner,
+        can_manage: role == Some(ProjectRole::Admin),
+    })
+}
+
+/// The collaborators of `project`, then its open invites, each by username.
+async fn people(state: &AppState, project: &ProjectId) -> ApiResult<Vec<Collaborator>> {
+    Ok(Collaborators::find()
+        .filter(Column::ProjectId.eq(project.clone()))
         .join(JoinType::InnerJoin, Relation::User.def())
         .select_only()
         .columns([Column::Id, Column::Role, Column::PendingInvite])
@@ -93,24 +140,52 @@ pub async fn collaborator_settings(
         .order_by_asc(user::Column::Username)
         .into_model::<Collaborator>()
         .all(&state.db)
-        .await?;
-    Ok(Some(CollaboratorSettings {
-        project_id: project.id.into_string(),
-        owner,
-        people,
-        can_manage: role == Some(ProjectRole::Admin),
-    }))
+        .await?)
 }
 
-/// The project at `path`, whose ID a form knew as `id`, if `viewer` may change its people.
+/// `typed` as a username: without spaces around it or a leading `@`.
+fn typed_username(typed: &str) -> &str {
+    typed.trim().trim_start_matches('@')
+}
+
+/// The one of `found` that `typed` names; they all have that username up to case. Usernames that
+/// differ only in case can both exist; then the case decides.
+fn pick<T>(mut found: Vec<T>, typed: &str, username: impl Fn(&T) -> &str) -> Option<T> {
+    if found.len() > 1 {
+        found.retain(|one| username(one) == typed);
+    }
+    found.pop()
+}
+
+/// The collaborator or open invite of `project` that the username `typed` names.
+async fn find_person(
+    state: &AppState,
+    project: &project::Model,
+    typed: &str,
+) -> ApiResult<Collaborator> {
+    let typed = typed_username(typed);
+    let mut found = people(state, &project.id).await?;
+    found.retain(|person| person.username.eq_ignore_ascii_case(typed));
+    pick(found, typed, |person| &person.username).ok_or_else(|| {
+        ApiError::not_found(
+            COLLABORATOR_NOT_FOUND,
+            format!("@{typed} is not a collaborator of {}", project.path),
+        )
+    })
+}
+
+/// The project at `path` if `viewer` may change its people. A form also has the ID it knew the
+/// project by.
 async fn managed_project(
     state: &AppState,
     viewer: &user::Model,
     path: &str,
-    id: &str,
+    id: Option<&str>,
 ) -> ApiResult<project::Model> {
     let project = access::readable(&state.db, &viewer.id, path).await?;
-    check_id(&project, id)?;
+    if let Some(id) = id {
+        check_id(&project, id)?;
+    }
     if !projects::project_admin(&state.db, &project.id, viewer).await? {
         return Err(ApiError::forbidden(
             "Only project admins can change who works on the project",
@@ -136,7 +211,7 @@ fn check_no_subproject(project: &project::Model) -> ApiResult<()> {
         return Ok(());
     }
     Err(ApiError::bad_request(
-        "follows_parent",
+        FOLLOWS_PARENT,
         format!(
             "{} has the collaborators of its project; change them there",
             project.path
@@ -147,8 +222,6 @@ fn check_no_subproject(project: &project::Model) -> ApiResult<()> {
 /// Deletes the row `person` selects among the collaborators and open invites of `project`,
 /// unassigns a collaborator from the open issues they can't be assigned to any more, and
 /// refreshes the open pages. Returns the row, or `None` when there is none.
-///
-/// A change of the role needs no such step, as every role can be assigned.
 async fn remove_person(
     state: &AppState,
     project: &project::Model,
@@ -229,7 +302,7 @@ async fn touch(state: &AppState, project: &project::Model) {
 
 fn not_listed() -> ApiError {
     ApiError::not_found(
-        "collaborator_not_found",
+        COLLABORATOR_NOT_FOUND,
         "This person is no longer on the list. Reload the page.",
     )
 }
@@ -252,48 +325,72 @@ pub async fn invite_collaborator(
 ) -> ActionResult<()> {
     let form = form.into_inner();
     let viewer = signed_in.user();
-    let project = managed_project(state, viewer, &form.path, &form.project_id).await?;
-    let refuse = |code: &'static str, message: String| {
-        field_issue(code, message).at(treat::field!(InviteCollaboratorForm.username))
-    };
-    let typed = form.username.trim().trim_start_matches('@');
-    let mut users = user::Entity::find_by_username_ci(&normalize_github_login(typed))
-        .all(&state.db)
+    let project = managed_project(state, viewer, &form.path, Some(&form.project_id)).await?;
+    invite(state, viewer, &project, &form.username, form.role)
         .await
-        .map_err(ApiError::from)?;
-    // Usernames that differ only in case can both exist; then the case decides.
-    if users.len() > 1 {
-        users.retain(|user| user.username == typed);
-    }
-    let Some(invitee) = users.pop() else {
-        return Err(refuse(
+        .map_err(|err| match err.code {
+            "unknown_user" | "is_owner" | "already_listed" => field_issue(err.code, err.message)
+                .at(treat::field!(InviteCollaboratorForm.username))
+                .into(),
+            _ => ActionError::from(err),
+        })?;
+    Err(after_change(state, viewer, &project).await?.into())
+}
+
+/// Invites the user with the username `typed` to `project` with `role`, as `viewer`, who may
+/// change its people.
+async fn invite(
+    state: &AppState,
+    viewer: &user::Model,
+    project: &project::Model,
+    typed: &str,
+    role: ProjectRole,
+) -> ApiResult<Collaborator> {
+    let typed = typed_username(typed);
+    let users = user::Entity::find_by_username_ci(&normalize_github_login(typed))
+        .all(&state.db)
+        .await?;
+    let Some(invitee) = pick(users, typed, |user| &user.username) else {
+        return Err(ApiError::not_found(
             "unknown_user",
             format!("No one on this server is called @{typed}. A server admin can invite them."),
-        )
-        .into());
+        ));
     };
     let name = &invitee.username;
     if project.owner_id.as_ref() == Some(&invitee.id) {
-        return Err(refuse("is_owner", format!("@{name} owns this project")).into());
+        return Err(ApiError::conflict(
+            "is_owner",
+            format!("@{name} owns this project"),
+        ));
     }
+    let id = ProjectCollaboratorId::new();
     let invite = project_collaborator::ActiveModel {
-        id: Set(ProjectCollaboratorId::new()),
+        id: Set(id.clone()),
         project_id: Set(project.id.clone()),
         user_id: Set(invitee.id.clone()),
-        role: Set(form.role),
+        role: Set(role),
         pending_invite: Set(true),
         created_at: Set(Utc::now()),
     };
     let inserted = Collaborators::insert(invite)
         .on_conflict_do_nothing_on([Column::ProjectId, Column::UserId])
         .exec(&state.db)
-        .await
-        .map_err(ApiError::from)?;
+        .await?;
     if !matches!(inserted, TryInsertResult::Inserted(_)) {
-        return Err(refuse("already_listed", format!("@{name} is already on the list")).into());
+        return Err(ApiError::conflict(
+            "already_listed",
+            format!("@{name} is already on the list"),
+        ));
     }
-    tracing::info!(project = %project.path, user = %viewer.id, invitee = %invitee.id, role = ?form.role, "invited collaborator");
-    Err(after_change(state, viewer, &project).await?.into())
+    tracing::info!(project = %project.path, user = %viewer.id, invitee = %invitee.id, ?role, "invited collaborator");
+    Ok(Collaborator {
+        id,
+        username: invitee.username,
+        display_name: invitee.display_name,
+        avatar_url: invitee.avatar_url,
+        role,
+        pending_invite: true,
+    })
 }
 
 #[treat::schema]
@@ -314,20 +411,32 @@ pub async fn change_collaborator_role(
 ) -> ActionResult<()> {
     let form = form.into_inner();
     let viewer = signed_in.user();
-    let project = managed_project(state, viewer, &form.path, &form.project_id).await?;
+    let project = managed_project(state, viewer, &form.path, Some(&form.project_id)).await?;
+    change_role(state, viewer, &project, &form.collaborator_id, form.role).await?;
+    Err(after_change(state, viewer, &project).await?.into())
+}
+
+/// Gives the collaborator or open invite `id` of `project` the role `role`, as `viewer`, who may
+/// change its people. Every role can be assigned to issues, so nobody is unassigned.
+async fn change_role(
+    state: &AppState,
+    viewer: &user::Model,
+    project: &project::Model,
+    id: &ProjectCollaboratorId,
+    role: ProjectRole,
+) -> ApiResult<()> {
     let updated = Collaborators::update_many()
-        .col_expr(Column::Role, Expr::value(form.role))
-        .filter(Column::Id.eq(form.collaborator_id.clone()))
+        .col_expr(Column::Role, Expr::value(role))
+        .filter(Column::Id.eq(id.clone()))
         .filter(Column::ProjectId.eq(project.id.clone()))
         .exec(&state.db)
-        .await
-        .map_err(ApiError::from)?;
+        .await?;
     if updated.rows_affected == 0 {
-        return Err(not_listed().into());
+        return Err(not_listed());
     }
-    tracing::info!(project = %project.path, user = %viewer.id, collaborator = %form.collaborator_id, role = ?form.role, "changed collaborator role");
-    touch(state, &project).await;
-    Err(after_change(state, viewer, &project).await?.into())
+    tracing::info!(project = %project.path, user = %viewer.id, collaborator = %id, ?role, "changed collaborator role");
+    touch(state, project).await;
+    Ok(())
 }
 
 #[treat::schema]
@@ -347,13 +456,27 @@ pub async fn remove_collaborator(
 ) -> ActionResult<()> {
     let form = form.into_inner();
     let viewer = signed_in.user();
-    let project = managed_project(state, viewer, &form.path, &form.project_id).await?;
-    let person = Column::Id.eq(form.collaborator_id.clone());
-    if remove_person(state, &project, person).await?.is_none() {
-        return Err(not_listed().into());
-    }
-    tracing::info!(project = %project.path, user = %viewer.id, collaborator = %form.collaborator_id, "removed collaborator");
+    let project = managed_project(state, viewer, &form.path, Some(&form.project_id)).await?;
+    remove(state, viewer, &project, &form.collaborator_id).await?;
     Err(after_change(state, viewer, &project).await?.into())
+}
+
+/// Removes the collaborator or open invite `id` of `project`, as `viewer`, who may change its
+/// people.
+async fn remove(
+    state: &AppState,
+    viewer: &user::Model,
+    project: &project::Model,
+    id: &ProjectCollaboratorId,
+) -> ApiResult<()> {
+    if remove_person(state, project, Column::Id.eq(id.clone()))
+        .await?
+        .is_none()
+    {
+        return Err(not_listed());
+    }
+    tracing::info!(project = %project.path, user = %viewer.id, collaborator = %id, "removed collaborator");
+    Ok(())
 }
 
 /// Takes `viewer` off the people of `project`, whatever their role. Its owner can't leave, and an
@@ -419,8 +542,12 @@ pub async fn project_invites(
     state: &AppState,
     signed_in: Extract<SignedIn>,
 ) -> ApiResult<Vec<ProjectInvite>> {
+    open_invites(state, signed_in.user()).await
+}
+
+async fn open_invites(state: &AppState, viewer: &user::Model) -> ApiResult<Vec<ProjectInvite>> {
     Ok(Collaborators::find()
-        .filter(Column::UserId.eq(signed_in.user().id.clone()))
+        .filter(Column::UserId.eq(viewer.id.clone()))
         .filter(Column::PendingInvite.eq(true))
         .join(JoinType::InnerJoin, Relation::Project.def())
         .select_only()
@@ -448,43 +575,142 @@ pub async fn answer_project_invite(
 ) -> ActionResult<()> {
     let form = form.into_inner();
     let viewer = signed_in.user();
+    let project = answer(state, viewer, &form.invite_id, form.accept).await?;
+    if !form.accept {
+        return Err(treat::redirect_local(treat::href!("/")).into());
+    }
+    Err(open_or_home(state, viewer, &project).await?.into())
+}
+
+/// Accepts or declines the open invite `id` of `viewer`; returns its project.
+async fn answer(
+    state: &AppState,
+    viewer: &user::Model,
+    id: &ProjectCollaboratorId,
+    accept: bool,
+) -> ApiResult<project::Model> {
     let own = Condition::all()
-        .add(Column::Id.eq(form.invite_id.clone()))
+        .add(Column::Id.eq(id.clone()))
         .add(Column::UserId.eq(viewer.id.clone()))
         .add(Column::PendingInvite.eq(true));
     let project = Collaborators::find()
         .filter(own.clone())
         .find_also_related(project::Entity)
         .one(&state.db)
-        .await
-        .map_err(ApiError::from)?
+        .await?
         .and_then(|(_, project)| project);
     // The invite can be cancelled at any time, so only the write decides.
-    let answered = if form.accept {
+    let answered = if accept {
         Collaborators::update_many()
             .col_expr(Column::PendingInvite, Expr::value(false))
             .filter(own)
             .exec(&state.db)
-            .await
-            .map_err(ApiError::from)?
+            .await?
             .rows_affected
     } else {
         Collaborators::delete_many()
             .filter(own)
             .exec(&state.db)
-            .await
-            .map_err(ApiError::from)?
+            .await?
             .rows_affected
     };
-    let Some(project) = project.filter(|_| answered > 0) else {
-        return Err(
-            ApiError::not_found("invite_not_found", "This invite is no longer open").into(),
-        );
-    };
-    tracing::info!(project = %project.path, user = %viewer.id, accepted = form.accept, "answered project invite");
-    if !form.accept {
-        return Err(treat::redirect_local(treat::href!("/")).into());
+    let project = project
+        .filter(|_| answered > 0)
+        .ok_or_else(invite_not_found)?;
+    tracing::info!(project = %project.path, user = %viewer.id, accepted = accept, "answered project invite");
+    if accept {
+        touch(state, &project).await;
     }
-    touch(state, &project).await;
-    Err(open_or_home(state, viewer, &project).await?.into())
+    Ok(project)
+}
+
+fn invite_not_found() -> ApiError {
+    ApiError::not_found("invite_not_found", "This invite is no longer open")
+}
+
+/// The body of `POST collaborators`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewCollaborator {
+    username: String,
+    role: ProjectRole,
+}
+
+/// The body of `PATCH collaborators/{username}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollaboratorPatch {
+    role: ProjectRole,
+}
+
+/// The REST write `method` of `collaborators` or `collaborators/{username}` of the project at
+/// `path`, whose segments after `collaborators` are `person` ([`rest`]); `None` for one that
+/// doesn't exist.
+pub async fn rest_write(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    method: &Method,
+    person: &[&str],
+    body: &[u8],
+) -> ApiResult<Option<Response>> {
+    let path = path.as_str();
+    let changed = match (method, person) {
+        (&Method::POST, []) => {
+            let body: NewCollaborator = rest::from_json(body)?;
+            let project = managed_project(state, caller, path, None).await?;
+            let invited = invite(state, caller, &project, &body.username, body.role).await?;
+            return Ok(Some((StatusCode::CREATED, Json(invited)).into_response()));
+        }
+        (&Method::DELETE, [COLLABORATOR_CALLER]) => {
+            let project = access::readable(&state.db, &caller.id, path).await?;
+            leave(state, caller, &project).await?;
+            return Ok(Some(StatusCode::NO_CONTENT.into_response()));
+        }
+        (&Method::PATCH, [username]) => {
+            let patch: CollaboratorPatch = rest::from_json(body)?;
+            let project = managed_project(state, caller, path, None).await?;
+            let mut person = find_person(state, &project, username).await?;
+            change_role(state, caller, &project, &person.id, patch.role).await?;
+            person.role = patch.role;
+            person
+        }
+        (&Method::DELETE, [username]) => {
+            let project = managed_project(state, caller, path, None).await?;
+            let person = find_person(state, &project, username).await?;
+            remove(state, caller, &project, &person.id).await?;
+            person
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Json(changed).into_response()))
+}
+
+/// `GET /api/v1/user/project-invites` by `caller`.
+pub async fn rest_invites(state: &AppState, caller: &user::Model) -> Response {
+    match open_invites(state, caller).await {
+        Ok(invites) => Json(invites).into_response(),
+        Err(err) => rest::error_response(err),
+    }
+}
+
+/// The body of `POST /api/v1/user/project-invites/{id}`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InviteAnswer {
+    accept: bool,
+}
+
+/// `POST /api/v1/user/project-invites/{id}` by `caller`, with a JSON body `{"accept": bool}`.
+pub async fn rest_answer(state: &AppState, caller: &user::Model, id: &str, body: Body) -> Response {
+    let result = async {
+        let bytes = api::read_body(body, rest::MAX_JSON_BODY).await?;
+        let body: InviteAnswer = rest::from_json(&bytes)?;
+        let id = ProjectCollaboratorId::parse(id).map_err(|_| invite_not_found())?;
+        answer(state, caller, &id, body.accept).await
+    };
+    match result.await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => rest::error_response(err),
+    }
 }

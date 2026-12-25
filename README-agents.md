@@ -140,6 +140,8 @@ Wherever a command takes a project, it accepts a full URL (`http://127.0.0.1:300
 | `shl project info [TARGET]`, `shl project log [TARGET]` | Show a project, or its server operation log; `TARGET` is a remote name or a project (default: the default remote) |
 | `shl project list [SCOPE]` | List projects on a server, optionally of one owner (`acme`, `local:acme`) |
 | `shl project edit [TARGET] [--description D] [--default-bookmark B] [--path NEW]` | Change a project's description or default bookmark, or move it to another path on the same server; remotes in the workspace follow the move |
+| `shl project collaborators list\|invite\|role\|remove\|leave` | Manage who works on a project, or leave it |
+| `shl project invites list\|accept\|decline` | Answer invites to projects |
 | `shl project delete [TARGET] [--yes]` | Delete a project and its history from the server; asks you to type its path unless `--yes` |
 | `shl remote add\|remove\|set-url\|list` | Manage the workspace's Shelter remotes |
 | `shl server add\|remove\|list\|default` | Manage global server aliases (`$SHELTER_SERVERS`, default `<config dir>/shelter/servers.toml`) |

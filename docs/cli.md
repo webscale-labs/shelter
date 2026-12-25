@@ -54,6 +54,13 @@ shl project list   [SCOPE]
 shl project log    [TARGET] [-n 20]            server-side operation log
 shl project edit   [TARGET] [--description TEXT] [--default-bookmark NAME]
                    [--path NEW_PATH]           edit, or move on the same server
+shl project collaborators list   [TARGET]
+shl project collaborators invite USER [TARGET] [--role admin|maintainer|contributor]
+shl project collaborators role   USER ROLE [TARGET]
+shl project collaborators remove USER [TARGET]     also cancels an open invite
+shl project collaborators leave  [TARGET] [--yes]
+shl project invites list [--remote R | --server S]
+shl project invites accept PROJECT | decline PROJECT
 shl project delete [TARGET] [--yes]
 shl server add NAME URL [--default] | remove NAME | list | default NAME
 shl auth login [SERVER] [--no-browser | --with-token | --username U]
@@ -209,6 +216,33 @@ shl project delete old --yes                # `old` is a remote name
   path has a new ID, so `remote set-url` treats it as a different project
   and `project edit`/`delete` through the old remote refuse it.
 
+### Collaborators
+
+```sh
+shl project collaborators invite bob --role maintainer   # default role: contributor
+shl project invites accept alice/demo                    # as bob
+shl project collaborators role bob admin
+shl project collaborators remove bob
+shl project collaborators leave alice/demo
+```
+
+* The rules are those of the project's settings on the web. Maintainers list
+  the people; only project admins invite, remove, and change roles. For
+  anyone else the server answers `forbidden`, and `project_not_found` if they
+  can't read the project.
+* An invite gives no access before the user accepts it, with `shl project
+  invites accept` or on their home page. `invites list` shows yours, also
+  those to private projects.
+* `role` and `remove` work on an open invite too: they change the role it
+  offers, or cancel it.
+* Everyone but the owner can leave, whatever their role. `leave` asks first,
+  and requires `--yes` without a terminal.
+* Whoever leaves or is removed is unassigned from the open issues of the
+  project and its wiki.
+* A wiki has the people of its project; name the project instead
+  (`follows_parent`).
+* These commands use the REST API under `<server>/api/v1`.
+
 ## Credentials
 
 Every request to a Shelter server needs a signed-in user: the protocol's
@@ -250,8 +284,8 @@ Without `SERVER`, `login`, `status` and `logout` use the default server.
 * A bearer token is sent as `Authorization: Bearer …`, a user name and
   password as `Authorization: Basic …`. The server accepts an API token as
   the Basic password too (that is how `git` sends it), but only on the
-  protocol: `shl pr` and `shl key` use the JSON API, which takes a bearer
-  token only, so they need `login` without `--username`. A Basic password
+  protocol: `shl pr`, `shl key`, `shl project collaborators` and
+  `shl project invites` use the JSON API, which takes a bearer token only, so they need `login` without `--username`. A Basic password
   that is not a token is for an authenticating proxy in front of the server.
 * `shl` follows redirects itself and sends the credential only to URLs under
   the server root, so a redirect to another origin (or another path on the

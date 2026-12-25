@@ -34,6 +34,7 @@
 //! | `releases` | [`ReleaseList`](crate::server::releases::ReleaseList): published releases newest first, and drafts for a maintainer |
 //! | `releases/{tag}` | [`ReleaseView`](crate::server::releases::ReleaseView) (`release_not_found`, 404) |
 //! | `releases/{tag}/{file}` | the bytes of a published release's file: its source archive, or the NAR of a pinned package |
+//! | `collaborators` | [`CollaboratorSettings`](crate::server::collaborators::CollaboratorSettings): the owner, the collaborators, and the open invites, for a maintainer |
 //! | `nix-cache`, `nix-cache/nix-cache-info` | the `nix-cache-info` of the project's Nix binary cache ([`nix_cache`](crate::server::nix_cache)) |
 //! | `nix-cache/{hash}.narinfo` | the `.narinfo` of a NAR the cache holds (`narinfo_not_found`, 404) |
 //! | `nix-cache/nar/{hash}.nar` | the NAR's bytes (`nar_not_found`, 404) |
@@ -133,6 +134,18 @@
 //! `wikiUnreviewed` says that nobody may have reviewed `wikiCommit`: neither the wiki's trunk nor
 //! merged proposals have all of its history.
 //!
+//! Collaborator writes ([`collaborators`](crate::server::collaborators)) need a project admin
+//! (`403 forbidden`), except that everyone may leave, and a project that is no subproject
+//! (`400 follows_parent`). They answer with the
+//! [`Collaborator`](crate::server::collaborators::Collaborator):
+//!
+//! | Write | Body | Effect |
+//! | --- | --- | --- |
+//! | `POST collaborators` | `{ "username", "role" }` | invites a user (`201`; `404 unknown_user`, `409 is_owner` or `already_listed`) |
+//! | `PATCH collaborators/{username}` | `{ "role" }` | changes the role of a collaborator or an open invite (`404 collaborator_not_found`) |
+//! | `DELETE collaborators/{username}` | — | removes a collaborator, or cancels an open invite |
+//! | `DELETE collaborators/@me` | — | the caller leaves (`204`; `404 not_a_collaborator`, `409 is_owner` for the owner) |
+//!
 //! Other writes answer `404 not_found`.
 //!
 //! Every error is a JSON body `{"code": "...", "message": "..."}` with its status, plus
@@ -156,6 +169,7 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::api;
 use crate::server::api::{IMMUTABLE_PRIVATE, QueryPairs, attachment, param};
+use crate::server::collaborators;
 use crate::server::compare;
 use crate::server::entities::user;
 use crate::server::enums::{ProposalLinkKind, ProposalState};
@@ -323,6 +337,10 @@ async fn resource(
             let (from, to) = (version("from")?, version("to")?);
             let interdiff = evolution::interdiff(state, &path, number, from, to, hide).await?;
             Ok(json(&interdiff))
+        }
+        ["collaborators"] => {
+            let list = Box::pin(collaborators::list(state, user()?, path.as_str()));
+            Ok(json(&list.await?))
         }
         ["releases"] => Ok(json(&releases::list(state, caller, &path).await?)),
         ["nix-cache"] | ["nix-cache", "nix-cache-info"] => {
@@ -510,7 +528,16 @@ async fn write(
         resource = resource.join("/"),
         "REST write"
     );
-    let response = apply(state, caller, &path, (&method, resource), &body, query).await?;
+    // Boxed, as the futures of all writes together would take much of a thread's stack.
+    let response = Box::pin(apply(
+        state,
+        caller,
+        &path,
+        (&method, resource),
+        &body,
+        query,
+    ))
+    .await?;
     // The open pages of the project render again, and so do those kept for visitors.
     state.live.touch(path.as_str()).await;
     Ok(response)
@@ -541,6 +568,11 @@ async fn apply(
         (&Method::DELETE, ["releases", tag]) => {
             releases::delete(state, caller, path, tag).await?;
             Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        (_, ["collaborators", person @ ..]) => {
+            collaborators::rest_write(state, caller, path, method, person, body)
+                .await?
+                .ok_or_else(|| unknown_resource(method, resource))
         }
         (&Method::POST, ["proposals"]) => {
             let input: CreateProposal = from_json(body)?;
@@ -692,7 +724,7 @@ fn flag(query: &QueryPairs, name: &str) -> ApiResult<bool> {
 }
 
 /// Decodes a JSON body; an empty body reads as `{}`.
-fn from_json<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
+pub fn from_json<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
     let body = if body.is_empty() { b"{}" } else { body };
     serde_json::from_slice(body)
         .map_err(|err| ApiError::bad_request("bad_json", format!("invalid request body: {err}")))
