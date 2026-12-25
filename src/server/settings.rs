@@ -442,14 +442,6 @@ pub async fn change_project_visibility(
     if form.visibility == project.visibility {
         return Err(treat::redirect_local(done).into());
     }
-    if form.visibility == ProjectVisibility::Public {
-        // Every page still needs an account, so `public` would promise too much.
-        return Err(
-            field_issue("public_unavailable", "Projects can't be public yet")
-                .at(treat::field!(ProjectVisibilityForm.visibility))
-                .into(),
-        );
-    }
     let id = project.id.clone();
     project::ActiveModel {
         id: Set(id.clone()),

@@ -154,13 +154,12 @@ export function GeneralSettingsForm({ path, settings }: { path: string; settings
 }
 
 const VISIBILITIES: Record<ProjectVisibility, { title: string; who: string }> = {
-  public: { title: "Public", who: "everyone" },
+  public: { title: "Public", who: "everyone, also without an account" },
   members: { title: "Members", who: "everyone with an account on this server" },
   private: { title: "Private", who: "the owner, collaborators, and server admins" },
 };
 
-/** Public follows once pages work without an account. */
-const OFFERED_VISIBILITIES = ["members", "private"] as const;
+const OFFERED_VISIBILITIES = ["public", "members", "private"] as const;
 
 function Visibility({ path, projectId, visibility }: { path: string; projectId: string; visibility: ProjectVisibility }) {
   const form = useForm(changeProjectVisibility, { initial: { path, projectId, visibility } });

@@ -1,6 +1,6 @@
 # Project Visibility, Anonymous Access, and Page Caching
 
-Status: the column, the read check, and the filtered lists are implemented (`src/server/access.rs`). Linked proposals hide unreadable projects ([linked-proposals.md](linked-proposals.md#private-projects)). Project admins change the level in the Danger zone of the project settings (`settings::change_project_visibility`), which offers `members` and `private`. V2 is implemented too: visitors without an account read public projects over the protocol, Git, and REST, and on every page that [Crawlers](#crawlers) leaves open. The setting still refuses `public`, for the reasons there. V3 and V4 are implemented ([Page caching](#page-caching)).
+Status: the column, the read check, and the filtered lists are implemented (`src/server/access.rs`). Linked proposals hide unreadable projects ([linked-proposals.md](linked-proposals.md#private-projects)). Project admins change the level in the Danger zone of the project settings (`settings::change_project_visibility`), which offers all three. V2 is implemented too: visitors without an account read public projects over the protocol, Git, and REST, and on every page that [Crawlers](#crawlers) leaves open. V3 and V4 are implemented ([Page caching](#page-caching)).
 
 ## Levels
 
@@ -115,8 +115,7 @@ The first visit to each URL misses the cache, so caching protects only as far as
 - `visitors::check_rev` decides which revisions a visitor may name: the trunk, or one bookmark, tag, change, or commit by its name, and no other revset. `rest::check_visitor` lists the REST resources open to them. The project layout sends a visitor to sign in, and back, for the pages that aren't in its `OPEN_ROUTES`.
 - Reads for visitors run under limits of their own (`visitor_reads` for pages, `visitor_transfers` for the protocol, Git, and REST), so a crawler slows down only other visitors. When it is full, the answer is `503` with `Retry-After`, and the page offers to sign in.
 - Files at any commit are every file times every commit, the one endless set that stays open. If crawlers get through the limit, this read is the first to need an account.
-- The setting doesn't offer `public` while cancelled page loads can block the server's other pages for seconds: today that takes an account, and then it wouldn't.
-- Nor while the diff of one commit can outlast its deadline: a merge with 10,000 parents takes about 8 s of CPU, and visitors open the diff of any commit.
+- Visitors open the diff of any commit, so what one diff may cost is bounded ([limits of merges](../docs/operations.md#limits-of-merges)). Past the limits the page says that it is too complex.
 - Wiki pages are open to visitors like other pages. Wiki search and archives of a revision need an account, as each can read many files.
 - The pages of visitors don't refresh by themselves (`LiveRefresh`), as each would hold a connection.
 - The browser keeps unsaved text by the ID of its author (`src/lib/drafts.ts`). A signed-out page neither shows nor deletes it, and an action that needs an account leads through the sign-in page and back.
@@ -124,7 +123,7 @@ The first visit to each URL misses the cache, so caching protects only as far as
 
 ## Order
 
-- **V1: Visibility.** The column, the read check, every entry point and list above, and the setting. Everyone still signs in, so the form offers only Members and Private until V2.
+- **V1: Visibility.** The column, the read check, every entry point and list above, and the setting. Everyone still signed in then.
   **Done when** a test calls each entry point as an outsider, a contributor with a pending invite, and an accepted contributor of a private project, and compares the outsider's answer with that of a missing project. Tests also cover each list, a hidden linked proposal, a rebuilt row, and a subproject.
   A reader who loses access also loses what is already open. The CI log stream (`ci::follow`) checks access before each event. A change of the level touches the live stamps of the project and of linked ones. Open issue, proposal, and wiki pages (`LiveRefresh`) then fetch the stamp again, and its `404` ends the subscription and loads the not-found page. An editor of a wiki page with unsaved text stays open instead and says that the project can't be read. The other pages have no stamp: they keep what they show until the next navigation, which fails. Removing a collaborator or changing their role touches the same stamps.
   Project admins manage collaborators in the project settings (`src/server/collaborators.rs`): they invite a user of this server with a role, and the invite gives no access before that user accepts it on their home page, which names the project even when it is private. A subproject has no list of its own.

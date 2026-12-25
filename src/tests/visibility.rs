@@ -1196,11 +1196,10 @@ async fn project_admins_change_the_visibility_in_the_settings() {
     assert!(!settings(wiki).await.unwrap().can_change_visibility);
     let refused = change(wiki, ProjectVisibility::Private).await;
     assert!(refused.contains("same people as alice/tool"), "{refused}");
-    let refused = change(path, ProjectVisibility::Public).await;
-    assert!(refused.contains("public_unavailable"), "{refused}");
 
     for (visibility, readable) in [
         (ProjectVisibility::Private, false),
+        (ProjectVisibility::Public, true),
         (ProjectVisibility::Members, true),
     ] {
         let before = state.live.stamp(path);
@@ -1210,6 +1209,11 @@ async fn project_admins_change_the_visibility_in_the_settings() {
         assert!(state.live.stamp(path) > before);
         for path in [path, wiki] {
             assert_eq!(can_view(&app, &bob, path).await, readable, "{path}");
+            // Without an account, only a public project can be read.
+            let uri = format!("/api/v1/projects/{path}/refs");
+            let reply = super::send_as(&app, "GET", &uri, None, "").await;
+            let open = visibility == ProjectVisibility::Public;
+            assert_eq!(reply.status == StatusCode::OK, open, "{path} {visibility:?}");
         }
     }
 }
