@@ -27,6 +27,8 @@ The breadcrumb (project name, then the path) is the whole location bar; it never
 
 **Entry icons**: Catppuccin's file and folder icons (folders by name, open in the tree when expanded), picked by `entryIcons` in `file-icon.tsx`; see [file-icons.md](file-icons.md).
 
+**Long names** never widen the page: `FileName` (`src/components/file-name.tsx`) shortens the names of the listing, the breadcrumb, the file tree, and the file header in the middle, with the whole name as tooltip. In the file header the folders give way before the name, and the tree stops indenting after 10 levels.
+
 **File header** (`FileContent`): sticky at `top-3` like the sidebars, so the three tops line up. The file's folders (each a link to its directory, with the rail's query), its name, size, then a copy button (text files only; `CopyRawButton` fetches the raw URL on click, so a truncated file copies whole and the text isn't sent twice) and `Raw`, which opens in a new tab. The header draws its own border over the card's (`-mx-px -mt-px`), so the card must not clip (`overflow-*` would cut that border and show a second, inset top edge, and `overflow-hidden` would also stop the sticking); only the body below it clips to round its corners.
 
 The rail lists one **line**: the history of a revision, newest first. By default it is `::trunk()`, so its top row is the default bookmark's change, the one `/code` reads. The rail is the only revision control:

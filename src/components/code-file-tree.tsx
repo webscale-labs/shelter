@@ -7,6 +7,7 @@ import * as React from "react";
 import { browseFiles, type TreeEntry } from "$/reads";
 import type * as FileIconModule from "@/components/file-icon";
 import type { FileIconName } from "@/components/file-icons.generated";
+import { FileName } from "@/components/file-name";
 import { errorMessage } from "@/components/problem";
 import { codeHref, parentDirs } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
@@ -27,6 +28,9 @@ const loadIcons = () => (iconModule ??= import("@/components/file-icon"));
 
 /** The `top` of the Code page's sticky header and sidebars (`top-3`). */
 const STICKY_TOP = 12;
+
+/** The deepest level with an indent of its own; below it, names would have no room left. */
+const MAX_INDENT = 10;
 
 /**
  * The file tree beside a file of the Code page. The directories above the file start open, and
@@ -118,11 +122,11 @@ export function CodeFileTree({
   };
 
   const row = "flex w-full min-w-0 items-center gap-2 py-1 pe-3 text-start font-mono text-caption text-foreground hover:bg-secondary/50";
-  const note = "py-1 pe-3 text-caption text-muted-foreground";
+  const note = "py-1 pe-3 text-caption wrap-anywhere text-muted-foreground";
 
   const level = (dir: string, depth: number): React.ReactNode => {
     const listing = dirOf(dir);
-    const indent = { paddingInlineStart: `${depth * 12 + 12}px` };
+    const indent = { paddingInlineStart: `${Math.min(depth, MAX_INDENT) * 12 + 12}px` };
     if (listing === undefined) return null;
     if (listing === "loading") {
       return (
@@ -150,7 +154,7 @@ export function CodeFileTree({
                 <li key={item.name} role="treeitem" aria-expanded={expanded}>
                   <button type="button" className={row} style={indent} onClick={() => toggle(child)}>
                     {icon(expanded ? item.open : item.icon)}
-                    <span className="min-w-0 truncate">{item.name}</span>
+                    <FileName>{item.name}</FileName>
                   </button>
                   {expanded && level(child, depth + 1)}
                 </li>
@@ -167,7 +171,7 @@ export function CodeFileTree({
                   onClick={follow}
                 >
                   {icon(item.icon)}
-                  <span className="min-w-0 truncate">{item.name}</span>
+                  <FileName>{item.name}</FileName>
                 </a>
               </li>
             );

@@ -7,7 +7,11 @@ import { EmptyState } from "@/components/empty-state";
  * Pass a failed read on as `errorMessage(error)` or as a `Failed` from `settle`.
  */
 export function Problem({ message }: { message: string }) {
-  return <EmptyState title="Nothing to show here">{message}</EmptyState>;
+  return (
+    <EmptyState title="Nothing to show here">
+      <span className="wrap-anywhere">{message}</span>
+    </EmptyState>
+  );
 }
 
 export function errorMessage(error: unknown): string {

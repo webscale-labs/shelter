@@ -4,12 +4,14 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import { type FileView as File, type PathView, type TreeEntry } from "$/reads";
 import { EmptyState } from "@/components/empty-state";
 import { FileIcon, entryIcons } from "@/components/file-icon";
+import { FileName } from "@/components/file-name";
 import { FileView } from "@/components/file-view";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { CopyRawButton } from "@/components/copy-raw-button";
 import { formatSize } from "@/lib/format";
 import { codeHref, rawHref, type SearchParams } from "@/lib/project-route";
+import { cn } from "@/lib/utils";
 
 /** The icon of `entry` (see `entryIcons`); a conflict gets the merge glyph. */
 function EntryIcon({ entry }: { entry: TreeEntry }) {
@@ -42,10 +44,10 @@ export function Entries({ path, view, search }: { path: string; view: PathView; 
               className="flex items-center gap-2 px-3 py-2 text-label text-foreground hover:bg-secondary/50"
             >
               <EntryIcon entry={entry} />
-              <span className="font-mono">{entry.name}</span>
-              {entry.executable && <span className="text-caption text-muted-foreground">executable</span>}
+              <FileName className="font-mono">{entry.name}</FileName>
+              {entry.executable && <span className="shrink-0 text-caption text-muted-foreground">executable</span>}
               {entry.kind === "conflict" && (
-                <Badge tone="warning" size="sm">
+                <Badge tone="warning" size="sm" className="shrink-0">
                   Conflict
                 </Badge>
               )}
@@ -92,29 +94,36 @@ export function FileContent({
           gap to the change row, which it must not cover at rest), so no lines show there. */}
       <div className="sticky top-3 z-10 -mx-px -mt-px bg-background before:absolute before:inset-x-0 before:bottom-full before:h-3 before:bg-background">
       <div className="flex items-center gap-3 rounded-t-md border bg-card px-3 py-2 text-caption text-muted-foreground">
-        <span className="min-w-0 truncate font-mono">
-          {folders.map((folder, index) => (
-            <span key={index}>
-              <a
-                href={codeHref(path, view.rev, folders.slice(0, index + 1).join("/"), search)}
-                className="hover:text-foreground"
-              >
-                {folder}
-              </a>
-              /
+        <span className="flex min-w-0 font-mono">
+          {/* The folders give way first: the breadcrumb above has them too. */}
+          {folders.length > 0 && (
+            <span className="min-w-[2ch] truncate">
+              {folders.map((folder, index) => (
+                <span key={index}>
+                  <a
+                    href={codeHref(path, view.rev, folders.slice(0, index + 1).join("/"), search)}
+                    className="hover:text-foreground"
+                  >
+                    {folder}
+                  </a>
+                  /
+                </span>
+              ))}
             </span>
-          ))}
-          <span className="text-foreground">{name}</span>
+          )}
+          <FileName className={cn("shrink-0 text-foreground", folders.length > 0 ? "max-w-[calc(100%-2ch)]" : "max-w-full")}>
+            {name}
+          </FileName>
         </span>
         <span className="shrink-0">{formatSize(file.size)}</span>
-        {file.executable && <span>executable</span>}
+        {file.executable && <span className="shrink-0">executable</span>}
         {file.kind === "conflict" && (
-          <Badge tone="warning" size="sm">
+          <Badge tone="warning" size="sm" className="shrink-0">
             Conflicted
           </Badge>
         )}
         {file.kind !== "submodule" && !file.tooLarge && (
-          <div className="ms-auto flex items-center gap-1">
+          <div className="ms-auto flex shrink-0 items-center gap-1">
             {file.text !== null && !file.kindConflict && !IMAGE.test(view.path) && (
               <CopyRawButton href={raw} aria-label={`Copy ${name}`} />
             )}
@@ -137,7 +146,7 @@ function FileBody({ view, file, raw }: { view: PathView; file: File; raw: string
   if (file.kind === "symlink") {
     const target = file.symlinkTarget ?? "";
     return (
-      <p className="px-3 py-2 text-label">
+      <p className="px-3 py-2 text-label wrap-anywhere">
         Symbolic link to <span className="font-mono">{target}</span>
       </p>
     );

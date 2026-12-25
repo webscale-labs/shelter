@@ -19,6 +19,7 @@ import { type Failed, Problem, errorMessage, settle } from "@/components/problem
 import { CodeFileTree, type TreeDir } from "@/components/code-file-tree";
 import { FileIcon, treeItem } from "@/components/file-icon";
 import type { FileIconName } from "@/components/file-icons.generated";
+import { FileName } from "@/components/file-name";
 import { CommitLine } from "@/components/commit-line";
 import { Entries, FileContent } from "@/components/project-files";
 import { Time } from "@/components/time";
@@ -421,15 +422,18 @@ function CodeBreadcrumb({
         {parts.map((part, index) => (
           <Fragment key={index}>
             <BreadcrumbSeparator />
-            <BreadcrumbItem>
+            {/* A crumb leaves room for its separator, so both stay on one line of a phone. */}
+            <BreadcrumbItem className="max-w-[min(100%-1.25rem,28rem)]">
               {index === parts.length - 1 ? (
-                <BreadcrumbPage className="font-mono">{part}</BreadcrumbPage>
+                <BreadcrumbPage className="min-w-0 font-mono">
+                  <FileName>{part}</FileName>
+                </BreadcrumbPage>
               ) : (
                 <BreadcrumbLink
                   href={codeHref(path, rev, parts.slice(0, index + 1).join("/"), search)}
-                  className="font-mono"
+                  className="min-w-0 font-mono"
                 >
-                  {part}
+                  <FileName data-slot="link-underline-text" className="-mb-px">{part}</FileName>
                 </BreadcrumbLink>
               )}
             </BreadcrumbItem>
@@ -614,7 +618,7 @@ function LogPanel({
           <Problem message={log.failed} />
         </div>
       ) : log.commits.length === 0 ? (
-        <p className="px-3 pb-3 text-caption text-muted-foreground">
+        <p className="px-3 pb-3 text-caption wrap-anywhere text-muted-foreground">
           {narrowed ? (
             <>
               No change of <span className="font-mono">{line}</span> touches <span className="font-mono">{file}</span>.
