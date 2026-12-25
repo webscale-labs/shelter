@@ -111,6 +111,8 @@ pub struct ProjectHeader {
     pub open_proposals: i64,
     /// The viewer maintains the project ([`can_maintain`]).
     pub can_maintain: bool,
+    /// The project's ID if the viewer can leave it: they are a collaborator and not the owner.
+    pub leavable_id: Option<String>,
     /// The project has a wiki, with or without pages.
     pub has_wiki: bool,
 }
@@ -148,7 +150,16 @@ pub async fn read_project_header<'a, C: ConnectionTrait>(
         .filter(proposal::Column::State.is_in([ProposalState::Draft, ProposalState::Open]))
         .count(db)
         .await?;
+    let collaborates = match viewer {
+        Some(viewer) if row.owner_id.as_ref() != Some(&viewer.id) => {
+            accepted_collaborator(db, &row.id, &viewer.id)
+                .await?
+                .is_some()
+        }
+        _ => false,
+    };
     Ok(Some(ProjectHeader {
+        leavable_id: collaborates.then(|| row.id.to_string()),
         can_maintain: maintains(db, &row.id, viewer).await?,
         has_wiki: subprojects::wiki(db, &row).await?.is_some(),
         path: row.path,
@@ -352,13 +363,23 @@ pub async fn role_of<C: ConnectionTrait>(
     if project.owner_id.as_ref() == Some(&user.id) {
         return Ok(Some(ProjectRole::Admin));
     }
-    let collaborator = project_collaborator::Entity::find()
-        .filter(project_collaborator::Column::ProjectId.eq(project.id.clone()))
-        .filter(project_collaborator::Column::UserId.eq(user.id.clone()))
+    let collaborator = accepted_collaborator(db, &project.id, &user.id).await?;
+    Ok(collaborator.map(|collaborator| collaborator.role))
+}
+
+/// The collaborator row of `user` in the project `project_id`, which is no subproject, once they
+/// accepted the invite.
+async fn accepted_collaborator<C: ConnectionTrait>(
+    db: &C,
+    project_id: &ProjectId,
+    user: &UserId,
+) -> Result<Option<project_collaborator::Model>, DbErr> {
+    project_collaborator::Entity::find()
+        .filter(project_collaborator::Column::ProjectId.eq(project_id.clone()))
+        .filter(project_collaborator::Column::UserId.eq(user.clone()))
         .filter(project_collaborator::Column::PendingInvite.eq(false))
         .one(db)
-        .await?;
-    Ok(collaborator.map(|collaborator| collaborator.role))
+        .await
 }
 
 /// The [`project::Model`] of a [`pb::ProjectInfo`] record: no owner, the default merge policy

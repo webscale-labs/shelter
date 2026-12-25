@@ -45,6 +45,10 @@ zone before the deadline. This does not change the CLI deletion command,
 which is immediate. Either way, the project's subprojects, such as its wiki,
 are deleted with it.
 
+Every collaborator can leave a project from the menu of its header ("Leave
+project…"), except its owner. Who leaves a private project can't open it any
+more.
+
 A wiki has the owner, collaborators and Trunk rules of its project, and none of
 its own. Change them in the project; they apply to the wiki at once. A wiki
 never requires checks, and the server runs no sandbox jobs for it. A bookmark of

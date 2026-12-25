@@ -8,9 +8,11 @@ use treat::form::ValidatedForm;
 use super::subprojects::create_wiki;
 use super::visibility::{can_view, set_visibility, signed_in_member};
 use super::{TestStore, create_project, set_owner, user_with_token};
+use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::collaborators::{
-    self, AnswerInviteForm, CollaboratorRoleForm, InviteCollaboratorForm, RemoveCollaboratorForm,
+    self, AnswerInviteForm, CollaboratorRoleForm, InviteCollaboratorForm, LeaveProjectForm,
+    RemoveCollaboratorForm,
 };
 use crate::server::entities::project_collaborator::{self, Entity as Collaborators};
 use crate::server::entities::user;
@@ -225,4 +227,78 @@ async fn an_invitee_accepts_or_declines_only_their_own_open_invite() {
         .await
         .unwrap();
     assert_eq!(rows.len(), 1);
+}
+
+#[tokio::test]
+async fn collaborators_leave_and_the_owner_stays() {
+    let store = TestStore::new().await;
+    let (state, leah, context) = signed_in_member(&store).await;
+    let app = super::router(state.clone());
+    let alice = user_with_token(&state, "alice", false).await;
+    create_project(&app, PATH).await;
+    set_owner(&state, PATH, &alice).await;
+    create_wiki(&state, PATH).await;
+    let wiki = format!("{PATH}+wiki");
+    let id = projects::find_by_path(&state.db, PATH).await.unwrap().unwrap().id;
+    let leave_as = async |path: &str, project_id: String| {
+        let form = LeaveProjectForm {
+            path: path.into(),
+            project_id,
+        };
+        submit!(state, context, leave_project, form)
+    };
+    let leave = async || leave_as(PATH, id.to_string()).await;
+    let leavable = async || {
+        let header = projects::read_project_header(&state.db, &leah, PATH).await.unwrap();
+        header.and_then(|header| header.leavable_id)
+    };
+
+    // Everyone reads the project, but only its people can leave it.
+    assert_eq!(leavable().await, None);
+    let refused = leave().await;
+    assert!(refused.contains("not a collaborator"), "{refused}");
+    let invite = add(&state, &id, &leah, ProjectRole::Admin, true).await;
+    assert_eq!(leavable().await, None);
+    let refused = leave().await;
+    assert!(refused.contains("not a collaborator"), "{refused}");
+    Collaborators::delete_by_id(invite).exec(&state.db).await.unwrap();
+
+    // Any role leaves, to the project while they can read it.
+    for (visibility, role) in [
+        (ProjectVisibility::Members, ProjectRole::Contributor),
+        (ProjectVisibility::Private, ProjectRole::Contributor),
+        (ProjectVisibility::Private, ProjectRole::Maintainer),
+        (ProjectVisibility::Private, ProjectRole::Admin),
+    ] {
+        set_visibility(&state, PATH, visibility).await;
+        add(&state, &id, &leah, role, false).await;
+        assert_eq!(leavable().await, Some(id.to_string()));
+        let other = projects::find_by_path(&state.db, &wiki).await.unwrap().unwrap().id;
+        let refused = leave_as(PATH, other.to_string()).await;
+        assert!(refused.contains("has changed"), "{refused}");
+        let refused = leave_as(&wiki, other.to_string()).await;
+        assert!(refused.contains("has the collaborators of its project"), "{refused}");
+
+        let before = state.live.stamp(PATH);
+        let left = leave().await;
+        let stays = visibility == ProjectVisibility::Members;
+        assert_eq!(left.contains("/alice/secret"), stays, "{visibility:?} {role:?}: {left}");
+        assert!(state.live.stamp(PATH) > before);
+        assert_eq!(projects::role_of(&state.db, &id, &leah).await.unwrap(), None);
+        for path in [PATH, &wiki] {
+            let seen = access::find(&state.db, &leah.id, path).await.unwrap().is_some();
+            assert_eq!(seen, stays, "{visibility:?} {path}");
+        }
+    }
+    // It is gone now, as one that never was.
+    let refused = leave().await;
+    assert!(refused.contains("not found"), "{refused}");
+
+    // The owner can't leave, even with a row among the collaborators.
+    set_owner(&state, PATH, &leah).await;
+    add(&state, &id, &leah, ProjectRole::Admin, false).await;
+    assert_eq!(leavable().await, None);
+    let refused = leave().await;
+    assert!(refused.contains("You own alice/secret"), "{refused}");
+    assert_eq!(Collaborators::find().all(&state.db).await.unwrap().len(), 1);
 }

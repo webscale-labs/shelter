@@ -1,13 +1,14 @@
 //! The people of a project: its collaborators, their roles, and invites.
 //!
 //! A project admin invites a user of this server, who gets no access before accepting
-//! (`pending_invite`). A subproject has the people of its parent, so it takes no collaborators.
+//! (`pending_invite`). Every collaborator can leave again ([`leave_project`]), but not the owner. A
+//! subproject has the people of its parent, so it takes no collaborators.
 
 use chrono::{DateTime, Utc};
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, IntoCondition};
 use sea_orm::{
-    ColumnTrait, Condition, EntityTrait, FromQueryResult, JoinType, QueryFilter, QueryOrder,
-    QuerySelect, RelationTrait, Set, TryInsertResult,
+    ColumnTrait, Condition, EntityTrait, ExprTrait, FromQueryResult, JoinType, QueryFilter,
+    QueryOrder, QuerySelect, RelationTrait, Set, TryInsertResult,
 };
 use treat::extract::Extract;
 use treat::form::{ActionResult, ValidatedForm};
@@ -108,29 +109,86 @@ async fn managed_project(
     id: &str,
 ) -> ApiResult<project::Model> {
     let project = access::readable(&state.db, &viewer.id, path).await?;
-    if project.id.as_str() != id {
-        return Err(ApiError::conflict(
-            "project_changed",
-            "This project has changed. Reload its settings.",
-        ));
-    }
+    check_id(&project, id)?;
     if !projects::project_admin(&state.db, &project.id, viewer).await? {
         return Err(ApiError::forbidden(
             "Only project admins can change who works on the project",
         ));
     }
-    if project.parent_id.is_some() {
-        return Err(ApiError::bad_request(
-            "follows_parent",
-            format!("{path} has the collaborators of its project; change them there"),
-        ));
-    }
+    check_no_subproject(&project)?;
     Ok(project)
+}
+
+/// Refuses a form that knew the project at its path as `id`, if another one took the path since.
+fn check_id(project: &project::Model, id: &str) -> ApiResult<()> {
+    if project.id.as_str() == id {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "project_changed",
+        "This project has changed. Reload the page.",
+    ))
+}
+
+fn check_no_subproject(project: &project::Model) -> ApiResult<()> {
+    if project.parent_id.is_none() {
+        return Ok(());
+    }
+    Err(ApiError::bad_request(
+        "follows_parent",
+        format!(
+            "{} has the collaborators of its project; change them there",
+            project.path
+        ),
+    ))
+}
+
+/// Deletes the row `person` selects among the collaborators and open invites of `project`, and
+/// refreshes the open pages. Returns the row, or `None` when there is none.
+async fn remove_person(
+    state: &AppState,
+    project: &project::Model,
+    person: impl IntoCondition,
+) -> ApiResult<Option<project_collaborator::Model>> {
+    let txn = projects::write_txn(state).await?;
+    let row = Collaborators::find()
+        .filter(Column::ProjectId.eq(project.id.clone()))
+        .filter(person)
+        .one(&txn)
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Collaborators::delete_by_id(row.id.clone())
+        .exec(&txn)
+        .await?;
+    txn.commit().await?;
+    touch(state, project).await;
+    Ok(Some(row))
 }
 
 /// Where `viewer` goes after a change to the people of `project`: back to the list, or to what
 /// they may still see after changing their own role.
 async fn after_change(
+    state: &AppState,
+    viewer: &user::Model,
+    project: &project::Model,
+) -> treat::Result<treat::Error> {
+    if !projects::can_maintain(&state.db, &project.id, viewer).await? {
+        return open_or_home(state, viewer, project).await;
+    }
+    let path = projects::storage_path(project)?;
+    let page = treat::href!(
+        "/[owner]/[project]/settings",
+        owner = path.owner(),
+        project = path.name()
+    )?;
+    let list = format!("{}#collaborators", page.as_str());
+    Ok(treat::redirect_local(list))
+}
+
+/// A redirect to the page of `project`, or to the home page if `viewer` can't read the project.
+async fn open_or_home(
     state: &AppState,
     viewer: &user::Model,
     project: &project::Model,
@@ -142,13 +200,11 @@ async fn after_change(
         return Ok(treat::redirect_local(treat::href!("/")));
     }
     let path = projects::storage_path(project)?;
-    let (owner, name) = (path.owner(), path.name());
-    if projects::can_maintain(&state.db, &project.id, viewer).await? {
-        let page = treat::href!("/[owner]/[project]/settings", owner = owner, project = name)?;
-        let list = format!("{}#collaborators", page.as_str());
-        return Ok(treat::redirect_local(list));
-    }
-    let page = treat::href!("/[owner]/[project]", owner = owner, project = name)?;
+    let page = treat::href!(
+        "/[owner]/[project]",
+        owner = path.owner(),
+        project = path.name()
+    )?;
     Ok(treat::redirect_local(page))
 }
 
@@ -280,18 +336,58 @@ pub async fn remove_collaborator(
     let form = form.into_inner();
     let viewer = signed_in.user();
     let project = managed_project(state, viewer, &form.path, &form.project_id).await?;
-    let removed = Collaborators::delete_many()
-        .filter(Column::Id.eq(form.collaborator_id.clone()))
-        .filter(Column::ProjectId.eq(project.id.clone()))
-        .exec(&state.db)
-        .await
-        .map_err(ApiError::from)?;
-    if removed.rows_affected == 0 {
+    let person = Column::Id.eq(form.collaborator_id.clone());
+    if remove_person(state, &project, person).await?.is_none() {
         return Err(not_listed().into());
     }
     tracing::info!(project = %project.path, user = %viewer.id, collaborator = %form.collaborator_id, "removed collaborator");
-    touch(state, &project).await;
     Err(after_change(state, viewer, &project).await?.into())
+}
+
+/// Takes `viewer` off the people of `project`, whatever their role. Its owner can't leave, and an
+/// open invite is declined instead.
+async fn leave(state: &AppState, viewer: &user::Model, project: &project::Model) -> ApiResult<()> {
+    check_no_subproject(project)?;
+    let path = &project.path;
+    if project.owner_id.as_ref() == Some(&viewer.id) {
+        return Err(ApiError::conflict(
+            "is_owner",
+            format!("You own {path}, so you can't leave it"),
+        ));
+    }
+    let own = Column::UserId
+        .eq(viewer.id.clone())
+        .and(Column::PendingInvite.eq(false));
+    if remove_person(state, project, own).await?.is_none() {
+        return Err(ApiError::not_found(
+            "not_a_collaborator",
+            format!("You are not a collaborator of {path}"),
+        ));
+    }
+    tracing::info!(project = %path, user = %viewer.id, "left project");
+    Ok(())
+}
+
+#[treat::schema]
+pub struct LeaveProjectForm {
+    pub path: String,
+    pub project_id: String,
+}
+
+/// Ends the viewer's own role in a project, and opens the project, or the home page when they
+/// can't read it any more.
+#[treat::rpc(browser)]
+pub async fn leave_project(
+    state: &AppState,
+    signed_in: Extract<SignedIn>,
+    form: ValidatedForm<LeaveProjectForm>,
+) -> ActionResult<()> {
+    let form = form.into_inner();
+    let viewer = signed_in.user();
+    let project = access::readable(&state.db, &viewer.id, &form.path).await?;
+    check_id(&project, &form.project_id)?;
+    leave(state, viewer, &project).await?;
+    Err(open_or_home(state, viewer, &project).await?.into())
 }
 
 /// An invite that waits for the viewer's answer. It names the project even when that is private.
@@ -378,11 +474,5 @@ pub async fn answer_project_invite(
         return Err(treat::redirect_local(treat::href!("/")).into());
     }
     touch(state, &project).await;
-    let path = projects::storage_path(&project)?;
-    let to = treat::href!(
-        "/[owner]/[project]",
-        owner = path.owner(),
-        project = path.name()
-    )?;
-    Err(treat::redirect_local(to).into())
+    Err(open_or_home(state, viewer, &project).await?.into())
 }

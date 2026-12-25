@@ -60,7 +60,7 @@ Signed-in pages render inside the app shell (`src/components/shell`), which take
 - The avatar menu (and the ☰ sheet on phones) holds the account links, **Invite contributors** (`/admin/invites`) for server admins, and **Sign out**, which submits `sign_out` through one form that `AccountProvider` keeps mounted. It asks first if a tab of the browser has unsaved text of a wiki page, which signing out deletes ([embedded-subprojects.md](embedded-subprojects.md#editing-on-the-web)).
   The desktop header uses a 36px avatar inside the 40px account button; the menu and phone sheet keep the default avatar size.
 - The document reserves a right-side gutter for classic scrollbars to keep the header in place across navigation. Header dropdown triggers use the same pointer cursor as other shared `Button` controls.
-- `project_header` (`SignedIn`) also gives `can_maintain`: a server admin, the project's owner, or an `admin`/`maintainer` collaborator whose invite is accepted. It shows **Project settings** in the ••• menu.
+- `project_header` (`SignedIn`) also gives `can_maintain`: a server admin, the project's owner, or an `admin`/`maintainer` collaborator whose invite is accepted. It shows **Project settings** in the ••• menu. `leavable_id` is set for a collaborator who isn't the owner and shows **Leave project…** there, and in the ☰ sheet on phones (`leave_project` in `src/server/collaborators.rs`).
 - `src/routes/sign-in/page.tsx` stays a standalone centered card without a header (Figma `165:1642`).
 
 ## CLI Device Sign-In (`src/server/device.rs`)

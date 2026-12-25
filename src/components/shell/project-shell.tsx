@@ -29,6 +29,7 @@ import { CloneOptions, CloneSnippet, cloneCommand, cloneLabel, projectAddress, u
 import { CommandPaletteProvider, type PaletteGroup } from "./command-palette";
 import { HomeLink, Identity, ShellFrame } from "./frame";
 import { ShellHeader } from "./header";
+import { LeaveProjectDialog } from "./leave-project";
 import { MenuSheetRow, MenuSheetSection } from "./menu-sheet";
 import { useOwnPage } from "./own-page";
 import type { NavItem } from "./types";
@@ -53,7 +54,8 @@ export function ProjectShell({
   viewer: ShellViewer | null;
   children: React.ReactNode;
 }) {
-  const { path, canMaintain } = project;
+  const { path, canMaintain, leavableId } = project;
+  const [leaving, setLeaving] = React.useState(false);
   useOwnPage(viewer);
   const name = path.split("/").join(" / ");
   // Without a wiki, only those who can set one up see the tab.
@@ -168,6 +170,7 @@ export function ProjectShell({
                   {actions.settings && (
                     <MenuSheetRow title={actions.settings.label} description="Maintainers only" href={actions.settings.href} />
                   )}
+                  {leavableId !== null && <MenuSheetRow title="Leave project…" onSelect={() => setLeaving(true)} />}
                 </MenuSheetSection>
               </>}
               actions={<>
@@ -183,7 +186,7 @@ export function ProjectShell({
                     <CloneOptions path={clonePath} />
                   </PopoverContent>
                 </Popover>
-                <ProjectMenu path={path} createIssue={actions.createIssue} settings={actions.settings} />
+                <ProjectMenu path={path} createIssue={actions.createIssue} settings={actions.settings} onLeave={leavableId === null ? null : () => setLeaving(true)} />
               </>}
               viewer={viewer}
             />
@@ -193,16 +196,28 @@ export function ProjectShell({
         </ShellFrame>
       </CommandPaletteProvider>
   );
-  return <AccountProvider viewer={viewer}>{shell}</AccountProvider>;
+  return (
+    <AccountProvider viewer={viewer}>
+      {shell}
+      {/* The menus that open it unmount when they close. */}
+      {leavableId !== null && <LeaveProjectDialog key={leavableId} path={path} projectId={leavableId} open={leaving} onOpenChange={setLeaving} />}
+    </AccountProvider>
+  );
 }
 
 type ShellLink = { label: string; href: string };
 
-function ProjectMenu({ path, createIssue, settings }: { path: string; createIssue: ShellLink | null; settings: ShellLink | null }) {
+function ProjectMenu({ path, createIssue, settings, onLeave }: {
+  path: string;
+  createIssue: ShellLink | null;
+  settings: ShellLink | null;
+  /** `null` for a viewer who is no collaborator, and for the owner. */
+  onLeave: (() => void) | null;
+}) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
-        render={<Button variant="secondary" size="icon-xl" aria-label="More project actions" />}
+        render={<Button variant="secondary" size="icon-xl" aria-label="More project actions" data-project-menu />}
       >
         <HugeiconsIcon icon={MoreHorizontalIcon} strokeWidth={2} />
       </DropdownMenuTrigger>
@@ -228,6 +243,12 @@ function ProjectMenu({ path, createIssue, settings }: { path: string; createIssu
               <DropdownMenuLabel>Maintainer</DropdownMenuLabel>
               <DropdownMenuLinkItem href={settings.href}>{settings.label}</DropdownMenuLinkItem>
             </DropdownMenuGroup>
+          </>
+        )}
+        {onLeave && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onClick={onLeave}>Leave project…</DropdownMenuItem>
           </>
         )}
       </DropdownMenuContent>
