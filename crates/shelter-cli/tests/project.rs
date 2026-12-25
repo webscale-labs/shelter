@@ -15,6 +15,7 @@ use common::TOKEN;
 use prost::Message as _;
 use serde_json::Value;
 use serde_json::json;
+use shelter_proto::pb;
 
 const PROJECT: &str = "alice/web";
 const HIDDEN: &str = "alice/secret";
@@ -29,9 +30,18 @@ struct State {
     owner: bool,
     /// The projects the caller is invited to.
     invites: Vec<String>,
-    /// The changes requested over the REST API.
+    /// The changes requested.
     writes: Vec<String>,
+    /// When the project is deleted, in milliseconds since the epoch.
+    delete_at: Option<i64>,
+    /// The server is from before scheduled deletions: it would delete at once.
+    deletes_at_once: bool,
+    /// Another project took the path after the command read the project.
+    replaced: bool,
 }
+
+const PROJECT_ID: [u8; 16] = [7; 16];
+const DUE: i64 = 1_800_000_000_000;
 
 struct Mock {
     server: MockServer,
@@ -79,9 +89,11 @@ fn person((username, role, pending): &(String, String, bool)) -> Value {
 fn handle(state: &mut State, request: &Request) -> Response {
     assert!(request.authorized, "{} {}", request.method, request.target);
     let (method, path) = (request.method.as_str(), request.target.as_str());
-    if path == "/api/shelter/v1/info" {
-        let info = common::server_info(&[]);
-        return ("200 OK", "application/x-protobuf", info.encode_to_vec());
+    if let Some(endpoint) = path.strip_prefix("/api/shelter/v1/") {
+        if method != "GET" {
+            state.writes.push(format!("{method} {path}"));
+        }
+        return protocol(state, method, endpoint);
     }
     let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
     if method != "GET" {
@@ -138,6 +150,47 @@ fn handle(state: &mut State, request: &Request) -> Response {
         }
         "DELETE" => reply("200 OK", &person(&state.people.remove(at))),
         _ => refuse("404 Not Found", "not_found"),
+    }
+}
+
+fn protocol(state: &mut State, method: &str, endpoint: &str) -> Response {
+    const PROTOBUF: &str = "application/x-protobuf";
+    let ok = |body: Vec<u8>| ("200 OK", PROTOBUF, body);
+    let refuse = |status, code: &str| {
+        let message = code.replace('_', " ");
+        let code = code.to_owned();
+        (status, PROTOBUF, pb::Error { code, message }.encode_to_vec())
+    };
+    let (endpoint, query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
+    match (method, endpoint) {
+        ("GET", "info") => {
+            let scheduled: &[&str] = &["scheduled-deletion"];
+            let capabilities = if state.deletes_at_once { &[] } else { scheduled };
+            ok(common::server_info(capabilities).encode_to_vec())
+        }
+        ("GET", "projects/alice/web") => ok(pb::ProjectInfo {
+            path: PROJECT.into(),
+            project_id: PROJECT_ID.to_vec().into(),
+            object_format: Some(common::git_format()),
+            default_bookmark: "main".into(),
+            ..Default::default()
+        }
+        .encode_to_vec()),
+        ("GET", "projects/alice/web/view") => ok(pb::View::default().encode_to_vec()),
+        ("DELETE", "projects/alice/web" | "projects/alice/web/deletion") => {
+            assert_eq!(query, format!("project_id={}", "07".repeat(16)));
+            if state.replaced {
+                return refuse("409 Conflict", "project_id_mismatch");
+            }
+            if endpoint.ends_with("/deletion") {
+                state.delete_at = None;
+                return ("204 No Content", PROTOBUF, Vec::new());
+            }
+            let delete_at_millis = *state.delete_at.get_or_insert(DUE);
+            let deletion = pb::ProjectDeletion { delete_at_millis };
+            ("202 Accepted", PROTOBUF, deletion.encode_to_vec())
+        }
+        _ => refuse("404 Not Found", "project_not_found"),
     }
 }
 
@@ -285,4 +338,59 @@ fn invites_are_listed_accepted_and_declined() {
     assert!(stderr.contains("no open invite"), "{stderr}");
     let (_, stderr) = shl.ok(dir, &list);
     assert!(stderr.contains("No open invites"), "{stderr}");
+}
+
+#[test]
+fn a_deletion_is_scheduled_and_can_be_cancelled() {
+    let mock = Mock::start(State::default());
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let shl = shl(dir);
+    let url = mock.url(PROJECT);
+    let delete_at = || mock.state.lock().unwrap().delete_at;
+    let due = chrono::DateTime::from_timestamp_millis(DUE).unwrap();
+    let due = due.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S");
+
+    let stderr = shl.fails(dir, &["project", "delete", &url]);
+    assert!(stderr.contains("pass --yes"), "{stderr}");
+    assert_eq!(delete_at(), None);
+    // The second one doesn't move the date.
+    for _ in 0..2 {
+        let (_, stderr) = shl.ok(dir, &["project", "delete", &url, "--yes"]);
+        let scheduled = format!("Project alice/web will be permanently deleted on {due}");
+        assert!(stderr.contains(&scheduled), "{stderr}");
+        assert!(stderr.contains(&format!("shl project delete {url} --cancel")), "{stderr}");
+        assert_eq!(delete_at(), Some(DUE));
+    }
+
+    let (_, stderr) = shl.ok(dir, &["project", "delete", &url, "--cancel"]);
+    assert!(stderr.contains("Project alice/web stays"), "{stderr}");
+    assert_eq!(delete_at(), None);
+    shl.ok(dir, &["project", "delete", &url, "--cancel"]);
+    let stderr = shl.fails(dir, &["project", "delete", &url, "--cancel", "--yes"]);
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
+
+    mock.state.lock().unwrap().replaced = true;
+    for flag in ["--yes", "--cancel"] {
+        let stderr = shl.fails(dir, &["project", "delete", &url, flag]);
+        assert!(stderr.contains("was replaced by another one"), "{stderr}");
+        let stderr = shl.fails(dir, &["project", "delete", &mock.url(HIDDEN), flag]);
+        assert!(stderr.contains("alice/secret does not exist"), "{stderr}");
+    }
+}
+
+/// An older server deletes at once when asked, so the command doesn't ask.
+#[test]
+fn a_server_that_deletes_at_once_is_left_alone() {
+    let mock = Mock::start(State {
+        deletes_at_once: true,
+        ..State::default()
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let shl = shl(tmp.path());
+    for flag in ["--yes", "--cancel"] {
+        let stderr = shl.fails(tmp.path(), &["project", "delete", &mock.url(PROJECT), flag]);
+        assert!(stderr.contains("`scheduled-deletion` capability"), "{stderr}");
+    }
+    assert!(mock.writes().is_empty());
 }

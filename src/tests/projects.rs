@@ -133,9 +133,7 @@ async fn the_table_follows_edits_moves_and_deletes_and_reconciles_at_start() {
             .is_some()
     );
 
-    let uri = super::project_uri("carol/moved");
-    let (status, _) = call(&app, "DELETE", &uri, Vec::new()).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    super::delete_project(&state, "carol/moved").await;
     assert!(rows(&state).await.is_empty());
 
     // Records changed behind the table's back, as by a crash between a record and its row: a

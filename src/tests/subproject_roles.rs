@@ -368,7 +368,7 @@ async fn the_wiki_has_the_roles_of_its_parent_and_none_of_its_own() {
     };
     assert_eq!(delete(&f.user("bob").await).await, StatusCode::FORBIDDEN);
     assert_eq!(delete(&f.user("contributor").await).await, StatusCode::FORBIDDEN);
-    assert_eq!(delete(&maintainer).await, StatusCode::NO_CONTENT);
+    assert_eq!(delete(&maintainer).await, StatusCode::ACCEPTED);
     assert!(find_by_path(&f.state.db, PARENT).await.unwrap().is_some());
 }
 

@@ -749,8 +749,7 @@ async fn deleting_a_project_deletes_its_records() {
     let t = Fixture::new("alice/deleted").await;
     let (trunk, rest) = t.partial_merge().await;
     propose_elsewhere(&t, &trunk, &rest).await;
-    let (status, body) = super::call(&t.f.app, "DELETE", &project_uri(t.f.path), Bytes::new()).await;
-    assert!(status.is_success(), "{status} {body:?}");
+    t.f.delete().await;
     let (_, detail) = elsewhere(&t, "GET", "proposals/1", Value::Null).await;
     assert_eq!(detail["commits"][0]["verified"], false, "{detail}");
     assert_eq!(detail["proposal"]["next_group_mergeable"], false);

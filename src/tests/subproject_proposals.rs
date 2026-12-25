@@ -780,11 +780,7 @@ async fn the_pages_of_the_parent_refresh_when_its_wiki_comes_moves_and_goes() {
     let app = super::router(state.clone());
     create_project(&app, PARENT).await;
     let stamp = |path: &str| state.live.stamp(path);
-    let delete = async || {
-        let uri = super::project_uri(WIKI);
-        let (status, _) = super::call(&app, "DELETE", &uri, Bytes::new()).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
-    };
+    let delete = async || super::delete_project(&state, WIKI).await;
     let mut last = stamp(PARENT);
     let mut changed = |what: &str| {
         let now = stamp(PARENT);
@@ -826,8 +822,7 @@ async fn a_leftover_row_of_the_wiki_breaks_nothing_of_the_parent() {
 
     let keep = "CREATE TRIGGER keep_rows BEFORE DELETE ON projects BEGIN SELECT RAISE(ABORT, 'no'); END";
     f.state.db.execute_unprepared(keep).await.unwrap();
-    let path = ProjectPath::parse(WIKI).unwrap();
-    projects::delete(&f.state, &path, Ok(None)).await.unwrap();
+    super::delete_project(&f.state, WIKI).await;
     let left = async || {
         let rows = project::Entity::find().all(&f.state.db).await.unwrap();
         rows.into_iter().any(|row| row.id == old.id)

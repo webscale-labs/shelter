@@ -1408,6 +1408,22 @@ pub struct Registry {
     projects: tokio::sync::Mutex<HashMap<ProjectPath, Arc<Project>>>,
 }
 
+/// Checks the `project_id` guard of a request for the project `id` at `key`: it must be
+/// well-formed and name that project, if it is set.
+pub fn check_guard(
+    key: &ProjectPath,
+    id: ProjectId,
+    guard: ApiResult<Option<ProjectId>>,
+) -> ApiResult<()> {
+    if guard?.is_none_or(|guard| guard == id) {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        error_code::PROJECT_ID_MISMATCH,
+        format!("project {key} has another project_id"),
+    ))
+}
+
 impl Registry {
     pub fn new(storage: Arc<Storage>, limits: Limits) -> Self {
         Self {
@@ -1617,41 +1633,23 @@ impl Registry {
         Ok(infos.swap_remove(0).0)
     }
 
-    /// Deletes the project at `key` and its subprojects, with their operations, packs and clone
-    /// snapshots. `guard` is the parsed `project_id` guard, checked once the project is known to
-    /// exist (§5.14). Like [`Registry::update`], the registry stays locked until `mirror` has
-    /// removed the live rows of the deleted projects, whose IDs and paths it gets. If the process
-    /// stops before that, `projects::reconcile` removes them at the next start.
+    /// Deletes the project `id` and its subprojects, with their operations, packs and clone
+    /// snapshots, if its scheduled permanent deletion is due at `now`, and returns the IDs and
+    /// paths of what it deleted. The schedule is claimed in the same transaction, so a concurrent
+    /// cancel keeps the project when it wins and changes nothing when it loses. Like
+    /// [`Registry::update`], the registry stays locked until `mirror` has removed the live rows of
+    /// the deleted projects, whose IDs and paths it gets. If the process stops before that,
+    /// `projects::reconcile` removes them at the next start.
     ///
     /// Requests in flight on a deleted project keep their [`Project`]: their writes fail with
     /// `project_not_found` (foreign keys), and so do their reads of a released pack.
-    pub async fn delete(
-        &self,
-        key: &ProjectPath,
-        guard: ApiResult<Option<ProjectId>>,
-        mirror: impl AsyncFnOnce(&[(ProjectId, ProjectPath)]),
-    ) -> ApiResult<()> {
-        let projects = self.projects.lock().await;
-        let (id, _) = self.stored(key, guard).await?;
-        let deleted = self.storage.delete_project(id).await?;
-        if deleted.is_empty() {
-            return Err(ApiError::project_not_found(key));
-        }
-        self.forget(projects, &deleted, mirror).await;
-        Ok(())
-    }
-
-    /// Deletes the project `id` and its subprojects, as [`Registry::delete`] does, if its
-    /// scheduled permanent deletion is due at `now`, and returns the IDs and paths of what it
-    /// deleted. The schedule is claimed in the same transaction, so a concurrent cancel keeps the
-    /// project when it wins and changes nothing when it loses.
     pub async fn delete_due(
         &self,
         id: ProjectId,
         now: i64,
         mirror: impl AsyncFnOnce(&[(ProjectId, ProjectPath)]),
     ) -> ApiResult<Vec<(ProjectId, ProjectPath)>> {
-        // Hold the registry across the delete, as [`Registry::delete`] does, so a request that
+        // Hold the registry across the delete, so a request that
         // loads the project cannot slip a stale copy in after it is gone.
         let projects = self.projects.lock().await;
         let deleted = self.storage.delete_due(id, now).await?;
@@ -1701,12 +1699,7 @@ impl Registry {
             .ok_or_else(|| ApiError::project_not_found(key))?;
         let id = ProjectId::from_bytes(&config.project_id)
             .ok_or_else(|| ApiError::internal(format!("project {key} has a bad project_id")))?;
-        if guard?.is_some_and(|guard| guard != id) {
-            return Err(ApiError::conflict(
-                error_code::PROJECT_ID_MISMATCH,
-                format!("project {key} has another project_id"),
-            ));
-        }
+        check_guard(key, id, guard)?;
         Ok((id, config))
     }
 

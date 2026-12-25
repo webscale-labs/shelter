@@ -105,6 +105,14 @@ message UpdateProjectRequest {
   optional string description = 4;
 }
 
+// Response of `DELETE /api/shelter/v1/projects/{path}`, which schedules the
+// permanent deletion of the project.
+message ProjectDeletion {
+  // When the project and its subprojects are deleted, unless the deletion is
+  // cancelled before.
+  int64 delete_at_millis = 1;
+}
+
 // ---------------------------------------------------------------------------
 // Refs
 // ---------------------------------------------------------------------------

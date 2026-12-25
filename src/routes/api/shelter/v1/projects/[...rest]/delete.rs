@@ -11,8 +11,8 @@ use crate::server::api::QueryPairs;
 use crate::server::auth::ProtocolCaller;
 use crate::server::error::ApiResult;
 
-/// Deletes a project with its history; `?project_id=HEX` guards that it is still that project.
-/// Needs a caller who maintains the project.
+/// Schedules the permanent deletion of a project, or cancels it at `…/deletion`; `?project_id=HEX`
+/// guards that it is still that project. Needs a caller who maintains the project.
 pub async fn handler(
     State(state): State<Arc<AppState>>,
     caller: Extract<ProtocolCaller>,

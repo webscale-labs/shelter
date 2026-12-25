@@ -61,7 +61,7 @@ shl project collaborators remove USER [TARGET]     also cancels an open invite
 shl project collaborators leave  [TARGET] [--yes]
 shl project invites list [--remote R | --server S]
 shl project invites accept PROJECT | decline PROJECT
-shl project delete [TARGET] [--yes]
+shl project delete [TARGET] [--yes | --cancel]     delete in 7 days, or cancel that
 shl server add NAME URL [--default] | remove NAME | list | default NAME
 shl auth login [SERVER] [--no-browser | --with-token | --username U]
 shl auth status [SERVER]
@@ -189,14 +189,15 @@ Elsewhere it gets the default format (Git, SHA-1) and no remote is added.
 ```sh
 shl project edit --description "CLI tools" --default-bookmark trunk
 shl project edit --path acme/tools          # move to …/acme/tools on the same server
-shl project delete old --yes                # `old` is a remote name
+shl project delete old --yes                # in 7 days; `old` is a remote name
+shl project delete old --cancel             # keep it after all
 ```
 
 * `project edit` and `project delete` through a remote act only on the
   project the remote recorded: they send its `project-id`, and the server
   refuses with `project_id_mismatch` if another project has taken the path
   since. Given a project reference instead, they first read the project's ID
-  from the server, and send no ID if the path reads as absent.
+  from the server.
 * Only the project's owner or a server admin can move it. A rename under the
   same owner is also in the project's settings on the web.
 * A move keeps the project's ID, refs and operation log. Afterwards, every
@@ -208,11 +209,23 @@ shl project delete old --yes                # `old` is a remote name
 * The project's subprojects, such as its wiki, move with it. Clones of a
   subproject need `shl remote set-url` too.
 * An edit of the default bookmark is recorded in the matching remotes too.
+* `project delete` schedules the permanent deletion of the project in 7 days
+  and prints the date, like the Danger zone of the project's settings on the
+  web. It needs a project maintainer. Until then the project works as before,
+  and `project delete --cancel` or the web settings cancel the deletion, also
+  one that the other scheduled. Running `project delete` again prints the date
+  and doesn't change it. Nothing deletes a project at once.
 * `project delete` asks you to type the project path, and names the
   subprojects that go too, such as its wiki. Without a terminal it
-  requires `--yes`. The history is gone from the server for everyone.
+  requires `--yes`. Once the deletion is due, the history is gone from the
+  server for everyone.
   Remotes pointing at the project are kept and the command lists them;
-  remove them with `shl remote remove`. A project created later at the same
+  remove them with `shl remote remove`.
+* An older server deletes a project at once. `project delete` refuses to ask
+  such a server, which doesn't advertise the `scheduled-deletion` capability.
+  An older `shl` schedules the deletion on a new server too, but prints
+  `Deleted project …` as if the project were gone, and has no `--cancel`.
+* A project created later at the same
   path has a new ID, so `remote set-url` treats it as a different project
   and `project edit`/`delete` through the old remote refuse it.
 

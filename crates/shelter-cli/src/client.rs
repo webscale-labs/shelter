@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use shelter_proto::PROTOCOL_VERSION;
 use shelter_proto::http::API_PREFIX;
 use shelter_proto::http::CAPABILITY_PROPOSALS;
+use shelter_proto::http::CAPABILITY_SCHEDULED_DELETION;
 use shelter_proto::http::CONTENT_TYPE_PACK;
 use shelter_proto::http::CONTENT_TYPE_PROTOBUF;
 use shelter_proto::http::ERROR_CODE_HEADER;
@@ -520,14 +521,21 @@ impl Client {
         self.get(&self.api_url("/info", &[])?).await
     }
 
-    /// Whether the server hosts proposals (advertises
-    /// [`CAPABILITY_PROPOSALS`]).
-    pub async fn supports_proposals(&self) -> anyhow::Result<bool> {
+    /// Whether the server advertises `capability`.
+    async fn supports(&self, capability: &str) -> anyhow::Result<bool> {
         let info = self.server_info().await?;
-        Ok(info
-            .capabilities
-            .iter()
-            .any(|capability| capability == CAPABILITY_PROPOSALS))
+        Ok(info.capabilities.iter().any(|known| known == capability))
+    }
+
+    /// Whether the server hosts proposals.
+    pub async fn supports_proposals(&self) -> anyhow::Result<bool> {
+        self.supports(CAPABILITY_PROPOSALS).await
+    }
+
+    /// Whether the server schedules the deletion of a project, rather than
+    /// deleting it at once.
+    pub async fn schedules_deletion(&self) -> anyhow::Result<bool> {
+        self.supports(CAPABILITY_SCHEDULED_DELETION).await
     }
 
     /// Returns `None` if the project does not exist.
@@ -559,14 +567,21 @@ impl Client {
         decode(response, &url).await
     }
 
-    /// Deletes the project. A non-empty `project_id` guards the request: it
-    /// fails with `project_id_mismatch` if the project has another ID.
-    pub async fn delete_project(&self, project_id: &[u8]) -> anyhow::Result<()> {
-        let mut query = Vec::new();
-        if !project_id.is_empty() {
-            query.push(("project_id", hex::encode(project_id)));
-        }
+    /// Schedules the deletion of the project; a pending one keeps its date.
+    /// Fails with `project_id_mismatch` if the project has another ID than
+    /// `project_id`.
+    pub async fn delete_project(&self, project_id: &[u8]) -> anyhow::Result<pb::ProjectDeletion> {
+        let query = [("project_id", hex::encode(project_id))];
         let url = self.project_url_with_query("", &query)?;
+        let response = self.send(self.request(Method::DELETE, &url), &url).await?;
+        decode(response, &url).await
+    }
+
+    /// Cancels the scheduled deletion of the project, if any, guarded like
+    /// [`Client::delete_project`].
+    pub async fn cancel_deletion(&self, project_id: &[u8]) -> anyhow::Result<()> {
+        let query = [("project_id", hex::encode(project_id))];
+        let url = self.project_url_with_query("deletion", &query)?;
         self.send(self.request(Method::DELETE, &url), &url).await?;
         Ok(())
     }

@@ -812,7 +812,10 @@ async fn errors_are_protobuf() {
     assert_eq!(status, StatusCode::OK);
     let info = pb::ServerInfo::decode(body).unwrap();
     assert_eq!(info.api_versions, [1]);
-    assert_eq!(info.capabilities, ["abort-record", "proposals"]);
+    assert_eq!(
+        info.capabilities,
+        ["abort-record", "proposals", "scheduled-deletion"]
+    );
     assert_eq!(info.max_pack_size, 1024);
     assert_eq!(info.max_inline_pack_size, 8 << 20);
 }
@@ -1683,7 +1686,7 @@ async fn creates_need_the_callers_owner_segment_and_writes_a_maintainer() {
         vec![],
     )
     .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(status, StatusCode::ACCEPTED);
 }
 
 /// Changing the default bookmark (trunk) by PATCH needs a project admin: a maintainer

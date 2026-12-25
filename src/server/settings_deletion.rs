@@ -1,4 +1,7 @@
-//! The delayed permanent deletion of a project.
+//! The delayed permanent deletion of a project. The project settings
+//! ([`change_project_deletion`](crate::server::settings::change_project_deletion)) and the protocol
+//! ([`project_delete`](crate::server::api::project_delete)) schedule and cancel it by the same rules,
+//! and nothing deletes a project at once.
 //!
 //! Scheduling a deletion writes a row of `shelter_deletions` keyed by the *storage* project ID,
 //! so a rename keeps the schedule, and a recreated project at the same path has a new ID and no
@@ -43,30 +46,26 @@ pub(crate) async fn deletion_due(
     Ok(at.and_then(DateTime::from_timestamp_millis))
 }
 
-/// Schedules the permanent deletion of `project` [`DELETION_DELAY`] from now. The caller has
-/// authorized the change for `project`.
+/// Schedules the permanent deletion of the project `id` [`DELETION_DELAY`] from now, and returns
+/// when it is due, in milliseconds since the epoch. The caller has authorized the change.
 ///
 /// Scheduling again while a deletion is pending keeps its date, so repeated requests don't
 /// extend the delay. Scheduling after the project was permanently deleted fails with a
 /// not-found error.
-pub(crate) async fn schedule_deletion(state: &AppState, project: &project::Model) -> ApiResult<()> {
+pub(crate) async fn schedule_deletion(state: &AppState, id: ProjectId) -> ApiResult<i64> {
     let due = Utc::now() + DELETION_DELAY;
     state
         .registry
         .storage()
-        .schedule_deletion(projects::storage_id(project), due.timestamp_millis())
+        .schedule_deletion(id, due.timestamp_millis())
         .await
 }
 
-/// Cancels the pending deletion of `project`. The caller has authorized the change for
-/// `project`. Cancelling after the project was permanently deleted fails with a not-found error:
-/// the project cannot be brought back.
-pub(crate) async fn cancel_deletion(state: &AppState, project: &project::Model) -> ApiResult<()> {
-    state
-        .registry
-        .storage()
-        .cancel_deletion(projects::storage_id(project))
-        .await
+/// Cancels the pending deletion of the project `id`, if any. The caller has authorized the change.
+/// Cancelling after the project was permanently deleted fails with a not-found error: the project
+/// cannot be brought back.
+pub(crate) async fn cancel_deletion(state: &AppState, id: ProjectId) -> ApiResult<()> {
+    state.registry.storage().cancel_deletion(id).await
 }
 
 /// Permanently deletes every project whose scheduled deletion is due at `now`, with its
@@ -173,17 +172,24 @@ mod tests {
         let row = model(&state, "alice/demo").await;
         assert_eq!(deletion_due(&state, &row).await.unwrap(), None);
 
-        schedule_deletion(&state, &row).await.unwrap();
+        schedule_deletion(&state, projects::storage_id(&row))
+            .await
+            .unwrap();
         let due = deletion_due(&state, &row).await.unwrap().unwrap();
         let now = chrono::Utc::now();
         assert!((due - (now + DELETION_DELAY)).num_seconds().abs() < 60);
         assert!(due > now);
 
         // A repeated request keeps the date, so the delay isn't extended.
-        schedule_deletion(&state, &row).await.unwrap();
+        let again = schedule_deletion(&state, projects::storage_id(&row))
+            .await
+            .unwrap();
+        assert_eq!(again, due.timestamp_millis());
         assert_eq!(deletion_due(&state, &row).await.unwrap(), Some(due));
 
-        cancel_deletion(&state, &row).await.unwrap();
+        cancel_deletion(&state, projects::storage_id(&row))
+            .await
+            .unwrap();
         assert_eq!(deletion_due(&state, &row).await.unwrap(), None);
         assert!(
             store
@@ -227,7 +233,9 @@ mod tests {
         let store = TestStore::new().await;
         let state = demo(&store).await;
         let row = model(&state, "alice/demo").await;
-        schedule_deletion(&state, &row).await.unwrap();
+        schedule_deletion(&state, projects::storage_id(&row))
+            .await
+            .unwrap();
         let due = deletion_due(&state, &row).await.unwrap();
 
         let restarted = store.state(Limits::default()).await;
@@ -267,7 +275,9 @@ mod tests {
             store.storage.delete_due(id, now_millis()).await.unwrap(),
             [(id, new)]
         );
-        let err = cancel_deletion(&state, &row).await.unwrap_err();
+        let err = cancel_deletion(&state, projects::storage_id(&row))
+            .await
+            .unwrap_err();
         assert_eq!(err.status, treat::axum::http::StatusCode::NOT_FOUND);
         assert!(!store.storage.project_exists(id).await.unwrap());
     }

@@ -117,6 +117,7 @@ use crate::server::storage::Blobs;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
 use crate::server::storage::Storage;
+use crate::server::storage::now_millis;
 use crate::server::tokens;
 use crate::server::typeid::UserId;
 use crate::server::work_item_search::WorkItemSearch;
@@ -798,6 +799,20 @@ pub(crate) async fn create_project_with(
 }
 
 /// The storage ID of a created project.
+/// Deletes the project at `path` with its subprojects now, as the janitor of
+/// [`crate::server::settings_deletion`] does once their deletion is due.
+pub(crate) async fn delete_project(state: &AppState, path: &str) {
+    let path = ProjectPath::parse(path).unwrap();
+    let storage = state.registry.storage();
+    let config = storage.project(&path).await.unwrap().unwrap();
+    let id = ProjectId::from_bytes(&config.project_id).unwrap();
+    let now = now_millis();
+    storage.cancel_deletion(id).await.unwrap();
+    storage.schedule_deletion(id, now).await.unwrap();
+    let deleted = crate::server::projects::delete_due(state, id, now).await.unwrap();
+    assert_eq!(deleted[0], (id, path));
+}
+
 pub(crate) fn storage_id(info: &pb::ProjectInfo) -> ProjectId {
     ProjectId::from_bytes(&info.project_id).unwrap()
 }

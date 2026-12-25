@@ -142,7 +142,7 @@ Wherever a command takes a project, it accepts a full URL (`http://127.0.0.1:300
 | `shl project edit [TARGET] [--description D] [--default-bookmark B] [--path NEW]` | Change a project's description or default bookmark, or move it to another path on the same server; remotes in the workspace follow the move |
 | `shl project collaborators list\|invite\|role\|remove\|leave` | Manage who works on a project, or leave it |
 | `shl project invites list\|accept\|decline` | Answer invites to projects |
-| `shl project delete [TARGET] [--yes]` | Delete a project and its history from the server; asks you to type its path unless `--yes` |
+| `shl project delete [TARGET] [--yes \| --cancel]` | Delete a project and its history from the server in 7 days, or cancel that; asks you to type its path unless `--yes` |
 | `shl remote add\|remove\|set-url\|list` | Manage the workspace's Shelter remotes |
 | `shl server add\|remove\|list\|default` | Manage global server aliases (`$SHELTER_SERVERS`, default `<config dir>/shelter/servers.toml`) |
 | `shl auth login\|logout [SERVER]`, `shl auth list` | Store credentials for a server alias or URL (`$SHELTER_CREDENTIALS`, `<config dir>/shelter/credentials.toml`) |
@@ -169,7 +169,7 @@ Shallow clones and fetches (`--depth`, `--unshallow`) work; `--shallow-since`, `
 ## Application files
 
 - `src/main.rs`: application state, command line, trusted local runtime loading, and HTTP serving with the API layer.
-- `src/routes/api/shelter/v1`: native method files of the protocol endpoints. `projects/[...rest]` takes every `/api/shelter/v1/projects/{owner}/{name}[/{endpoint}]` request: `GET`/`POST` for the project and its endpoints, `PATCH` to update or move a project, `DELETE` to delete it.
+- `src/routes/api/shelter/v1`: native method files of the protocol endpoints. `projects/[...rest]` takes every `/api/shelter/v1/projects/{owner}/{name}[/{endpoint}]` request: `GET`/`POST` for the project and its endpoints, `PATCH` to update or move a project, `DELETE` to schedule its deletion, or to cancel that at `/deletion`.
 - `src/routes/api/v1`: native method files of the JSON REST API, outside the protocol. `projects/[...rest]` takes `GET /api/v1/projects/{owner}/{name}/{resource}` for a browser session or a bearer token; `src/server/rest.rs` serves the resources (refs, revisions, log, commits, files, raw bytes, diffs, comparisons, conflicts, flake) and its JSON error bodies.
 - `src/routes/healthz/get.rs`: liveness probe.
 - `src/routes/page.tsx`, `layout.tsx`, `layout.css`, `not-found.tsx`: the home page, which shows the server facts through `$/overview` and the projects through `$/projects`, the document, and the 404 page. The root layout wraps every page except a project page in the site shell; `not-found.tsx` brings the site shell itself for a path that names no project.

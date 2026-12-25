@@ -106,11 +106,13 @@ pub enum ProjectCommand {
     /// Answer invites to work on projects
     #[command(subcommand)]
     Invites(InvitesCommand),
-    /// Delete a project and all its history from the server
+    /// Delete a project and all its history from the server in 7 days
     ///
-    /// Asks to type the project path to confirm, unless --yes is given.
-    /// Shelter remotes pointing at the project are kept; remove them with
-    /// `shl remote remove`.
+    /// Until then the project keeps working, and --cancel keeps it.
+    /// Deleting it again doesn't change the date. Needs a project
+    /// maintainer. Asks to type the project path to confirm, unless --yes
+    /// is given. Shelter remotes pointing at the project are kept; remove
+    /// them with `shl remote remove`.
     Delete {
         /// Shelter remote name, or a project (URL, `SERVER:owner/name` or
         /// `owner/name`) (default: the workspace's default remote)
@@ -118,6 +120,9 @@ pub enum ProjectCommand {
         /// Delete without asking for confirmation
         #[arg(long)]
         yes: bool,
+        /// Cancel the deletion, so that the project stays
+        #[arg(long, conflicts_with = "yes")]
+        cancel: bool,
     },
 }
 
@@ -624,14 +629,40 @@ pub async fn cmd_project(
         ProjectCommand::Invites(subcommand) => {
             collaborators::cmd_invites(ui, command, subcommand).await?;
         }
-        ProjectCommand::Delete { target, yes } => {
+        ProjectCommand::Delete {
+            target,
+            yes,
+            cancel,
+        } => {
             let target = resolve_target(ui, command, target.as_deref()).await?;
             let client = &target.client;
+            if !net(client.schedules_deletion()).await.map_err(user_error)? {
+                return Err(user_error(format!(
+                    "The Shelter server at {} would delete the project at once, for good, so \
+                     nothing was changed",
+                    client.server()
+                ))
+                .hinted(
+                    "Delete it in the project's settings on the web, or update the server: it \
+                     must advertise the `scheduled-deletion` capability.",
+                ));
+            }
             let info = fetch_info(client).await?;
             if let Some((name, entry)) = &target.remote
                 && remote_project_id(name, entry)? != info.project_id
             {
                 return Err(mismatch_error(&target));
+            }
+            let path = one_line(&info.path);
+            if cancel {
+                net(client.cancel_deletion(&info.project_id))
+                    .await
+                    .map_err(|err| change_error(err, &target, None))?;
+                writeln!(
+                    ui.status(),
+                    "Project {path} stays; no deletion is scheduled any more"
+                )?;
+                return Ok(());
             }
             if !yes {
                 let scope = deletion_scope(&info);
@@ -641,7 +672,10 @@ pub async fn cmd_project(
                     )));
                 }
                 let view = net(client.view()).await.map_err(user_error)?;
-                writeln!(ui.warning_default(), "This permanently deletes {scope}:")?;
+                writeln!(
+                    ui.warning_default(),
+                    "This permanently deletes {scope} in 7 days, unless you cancel it:"
+                )?;
                 {
                     let mut err = ui.stderr();
                     writeln!(err, "  URL:       {}", client.url())?;
@@ -650,21 +684,33 @@ pub async fn cmd_project(
                 let answer = ui.prompt("Type the project path to confirm")?;
                 if answer.trim() != info.path {
                     return Err(user_error(
-                        "The typed path does not match; the project was not deleted",
+                        "The typed path does not match; the project will not be deleted",
                     ));
                 }
             }
-            net(client.delete_project(&info.project_id))
+            let deletion = net(client.delete_project(&info.project_id))
                 .await
                 .map_err(|err| change_error(err, &target, None))?;
-            writeln!(ui.status(), "Deleted project {}", one_line(&info.path))?;
+            writeln!(
+                ui.status(),
+                "Project {path} will be permanently deleted on {}",
+                format_time(deletion.delete_at_millis)
+            )?;
+            let named = match &target.remote {
+                Some((name, _)) => name.clone(),
+                None => client.url(),
+            };
+            writeln!(
+                ui.hint_default(),
+                "Keep it with `shl project delete {named} --cancel` before then."
+            )?;
             if let Some(repo_path) = workspace_repo_path(ui, command, target.repo_path).await? {
                 let remotes_file = RemotesFile::load(&repo_path).map_err(user_error)?;
                 for name in remotes_of(&remotes_file, &info.project_id) {
                     writeln!(
                         ui.hint_default(),
-                        "Shelter remote {name} pointed to the deleted project; remove it with \
-                         `shl remote remove {name}`"
+                        "Shelter remote {name} stops working then; remove it with `shl remote \
+                         remove {name}`"
                     )?;
                 }
             }

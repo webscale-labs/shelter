@@ -534,7 +534,7 @@ pub async fn change_project_deletion(
     let form = form.into_inner();
     let project = writable_project(state, viewer.user(), &form.path, &form.project_id).await?;
     if form.cancel {
-        cancel_deletion(state, &project).await?;
+        cancel_deletion(state, projects::storage_id(&project)).await?;
     } else if form.confirmation != project.path {
         return Err(field_issue(
             "confirmation_mismatch",
@@ -543,7 +543,7 @@ pub async fn change_project_deletion(
         .at(treat::field!(ProjectDeletionForm.confirmation))
         .into());
     } else {
-        schedule_deletion(state, &project).await?;
+        schedule_deletion(state, projects::storage_id(&project)).await?;
     }
     Err(treat::redirect_local(settings_href(&project, "danger-zone")?).into())
 }

@@ -23,6 +23,7 @@ use shelter_proto::http::API_PREFIX;
 use shelter_proto::http::API_ROOT;
 use shelter_proto::http::CAPABILITY_ABORT_RECORD;
 use shelter_proto::http::CAPABILITY_PROPOSALS;
+use shelter_proto::http::CAPABILITY_SCHEDULED_DELETION;
 use shelter_proto::http::CONTENT_TYPE_OBJECT;
 use shelter_proto::http::CONTENT_TYPE_PROTOBUF;
 use shelter_proto::http::ERROR_CODE_HEADER;
@@ -54,9 +55,11 @@ use crate::server::fetch;
 use crate::server::ingest;
 use crate::server::project::Project;
 use crate::server::project::Registry;
+use crate::server::project::check_guard;
 use crate::server::projects;
 use crate::server::proposals;
 use crate::server::push;
+use crate::server::settings_deletion;
 use crate::server::storage::Listing;
 use crate::server::storage::ProjectId;
 use crate::server::storage::ProjectPath;
@@ -278,7 +281,11 @@ pub fn info(registry: &Registry) -> Proto<pb::ServerInfo> {
     Proto(pb::ServerInfo {
         server_version: concat!("shelter-server/", env!("CARGO_PKG_VERSION")).into(),
         api_versions: vec![PROTOCOL_VERSION],
-        capabilities: vec![CAPABILITY_ABORT_RECORD.into(), CAPABILITY_PROPOSALS.into()],
+        capabilities: vec![
+            CAPABILITY_ABORT_RECORD.into(),
+            CAPABILITY_PROPOSALS.into(),
+            CAPABILITY_SCHEDULED_DELETION.into(),
+        ],
         max_pack_size: limits.max_pack_size,
         max_inline_pack_size: limits.max_inline_pack_size,
         object_formats: vec![shelter_proto::git::FORMAT_NAME.into()],
@@ -363,6 +370,8 @@ enum Endpoint<'a> {
     Packs,
     Push,
     Ops,
+    /// The scheduled deletion of the project.
+    Deletion,
     /// `objects/{rest}`, where `rest` is `{kind}/{id}`.
     Objects(&'a str),
     /// `clones/{hash}`.
@@ -379,6 +388,7 @@ impl<'a> Endpoint<'a> {
             "packs" => Self::Packs,
             "push" => Self::Push,
             "ops" => Self::Ops,
+            "deletion" => Self::Deletion,
             _ => match endpoint.split_once('/')? {
                 ("objects", rest) => Self::Objects(rest),
                 ("clones", hash) => Self::Clones(hash),
@@ -638,8 +648,9 @@ pub async fn project_patch(
     Ok(Proto(info).into_response())
 }
 
-/// `DELETE /api/shelter/v1/projects/{rest}[?project_id=HEX]`: deletes the project and its
-/// subprojects. The caller must maintain it.
+/// `DELETE /api/shelter/v1/projects/{rest}[?project_id=HEX]`: schedules the permanent deletion of
+/// the project and its subprojects, or cancels it at the endpoint `deletion`
+/// ([`settings_deletion`]). The caller must maintain the project.
 pub async fn project_delete(
     state: &AppState,
     rest: &str,
@@ -647,10 +658,12 @@ pub async fn project_delete(
     caller: &user::Model,
 ) -> ApiResult<Response> {
     let (key, endpoint) = split_project_path(rest)?;
-    if !endpoint.is_empty() {
-        return Err(no_endpoint(&Method::DELETE, endpoint));
-    }
-    check_maintainer(state, &key, caller).await?;
+    let cancel = match Endpoint::parse(endpoint) {
+        Some(Endpoint::Project) => false,
+        Some(Endpoint::Deletion) => true,
+        _ => return Err(no_endpoint(&Method::DELETE, endpoint)),
+    };
+    let project = check_maintainer(state, &key, caller).await?;
     // Checked once the project is known to exist (§5.14).
     let guard = match param(params, "project_id") {
         Some(hex) if !hex.is_empty() && is_lower_hex(hex) => hex::decode(hex)
@@ -659,8 +672,16 @@ pub async fn project_delete(
         Some(_) => Err(bad_project_id()),
         None => Ok(None),
     };
-    projects::delete(state, &key, guard).await?;
-    Ok(StatusCode::NO_CONTENT.into_response())
+    check_guard(&key, project.id, guard)?;
+    if cancel {
+        settings_deletion::cancel_deletion(state, project.id).await?;
+        tracing::info!(project = %key, user = %caller.id, "cancelled the deletion of a project");
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let delete_at_millis = settings_deletion::schedule_deletion(state, project.id).await?;
+    tracing::info!(project = %key, user = %caller.id, delete_at_millis, "scheduled the deletion of a project");
+    let deletion = Proto(pb::ProjectDeletion { delete_at_millis });
+    Ok((StatusCode::ACCEPTED, deletion).into_response())
 }
 
 /// Parses the `project_id` guard of an update or a delete: empty for none, else 16 bytes.

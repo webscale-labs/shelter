@@ -131,6 +131,7 @@ async fn a_private_project_answers_like_a_missing_one() {
         ("PATCH", "/api/v1/projects/{}/proposals/1", b"{}"),
         ("PATCH", "/api/v1/projects/{}/releases/v1", b"{\"wiki\":{\"kind\":\"none\"}}"),
         ("DELETE", "/api/v1/projects/{}/releases/v1", b""),
+        ("DELETE", "/api/shelter/v1/projects/{}/deletion", b""),
         ("GET", "/api/v1/projects/{}/collaborators", b""),
         ("POST", "/api/v1/projects/{}/collaborators", b"{\"username\":\"bob\",\"role\":\"admin\"}"),
         ("PATCH", "/api/v1/projects/{}/collaborators/erin", b"{\"role\":\"admin\"}"),
@@ -161,6 +162,8 @@ async fn a_private_project_answers_like_a_missing_one() {
     // Reading doesn't let a contributor delete.
     let delete = ("DELETE", "/api/shelter/v1/projects/{}", &b""[..]);
     assert_eq!(answer(app, &erin, SECRET, delete).await.0, StatusCode::FORBIDDEN);
+    let cancel = ("DELETE", "/api/shelter/v1/projects/{}/deletion", &b""[..]);
+    assert_eq!(answer(app, &erin, SECRET, cancel).await.0, StatusCode::FORBIDDEN);
 }
 
 /// A visitor reads a public project and nothing else: any other one, a missing one included,
@@ -187,6 +190,7 @@ async fn visitors_read_public_projects_only() {
         ("POST", "/api/shelter/v1/projects/{}/push"),
         ("PATCH", "/api/shelter/v1/projects/{}"),
         ("DELETE", "/api/shelter/v1/projects/{}"),
+        ("DELETE", "/api/shelter/v1/projects/{}/deletion"),
     ];
     let send = async |(method, uri): (&str, &str), path: &str, authorization| {
         send_as(app, method, &uri.replace("{}", path), authorization, Vec::new()).await
@@ -562,6 +566,7 @@ async fn only_server_admins_reach_a_project_without_a_row() {
     let delete = ("DELETE", "/api/shelter/v1/projects/{}", &b""[..]);
     assert_eq!(answer(app, &fixture.alice, SECRET, delete).await.0, StatusCode::NOT_FOUND);
     assert!(answer(app, &fixture.dave, SECRET, delete).await.0.is_success());
+    super::delete_project(state, SECRET).await;
     create_project(app, SECRET).await;
 }
 

@@ -315,9 +315,26 @@ if "$SH" project info local:alice/scratch 2>/dev/null; then fail "the old path s
 if "$SH" project delete scratch </dev/null 2>/dev/null; then
   fail "project delete without --yes did not ask for confirmation"
 fi
-"$SH" project info scratch >/dev/null || fail "an unconfirmed delete deleted the project"
-"$SH" project delete scratch --yes 2>&1 | contains "shl remote remove scratch" \
-  || fail "project delete did not hint at removing the remote"
+deletion="$("$SH" project delete scratch --yes 2>&1)"
+contains "shl remote remove scratch" <<<"$deletion" || fail "project delete did not hint at removing the remote"
+due="$(grep "will be permanently deleted on" <<<"$deletion")" || fail "project delete did not say when"
+"$SH" project info scratch >/dev/null || fail "project delete deleted the project at once"
+sleep 1
+"$SH" project delete scratch --yes 2>&1 | contains "$due" || fail "a repeated delete moved the date"
+"$SH" project delete scratch --cancel
+[[ "$("$SH" project delete scratch --yes 2>&1 | grep "will be permanently")" != "$due" ]] \
+  || fail "the cancelled deletion kept its date"
+# The server deletes the projects that came due while it was stopped.
+stop_server
+node --disable-warning=ExperimentalWarning - "$TMP/server-data/shelter.db" <<'JS'
+const { DatabaseSync } = require("node:sqlite");
+new DatabaseSync(process.argv[2], { timeout: 10_000 }).exec("UPDATE shelter_deletions SET delete_at = 1");
+JS
+start_server
+for _ in $(seq 50); do
+  "$SH" project info scratch >/dev/null 2>&1 || break
+  sleep 0.1
+done
 if "$SH" project info scratch 2>/dev/null; then fail "deleted project still exists"; fi
 if "$SH" project list local:alice | contains scratch; then fail "deleted project still listed"; fi
 "$SH" remote remove scratch

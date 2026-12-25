@@ -33,6 +33,10 @@ pub const CAPABILITY_ABORT_RECORD: &str = "abort-record";
 /// must not send proposal requests to a server that doesn't advertise it.
 pub const CAPABILITY_PROPOSALS: &str = "proposals";
 
+/// Capability: deleting a project schedules its deletion, which can be cancelled (§5.14, §5.15).
+/// A server without it deletes the project at once.
+pub const CAPABILITY_SCHEDULED_DELETION: &str = "scheduled-deletion";
+
 /// Most commit IDs in one `has` request.
 pub const MAX_HAS_IDS: usize = 50_000;
 

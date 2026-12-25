@@ -28,7 +28,7 @@ use super::auth::signed_in_leah;
 use super::objects::{git_commit, git_format};
 use super::proposals_merge::{eventually, wait_at};
 use super::{
-    TestStore, call, call_err, create_project, project_row, project_uri, push_pack, rest, send,
+    TestStore, call, call_err, create_project, delete_project, project_row, project_uri, push_pack, rest, send,
     set_owner, update, user_with_token, view,
 };
 use crate::AppState;
@@ -449,8 +449,7 @@ async fn create_makes_a_subproject_that_belongs_to_its_parent() {
     for project in ["nea/shelter-tools", WIKI] {
         assert!(info(&app, project).await.subprojects.is_empty(), "{project}");
     }
-    let tools = project_uri("nea/shelter-tools");
-    call(&app, "DELETE", &tools, Vec::new()).await;
+    delete_project(&state, "nea/shelter-tools").await;
 
     for (parent, slug, code) in [
         (&parent, "wiki", "project_exists"),
@@ -514,8 +513,7 @@ async fn a_dropped_request_still_writes_the_rows() {
     written(&[MOVED, "nea/dropped-away+wiki"]).await;
     move_to(&app, MOVED, PARENT).await;
 
-    let uri = project_uri(WIKI);
-    let deletion = call(&app, "DELETE", &uri, Vec::new());
+    let deletion = delete_project(&state, WIKI);
     wait_at(&BEFORE_ROWS, WIKI, || ()).cut(deletion).await;
     written(&[PARENT]).await;
     create_wiki(&state, PARENT).await;
@@ -588,8 +586,7 @@ async fn creations_and_deletions_in_a_race_leave_no_subproject() {
             let creating = creating.clone();
             async move { subprojects::create(&creating, &parent, "wiki").await.is_ok() }
         });
-        let deleted = call(&app, "DELETE", &project_uri(&project), Vec::new()).await;
-        assert_eq!(deleted.0, StatusCode::NO_CONTENT);
+        delete_project(&deleting, &project).await;
         creation.await.unwrap();
         assert!(families(&deleting).await.is_empty(), "round {round}");
     }
@@ -650,8 +647,7 @@ async fn a_replaced_project_is_loaded_again() {
     let old = create_wiki(&state, PARENT).await.id;
     assert_eq!(load(&second, WIKI).await.id, old);
 
-    let (status, _) = call(&app, "DELETE", &project_uri(WIKI), Vec::new()).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    delete_project(&state, WIKI).await;
     let gone = second.registry.get(&path(WIKI)).await.err().unwrap();
     assert_eq!(gone.code, "project_not_found");
     let new = create_wiki(&state, PARENT).await.id;
@@ -720,8 +716,7 @@ async fn deleting_the_parent_deletes_everything_of_the_wiki() {
     }
     assert!(storage.jj_dir(parent).exists() && storage.jj_dir(wiki).exists());
 
-    let (status, _) = call(&app, "DELETE", &project_uri(PARENT), Vec::new()).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    delete_project(&state, PARENT).await;
     for id in [parent, wiki] {
         assert_gone(&store, id).await;
     }
@@ -1024,7 +1019,6 @@ async fn an_existing_projects_table_gets_parents_without_a_foreign_key() {
         .unwrap();
     assert!(insert_stored(&store.storage, PARENT, [8; 16]).await.unwrap());
     let state = restart(&store).await;
-    let app = super::router(state.clone());
     let keys: Vec<String> =
         sqlx::query_scalar("SELECT \"from\" FROM pragma_foreign_key_list('projects')")
             .fetch_all(store.storage.pool())
@@ -1045,8 +1039,7 @@ async fn an_existing_projects_table_gets_parents_without_a_foreign_key() {
     assert_eq!(paths(&created), [PARENT, WIKI]);
     assert_eq!(families(&restart(&store).await).await, created);
     // No cascade deletes the wiki's row here.
-    let (status, _) = call(&app, "DELETE", &project_uri(PARENT), Vec::new()).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    delete_project(&state, PARENT).await;
     assert!(families(&state).await.is_empty());
 
     // Nor does a key refuse the row of a wiki whose parent has none.

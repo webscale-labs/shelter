@@ -102,9 +102,7 @@ impl ProjectFixture {
 
     /// Deletes the project, so the fixture's path is free.
     pub async fn delete(&self) {
-        projects::delete(&self.state, &self.project_path(), Ok(None))
-            .await
-            .unwrap();
+        super::delete_project(&self.state, self.path).await;
     }
 
     /// Makes `user` a collaborator with `role` (an invite still pending with `pending`).

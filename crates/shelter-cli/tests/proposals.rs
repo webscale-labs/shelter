@@ -707,7 +707,7 @@ fn handle(
             let capabilities: &[&str] = if state.no_proposals {
                 &["abort-record"]
             } else {
-                &["abort-record", "proposals"]
+                &["abort-record", "proposals", "scheduled-deletion"]
             };
             ok(common::server_info(capabilities).encode_to_vec())
         }
@@ -720,7 +720,14 @@ fn handle(
             ..Default::default()
         }
         .encode_to_vec()),
-        ("DELETE", path) if path == project_prefix => ("204 No Content", PROTOBUF, Vec::new()),
+        ("DELETE", path) if path == project_prefix => (
+            "202 Accepted",
+            PROTOBUF,
+            pb::ProjectDeletion {
+                delete_at_millis: 1_800_000_000_000,
+            }
+            .encode_to_vec(),
+        ),
         (method, path) if path.starts_with(&format!("{project_prefix}/")) => {
             let endpoint = &path[project_prefix.len() + 1..];
             match (method, endpoint) {

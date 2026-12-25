@@ -65,6 +65,8 @@ sequenceDiagram
     C->>S: PATCH /api/shelter/v1/projects/{path} UpdateProjectRequest
     S-->>C: ProjectInfo (possibly at a new path)
     C->>S: DELETE /api/shelter/v1/projects/{path}?project_id=…
+    S-->>C: 202 ProjectDeletion (the project goes when it is due)
+    C->>S: DELETE …/deletion?project_id=… (cancels it)
     S-->>C: 204 No Content
 ```
 
@@ -814,6 +816,10 @@ message UpdateProjectRequest {     // PATCH body (§5.13)
   optional string description = 4;  // "" clears it
 }
 
+message ProjectDeletion {          // response of §5.14
+  int64 delete_at_millis = 1;       // when the project is deleted
+}
+
 message ProjectInfo {
   string path = 1;
   bytes project_id = 2;             // 16 random bytes
@@ -989,14 +995,14 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 403 | `forbidden` | The token is valid but its user is refused (banned), or the caller may not make the request: a create under another owner, a `PATCH` or `DELETE` by a non-maintainer, a `PATCH` that changes the default bookmark by a caller who isn't a project admin, a move by a caller who is neither the owner nor a server administrator, or a move under another owner (§7.2, §5.13.1). |
 | 403 | `trunk_push_forbidden` | A push creates, moves or deletes a protected bookmark without the right to (§5.11.6b). |
 | 404 | `not_found` | Unknown route or endpoint. |
-| 404 | `project_not_found` | The project doesn't exist, was moved away or deleted (§5.13, §5.14), or is still being moved to this path. |
+| 404 | `project_not_found` | The project doesn't exist, was moved away or permanently deleted (§5.13, §5.14), or is still being moved to this path. |
 | 404 | `unknown_commit` | `FetchRequest.wants` names a commit the server lacks. |
 | 404 | `object_not_found` | The object endpoint lacks the object. |
 | 404 | `clone_expired` | The clone snapshot is gone. Repeat the fetch. |
 | 405 | `method_not_allowed` | A known endpoint with the wrong method. |
 | 409 | `project_exists` | Creation of an existing project, or a move onto one. |
 | 409 | `project_id_mismatch` | The project at the path doesn't have the `project_id` a `PATCH` or `DELETE` names. |
-| 409 | `concurrent_push` | The push, or a `PATCH` or `DELETE`, lost the race for the next operation 5 times. |
+| 409 | `concurrent_push` | The push, or a `PATCH`, lost the race for the next operation 5 times. |
 | 409 | `bookmark_pinned` | A push deletes a bookmark that a release pins (§5.11.6b). The message names the bookmark and the releases. |
 | 409 | `unsigned_commits` | A push moves a protected bookmark to a landing commit without a verified signature (§5.11.6b). The message names the bookmark and the commits, also any conflicted ones. |
 | 409 | `trunk_rule` | A push moves a protected bookmark to conflicted commits, all of them signed if the project requires it (§5.11.6b). The message names the bookmark and the commits. |
@@ -1043,6 +1049,7 @@ Project endpoints:
 | `packs` | 405 | §5.10 | 405 |
 | `push` | 405 | §5.11 | 405 |
 | `ops` | §5.12 | 405 | 405 |
+| `deletion` | 405 | 405 | `PATCH` 405, `DELETE` §5.15 |
 | anything else | 404 `not_found` | 404 `not_found` | 404 `not_found` |
 
 * A trailing slash after the project path makes the path invalid
@@ -1087,6 +1094,7 @@ direction:
 | Capability | Direction | Meaning |
 | --- | --- | --- |
 | `abort-record` | fetch response | The pack may end with an abort record (§3.10). |
+| `scheduled-deletion` | delete requests | `DELETE …` schedules the deletion of a project (§5.14), and `DELETE …/deletion` cancels it (§5.15). A server without it deletes the project at once and for good, so a client that promises a delay MUST NOT send `DELETE …` to it. |
 | `proposals` | fetch and push requests | The server hosts proposals: views carry `proposals`, and `FetchRequest.proposals` and `PushRequest.proposals` are honored (§2.10). A client MUST NOT send proposal names to a server without it, which would ignore them. |
 
 Push, `has` and uploads define no response capabilities in version 1.
@@ -1109,7 +1117,7 @@ Response: `ServerInfo`.
 | --- | --- |
 | `server_version` | `shelter-server/0.1.0` |
 | `api_versions` | `[1]` |
-| `capabilities` | `["abort-record", "proposals"]` |
+| `capabilities` | `["abort-record", "proposals", "scheduled-deletion"]` |
 | `max_pack_size` | `1073741824` by default |
 | `max_inline_pack_size` | `8388608` by default |
 | `object_formats` | `["git"]` |
@@ -1749,10 +1757,11 @@ Other clones only see `404 project_not_found` at the old URL. Pointing such a
 remote at the new URL (`shelter remote set-url`) keeps its bookmarks because
 discovery finds the same `project_id` there (§7.1).
 
-### 5.14 `DELETE …`
+### 5.14 `DELETE …` (schedule the deletion)
 
 `DELETE /api/shelter/v1/projects/{path}[?project_id=HEX]`. Response:
-`204 No Content` with an empty body.
+`202 Accepted` with a `ProjectDeletion`, whose `delete_at_millis` says when
+the project is deleted.
 
 | Check, in order | Error |
 | --- | --- |
@@ -1764,22 +1773,52 @@ discovery finds the same `project_id` there (§7.1).
 
 Other query parameters are ignored. `project_id` is the guard of §5.13.2.
 
+* The request deletes nothing itself. The server deletes the project once the
+  deletion is due. The reference server waits seven days, and the project's
+  settings on the web schedule and cancel the same deletion. No request
+  deletes a project at once.
+* The request is idempotent: while a deletion is pending, it answers the date
+  that is set, and never moves it. After a cancellation (§5.15), a new request
+  starts a new delay.
+* Until then the project works as before, on every endpoint. The schedule
+  belongs to the `project_id`, so it stays with the project when it moves.
 * Deletion removes the project's refs, operation log and stored objects.
   It cannot be undone.
-* Its subprojects (§2.9) are deleted with it. Deleting a subproject leaves its
-  parent as it is.
-* After the response, every endpoint at `{path}` answers
+* Its subprojects (§2.9) are deleted with it, whether or not they have a
+  deletion of their own. Deleting a subproject leaves its parent as it is.
+* After the deletion, every endpoint at `{path}` answers
   `404 project_not_found`, and the path is free: creating a project there
   makes a new project with a new `project_id`.
 * The rules of §5.13.3 apply: deletion is linearizable with pushes, a server
-  MUST NOT accept a push at `{path}` after the response, and
-  requests in flight MAY fail with `404 project_not_found`.
+  MUST NOT accept a push at `{path}` after it, and requests in flight MAY
+  fail with `404 project_not_found`.
 * *(reference behavior)* Deletion is one database transaction that removes
   the records of the project and its subprojects and releases their packs and
   clone snapshots; asset collection removes their bytes later. A stopped
-  server leaves all of them either intact or deleted.
+  server leaves all of them either intact or deleted. Deletions that came due
+  while the server was stopped run at its next start.
 * Object and clone snapshot responses are cacheable forever by the client
   that fetched them (§5.7, §5.9); clients keep what they already cached.
+
+**Compatibility.** A server that schedules deletions advertises
+`scheduled-deletion` (§4.9). Earlier servers deleted the project at once and
+answered `204 No Content`. A client from that time takes any `2xx` as done:
+against a server that schedules, it reports the project as deleted although it
+stays until it is due, and it can't show the date or cancel. Cancel in the
+project's settings on the web, or with a newer client. A newer client MUST NOT
+send the request to a server without the capability if it promises a delay to
+its user.
+
+### 5.15 `DELETE …/deletion` (cancel the deletion)
+
+`DELETE /api/shelter/v1/projects/{path}/deletion[?project_id=HEX]`. Response:
+`204 No Content` with an empty body, also if no deletion is pending.
+
+The checks and the guard are those of §5.14. A cancellation is linearizable
+with the deletion: either it answers `204` and the project stays, or the
+project is gone and it answers `404 project_not_found`. Cancelling the deletion
+of a project changes nothing for a subproject that has a deletion of its own,
+and the other way round.
 
 ---
 
@@ -2480,7 +2519,8 @@ uploaded-at = 1767225600      # Unix seconds
 | `has`, objects | Published state only. |
 | Compaction, prune | New operation, same view, different pack list. Fetch results are unchanged. |
 | Edit | Linearizable with pushes. Same view and pack list. |
-| Move, delete | Linearizable with pushes. No write is accepted at the old path after the response. Requests in flight may fail with `project_not_found`. |
+| Move | Linearizable with pushes. No write is accepted at the old path after the response. Requests in flight may fail with `project_not_found`. |
+| Delete | Scheduled, and cancellable until it is due (§5.14, §5.15). When it runs, it is linearizable with pushes and cancellations, and requests in flight may fail with `project_not_found`. |
 
 ---
 
@@ -2521,6 +2561,7 @@ uploaded-at = 1767225600      # Unix seconds
 | Clone cache limit default | 256 MiB |
 | Clone snapshot grace | 600 s |
 | Pending upload reuse window | 24 h |
+| Delay of a project deletion (reference) | 7 days |
 | Project list limit | default 100, max 1000 |
 | Ops limit | default 20, max 1000 |
 

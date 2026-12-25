@@ -6,7 +6,7 @@
 //! `trunk_merge_*`).
 //!
 //! Every creation, edit, move, and deletion of a project goes through [`create`],
-//! [`subprojects::create`], [`update`], [`delete`], or [`delete_due`]. Storage commits first and
+//! [`subprojects::create`], [`update`], or [`delete_due`]. Storage commits first and
 //! the rows follow, under the lock of the registry. Each runs in a task of its own
 //! ([`uninterrupted`]), so a request that is dropped in between can't leave the rows behind. A
 //! project whose row can't be written is deleted again; a row that can't be changed or deleted
@@ -461,24 +461,8 @@ pub async fn update(
     .await
 }
 
-/// Deletes the project at `key`, with its subprojects and all their rows
-/// ([`Registry::delete`](crate::server::project::Registry::delete)).
-pub async fn delete(
-    state: &AppState,
-    key: &ProjectPath,
-    guard: ApiResult<Option<StorageProjectId>>,
-) -> ApiResult<()> {
-    let (state, key) = (state.clone(), key.clone());
-    uninterrupted(async move {
-        let mirror =
-            async |deleted: &[(StorageProjectId, ProjectPath)]| remove(&state, deleted).await;
-        state.registry.delete(&key, guard, mirror).await
-    })
-    .await
-}
-
-/// Deletes the project `id` as [`delete`] does, if its scheduled deletion is due at `now`, and
-/// returns what it deleted
+/// Deletes the project `id`, with its subprojects and all their rows, if its scheduled deletion is
+/// due at `now`, and returns what it deleted
 /// ([`Registry::delete_due`](crate::server::project::Registry::delete_due)).
 pub async fn delete_due(
     state: &AppState,

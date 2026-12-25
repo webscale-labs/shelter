@@ -726,8 +726,7 @@ async fn deleting_a_linked_project_removes_its_links() {
         .await
         .unwrap();
 
-    let (status, body) = call(&f.app, "DELETE", &project_uri(API), vec![]).await;
-    assert!(status.is_success(), "{status} {body:?}");
+    super::delete_project(&f.state, API).await;
     let links = proposal_link::Entity::find()
         .all(&f.state.db)
         .await
@@ -1002,8 +1001,7 @@ async fn linked_projects_refresh_when_a_title_changes_or_a_project_moves_or_goes
         )
     );
 
-    let (status, body) = call(&f.app, "DELETE", &project_uri("bob/service"), vec![]).await;
-    assert!(status.is_success(), "{status} {body:?}");
+    super::delete_project(&f.state, "bob/service").await;
     assert!(stamp() > moved);
     assert_eq!(f.detail(WEB, 1).await["proposal"]["next_group_mergeable"], true);
 }

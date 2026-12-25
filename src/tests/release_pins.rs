@@ -1252,11 +1252,7 @@ async fn pins_go_with_the_wiki_and_with_the_project() {
     f.publish("v2", fixed("main")).await;
     let draft = json!({ "tag": "v3", "title": "Three", "wiki": bookmark("main") });
     f.releases(&f.maintainer, "POST", "releases", draft).await;
-    let delete = async |f: &Fixture, path: &str| {
-        let bearer = f.alice.bearer();
-        let reply = send_as(&f.app, "DELETE", &project_uri(path), Some(&bearer), "").await;
-        assert_eq!(reply.status, StatusCode::NO_CONTENT);
-    };
+    let delete = async |f: &Fixture, path: &str| super::delete_project(&f.state, path).await;
 
     delete(&f, WIKI).await;
     assert!(f.pins().await.is_empty());

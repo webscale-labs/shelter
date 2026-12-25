@@ -39,11 +39,11 @@ bookmark is the default (trunk bookmark) or the Trunk rules, from the web
 settings or a protocol `PATCH`; maintainers see them read-only.
 
 Project settings are available to server admins, the project owner, and
-active project admins and maintainers. Deleting from the web schedules
-permanent deletion in seven days. A maintainer can cancel it in the Danger
-zone before the deadline. This does not change the CLI deletion command,
-which is immediate. Either way, the project's subprojects, such as its wiki,
-are deleted with it.
+active project admins and maintainers. Deleting a project, in its Danger zone
+or with `shl project delete`, schedules its permanent deletion in seven days.
+A maintainer can cancel it before the deadline in either place. Nothing deletes
+a project at once. The project's subprojects, such as its wiki, are deleted with
+it.
 
 Every collaborator can leave a project from the menu of its header ("Leave
 project…"), except its owner. Whoever leaves or is

@@ -7,14 +7,19 @@ use treat::axum::Router;
 use treat::axum::http::StatusCode;
 
 use super::objects::git_commit;
+use super::fixture::ProjectFixture;
+use super::subprojects::create_wiki;
 use super::{
-    TestStore, call, call_err, commit_count, create_project, get, parse_fetch, project_uri,
-    push_pack, push_request, storage_id, update, view,
+    TestStore, TestUser, call, call_err, commit_count, create_project, delete_project, get,
+    parse_fetch, project_uri, push_pack, push_request, send_as, storage_id, update, user_with_token,
+    view,
 };
+use crate::server::enums::ProjectRole;
 use crate::server::ingest;
 use crate::server::project::Limits;
 use crate::server::push;
-use crate::server::storage::ProjectPath;
+use crate::server::settings_deletion::{DELETION_DELAY, delete_due, schedule_deletion};
+use crate::server::storage::{ProjectPath, now_millis};
 
 async fn patch(app: &Router, path: &str, request: pb::UpdateProjectRequest) -> pb::ProjectInfo {
     let (status, body) = call(app, "PATCH", &project_uri(path), request.encode_to_vec()).await;
@@ -444,22 +449,103 @@ async fn guards_protect_updates_and_deletes() {
     );
     assert_eq!(info(&app, "alice/demo").await, created);
 
-    let (status, body) = call(
-        &app,
-        "DELETE",
-        &delete(format!("?project_id={}", hex::encode(&created.project_id))),
-        vec![],
-    )
-    .await;
+    // Nothing was scheduled so far. The project's own ID passes, also to cancel.
+    let id = storage_id(&created);
+    assert_eq!(store.storage.deletion_at(id).await.unwrap(), None);
+    let own = format!("?project_id={}", hex::encode(&created.project_id));
+    let (status, _) = call(&app, "DELETE", &delete(own.clone()), vec![]).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let due = store.storage.deletion_at(id).await.unwrap();
+    assert!(due.is_some());
+    let foreign = format!("/deletion?project_id={}", hex::encode(&other));
+    for (query, expected) in [(foreign, mismatch), ("/deletion?project_id=zz".into(), bad_id)] {
+        let (status, error) = call_err(&app, "DELETE", &delete(query), vec![]).await;
+        assert_eq!((status, error.code.as_str()), expected);
+    }
+    assert_eq!(store.storage.deletion_at(id).await.unwrap(), due);
+    let (status, _) = call(&app, "DELETE", &delete(format!("/deletion{own}")), vec![]).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert!(body.is_empty());
-    not_found(&app, "alice/demo").await;
+    assert_eq!(store.storage.deletion_at(id).await.unwrap(), None);
+}
+
+/// A `DELETE` schedules what the project settings schedule (§5.14), and the due job then deletes.
+#[tokio::test]
+async fn deletes_wait_and_can_be_cancelled() {
+    let f = ProjectFixture::new("alice/demo").await;
+    create_wiki(&f.state, "alice/demo").await;
+    let maintainer = user_with_token(&f.state, "maintainer", false).await;
+    f.collaborate(&maintainer, ProjectRole::Maintainer, false).await;
+    let admin = user_with_token(&f.state, "admin", false).await;
+    f.collaborate(&admin, ProjectRole::Admin, false).await;
+    let contributor = user_with_token(&f.state, "contributor", false).await;
+    f.collaborate(&contributor, ProjectRole::Contributor, false).await;
+    let id = f.project().await.id;
+    let storage = &f.store.storage;
+    let at = async || storage.deletion_at(id).await.unwrap();
+    let delete = async |user: &TestUser, endpoint: &str| {
+        let uri = format!("{}{endpoint}", project_uri("alice/demo"));
+        send_as(&f.app, "DELETE", &uri, Some(&user.bearer()), vec![]).await
+    };
+
+    for endpoint in ["", "/deletion"] {
+        for user in [&contributor, &f.bob] {
+            let reply = delete(user, endpoint).await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{endpoint}");
+        }
+    }
+    // A maintainer is enough, as in the settings, and so is any role above.
+    for user in [&maintainer, &admin, &f.alice, &f.dave] {
+        let now = now_millis();
+        let reply = delete(user, "").await;
+        assert_eq!(reply.status, StatusCode::ACCEPTED);
+        let due = pb::ProjectDeletion::decode(reply.body).unwrap().delete_at_millis;
+        assert_eq!(at().await, Some(due));
+        let late = due - now - DELETION_DELAY.num_milliseconds();
+        assert!((0..60_000).contains(&late), "{late}");
+
+        // The settings of the project show the same deletion, and scheduling it again there or here
+        // keeps the date.
+        assert_eq!(schedule_deletion(&f.state, id).await.unwrap(), due);
+        storage.cancel_deletion(id).await.unwrap();
+        storage.schedule_deletion(id, due - 5000).await.unwrap();
+        let again = delete(&f.alice, "").await;
+        let again = pb::ProjectDeletion::decode(again.body).unwrap().delete_at_millis;
+        assert_eq!(again, due - 5000);
+
+        // The project keeps working until then.
+        assert_eq!(info(&f.app, "alice/demo").await.subprojects, ["alice/demo+wiki"]);
+        assert!(delete_due(&f.state, due - 5001).await.unwrap().is_empty());
+        // Cancelling twice is fine too.
+        for _ in 0..2 {
+            assert_eq!(delete(user, "/deletion").await.status, StatusCode::NO_CONTENT);
+            assert_eq!(at().await, None);
+        }
+        assert!(delete_due(&f.state, due + 1).await.unwrap().is_empty());
+    }
+
+    // The wiki by itself leaves the project; the project takes a new wiki along.
+    let uri = project_uri("alice/demo+wiki");
+    let reply = send_as(&f.app, "DELETE", &uri, Some(&maintainer.bearer()), vec![]).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED);
+    let due = pb::ProjectDeletion::decode(reply.body).unwrap().delete_at_millis;
+    assert_eq!(delete_due(&f.state, due).await.unwrap().len(), 1);
+    assert!(info(&f.app, "alice/demo").await.subprojects.is_empty());
+    create_wiki(&f.state, "alice/demo").await;
+    let due = pb::ProjectDeletion::decode(delete(&maintainer, "").await.body).unwrap();
+    let deleted = delete_due(&f.state, due.delete_at_millis).await.unwrap();
+    assert_eq!(deleted.len(), 2);
+    for path in ["alice/demo", "alice/demo+wiki"] {
+        not_found(&f.app, path).await;
+    }
+    let gone = delete(&f.alice, "/deletion").await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn deletes_release_everything_and_free_the_path() {
     let store = TestStore::new().await;
-    let app = store.app(Limits::default()).await;
+    let state = store.state(Limits::default()).await;
+    let app = super::router(state.clone());
     let created = create_project(&app, "alice/demo").await;
     create_project(&app, "bob/tools").await;
     let project = storage_id(&created);
@@ -482,9 +568,7 @@ async fn deletes_release_everything_and_free_the_path() {
     .await
     .unwrap();
 
-    let (status, body) = call(&app, "DELETE", &project_uri("alice/demo"), vec![]).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    assert!(body.is_empty());
+    delete_project(&state, "alice/demo").await;
     not_found(&app, "alice/demo").await;
     let (status, error) = call_err(&app, "DELETE", &project_uri("alice/demo"), vec![]).await;
     assert_eq!(
@@ -538,8 +622,7 @@ async fn requests_in_flight_on_a_deleted_project_fail_with_project_not_found() {
         .await
         .unwrap();
 
-    let (status, _) = call(&app, "DELETE", &project_uri("alice/demo"), vec![]).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    delete_project(&state, "alice/demo").await;
 
     let (pack, third) = git_commit("third", &[], &[("c.txt", b"c\n", None)]);
     let upload = ingest::ingest_pack(&project, pack.clone().into(), &[]).await;

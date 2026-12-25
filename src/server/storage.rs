@@ -553,23 +553,25 @@ impl Storage {
     }
 
     /// Schedules the permanent deletion of `project` for `delete_at` (milliseconds since the
-    /// epoch). A pending schedule keeps its date, so a repeated request doesn't extend the
-    /// delay. Fails with `project_not_found` if the project doesn't exist.
-    pub async fn schedule_deletion(&self, project: ProjectId, delete_at: i64) -> ApiResult<()> {
+    /// epoch), and returns when it is due: a pending schedule keeps its date, so a repeated
+    /// request doesn't extend the delay. Fails with `project_not_found` if the project doesn't
+    /// exist.
+    pub async fn schedule_deletion(&self, project: ProjectId, delete_at: i64) -> ApiResult<i64> {
         let mut tx = self.queue.begin().await?;
         if !project_exists(&mut tx, project).await? {
             return Err(gone(project));
         }
-        sqlx::query(
+        let due = sqlx::query_scalar(
             "INSERT INTO shelter_deletions (project_id, delete_at) VALUES (?, ?) \
-             ON CONFLICT DO NOTHING",
+             ON CONFLICT DO UPDATE SET delete_at = shelter_deletions.delete_at \
+             RETURNING delete_at",
         )
         .bind(project.as_bytes())
         .bind(delete_at)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(due)
     }
 
     /// Cancels the pending permanent deletion of `project`, if any, in one transaction that
