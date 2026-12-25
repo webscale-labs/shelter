@@ -125,7 +125,7 @@ impl TooComplex {
 }
 
 /// Commits that `fork_point()` and `merge_point()` take.
-const MAX_POINTS: usize = 1_000;
+const MAX_POINTS: usize = 100;
 
 /// The code of a refusal by a limit of merges.
 pub const TOO_COMPLEX: &str = "too_complex";
@@ -984,7 +984,6 @@ impl Changes {
     /// jj's `has_diff_from_parent` and `matches_diff_from_parent`.
     async fn matches(&self, commit: &Commit) -> BackendResult<bool> {
         job::check().map_err(|err| BackendError::Other(err.into()))?;
-        job::forget_folders(self.repo.store());
         let parents = commit.parents().await?;
         if let [parent] = parents.as_slice() {
             let unchanged = commit.tree_ids() == parent.tree_ids();

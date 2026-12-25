@@ -63,6 +63,10 @@ use crate::ids::is_valid_term_count;
 use crate::pb;
 use crate::pb::tree_entry::Value;
 
+/// The most entries that a folder of a new tree and the folders around it have together, also in the
+/// trees they are compared with. The walk holds them all.
+pub const MAX_OPEN_ENTRIES: usize = 4_000_000;
+
 #[derive(Debug, Error)]
 pub enum WalkError {
     #[error("{kind} {id} not found")]
@@ -82,6 +86,11 @@ pub enum WalkError {
     },
     #[error("the folder {} is nested more than {MAX_TREE_DEPTH} folders deep", shorten(.path))]
     TooDeep { path: String },
+    #[error(
+        "the folder {} and those around it have more than {MAX_OPEN_ENTRIES} entries together",
+        shorten(.path)
+    )]
+    TooManyEntries { path: String },
     #[error("the path {} is longer than {MAX_PATH_BYTES} bytes", shorten(.path))]
     PathTooLong { path: String },
     #[error("{parents} parents are more than the {MAX_PARENTS} allowed")]
@@ -425,6 +434,12 @@ struct Frame {
 }
 
 impl Frame {
+    /// The entries that it holds.
+    fn entries(&self) -> usize {
+        let trees = self.base_trees.iter().chain([&self.tree]);
+        trees.map(|tree| tree.entries.len()).sum()
+    }
+
     /// The room in its folder `name`.
     fn room_below(&self, name: &str) -> Room {
         if self.conflict && name.starts_with(CONFLICT_TERM_PREFIX) {
@@ -712,9 +727,15 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
             conflict,
             next: 0,
         };
+        let mut open = frame.entries();
         loop {
             if let Some(child) = self.walk_entries(&above, &mut frame).await? {
                 let child = self.open(child).await?;
+                open += child.entries();
+                if self.limited && open > MAX_OPEN_ENTRIES {
+                    let path = entry_path(&above, &frame);
+                    return Err(WalkError::TooManyEntries { path });
+                }
                 above.push(std::mem::replace(&mut frame, child));
                 continue;
             }
@@ -722,6 +743,7 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
                 true => Room::UNKNOWN,
                 false => frame.room,
             };
+            open -= frame.entries();
             self.emit(ObjectKind::Tree, frame.id, room, frame.base);
             match above.pop() {
                 Some(parent) => frame = parent,
@@ -878,8 +900,10 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
         }
         let mut above: Vec<Measure> = Vec::new();
         let mut top = Measure::new(self.source, id).await?;
+        let mut open = top.tree.entries.len();
         loop {
             let Some(entry) = top.tree.entries.get(top.next) else {
+                open -= top.tree.entries.len();
                 self.needs.insert(top.id, top.need);
                 match above.pop() {
                     // Its entry of this tree finds the need now.
@@ -894,6 +918,11 @@ impl<'a, S: ObjectSource + ?Sized> Planner<'a, S> {
                     Some(need) => Some(*need),
                     None => {
                         let child = Measure::new(self.source, id).await?;
+                        open += child.tree.entries.len();
+                        if open > MAX_OPEN_ENTRIES {
+                            let path = entry.name.clone();
+                            return Err(WalkError::TooManyEntries { path });
+                        }
                         above.push(std::mem::replace(&mut top, child));
                         continue;
                     }

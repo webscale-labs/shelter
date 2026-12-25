@@ -504,7 +504,9 @@ impl Backend for ShelterBackend {
             // jj keeps the whole path of each entry that it lists or compares.
             let each = (path.as_internal_file_string().len() as u64) + ENTRY_BYTES;
             let listed = |entry: &pb::TreeEntry| each + entry.name.len() as u64;
-            job.read_folder(tree.entries.iter().map(listed).sum())?;
+            let bytes = tree.entries.iter().map(listed).sum();
+            job.read_folder(bytes)?;
+            self.project()?.jj.read_folder(bytes);
         }
         let mut entries = tree
             .entries

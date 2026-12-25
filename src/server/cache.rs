@@ -132,6 +132,9 @@ impl ReadEntry {
     }
 }
 
+/// Memory of a stored read besides its value and arguments.
+const ENTRY_BYTES: usize = 256;
+
 /// About how much memory `value` takes.
 fn size_of_value(value: &serde_json::Value) -> usize {
     use serde_json::Value;
@@ -224,7 +227,7 @@ impl ReadCache {
             inner.fills.remove(&key);
             let _ = send.send(Some(fill.clone()));
             if let Fill::Stored(entry) = fill {
-                let size = size_of_value(&entry.value);
+                let size = size_of_value(&entry.value) + key.args.len() + ENTRY_BYTES;
                 self.stored.insert_sized(key, entry, size);
             }
         }

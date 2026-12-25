@@ -193,6 +193,8 @@ fn join(dir: &str, name: &str) -> String {
 async fn root(repo: &ReadonlyRepo, commit: &CommitId) -> ApiResult<Dir> {
     let commit = repo.store().get_commit_async(commit).await;
     let tree = commit.map_err(backend_err)?.tree();
+    // The folders to look at next are all in memory.
+    job::count_reads(job::Reads::Diff);
     merges::check_width(&tree).await.map_err(backend_err)?;
     Ok(Dir {
         path: String::new(),

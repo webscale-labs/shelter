@@ -37,6 +37,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use jj_lib::backend::BackendError;
@@ -99,7 +100,12 @@ pub struct JjCache {
     state: Mutex<State>,
     mirror: Arc<tokio::sync::Mutex<()>>,
     jobs: Arc<Semaphore>,
+    /// Memory of the folders that jj read since it last dropped them.
+    folders: AtomicU64,
 }
+
+/// See [`JjCache::read_folder`].
+const KEPT_FOLDERS: u64 = 64 << 20;
 
 struct State {
     /// The project's index generation that the directory was last checked against.
@@ -142,6 +148,7 @@ impl JjCache {
             }),
             mirror: Arc::new(tokio::sync::Mutex::new(())),
             jobs: Arc::new(Semaphore::new(jobs.max(1))),
+            folders: AtomicU64::new(0),
         }
     }
 
@@ -149,8 +156,13 @@ impl JjCache {
         self.jobs.clone()
     }
 
-    /// Drops the folders that jj keeps of the loaded repositories.
-    pub fn forget_folders(&self) {
+    /// Counts a folder of `bytes` that jj reads and then keeps. Its store limits how many it keeps,
+    /// but not how large they are, so they are all dropped once they take [`KEPT_FOLDERS`].
+    pub fn read_folder(&self, bytes: u64) {
+        if self.folders.fetch_add(bytes, Ordering::Relaxed) + bytes < KEPT_FOLDERS {
+            return;
+        }
+        self.folders.store(0, Ordering::Relaxed);
         let state = self.state.lock();
         let loaded = state.repos.iter().map(|(_, repo)| &repo.repo);
         for repo in loaded.chain(state.head.iter().map(|head| &head.repo)) {

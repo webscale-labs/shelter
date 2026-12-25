@@ -1014,8 +1014,12 @@ async fn folders_count_with_their_paths() {
     let little = snapshot(&f, |limits| limits.max_merge_bytes = 1 << 20).await;
     let refused = little.commit_diff(&top).await.unwrap_err();
     assert_eq!(refused.code, "too_complex");
-    // One folder after another is small.
-    assert!(little.archive(&top, "x").await.is_ok());
+    for refused in [
+        little.archive(&top, "x").await.map(drop),
+        little.pages(&top).await.map(drop),
+    ] {
+        assert_eq!(refused.unwrap_err().code, "too_complex");
+    }
 }
 
 /// jj compares each pair of commits for these functions.
@@ -1024,7 +1028,7 @@ async fn point_functions_take_few_commits() {
     let mut history = History::new();
     let mut head = history.file(&[], "base\n");
     let tree = history.objects.tree(&[("f", b"base\n")]);
-    for _ in 0..1_100 {
+    for _ in 0..110 {
         head = history.commit(&[&head], &tree, "");
     }
     let f = pushed(history, "main", &head).await;

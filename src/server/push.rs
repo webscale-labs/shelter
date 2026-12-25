@@ -955,7 +955,9 @@ async fn verify_closure(project: &Project, overlay: &Overlay) -> ApiResult<()> {
                     hex::encode(id)
                 ),
                 WalkError::Missing { .. } => format!("push is incomplete: {err}"),
-                WalkError::TooDeep { .. } | WalkError::PathTooLong { .. } => {
+                WalkError::TooDeep { .. }
+                | WalkError::TooManyEntries { .. }
+                | WalkError::PathTooLong { .. } => {
                     return refused_commit(id, err);
                 }
                 _ => return err.into(),

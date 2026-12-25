@@ -158,7 +158,7 @@ impl ConflictFileData {
             .sum()
     }
 
-    /// The lines of the regions, each of every term, counting a region without lines as one.
+    /// The lines of the regions, each of every term, counting a term or region without lines as one.
     pub fn line_count(&self) -> usize {
         self.regions.iter().map(ConflictRegion::line_count).sum()
     }
@@ -170,7 +170,7 @@ impl ConflictRegion {
             Self::Resolved(lines) => lines.len(),
             // A long label, which each region repeats, counts like the lines it takes the room of.
             Self::Conflict { sides, bases } => (sides.iter().chain(bases))
-                .map(|term| term.lines.len() + term.label.len() / LABEL_LINE_BYTES)
+                .map(|term| term.lines.len().max(1) + term.label.len() / LABEL_LINE_BYTES)
                 .sum(),
         };
         lines.max(1)
@@ -448,6 +448,9 @@ fn content_regions(
                 return Ok((regions, true));
             }
             continue;
+        }
+        if hunk.as_slice().len() > left {
+            return Ok((regions, true));
         }
         let no_eol = |content: &BString| content.last().is_some_and(|last| *last != b'\n');
         let side_eol: Vec<bool> = hunk.adds().map(no_eol).collect();

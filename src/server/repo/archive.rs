@@ -84,6 +84,8 @@ impl Snapshot {
             let mut tar = Tar::new(commit_mtime(&commit));
             let mut input = 0u64;
             let mut has_flake = false;
+            // jj holds the folders around the one it lists.
+            job::count_reads(job::Reads::Diff);
             for (path, value) in commit.tree().entries() {
                 job::check()?;
                 let value = value.map_err(backend_err)?;

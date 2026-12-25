@@ -327,7 +327,7 @@ impl From<WalkError> for ApiError {
             WalkError::NotFound { .. } | WalkError::Missing { .. } => {
                 Self::bad_request(error_code::MISSING_OBJECT, err.to_string())
             }
-            WalkError::TooDeep { .. } => {
+            WalkError::TooDeep { .. } | WalkError::TooManyEntries { .. } => {
                 Self::bad_request(error_code::TREE_TOO_DEEP, err.to_string())
             }
             WalkError::PathTooLong { .. } => {

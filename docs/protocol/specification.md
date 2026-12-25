@@ -985,7 +985,7 @@ and 304 has `Content-Type: application/x-protobuf`, an
 | 400 | `bad_pack_id` | A pack ID in `PushRequest.packs` or `?base=` is not 64 lower-case hex characters. |
 | 400 | `unknown_pack` | A pack ID was never uploaded to this project. |
 | 400 | `missing_object` | The push is not closed (§5.11.6). |
-| 400 | `tree_too_deep` | A pushed commit adds a folder nested more than 512 folders deep (§5.11.6, §6.1.5). |
+| 400 | `tree_too_deep` | A pushed commit adds a folder nested more than 512 folders deep, or one that has more than 4,000,000 entries together with the folders around it (§5.11.6, §6.1.5). |
 | 400 | `path_too_long` | A pushed commit adds a path longer than 4,096 bytes (§5.11.6, §6.1.5). |
 | 400 | `too_many_parents` | A pushed commit has more than 1,000 parents (§5.11.2, §6.1.6). |
 | 400 | `too_many_sides` | A pushed commit is a conflict of more than 1,000 sides (§5.11.2, §6.1.6). |
@@ -1548,7 +1548,9 @@ doesn't already have:
    `400 missing_object` with `push is incomplete: {kind} {hex} (at {path}) is missing`.
 4. No new commit may add a folder that is nested too deep, or a path that is
    too long (§6.1.5), else `400 tree_too_deep` with
-   `commit {hex}: the folder {path} is nested more than 512 folders deep`, or
+   `commit {hex}: the folder {path} is nested more than 512 folders deep`
+   (or `… and those around it have more than 4000000 entries together`, which
+   also counts what they are compared with), or
    `400 path_too_long` with
    `commit {hex}: the path {path} is longer than 4096 bytes`. The middle of a
    long `{path}` is left out. No push can publish the packs of the overlay

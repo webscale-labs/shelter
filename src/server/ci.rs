@@ -31,6 +31,7 @@ use crate::server::proposals::rows;
 use crate::server::query::statement;
 use crate::server::repo::archive::commit_mtime;
 use crate::server::repo::backend::ShelterBackend;
+use crate::server::repo::job;
 use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::subprojects::is_wiki;
 use crate::server::typeid::{ProjectId, ProposalId, UserId};
@@ -846,8 +847,10 @@ async fn export(
                     "The selected commit contains conflicts"
                 );
                 let mut bytes_left = MAX_SOURCE_BYTES;
+                // jj holds the folders around the one it lists.
+                job::count_reads(job::Reads::Diff);
                 for (index, (path, value)) in commit.tree().entries().enumerate() {
-                    crate::server::repo::job::check()?;
+                    job::check()?;
                     ensure!(
                         index < MAX_SOURCE_ENTRIES,
                         "The selected commit has too many files for sandbox CI"

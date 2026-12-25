@@ -233,7 +233,7 @@ within the limits is the same as that of `jj`. Beyond them:
   rebase it. The merge card says so. Other proposals are not affected.
 
 A diff carries up to 8 MiB of patches; the files after that only have their
-counts. `fork_point()` and `merge_point()` take up to 1,000 commits.
+counts. `fork_point()` and `merge_point()` take up to 100 commits.
 
 Merges and diffs that hold more than 32 MiB wait for each other: three run at
 once, in all projects together, and at most two of one project. One that waits

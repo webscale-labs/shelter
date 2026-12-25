@@ -32,7 +32,6 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -44,7 +43,6 @@ use jj_lib::backend::BackendResult;
 use jj_lib::backend::SecureSig;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
-use jj_lib::store::Store;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use shelter_proto::ObjectKind;
@@ -72,13 +70,6 @@ const STACK_PER_MERGE: usize = 4 << 10;
 
 /// The levels of that recursion that fit in [`STACK`], with room for the rest of a job.
 const MERGES_ON_STACK: u32 = 256;
-
-/// After a job that read more memory of folders than this, jj's store forgets its folders: it counts
-/// how many it keeps, but not how large they are.
-const KEPT_FOLDERS: u64 = 16 << 20;
-
-/// The same while a job goes on with the next commit ([`forget_folders`]).
-const HELD_FOLDERS: u64 = 128 << 20;
 
 /// Commits whose signatures are read in one batch.
 const SIGNATURE_BATCH: usize = 512;
@@ -366,8 +357,6 @@ impl PathReads {
 pub struct Job {
     limits: Arc<Limits>,
     project: ProjectId,
-    /// Memory of all folders read so far, which jj's store may keep.
-    folders: AtomicU64,
     counted: Mutex<Option<Counted>>,
     large_merges: Arc<LargeMerges>,
     /// Whether the current merge or diff is one of `large_merges`.
@@ -446,7 +435,6 @@ impl Job {
     /// Counts a folder that jj is about to read, which takes `bytes` of memory. A merge or diff
     /// holds all of its folders. Other work goes through one after another.
     pub fn read_folder(&self, bytes: u64) -> BackendResult<()> {
-        self.folders.fetch_add(bytes, Ordering::Relaxed);
         let held = match &mut *self.counted.lock() {
             Some(counted) => {
                 counted.folders += bytes;
@@ -582,18 +570,6 @@ pub fn check() -> Result<(), Cancelled> {
     current().map_or(Ok(()), |job| job.check())
 }
 
-/// Lets `store` forget its folders if the job on this thread read many since the last time, between
-/// one commit and the next.
-pub(super) fn forget_folders(store: &Store) {
-    let Some(job) = current() else {
-        return;
-    };
-    if job.folders.load(Ordering::Relaxed) > HELD_FOLDERS {
-        job.folders.store(0, Ordering::Relaxed);
-        store.clear_caches();
-    }
-}
-
 /// Waits until the job on this thread may hold `bytes` to compare lines. If there is no room, the
 /// job ends.
 pub(super) fn hold(bytes: u64) -> Result<(), TooComplex> {
@@ -717,7 +693,6 @@ where
     let job = Arc::new(Job {
         limits: project.limits.clone(),
         project: project.id,
-        folders: AtomicU64::new(0),
         counted: Mutex::new(None),
         large_merges: project.caches().large_merges.clone(),
         large: AtomicBool::new(false),
@@ -759,9 +734,6 @@ where
             }
         },
     };
-    if job.folders.load(Ordering::Relaxed) > KEPT_FOLDERS {
-        project.jj.forget_folders();
-    }
     // The job has ended: whether it was stopped is settled before the guard sets the flag.
     let stopped = job.stopped();
     drop(cancel);
