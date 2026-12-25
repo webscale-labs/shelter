@@ -149,6 +149,15 @@ impl JjCache {
         self.jobs.clone()
     }
 
+    /// Drops the folders that jj keeps of the loaded repositories.
+    pub fn forget_folders(&self) {
+        let state = self.state.lock();
+        let loaded = state.repos.iter().map(|(_, repo)| &repo.repo);
+        for repo in loaded.chain(state.head.iter().map(|head| &head.repo)) {
+            repo.store().clear_caches();
+        }
+    }
+
     /// A loaded repository, if the directory was checked against this index generation and the
     /// repository's index has every commit of the graph (`commits` long).
     fn loaded(&self, generation: u64, commits: usize, seq: u64) -> Option<Arc<JjRepo>> {

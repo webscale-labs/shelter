@@ -70,6 +70,9 @@ use crate::server::repo::job;
 /// The name jj records for this backend in `store/type`.
 pub const BACKEND_NAME: &str = "shelter";
 
+/// Memory that jj takes for an entry of a folder, besides its path.
+const ENTRY_BYTES: u64 = 400;
+
 /// jj's commit backend over one project.
 pub struct ShelterBackend {
     project: Weak<Project>,
@@ -498,6 +501,10 @@ impl Backend for ShelterBackend {
         if let Some(job) = job::current() {
             let entry = |entry: &pb::TreeEntry| (entry.name.len() + self.id_len()) as u64;
             job.read(path, tree.entries.iter().map(entry).sum())?;
+            // jj keeps the whole path of each entry that it lists or compares.
+            let each = (path.as_internal_file_string().len() as u64) + ENTRY_BYTES;
+            let listed = |entry: &pb::TreeEntry| each + entry.name.len() as u64;
+            job.read_folder(tree.entries.iter().map(listed).sum())?;
         }
         let mut entries = tree
             .entries

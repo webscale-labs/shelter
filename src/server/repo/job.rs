@@ -32,6 +32,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -43,6 +44,7 @@ use jj_lib::backend::BackendResult;
 use jj_lib::backend::SecureSig;
 use jj_lib::repo_path::RepoPath;
 use jj_lib::repo_path::RepoPathBuf;
+use jj_lib::store::Store;
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 use shelter_proto::ObjectKind;
@@ -54,10 +56,12 @@ use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
 use crate::server::project::Limits;
 use crate::server::project::Project;
+use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::lines;
 use crate::server::repo::merges::NewCommits;
 use crate::server::repo::merges::TooComplex;
 use crate::server::server_signing::ServerSigner;
+use crate::server::storage::ProjectId;
 
 /// The stack of a job: that of a blocking thread, as Tokio makes them by default.
 const STACK: usize = 2 << 20;
@@ -68,6 +72,13 @@ const STACK_PER_MERGE: usize = 4 << 10;
 
 /// The levels of that recursion that fit in [`STACK`], with room for the rest of a job.
 const MERGES_ON_STACK: u32 = 256;
+
+/// After a job that read more memory of folders than this, jj's store forgets its folders: it counts
+/// how many it keeps, but not how large they are.
+const KEPT_FOLDERS: u64 = 16 << 20;
+
+/// The same while a job goes on with the next commit ([`forget_folders`]).
+const HELD_FOLDERS: u64 = 128 << 20;
 
 /// Commits whose signatures are read in one batch.
 const SIGNATURE_BATCH: usize = 512;
@@ -248,34 +259,45 @@ impl Drop for Session {
 
 /// The merges and diffs that may hold much memory at once ([`Limits::large_merges`]).
 pub struct LargeMerges {
-    free: Mutex<usize>,
+    count: usize,
+    /// The projects of those running, each as often as it has one.
+    running: Mutex<Vec<ProjectId>>,
     freed: Condvar,
 }
 
 impl LargeMerges {
     pub fn new(count: usize) -> Self {
         Self {
-            free: Mutex::new(count),
+            count,
+            running: Mutex::default(),
             freed: Condvar::new(),
         }
     }
 
-    /// Blocks the thread until one is free, or the caller has to `give_up`.
-    pub fn take(&self, give_up: impl Fn() -> bool) -> Result<(), Busy> {
-        let mut free = self.free.lock();
-        while *free == 0 {
+    /// Blocks the thread until one is free for `project`, or the caller has to `give_up`. The last
+    /// one is for other projects.
+    pub fn take(&self, project: ProjectId, give_up: impl Fn() -> bool) -> Result<(), Busy> {
+        let most = self.count.saturating_sub(1).max(1);
+        let mut running = self.running.lock();
+        while running.len() >= self.count
+            || running.iter().filter(|of| **of == project).count() >= most
+        {
             if give_up() {
                 return Err(Busy::new());
             }
-            self.freed.wait_for(&mut free, Duration::from_millis(100));
+            self.freed
+                .wait_for(&mut running, Duration::from_millis(100));
         }
-        *free -= 1;
+        running.push(project);
         Ok(())
     }
 
-    pub fn give_back(&self) {
-        *self.free.lock() += 1;
-        self.freed.notify_one();
+    pub fn give_back(&self, project: ProjectId) {
+        let mut running = self.running.lock();
+        if let Some(at) = running.iter().position(|of| *of == project) {
+            running.swap_remove(at);
+        }
+        self.freed.notify_all();
     }
 }
 
@@ -293,6 +315,8 @@ struct Counted {
     reads: Reads,
     paths: HashMap<RepoPathBuf, PathReads>,
     total: u64,
+    /// Memory of the folders.
+    folders: u64,
 }
 
 impl Counted {
@@ -341,6 +365,9 @@ impl PathReads {
 /// The context of the job running on this thread.
 pub struct Job {
     limits: Arc<Limits>,
+    project: ProjectId,
+    /// Memory of all folders read so far, which jj's store may keep.
+    folders: AtomicU64,
     counted: Mutex<Option<Counted>>,
     large_merges: Arc<LargeMerges>,
     /// Whether the current merge or diff is one of `large_merges`.
@@ -413,6 +440,28 @@ impl Job {
             }
             held
         };
+        self.hold(held)
+    }
+
+    /// Counts a folder that jj is about to read, which takes `bytes` of memory. A merge or diff
+    /// holds all of its folders. Other work goes through one after another.
+    pub fn read_folder(&self, bytes: u64) -> BackendResult<()> {
+        self.folders.fetch_add(bytes, Ordering::Relaxed);
+        let held = match &mut *self.counted.lock() {
+            Some(counted) => {
+                counted.folders += bytes;
+                counted.folders
+            }
+            None => bytes,
+        };
+        if held > self.limits.max_merge_bytes {
+            return Err(TooComplex::Bytes.into());
+        }
+        self.hold(held)
+    }
+
+    /// Waits for a permit if the current merge or diff holds `held` bytes and that is much.
+    fn hold(&self, held: u64) -> BackendResult<()> {
         if held > self.limits.large_merge_bytes && !self.large.load(Ordering::Relaxed) {
             // The rest of the time is for the work, and for saying that there was no room.
             let until = self.timeout.map(|timeout| Instant::now() + timeout / 2);
@@ -426,7 +475,8 @@ impl Job {
                     || until.is_some_and(|at| now >= at)
                     || last.is_some_and(|at| now >= at)
             };
-            (self.large_merges.take(give_up)).map_err(|err| BackendError::Other(err.into()))?;
+            (self.large_merges.take(self.project, give_up))
+                .map_err(|err| BackendError::Other(err.into()))?;
             self.large.store(true, Ordering::Relaxed);
         }
         Ok(())
@@ -434,7 +484,7 @@ impl Job {
 
     fn forget_large(&self) {
         if self.large.swap(false, Ordering::Relaxed) {
-            self.large_merges.give_back();
+            self.large_merges.give_back(self.project);
         }
     }
 
@@ -480,6 +530,7 @@ pub fn count_reads(reads: Reads) {
         reads,
         paths: HashMap::new(),
         total: 0,
+        folders: 0,
     });
     job.forget_large();
 }
@@ -529,6 +580,30 @@ pub fn current() -> Option<Arc<Job>> {
 /// outside a job never stops.
 pub fn check() -> Result<(), Cancelled> {
     current().map_or(Ok(()), |job| job.check())
+}
+
+/// Lets `store` forget its folders if the job on this thread read many since the last time, between
+/// one commit and the next.
+pub(super) fn forget_folders(store: &Store) {
+    let Some(job) = current() else {
+        return;
+    };
+    if job.folders.load(Ordering::Relaxed) > HELD_FOLDERS {
+        job.folders.store(0, Ordering::Relaxed);
+        store.clear_caches();
+    }
+}
+
+/// Waits until the job on this thread may hold `bytes` to compare lines. If there is no room, the
+/// job ends.
+pub(super) fn hold(bytes: u64) -> Result<(), TooComplex> {
+    let Some(job) = current() else {
+        return Ok(());
+    };
+    job.hold(bytes).map_err(|err| {
+        fail(backend_err(err));
+        TooComplex::Bytes
+    })
 }
 
 /// Ends the job on this thread with `err`, for code that jj calls and that can't answer with an
@@ -629,6 +704,8 @@ where
     E: From<JobError> + Send + 'static,
 {
     let closed = |_| E::from(JobError::Failed("the jj job limits were closed".into()));
+    // In this order, the jobs of one project that wait for each other hold nothing that others need.
+    let local = project.jj.jobs().acquire_owned().await.map_err(closed)?;
     let process = project
         .caches()
         .jj_jobs
@@ -636,10 +713,11 @@ where
         .acquire_owned()
         .await
         .map_err(closed)?;
-    let local = project.jj.jobs().acquire_owned().await.map_err(closed)?;
     let cancelled = Arc::new(AtomicBool::new(false));
     let job = Arc::new(Job {
         limits: project.limits.clone(),
+        project: project.id,
+        folders: AtomicU64::new(0),
         counted: Mutex::new(None),
         large_merges: project.caches().large_merges.clone(),
         large: AtomicBool::new(false),
@@ -681,6 +759,9 @@ where
             }
         },
     };
+    if job.folders.load(Ordering::Relaxed) > KEPT_FOLDERS {
+        project.jj.forget_folders();
+    }
     // The job has ended: whether it was stopped is settled before the guard sets the flag.
     let stopped = job.stopped();
     drop(cancel);

@@ -26,7 +26,8 @@
 //!   leaves out; otherwise it is `changed` with jj's interdiff ([`Snapshot::interdiff`]: `A`'s
 //!   commit rebased onto the parents of `B`'s, compared with `B`'s), whose own `truncated` says
 //!   when it is incomplete. A change only in `B` shows its own diff. At most
-//!   [`MAX_INTERDIFF_DIFFS`] diffs are computed; changes past them, or past the deadline, have
+//!   [`MAX_INTERDIFF_DIFFS`] diffs are computed, and none once their patches fill
+//!   [`Limits::max_diff_bytes`](crate::server::project::Limits::max_diff_bytes); changes past them, or past the deadline, have
 //!   no diff and the interdiff is `truncated`.
 
 use std::collections::HashSet;
@@ -497,6 +498,8 @@ pub async fn interdiff(
 
     let mut changes = Vec::new();
     let mut diffs = 0;
+    let mut bytes = 0;
+    let max_bytes = snapshot.project().limits().max_diff_bytes;
     let mut truncated = false;
     for (change, entry) in entries {
         let (status, old_commit, new_commit) = match entry {
@@ -520,7 +523,7 @@ pub async fn interdiff(
         };
         let mut diff = None;
         if let Some((old_id, new_id)) = wanted {
-            if truncated || diffs == MAX_INTERDIFF_DIFFS {
+            if truncated || diffs == MAX_INTERDIFF_DIFFS || bytes >= max_bytes {
                 truncated = true;
             } else {
                 diffs += 1;
@@ -529,7 +532,11 @@ pub async fn interdiff(
                     Some(old_id) => budget.run(changed_diff(&snapshot, old_id, new_id)).await,
                 };
                 match computed {
-                    Ok(view) => diff = Some(view),
+                    Ok(view) => {
+                        let patches = view.files.iter().filter_map(|file| file.patch.as_ref());
+                        bytes += patches.map(String::len).sum::<usize>();
+                        diff = Some(view);
+                    }
                     Err(err) if timed_out(&err) => truncated = true,
                     Err(err) => return Err(err),
                 }

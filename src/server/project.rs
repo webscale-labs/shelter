@@ -112,7 +112,8 @@ pub struct Limits {
     /// Bytes that jj may read for one path in one merge or diff: the versions of a file or of a
     /// directory's listing on all sides.
     pub max_merge_path_bytes: u64,
-    /// Bytes that jj may read for all paths of one merge.
+    /// Bytes that jj may hold for one merge or diff: the files of a merge, the folders with their
+    /// paths, or the tables to compare the lines of a file, each for itself.
     pub max_merge_bytes: u64,
     /// Steps of comparing the lines of the versions of one file, each about a nanosecond
     /// (`crate::server::repo::lines`).
@@ -120,7 +121,7 @@ pub struct Limits {
     /// A merge or diff that holds more than this many bytes at once waits for one of
     /// `large_merges` permits.
     pub large_merge_bytes: u64,
-    /// Such merges and diffs running at once in the process.
+    /// Such merges and diffs running at once in the process. One project can't have all of them.
     pub large_merges: usize,
     /// Largest page of a revset evaluation.
     pub revset_page_rows: usize,
@@ -137,6 +138,9 @@ pub struct Limits {
     pub max_diff_files: usize,
     /// Longest patch of one file that a diff carries.
     pub max_patch_bytes: usize,
+    /// Bytes of all the patches and conflicts that a diff carries together; the files after that
+    /// have none.
+    pub max_diff_bytes: usize,
     /// Largest content of a file's side (a file, or the terms of a conflict together) that a
     /// diff or a conflict reads; a larger one is too large, and is not decoded.
     pub max_diff_side_bytes: u64,
@@ -177,8 +181,8 @@ impl Default for Limits {
             max_merge_path_bytes: 64 << 20,
             max_merge_bytes: 256 << 20,
             max_line_steps: 2_000_000_000,
-            large_merge_bytes: 8 << 20,
-            large_merges: 2,
+            large_merge_bytes: 32 << 20,
+            large_merges: 3,
             revset_page_rows: 1000,
             revset_timeout: std::time::Duration::from_secs(10),
             max_file_text: 1 << 20,
@@ -186,6 +190,7 @@ impl Default for Limits {
             max_conflicted_paths: 1_000,
             max_diff_files: 500,
             max_patch_bytes: 512 << 10,
+            max_diff_bytes: 8 << 20,
             max_diff_side_bytes: 8 << 20,
             max_conflict_lines: 20_000,
             wiki_search_bytes: 16 << 20,
@@ -257,7 +262,7 @@ pub struct Caches {
     /// Whole small packs (saves one storage request per object on S3).
     pack_bytes: ByteLru<(u64, String)>,
     /// Decoded trees, used heavily by the planner.
-    trees: Mutex<LruCache<(u64, Bytes), Arc<pb::Tree>>>,
+    trees: ByteLru<(u64, Bytes), Arc<pb::Tree>>,
     /// The memoized reads of [`crate::server::reads`], keyed by project operation.
     pub(crate) reads: crate::server::cache::ReadCache,
     /// The budget of the jj scratch sessions.
@@ -282,17 +287,11 @@ pub struct Caches {
 impl Caches {
     pub fn new(limits: &Limits) -> Self {
         let budget = limits.cache_bytes;
-        // Assume ~1 KiB per decoded tree for the count-based tree cache.
-        let tree_entries = (budget / 4 / 1024).max(1024);
-        // Assume ~64 KiB per memoized read (a page of commits, a directory, a diff).
-        let read_entries = (budget / 64 / (64 << 10)).max(256);
         Self {
             payloads: ByteLru::new(budget / 4),
             pack_bytes: ByteLru::new(budget / 2),
-            trees: Mutex::new(LruCache::new(
-                std::num::NonZeroUsize::new(tree_entries).unwrap(),
-            )),
-            reads: crate::server::cache::ReadCache::new(read_entries),
+            trees: ByteLru::new(budget / 4),
+            reads: crate::server::cache::ReadCache::new(budget / 4),
             scratch: Arc::new(ScratchBudget::new(limits.jj_scratch_bytes)),
             jj_jobs: Arc::new(tokio::sync::Semaphore::new(limits.jj_jobs.max(1))),
             large_merges: Arc::new(LargeMerges::new(limits.large_merges.max(1))),
@@ -1291,7 +1290,7 @@ impl Project {
             return Ok(Arc::new(pb::Tree::default()));
         }
         let key = (self.cache_id(), id.clone());
-        if let Some(tree) = self.caches.trees.lock().get(&key).cloned() {
+        if let Some(tree) = self.caches.trees.get(&key) {
             return Ok(tree);
         }
         let payload = self.read_payload(overlay, ObjectKind::Tree, id).await?;
@@ -1302,7 +1301,9 @@ impl Project {
             ))
         })?;
         let tree = Arc::new(tree);
-        self.caches.trees.lock().put(key, tree.clone());
+        let entry = |entry: &pb::TreeEntry| size_of::<pb::TreeEntry>() + 64 + entry.name.len();
+        let size = tree.entries.iter().map(entry).sum();
+        self.caches.trees.insert_sized(key, tree.clone(), size);
         Ok(tree)
     }
 }

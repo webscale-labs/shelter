@@ -35,6 +35,7 @@ use crate::server::error::ApiResult;
 use crate::server::repo::files::{self, EntryKind};
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
+use crate::server::repo::merges;
 use crate::server::repo::names::is_url_segment;
 use crate::server::repo::snapshot::Snapshot;
 
@@ -192,6 +193,7 @@ fn join(dir: &str, name: &str) -> String {
 async fn root(repo: &ReadonlyRepo, commit: &CommitId) -> ApiResult<Dir> {
     let commit = repo.store().get_commit_async(commit).await;
     let tree = commit.map_err(backend_err)?.tree();
+    merges::check_width(&tree).await.map_err(backend_err)?;
     Ok(Dir {
         path: String::new(),
         tree: tree.trees().await.map_err(backend_err)?,

@@ -209,7 +209,9 @@ work, and stops at these limits:
 | Versions of the tree in one merge | 4,000 | 5 |
 | Steps through the history to find them | 10 million | 1,881 |
 | All versions of one file or folder in one merge | 64 MiB | 3.3 MiB |
-| All files and folders read for one merge | 256 MiB | 18.2 MiB |
+| All files read for one merge | 256 MiB | 18.2 MiB |
+| Memory of the folders of one merge or diff, with the paths of their entries | 256 MiB | |
+| Memory to compare the lines of one file | 256 MiB | |
 | Steps to compare the lines of one file | 2 billion | 7.7 million |
 
 They are fixed. The last column is the most that any merge took in six
@@ -230,10 +232,12 @@ within the limits is the same as that of `jj`. Beyond them:
 * A proposal with such a merge can't be merged on the server if that means to
   rebase it. The merge card says so. Other proposals are not affected.
 
-Merges and diffs that hold more than 8 MiB of files wait for each other: two
-run at once, in all projects together, and one that waits longer than 5
-seconds answers `503 merges_busy` with `Retry-After`. So all of them take about 0.5 GiB of file contents at
-most, plus what `jj` needs to compare the lines.
+A diff carries up to 8 MiB of patches; the files after that only have their
+counts. `fork_point()` and `merge_point()` take up to 1,000 commits.
+
+Merges and diffs that hold more than 32 MiB wait for each other: three run at
+once, in all projects together, and at most two of one project. One that waits
+longer than 5 seconds answers `503 merges_busy` with `Retry-After`.
 
 ## Wiki search
 

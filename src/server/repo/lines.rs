@@ -7,10 +7,13 @@
 //! a few hundred kilobytes are enough for minutes of work, or for more stack than a job has.
 //!
 //! So this module goes through the same steps on numbers instead of lines, and stops at
-//! [`Limits::max_line_steps`] or [`MAX_DEPTH`]. It never takes longer than jj, and nothing for short
+//! [`Limits::max_line_steps`] or [`MAX_DEPTH`]. jj also keeps its tables of every area around the one
+//! it is in, so nested areas that stay large take many times the memory, up to
+//! [`Limits::max_merge_bytes`]. It never takes longer than jj, and nothing for short
 //! files.
 //!
 //! [`Limits::max_line_steps`]: crate::server::project::Limits::max_line_steps
+//! [`Limits::max_merge_bytes`]: crate::server::project::Limits::max_merge_bytes
 
 use std::ops::Range;
 
@@ -22,6 +25,7 @@ use jj_lib::merge::Merge;
 use jj_lib::tree_merge::MergeOptions;
 
 use crate::server::project::Limits;
+use crate::server::repo::job;
 use crate::server::repo::merges::TooComplex;
 
 /// jj doesn't look for lines that are in a version more often than this.
@@ -38,6 +42,9 @@ const MAX_DEPTH: u32 = 200;
 /// base.
 const LINE_BYTES: u64 = 32;
 const SHARED_LINE_BYTES: u64 = 40;
+
+/// Memory of jj's tables for each line of an area.
+const AREA_LINE_BYTES: u64 = 110;
 
 /// The comparisons of the versions of one file.
 #[derive(Default)]
@@ -69,12 +76,16 @@ impl Work {
         // shorter one is long, and never takes more than this.
         let shorter = base_lines.min(other_lines);
         let most = shorter * (LINE_STEPS * (base_lines + other_lines) + shorter * shorter);
-        if shorter <= u64::from(MAX_DEPTH) && self.steps + most <= limits.max_line_steps {
+        let deepest = (shorter + 1) * (base_lines + other_lines) * AREA_LINE_BYTES;
+        if shorter <= u64::from(MAX_DEPTH)
+            && self.steps + most <= limits.max_line_steps
+            && self.held + deepest <= limits.large_merge_bytes
+        {
             self.steps += LINE_STEPS * (base_lines + other_lines);
             return Ok(());
         }
         let (base, other, count) = number(base, other);
-        Areas {
+        let mut areas = Areas {
             base,
             other,
             in_base: vec![0; count],
@@ -82,9 +93,11 @@ impl Work {
             slots: vec![0; count],
             steps: &mut self.steps,
             limit: limits.max_line_steps,
-        }
-        .run()?;
-        Ok(())
+            most_lines: (limits.max_merge_bytes - self.held) / AREA_LINE_BYTES,
+            nested_lines: 0,
+        };
+        areas.run()?;
+        job::hold(self.held + areas.nested_lines * AREA_LINE_BYTES)
     }
 
     /// Counts the merge of `versions`, all of one file: jj compares each with the first base.
@@ -104,16 +117,17 @@ impl Work {
     }
 
     /// Counts writing `versions` as a conflict with jj's diff-style markers: the merge, and in each
-    /// conflict the comparison of each base with the sides that it may be shown against.
+    /// conflict the comparison of each base with the sides that it may be shown against. Answers how
+    /// many conflicts it writes.
     pub fn conflict<T: AsRef<[u8]>>(
         &mut self,
         limits: &Limits,
         versions: &Merge<T>,
         options: &MergeOptions,
-    ) -> Result<(), TooComplex> {
+    ) -> Result<usize, TooComplex> {
         self.merge(limits, versions)?;
         let MergeResult::Conflict(hunks) = merge_hunks(versions, options) else {
-            return Ok(());
+            return Ok(0);
         };
         for hunk in hunks.iter().filter(|hunk| !hunk.is_resolved()) {
             let sides: Vec<_> = hunk.adds().collect();
@@ -125,7 +139,7 @@ impl Work {
             // jj drops what it compared in one conflict before the next.
             self.held = 0;
         }
-        Ok(())
+        Ok(hunks.iter().filter(|hunk| !hunk.is_resolved()).count())
     }
 }
 
@@ -173,19 +187,27 @@ struct Areas<'a> {
     slots: Vec<u32>,
     steps: &'a mut u64,
     limit: u64,
+    /// How many lines the areas around one and itself may have together, and the most there were.
+    most_lines: u64,
+    nested_lines: u64,
 }
 
 impl Areas<'_> {
     /// Goes through all areas, and answers how many lines both sides share.
-    fn run(mut self) -> Result<usize, TooComplex> {
+    fn run(&mut self) -> Result<usize, TooComplex> {
         let mut same = 0;
-        let mut todo = vec![(0..self.base.len(), 0..self.other.len(), 0)];
-        while let Some((base, other, depth)) = todo.pop() {
+        let mut todo = vec![(0..self.base.len(), 0..self.other.len(), 0, 0)];
+        while let Some((base, other, depth, around)) = todo.pop() {
             if base.is_empty() || other.is_empty() {
                 continue;
             }
             if depth > MAX_DEPTH {
                 return Err(TooComplex::Lines);
+            }
+            let around = around + (base.len() + other.len()) as u64;
+            self.nested_lines = self.nested_lines.max(around);
+            if around > self.most_lines {
+                return Err(TooComplex::Bytes);
             }
             self.step(LINE_STEPS * (base.len() + other.len()) as u64)?;
             let Some(shared) = self.count(&base, &other) else {
@@ -203,10 +225,15 @@ impl Areas<'_> {
             for (left, right) in self.longest_chain(&order)? {
                 same += 1;
                 let (left, right) = (base_at[left], other_at[right]);
-                todo.push((base_from..left, other_from..right, depth + 1));
+                todo.push((base_from..left, other_from..right, depth + 1, around));
                 (base_from, other_from) = (left + 1, right + 1);
             }
-            todo.push((base_from..base.end, other_from..other.end, depth + 1));
+            todo.push((
+                base_from..base.end,
+                other_from..other.end,
+                depth + 1,
+                around,
+            ));
         }
         Ok(same)
     }
@@ -356,6 +383,8 @@ mod tests {
             slots,
             steps,
             limit,
+            most_lines: u64::MAX,
+            nested_lines: 0,
         }
     }
 

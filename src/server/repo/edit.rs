@@ -28,6 +28,7 @@ use crate::server::repo::files::EntryKind;
 use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::jj_repo::jj_err;
 use crate::server::repo::job;
+use crate::server::repo::merges;
 use crate::server::repo::names;
 use crate::server::repo::snapshot::Snapshot;
 
@@ -98,6 +99,9 @@ impl Snapshot {
             known(&repo, &commit)?;
             let store = repo.store();
             let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
+            merges::check_width(&commit.tree())
+                .await
+                .map_err(backend_err)?;
             let mut dir = commit.tree().trees().await.map_err(backend_err)?;
             let text = path.as_internal_file_string();
             if path

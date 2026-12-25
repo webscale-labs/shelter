@@ -70,6 +70,8 @@ struct DiffLimits {
     max_patch_bytes: usize,
     max_side_bytes: u64,
     max_conflict_lines: usize,
+    /// Bytes of all patches and conflicts together.
+    max_bytes: usize,
     /// Build the files of the diff with their patches; without, only count paths and lines.
     patches: bool,
     /// When the diff stops, truncated, before its job times out.
@@ -84,6 +86,7 @@ impl DiffLimits {
             max_patch_bytes: limits.max_patch_bytes,
             max_side_bytes: limits.max_diff_side_bytes,
             max_conflict_lines: limits.max_conflict_lines,
+            max_bytes: limits.max_diff_bytes,
             patches: true,
             stop_at: Instant::now() + limits.revset_timeout * 3 / 4,
         }
@@ -125,7 +128,8 @@ pub struct FileDiff {
     pub additions: usize,
     pub deletions: usize,
     /// The unified patch, with a `diff --git` header; `None` for a binary or `too_large` file
-    /// and a patch over [`Limits::max_patch_bytes`].
+    /// a patch over [`Limits::max_patch_bytes`], and one that [`Limits::max_diff_bytes`] has no room
+    /// for.
     pub patch: Option<String>,
     /// The patch was dropped for its length; the line counts are kept.
     pub patch_too_large: bool,
@@ -418,6 +422,7 @@ async fn diff_trees(
     let mut stream = from.diff_stream(to, &EverythingMatcher);
     let mut diff = TreeDiff::default();
     let mut conflict_lines = limits.max_conflict_lines;
+    let mut bytes_left = limits.max_bytes;
     while let Some(entry) = stream.next().await {
         job::check()?;
         if limits.out_of_time() {
@@ -437,13 +442,22 @@ async fn diff_trees(
             before_labels: from.labels(),
             after_labels: to.labels(),
         };
-        let Some(file) = sides.diff(&limits, &mut conflict_lines).await? else {
+        let Some(mut file) = sides.diff(&limits, &mut conflict_lines).await? else {
             diff.truncated = true;
             return Ok(diff);
         };
         diff.additions += file.additions;
         diff.deletions += file.deletions;
         if limits.patches {
+            let patch = file.patch.as_ref().map_or(0, String::len);
+            let conflict = file.conflict.as_ref().map_or(0, ConflictFileData::bytes);
+            match bytes_left.checked_sub(patch + conflict) {
+                Some(left) => bytes_left = left,
+                None => {
+                    file.patch_too_large |= file.patch.take().is_some();
+                    file.conflict = None;
+                }
+            }
             diff.files.push(file);
         }
     }

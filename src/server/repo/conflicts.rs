@@ -71,6 +71,9 @@ use crate::server::repo::snapshot;
 use crate::server::repo::snapshot::ResolveError;
 use crate::server::repo::snapshot::Snapshot;
 
+/// Bytes of a label that count as one line ([`ConflictRegion::line_count`]).
+const LABEL_LINE_BYTES: usize = 256;
+
 /// jj's note on a conflict term without a final newline.
 const NO_ENDING_EOL_COMMENT: &str = "(no terminating newline)";
 
@@ -142,6 +145,19 @@ pub struct ConflictFileData {
 }
 
 impl ConflictFileData {
+    /// The bytes of the regions.
+    pub fn bytes(&self) -> usize {
+        let of = |lines: &[String]| lines.iter().map(|line| line.len() + 24).sum::<usize>();
+        (self.regions.iter())
+            .map(|region| match region {
+                ConflictRegion::Resolved(lines) => of(lines),
+                ConflictRegion::Conflict { sides, bases } => (sides.iter().chain(bases))
+                    .map(|term| of(&term.lines) + 2 * term.label.len())
+                    .sum(),
+            })
+            .sum()
+    }
+
     /// The lines of the regions, each of every term, counting a region without lines as one.
     pub fn line_count(&self) -> usize {
         self.regions.iter().map(ConflictRegion::line_count).sum()
@@ -152,9 +168,10 @@ impl ConflictRegion {
     fn line_count(&self) -> usize {
         let lines = match self {
             Self::Resolved(lines) => lines.len(),
-            Self::Conflict { sides, bases } => {
-                sides.iter().chain(bases).map(|term| term.lines.len()).sum()
-            }
+            // A long label, which each region repeats, counts like the lines it takes the room of.
+            Self::Conflict { sides, bases } => (sides.iter().chain(bases))
+                .map(|term| term.lines.len() + term.label.len() / LABEL_LINE_BYTES)
+                .sum(),
         };
         lines.max(1)
     }

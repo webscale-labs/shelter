@@ -13,6 +13,7 @@
 //! materialized at all.
 
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 use bytes::Bytes;
 use jj_lib::backend::CommitId;
@@ -22,6 +23,7 @@ use jj_lib::conflicts::ConflictMarkerStyle;
 use jj_lib::conflicts::ConflictMaterializeOptions;
 use jj_lib::conflicts::MaterializedFileConflictValue;
 use jj_lib::conflicts::MaterializedTreeValue;
+use jj_lib::conflicts::choose_materialized_conflict_marker_len;
 use jj_lib::conflicts::materialize_merge_result_to_bytes;
 use jj_lib::conflicts::materialize_tree_value;
 use jj_lib::conflicts::resolve_file_executable;
@@ -41,7 +43,11 @@ use crate::server::repo::jj_repo::backend_err;
 use crate::server::repo::job;
 use crate::server::repo::lines;
 use crate::server::repo::merges;
+use crate::server::repo::merges::TooComplex;
 use crate::server::repo::snapshot::Snapshot;
+
+/// What jj writes beside each conflict marker, apart from a label.
+const MARKER_TEXT: usize = 32;
 
 /// Leading bytes of a file that are checked for a NUL byte, as Git does.
 pub const BINARY_SNIFF_BYTES: usize = 8000;
@@ -151,6 +157,7 @@ impl Snapshot {
             let commit = store.get_commit_async(&commit).await.map_err(backend_err)?;
             job::count_reads(job::Reads::Diff);
             let tree = commit.tree();
+            merges::check_width(&tree).await.map_err(backend_err)?;
             let trees = tree.trees().await.map_err(backend_err)?;
             if let Some(dir) = trees.sub_tree_recursive(&path).await.map_err(backend_err)? {
                 let (entries, truncated) = list(&dir, max_entries)?;
@@ -252,7 +259,25 @@ async fn conflict(
 /// `jj diff --git` show it; fails as `too_complex` where that takes too long.
 fn conflict_text(store: &Store, conflict: &MaterializedFileConflictValue) -> ApiResult<Bytes> {
     let project = ShelterBackend::of(store).project().map_err(backend_err)?;
-    lines::Work::default().conflict(project.limits(), &conflict.contents, store.merge_options())?;
+    let limits = project.limits();
+    let conflicts =
+        lines::Work::default().conflict(limits, &conflict.contents, store.merge_options())?;
+    // jj makes the markers longer than any in the file, and writes them and all labels at each
+    // conflict.
+    let marker = choose_materialized_conflict_marker_len(&conflict.contents) + MARKER_TEXT;
+    let terms = conflict.contents.as_slice().len();
+    let labels: usize = conflict
+        .labels
+        .as_slice()
+        .iter()
+        .map(|label| label.len())
+        .sum();
+    let each = marker
+        .saturating_mul(2 * terms + 2)
+        .saturating_add(2 * labels);
+    if conflicts.saturating_mul(each) as u64 > limits.max_diff_side_bytes {
+        return Err(TooComplex::Bytes.into());
+    }
     let options = ConflictMaterializeOptions {
         marker_style: ConflictMarkerStyle::Diff,
         marker_len: None,
@@ -282,6 +307,9 @@ pub(super) async fn diff_content(
             .read_file_bytes(id)
             .await
             .map_err(backend_err)?;
+        if let Some(job) = job::current() {
+            job.read(path, content.len() as u64).map_err(backend_err)?;
+        }
         return Ok((content, Some(file_mode(*executable))));
     }
     let materialized = materialize_tree_value(store, path, value, labels)
@@ -359,7 +387,9 @@ fn decode(bytes: &[u8], cut: bool) -> Option<&str> {
 
 /// The names in the merged directory `dir`, sorted.
 pub(super) fn names(dir: &Merge<Tree>) -> BTreeSet<RepoPathComponentBuf> {
+    let mut seen = HashSet::new();
     dir.iter()
+        .filter(|tree| seen.insert(tree.id()))
         .flat_map(|tree| {
             tree.entries_non_recursive()
                 .map(|entry| entry.name().to_owned())

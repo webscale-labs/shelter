@@ -28,6 +28,7 @@ use crate::server::project::Limits;
 use crate::server::reads;
 use crate::server::repo::merges::{self, TooComplex};
 use crate::server::repo::{job, snapshot::Snapshot};
+use crate::server::storage::ProjectId;
 
 const PATH: &str = "alice/wide";
 
@@ -480,8 +481,9 @@ async fn large_merges_wait_for_memory() {
     let f = pushed(history, "all", &small).await;
     let snapshot = snapshot(&f, |limits| limits.large_merge_bytes = 50_000).await;
     let all = snapshot.project().caches().large_merges.clone();
-    let count = Limits::default().large_merges;
-    (0..count).for_each(|_| all.take(|| true).unwrap());
+    let count = Limits::default().large_merges as u8;
+    let others: Vec<ProjectId> = (0..count).map(|n| ProjectId::new([n; 16])).collect();
+    others.iter().for_each(|&of| all.take(of, || true).unwrap());
     let small = CommitId::from_bytes(&small);
     assert_eq!(snapshot.commit_diff(&small).await.unwrap().files.len(), 1);
     let large = CommitId::from_bytes(&large);
@@ -497,7 +499,7 @@ async fn large_merges_wait_for_memory() {
     };
     let state = f.store.state(limits).await;
     let project = state.registry.get(&f.project_path()).await.unwrap();
-    project.caches().large_merges.take(|| true).unwrap();
+    project.caches().large_merges.take(others[0], || true).unwrap();
     let id = large.hex();
     let refused = reads::diff(&state, &f.project_path(), &id)
         .await
@@ -506,15 +508,20 @@ async fn large_merges_wait_for_memory() {
         (refused.status, refused.code),
         (StatusCode::SERVICE_UNAVAILABLE, "merges_busy")
     );
-    project.caches().large_merges.give_back();
+    project.caches().large_merges.give_back(others[0]);
     let view = reads::diff(&state, &f.project_path(), &id).await.unwrap();
     assert!(!view.too_complex && view.files.len() == 1);
 
-    (0..count).for_each(|_| all.give_back());
+    others.iter().for_each(|&of| all.give_back(of));
     assert_eq!(waiting.await.unwrap().files.len(), 1);
     // It gave its permit back.
-    (0..count).for_each(|_| all.take(|| true).unwrap());
-    assert!(all.take(|| true).is_err());
+    others.iter().for_each(|&of| all.take(of, || true).unwrap());
+    assert!(all.take(others[0], || true).is_err());
+    // The last one is for other projects.
+    others.iter().for_each(|&of| all.give_back(of));
+    (1..count).for_each(|_| all.take(others[0], || true).unwrap());
+    assert!(all.take(others[0], || true).is_err());
+    all.take(others[1], || true).unwrap();
 }
 
 /// A project with the bookmark `hostile`, a merge of crossing merges, which changes `f` itself, with
@@ -575,7 +582,6 @@ async fn a_merge_past_the_limits_is_named_and_the_rest_is_read() {
     };
     for (query, listed) in [
         (vec![("revset", "::hostile")], true),
-        (vec![("revset", "::hostile"), ("path", "f")], true),
         (vec![("revset", "::hostile ~ empty()")], true),
         (vec![("revset", "diff_lines(\"needle\")")], false),
     ] {
@@ -585,6 +591,11 @@ async fn a_merge_past_the_limits_is_named_and_the_rest_is_read() {
         assert_eq!(found.contains(&id), listed, "{query:?} {found:?}");
         assert!(found.contains(&hex::encode(&top)), "{query:?} {found:?}");
     }
+    let page = reads::path_log(&f.state, &f.project_path(), Some("::hostile"), "f", 0, None).await;
+    let found: Vec<String> = (page.unwrap().commits.into_iter())
+        .map(|commit| commit.commit_id)
+        .collect();
+    assert!(found.contains(&id), "{found:?}");
     let (status, _) = read("files/hostile/f", &[]).await;
     assert_eq!(status, StatusCode::OK);
 }
@@ -915,4 +926,145 @@ async fn filters_simplify_a_conflicted_parent() {
     let (theirs, ours) = same.await.unwrap();
     assert_eq!(ours, theirs);
     assert!(!ours.contains(&CommitId::from_bytes(&top)));
+}
+
+/// What jj keeps in memory for one file is counted: the tables of areas nested in each other, and the
+/// markers and labels that it writes at each conflict.
+#[tokio::test]
+async fn one_file_takes_bounded_memory() {
+    let mut history = History::new();
+    let base = history.file(&[], "base\n");
+    let lines = |tag: &str| -> String { (0..60_000).map(|n| format!("{tag}{n:x}\n")).collect() };
+    let nested: String = (0..60).map(|n| format!("{}\n{n}\n", n + 1)).collect();
+    let one = history.file(&[&base], &(nested + &lines("a")));
+    let flat: String = (0..60).map(|n| format!("{n}\n")).collect();
+    let two = history.file(&[&one], &(flat + &lines("b")));
+    let hunks = |tag: &str| -> String { (0..500).map(|n| format!("{tag}\ns{n:x}\n")).collect() };
+    let marked = |tag: &str| "<".repeat(100_000) + "\n" + &hunks(tag);
+    let [old, left, right] = ["b", "c", "d"].map(marked);
+    let marker = history.conflict(&[&two], &[left, old, right]);
+    let trees = ["c", "b", "d"].map(|tag| history.objects.tree(&[("f", hunks(tag).as_bytes())]));
+    let labels = ["x", "y", "z"].map(|label| label.repeat(100_000));
+    let headers = format!(
+        "jj:trees {}\njj:conflict-labels {}\n",
+        trees.each_ref().map(hex::encode).join(" "),
+        labels.join("\n ")
+    );
+    let labeled = history.commit(&[&marker], &trees[0], &headers);
+    let f = pushed(history, "side", &labeled).await;
+    for commit in [&two, &marker, &labeled] {
+        let resource = format!("diff/{}", hex::encode(commit));
+        let (status, body) = f.rest(&f.alice, "GET", &resource, &[], None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["files"][0]["tooLarge"], true, "{resource}");
+    }
+    let resource = format!("conflicts/{}/f", hex::encode(&labeled));
+    let reply = f.rest_reply(&f.alice, "GET", &resource, &[], None).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(reply.body.len() < 20 << 20, "{}", reply.body.len());
+}
+
+/// The patches of a diff share one budget. Those after it are only counted.
+#[tokio::test]
+async fn a_diff_carries_a_bounded_answer() {
+    let mut history = History::new();
+    let base = history.file(&[], "base\n");
+    let text = "0123456789\n".repeat(1_000);
+    let names: Vec<String> = (0..10).map(|n| n.to_string()).collect();
+    let files: Vec<(&str, &[u8])> = names
+        .iter()
+        .map(|name| (name.as_str(), text.as_bytes()))
+        .collect();
+    let tree = history.objects.tree(&files);
+    let top = history.commit(&[&base], &tree, "");
+    let f = pushed(history, "main", &top).await;
+    let snapshot = snapshot(&f, |limits| limits.max_diff_bytes = 40_000).await;
+    let diff = snapshot.commit_diff(&CommitId::from_bytes(&top)).await;
+    let files = diff.unwrap().files;
+    let patches = files.iter().filter(|file| file.patch.is_some()).count();
+    assert!((2..5).contains(&patches), "{patches}");
+    let added: Vec<_> = files.iter().filter(|file| file.additions == 1_000).collect();
+    assert_eq!(added.len(), 10);
+    assert!(added.iter().all(|file| file.patch.is_some() != file.patch_too_large));
+}
+
+/// Few objects can make very many folders, whose paths jj all holds at once.
+#[tokio::test]
+async fn folders_count_with_their_paths() {
+    let mut history = History::new();
+    let base = history.file(&[], "base\n");
+    let mut tree = history.objects.tree(&[("f", b"x\n")]);
+    let names: Vec<String> = (0..10).map(|n| n.to_string()).collect();
+    for _ in 0..3 {
+        let entries: Vec<(&str, &str, &[u8])> = names
+            .iter()
+            .map(|name| ("40000", name.as_str(), &tree[..]))
+            .collect();
+        tree = history.objects.tree_entries(&entries);
+    }
+    for n in 0..15 {
+        let name = format!("{n:x}").repeat(250);
+        tree = (history.objects).tree_entries(&[("40000", name.as_str(), &tree[..])]);
+    }
+    let top = history.commit(&[&base], &tree, "");
+    let f = pushed(history, "main", &top).await;
+    let top = CommitId::from_bytes(&top);
+    let diff = snapshot(&f, |_| {}).await.commit_diff(&top).await.unwrap();
+    assert_eq!(diff.changed, 1_001);
+    let little = snapshot(&f, |limits| limits.max_merge_bytes = 1 << 20).await;
+    let refused = little.commit_diff(&top).await.unwrap_err();
+    assert_eq!(refused.code, "too_complex");
+    // One folder after another is small.
+    assert!(little.archive(&top, "x").await.is_ok());
+}
+
+/// jj compares each pair of commits for these functions.
+#[tokio::test]
+async fn point_functions_take_few_commits() {
+    let mut history = History::new();
+    let mut head = history.file(&[], "base\n");
+    let tree = history.objects.tree(&[("f", b"base\n")]);
+    for _ in 0..1_100 {
+        head = history.commit(&[&head], &tree, "");
+    }
+    let f = pushed(history, "main", &head).await;
+    for function in ["fork_point", "merge_point"] {
+        for (of, expected) in [
+            ("all()", StatusCode::BAD_REQUEST),
+            ("latest(all(), 3)", StatusCode::OK),
+        ] {
+            let revset = format!("{function}({of})");
+            let query = [("revset", revset.as_str())];
+            let (status, body) = f.rest(&f.alice, "GET", "log", &query, None).await;
+            assert_eq!(status, expected, "{revset} {body}");
+        }
+    }
+}
+
+/// Jobs of a project that wait for each other leave the server's permits to other projects.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_project_leaves_room_for_others() {
+    let mut history = History::new();
+    let base = history.file(&[], "base\n");
+    let f = pushed(history, "main", &base).await;
+    let snapshot = Arc::new(snapshot(&f, |_| {}).await);
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let stopped = Arc::new(std::sync::Mutex::new(stopped));
+    let jobs: Vec<_> = (0..Limits::default().jj_jobs)
+        .map(|_| {
+            let (snapshot, stopped) = (snapshot.clone(), stopped.clone());
+            tokio::spawn(async move {
+                let wait = move |_: &Arc<ReadonlyRepo>| stopped.lock().unwrap().recv().is_err();
+                snapshot.with_repo(wait).await
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let limits = Limits::default();
+    let free = snapshot.project().caches().jj_jobs.available_permits();
+    assert_eq!(free, limits.jj_jobs - limits.jj_project_jobs);
+    drop(stop);
+    for job in jobs {
+        job.await.unwrap().unwrap();
+    }
 }

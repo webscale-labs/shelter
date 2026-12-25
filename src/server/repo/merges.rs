@@ -35,6 +35,7 @@ use std::sync::atomic::Ordering;
 use bstr::BString;
 use futures::FutureExt as _;
 use futures::StreamExt as _;
+use futures::TryStreamExt as _;
 use jj_lib::backend::BackendError;
 use jj_lib::backend::BackendResult;
 use jj_lib::backend::CommitId;
@@ -123,6 +124,9 @@ impl TooComplex {
     }
 }
 
+/// Commits that `fork_point()` and `merge_point()` take.
+const MAX_POINTS: usize = 1_000;
+
 /// The code of a refusal by a limit of merges.
 pub const TOO_COMPLEX: &str = "too_complex";
 
@@ -169,12 +173,15 @@ async fn resolve(tree: MergedTree) -> BackendResult<MergedTree> {
 }
 
 /// Trees of more terms than this are counted before jj lists, compares, or merges them.
-const FEW_TERMS: usize = 32;
+const FEW_TERMS: usize = 8;
 
 /// Memory that jj takes for each term of an entry.
 const ENTRY_BYTES: u64 = 128;
 
-/// Steps ([`Limits::max_line_steps`]) of comparing two terms of an entry.
+/// Steps ([`Limits::max_line_steps`]) of looking at one term of an entry, whether they differ or not.
+const ENTRY_STEPS: u64 = 100;
+
+/// Steps of comparing two terms of an entry.
 const TERM_STEPS: u64 = 8;
 
 /// Fails with [`TooComplex`] if `tree` has too many conflicts of too many sides to list it or to
@@ -217,6 +224,7 @@ async fn width(tree: &MergedTree, merging: bool) -> BackendResult<()> {
             }
         }
         let all = entries.len() as u64;
+        steps += terms * all * ENTRY_STEPS;
         let mut conflicts = 0;
         for (name, mut values) in entries {
             // The terms add up to one, also with those that lack the entry.
@@ -838,8 +846,8 @@ pub fn guard(
             filter: inner(filter),
         },
         E::Roots(of) => E::Roots(inner(of)),
-        E::ForkPoint(of) => E::ForkPoint(inner(of)),
-        E::MergePoint(of) => E::MergePoint(inner(of)),
+        E::ForkPoint(of) => E::ForkPoint(few(repo, "fork_point", &inner(of))),
+        E::MergePoint(of) => E::MergePoint(few(repo, "merge_point", &inner(of))),
         E::Bisect(of) => E::Bisect(inner(of)),
         E::HasSize { candidates, count } => E::HasSize {
             candidates: inner(candidates),
@@ -871,6 +879,34 @@ pub fn guard(
         E::Intersection(a, b) => E::Intersection(inner(a), inner(b)),
         E::Difference(a, b) => E::Difference(inner(a), inner(b)),
     })
+}
+
+/// The commits of `expression`, for a function of jj whose work grows with the square of their
+/// number, and which nothing interrupts. More than [`MAX_POINTS`] end the job.
+fn few(
+    repo: &Arc<ReadonlyRepo>,
+    function: &str,
+    expression: &Arc<ResolvedRevsetExpression>,
+) -> Arc<ResolvedRevsetExpression> {
+    let found = expression
+        .clone()
+        .evaluate(repo.as_ref())
+        .and_then(|found| {
+            let found = found.stream().take(MAX_POINTS + 1);
+            pollster::block_on(found.try_collect::<Vec<CommitId>>())
+        });
+    match found {
+        Ok(ids) if ids.len() <= MAX_POINTS => RevsetExpression::commits(ids),
+        Ok(_) => {
+            job::fail(ApiError::bad_request(
+                "bad_revset",
+                format!("{function}() takes up to {MAX_POINTS} commits here"),
+            ));
+            RevsetExpression::none()
+        }
+        // The same error comes again when jj evaluates it.
+        Err(_) => expression.clone(),
+    }
 }
 
 /// `predicate`, which merges the parents of a commit, with the limits of this module. An extension
@@ -917,7 +953,7 @@ impl RevsetFilterExtension for Changes {
                 Err(err) if TooComplex::of(&err).is_some() => {
                     self.complex.store(true, Ordering::Relaxed);
                     match self.lines {
-                        None => self.differs_from_each_parent(commit).await,
+                        None => self.differs(commit).await,
                         Some(_) => Ok(false),
                     }
                 }
@@ -932,9 +968,23 @@ impl RevsetFilterExtension for Changes {
 }
 
 impl Changes {
+    /// Whether `commit`, which is too complex for [`Changes::matches`], differs from each parent. Where
+    /// that is too much work too, only the whole trees tell.
+    async fn differs(&self, commit: &Commit) -> BackendResult<bool> {
+        match self.differs_from_each_parent(commit).await {
+            Err(err) if TooComplex::of(&err).is_some() => {
+                let parents = commit.parents().await?;
+                let mut parents = parents.iter();
+                Ok(parents.all(|parent| parent.tree_ids() != commit.tree_ids()))
+            }
+            found => found,
+        }
+    }
+
     /// jj's `has_diff_from_parent` and `matches_diff_from_parent`.
     async fn matches(&self, commit: &Commit) -> BackendResult<bool> {
         job::check().map_err(|err| BackendError::Other(err.into()))?;
+        job::forget_folders(self.repo.store());
         let parents = commit.parents().await?;
         if let [parent] = parents.as_slice() {
             let unchanged = commit.tree_ids() == parent.tree_ids();
@@ -987,6 +1037,8 @@ impl Changes {
         for parent in commit.parents().await? {
             let to = commit.tree();
             let from = parent.tree();
+            check_width(&to).await?;
+            check_width(&from).await?;
             match from.diff_stream(&to, self.files.as_ref()).next().await {
                 Some(entry) => entry.values.map(drop)?,
                 None => return Ok(false),
