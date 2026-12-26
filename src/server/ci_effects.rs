@@ -1293,6 +1293,93 @@ pub async fn retry_project_effect(
     })
 }
 
+/// Re-queues a previously passed effect job's commit on its bookmark as a manual rollback
+/// (maintainers only).
+#[treat::rpc(browser)]
+pub async fn rollback_project_effect(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    job_id: i64,
+) -> ApiResult<EffectRunView> {
+    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
+    let project = state.registry.get(&project_path).await?;
+    let pid = crate::server::proposals::rows::project_id(&project);
+    if !can_maintain(&state.db, &pid, viewer.user()).await? {
+        return Err(ApiError::forbidden(
+            "Only project maintainers can trigger effect rollbacks",
+        ));
+    }
+    #[derive(FromQueryResult)]
+    struct Orig {
+        commit_id: String,
+        status: String,
+        bookmark: Option<String>,
+        effect_name: Option<String>,
+        no_supersede: i64,
+        target_system: String,
+    }
+    let orig = Orig::find_by_statement(statement(
+        "SELECT commit_id, status, bookmark, effect_name, no_supersede, target_system
+         FROM sandbox_jobs WHERE id = ? AND project_id = ? AND kind = 'effect'",
+        [job_id.into(), pid.as_str().into()],
+    ))
+    .one(&state.db)
+    .await?
+    .ok_or_else(|| ApiError::not_found("effect_not_found", "Effect job not found"))?;
+
+    if orig.status != "passed" {
+        return Err(ApiError::conflict(
+            "effect_not_rollbackable",
+            format!(
+                "Only previously passed effect runs can be rolled back to (status: '{}')",
+                orig.status
+            ),
+        ));
+    }
+    let effect_name = orig.effect_name.unwrap_or_else(|| "effect".to_owned());
+    let rollback_key = format!("rollback:{job_id}:{}", now_millis());
+    state
+        .db
+        .execute_raw(statement(
+            "INSERT INTO sandbox_jobs
+                 (project_id, kind, job_key, commit_id, target_system, bookmark, effect_name, no_supersede)
+             VALUES (?, 'effect', ?, ?, ?, ?, ?, ?)",
+            [
+                pid.as_str().into(),
+                rollback_key.as_str().into(),
+                orig.commit_id.as_str().into(),
+                orig.target_system.as_str().into(),
+                orig.bookmark.as_deref().into(),
+                effect_name.as_str().into(),
+                orig.no_supersede.into(),
+            ],
+        ))
+        .await?;
+    state.runner_hub.notify_jobs();
+
+    let new_id: i64 = state
+        .db
+        .query_one_raw(statement(
+            "SELECT id FROM sandbox_jobs WHERE project_id = ? AND kind = 'effect' AND job_key = ?",
+            [pid.as_str().into(), rollback_key.as_str().into()],
+        ))
+        .await?
+        .and_then(|r| r.try_get_by_index(0).ok())
+        .unwrap_or(0);
+    Ok(EffectRunView {
+        id: new_id,
+        effect_name,
+        bookmark: orig.bookmark,
+        commit_id: orig.commit_id,
+        status: "queued".to_owned(),
+        no_supersede: orig.no_supersede != 0,
+        target_system: orig.target_system,
+        log: None,
+        result: None,
+    })
+}
+
 /// Keeps `DateTime<Utc>` in scope for generated schema docs if needed.
 #[allow(dead_code)]
 fn _now() -> DateTime<Utc> {

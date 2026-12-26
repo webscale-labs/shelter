@@ -142,6 +142,17 @@ pub struct ScipProjectStatusView {
     pub package_mappings: Vec<ScipPackageMappingView>,
 }
 
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScipSymbolSearchMatch {
+    pub symbol: String,
+    pub display_name: String,
+    pub relative_path: String,
+    /// 1-based line number suitable for `#L{line}` code links.
+    pub line: i32,
+    pub commit_id: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredFileOccurrences {
     relative_path: String,
@@ -734,6 +745,116 @@ pub(crate) async fn project_status_inner(
     }
 }
 
+/// Extracts a concise human-readable display name from a SCIP symbol string.
+pub fn scip_symbol_display_name(symbol: &str) -> String {
+    let descriptor = parse_scip_symbol(symbol)
+        .map(|p| p.descriptor)
+        .unwrap_or_else(|| symbol.to_owned());
+    let cleaned = descriptor
+        .trim_end_matches('.')
+        .trim_end_matches('#')
+        .trim_end_matches("()")
+        .replace("().", ".")
+        .replace('#', "::")
+        .replace('/', "::");
+    let trimmed = cleaned.trim_matches(':');
+    if trimmed.is_empty() {
+        symbol.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) async fn search_symbols_in_project(
+    state: &AppState,
+    project_id: &ProjectId,
+    raw_query: &str,
+    limit: usize,
+) -> ApiResult<Vec<ScipSymbolSearchMatch>> {
+    let query = raw_query
+        .trim()
+        .trim_start_matches('#')
+        .to_ascii_lowercase();
+    if query.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let max_results = limit.clamp(1, 25);
+    let latest_commit: Option<String> = state
+        .db
+        .query_one_raw(statement(
+            "SELECT commit_id FROM shelter_scip_commits
+             WHERE project_id = ? AND status = 'indexed'
+             ORDER BY indexed_at DESC LIMIT 1",
+            [project_id.as_str().into()],
+        ))
+        .await?
+        .and_then(|r| r.try_get_by_index(0).ok());
+
+    let Some(commit_id) = latest_commit else {
+        return Ok(Vec::new());
+    };
+    let Some(map) = load_symbol_map(&state.data_dir, project_id, &commit_id) else {
+        return Ok(Vec::new());
+    };
+
+    // Rank: exact leaf match (0), prefix of leaf name (1), prefix of display name (2), substring (3).
+    let mut ranked: Vec<(u8, String, ScipSymbolSearchMatch)> = Vec::new();
+    for (symbol, defs) in &map.definitions {
+        let Some(first) = defs.first() else {
+            continue;
+        };
+        let display_name = scip_symbol_display_name(symbol);
+        let lower_full = display_name.to_ascii_lowercase();
+        let leaf = lower_full
+            .rsplit([':', '.', '/'])
+            .next()
+            .unwrap_or(lower_full.as_str());
+        let rank = if leaf == query {
+            0
+        } else if leaf.starts_with(&query) {
+            1
+        } else if lower_full.starts_with(&query) {
+            2
+        } else if lower_full.contains(&query) {
+            3
+        } else {
+            continue;
+        };
+        ranked.push((
+            rank,
+            lower_full,
+            ScipSymbolSearchMatch {
+                symbol: symbol.clone(),
+                display_name,
+                relative_path: first.relative_path.clone(),
+                line: first.start_line.saturating_add(1),
+                commit_id: commit_id.clone(),
+            },
+        ));
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(ranked
+        .into_iter()
+        .take(max_results)
+        .map(|(_, _, m)| m)
+        .collect())
+}
+
+/// Browser RPC: searches indexed SCIP symbol definitions in the project's latest index
+/// (backing `#symbol` search in the command palette).
+#[treat::rpc(browser)]
+pub async fn scip_search_symbols(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    query: String,
+    limit: Option<u64>,
+) -> ApiResult<Vec<ScipSymbolSearchMatch>> {
+    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
+    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
+    search_symbols_in_project(state, &project_row.id, &query, limit.unwrap_or(12) as usize).await
+}
+
 /// Browser RPC: returns SCIP occurrences for a file at `commit_id` (or nearest indexed ancestor).
 #[treat::rpc(browser)]
 pub async fn scip_file_occurrences(
@@ -991,5 +1112,14 @@ mod tests {
         assert_eq!(defs[0].commit_id, dep_hex);
         assert_eq!(defs[0].relative_path, "lib.rs");
         assert_eq!(defs[0].start_line, 0);
+
+        // Symbol search ranks leaf matches accurately and returns 1-based line numbers.
+        let hits = search_symbols_in_project(&f_dep.state, &dep_id, "#ver", 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].display_name, "verify");
+        assert_eq!(hits[0].relative_path, "lib.rs");
+        assert_eq!(hits[0].line, 1);
     }
 }

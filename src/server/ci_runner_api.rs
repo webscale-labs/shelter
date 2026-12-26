@@ -24,10 +24,11 @@ use parking_lot::Mutex;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, EntityTrait as _, FromQueryResult};
 use shelter_proto::runner::{
     ArtifactUploadResponse, ClaimedJob, CompleteRequest, CompleteResponse, DEFAULT_LEASE_TTL_SECS,
-    DEFAULT_POLL_TIMEOUT_SECS, ExtraFetchHostRef, FetchCredentialRuleRef, FetchCredentialsRef,
-    HeartbeatRequest, HeartbeatResponse, JobLimits, LEASE_TOKEN_PREFIX, PinnedTreeRef, PollRequest,
-    ProgressRequest, ProgressResponse, RUNNER_API_PREFIX, RunnerJobKind, RunnerJobStatus,
-    SshCertRequest, SshCertResponse, normalize_labels, normalize_systems,
+    DEFAULT_POLL_TIMEOUT_SECS, EffectCredentialRuleRef, EffectHostEntryRef, EffectJobConfig,
+    ExtraFetchHostRef, FetchCredentialRuleRef, FetchCredentialsRef, HeartbeatRequest,
+    HeartbeatResponse, JobLimits, LEASE_TOKEN_PREFIX, PinnedTreeRef, PollRequest, ProgressRequest,
+    ProgressResponse, RUNNER_API_PREFIX, RunnerJobKind, RunnerJobStatus, SshCertRequest,
+    SshCertResponse, normalize_labels, normalize_systems,
 };
 use tokio::sync::{Notify, watch};
 use treat::axum::body::Body;
@@ -226,6 +227,7 @@ struct LeasedJobRow {
     lease_token_hash: Option<String>,
     attempt: i64,
     bookmark: Option<String>,
+    effect_name: Option<String>,
 }
 
 async fn authenticate_lease(
@@ -253,7 +255,7 @@ async fn authenticate_lease(
     let row = LeasedJobRow::find_by_statement(statement(
         "SELECT id, project_id, kind, commit_id, before_commit, proposal_id, proposal_number,
                 status, target_system, required_labels, runner_id, lease_token_hash, attempt,
-                bookmark
+                bookmark, effect_name
          FROM sandbox_jobs WHERE id = ?",
         [job_id.into()],
     ))
@@ -426,7 +428,7 @@ async fn try_claim_job(
     let candidates = LeasedJobRow::find_by_statement(statement(
         "SELECT id, project_id, kind, commit_id, before_commit, proposal_id, proposal_number,
                 status, target_system, required_labels, runner_id, lease_token_hash, attempt,
-                bookmark
+                bookmark, effect_name
          FROM sandbox_jobs
          WHERE status = 'queued'
            AND (?1 IS NULL OR project_id = ?1)
@@ -609,6 +611,83 @@ async fn try_claim_job(
                     .collect(),
             });
 
+        let effect = if kind == RunnerJobKind::Effect {
+            if let Ok(Some(proj_model)) =
+                crate::server::entities::project::Entity::find_by_id(job.project_id.clone())
+                    .one(&state.db)
+                    .await
+            {
+                let settings =
+                    crate::server::ssh_ca::effective_deploy_settings(&state.db, &proj_model)
+                        .await
+                        .unwrap_or_else(|_| crate::server::ssh_ca::EffectiveDeploySettings {
+                            deploy_bookmarks: vec![proj_model.default_bookmark.clone()],
+                            ssh_principals: Vec::new(),
+                            known_hosts: String::new(),
+                            allowed_deploy_hosts: Vec::new(),
+                            effect_timeout_secs: 600,
+                            dry_run_ssh_enabled: false,
+                            dry_run_ssh_principals: Vec::new(),
+                        });
+                let decrypted =
+                    crate::server::secrets::decrypt_for_job(state, &job.project_id, false)
+                        .await
+                        .unwrap_or_default();
+                let plan = crate::server::ci_effects::build_effect_secrets_plan(
+                    &decrypted,
+                    &lease_token,
+                    false,
+                )
+                .ok();
+                let (secrets_json, enters_vm_secrets, http_rules) = match plan {
+                    Some(p) => (
+                        p.secrets_json,
+                        p.enters_vm_secrets,
+                        p.http_rules
+                            .into_iter()
+                            .filter(|r| r.host != "shelter.internal")
+                            .map(|r| EffectCredentialRuleRef {
+                                rule_id: r.rule_id,
+                                secret_name: r.secret_name,
+                                host: r.host,
+                                header: r.header,
+                                placeholder: r.placeholder,
+                                real_value: r.real_value,
+                                allow_plain_http: r.allow_plain_http,
+                            })
+                            .collect(),
+                    ),
+                    None => ("{}".to_owned(), Vec::new(), Vec::new()),
+                };
+                Some(EffectJobConfig {
+                    effect_name: job
+                        .effect_name
+                        .clone()
+                        .unwrap_or_else(|| "default".to_owned()),
+                    bookmark: job.bookmark.clone(),
+                    timeout_secs: u64::try_from(settings.effect_timeout_secs.max(60))
+                        .unwrap_or(600),
+                    allowed_deploy_hosts: settings
+                        .allowed_deploy_hosts
+                        .into_iter()
+                        .map(|h| EffectHostEntryRef {
+                            host: h.host,
+                            allow_private: h.allow_private,
+                        })
+                        .collect(),
+                    known_hosts: settings.known_hosts,
+                    secrets_json,
+                    enters_vm_secrets,
+                    http_rules,
+                    ssh_enabled: !settings.ssh_principals.is_empty(),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         return Ok(Some(ClaimedJob {
             job_id: job.id.to_string(),
             kind,
@@ -624,6 +703,7 @@ async fn try_claim_job(
             pinned_trees,
             extra_fetch_hosts,
             fetch_credentials,
+            effect,
             packages_to_build: Vec::new(),
             allow_cache_publish,
             read_write_build_cache,
@@ -1086,6 +1166,19 @@ pub async fn handle_complete(
         .then(|| req.image_id.clone())
         .flatten();
 
+    let valid_result_json = if job.kind == "effect" {
+        req.result_json
+            .as_deref()
+            .filter(|raw| raw.len() <= 64 * 1024)
+            .and_then(|raw| {
+                serde_json::from_str::<crate::server::ci_effects::EffectResultSummary>(raw)
+                    .ok()
+                    .and_then(|summary| serde_json::to_string(&summary).ok())
+            })
+    } else {
+        None
+    };
+
     if let Err(err) = state
         .db
         .execute_raw(statement(
@@ -1097,6 +1190,7 @@ pub async fn handle_complete(
                  image_id = ?,
                  build_graph = ?,
                  eval_stats = ?,
+                 result_json = COALESCE(?, result_json),
                  lease_expires_at = NULL
              WHERE id = ? AND status = 'running'",
             [
@@ -1110,6 +1204,7 @@ pub async fn handle_complete(
                     .as_ref()
                     .and_then(ci_automation::Manifest::stats_json)
                     .into(),
+                valid_result_json.as_deref().into(),
                 job.id.into(),
             ],
         ))
@@ -1725,6 +1820,7 @@ mod tests {
             manifest_json: Some(manifest_json),
             report_json: None,
             graph_json: None,
+            result_json: None,
             log_tail: "built ok\n".into(),
             elapsed_ms: Some(1234),
             image_id: Some("img-arm".into()),

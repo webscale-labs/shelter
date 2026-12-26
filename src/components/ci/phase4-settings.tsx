@@ -23,6 +23,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { scratchHref } from "@/lib/project-route";
 
 const WEEKDAYS: { value: string; label: string }[] = [
   { value: "", label: "Every day (daily)" },
@@ -346,7 +347,9 @@ export function ReproducibilityAndScipSection({ path }: { path: string }) {
               <li key={s.id} className="space-y-1.5 px-2.5 py-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-semibold">Scratch #{s.id}</span>
+                    <a href={scratchHref(path, s.id)} className="font-semibold text-accent hover:underline">
+                      Scratch #{s.id}
+                    </a>
                     <Badge
                       size="sm"
                       tone={

@@ -153,6 +153,81 @@ pub struct FetchCredentialsRef {
     pub rules: Vec<FetchCredentialRuleRef>,
 }
 
+/// Allowed target host for a Hercules CI effect job (with optional admin-approved private host).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectHostEntryRef {
+    pub host: String,
+    #[serde(default)]
+    pub allow_private: bool,
+}
+
+/// Placeholder-substituting HTTP credential rule for a remote effect execution.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectCredentialRuleRef {
+    pub rule_id: String,
+    pub secret_name: String,
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub placeholder: String,
+    pub real_value: String,
+    #[serde(default)]
+    pub allow_plain_http: bool,
+}
+
+impl std::fmt::Debug for EffectCredentialRuleRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EffectCredentialRuleRef")
+            .field("rule_id", &self.rule_id)
+            .field("secret_name", &self.secret_name)
+            .field("host", &self.host)
+            .field("header", &self.header)
+            .field("placeholder", &"<placeholder>")
+            .field("real_value", &"<redacted>")
+            .field("allow_plain_http", &self.allow_plain_http)
+            .finish()
+    }
+}
+
+/// Effect execution plan delivered transiently to a trusted remote runner for `RunnerJobKind::Effect`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectJobConfig {
+    pub effect_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bookmark: Option<String>,
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub allowed_deploy_hosts: Vec<EffectHostEntryRef>,
+    #[serde(default)]
+    pub known_hosts: String,
+    /// Rendered `HERCULES_CI_SECRETS_JSON` containing placeholders for HTTP secrets and values
+    /// only for explicitly-opted `File` secrets.
+    pub secrets_json: String,
+    /// Names of `File`-kind secrets whose real values entered the VM (surfaced in warnings).
+    #[serde(default)]
+    pub enters_vm_secrets: Vec<String>,
+    #[serde(default)]
+    pub http_rules: Vec<EffectCredentialRuleRef>,
+    /// Whether the runner should request a single-use SSH CA certificate via `/ssh-cert`.
+    #[serde(default)]
+    pub ssh_enabled: bool,
+}
+
+impl std::fmt::Debug for EffectJobConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EffectJobConfig")
+            .field("effect_name", &self.effect_name)
+            .field("bookmark", &self.bookmark)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("allowed_deploy_hosts", &self.allowed_deploy_hosts)
+            .field("enters_vm_secrets", &self.enters_vm_secrets)
+            .field("http_rules", &self.http_rules)
+            .field("ssh_enabled", &self.ssh_enabled)
+            .field("secrets_json", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Response body of `POST /api/v1/runner/poll` when a job is claimed (HTTP 200).
 /// HTTP 204 No Content means no matching job became available before the poll window elapsed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +259,9 @@ pub struct ClaimedJob {
     /// Optional host-side proxy credentials for private source inputs (trusted runners only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch_credentials: Option<FetchCredentialsRef>,
+    /// Effect execution configuration (present only for `RunnerJobKind::Effect` on trusted runners).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<EffectJobConfig>,
     /// Optional pre-computed package derivation paths to build (empty means runner derives from manifest).
     #[serde(default)]
     pub packages_to_build: Vec<String>,
@@ -252,6 +330,9 @@ pub struct CompleteRequest {
     /// Structured derivation build graph JSON, if collected.
     #[serde(default)]
     pub graph_json: Option<String>,
+    /// Structured effect result summary JSON (for `RunnerJobKind::Effect`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_json: Option<String>,
     /// Final log tail (clamped by server to `MAX_LOG_BYTES`).
     #[serde(default)]
     pub log_tail: String,
@@ -420,6 +501,7 @@ mod tests {
             pinned_trees: vec![],
             extra_fetch_hosts: vec![],
             fetch_credentials: None,
+            effect: None,
             packages_to_build: vec![],
             allow_cache_publish: true,
             read_write_build_cache: true,

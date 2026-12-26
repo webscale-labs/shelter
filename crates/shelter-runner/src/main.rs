@@ -4,6 +4,7 @@ mod archive;
 mod backend;
 mod client;
 mod pins;
+mod ssh_agent;
 mod worker;
 
 use std::path::PathBuf;

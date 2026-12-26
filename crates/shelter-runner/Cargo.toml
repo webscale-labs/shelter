@@ -18,10 +18,13 @@ async-trait.workspace = true
 base64 = "0.22"
 bytes.workspace = true
 clap.workspace = true
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
 filetime = "0.2"
+getrandom = "0.4"
 reqwest = { workspace = true, features = ["json", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
+ssh-key = { version = "0.6.7", default-features = false, features = ["std", "ed25519", "p256", "p384", "rsa"] }
 tar = "0.4"
 tempfile = "3"
 tokio.workspace = true

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use shelter_proto::pins::{ExtraFetchHost, GitPin, GitlabPin, SourcehutPin};
-use shelter_proto::runner::{FetchCredentialsRef, RunnerJobStatus};
+use shelter_proto::runner::{EffectJobConfig, FetchCredentialsRef, RunnerJobStatus};
 use tokio::io::AsyncWrite;
 
 /// A validated GitHub source pin fetched by the sandbox's network stage.
@@ -78,6 +78,25 @@ pub struct CheckOutcome {
     pub graph_json: Option<String>,
 }
 
+/// Parameters for running a single Hercules CI effect inside an isolated effects sandbox.
+pub struct EffectRunSpec<'a> {
+    pub source: &'a Path,
+    pub project_path: &'a str,
+    pub commit_id: &'a str,
+    pub config: &'a EffectJobConfig,
+    pub ssh_agent_socket: &'a Path,
+}
+
+/// Outcome of running a Hercules CI effect inside an effects sandbox.
+#[derive(Clone, Debug)]
+pub struct EffectRunOutcome {
+    pub status: RunnerJobStatus,
+    pub exit_code: Option<i32>,
+    pub log: String,
+    /// `(rule_id, hit_count)` observed by the host-side egress proxy.
+    pub credential_hits: Vec<(String, u64)>,
+}
+
 /// Callback invoked with live log text and optional serialized `BuildGraph` JSON while checks run.
 pub type ProgressCallback<'a> = &'a mut (dyn FnMut(&str, Option<&str>) + Send);
 
@@ -95,6 +114,12 @@ pub trait SandboxBackend: Send + Sync {
 
     /// Starts an isolated session with `spec.source` mounted read-only and locked inputs imported.
     async fn start(&self, spec: BackendSessionSpec<'_>) -> anyhow::Result<Box<dyn SandboxSession>>;
+
+    /// Executes a Hercules CI effect inside an isolated effects sandbox with host-side secret
+    /// placeholder substitution and an ephemeral host-side SSH agent over vsock.
+    async fn run_effect(&self, _spec: EffectRunSpec<'_>) -> anyhow::Result<EffectRunOutcome> {
+        anyhow::bail!("This sandbox backend does not support Hercules CI effect execution")
+    }
 }
 
 /// One live isolated sandbox session for a single CI job.
@@ -177,13 +202,17 @@ pub fn host_nix_system() -> &'static str {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod linux_playpen {
+    use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use anyhow::Context as _;
     use async_trait::async_trait;
-    use playpen::CgroupMode;
-    use playpen::egress::{CredentialRule, HostPattern};
+    use playpen::egress::{CredentialRule, EgressPolicy, HostPattern, Secret};
+    use playpen::{
+        CgroupMode, ExecOptions, Image, Mount, Network, Runtime,
+        RuntimeConfig as PlaypenRuntimeConfig, SandboxSetup, SandboxSpec, SlotKind,
+    };
     use playpen_nix::{
         CacheLimits, CacheScope, CheckStatus, ExtraFetchHost as PlaypenExtraHost,
         FetchCredentials, GitPin as PlaypenGitPin, GithubPin, GitlabPin as PlaypenGitlabPin,
@@ -194,8 +223,9 @@ mod linux_playpen {
     use tokio::io::AsyncWrite;
 
     use super::{
-        BackendSessionSpec, CacheMode, CgroupSelection, CheckOutcome, EvalFailure, EvalOutput,
-        PlaypenBackendConfig, ProgressCallback, SandboxBackend, SandboxSession, host_nix_system,
+        BackendSessionSpec, CacheMode, CgroupSelection, CheckOutcome, EffectRunOutcome,
+        EffectRunSpec, EvalFailure, EvalOutput, PlaypenBackendConfig, ProgressCallback,
+        SandboxBackend, SandboxSession, host_nix_system,
     };
 
     fn map_status(status: CheckStatus) -> RunnerJobStatus {
@@ -210,6 +240,8 @@ mod linux_playpen {
     /// Linux microVM sandbox backend powered by `playpen-nix` (`/dev/kvm` + `ci-guest.image`).
     pub struct PlaypenBackend {
         nix: NixRunner,
+        vmm: PathBuf,
+        image: PathBuf,
         state_dir: PathBuf,
         system: &'static str,
     }
@@ -222,8 +254,8 @@ mod linux_playpen {
                 CgroupSelection::Path(path) => CgroupMode::Path(path),
             };
             let nix = NixRunner::open(RunnerConfig {
-                vmm: cfg.vmm,
-                image: cfg.image,
+                vmm: cfg.vmm.clone(),
+                image: cfg.image.clone(),
                 state_dir: cfg.state_dir.clone(),
                 cgroups,
                 limits: Limits {
@@ -240,6 +272,8 @@ mod linux_playpen {
             .context("could not initialize Playpen microVM runner")?;
             Ok(Self {
                 nix,
+                vmm: cfg.vmm,
+                image: cfg.image,
                 state_dir: cfg.state_dir,
                 system: host_nix_system(),
             })
@@ -372,6 +406,144 @@ mod linux_playpen {
                 })
                 .await?;
             Ok(Box::new(PlaypenSession(session)))
+        }
+
+        async fn run_effect(&self, spec: EffectRunSpec<'_>) -> anyhow::Result<EffectRunOutcome> {
+            let effects_state = self.state_dir.join("effects-runtime");
+            std::fs::create_dir_all(&effects_state)?;
+            let mut rt_cfg = PlaypenRuntimeConfig::new(&effects_state);
+            rt_cfg.vmm_binary = self.vmm.clone();
+            rt_cfg.enable_ssh_agent = true;
+            rt_cfg.fs_slots = vec![SlotKind::ReadOnly, SlotKind::ReadOnly];
+            let runtime = Runtime::new(rt_cfg).context("start Playpen effects runtime")?;
+
+            let mut policy = EgressPolicy::default();
+            for entry in &spec.config.allowed_deploy_hosts {
+                let pat: HostPattern = entry
+                    .host
+                    .parse()
+                    .with_context(|| format!("parse deploy host pattern {:?}", entry.host))?;
+                if entry.allow_private {
+                    policy.allow_private_hosts.push(pat);
+                } else {
+                    policy.allow.push(pat);
+                }
+            }
+            for rule in &spec.config.http_rules {
+                let pat: HostPattern = rule
+                    .host
+                    .parse()
+                    .with_context(|| format!("parse secret host pattern {:?}", rule.host))?;
+                policy.allow.push(pat.clone());
+                let mut cred =
+                    CredentialRule::replace(pat, &rule.placeholder, Secret::new(&rule.real_value))
+                        .with_id(&rule.rule_id);
+                if let Some(hdr) = &rule.header {
+                    cred = cred.with_header(hdr);
+                }
+                if rule.allow_plain_http {
+                    cred = cred.with_plain_http(true);
+                }
+                policy.credentials.push(cred);
+            }
+            let timeout_secs = spec.config.timeout_secs.max(60);
+            policy.idle_timeout = Some(Duration::from_secs(
+                timeout_secs.max(300).saturating_add(60),
+            ));
+
+            let meta_dir = tempfile::Builder::new()
+                .prefix("shelter-runner-effect-meta-")
+                .tempdir()
+                .context("create temp dir for remote effect metadata")?;
+            std::fs::set_permissions(meta_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+            let secrets_host = meta_dir.path().join("hercules-ci-secrets.json");
+            std::fs::write(&secrets_host, spec.config.secrets_json.as_bytes())?;
+            std::fs::set_permissions(&secrets_host, std::fs::Permissions::from_mode(0o600))?;
+            let known_hosts_host = meta_dir.path().join("known_hosts");
+            std::fs::write(&known_hosts_host, spec.config.known_hosts.as_bytes())?;
+            std::fs::set_permissions(&known_hosts_host, std::fs::Permissions::from_mode(0o644))?;
+
+            let mut setup = SandboxSetup::default()
+                .mount(Mount::ro(spec.source, "/source"))
+                .mount(Mount::ro(meta_dir.path(), "/run/shelter-effect"))
+                .env("IN_HERCULES_CI_EFFECT", "true")
+                .env("HERCULES_CI_PROJECT_PATH", spec.project_path)
+                .env(
+                    "HERCULES_CI_SECRETS_JSON",
+                    "/run/shelter-effect/hercules-ci-secrets.json",
+                )
+                .env("SHELTER_KNOWN_HOSTS", "/run/shelter-effect/known_hosts")
+                .env("SHELTER_EFFECT_NAME", &spec.config.effect_name)
+                .env("SHELTER_COMMIT_ID", spec.commit_id)
+                .ssh_agent(spec.ssh_agent_socket);
+            setup.network = Network::Proxy(policy);
+
+            let image = Image::open(&self.image).context("open Playpen effects image")?;
+            let sandbox = runtime
+                .create(SandboxSpec::new(image), setup)
+                .await
+                .context("boot remote effects sandbox")?;
+
+            let script = format!(
+                "set -euo pipefail\n\
+                 echo \"[shelter-effect] running effect '{}' at commit {}\"\n\
+                 if [ -x /source/.shelter-effect ]; then\n\
+                   exec /source/.shelter-effect\n\
+                 fi\n\
+                 echo \"[shelter-effect] remote effect sandbox ready (no executable effect entrypoint staged)\"\n\
+                 exit 1\n",
+                spec.config.effect_name, spec.commit_id
+            );
+            let output = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+                sandbox
+                    .exec(
+                        ["/bin/sh", "-c", &script],
+                        ExecOptions {
+                            cwd: Some("/source".to_owned()),
+                            ..Default::default()
+                        },
+                    )
+                    .await?
+                    .collect(16 << 20)
+                    .await
+            })
+            .await;
+            let credential_hits: Vec<(String, u64)> = sandbox
+                .egress_credential_hits()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let _ = sandbox.stop().await;
+
+            match output {
+                Ok(Ok(out)) => {
+                    let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
+                    if !out.stderr.is_empty() {
+                        if !log.is_empty() && !log.ends_with('\n') {
+                            log.push('\n');
+                        }
+                        log.push_str(&String::from_utf8_lossy(&out.stderr));
+                    }
+                    let status = if out.status.code == Some(0) {
+                        RunnerJobStatus::Passed
+                    } else {
+                        RunnerJobStatus::Failed
+                    };
+                    Ok(EffectRunOutcome {
+                        status,
+                        exit_code: out.status.code,
+                        log,
+                        credential_hits,
+                    })
+                }
+                Err(_) => Ok(EffectRunOutcome {
+                    status: RunnerJobStatus::TimedOut,
+                    exit_code: None,
+                    log: format!("Effect timed out after {timeout_secs}s"),
+                    credential_hits,
+                }),
+                Ok(Err(err)) => Err(err.into()),
+            }
         }
     }
 

@@ -18,7 +18,7 @@ type ProjectRoutes = {
 export type ProjectRoute = keyof ProjectRoutes;
 
 /** The sections of a project, each the first route segment of its pages. */
-const SECTIONS = ["issues", "wiki", "code", "changes", "proposals", "flake", "releases", "settings"] as const;
+const SECTIONS = ["issues", "wiki", "code", "changes", "proposals", "flake", "scratch", "releases", "settings"] as const;
 
 export type ProjectSection = "overview" | (typeof SECTIONS)[number];
 
@@ -126,6 +126,10 @@ export function codeHref(path: string, rev: string, file = "", search?: SearchPa
 
 export function changeHref(path: string, commitId: string): string {
   return projectHref(path, "/changes/[...rev]", { rev: [commitRev(commitId)] });
+}
+
+export function scratchHref(path: string, id: number): string {
+  return projectHref(path, "/scratch/[id]", { id });
 }
 
 /** `url` with the query `search`, when it has any. */

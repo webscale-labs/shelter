@@ -21,8 +21,9 @@ use std::time::Duration;
 use anyhow::Context as _;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use jj_lib::backend::CommitId;
+use jj_lib::backend::{CommitId, TreeValue};
 use jj_lib::object_id::ObjectId as _;
+use jj_lib::repo::Repo as _;
 use jj_lib::repo_path::RepoPathBuf;
 use parking_lot::Mutex;
 use sea_orm::{ConnectionTrait as _, DatabaseConnection, DbErr, FromQueryResult};
@@ -37,7 +38,13 @@ use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::entities::user;
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::projects::can_maintain;
+use crate::server::proposals::service::{
+    self as proposal_service, AnonymousSource, CreateProposal, ProposalSource,
+};
 use crate::server::query::statement;
+use crate::server::repo::backend::ShelterBackend;
+use crate::server::repo::files;
 use crate::server::server_commit::{self, NewCommit};
 use crate::server::storage::{ProjectPath, now_millis};
 use crate::server::typeid::{ProjectId, UserId};
@@ -99,6 +106,18 @@ pub struct ScratchRunView {
     pub jj_bring_back_command: String,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+}
+
+/// Full workbench payload for `/[owner]/[project]/scratch/[id]`.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScratchRunWorkbench {
+    pub run: ScratchRunView,
+    pub is_owner: bool,
+    /// Editable file paths discovered in the scratch commit (prioritizing `flake.nix` and root files).
+    pub files: Vec<String>,
+    /// Other active scratch runs for the same `(user_id, change_id)`, newest first.
+    pub history: Vec<ScratchRunView>,
 }
 
 /// Creates the `shelter_scratch_runs` table if it does not exist.
@@ -545,6 +564,253 @@ pub async fn edit_and_rerun_scratch(
 ) -> ApiResult<ScratchRunView> {
     let project_path = access::project_path(state, &viewer.user().id, &path).await?;
     edit_and_rerun_inner(state, viewer.user(), &project_path, scratch_id, input).await
+}
+
+/// Maximum number of editable paths listed in the scratch workbench file picker.
+const MAX_WORKBENCH_FILES: usize = 128;
+/// Maximum file size loaded into the browser scratch editor (512 KiB).
+const MAX_WORKBENCH_FILE_BYTES: u64 = 512 << 10;
+
+async fn load_scratch_row_for_viewer(
+    state: &AppState,
+    viewer: &user::Model,
+    project_id: &ProjectId,
+    project_path: &str,
+    scratch_id: i64,
+) -> ApiResult<(ScratchRunView, UserId, bool)> {
+    #[derive(FromQueryResult)]
+    struct OwnerRow {
+        user_id: UserId,
+    }
+    let owner = OwnerRow::find_by_statement(statement(
+        "SELECT user_id FROM shelter_scratch_runs WHERE id = ? AND project_id = ?",
+        [scratch_id.into(), project_id.as_str().into()],
+    ))
+    .one(&state.db)
+    .await?
+    .ok_or_else(|| ApiError::not_found("scratch_not_found", "Scratch run not found"))?;
+
+    let is_owner = owner.user_id.as_str() == viewer.id.as_str();
+    if !is_owner && !can_maintain(&state.db, project_id, viewer).await? {
+        return Err(ApiError::not_found(
+            "scratch_not_found",
+            "Scratch run not found",
+        ));
+    }
+    let owner_id = owner.user_id;
+    let run = get_scratch_run_inner(state, &owner_id, project_id, project_path, scratch_id).await?;
+    Ok((run, owner_id, is_owner))
+}
+
+async fn list_commit_editable_files(
+    state: &AppState,
+    project_path: &ProjectPath,
+    commit_hex: &str,
+) -> Vec<String> {
+    let Some(commit_id) = CommitId::try_from_hex(commit_hex) else {
+        return Vec::new();
+    };
+    let Ok(snapshot) = state.registry.snapshot(project_path).await else {
+        return Vec::new();
+    };
+    snapshot
+        .with_repo(move |repo| {
+            let store = repo.store();
+            let Ok(commit) = store.get_commit(&commit_id) else {
+                return Vec::new();
+            };
+            let backend = ShelterBackend::of(store);
+            let mut paths = Vec::new();
+            for (repo_path, value) in commit.tree().entries() {
+                if paths.len() >= MAX_WORKBENCH_FILES {
+                    break;
+                }
+                let Ok(value) = value else { continue };
+                let Some(Some(TreeValue::File { id: file_id, .. })) = value.as_resolved() else {
+                    continue;
+                };
+                let size = pollster::block_on(backend.file_size(file_id)).unwrap_or(u64::MAX);
+                if size > MAX_WORKBENCH_FILE_BYTES {
+                    continue;
+                }
+                paths.push(repo_path.as_internal_file_string().to_owned());
+            }
+            // Keep flake.nix / nix files near the top for instant access.
+            paths.sort_by(|a, b| {
+                let rank = |p: &str| match p {
+                    "flake.nix" => 0,
+                    "flake.lock" => 1,
+                    p if p.ends_with(".nix") => 2,
+                    p if !p.contains('/') => 3,
+                    _ => 4,
+                };
+                rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+            });
+            paths
+        })
+        .await
+        .unwrap_or_default()
+}
+
+/// Loads the Scratch Run Workbench (run details, editable files, and same-change history).
+#[treat::rpc(browser)]
+pub async fn scratch_run_workbench(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    scratch_id: i64,
+) -> ApiResult<ScratchRunWorkbench> {
+    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
+    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
+    let (run, owner_id, is_owner) = load_scratch_row_for_viewer(
+        state,
+        viewer.user(),
+        &project_row.id,
+        &project_row.path,
+        scratch_id,
+    )
+    .await?;
+    let files = list_commit_editable_files(state, &project_path, &run.commit_id).await;
+    let now = now_millis();
+    let history_ids: Vec<i64> = state
+        .db
+        .query_all_raw(statement(
+            "SELECT id FROM shelter_scratch_runs
+             WHERE project_id = ? AND user_id = ? AND change_id = ? AND expires_at > ?
+             ORDER BY id DESC LIMIT 12",
+            [
+                project_row.id.as_str().into(),
+                owner_id.as_str().into(),
+                run.change_id.as_str().into(),
+                now.into(),
+            ],
+        ))
+        .await?
+        .into_iter()
+        .filter_map(|r| r.try_get_by_index::<i64>(0).ok())
+        .collect();
+    let mut history = Vec::with_capacity(history_ids.len());
+    for hid in history_ids {
+        if let Ok(item) =
+            get_scratch_run_inner(state, &owner_id, &project_row.id, &project_row.path, hid).await
+        {
+            history.push(item);
+        }
+    }
+    Ok(ScratchRunWorkbench {
+        run,
+        is_owner,
+        files,
+        history,
+    })
+}
+
+/// Reads a single UTF-8 file from a scratch run's commit for the browser editor.
+#[treat::rpc(browser)]
+pub async fn read_scratch_file(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    scratch_id: i64,
+    file_path: String,
+) -> ApiResult<String> {
+    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
+    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
+    let (run, _, _) = load_scratch_row_for_viewer(
+        state,
+        viewer.user(),
+        &project_row.id,
+        &project_row.path,
+        scratch_id,
+    )
+    .await?;
+    let repo_path = RepoPathBuf::from_relative_path(file_path.trim()).map_err(|err| {
+        ApiError::bad_request("bad_file_path", format!("Invalid file path: {err}"))
+    })?;
+    if repo_path.is_root() {
+        return Err(ApiError::bad_request(
+            "bad_file_path",
+            "File path cannot be empty",
+        ));
+    }
+    let commit_id = CommitId::try_from_hex(&run.commit_id)
+        .ok_or_else(|| ApiError::bad_request("bad_commit", "Scratch commit is malformed"))?;
+    let snapshot = state.registry.snapshot(&project_path).await?;
+    snapshot
+        .with_repo(move |repo| {
+            let store = repo.store();
+            let commit = store
+                .get_commit(&commit_id)
+                .map_err(|e| ApiError::internal(format!("read commit: {e}")))?;
+            let value = pollster::block_on(commit.tree().path_value(&repo_path))
+                .map_err(|e| ApiError::internal(format!("read tree path: {e}")))?;
+            let Some(Some(TreeValue::File { id: file_id, .. })) = value.as_resolved() else {
+                return Err(ApiError::not_found(
+                    "file_not_found",
+                    "File does not exist in this scratch commit",
+                ));
+            };
+            let backend = ShelterBackend::of(store);
+            let size = pollster::block_on(backend.file_size(file_id))
+                .map_err(|e| ApiError::internal(format!("stat file: {e}")))?;
+            if size > MAX_WORKBENCH_FILE_BYTES {
+                return Err(ApiError::bad_request(
+                    "file_too_large",
+                    "File exceeds the 512 KiB browser editor limit",
+                ));
+            }
+            let bytes = pollster::block_on(backend.read_file_bytes(file_id))
+                .map_err(|e| ApiError::internal(format!("read file: {e}")))?;
+            let Some(text) = files::text(&bytes) else {
+                return Err(ApiError::bad_request(
+                    "binary_file",
+                    "Binary files cannot be edited in the scratch workbench",
+                ));
+            };
+            Ok::<_, ApiError>(text.to_owned())
+        })
+        .await?
+}
+
+/// Promotes a scratch run's commit directly into an open anonymous Proposal on the project.
+#[treat::rpc(browser)]
+pub async fn promote_scratch_to_proposal(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    scratch_id: i64,
+    title: String,
+    body: String,
+) -> ApiResult<i64> {
+    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
+    let project_row = access::readable(&state.db, &viewer.user().id, project_path.as_str()).await?;
+    let prev = get_scratch_run_inner(
+        state,
+        &viewer.user().id,
+        &project_row.id,
+        &project_row.path,
+        scratch_id,
+    )
+    .await?;
+    let created = proposal_service::create(
+        state,
+        viewer.user(),
+        &project_path,
+        CreateProposal {
+            title,
+            body,
+            to_bookmark: None,
+            draft: false,
+            cuts: Vec::new(),
+            closes: Vec::new(),
+            source: ProposalSource::Anonymous(AnonymousSource {
+                head_commit_id: prev.commit_id,
+                packs: Vec::new(),
+            }),
+        },
+    )
+    .await?;
+    Ok(created.proposal.number)
 }
 
 // ---------------------------------------------------------------------------

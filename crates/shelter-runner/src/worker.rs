@@ -1,5 +1,6 @@
 //! Concurrent long-poll worker pool driving any [`SandboxBackend`].
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -9,15 +10,18 @@ use anyhow::Context as _;
 use serde::Deserialize;
 use shelter_proto::runner::{
     ClaimedJob, CompleteRequest, HeartbeatRequest, PollRequest, ProgressRequest, RunnerJobKind,
-    RunnerJobStatus,
+    RunnerJobStatus, SshCertRequest,
 };
 use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::archive::{extract_source_tar_gz, has_nix_entrypoint};
-use crate::backend::{BackendSessionSpec, CacheMode, PinnedTreeInput, SandboxBackend};
+use crate::backend::{
+    BackendSessionSpec, CacheMode, EffectRunSpec, PinnedTreeInput, SandboxBackend,
+};
 use crate::client::RunnerClient;
 use crate::pins::extract_pins_with_options;
+use crate::ssh_agent::{EphemeralKeypair, RunnerSshAgent};
 use shelter_proto::pins::ExtraFetchHost;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -200,6 +204,7 @@ pub async fn execute_job<B: SandboxBackend + 'static>(
                 manifest_json: None,
                 report_json: None,
                 graph_json: None,
+                result_json: None,
                 log_tail: format!("{err:#}"),
                 elapsed_ms: Some(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX)),
                 image_id: Some(backend.image_id().to_owned()),
@@ -255,6 +260,10 @@ async fn run_job_inner<B: SandboxBackend>(
     tokio::task::spawn_blocking(move || extract_source_tar_gz(&tar_gz, &source_dir_clone))
         .await??;
 
+    if job.kind == RunnerJobKind::Effect {
+        return run_effect_job(client, backend.as_ref(), job, &source_dir, cancelled).await;
+    }
+
     if !has_nix_entrypoint(&source_dir)? {
         let empty_manifest = serde_json::json!({
             "description": null,
@@ -267,6 +276,7 @@ async fn run_job_inner<B: SandboxBackend>(
             manifest_json: (job.kind != RunnerJobKind::ProposalCheck).then_some(empty_manifest),
             report_json: None,
             graph_json: None,
+            result_json: None,
             log_tail: NO_FLAKE_LOG.to_owned(),
             elapsed_ms: None,
             image_id: None,
@@ -352,19 +362,100 @@ async fn run_job_inner<B: SandboxBackend>(
             run_proposal_check(client, session.as_ref(), job, cancelled).await
         }
         RunnerJobKind::Trunk => run_trunk(client, backend.as_ref(), session.as_ref(), job).await,
-        RunnerJobKind::Effect => Ok(CompleteRequest {
-            status: RunnerJobStatus::Error,
-            manifest_json: None,
-            report_json: None,
-            graph_json: None,
-            log_tail: "Remote runner effect execution is not configured on this worker.".to_owned(),
-            elapsed_ms: None,
-            image_id: None,
-        }),
+        RunnerJobKind::Effect => unreachable!("effect jobs return before NixSession boot"),
     };
 
     session.close().await;
     outcome
+}
+
+async fn run_effect_job(
+    client: &RunnerClient,
+    backend: &dyn SandboxBackend,
+    job: &ClaimedJob,
+    source_dir: &std::path::Path,
+    cancelled: &Arc<AtomicBool>,
+) -> anyhow::Result<CompleteRequest> {
+    let Some(effect) = job.effect.as_ref() else {
+        return Ok(CompleteRequest {
+            status: RunnerJobStatus::Error,
+            manifest_json: None,
+            report_json: None,
+            graph_json: None,
+            result_json: None,
+            log_tail: "Server did not deliver effect configuration for this job.".to_owned(),
+            elapsed_ms: None,
+            image_id: None,
+        });
+    };
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(cancelled_complete());
+    }
+
+    let started = Instant::now();
+    let (agent, ca_key_id) = if effect.ssh_enabled {
+        let keypair = EphemeralKeypair::generate()?;
+        let cert_resp = client
+            .request_ssh_cert(
+                &job.job_id,
+                &job.lease_token,
+                &SshCertRequest {
+                    public_key: keypair.public_key_openssh().to_owned(),
+                    remaining_timeout_secs: Some(effect.timeout_secs),
+                },
+            )
+            .await
+            .context("request ephemeral SSH CA certificate")?;
+        let agent = RunnerSshAgent::start(keypair, &cert_resp.certificate, &cert_resp.key_id)?;
+        (agent, Some(cert_resp.key_id))
+    } else {
+        (RunnerSshAgent::start_empty()?, None)
+    };
+
+    let outcome = backend
+        .run_effect(EffectRunSpec {
+            source: source_dir,
+            project_path: &job.project_path,
+            commit_id: &job.commit_id,
+            config: effect,
+            ssh_agent_socket: agent.socket_path(),
+        })
+        .await?;
+
+    let mut secrets_used = BTreeSet::new();
+    let mut hosts_used = BTreeSet::new();
+    for (rule_id, count) in &outcome.credential_hits {
+        if *count == 0 {
+            continue;
+        }
+        if let Some(rule) = effect.http_rules.iter().find(|r| &r.rule_id == rule_id) {
+            secrets_used.insert(rule.secret_name.clone());
+            hosts_used.insert(rule.host.clone());
+        }
+    }
+    for host in &effect.allowed_deploy_hosts {
+        hosts_used.insert(host.host.clone());
+    }
+    let summary = serde_json::json!({
+        "exit_code": outcome.exit_code,
+        "duration_ms": i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX),
+        "secrets_used": secrets_used.into_iter().collect::<Vec<_>>(),
+        "hosts_used": hosts_used.into_iter().collect::<Vec<_>>(),
+        "enters_vm_secrets": effect.enters_vm_secrets,
+        "ssh_sign_count": agent.sign_count() as i64,
+        "ca_key_id": ca_key_id,
+    });
+
+    Ok(CompleteRequest {
+        status: outcome.status,
+        manifest_json: None,
+        report_json: None,
+        graph_json: None,
+        result_json: Some(summary.to_string()),
+        log_tail: outcome.log,
+        elapsed_ms: None,
+        image_id: None,
+    })
 }
 
 fn cancelled_complete() -> CompleteRequest {
@@ -373,6 +464,7 @@ fn cancelled_complete() -> CompleteRequest {
         manifest_json: None,
         report_json: None,
         graph_json: None,
+        result_json: None,
         log_tail: "Job cancelled by server.".to_owned(),
         elapsed_ms: None,
         image_id: None,
@@ -394,6 +486,7 @@ async fn run_eval(session: &dyn crate::backend::SandboxSession) -> anyhow::Resul
                 manifest_json: Some(manifest_json),
                 report_json: None,
                 graph_json: None,
+                result_json: None,
                 log_tail: eval.diagnostics,
                 elapsed_ms: None,
                 image_id: None,
@@ -404,6 +497,7 @@ async fn run_eval(session: &dyn crate::backend::SandboxSession) -> anyhow::Resul
             manifest_json: None,
             report_json: None,
             graph_json: None,
+            result_json: None,
             log_tail: fail.message,
             elapsed_ms: None,
             image_id: None,
@@ -509,6 +603,7 @@ async fn run_proposal_check(
         manifest_json: None,
         report_json: outcome.report_json,
         graph_json: outcome.graph_json,
+        result_json: None,
         log_tail: outcome.log,
         elapsed_ms: None,
         image_id: None,
@@ -546,6 +641,7 @@ async fn run_trunk(
                 manifest_json: None,
                 report_json: None,
                 graph_json,
+                result_json: None,
                 log_tail: log,
                 elapsed_ms: None,
                 image_id: None,
@@ -591,6 +687,7 @@ async fn run_trunk(
         manifest_json: Some(manifest_json),
         report_json: check.report_json,
         graph_json: check.graph_json,
+        result_json: None,
         log_tail: log,
         elapsed_ms: None,
         image_id: None,
@@ -674,7 +771,9 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::backend::{CheckOutcome, EvalFailure, EvalOutput, ProgressCallback, SandboxSession};
+    use crate::backend::{
+        CheckOutcome, EffectRunOutcome, EvalFailure, EvalOutput, ProgressCallback, SandboxSession,
+    };
 
     struct MockBackend {
         scratch: tempfile::TempDir,
@@ -699,6 +798,18 @@ mod tests {
             Ok(Box::new(MockSession {
                 manifest: self.manifest.clone(),
             }))
+        }
+        async fn run_effect(&self, spec: EffectRunSpec<'_>) -> anyhow::Result<EffectRunOutcome> {
+            assert!(
+                spec.ssh_agent_socket.exists(),
+                "runner SSH agent socket should exist while effect runs"
+            );
+            Ok(EffectRunOutcome {
+                status: RunnerJobStatus::Passed,
+                exit_code: Some(0),
+                log: format!("deployed {}\n", spec.config.effect_name),
+                credential_hits: vec![("rule:api".into(), 2)],
+            })
         }
     }
 
@@ -895,6 +1006,7 @@ mod tests {
             pinned_trees: vec![],
             extra_fetch_hosts: vec![],
             fetch_credentials: None,
+            effect: None,
             packages_to_build: vec![],
             allow_cache_publish: true,
             read_write_build_cache: true,
@@ -908,5 +1020,174 @@ mod tests {
         assert_eq!(completed.status, RunnerJobStatus::Passed);
         assert!(completed.manifest_json.is_some());
         assert!(completed.log_tail.contains("published 1 of 1"));
+    }
+
+    #[tokio::test]
+    async fn executes_effect_job_with_ssh_cert_and_reports_result_json() {
+        use shelter_proto::runner::{
+            EffectCredentialRuleRef, EffectHostEntryRef, EffectJobConfig, SshCertResponse,
+        };
+        use ssh_key::certificate::{Builder as CertBuilder, CertType};
+        use ssh_key::{HashAlg, PrivateKey, PublicKey};
+
+        let mut ca_seed = [0u8; 32];
+        getrandom::fill(&mut ca_seed).unwrap();
+        let ca_priv = PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&ca_seed));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tar_gz = make_source_tar_gz();
+        let seen_complete = Arc::new(Mutex::new(None::<CompleteRequest>));
+        let seen_cert_req = Arc::new(Mutex::new(false));
+        let sc = seen_complete.clone();
+        let scr = seen_cert_req.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let tar_gz = tar_gz.clone();
+                let sc = sc.clone();
+                let scr = scr.clone();
+                let ca_priv = ca_priv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = sock.read(&mut tmp).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = &buf[header_end..header_end + content_len];
+                    let first_line = headers.lines().next().unwrap_or("");
+                    let (status, ctype, resp_body): (&str, &str, Vec<u8>) =
+                        if first_line.starts_with("GET /api/v1/runner/jobs/9/source") {
+                            ("200 OK", "application/gzip", tar_gz)
+                        } else if first_line.starts_with("POST /api/v1/runner/jobs/9/ssh-cert") {
+                            *scr.lock().unwrap() = true;
+                            let req: SshCertRequest = serde_json::from_slice(body).unwrap();
+                            let pubkey = PublicKey::from_openssh(&req.public_key).unwrap();
+                            let mut builder = CertBuilder::new_with_random_nonce(
+                                &mut ssh_key::rand_core::OsRng,
+                                pubkey.key_data().clone(),
+                                1_700_000_000,
+                                1_800_000_000,
+                            )
+                            .unwrap();
+                            builder.cert_type(CertType::User).unwrap();
+                            builder.key_id("alice/demo:job-9").unwrap();
+                            builder.valid_principal("deploy").unwrap();
+                            let cert = builder.sign(&ca_priv).unwrap();
+                            let resp = SshCertResponse {
+                                certificate: cert.to_openssh().unwrap(),
+                                key_id: "alice/demo:job-9".into(),
+                                ca_fingerprint: ca_priv.public_key().fingerprint(HashAlg::Sha256).to_string(),
+                                valid_after: 1_700_000_000,
+                                valid_before: 1_800_000_000,
+                            };
+                            ("200 OK", "application/json", serde_json::to_vec(&resp).unwrap())
+                        } else if first_line.starts_with("POST /api/v1/runner/jobs/9/complete") {
+                            let req: CompleteRequest = serde_json::from_slice(body).unwrap();
+                            *sc.lock().unwrap() = Some(req);
+                            ("200 OK", "application/json", br#"{"accepted":true}"#.to_vec())
+                        } else {
+                            ("404 Not Found", "text/plain", b"not found".to_vec())
+                        };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        let backend = Arc::new(MockBackend {
+            scratch: tempfile::tempdir().unwrap(),
+            manifest: "{}".into(),
+        });
+        let client = RunnerClient::new(&format!("http://{addr}"), "shlr_test".into()).unwrap();
+        let active = Arc::new(AtomicU32::new(1));
+        let job = ClaimedJob {
+            job_id: "9".into(),
+            kind: RunnerJobKind::Effect,
+            project_path: "alice/demo".into(),
+            project_cache_key: "project_01".into(),
+            commit_id: "deadbeef".into(),
+            before_commit: None,
+            proposal_number: None,
+            target_system: "aarch64-linux".into(),
+            lease_token: "shlj_effect".into(),
+            lease_ttl_secs: 60,
+            source_url: "/api/v1/runner/jobs/9/source".into(),
+            pinned_trees: vec![],
+            extra_fetch_hosts: vec![],
+            fetch_credentials: None,
+            effect: Some(EffectJobConfig {
+                effect_name: "deploy-prod".into(),
+                bookmark: Some("main".into()),
+                timeout_secs: 300,
+                allowed_deploy_hosts: vec![EffectHostEntryRef {
+                    host: "prod.example.com:22".into(),
+                    allow_private: false,
+                }],
+                known_hosts: String::new(),
+                secrets_json: "{}".into(),
+                enters_vm_secrets: vec!["aws-creds".into()],
+                http_rules: vec![EffectCredentialRuleRef {
+                    rule_id: "rule:api".into(),
+                    secret_name: "api-token".into(),
+                    host: "api.example.com:443".into(),
+                    header: Some("authorization".into()),
+                    placeholder: "shlsec_test".into(),
+                    real_value: "secret-val".into(),
+                    allow_plain_http: false,
+                }],
+                ssh_enabled: true,
+            }),
+            packages_to_build: vec![],
+            allow_cache_publish: false,
+            read_write_build_cache: false,
+            limits: Default::default(),
+        };
+
+        execute_job(&client, &backend, &active, job).await;
+
+        assert!(*seen_cert_req.lock().unwrap(), "runner should request /ssh-cert");
+        let completed = seen_complete.lock().unwrap().clone().unwrap();
+        assert_eq!(completed.status, RunnerJobStatus::Passed);
+        assert!(completed.log_tail.contains("deployed deploy-prod"));
+        let res: serde_json::Value =
+            serde_json::from_str(completed.result_json.as_deref().unwrap()).unwrap();
+        assert_eq!(res["exit_code"], 0);
+        assert_eq!(res["ca_key_id"], "alice/demo:job-9");
+        assert_eq!(res["secrets_used"], serde_json::json!(["api-token"]));
+        assert_eq!(res["enters_vm_secrets"], serde_json::json!(["aws-creds"]));
     }
 }

@@ -136,13 +136,13 @@ export function FileContent({
       </div>
       </div>
       <div className="min-w-0 overflow-hidden rounded-b-md">
-        <FileBody view={view} file={file} raw={raw} />
+        <FileBody path={path} view={view} file={file} raw={raw} />
       </div>
     </Card>
   );
 }
 
-function FileBody({ view, file, raw }: { view: PathView; file: File; raw: string }) {
+function FileBody({ path, view, file, raw }: { path: string; view: PathView; file: File; raw: string }) {
   if (file.kind === "symlink") {
     const target = file.symlinkTarget ?? "";
     return (
@@ -197,7 +197,12 @@ function FileBody({ view, file, raw }: { view: PathView; file: File; raw: string
   return (
     <>
       {/* Without the key, a selected line would stay selected in the next file. */}
-      <FileView key={`${view.commit.commitId}:${view.path}`} path={view.path} text={file.text} />
+      <FileView
+        key={`${view.commit.commitId}:${view.path}`}
+        path={view.path}
+        text={file.text}
+        scip={file.kind === "conflict" ? undefined : { projectPath: path, commitId: view.commit.commitId, rev: view.rev }}
+      />
       {file.truncated && (
         <p className="border-t px-3 py-2 text-caption text-muted-foreground">
           Showing the first {formatSize(file.text.length)} of {formatSize(file.size)}.{" "}

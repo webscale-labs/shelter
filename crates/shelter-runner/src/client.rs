@@ -7,7 +7,7 @@ use reqwest::{Client, StatusCode};
 use shelter_proto::runner::{
     ArtifactUploadResponse, ClaimedJob, CompleteRequest, CompleteResponse, HeartbeatRequest,
     HeartbeatResponse, PinnedTreeRef, PollRequest, ProgressRequest, ProgressResponse,
-    RUNNER_API_PREFIX,
+    RUNNER_API_PREFIX, SshCertRequest, SshCertResponse,
 };
 
 /// Pull-only HTTPS client from `shelter-runner` to `shelter-server`.
@@ -109,6 +109,34 @@ impl RunnerClient {
         }
         let bytes = resp.bytes().await.context("read pinned tree archive body")?;
         Ok(bytes.to_vec())
+    }
+
+    /// Requests a single-use short-lived OpenSSH user certificate for an active `effect` job.
+    pub async fn request_ssh_cert(
+        &self,
+        job_id: &str,
+        lease_token: &str,
+        req: &SshCertRequest,
+    ) -> anyhow::Result<SshCertResponse> {
+        let url = format!(
+            "{}{RUNNER_API_PREFIX}/jobs/{job_id}/ssh-cert",
+            self.base_url
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(lease_token)
+            .timeout(Duration::from_secs(15))
+            .json(req)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("ssh-cert failed with HTTP {status}: {text}");
+        }
+        resp.json().await.context("decode SshCertResponse")
     }
 
     /// Extends a running job's lease and checks whether the server cancelled it.

@@ -10,6 +10,7 @@ import { navigate } from "@treatjs/client";
 import { Command as CommandPrimitive, defaultFilter } from "cmdk";
 import { useRequest } from "$routes";
 import { projectPaletteMatches, type PaletteMatch } from "$/work_item_search";
+import { scipSearchSymbols, type ScipSymbolSearchMatch } from "$/scip_index";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -26,7 +27,7 @@ import { Kbd } from "@/components/ui/kbd";
 import { useWikiSearch } from "@/components/wiki/use-wiki-search";
 import { versionLabel } from "@/components/wiki/version-label";
 import { leavePage } from "@/lib/leave-guard";
-import { LATEST_WIKI, projectHref, proposalHref, wikiHref } from "@/lib/project-route";
+import { codeHref, commitRev, LATEST_WIKI, projectHref, proposalHref, wikiHref } from "@/lib/project-route";
 import { cn, isEditableTarget } from "@/lib/utils";
 
 import { PaletteContext } from "./palette-context";
@@ -61,11 +62,13 @@ export type ListSearch = {
 
 const MATCH_PREFIX = "project-result:";
 const WIKI_PREFIX = "wiki-result:";
+const SCIP_PREFIX = "scip-symbol:";
 
 // Indexed hits may match a description, not their visible title. Keep them in server
 // relevance order, below local commands, without applying cmdk's fuzzy filter a second time. The
 // pages of the wiki, which can arrive later, stay below the rest.
 function projectFilter(value: string, input: string, keywords?: string[]) {
+  if (value.startsWith(SCIP_PREFIX)) return 0.9;
   if (value.startsWith(MATCH_PREFIX)) return 0.25;
   if (value.startsWith(WIKI_PREFIX)) return 0.2;
   const score = defaultFilter(value, input, keywords);
@@ -85,6 +88,38 @@ function listFilter(value: string, input: string, keywords?: string[]) {
 }
 
 type Lookup = { path: string; text: string; matches: PaletteMatch[] | null };
+type ScipLookup = { path: string; text: string; matches: ScipSymbolSearchMatch[] };
+
+function useScipSymbolMatches(projectPath: string | undefined, input: string, active: boolean) {
+  const [lookup, setLookup] = React.useState<ScipLookup | null>(null);
+  const trimmed = input.trim();
+  const isSymbolQuery = trimmed.startsWith("#");
+  const query = isSymbolQuery ? trimmed.slice(1).trim() : "";
+  const enabled = active && projectPath !== undefined && isSymbolQuery && query.length >= 2;
+
+  React.useEffect(() => {
+    if (!enabled) return;
+    let live = true;
+    const timer = window.setTimeout(() => {
+      void scipSearchSymbols(projectPath, query, 12).then(
+        (matches) => {
+          if (live) setLookup({ path: projectPath, text: query, matches });
+        },
+        () => {
+          if (live) setLookup({ path: projectPath, text: query, matches: [] });
+        },
+      );
+    }, 160);
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+    };
+  }, [enabled, projectPath, query]);
+
+  return enabled && lookup && lookup.path === projectPath && lookup.text === query
+    ? { searching: false, matches: lookup.matches }
+    : { searching: enabled, matches: [] };
+}
 
 function usePalette() {
   const context = React.useContext(PaletteContext);
@@ -145,18 +180,37 @@ function PaletteResults({ input, active, onRun }: { input: string; active: boole
   };
   const { searching, matches } = useProjectMatches(projectPath, input, active);
   const wiki = useWikiMatches(projectPath, hasWiki, input, active);
+  const scip = useScipSymbolMatches(projectPath, input, active);
 
   return (
     <>
       <CommandEmpty role="status">
-        {searching
-          ? "Searching issues and proposals…"
-          : wiki.searching
-            ? "Searching the wiki…"
-            : matches === null || wiki.failed
-              ? "Project search unavailable."
-              : "Nothing matches."}
+        {scip.searching
+          ? "Searching code symbols…"
+          : searching
+            ? "Searching issues and proposals…"
+            : wiki.searching
+              ? "Searching the wiki…"
+              : matches === null || wiki.failed
+                ? "Project search unavailable."
+                : "Nothing matches."}
       </CommandEmpty>
+      {projectPath !== undefined && scip.matches.length > 0 && (
+        <CommandGroup heading="Code symbols (SCIP)">
+          {scip.matches.map((hit) => {
+            const id = `${SCIP_PREFIX}${hit.symbol}:${hit.relativePath}:${hit.line}`;
+            const href = `${codeHref(projectPath, commitRev(hit.commitId), hit.relativePath)}#L${hit.line}`;
+            return (
+              <CommandItem key={id} value={id} onSelect={() => run({ id, label: hit.displayName, href })}>
+                <span className="truncate font-mono">{hit.displayName}</span>
+                <span className="ms-auto max-w-2/5 shrink-0 truncate ps-4 font-mono text-caption text-muted-foreground">
+                  {hit.relativePath}:{hit.line}
+                </span>
+              </CommandItem>
+            );
+          })}
+        </CommandGroup>
+      )}
       {groups.map((group) => (
         <CommandGroup key={group.heading} heading={group.heading}>
           {group.items.map((item) => <PaletteRow key={item.id} heading={group.heading} item={item} onSelect={run} />)}

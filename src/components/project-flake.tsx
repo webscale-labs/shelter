@@ -1,7 +1,11 @@
 import type { FlakeLock, NixAttr, NixOutputs, NixValue } from "$/flake";
 import { flakeInfo, projectRefs, resolveRevision } from "$/reads";
 import type { TackConfig, TackView } from "$/tack";
+import { FlakeCveCard } from "@/components/ci/flake-cves";
+import { FlakeEffectsCard } from "@/components/ci/flake-effects";
 import { FlakeHistory } from "@/components/ci/flake-history";
+import { FlakeReproducibilityCard } from "@/components/ci/flake-repro";
+import { FlakeScratchCard } from "@/components/ci/flake-scratch";
 import { LockUpdatesCard } from "@/components/ci/lock-updates";
 import { NixModuleOptionsCard } from "@/components/ci/nix-options";
 import { EmptyState } from "@/components/empty-state";
@@ -157,6 +161,9 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
             hasFlake={nix !== null}
             staticDescription={description}
           />
+          <FlakeEffectsCard path={path} />
+          <FlakeReproducibilityCard path={path} />
+          <FlakeCveCard path={path} />
           <FlakeHistory path={path} />
           <NixModuleOptionsCard path={path} commit={view.commit.commitId} />
           {tack?.config && <TackSettings config={tack.config} />}
@@ -181,6 +188,7 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
             />
           )}
           <FlakeBinaryCache path={path} publicKey={view.cachePublicKey} summary={view.cacheSummary} />
+          <FlakeScratchCard path={path} />
           {(view.lock !== null || tack?.lock !== null) && <LockUpdatesCard path={path} />}
         </aside>
       </div>

@@ -85,8 +85,8 @@ export function ProjectShell({
     ],
     [path, visiting, wiki, project.openIssues, project.openProposals],
   );
-  // A change's page belongs to the Code section, whose rail and change rows link to it.
-  const current = section === "changes" ? "code" : section;
+  // A change's page belongs to the Code section; a scratch workbench belongs to Flake.
+  const current = section === "changes" ? "code" : section === "scratch" ? "flake" : section;
   const active = navItems.some((item) => item.id === current) ? current : null;
 
   // The section roots, whose Flight output the browser fetches while idle so a click on the nav
