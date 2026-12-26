@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import type { CollaboratorSettings } from "$/collaborators";
 import type { DangerSettings, GeneralSettings, IssueTypeSettings } from "$/settings";
 import type { WikiSettings } from "$/settings_wiki";
+import { DeploySettingsSection } from "@/components/ci/deploy-settings";
 import { LockUpdatesSettingsSection } from "@/components/ci/lock-updates";
 import { CiRunnersSection } from "@/components/ci/runners-settings";
 import { SecretsSettingsSection } from "@/components/ci/secrets-settings";
@@ -23,6 +24,7 @@ const sections = [
   ["wiki", "Wiki"],
   ["lock-updates", "Lockfile updates"],
   ["secrets", "Secrets & inputs"],
+  ["deploy", "Deploy & effects"],
   ["ci-runners", "CI runners"],
   ["danger-zone", "Danger zone"],
 ] as const;
@@ -68,6 +70,7 @@ export function SettingsPanel({ path, general, collaborators, issueTypes, wiki, 
       <WikiSettingsSection path={path} settings={wiki} />
       <LockUpdatesSettingsSection path={path} />
       <SecretsSettingsSection path={path} initialManualOnly={general.pinUpdatesManualOnly} />
+      <DeploySettingsSection path={path} />
       <CiRunnersSection scope="project" path={path} />
       <DangerSettingsSection key={danger.deleteAt ?? danger.projectId} path={path} settings={danger} />
     </Card>

@@ -10,7 +10,10 @@ use jj_lib::backend::CommitId;
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
 use sea_orm::sea_query::StringLen;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, SqliteTransactionMode,
+    TransactionOptions, TransactionTrait as _,
+};
 use treat::extract::Extract;
 
 use super::ci::guest::{self, PreparedGuest};
@@ -58,38 +61,176 @@ const MAX_OUTPUT_ERROR_BYTES: usize = 512;
 /// Page visits cannot occupy an unlimited fraction of the queue. Push jobs are not dropped.
 const MAX_QUEUED_EVALUATIONS: i64 = 32;
 
+const SANDBOX_JOBS_DDL: &str = "CREATE TABLE IF NOT EXISTS sandbox_jobs (
+     id INTEGER PRIMARY KEY,
+     project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+     kind TEXT NOT NULL CHECK (kind IN ('trunk', 'proposal', 'eval', 'effect', 'scratch', 'reproducibility')),
+     job_key TEXT NOT NULL,
+     commit_id TEXT NOT NULL,
+     before_commit TEXT,
+     proposal_id TEXT REFERENCES proposals (id) ON DELETE CASCADE,
+     proposal_number INTEGER,
+     status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'passed', 'failed', 'timed_out', 'error', 'superseded')),
+     manifest TEXT,
+     changes TEXT,
+     log TEXT,
+     image_id TEXT,
+     build_graph TEXT,
+     eval_stats TEXT,
+     target_system TEXT NOT NULL DEFAULT 'x86_64-linux',
+     required_labels TEXT NOT NULL DEFAULT '[]',
+     runner_id TEXT,
+     lease_token_hash TEXT,
+     lease_expires_at INTEGER,
+     attempt INTEGER NOT NULL DEFAULT 0,
+     bookmark TEXT,
+     effect_name TEXT,
+     no_supersede INTEGER NOT NULL DEFAULT 0,
+     result_json TEXT,
+     effect_cert_issued_attempt INTEGER,
+     UNIQUE (project_id, kind, job_key)
+ )";
+
 pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
-    db.execute_raw(statement(
-        "CREATE TABLE IF NOT EXISTS sandbox_jobs (
-             id INTEGER PRIMARY KEY,
-             project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
-             kind TEXT NOT NULL CHECK (kind IN ('trunk', 'proposal', 'eval')),
-             job_key TEXT NOT NULL,
-             commit_id TEXT NOT NULL,
-             before_commit TEXT,
-             proposal_id TEXT REFERENCES proposals (id) ON DELETE CASCADE,
-             proposal_number INTEGER,
-             status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'passed', 'failed', 'timed_out', 'error')),
-             manifest TEXT,
-             changes TEXT,
-             log TEXT,
-             image_id TEXT,
-             build_graph TEXT,
-             eval_stats TEXT,
-             UNIQUE (project_id, kind, job_key)
-         )",
-        [],
-    )).await?;
-    ci::add_missing_columns(
-        db,
-        "sandbox_jobs",
-        &["image_id", "build_graph", "eval_stats"],
-    )
-    .await?;
+    db.execute_raw(statement(SANDBOX_JOBS_DDL, [])).await?;
+
+    // Upgrade older databases whose `sandbox_jobs` table has narrower CHECK constraints on `kind`
+    // or `status` via an idempotent table rebuild.
+    let existing_sql: Option<String> = db
+        .query_one_raw(statement(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sandbox_jobs'",
+            [],
+        ))
+        .await?
+        .and_then(|row| row.try_get_by_index(0).ok());
+
+    let needs_rebuild = existing_sql
+        .as_deref()
+        .is_some_and(|sql| !sql.contains("'effect'") || !sql.contains("'superseded'"));
+
+    if needs_rebuild {
+        #[derive(FromQueryResult)]
+        struct Col {
+            name: String,
+        }
+        let cols: HashSet<String> = Col::find_by_statement(statement(
+            "SELECT name FROM pragma_table_info('sandbox_jobs')",
+            [],
+        ))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+
+        let sel = |col: &str, default_expr: &str| -> String {
+            if cols.contains(col) {
+                col.to_owned()
+            } else {
+                default_expr.to_owned()
+            }
+        };
+
+        let copy_sql = format!(
+            "INSERT INTO sandbox_jobs_v2 (
+                 id, project_id, kind, job_key, commit_id, before_commit, proposal_id,
+                 proposal_number, status, manifest, changes, log, image_id, build_graph,
+                 eval_stats, target_system, required_labels, runner_id, lease_token_hash,
+                 lease_expires_at, attempt, bookmark, effect_name, no_supersede, result_json,
+                 effect_cert_issued_attempt
+             )
+             SELECT
+                 id, project_id, kind, job_key, commit_id, before_commit, proposal_id,
+                 proposal_number, status, manifest, changes, log, {}, {},
+                 {}, {}, {}, {}, {},
+                 {}, {}, {}, {}, {}, {},
+                 {}
+             FROM sandbox_jobs",
+            sel("image_id", "NULL"),
+            sel("build_graph", "NULL"),
+            sel("eval_stats", "NULL"),
+            sel("target_system", "'x86_64-linux'"),
+            sel("required_labels", "'[]'"),
+            sel("runner_id", "NULL"),
+            sel("lease_token_hash", "NULL"),
+            sel("lease_expires_at", "NULL"),
+            sel("attempt", "0"),
+            sel("bookmark", "NULL"),
+            sel("effect_name", "NULL"),
+            sel("no_supersede", "0"),
+            sel("result_json", "NULL"),
+            sel("effect_cert_issued_attempt", "NULL"),
+        );
+
+        let create_v2 = SANDBOX_JOBS_DDL.replace(
+            "CREATE TABLE IF NOT EXISTS sandbox_jobs",
+            "CREATE TABLE sandbox_jobs_v2",
+        );
+
+        let txn = db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        txn.execute_raw(statement("DROP TABLE IF EXISTS sandbox_jobs_v2", []))
+            .await?;
+        txn.execute_raw(statement(&create_v2, [])).await?;
+        txn.execute_raw(statement(&copy_sql, [])).await?;
+        txn.execute_raw(statement("DROP TABLE sandbox_jobs", []))
+            .await?;
+        txn.execute_raw(statement(
+            "ALTER TABLE sandbox_jobs_v2 RENAME TO sandbox_jobs",
+            [],
+        ))
+        .await?;
+        txn.commit().await?;
+    } else {
+        ci::add_missing_columns(
+            db,
+            "sandbox_jobs",
+            &[
+                "image_id",
+                "build_graph",
+                "eval_stats",
+                "bookmark",
+                "effect_name",
+                "result_json",
+            ],
+        )
+        .await?;
+        #[derive(FromQueryResult)]
+        struct Col {
+            name: String,
+        }
+        let present: HashSet<String> = Col::find_by_statement(statement(
+            "SELECT name FROM pragma_table_info('sandbox_jobs')",
+            [],
+        ))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+        for (col, ddl) in [
+            ("no_supersede", "INTEGER NOT NULL DEFAULT 0"),
+            ("effect_cert_issued_attempt", "INTEGER"),
+        ] {
+            if !present.contains(col) {
+                db.execute_raw(statement(
+                    &format!("ALTER TABLE sandbox_jobs ADD COLUMN {col} {ddl}"),
+                    [],
+                ))
+                .await?;
+            }
+        }
+    }
+
     for index in [
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_queued ON sandbox_jobs (kind, id) WHERE status = 'queued'",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_commit ON sandbox_jobs (project_id, commit_id, kind, id)",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_proposal ON sandbox_jobs (proposal_id, commit_id, id)",
+        "CREATE INDEX IF NOT EXISTS sandbox_jobs_bookmark ON sandbox_jobs (project_id, bookmark, kind, status, id)",
     ] {
         db.execute_raw(statement(index, [])).await?;
     }
@@ -97,8 +238,17 @@ pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
 }
 
 pub(super) async fn recover(db: &DatabaseConnection) -> Result<(), DbErr> {
+    // Non-idempotent effects must never be automatically retried after a crash/restart.
     db.execute_raw(statement(
-        "UPDATE sandbox_jobs SET status = 'queued' WHERE status = 'running'",
+        "UPDATE sandbox_jobs
+         SET status = 'error',
+             log = COALESCE(log, '') || '\nInterrupted by server restart; effects are not automatically retried.'
+         WHERE status = 'running' AND kind = 'effect'",
+        [],
+    ))
+    .await?;
+    db.execute_raw(statement(
+        "UPDATE sandbox_jobs SET status = 'queued' WHERE status = 'running' AND kind <> 'effect'",
         [],
     ))
     .await?;
@@ -524,7 +674,7 @@ impl Revision {
             "SELECT status, before_commit, manifest, changes, log, build_graph FROM sandbox_jobs
              WHERE project_id = ? AND commit_id = ?
              AND (kind = 'trunk' OR (kind = 'eval' AND (job_key = ? OR status = 'passed')))
-             ORDER BY kind DESC, id DESC LIMIT 1",
+             ORDER BY CASE kind WHEN 'trunk' THEN 0 ELSE 1 END, id DESC LIMIT 1",
             [
                 self.project_id.as_str().into(),
                 self.commit.as_str().into(),
@@ -928,8 +1078,9 @@ pub async fn proposal_nix_impact(
             .db
             .query_one_raw(statement(
                 "SELECT manifest FROM sandbox_jobs
-                 WHERE project_id = ? AND commit_id = ? AND manifest IS NOT NULL
-                 ORDER BY kind DESC, id DESC LIMIT 1",
+                 WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'eval')
+                 AND manifest IS NOT NULL
+                 ORDER BY CASE kind WHEN 'trunk' THEN 0 ELSE 1 END, id DESC LIMIT 1",
                 [project_type_id.as_str().into(), commit_hex.into()],
             ))
             .await
@@ -1585,6 +1736,31 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
             }
             if has_local_eval_error && status == CheckStatus::Passed {
                 status = CheckStatus::Failed;
+            }
+            if status == CheckStatus::Passed {
+                let default_bm: String = state
+                    .db
+                    .query_one_raw(statement(
+                        "SELECT default_bookmark FROM projects WHERE id = ?",
+                        [job.project_id.as_str().into()],
+                    ))
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.try_get_by_index(0).ok())
+                    .unwrap_or_else(|| "main".to_owned());
+                if let Err(err) = super::ci_effects::enqueue_effects_for_push(
+                    state,
+                    &job.project_id,
+                    &default_bm,
+                    &job.commit_id,
+                    &job.id.to_string(),
+                    &manifest.outputs,
+                )
+                .await
+                {
+                    let _ = writeln!(log, "\nEffects: failed to enqueue push effects: {err:#}");
+                }
             }
             (status, build_graph)
         } else if has_local_eval_error {
@@ -2506,6 +2682,21 @@ mod tests {
             saved_manifest(&db, "one", "commit", "image").await.unwrap(),
             None
         );
+
+        // Verify widened CHECK constraints accept Phase 3/4 kinds and `superseded` status.
+        for (kind, status, key) in [
+            ("effect", "superseded", "eff-1"),
+            ("scratch", "queued", "scr-1"),
+            ("reproducibility", "queued", "rep-1"),
+        ] {
+            db.execute_raw(statement(
+                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status, bookmark, effect_name, no_supersede)
+                 VALUES ('one', ?, ?, 'commit', ?, 'main', 'deploy', 0)",
+                [kind.into(), key.into(), status.into()],
+            ))
+            .await
+            .unwrap();
+        }
     }
 
     /// An export of one NAR, built by `deriver`.

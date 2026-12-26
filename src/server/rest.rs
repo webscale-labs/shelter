@@ -367,6 +367,30 @@ async fn resource(
         ["trunk", "cves"] => Ok(json(
             &crate::server::ci_cve::trunk_cves_inner(state, &path).await?,
         )),
+        ["ssh-ca"] => {
+            let proj = access::readable(&state.db, &user()?.id, path.as_str()).await?;
+            Ok(json(
+                &crate::server::ssh_ca::rest_project_ssh_ca(state, user()?, &proj).await?,
+            ))
+        }
+        ["effects"] => {
+            let proj = access::readable(&state.db, &user()?.id, path.as_str()).await?;
+            let bm = api::param(query, "bookmark");
+            let commit = api::param(query, "commit");
+            let limit = number(query, "limit")?.map_or(30, |n| n as u64);
+            Ok(json(
+                &crate::server::ci_effects::list_effects_for_project(
+                    &state.db, &proj.id, bm, commit, limit,
+                )
+                .await?,
+            ))
+        }
+        ["ci-schedules"] => {
+            let proj = access::readable(&state.db, &user()?.id, path.as_str()).await?;
+            Ok(json(
+                &crate::server::ci_schedules::list_for_project(&state.db, &proj.id).await?,
+            ))
+        }
         ["releases"] => Ok(json(&releases::list(state, caller, &path).await?)),
         ["nix-cache"] | ["nix-cache", "nix-cache-info"] => {
             Ok(plain(nix_cache::info(state, path.as_str()).await?))

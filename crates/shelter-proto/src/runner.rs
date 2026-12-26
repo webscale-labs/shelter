@@ -41,6 +41,7 @@ pub enum RunnerJobKind {
     Eval,
     Trunk,
     ProposalCheck,
+    Effect,
 }
 
 /// Terminal status reported by a runner when completing a job.
@@ -266,6 +267,27 @@ pub struct CompleteRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompleteResponse {
     pub accepted: bool,
+}
+
+/// Request body of `POST /api/v1/runner/jobs/{job_id}/ssh-cert`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshCertRequest {
+    /// Ephemeral `ssh-ed25519 ...` public key generated in runner memory for this effect attempt.
+    pub public_key: String,
+    /// Optional remaining effect timeout in seconds (clamped by server to project deploy timeout).
+    #[serde(default)]
+    pub remaining_timeout_secs: Option<u64>,
+}
+
+/// Response body of `POST /api/v1/runner/jobs/{job_id}/ssh-cert`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshCertResponse {
+    /// Signed OpenSSH user certificate (`ssh-ed25519-cert-v01@openssh.com ...`).
+    pub certificate: String,
+    pub key_id: String,
+    pub ca_fingerprint: String,
+    pub valid_after: u64,
+    pub valid_before: u64,
 }
 
 /// Validates a runner display name.

@@ -21,13 +21,13 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use jj_lib::backend::CommitId;
 use parking_lot::Mutex;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, EntityTrait as _, FromQueryResult};
 use shelter_proto::runner::{
     ArtifactUploadResponse, ClaimedJob, CompleteRequest, CompleteResponse, DEFAULT_LEASE_TTL_SECS,
     DEFAULT_POLL_TIMEOUT_SECS, ExtraFetchHostRef, FetchCredentialRuleRef, FetchCredentialsRef,
     HeartbeatRequest, HeartbeatResponse, JobLimits, LEASE_TOKEN_PREFIX, PinnedTreeRef, PollRequest,
     ProgressRequest, ProgressResponse, RUNNER_API_PREFIX, RunnerJobKind, RunnerJobStatus,
-    normalize_labels, normalize_systems,
+    SshCertRequest, SshCertResponse, normalize_labels, normalize_systems,
 };
 use tokio::sync::{Notify, watch};
 use treat::axum::body::Body;
@@ -225,6 +225,7 @@ struct LeasedJobRow {
     runner_id: Option<String>,
     lease_token_hash: Option<String>,
     attempt: i64,
+    bookmark: Option<String>,
 }
 
 async fn authenticate_lease(
@@ -251,7 +252,8 @@ async fn authenticate_lease(
     let digest = ci_runners::hash_token(token);
     let row = LeasedJobRow::find_by_statement(statement(
         "SELECT id, project_id, kind, commit_id, before_commit, proposal_id, proposal_number,
-                status, target_system, required_labels, runner_id, lease_token_hash, attempt
+                status, target_system, required_labels, runner_id, lease_token_hash, attempt,
+                bookmark
          FROM sandbox_jobs WHERE id = ?",
         [job_id.into()],
     ))
@@ -423,12 +425,14 @@ async fn try_claim_job(
     // visits, then those of proposal tips).
     let candidates = LeasedJobRow::find_by_statement(statement(
         "SELECT id, project_id, kind, commit_id, before_commit, proposal_id, proposal_number,
-                status, target_system, required_labels, runner_id, lease_token_hash, attempt
+                status, target_system, required_labels, runner_id, lease_token_hash, attempt,
+                bookmark
          FROM sandbox_jobs
          WHERE status = 'queued'
            AND (?1 IS NULL OR project_id = ?1)
          ORDER BY CASE WHEN kind IN ('trunk', 'proposal') THEN 0
-                       WHEN proposal_number IS NULL THEN 1 ELSE 2 END, id ASC
+                       WHEN kind = 'effect' THEN 1
+                       WHEN proposal_number IS NULL THEN 2 ELSE 3 END, id ASC
          LIMIT 64",
         [runner.scope_project_id.clone().into()],
     ))
@@ -436,8 +440,27 @@ async fn try_claim_job(
     .await?;
 
     for job in candidates {
-        if job.kind == "effect" && runner.trusted_for_effects == 0 {
-            continue;
+        if job.kind == "effect" {
+            if runner.trusted_for_effects == 0 {
+                continue;
+            }
+            // Serialize effects per `(project_id, bookmark)`: never start a second effect while
+            // another effect is already running on the same bookmark.
+            if let Some(bm) = job.bookmark.as_deref() {
+                let busy = state
+                    .db
+                    .query_one_raw(statement(
+                        "SELECT 1 FROM sandbox_jobs
+                         WHERE project_id = ? AND kind = 'effect' AND bookmark = ? AND status = 'running'
+                         LIMIT 1",
+                        [job.project_id.as_str().into(), bm.into()],
+                    ))
+                    .await?
+                    .is_some();
+                if busy {
+                    continue;
+                }
+            }
         }
         if !systems.iter().any(|s| s == &job.target_system) {
             continue;
@@ -505,6 +528,7 @@ async fn try_claim_job(
         let kind = match job.kind.as_str() {
             "trunk" => RunnerJobKind::Trunk,
             "proposal" => RunnerJobKind::ProposalCheck,
+            "effect" => RunnerJobKind::Effect,
             _ => RunnerJobKind::Eval,
         };
 
@@ -1142,11 +1166,138 @@ pub async fn handle_complete(
     json_ok(&CompleteResponse { accepted: true })
 }
 
+/// `POST /api/v1/runner/jobs/{id}/ssh-cert`
+///
+/// Signs at most one short-lived OpenSSH user certificate per lease attempt for an active `effect`
+/// job using the project's per-project SSH CA key (§2).
+pub async fn handle_ssh_cert(
+    state: &AppState,
+    headers: HeaderMap,
+    job_id: &str,
+    body: Body,
+) -> Response {
+    let job = match authenticate_lease(&state.db, &headers, job_id, false).await {
+        Ok(j) => j,
+        Err(resp) => return resp,
+    };
+    if job.kind != "effect" {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "not_an_effect",
+            "SSH deploy certificates are only issued for active effect jobs",
+        );
+    }
+    let req: SshCertRequest = match read_json_body(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+
+    let project_row =
+        match crate::server::entities::project::Entity::find_by_id(job.project_id.clone())
+            .one(&state.db)
+            .await
+        {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                return json_error(
+                    StatusCode::NOT_FOUND,
+                    "project_not_found",
+                    "Project missing",
+                );
+            }
+            Err(err) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    err.to_string(),
+                );
+            }
+        };
+    let settings =
+        match crate::server::ssh_ca::effective_deploy_settings(&state.db, &project_row).await {
+            Ok(s) => s,
+            Err(err) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "settings_error",
+                    err.message,
+                );
+            }
+        };
+    if settings.ssh_principals.is_empty() {
+        return json_error(
+            StatusCode::CONFLICT,
+            "no_ssh_principals",
+            "Project has no SSH principals configured for deploy certificates",
+        );
+    }
+
+    // Atomically enforce at most one certificate per lease attempt.
+    let claim = state
+        .db
+        .execute_raw(statement(
+            "UPDATE sandbox_jobs
+             SET effect_cert_issued_attempt = attempt
+             WHERE id = ? AND status = 'running' AND kind = 'effect'
+               AND (effect_cert_issued_attempt IS NULL OR effect_cert_issued_attempt < attempt)",
+            [job.id.into()],
+        ))
+        .await;
+    match claim {
+        Ok(res) if res.rows_affected() == 0 => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "cert_already_issued",
+                "At most one SSH certificate may be issued per effect lease attempt",
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                err.to_string(),
+            );
+        }
+    }
+
+    let max_timeout = u64::try_from(settings.effect_timeout_secs.max(60)).unwrap_or(600);
+    let requested = req.remaining_timeout_secs.unwrap_or(max_timeout);
+    let valid_secs = requested.min(max_timeout).saturating_add(60);
+
+    match crate::server::ssh_ca::sign_effect_user_cert(
+        state,
+        &job.project_id,
+        &project_row.path,
+        job.id,
+        &job.commit_id,
+        &req.public_key,
+        &settings.ssh_principals,
+        valid_secs,
+    )
+    .await
+    {
+        Ok(signed) => json_ok(&SshCertResponse {
+            certificate: signed.certificate_openssh,
+            key_id: signed.key_id,
+            ca_fingerprint: signed.ca_fingerprint,
+            valid_after: signed.valid_after,
+            valid_before: signed.valid_before,
+        }),
+        Err(err) => json_error(
+            StatusCode::BAD_REQUEST,
+            "ssh_cert_failed",
+            format!("{err:#}"),
+        ),
+    }
+}
+
 /// Scans for expired remote runner leases, requeuing up to [`MAX_LEASE_ATTEMPTS`] or failing them.
 pub(crate) async fn reap_expired_leases(state: &AppState, now_ms: i64) -> Result<usize, DbErr> {
     let expired = LeasedJobRow::find_by_statement(statement(
         "SELECT id, project_id, kind, commit_id, before_commit, proposal_id, proposal_number,
-                status, target_system, required_labels, runner_id, lease_token_hash, attempt
+                status, target_system, required_labels, runner_id, lease_token_hash, attempt,
+                bookmark
          FROM sandbox_jobs
          WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
         [now_ms.into()],
@@ -1979,5 +2130,115 @@ mod tests {
         .await;
         assert_eq!(ok_st, StatusCode::OK);
         assert!(ok_bytes.starts_with(&[0x1f, 0x8b]));
+    }
+
+    #[tokio::test]
+    async fn ssh_cert_endpoint_issues_at_most_one_cert_per_effect_lease_attempt() {
+        let f = ProjectFixture::new("alice/eff-cert").await;
+        let project_id = rows::project_id(&*f.project().await);
+        // Configure deploy SSH principals.
+        sea_orm::ActiveModelTrait::insert(
+            crate::server::entities::project_deploy_setting::ActiveModel {
+                project_id: sea_orm::Set(project_id.clone()),
+                deploy_bookmarks: sea_orm::Set(serde_json::json!(["main"])),
+                ssh_principals: sea_orm::Set(serde_json::json!(["deploy"])),
+                known_hosts: sea_orm::Set(String::new()),
+                allowed_deploy_hosts: sea_orm::Set(serde_json::json!([])),
+                effect_timeout_secs: sea_orm::Set(300),
+                dry_run_ssh_enabled: sea_orm::Set(false),
+                dry_run_ssh_principals: sea_orm::Set(serde_json::json!([])),
+                updated_at: sea_orm::Set(chrono::Utc::now()),
+            },
+            &f.state.db,
+        )
+        .await
+        .unwrap();
+
+        let runner = ci_runners::create_runner(
+            &f.state.db,
+            Some(&project_id),
+            "eff-runner",
+            &["x86_64-linux".into()],
+            &[],
+            1,
+            f.alice.user.id.as_str(),
+        )
+        .await
+        .unwrap();
+        // Mark runner trusted_for_effects = 1.
+        f.state
+            .db
+            .execute_raw(statement(
+                "UPDATE ci_runners SET trusted_for_effects = 1 WHERE id = ?",
+                [runner.runner.id.as_str().into()],
+            ))
+            .await
+            .unwrap();
+
+        f.state
+            .db
+            .execute_raw(statement(
+                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, bookmark, effect_name)
+                 VALUES (?, 'effect', '1:main:deploy', '0123456789abcdef0123456789abcdef01234567', 'x86_64-linux', 'main', 'deploy')",
+                [project_id.as_str().into()],
+            ))
+            .await
+            .unwrap();
+
+        let poll_body = serde_json::to_vec(&PollRequest {
+            systems: vec!["x86_64-linux".into()],
+            labels: vec![],
+            image_id: None,
+            version: None,
+            active_jobs: 0,
+            max_jobs: 1,
+            wait_secs: Some(0),
+        })
+        .unwrap();
+        let (st, bytes) = read_body_bytes(
+            handle_poll(&f.state, auth_headers(&runner.token), Body::from(poll_body)).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let claimed: ClaimedJob = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(claimed.kind, RunnerJobKind::Effect);
+
+        let (_sk, pub_openssh) =
+            crate::server::ssh_ca::EphemeralSshAgentBuilder::generate_ephemeral_ed25519().unwrap();
+        let req_bytes = serde_json::to_vec(&SshCertRequest {
+            public_key: pub_openssh,
+            remaining_timeout_secs: Some(240),
+        })
+        .unwrap();
+
+        // First request succeeds and returns a valid cert.
+        let (st1, body1) = read_body_bytes(
+            handle_ssh_cert(
+                &f.state,
+                auth_headers(&claimed.lease_token),
+                &claimed.job_id,
+                Body::from(req_bytes.clone()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "{}", String::from_utf8_lossy(&body1));
+        let cert_resp: SshCertResponse = serde_json::from_slice(&body1).unwrap();
+        assert!(cert_resp.key_id.contains("alice/eff-cert"));
+        assert!(cert_resp.valid_before <= cert_resp.valid_after + 30 + 240 + 60 + 5);
+
+        // Second request on the same lease attempt is rejected with 409 Conflict.
+        let (st2, body2) = read_body_bytes(
+            handle_ssh_cert(
+                &f.state,
+                auth_headers(&claimed.lease_token),
+                &claimed.job_id,
+                Body::from(req_bytes),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st2, StatusCode::CONFLICT);
+        assert!(String::from_utf8_lossy(&body2).contains("cert_already_issued"));
     }
 }

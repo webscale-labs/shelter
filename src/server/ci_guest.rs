@@ -35,6 +35,8 @@ use crate::server::typeid::ProjectId;
 /// The Nix runner and the directory its files live in.
 pub(crate) struct Machine {
     nix: NixRunner,
+    vmm: PathBuf,
+    image_dir: PathBuf,
     state_dir: PathBuf,
 }
 
@@ -68,8 +70,14 @@ impl Machine {
         .context("could not start the sandbox CI runner")?;
         Ok(Self {
             nix,
+            vmm: vmm.to_owned(),
+            image_dir: image.to_owned(),
             state_dir: state_dir.to_owned(),
         })
+    }
+
+    pub(crate) fn effects_paths(&self) -> (&Path, &Path) {
+        (&self.vmm, &self.image_dir)
     }
 
     /// The identity of the guest image: a manifest one image evaluated may differ in another.

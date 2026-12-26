@@ -42,5 +42,16 @@
       };
 
       nixosModules.shelter-runner = import ./nix/runner-module.nix;
+      nixosModules.shelter-ssh-ca = import ./nix/ssh-ca-module.nix;
+
+      lib.effects.deployRs = args:
+        let
+          targetPkgs = args.pkgs or pkgs;
+          builder = import ./nix/deploy-rs-effect.nix {
+            pkgs = targetPkgs;
+            deployRs = args.deployRs or targetPkgs.deploy-rs;
+          };
+        in
+        builder (builtins.removeAttrs args [ "pkgs" "deployRs" ]);
     };
 }

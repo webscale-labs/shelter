@@ -352,6 +352,15 @@ async fn run_job_inner<B: SandboxBackend>(
             run_proposal_check(client, session.as_ref(), job, cancelled).await
         }
         RunnerJobKind::Trunk => run_trunk(client, backend.as_ref(), session.as_ref(), job).await,
+        RunnerJobKind::Effect => Ok(CompleteRequest {
+            status: RunnerJobStatus::Error,
+            manifest_json: None,
+            report_json: None,
+            graph_json: None,
+            log_tail: "Remote runner effect execution is not configured on this worker.".to_owned(),
+            elapsed_ms: None,
+            image_id: None,
+        }),
     };
 
     session.close().await;

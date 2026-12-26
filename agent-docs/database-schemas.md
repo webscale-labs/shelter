@@ -1,6 +1,6 @@
 # Shelter SeaORM Database Schemas
 
-Shelter models its forge domain (users, their SSH signing keys, server invites, projects, collaborators, extra fetch hosts, input grants, per-project secrets and secret audit events, work items, issues, issue templates/forms, labels, comments, change proposals with their merge groups, reviews, diff threads, revisions, and events, and releases) using 36 SeaORM 2.0 (`#[sea_orm::model]`) entities under `src/server/entities/*.rs`.
+Shelter models its forge domain (users, their SSH signing keys, server invites, projects, collaborators, extra fetch hosts, input grants, per-project secrets and secret audit events, per-project SSH CA keys and deploy settings, work items, issues, issue templates/forms, labels, comments, change proposals with their merge groups, reviews, diff threads, revisions, and events, and releases) using 38 SeaORM 2.0 (`#[sea_orm::model]`) entities under `src/server/entities/*.rs`.
 
 ## Architecture
 
@@ -31,9 +31,9 @@ Optional structured JSON payloads use `Option<sea_orm::entity::prelude::Json>` d
 - `src/server/projects.rs` mirrors creates, pushes, edits, moves, deletes, and startup reconciliation from VCS storage (`Registry` / `Storage`) into the SeaORM `projects` table. `ProjectSummary` + `all_projects` (`#[treat::rpc]`) expose project metadata to the React frontend (`src/routes/page.tsx`, `src/components/project-list.tsx`). Edits and startup reconciliation update `name` only when `path` changed or `name` is empty, while preserving `owner_id`, custom `name`, and `trunk_merge_*`.
 - `projects.parent_id` is the parent of a subproject and `NULL` for other projects. It always follows from the path (`owner/parent+slug`): `subprojects::create` sets it, and reconciliation corrects it. `all_projects` and profiles filter on `parent_id IS NULL`. `projects::remove` deletes a project's rows and those of its subprojects explicitly, because a `projects` table that is older than the column has no foreign key on it (SQLite can't add one). The `owner_id`, `trunk_merge_*`, and `trunk_moved_by_admin_push` of a subproject's row are never read: `projects::governing` gives the row whose values hold.
 
-## Entity Inventory (36 SeaORM Tables)
+## Entity Inventory (38 SeaORM Tables)
 
-*(Plus non-SeaORM CI/metadata tables synced in `db::sync_schema`: `work_item_numbers`, `sandbox_jobs`, `proposal_ci_runs`, `ci_runners`, `lock_update_schedules`, and `shelter_cve_reports`.)*
+*(Plus non-SeaORM CI/metadata tables synced in `db::sync_schema`: `work_item_numbers`, `sandbox_jobs` [widened CHECK constraints for `effect`/`scratch`/`reproducibility` and `superseded`], `proposal_ci_runs`, `ci_runners`, `ci_schedules`, `lock_update_schedules`, and `shelter_cve_reports`.)*
 
 | Table | Module (`src/server/entities/`) | Primary Key | Constraints / Indexes | Foreign Keys & `ON DELETE` | Relations (`#[sea_orm::model]`) |
 |---|---|---|---|---|---|
@@ -47,6 +47,8 @@ Optional structured JSON payloads use `Option<sea_orm::entity::prelude::Json>` d
 | `project_fetch_hosts` | `project_fetch_host.rs` | **Composite**: `(project_id, host)` | Composite PK index; `allow_private: bool` (admin-approved only) | `project_id -> projects.id` (`Cascade`), `created_by -> users.id` (`SetNull`) | `belongs_to`: `project`, `creator` |
 | `project_input_grants` | `project_input_grant.rs` | **Composite**: `(target_project_id, consumer_project_id)` | Composite PK index | `target_project_id -> projects.id` (`Cascade`), `consumer_project_id -> projects.id` (`Cascade`), `granted_by_id -> users.id` (`SetNull`) | `belongs_to`: `target_project` (`relation_enum = "TargetProject"`), `consumer_project` (`relation_enum = "ConsumerProject"`), `granted_by` |
 | `project_secrets` | `project_secret.rs` | `id: ProjectSecretId` | `UNIQUE(project_id, name)`, `INDEX(project_id)`; `ciphertext` encrypted with `secrets.key` (AES-256-GCM, `project_id` AAD), `allowed_hosts` JSON, `version`, `dry_run_value` | `project_id -> projects.id` (`Cascade`), `created_by_id -> users.id` (`SetNull`) | `belongs_to`: `project`, `created_by` |
+| `project_ssh_ca_keys` | `project_ssh_ca_key.rs` | `fingerprint: String` (`SHA256:…`) | `INDEX(project_id)`; `public_key`, `ciphertext` (AES-256-GCM encrypted ed25519 seed, `project_id` AAD), `retired_at`, `revoked_at` | `project_id -> projects.id` (`Cascade`) | `belongs_to`: `project` |
+| `project_deploy_settings` | `project_deploy_setting.rs` | `project_id: ProjectId` | `deploy_bookmarks` JSON, `ssh_principals` JSON, `known_hosts`, `allowed_deploy_hosts` JSON, `effect_timeout_secs`, `dry_run_ssh_enabled`, `dry_run_ssh_principals` JSON | `project_id -> projects.id` (`Cascade`) | `belongs_to`: `project` |
 | `secret_audit_events` | `secret_audit_event.rs` | `id: SecretAuditId` | `INDEX(project_id)`, `INDEX(secret_id)`; `secret_name`, `job_id`, `host`, `port`, `action`, `hit_count` | `project_id -> projects.id` (`Cascade`), `secret_id -> project_secrets.id` (`SetNull`) | `belongs_to`: `project`, `secret` |
 | `work_items` | `work_item.rs` | `id: WorkItemId` | `UNIQUE(project_id, scoped_id)`, `INDEX(project_id)` | `project_id -> projects.id` (`Cascade`) | `belongs_to`: `project`; `has_one`: `issue`, `proposal`; `has_many`: `comments`, `labels` (`via = "work_item_label"`) |
 | `labels` | `label.rs` | `id: LabelId` | `UNIQUE(project_id, name)`, `INDEX(project_id)` | `project_id -> projects.id` (`Cascade`) | `belongs_to`: `project`; `has_many`: `work_items` (`via = "work_item_label"`), `issue_types` (`via = "issue_type_label"`) |
