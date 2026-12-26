@@ -68,7 +68,28 @@ export function UseFlake({
           </TabsContent>
         )}
         <TabsContent value="tack">
-          <Snippet lines={tackLines} />
+          <div className="flex min-w-0 flex-col gap-2">
+            <Snippet lines={tackLines} />
+            {origin !== null && (
+              <details className="text-caption">
+                <summary className="cursor-pointer text-muted-foreground">
+                  Or use a Tack shorturl for this server
+                </summary>
+                <div className="mt-1.5">
+                  <Snippet
+                    lines={[
+                      "[shorturls]",
+                      `shelter = "git+${origin}/{path}.git"`,
+                      "",
+                      `[inputs.${repoName}]`,
+                      `url = "shelter:${path}"`,
+                      ...(hasFlake ? [] : ['type = "fetch"']),
+                    ]}
+                  />
+                </div>
+              </details>
+            )}
+          </div>
         </TabsContent>
       </Tabs>
       <p className="text-caption text-muted-foreground">

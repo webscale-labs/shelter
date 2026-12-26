@@ -11,8 +11,8 @@
 // The dependency fetch runs only in the Linux x86_64 sandbox; elsewhere nothing reads this.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
@@ -35,7 +35,7 @@ const SRI_BASE64: GeneralPurpose = GeneralPurpose::new(
 );
 
 /// Most distinct source pins (GitHub and tarball together) one checkout may need.
-const MAX_GITHUB_PINS: usize = 128;
+const MAX_GITHUB_PINS: usize = 256;
 const MAX_TARBALL_URL: usize = 2048;
 
 const ALLOWED_TARBALL_HOSTS: &[&str] = &[
@@ -57,10 +57,20 @@ pub(super) struct SourcePins {
 /// The distinct GitHub and allowlisted tarball pins of `source/flake.lock` and
 /// `source/.tack/pins.lock.json`, sorted and deduplicated. Missing lock files yield no pins.
 pub(super) fn source_pins(source: &Path) -> anyhow::Result<SourcePins> {
+    source_pins_for_groups(source, None)
+}
+
+/// Like [`source_pins`], optionally restricting Tack pins to ungrouped inputs plus inputs
+/// belonging to `groups` (when `Some`). Omitted or undeclared Tack lock entries are skipped
+/// whenever `.tack/pins.toml` is present and valid.
+pub(super) fn source_pins_for_groups(
+    source: &Path,
+    groups: Option<&HashSet<String>>,
+) -> anyhow::Result<SourcePins> {
     let mut github = BTreeMap::new();
     let mut tarballs = BTreeMap::new();
     collect_flake_lock(source, &mut github)?;
-    collect_tack_lock(source, &mut github, &mut tarballs)?;
+    collect_tack_lock(source, groups, &mut github, &mut tarballs)?;
     let total = github.len().saturating_add(tarballs.len());
     ensure!(
         total <= MAX_GITHUB_PINS,
@@ -127,6 +137,7 @@ fn collect_flake_lock(
 
 fn collect_tack_lock(
     source: &Path,
+    groups: Option<&HashSet<String>>,
     github: &mut BTreeMap<(String, String, String), String>,
     tarballs: &mut BTreeMap<String, String>,
 ) -> anyhow::Result<()> {
@@ -151,6 +162,20 @@ fn collect_tack_lock(
     let Some(text) = read_lock(&path)? else {
         return Ok(());
     };
+    let config = read_lock(&tack_dir.join("pins.toml"))?
+        .and_then(|toml_text| tack::parse_pins_toml(&toml_text).ok())
+        .filter(|(_, problems)| problems.is_empty())
+        .map(|(config, _)| config);
+    let omitted: HashSet<&str> = config
+        .as_ref()
+        .map(|cfg| cfg.omit_inputs.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let declared_groups: Option<BTreeMap<&str, Option<&str>>> = config.as_ref().map(|cfg| {
+        cfg.inputs
+            .iter()
+            .map(|input| (input.name.as_str(), input.group.as_deref()))
+            .collect()
+    });
     let (lock, problems) = tack::parse_pins_lock(&text).map_err(|problem| {
         anyhow::anyhow!(
             "{} is not a supported tack lock file: {problem}",
@@ -164,6 +189,19 @@ fn collect_tack_lock(
         problems.join("; ")
     );
     for entry in &lock.entries {
+        if omitted.contains(entry.name.as_str()) {
+            continue;
+        }
+        if let Some(declared) = &declared_groups {
+            let Some(&pin_group) = declared.get(entry.name.as_str()) else {
+                continue;
+            };
+            if let (Some(allowed_groups), Some(group)) = (groups, pin_group)
+                && !allowed_groups.contains(group)
+            {
+                continue;
+            }
+        }
         match entry.kind.as_deref() {
             Some("github") => {
                 let pin = tack_github_pin(entry)?;
@@ -871,7 +909,51 @@ mod tests {
         let text = lock(&nodes, &inputs.join(", "));
         let (_temp, source) = tree(Some(&text));
         let error = github_pins(&source).unwrap_err().to_string();
-        assert!(error.contains("more than the 128"), "{error}");
+        assert!(error.contains("more than the 256"), "{error}");
+    }
+
+    #[test]
+    fn tack_lock_respects_omit_inputs_stale_entries_and_group_filter() {
+        let (_temp, source) = tree(None);
+        fs::create_dir(source.join(".tack")).unwrap();
+        let pins_toml = r#"
+[omit_inputs]
+names = ["omitted_pin"]
+
+[inputs.core]
+url = "github:org/core"
+
+[inputs.omitted_pin]
+url = "github:org/omitted"
+
+[inputs.ci.builder]
+url = "github:org/builder"
+
+[inputs.desktop.niri]
+url = "github:org/niri"
+"#;
+        let tack_lock = format!(
+            r#"{{
+              "core": {{ "type": "github", "owner": "org", "repo": "core", "rev": "{REV_A}", "narHash": "{HASH_A}" }},
+              "omitted_pin": {{ "type": "github", "owner": "org", "repo": "omitted", "rev": "{REV_A}", "narHash": "{HASH_A}" }},
+              "stale_pin": {{ "type": "github", "owner": "org", "repo": "stale", "rev": "{REV_A}", "narHash": "{HASH_A}" }},
+              "builder": {{ "type": "github", "owner": "org", "repo": "builder", "rev": "{REV_B}", "narHash": "{HASH_B}" }},
+              "niri": {{ "type": "github", "owner": "org", "repo": "niri", "rev": "{REV_B}", "narHash": "{HASH_B}" }}
+            }}"#
+        );
+        fs::write(source.join(".tack/pins.toml"), pins_toml).unwrap();
+        fs::write(source.join(".tack/pins.lock.json"), tack_lock).unwrap();
+
+        // Without group filter: skips omitted_pin and stale_pin, keeps core + builder + niri.
+        let all = source_pins(&source).unwrap();
+        let repos: Vec<&str> = all.github.iter().map(|p| p.repo.as_str()).collect();
+        assert_eq!(repos, ["builder", "core", "niri"]);
+
+        // With group filter {"ci"}: keeps ungrouped core + ci group builder, skips desktop niri.
+        let ci_only: HashSet<String> = ["ci".to_owned()].into_iter().collect();
+        let filtered = source_pins_for_groups(&source, Some(&ci_only)).unwrap();
+        let repos: Vec<&str> = filtered.github.iter().map(|p| p.repo.as_str()).collect();
+        assert_eq!(repos, ["builder", "core"]);
     }
 
     #[test]

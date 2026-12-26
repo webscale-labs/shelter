@@ -240,6 +240,8 @@ impl Mailer for LoggingMailer {
 pub struct AuthRuntime {
     github: Arc<GitHub>,
     pub github_enabled: bool,
+    /// Public origin of this Shelter server (scheme + host + optional port, no trailing slash).
+    pub origin: String,
     /// The auth store of `treat-auth`, read by [`token_user`] for the API tokens that reach the
     /// server outside a Treat request context (HTTP Basic passwords, Git Smart HTTP).
     pub tokens: SqlStore,
@@ -284,9 +286,11 @@ pub fn build_auth(
         builder = builder.provider(provider);
     }
     let auth = builder.build()?;
+    let origin = config.origin.trim_end_matches('/').to_owned();
     let runtime = AuthRuntime {
         github,
         github_enabled,
+        origin,
         tokens: SqlStore::new(pool),
     };
     Ok((auth, runtime))

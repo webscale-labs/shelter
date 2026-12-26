@@ -2817,15 +2817,25 @@ async fn tack_pinsets_read_from_dot_tack() {
     use crate::server::reads;
 
     let fixture = Fixture::new().await;
-    let pins_toml = br#"[tack]
+    let origin = fixture.state.auth_runtime.origin.clone();
+    let pins_toml = format!(
+        r#"[tack]
 recomposable = true
+
+[shorturls]
+shelter = "git+{origin}/{{path}}.git"
 
 [inputs.nixpkgs]
 url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst"
 
 [inputs.desktop.niri]
 url = "github:niri-wm/niri"
-"#;
+
+[inputs.api]
+url = "shelter:alice/api"
+"#
+    );
+    let pins_toml = pins_toml.as_bytes();
     let pins_lock = br#"{
   "$declared": {
     "nixpkgs": "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst"
@@ -2856,7 +2866,9 @@ url = "github:niri-wm/niri"
     let config = tack.config.unwrap();
     assert!(config.recomposable);
     assert_eq!(config.groups, ["desktop"]);
-    assert_eq!(config.inputs.len(), 2);
+    assert_eq!(config.inputs.len(), 3);
+    let api = config.inputs.iter().find(|i| i.name == "api").unwrap();
+    assert_eq!(api.shelter_project.as_deref(), Some("alice/api"));
     let lock = tack.lock.unwrap();
     assert_eq!(lock.entries.len(), 1);
     assert_eq!(lock.entries[0].kind.as_deref(), Some("tarball"));

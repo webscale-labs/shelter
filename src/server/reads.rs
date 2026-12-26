@@ -1288,6 +1288,7 @@ pub async fn flake(
             };
             let project = snapshot.project();
             let timeout = project.limits().revset_timeout;
+            let origin = state.auth_runtime.origin.clone();
             let (nix, lock, tack, found) = job::run(project, Some(timeout), move || {
                 let mut found = Vec::new();
                 let nix = nix_text.map(|text| {
@@ -1343,12 +1344,14 @@ pub async fn flake(
                             None
                         }
                     });
-                let tack = (has_tack || tack_config.is_some() || tack_lock.is_some()).then_some(
-                    TackView {
+                let mut tack = (has_tack || tack_config.is_some() || tack_lock.is_some())
+                    .then_some(TackView {
                         config: tack_config,
                         lock: tack_lock,
-                    },
-                );
+                    });
+                if let Some(view) = tack.as_mut() {
+                    tack::resolve_shelter_projects(view, &origin);
+                }
                 Ok::<_, ApiError>((nix, lock, tack, found))
             })
             .await?;
