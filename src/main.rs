@@ -94,6 +94,8 @@ enum Command {
     /// Clears what a project's trunk CI jobs built and saved for its later jobs, for example after
     /// a bad trunk commit. The server may keep running.
     ClearBuildCache(ci_options::ClearBuildCacheArgs),
+    /// Registers, lists, pauses, and revokes remote CI runners (`shelter-runner`).
+    Runner(server::ci_runners::RunnerArgs),
 }
 
 /// Keeps pack files and clone snapshots in an S3 bucket instead of the data
@@ -303,6 +305,7 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::ClearBuildCache(args)) => {
             ci_options::run_clear_build_cache(storage, &cli.data, args).await
         }
+        Some(Command::Runner(args)) => server::ci_runners::run_cli(storage, args).await,
     }
 }
 

@@ -210,17 +210,27 @@ pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         [],
     ))
     .await?;
-    // Runs recorded before candidate identity, structured reports, and build graphs existed stay
-    // compatible; missing columns are added non-destructively.
+    // Runs recorded before candidate identity, structured reports, build graphs, and remote
+    // runners existed stay compatible; missing columns are added non-destructively.
     add_missing_columns(
         db,
         "proposal_ci_runs",
-        &["base_commit_id", "report", "build_graph"],
+        &[
+            "base_commit_id",
+            "report",
+            "build_graph",
+            "target_system",
+            "runner_id",
+        ],
     )
     .await?;
-    // The single active slot is global, not per project. SQLite enforces it across requests.
+    // Remote runners may execute checks for multiple proposals concurrently; the in-process local
+    // runner (`runner_id IS NULL`) still has a single active slot enforced by SQLite.
+    db.execute_raw(statement("DROP INDEX IF EXISTS proposal_ci_one_active", []))
+        .await?;
     db.execute_raw(statement(
-        "CREATE UNIQUE INDEX IF NOT EXISTS proposal_ci_one_active ON proposal_ci_runs (status) WHERE status = 'running'",
+        "CREATE UNIQUE INDEX IF NOT EXISTS proposal_ci_one_local_active
+         ON proposal_ci_runs (status) WHERE status = 'running' AND runner_id IS NULL",
         [],
     ))
     .await?;

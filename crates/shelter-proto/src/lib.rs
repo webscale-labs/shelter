@@ -23,6 +23,7 @@ pub mod ids;
 pub mod pack;
 pub mod refs;
 pub mod rest;
+pub mod runner;
 pub mod varint;
 pub mod walk;
 
