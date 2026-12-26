@@ -1,11 +1,12 @@
 import type { FlakeLock, NixAttr, NixOutputs, NixValue } from "$/flake";
-import { flakeInfo, resolveRevision } from "$/reads";
+import { flakeInfo, projectRefs, resolveRevision } from "$/reads";
 import type { TackConfig, TackView } from "$/tack";
 import { EmptyState } from "@/components/empty-state";
 import { Problem, settle } from "@/components/problem";
 import { FlakeInputsCard } from "@/components/project-flake-inputs";
 import { FlakeOutputs } from "@/components/project-flake-outputs";
 import { FlakeBinaryCache, UseFlake } from "@/components/project-flake-use";
+import { FlakeRevisionBar } from "@/components/project-nix-quick";
 import { TackInputsCard } from "@/components/project-tack-inputs";
 import { Time } from "@/components/time";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -26,7 +27,10 @@ import { latestTackTimestamp } from "@/lib/tack";
  * static read.
  */
 export async function ProjectFlake({ path, rev }: { path: string; rev: string | null }) {
-  const view = await settle(flakeInfo(path, rev));
+  const [view, refs] = await Promise.all([
+    settle(flakeInfo(path, rev)),
+    projectRefs(path).catch(() => null),
+  ]);
   if (view !== null && "failed" in view) return <Problem message={view.failed} />;
   if (view === null) {
     // A trunk push that removes flake.nix still has an output diff.
@@ -98,6 +102,14 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
               View flake.nix
             </Button>
           )}
+        </div>
+        <div className="w-full">
+          <FlakeRevisionBar
+            path={path}
+            currentRev={view.rev}
+            currentCommit={view.commit.commitId}
+            refs={refs}
+          />
         </div>
       </header>
 

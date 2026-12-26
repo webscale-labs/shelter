@@ -12,6 +12,7 @@ import {
 import { type ReleaseView, latestRelease } from "$/releases";
 import { WithAccount } from "@/components/shell/visiting";
 import { EmptyState } from "@/components/empty-state";
+import { OverviewNixQuickUse } from "@/components/project-nix-quick";
 import { type Failed, settle } from "@/components/problem";
 import { Markdown } from "@/components/markdown";
 import { ACCENT_LINK } from "@/components/text-links";
@@ -290,7 +291,10 @@ function ProjectSummary({ path, root, flake }: { path: string; root: PathView; f
             {"failed" in flake ? (
               <p className="text-caption text-muted-foreground">{flake.failed}</p>
             ) : (
-              <FlakeSummary flake={flake} inputs={inputs} />
+              <>
+                <FlakeSummary flake={flake} inputs={inputs} />
+                <OverviewNixQuickUse path={path} flake={flake} />
+              </>
             )}
             <WithAccount
               otherwise={
