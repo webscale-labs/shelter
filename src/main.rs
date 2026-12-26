@@ -42,6 +42,8 @@ pub struct AppState {
     pub(crate) nix_cache: Arc<server::nix_cache::Cache>,
     /// Signs the commits the server writes for users.
     pub(crate) signer: Arc<server::server_signing::ServerSigner>,
+    /// Master encryption key (`secrets.key`) for per-project secrets and SSH CA keys.
+    pub(crate) secrets: Arc<server::secrets::SecretVault>,
     pub auth: treat_auth::Auth<ShelterUsers>,
     pub auth_runtime: AuthRuntime,
     /// The live stamps of the projects' proposal and issue pages.
@@ -373,6 +375,10 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
             .await
             .context("failed to open the commit signing key")?,
     );
+    let secrets = Arc::new(
+        server::secrets::SecretVault::open(data_dir)
+            .context("failed to open the project secrets key")?,
+    );
     let state = AppState {
         registry,
         db,
@@ -381,6 +387,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         runner_hub: server::ci_runner_api::CiRunnerHub::new(),
         nix_cache,
         signer,
+        secrets,
         auth: auth_service,
         auth_runtime,
         live: server::live::Live::new(),

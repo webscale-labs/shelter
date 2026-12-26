@@ -144,6 +144,7 @@ sha1.workspace = true
 sha2 = "0.11"
 # Signs the Nix binary cache metadata (narinfo fingerprints) with a dedicated cache key
 # (`src/server/nix_cache.rs`); Nix verifies it with the key in its `trusted-public-keys`.
+aes-gcm = "0.10"
 base64 = "0.22"
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
 # Verifies the SSH signatures of commits (`gpgsig` headers, sshsig namespace `git`) and parses the
@@ -183,3 +184,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[patch."ssh://git@github.com/webscale-labs/playpen.git"]
+playpen = { path = "../playpen/crates/playpen" }
+playpen-nix = { path = "../playpen/crates/playpen-nix" }

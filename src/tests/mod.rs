@@ -178,6 +178,7 @@ impl TestStore {
             runner_hub: crate::server::ci_runner_api::CiRunnerHub::new(),
             nix_cache: Arc::new(Cache::from_seed([9u8; 32])),
             signer: Arc::new(signer),
+            secrets: Arc::new(crate::server::secrets::SecretVault::from_seed([7u8; 32])),
             auth,
             auth_runtime,
             live: crate::server::live::Live::new(),

@@ -36,10 +36,23 @@ use crate::server::storage::{BuildArtifact, ProjectPath, now_millis};
 use crate::server::subprojects::is_wiki;
 use crate::server::typeid::{ProjectId, ProposalId};
 
-/// The flake output kind CI builds, for [`BUILD_SYSTEM`] only.
+/// The flake output kind CI builds.
 const PACKAGES: &str = "packages";
+/// Default system key (used for backwards-compatible `job_key` formatting).
 const BUILD_SYSTEM: &str = "x86_64-linux";
 const MAX_OUTPUTS: usize = 1024;
+
+/// Native Nix system of this server's in-process runner.
+fn local_system() -> &'static str {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "aarch64-linux"
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        BUILD_SYSTEM
+    }
+}
 const MAX_DESCRIPTION_BYTES: usize = 4096;
 const MAX_OUTPUT_ERROR_BYTES: usize = 512;
 /// Page visits cannot occupy an unlimited fraction of the queue. Push jobs are not dropped.
@@ -277,9 +290,9 @@ pub struct FlakeChange {
     pub drv_diff: Option<DrvDiff>,
 }
 
-/// Whether CI builds the output `kind` of `system`.
-fn is_built(kind: &str, system: Option<&str>) -> bool {
-    kind == PACKAGES && system == Some(BUILD_SYSTEM)
+/// Whether CI builds the output `kind` for `target_system`.
+fn is_built(kind: &str, system: Option<&str>, target_system: &str) -> bool {
+    kind == PACKAGES && system == Some(target_system)
 }
 
 /// What Nix did to evaluate a revision. Unlike its time, this depends only on the code and on Nix,
@@ -809,7 +822,7 @@ async fn eval_cost(
                 project.into(),
                 base.into(),
                 head.into(),
-                BUILD_SYSTEM.into(),
+                local_system().into(),
             ],
         ))
         .await?
@@ -1056,6 +1069,16 @@ pub async fn flake_history(
     .all(&state.db)
     .await?;
 
+    let eligible_systems: HashSet<String> = super::ci_runners::eligible_systems(
+        &state.db,
+        &crate::server::proposals::rows::project_id(&project),
+        true,
+    )
+    .await
+    .unwrap_or_else(|_| vec![local_system().to_owned()])
+    .into_iter()
+    .collect();
+
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
     for row in rows {
@@ -1070,7 +1093,11 @@ pub async fn flake_history(
         let outputs = manifest
             .outputs
             .into_iter()
-            .filter(|o| o.system.as_deref().is_none_or(|s| s == BUILD_SYSTEM))
+            .filter(|o| {
+                o.system
+                    .as_deref()
+                    .is_none_or(|s| eligible_systems.contains(s))
+            })
             .map(|o| FlakeHistoryOutput {
                 kind: o.kind,
                 system: o.system,
@@ -1295,6 +1322,7 @@ struct Job {
     commit_id: String,
     before_commit: Option<String>,
     proposal_id: Option<String>,
+    target_system: String,
 }
 
 pub(crate) fn spawn(state: &AppState) {
@@ -1320,7 +1348,7 @@ pub(crate) fn spawn(state: &AppState) {
 
 async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr> {
     let Some(job) = Job::find_by_statement(statement(
-        "SELECT id, project_id, kind, commit_id, before_commit, proposal_id
+        "SELECT id, project_id, kind, commit_id, before_commit, proposal_id, target_system
          FROM sandbox_jobs WHERE id = coalesce(
              (SELECT min(id) FROM sandbox_jobs
               WHERE kind IN ('trunk', 'proposal') AND status = 'queued'
@@ -1330,7 +1358,7 @@ async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr>
                 AND target_system = ?1 AND required_labels = '[]'
               ORDER BY proposal_number IS NOT NULL, id LIMIT 1)
          )",
-        [BUILD_SYSTEM.into()],
+        [local_system().into()],
     ))
     .one(&state.db)
     .await?
@@ -1469,7 +1497,15 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
     } else {
         CacheAccess::Read
     };
-    let vm = guest::start(runner, &source, &checkout.cache(), access).await?;
+    let vm = guest::start(
+        state,
+        runner,
+        &job.project_id,
+        &source,
+        &checkout.cache(),
+        access,
+    )
+    .await?;
     let result = async {
         let manifest = match evaluate(&vm).await {
             Ok((manifest, diagnostic)) => {
@@ -1496,20 +1532,22 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
                 });
             }
         };
+        let target_system = job.target_system.as_str();
         let changes = baseline.map(|old| compare(old, &manifest));
         let has_local_eval_error = manifest.outputs.iter().any(|output| {
             output.error.is_some()
                 && output
                     .system
                     .as_deref()
-                    .is_none_or(|system| system == BUILD_SYSTEM)
+                    .is_none_or(|system| system == target_system)
         });
         let (status, build_graph) = if trunk {
-            let packages = packages_to_build(&manifest, changes.as_deref());
+            let packages = packages_to_build(&manifest, changes.as_deref(), target_system);
             let _ = writeln!(
                 log,
-                "Building {} changed local derivation(s) and running flake checks.",
-                packages.len()
+                "Building {} changed {} derivation(s) and running flake checks.",
+                packages.len(),
+                target_system
             );
             let (mut status, checks, _, build_graph) = guest::check(&vm, &packages, None).await;
             log.push_str(&checks);
@@ -1792,7 +1830,15 @@ async fn evaluate_baseline(
         return Ok(Manifest::default());
     }
     // Use the same mount path as the new revision: the path participates in Nix identities.
-    let vm = guest::start(runner, &source, &checkout.cache(), CacheAccess::Read).await?;
+    let vm = guest::start(
+        state,
+        runner,
+        project,
+        &source,
+        &checkout.cache(),
+        CacheAccess::Read,
+    )
+    .await?;
     let result = evaluate(&vm)
         .await
         .map(|(manifest, _)| manifest)
@@ -1972,12 +2018,17 @@ pub(super) fn compare(old: &Manifest, new: &Manifest) -> Vec<FlakeChange> {
     result
 }
 
-fn packages_to_build<'a>(manifest: &'a Manifest, changes: Option<&[FlakeChange]>) -> Vec<&'a str> {
+fn packages_to_build<'a>(
+    manifest: &'a Manifest,
+    changes: Option<&[FlakeChange]>,
+    target_system: &str,
+) -> Vec<&'a str> {
     let changed: Option<HashSet<_>> = changes.map(|changes| {
         changes
             .iter()
             .filter(|change| {
-                is_built(&change.kind, change.system.as_deref()) && change.change != Change::Removed
+                is_built(&change.kind, change.system.as_deref(), target_system)
+                    && change.change != Change::Removed
             })
             .map(|change| change.name.as_str())
             .collect()
@@ -1986,7 +2037,7 @@ fn packages_to_build<'a>(manifest: &'a Manifest, changes: Option<&[FlakeChange]>
         .outputs
         .iter()
         .filter(|output| {
-            is_built(&output.kind, output.system.as_deref())
+            is_built(&output.kind, output.system.as_deref(), target_system)
                 && changed
                     .as_ref()
                     .is_none_or(|names| names.contains(output.name.as_str()))
@@ -2056,12 +2107,19 @@ mod tests {
                 ("tool", &Change::Modified),
             ]
         );
-        assert_eq!(packages_to_build(&new, Some(&changes)), ["new"]);
         assert_eq!(
-            packages_to_build(&new, Some(&compare(&new, &new))),
+            packages_to_build(&new, Some(&changes), BUILD_SYSTEM),
+            ["new"]
+        );
+        assert_eq!(
+            packages_to_build(&new, Some(&compare(&new, &new)), BUILD_SYSTEM),
             Vec::<&str>::new()
         );
-        assert_eq!(packages_to_build(&new, None), ["new", "same"]);
+        assert_eq!(packages_to_build(&new, None, BUILD_SYSTEM), ["new", "same"]);
+        assert_eq!(
+            packages_to_build(&new, Some(&changes), "aarch64-linux"),
+            ["cross"]
+        );
     }
 
     #[test]
@@ -2074,7 +2132,7 @@ mod tests {
         ]}"#;
         let manifest = parse_manifest(data).unwrap();
         assert_eq!(
-            packages_to_build(&manifest, None),
+            packages_to_build(&manifest, None, BUILD_SYSTEM),
             ["/nix/store/00000000000000000000000000000000-demo.drv"]
         );
         assert_eq!(
@@ -2098,7 +2156,7 @@ mod tests {
         assert_eq!(parsed.eval_status, EvalStatus::Partial);
         assert_eq!(parsed.outputs.len(), 3);
         assert_eq!(
-            packages_to_build(&parsed, None),
+            packages_to_build(&parsed, None, BUILD_SYSTEM),
             ["/nix/store/00000000000000000000000000000000-good.drv"]
         );
         let broken = parsed.outputs.iter().find(|o| o.name == "broken").unwrap();

@@ -26,6 +26,13 @@ pub struct TarballSourcePin {
     pub nar_hash: String,
 }
 
+/// A host-exported pinned tree verified against `nar_hash` inside the offline VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedTreeInput {
+    pub path: PathBuf,
+    pub nar_hash: String,
+}
+
 /// Whether a sandbox session may write back to the local persistent build cache for its project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CacheMode {
@@ -38,6 +45,7 @@ pub struct BackendSessionSpec<'a> {
     pub source: &'a Path,
     pub github_pins: &'a [SourcePin],
     pub tarball_pins: &'a [TarballSourcePin],
+    pub pinned_trees: &'a [PinnedTreeInput],
     pub cache: &'a CacheMode,
 }
 
@@ -170,7 +178,7 @@ mod linux_playpen {
     use async_trait::async_trait;
     use playpen::CgroupMode;
     use playpen_nix::{
-        CacheLimits, CacheScope, CheckStatus, GithubPin, Limits, NixRunner, NixSession,
+        CacheLimits, CacheScope, CheckStatus, GithubPin, Limits, NixRunner, NixSession, PinnedTree,
         RunnerConfig, SessionSpec, TarballPin,
     };
     use shelter_proto::runner::RunnerJobStatus;
@@ -265,6 +273,14 @@ mod linux_playpen {
                     nar_hash: t.nar_hash.clone(),
                 })
                 .collect();
+            let pinned_trees: Vec<PinnedTree> = spec
+                .pinned_trees
+                .iter()
+                .map(|t| PinnedTree {
+                    path: t.path.clone(),
+                    nar_hash: t.nar_hash.clone(),
+                })
+                .collect();
             let cache = match spec.cache {
                 CacheMode::Read { project } => CacheScope::Read {
                     project: project.clone(),
@@ -279,6 +295,7 @@ mod linux_playpen {
                     source: spec.source,
                     pins: &pins,
                     tarballs: &tarballs,
+                    pinned_trees: &pinned_trees,
                     cache: &cache,
                 })
                 .await?;

@@ -4967,7 +4967,6 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "playpen"
 version = "0.1.0"
-source = "git+ssh://git@github.com/webscale-labs/playpen.git?rev=52719e8aa7cb0b28a7a4c16a00318689ff587704#52719e8aa7cb0b28a7a4c16a00318689ff587704"
 dependencies = [
  "bytes",
  "http",
@@ -4991,7 +4990,6 @@ dependencies = [
 [[package]]
 name = "playpen-nix"
 version = "0.1.0"
-source = "git+ssh://git@github.com/webscale-labs/playpen.git?rev=52719e8aa7cb0b28a7a4c16a00318689ff587704#52719e8aa7cb0b28a7a4c16a00318689ff587704"
 dependencies = [
  "libc",
  "playpen",
@@ -5007,7 +5005,6 @@ dependencies = [
 [[package]]
 name = "playpen-proto"
 version = "0.1.0"
-source = "git+ssh://git@github.com/webscale-labs/playpen.git?rev=52719e8aa7cb0b28a7a4c16a00318689ff587704#52719e8aa7cb0b28a7a4c16a00318689ff587704"
 dependencies = [
  "serde",
  "serde_json",
@@ -6426,18 +6423,23 @@ dependencies = [
 name = "shelter-proto"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "blake3",
  "bytes",
  "hex",
+ "libc",
  "prost",
  "prost-build",
  "protox",
  "serde",
  "serde_json",
  "sha1 0.11.0",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml",
  "zstd",
 ]
 
@@ -6470,6 +6472,7 @@ dependencies = [
 name = "shelter-server"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "async-trait",
  "base64 0.22.1",

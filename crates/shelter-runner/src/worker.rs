@@ -15,7 +15,7 @@ use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::archive::{extract_source_tar_gz, has_nix_entrypoint};
-use crate::backend::{BackendSessionSpec, CacheMode, SandboxBackend};
+use crate::backend::{BackendSessionSpec, CacheMode, PinnedTreeInput, SandboxBackend};
 use crate::client::RunnerClient;
 use crate::pins::extract_pins;
 
@@ -303,12 +303,27 @@ async fn run_job_inner<B: SandboxBackend>(
             .await;
     }
 
+    // 2b. Download and safely extract Shelter-hosted pinned trees (C2).
+    let mut pinned_trees = Vec::with_capacity(job.pinned_trees.len());
+    for (idx, tree_ref) in job.pinned_trees.iter().enumerate() {
+        let tree_tar_gz = client.download_pinned_tree(job, tree_ref).await?;
+        let tree_dir = temp.path().join(format!("pinned-tree-{idx}"));
+        let tree_dir_clone = tree_dir.clone();
+        tokio::task::spawn_blocking(move || extract_source_tar_gz(&tree_tar_gz, &tree_dir_clone))
+            .await??;
+        pinned_trees.push(PinnedTreeInput {
+            path: tree_dir,
+            nar_hash: tree_ref.nar_hash.clone(),
+        });
+    }
+
     // 3. Boot sandbox session.
     let session = backend
         .start(BackendSessionSpec {
             source: &source_dir,
             github_pins: &pins.github,
             tarball_pins: &pins.tarballs,
+            pinned_trees: &pinned_trees,
             cache: &cache,
         })
         .await?;
@@ -850,6 +865,7 @@ mod tests {
             lease_token: "shlj_test".into(),
             lease_ttl_secs: 60,
             source_url: "/api/v1/runner/jobs/7/source".into(),
+            pinned_trees: vec![],
             packages_to_build: vec![],
             allow_cache_publish: true,
             read_write_build_cache: true,

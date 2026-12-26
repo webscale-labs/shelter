@@ -122,7 +122,9 @@ pub(super) mod guest {
     }
 
     pub(crate) async fn start(
+        _: &crate::AppState,
         runner: &Runner,
+        _: &crate::server::typeid::ProjectId,
         _: &Path,
         _: &str,
         _: CacheAccess,
@@ -1047,8 +1049,11 @@ async fn run_isolated(
         run: CheckRun::running("Preparing locked dependencies…".into()),
         graph: None,
     }));
+    let consumer_project = rows::project_id(&checkout.project);
     let guest = guest::start(
+        state,
         runner,
+        &consumer_project,
         &checkout.source(),
         &checkout.cache(),
         CacheAccess::Read,

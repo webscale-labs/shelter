@@ -21,6 +21,7 @@ pub mod git;
 pub mod http;
 pub mod ids;
 pub mod pack;
+pub mod pins;
 pub mod refs;
 pub mod rest;
 pub mod runner;

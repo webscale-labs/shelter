@@ -25,8 +25,8 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use shelter_proto::runner::{
     ArtifactUploadResponse, ClaimedJob, CompleteRequest, CompleteResponse, DEFAULT_LEASE_TTL_SECS,
     DEFAULT_POLL_TIMEOUT_SECS, HeartbeatRequest, HeartbeatResponse, JobLimits, LEASE_TOKEN_PREFIX,
-    PollRequest, ProgressRequest, ProgressResponse, RUNNER_API_PREFIX, RunnerJobKind,
-    RunnerJobStatus, normalize_labels, normalize_systems,
+    PinnedTreeRef, PollRequest, ProgressRequest, ProgressResponse, RUNNER_API_PREFIX,
+    RunnerJobKind, RunnerJobStatus, normalize_labels, normalize_systems,
 };
 use tokio::sync::{Notify, watch};
 use treat::axum::body::Body;
@@ -338,16 +338,13 @@ pub async fn handle_poll(state: &AppState, headers: HeaderMap, body: Body) -> Re
         Ok(_) => runner.parsed_systems(),
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, "bad_system", msg),
     };
-    let reported_labels = match normalize_labels(&req.labels) {
-        Ok(l) => l,
-        Err(msg) => return json_error(StatusCode::BAD_REQUEST, "bad_label", msg),
-    };
-    // Keep union of configured labels and runner-advertised labels if runner reported none.
-    let effective_labels = if req.labels.is_empty() {
-        runner.parsed_labels()
-    } else {
-        reported_labels
-    };
+    // Validate any labels sent by the runner for wire sanity, but NEVER let a runner overwrite
+    // server-assigned `ci_runners.labels` (prevents untrusted runners from self-asserting labels
+    // to claim restricted jobs).
+    if let Err(msg) = normalize_labels(&req.labels) {
+        return json_error(StatusCode::BAD_REQUEST, "bad_label", msg);
+    }
+    let effective_labels = runner.parsed_labels();
     let max_jobs = i64::from(req.max_jobs.clamp(1, 64));
     let active_jobs = i64::from(req.active_jobs);
     let now = now_millis();
@@ -357,7 +354,7 @@ pub async fn handle_poll(state: &AppState, headers: HeaderMap, body: Body) -> Re
         .execute_raw(statement(
             "UPDATE ci_runners
              SET last_seen_at = ?, active_jobs = ?, concurrency = ?,
-                 systems = ?, labels = ?,
+                 systems = ?,
                  image_id = COALESCE(?, image_id),
                  version = COALESCE(?, version)
              WHERE id = ?",
@@ -366,9 +363,6 @@ pub async fn handle_poll(state: &AppState, headers: HeaderMap, body: Body) -> Re
                 active_jobs.into(),
                 max_jobs.into(),
                 serde_json::to_string(&reported_systems)
-                    .unwrap_or_else(|_| "[]".into())
-                    .into(),
-                serde_json::to_string(&effective_labels)
                     .unwrap_or_else(|_| "[]".into())
                     .into(),
                 req.image_id.clone().into(),
@@ -441,6 +435,9 @@ async fn try_claim_job(
     .await?;
 
     for job in candidates {
+        if job.kind == "effect" && runner.trusted_for_effects == 0 {
+            continue;
+        }
         if !systems.iter().any(|s| s == &job.target_system) {
             continue;
         }
@@ -529,6 +526,21 @@ async fn try_claim_job(
         let storage_pid = StorageProjectId::new(*job.project_id.uuid().as_bytes());
         let allow_cache_publish = kind == RunnerJobKind::Trunk;
         let read_write_build_cache = kind == RunnerJobKind::Trunk;
+        let pinned_trees: Vec<PinnedTreeRef> =
+            crate::server::ci_shelter_pins::extract_shelter_pins_from_commit(
+                state,
+                &job.project_id,
+                &job.commit_id,
+            )
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .map(|(idx, pin)| PinnedTreeRef {
+                url: format!("{RUNNER_API_PREFIX}/jobs/{}/trees/{idx}", job.id),
+                nar_hash: pin.nar_hash,
+            })
+            .collect();
 
         return Ok(Some(ClaimedJob {
             job_id: job.id.to_string(),
@@ -542,6 +554,7 @@ async fn try_claim_job(
             lease_token,
             lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
             source_url: format!("{RUNNER_API_PREFIX}/jobs/{}/source", job.id),
+            pinned_trees,
             packages_to_build: Vec::new(),
             allow_cache_publish,
             read_write_build_cache,
@@ -577,6 +590,92 @@ pub async fn handle_source(state: &AppState, headers: HeaderMap, job_id: &str) -
         }
     };
     let archive = match snapshot.archive(&commit_id, "source").await {
+        Ok(a) => a,
+        Err(err) => return json_error(err.status, err.code, err.message),
+    };
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/gzip")],
+        archive.bytes,
+    )
+        .into_response()
+}
+
+/// `GET /api/v1/runner/jobs/{id}/trees/{idx}`
+pub async fn handle_pinned_tree(
+    state: &AppState,
+    headers: HeaderMap,
+    job_id: &str,
+    raw_idx: &str,
+) -> Response {
+    let job = match authenticate_lease(&state.db, &headers, job_id, false).await {
+        Ok(j) => j,
+        Err(resp) => return resp,
+    };
+    let Ok(idx) = raw_idx.parse::<usize>() else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "bad_tree_index",
+            "Invalid pinned tree index",
+        );
+    };
+    let pins = match crate::server::ci_shelter_pins::extract_shelter_pins_from_commit(
+        state,
+        &job.project_id,
+        &job.commit_id,
+    )
+    .await
+    {
+        Ok(pins) => pins,
+        Err(err) => {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_pins", format!("{err:#}"));
+        }
+    };
+    let Some(pin) = pins.get(idx) else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "tree_not_found",
+            "Pinned tree index out of range",
+        );
+    };
+    let resolved = match crate::server::ci_shelter_pins::resolve_shelter_pins(
+        state,
+        &job.project_id,
+        std::slice::from_ref(pin),
+    )
+    .await
+    {
+        Ok(mut r) if !r.is_empty() => r.remove(0),
+        Ok(_) => {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "tree_not_found",
+                "Pinned tree could not be resolved",
+            );
+        }
+        Err(err) => {
+            return json_error(StatusCode::FORBIDDEN, "input_denied", format!("{err:#}"));
+        }
+    };
+    let Some(commit_id) = CommitId::try_from_hex(&resolved.rev) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "bad_commit",
+            "Pinned tree commit ID is malformed",
+        );
+    };
+    let storage_pid = StorageProjectId::new(*resolved.target_project_id.uuid().as_bytes());
+    let snapshot = match state.registry.snapshot_by_id(storage_pid).await {
+        Ok(s) => s,
+        Err(_) => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "input_denied",
+                crate::server::ci_shelter_pins::PRIVATE_INPUT_DENIED,
+            );
+        }
+    };
+    let archive = match snapshot.archive(&commit_id, "tree").await {
         Ok(a) => a,
         Err(err) => return json_error(err.status, err.code, err.message),
     };
@@ -1012,7 +1111,13 @@ pub(crate) async fn reap_expired_leases(state: &AppState, now_ms: i64) -> Result
     let mut requeued_any = false;
     for job in expired {
         state.runner_hub.take_uploaded_artifacts(job.id);
-        if job.attempt < MAX_LEASE_ATTEMPTS {
+        // Non-idempotent effects are never automatically retried on lease timeout.
+        let max_attempts = if job.kind == "effect" {
+            1
+        } else {
+            MAX_LEASE_ATTEMPTS
+        };
+        if job.attempt < max_attempts {
             let res = state
                 .db
                 .execute_raw(statement(
@@ -1621,5 +1726,211 @@ mod tests {
             .try_get_by_index(0)
             .unwrap();
         assert_eq!(status, "error");
+    }
+
+    #[tokio::test]
+    async fn runner_cannot_spoof_labels_in_poll_request() {
+        let f = ProjectFixture::new("alice/spoof").await;
+        let project_id = rows::project_id(&*f.project().await);
+        // Queue a job requiring server-assigned label `effects`.
+        f.state
+            .db
+            .execute_raw(statement(
+                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, required_labels)
+                 VALUES (?, 'trunk', '1', '0000000000000000000000000000000000000001', 'x86_64-linux', '[\"effects\"]')",
+                [project_id.as_str().into()],
+            ))
+            .await
+            .unwrap();
+
+        // Register a runner with NO labels.
+        let untrusted = ci_runners::create_runner(
+            &f.state.db,
+            None,
+            "untrusted-runner",
+            &["x86_64-linux".into()],
+            &[],
+            1,
+            f.alice.user.id.as_str(),
+        )
+        .await
+        .unwrap();
+
+        // Runner tries to self-advertise `labels: ["effects"]` in PollRequest.
+        let spoof_body = serde_json::to_vec(&PollRequest {
+            systems: vec!["x86_64-linux".into()],
+            labels: vec!["effects".into()],
+            image_id: None,
+            version: None,
+            active_jobs: 0,
+            max_jobs: 1,
+            wait_secs: Some(0),
+        })
+        .unwrap();
+        let resp = handle_poll(
+            &f.state,
+            auth_headers(&untrusted.token),
+            Body::from(spoof_body),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        // Verify DB labels were NOT overwritten by the spoofed PollRequest.
+        let row = ci_runners::find_by_token(&f.state.db, &untrusted.token)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.parsed_labels().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_runner_downloads_authorized_pinned_trees_and_refuses_ungranted_private() {
+        use sea_orm::{
+            ActiveModelTrait as _, ColumnTrait as _, EntityTrait as _, IntoActiveModel as _,
+            QueryFilter as _, Set,
+        };
+
+        let f = ProjectFixture::new("alice/web-c2").await;
+        crate::tests::create_project(&f.app, "alice/dep-c2").await;
+        crate::tests::set_owner(&f.state, "alice/dep-c2", &f.alice).await;
+
+        let web_id = rows::project_id(&*f.project().await);
+        let dep_row = crate::server::entities::project::Entity::find()
+            .filter(crate::server::entities::project::Column::Path.eq("alice/dep-c2"))
+            .one(&f.state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        let dep_id = dep_row.id.clone();
+
+        // Push a commit to alice/dep-c2.
+        let mut dep_objs = Objects::new();
+        let dep_commit = dep_objs.commit_files(1, &[], "dep", &[("lib.nix", "{ ok = true; }")]);
+        let dep_rev = hex::encode(&dep_commit);
+        let push_dep = crate::tests::push_request(
+            dep_objs.finish(),
+            vec![update("main", None, Some(&dep_commit))],
+        );
+        let reply = crate::tests::send_as(
+            &f.app,
+            "POST",
+            &format!("{}/push", crate::tests::project_uri("alice/dep-c2")),
+            Some(&f.alice.bearer()),
+            prost::Message::encode_to_vec(&push_dep),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK);
+
+        // Push a commit to alice/web-c2 pinning alice/dep-c2 in flake.lock.
+        let hash = "sha256-5AIVFLRcx8YAwbFTVPTs7YhwJH7JyHfAQsvXmpovcXI=";
+        let origin = &f.state.auth_runtime.origin;
+        let lock = format!(
+            r#"{{
+              "version": 7,
+              "root": "root",
+              "nodes": {{
+                "root": {{"inputs": {{"dep": "dep"}}}},
+                "dep": {{"locked": {{
+                  "type": "git",
+                  "url": "{origin}/alice/dep-c2.git",
+                  "rev": "{dep_rev}",
+                  "narHash": "{hash}"
+                }}}}
+              }}
+            }}"#
+        );
+        let mut web_objs = Objects::new();
+        let web_commit = web_objs.commit_files(
+            2,
+            &[],
+            "web",
+            &[("flake.nix", "{ outputs = _: {}; }"), ("flake.lock", &lock)],
+        );
+        let web_rev = hex::encode(&web_commit);
+        f.push(web_objs, vec![update("main", None, Some(&web_commit))])
+            .await;
+
+        // Make alice/dep-c2 private.
+        let mut active = dep_row.into_active_model();
+        active.visibility = Set(crate::server::enums::ProjectVisibility::Private);
+        active.update(&f.state.db).await.unwrap();
+
+        let runner = ci_runners::create_runner(
+            &f.state.db,
+            None,
+            "c2-runner",
+            &["x86_64-linux".into()],
+            &[],
+            1,
+            f.alice.user.id.as_str(),
+        )
+        .await
+        .unwrap();
+
+        f.state
+            .db
+            .execute_raw(statement(
+                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
+                 VALUES (?, 'trunk', 'c2-1', ?, 'x86_64-linux')",
+                [web_id.as_str().into(), web_rev.as_str().into()],
+            ))
+            .await
+            .unwrap();
+
+        let poll_body = serde_json::to_vec(&PollRequest {
+            systems: vec!["x86_64-linux".into()],
+            labels: vec![],
+            image_id: None,
+            version: None,
+            active_jobs: 0,
+            max_jobs: 1,
+            wait_secs: Some(0),
+        })
+        .unwrap();
+        let (st, bytes) = read_body_bytes(
+            handle_poll(&f.state, auth_headers(&runner.token), Body::from(poll_body)).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let claimed: ClaimedJob = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(claimed.pinned_trees.len(), 1);
+        assert_eq!(claimed.pinned_trees[0].nar_hash, hash);
+
+        // Without grant: 403 input_denied without leaking "dep-c2".
+        let (deny_st, deny_bytes) = read_body_bytes(
+            handle_pinned_tree(
+                &f.state,
+                auth_headers(&claimed.lease_token),
+                &claimed.job_id,
+                "0",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(deny_st, StatusCode::FORBIDDEN);
+        let deny_text = String::from_utf8_lossy(&deny_bytes);
+        assert!(!deny_text.contains("dep-c2"), "{deny_text}");
+
+        // With grant: 200 gzip archive.
+        crate::server::ci_shelter_pins::grant_input_access(
+            &f.state,
+            &dep_id,
+            &web_id,
+            &f.alice.user.id,
+        )
+        .await
+        .unwrap();
+        let (ok_st, ok_bytes) = read_body_bytes(
+            handle_pinned_tree(
+                &f.state,
+                auth_headers(&claimed.lease_token),
+                &claimed.job_id,
+                "0",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(ok_st, StatusCode::OK);
+        assert!(ok_bytes.starts_with(&[0x1f, 0x8b]));
     }
 }

@@ -198,6 +198,7 @@ use crate::server::releases::{ReleaseBody, ReleasePatch};
 use crate::server::repo::files;
 use crate::server::repo::job::MERGES_BUSY;
 use crate::server::repo::merges;
+use crate::server::secrets::{self, UpsertProjectSecret};
 use crate::server::storage::ProjectPath;
 use crate::server::visitors;
 
@@ -343,6 +344,13 @@ async fn resource(
         ["collaborators"] => {
             let list = Box::pin(collaborators::list(state, user()?, path.as_str()));
             Ok(json(&list.await?))
+        }
+        ["secrets"] => Ok(json(&secrets::list(state, user()?, &path).await?)),
+        ["secrets", "audit"] => {
+            let limit = number(query, "limit")?.map_or(50, |n| n as u64);
+            Ok(json(
+                &secrets::list_audit(state, user()?, &path, limit).await?,
+            ))
         }
         ["releases"] => Ok(json(&releases::list(state, caller, &path).await?)),
         ["nix-cache"] | ["nix-cache", "nix-cache-info"] => {
@@ -578,6 +586,20 @@ async fn apply(
             collaborators::rest_write(state, caller, path, method, person, body)
                 .await?
                 .ok_or_else(|| unknown_resource(method, resource))
+        }
+        (&Method::POST, ["secrets"]) => {
+            let input: UpsertProjectSecret = from_json(body)?;
+            let summary = secrets::upsert(state, caller, path, input).await?;
+            Ok((StatusCode::CREATED, Json(summary)).into_response())
+        }
+        (&Method::DELETE, ["secrets", name]) => {
+            if !secrets::delete(state, caller, path, name).await? {
+                return Err(ApiError::not_found(
+                    "secret_not_found",
+                    format!("no secret named {name:?}"),
+                ));
+            }
+            Ok(StatusCode::NO_CONTENT.into_response())
         }
         (&Method::POST, ["proposals"]) => {
             let input: CreateProposal = from_json(body)?;

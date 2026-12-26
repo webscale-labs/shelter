@@ -15,15 +15,18 @@ use std::time::Duration;
 use anyhow::Context as _;
 use playpen::CgroupMode;
 use playpen_nix::{
-    CacheLimits, CacheScope, Limits, NixRunner, NixSession, RunnerConfig, SessionSpec,
+    CacheLimits, CacheScope, Limits, NixRunner, NixSession, PinnedTree, RunnerConfig, SessionSpec,
 };
 use tokio::io::AsyncWriteExt as _;
 
 use super::ci::{CacheAccess, CheckRun, CheckStatus, LiveRunState, RunUpdates, Runner};
 use super::ci_graph::BuildGraph;
-use super::ci_lock_pins::source_pins;
+use super::ci_lock_pins::source_pins_for_origin;
 use super::ci_options::{CgroupChoice, CiOptions};
 use super::ci_report::CheckReport;
+use super::ci_shelter_pins::{self, ExportedShelterTree};
+use crate::AppState;
+use crate::server::typeid::ProjectId;
 
 /// The Nix runner and the directory its files live in.
 pub(crate) struct Machine {
@@ -86,24 +89,42 @@ pub(super) fn clear_build_cache(state_dir: &Path, project: &str) -> anyhow::Resu
 }
 
 /// An offline VM with a checkout at `/source` and its locked sources imported.
-pub(crate) struct PreparedGuest(NixSession);
+pub(crate) struct PreparedGuest {
+    session: NixSession,
+    /// Temporary exported Shelter input trees, kept alive for the session and deleted on drop.
+    _pinned_trees: Vec<ExportedShelterTree>,
+}
 
 impl PreparedGuest {
     pub(crate) async fn close(self) {
-        self.0.close().await;
+        self.session.close().await;
     }
 }
 
 /// Boots a VM for the checkout `source` of `project`, whose build cache it may use as `access`
 /// says.
 pub(crate) async fn start(
+    state: &AppState,
     runner: &Runner,
+    consumer_project: &ProjectId,
     source: &Path,
     project: &str,
     access: CacheAccess,
 ) -> anyhow::Result<PreparedGuest> {
     let checkout = source.to_owned();
-    let pins = tokio::task::spawn_blocking(move || source_pins(&checkout)).await??;
+    let origin = state.auth_runtime.origin.clone();
+    let pins =
+        tokio::task::spawn_blocking(move || source_pins_for_origin(&checkout, Some(&origin)))
+            .await??;
+    let exported_trees =
+        ci_shelter_pins::export_shelter_trees(state, consumer_project, &pins.shelter).await?;
+    let pinned_trees: Vec<PinnedTree> = exported_trees
+        .iter()
+        .map(|tree| PinnedTree {
+            path: tree.path(),
+            nar_hash: tree.nar_hash.clone(),
+        })
+        .collect();
     let project = project.to_owned();
     let cache = match access {
         CacheAccess::Read => CacheScope::Read { project },
@@ -116,10 +137,14 @@ pub(crate) async fn start(
             source,
             pins: &pins.github,
             tarballs: &pins.tarballs,
+            pinned_trees: &pinned_trees,
             cache: &cache,
         })
         .await?;
-    Ok(PreparedGuest(session))
+    Ok(PreparedGuest {
+        session,
+        _pinned_trees: exported_trees,
+    })
 }
 
 impl From<playpen_nix::CheckStatus> for CheckStatus {
@@ -174,7 +199,7 @@ pub(crate) async fn check(
     updates: Option<&RunUpdates>,
 ) -> (CheckStatus, String, Option<String>, Option<String>) {
     let outcome = guest
-        .0
+        .session
         .check_streaming(packages, |log, graph| {
             if let Some(updates) = updates {
                 let graph = graph.map(BuildGraph::from);
@@ -202,7 +227,7 @@ pub(crate) async fn check(
 pub(crate) async fn evaluate(
     guest: &PreparedGuest,
 ) -> Result<(Vec<u8>, String), (CheckStatus, String)> {
-    match guest.0.evaluate().await {
+    match guest.session.evaluate().await {
         Ok(evaluation) => Ok((evaluation.manifest, evaluation.diagnostics)),
         Err(failure) => Err((failure.status.into(), failure.message)),
     }
@@ -217,7 +242,7 @@ pub(crate) async fn export_cache(
     outputs: &[&str],
 ) -> anyhow::Result<std::fs::File> {
     let mut file = tokio::fs::File::from_std(tempfile::tempfile_in(&runner.machine.state_dir)?);
-    guest.0.export(outputs, &mut file).await?;
+    guest.session.export(outputs, &mut file).await?;
     file.flush().await?;
     Ok(file.into_std().await)
 }

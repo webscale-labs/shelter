@@ -65,6 +65,44 @@ pub enum ProjectVisibility {
     Private,
 }
 
+/// How a stored per-project secret is delivered to a job (`agent-docs/nix-forge-plan.md` §1).
+#[treat::schema(rename_all = "snake_case")]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum, EnumString, IntoStaticStr,
+)]
+#[sea_orm(
+    rs_type = "String",
+    db_type = "String(StringLen::None)",
+    rename_all = "snake_case"
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum ProjectSecretKind {
+    /// Stays in host memory; substituted on matching hosts by Playpen's egress proxy.
+    HttpHeader,
+    /// Fallback raw SSH private key held in the host-side SSH agent (never inside the VM).
+    SshKey,
+    /// Written into the effect's secrets file inside the VM (flagged "enters the VM").
+    File,
+}
+
+/// Which job contexts may access a stored per-project secret.
+#[treat::schema(rename_all = "snake_case")]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, EnumIter, DeriveActiveEnum, EnumString, IntoStaticStr,
+)]
+#[sea_orm(
+    rs_type = "String",
+    db_type = "String(StringLen::None)",
+    rename_all = "snake_case"
+)]
+#[strum(serialize_all = "snake_case")]
+pub enum SecretAvailability {
+    /// Available to trunk/deploy-bookmark effects only.
+    TrunkEffects,
+    /// Available to trunk/deploy-bookmark effects and scheduled jobs.
+    TrunkAndScheduled,
+}
+
 /// Discriminator for a [`crate::server::entities::work_item::Model`].
 #[treat::schema(rename_all = "snake_case")]
 #[derive(

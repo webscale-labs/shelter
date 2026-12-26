@@ -100,6 +100,16 @@ fn default_max_jobs() -> u32 {
     1
 }
 
+/// A Shelter-hosted pinned tree that a remote runner downloads on its lease token and imports
+/// into its offline VM after verifying `nar_hash`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedTreeRef {
+    /// Relative path on the Shelter server (e.g. `/api/v1/runner/jobs/42/trees/0`).
+    pub url: String,
+    /// Expected canonical SHA-256 SRI hash (`sha256-…=`).
+    pub nar_hash: String,
+}
+
 /// Response body of `POST /api/v1/runner/poll` when a job is claimed (HTTP 200).
 /// HTTP 204 No Content means no matching job became available before the poll window elapsed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +132,9 @@ pub struct ClaimedJob {
     pub lease_ttl_secs: u64,
     /// Relative path on the Shelter server from which to download the checkout tar archive.
     pub source_url: String,
+    /// Optional Shelter-hosted pinned trees required by `flake.lock` / Tack locks (C2).
+    #[serde(default)]
+    pub pinned_trees: Vec<PinnedTreeRef>,
     /// Optional pre-computed package derivation paths to build (empty means runner derives from manifest).
     #[serde(default)]
     pub packages_to_build: Vec<String>,
@@ -334,6 +347,7 @@ mod tests {
             lease_token: format!("{LEASE_TOKEN_PREFIX}abc"),
             lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
             source_url: "/api/v1/runner/jobs/42/source".into(),
+            pinned_trees: vec![],
             packages_to_build: vec![],
             allow_cache_publish: true,
             read_write_build_cache: true,

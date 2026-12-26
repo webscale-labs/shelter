@@ -9,11 +9,12 @@ use treat::assets::sqlx::SqlitePool;
 
 use crate::server::entities::{
     issue, issue_assignee, issue_type, issue_type_form_field, issue_type_label, issue_upvote,
-    label, project, project_collaborator, proposal, proposal_change_review, proposal_diff_comment,
-    proposal_diff_thread, proposal_event, proposal_file_view, proposal_issue, proposal_link,
-    proposal_merge_group, proposal_review, proposal_review_commit, proposal_revision, release,
-    release_subproject_pin, server_invite, server_signature, server_signing_key, signing_key,
-    thread_comment, thread_comment_revision, user, work_item, work_item_label,
+    label, project, project_collaborator, project_input_grant, project_secret, proposal,
+    proposal_change_review, proposal_diff_comment, proposal_diff_thread, proposal_event,
+    proposal_file_view, proposal_issue, proposal_link, proposal_merge_group, proposal_review,
+    proposal_review_commit, proposal_revision, release, release_subproject_pin, secret_audit_event,
+    server_invite, server_signature, server_signing_key, signing_key, thread_comment,
+    thread_comment_revision, user, work_item, work_item_label,
 };
 use crate::server::query::statement;
 use crate::server::typeid::{ProjectId, WorkItemId};
@@ -35,6 +36,9 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
         .register(project::Entity)
         .register(server_signature::Entity)
         .register(project_collaborator::Entity)
+        .register(project_input_grant::Entity)
+        .register(project_secret::Entity)
+        .register(secret_audit_event::Entity)
         .register(work_item::Entity)
         .register(label::Entity)
         .register(work_item_label::Entity)

@@ -76,6 +76,7 @@ pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              image_id TEXT,
              version TEXT,
              enabled INTEGER NOT NULL DEFAULT 1,
+             trusted_for_effects INTEGER NOT NULL DEFAULT 0,
              active_jobs INTEGER NOT NULL DEFAULT 0,
              last_seen_at INTEGER,
              created_by TEXT NOT NULL,
@@ -83,6 +84,12 @@ pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
          )",
         [],
     ))
+    .await?;
+    add_missing_typed_columns(
+        db,
+        "ci_runners",
+        &[("trusted_for_effects", "INTEGER NOT NULL DEFAULT 0")],
+    )
     .await?;
     db.execute_raw(statement(
         "CREATE INDEX IF NOT EXISTS ci_runners_scope ON ci_runners (scope_project_id, enabled)",
@@ -140,6 +147,7 @@ pub(crate) struct RunnerRow {
     pub image_id: Option<String>,
     pub version: Option<String>,
     pub enabled: i64,
+    pub trusted_for_effects: i64,
     pub active_jobs: i64,
     pub last_seen_at: Option<i64>,
     pub created_at: i64,
@@ -158,6 +166,8 @@ pub struct CiRunnerSummary {
     pub image_id: Option<String>,
     pub version: Option<String>,
     pub enabled: bool,
+    /// Server-controlled flag allowing this runner to claim `effect` jobs carrying secrets.
+    pub trusted_for_effects: bool,
     pub online: bool,
     pub active_jobs: i64,
     pub last_seen_at: Option<i64>,
@@ -206,6 +216,7 @@ impl RunnerRow {
             image_id: self.image_id,
             version: self.version,
             enabled: self.enabled != 0,
+            trusted_for_effects: self.trusted_for_effects != 0,
             online,
             active_jobs: self.active_jobs,
             last_seen_at: self.last_seen_at,
@@ -224,7 +235,7 @@ pub(crate) async fn find_by_token(
     let digest = hash_token(raw_token);
     RunnerRow::find_by_statement(statement(
         "SELECT id, name, scope_project_id, systems, labels, concurrency, image_id, version,
-                enabled, active_jobs, last_seen_at, created_at
+                enabled, trusted_for_effects, active_jobs, last_seen_at, created_at
          FROM ci_runners WHERE token_hash = ?",
         [digest.into()],
     ))
@@ -288,6 +299,7 @@ pub(crate) async fn create_runner(
             image_id: None,
             version: None,
             enabled: true,
+            trusted_for_effects: false,
             online: false,
             active_jobs: 0,
             last_seen_at: None,
@@ -303,7 +315,7 @@ pub(crate) async fn list_runners(
     let rows = match scope_project_id {
         None => RunnerRow::find_by_statement(statement(
             "SELECT id, name, scope_project_id, systems, labels, concurrency, image_id, version,
-                        enabled, active_jobs, last_seen_at, created_at
+                        enabled, trusted_for_effects, active_jobs, last_seen_at, created_at
                  FROM ci_runners WHERE scope_project_id IS NULL
                  ORDER BY created_at DESC, id DESC",
             [],
@@ -312,7 +324,7 @@ pub(crate) async fn list_runners(
         .await?,
         Some(project) => RunnerRow::find_by_statement(statement(
             "SELECT id, name, scope_project_id, systems, labels, concurrency, image_id, version,
-                        enabled, active_jobs, last_seen_at, created_at
+                        enabled, trusted_for_effects, active_jobs, last_seen_at, created_at
                  FROM ci_runners WHERE scope_project_id = ?
                  ORDER BY created_at DESC, id DESC",
             [project.as_str().into()],
@@ -343,6 +355,35 @@ pub(crate) async fn set_runner_enabled(
                 "UPDATE ci_runners SET enabled = ? WHERE id = ? AND scope_project_id = ?",
                 [
                     i64::from(enabled).into(),
+                    id.into(),
+                    project.as_str().into(),
+                ],
+            ))
+            .await?
+        }
+    };
+    Ok(res.rows_affected() > 0)
+}
+
+pub(crate) async fn set_runner_effects_trust(
+    db: &DatabaseConnection,
+    id: &str,
+    scope_project_id: Option<&ProjectId>,
+    trusted: bool,
+) -> Result<bool, DbErr> {
+    let res = match scope_project_id {
+        None => {
+            db.execute_raw(statement(
+                "UPDATE ci_runners SET trusted_for_effects = ? WHERE id = ? AND scope_project_id IS NULL",
+                [i64::from(trusted).into(), id.into()],
+            ))
+            .await?
+        }
+        Some(project) => {
+            db.execute_raw(statement(
+                "UPDATE ci_runners SET trusted_for_effects = ? WHERE id = ? AND scope_project_id = ?",
+                [
+                    i64::from(trusted).into(),
                     id.into(),
                     project.as_str().into(),
                 ],
@@ -518,6 +559,17 @@ pub async fn toggle_instance_ci_runner(
 }
 
 #[treat::rpc(browser)]
+pub async fn set_instance_ci_runner_effects_trust(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    id: String,
+    trusted: bool,
+) -> ApiResult<bool> {
+    require_admin(&viewer.0)?;
+    Ok(set_runner_effects_trust(&state.db, &id, None, trusted).await?)
+}
+
+#[treat::rpc(browser)]
 pub async fn delete_instance_ci_runner(
     state: &AppState,
     viewer: Extract<SignedIn>,
@@ -578,6 +630,18 @@ pub async fn toggle_project_ci_runner(
 }
 
 #[treat::rpc(browser)]
+pub async fn set_project_ci_runner_effects_trust(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    id: String,
+    trusted: bool,
+) -> ApiResult<bool> {
+    let project_id = require_project_maintainer(state, &viewer.0, &path).await?;
+    Ok(set_runner_effects_trust(&state.db, &id, Some(&project_id), trusted).await?)
+}
+
+#[treat::rpc(browser)]
 pub async fn delete_project_ci_runner(
     state: &AppState,
     viewer: Extract<SignedIn>,
@@ -614,6 +678,9 @@ pub enum RunnerCommand {
         /// Max concurrent jobs advertised by this runner.
         #[arg(long, default_value_t = 1)]
         concurrency: i64,
+        /// Mark this runner as trusted to execute effect jobs carrying secrets.
+        #[arg(long, default_value_t = false)]
+        trusted_for_effects: bool,
     },
     /// Lists registered CI runners.
     List {
@@ -651,6 +718,7 @@ pub async fn run_cli(storage: Arc<Storage>, args: RunnerArgs) -> anyhow::Result<
             systems,
             labels,
             concurrency,
+            trusted_for_effects,
         } => {
             let scope = match project.as_deref() {
                 Some(path) => Some(resolve_cli_project(&db, path).await?),
@@ -667,6 +735,9 @@ pub async fn run_cli(storage: Arc<Storage>, args: RunnerArgs) -> anyhow::Result<
             )
             .await
             .map_err(|err| anyhow::anyhow!("{}", err.message))?;
+            if trusted_for_effects {
+                set_runner_effects_trust(&db, &created.runner.id, scope.as_ref(), true).await?;
+            }
             eprintln!(
                 "Created CI runner {} ({:?}, systems: {}, labels: {}). Token is shown only once:",
                 created.runner.id,

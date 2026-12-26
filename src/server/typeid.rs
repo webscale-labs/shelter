@@ -206,3 +206,5 @@ define_typeid!(ServerInviteId, "server_invite");
 define_typeid!(SigningKeyId, "signing_key");
 define_typeid!(ReleaseId, "release");
 define_typeid!(CiRunnerId, "ci_runner");
+define_typeid!(ProjectSecretId, "psec");
+define_typeid!(SecretAuditId, "saud");

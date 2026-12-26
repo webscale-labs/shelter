@@ -6,7 +6,8 @@ use anyhow::{Context as _, bail};
 use reqwest::{Client, StatusCode};
 use shelter_proto::runner::{
     ArtifactUploadResponse, ClaimedJob, CompleteRequest, CompleteResponse, HeartbeatRequest,
-    HeartbeatResponse, PollRequest, ProgressRequest, ProgressResponse, RUNNER_API_PREFIX,
+    HeartbeatResponse, PinnedTreeRef, PollRequest, ProgressRequest, ProgressResponse,
+    RUNNER_API_PREFIX,
 };
 
 /// Pull-only HTTPS client from `shelter-runner` to `shelter-server`.
@@ -79,6 +80,34 @@ impl RunnerClient {
             bail!("source download failed with HTTP {status}: {text}");
         }
         let bytes = resp.bytes().await.context("read source archive body")?;
+        Ok(bytes.to_vec())
+    }
+
+    /// Downloads a Shelter-hosted pinned tree `.tar.gz` archive on the job's lease token.
+    pub async fn download_pinned_tree(
+        &self,
+        job: &ClaimedJob,
+        tree: &PinnedTreeRef,
+    ) -> anyhow::Result<Vec<u8>> {
+        let url = if tree.url.starts_with("http://") || tree.url.starts_with("https://") {
+            tree.url.clone()
+        } else {
+            format!("{}{}", self.base_url, tree.url)
+        };
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&job.lease_token)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("pinned tree download failed with HTTP {status}: {text}");
+        }
+        let bytes = resp.bytes().await.context("read pinned tree archive body")?;
         Ok(bytes.to_vec())
     }
 
