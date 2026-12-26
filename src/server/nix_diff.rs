@@ -20,12 +20,15 @@ const MAX_CLOSURE_ENTRIES: usize = 2_048;
 /// Maximum package rows kept per category in a UI [`ClosureDiff`].
 const MAX_DIFF_ITEMS: usize = 64;
 
-/// One store path in a [`ClosureSnapshot`], matching `dix`'s `StorePathInfo`.
+/// One store path in a [`ClosureSnapshot`], matching `dix`'s `StorePathInfo` plus optional
+/// runtime `references` for in-browser `nix why-depends` chains.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClosureEntry {
     pub path: String,
     pub nar_size: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<String>,
 }
 
 /// A `dix` v1-compatible JSON closure snapshot of a built Nix output.
@@ -74,6 +77,12 @@ impl ClosureSnapshot {
                 "closure entry is not a store path: {}",
                 entry.path
             );
+            for reference in &entry.references {
+                ensure!(
+                    nix_store::is_store_path(reference),
+                    "closure reference is not a store path: {reference}"
+                );
+            }
         }
         Ok(doc)
     }
@@ -102,9 +111,17 @@ impl ClosureSnapshot {
             if closure.len() >= MAX_CLOSURE_ENTRIES {
                 return None;
             }
+            let mut clean_refs: Vec<String> = refs
+                .iter()
+                .filter(|r| nix_store::is_store_path(r) && r.as_str() != path)
+                .cloned()
+                .collect();
+            clean_refs.sort();
+            clean_refs.dedup();
             closure.push(ClosureEntry {
                 path: path.to_owned(),
                 nar_size,
+                references: clean_refs,
             });
             for reference in refs {
                 if seen.insert(reference.as_str()) {
@@ -178,6 +195,11 @@ pub struct ClosureNodeView {
     pub name: String,
     pub version: Option<String>,
     pub nar_size: i64,
+    /// Shortest reference chain from the package root to this store path (`nix why-depends`),
+    /// empty when the closure's reference graph is unavailable.
+    pub why_path: Vec<String>,
+    /// Number of other store paths in the closure that directly reference this path.
+    pub referenced_by: i64,
 }
 
 /// Full runtime closure breakdown of a single built package output, sorted largest-first.
@@ -190,11 +212,109 @@ pub struct ClosureSnapshotView {
     pub entries: Vec<ClosureNodeView>,
 }
 
+/// Parses the `References:` line of a signed `.narinfo` document into full `/nix/store/...` paths.
+pub fn parse_narinfo_references(narinfo: &str) -> Vec<String> {
+    for line in narinfo.lines() {
+        let Some(rest) = line.strip_prefix("References:") else {
+            continue;
+        };
+        return rest
+            .split_whitespace()
+            .map(|entry| format!("/nix/store/{entry}"))
+            .filter(|path| nix_store::is_store_path(path))
+            .collect();
+    }
+    Vec::new()
+}
+
 impl ClosureSnapshot {
+    /// Fills empty `references` lists from an external map of `store_path -> references` (such as
+    /// `.narinfo` rows in `shelter_nars` for snapshots recorded before references were stored).
+    pub fn hydrate_references(&mut self, refs_by_hash: &HashMap<String, Vec<String>>) {
+        for entry in &mut self.closure {
+            if !entry.references.is_empty() {
+                continue;
+            }
+            let Some(hash) = entry
+                .path
+                .strip_prefix("/nix/store/")
+                .and_then(|rest| rest.get(..32))
+            else {
+                continue;
+            };
+            if let Some(refs) = refs_by_hash.get(hash) {
+                let mut clean: Vec<String> = refs
+                    .iter()
+                    .filter(|r| r.as_str() != entry.path.as_str())
+                    .cloned()
+                    .collect();
+                clean.sort();
+                clean.dedup();
+                entry.references = clean;
+            }
+        }
+    }
+
+    /// Computes shortest reference chains from `self.path` to every reachable entry (BFS) and
+    /// incoming reference counts across the closure.
+    fn shortest_why_paths(&self) -> (HashMap<&str, Vec<String>>, HashMap<&str, usize>) {
+        let mut by_path: HashMap<&str, &[String]> = HashMap::with_capacity(self.closure.len());
+        let mut incoming: HashMap<&str, usize> = HashMap::new();
+        for entry in &self.closure {
+            by_path.insert(entry.path.as_str(), entry.references.as_slice());
+            for reference in &entry.references {
+                if reference != &entry.path {
+                    *incoming.entry(reference.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut parent: HashMap<&str, Option<&str>> = HashMap::new();
+        let mut queue = VecDeque::new();
+        if by_path.contains_key(self.path.as_str()) {
+            parent.insert(self.path.as_str(), None);
+            queue.push_back(self.path.as_str());
+        }
+        while let Some(curr) = queue.pop_front() {
+            let Some(&refs) = by_path.get(curr) else {
+                continue;
+            };
+            for next in refs {
+                let next_str = next.as_str();
+                if by_path.contains_key(next_str) && !parent.contains_key(next_str) {
+                    parent.insert(next_str, Some(curr));
+                    queue.push_back(next_str);
+                }
+            }
+        }
+
+        let mut chains: HashMap<&str, Vec<String>> = HashMap::with_capacity(parent.len());
+        for &node in parent.keys() {
+            let mut chain = Vec::new();
+            let mut cursor = Some(node);
+            while let Some(cur) = cursor {
+                chain.push(cur.to_owned());
+                if chain.len() >= 24 {
+                    break;
+                }
+                cursor = parent.get(cur).copied().flatten();
+            }
+            chain.reverse();
+            chains.insert(node, chain);
+        }
+        (chains, incoming)
+    }
+
     /// Converts this validated snapshot into a largest-first [`ClosureSnapshotView`] for the UI.
     pub fn to_view(&self) -> ClosureSnapshotView {
         let total = total_size(&self.closure);
         let path_count = i64::try_from(self.closure.len()).unwrap_or(i64::MAX);
+        let has_refs = self.closure.iter().any(|e| !e.references.is_empty());
+        let (chains, incoming) = if has_refs {
+            self.shortest_why_paths()
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
         let mut entries: Vec<ClosureNodeView> = self
             .closure
             .iter()
@@ -205,11 +325,19 @@ impl ClosureSnapshot {
                     .and_then(|rest| rest.get(33..))
                     .map(split_drv_name)
                     .unwrap_or((entry.path.as_str(), ""));
+                let why_path = chains.get(entry.path.as_str()).cloned().unwrap_or_default();
+                let referenced_by = incoming
+                    .get(entry.path.as_str())
+                    .copied()
+                    .and_then(|n| i64::try_from(n).ok())
+                    .unwrap_or(0);
                 ClosureNodeView {
                     path: entry.path.clone(),
                     name: name.to_owned(),
                     version: (!version.is_empty()).then(|| version.to_owned()),
                     nar_size: i64::try_from(entry.nar_size).unwrap_or(i64::MAX),
+                    why_path,
+                    referenced_by,
                 }
             })
             .collect();
@@ -533,26 +661,19 @@ mod tests {
 
     #[test]
     fn diffs_added_removed_upgraded_downgraded_and_rebuilt_packages() {
+        let entry = |p: String, nar_size: u64| ClosureEntry {
+            path: p,
+            nar_size,
+            references: vec![],
+        };
         let before = ClosureSnapshot {
             version: 1,
             path: path('a', "app-1.0"),
             closure: vec![
-                ClosureEntry {
-                    path: path('a', "app-1.0"),
-                    nar_size: 1_000,
-                },
-                ClosureEntry {
-                    path: path('b', "openssl-3.3.1"),
-                    nar_size: 4_000,
-                },
-                ClosureEntry {
-                    path: path('c', "zlib-1.3.1"),
-                    nar_size: 500,
-                },
-                ClosureEntry {
-                    path: path('d', "legacy-0.9"),
-                    nar_size: 300,
-                },
+                entry(path('a', "app-1.0"), 1_000),
+                entry(path('b', "openssl-3.3.1"), 4_000),
+                entry(path('c', "zlib-1.3.1"), 500),
+                entry(path('d', "legacy-0.9"), 300),
             ],
             selected: vec![],
         };
@@ -560,22 +681,10 @@ mod tests {
             version: 1,
             path: path('z', "app-1.0"),
             closure: vec![
-                ClosureEntry {
-                    path: path('z', "app-1.0"),
-                    nar_size: 1_200,
-                },
-                ClosureEntry {
-                    path: path('1', "openssl-3.4.0"),
-                    nar_size: 4_500,
-                },
-                ClosureEntry {
-                    path: path('2', "zlib-1.3.0"),
-                    nar_size: 450,
-                },
-                ClosureEntry {
-                    path: path('3', "zstd-1.5.7"),
-                    nar_size: 800,
-                },
+                entry(path('z', "app-1.0"), 1_200),
+                entry(path('1', "openssl-3.4.0"), 4_500),
+                entry(path('2', "zlib-1.3.0"), 450),
+                entry(path('3', "zstd-1.5.7"), 800),
             ],
             selected: vec![],
         };
@@ -599,27 +708,40 @@ mod tests {
     #[test]
     fn builds_dix_snapshot_from_closure_graph() {
         let root = path('a', "app-1.0");
-        let dep = path('b', "glibc-2.40");
+        let mid = path('b', "wrapper-1.0");
+        let leaf = path('d', "glibc-2.40");
         let unused = path('c', "other-1.0");
-        let root_refs = vec![dep.clone()];
+        let root_refs = vec![mid.clone()];
+        let mid_refs = vec![leaf.clone()];
         let empty: Vec<String> = Vec::new();
         let mut graph: HashMap<&str, (u64, &[String])> = HashMap::new();
         graph.insert(&root, (1000, &root_refs));
-        graph.insert(&dep, (2000, &empty));
+        graph.insert(&mid, (500, &mid_refs));
+        graph.insert(&leaf, (2000, &empty));
         graph.insert(&unused, (9999, &empty));
 
         let snap = ClosureSnapshot::from_closure_graph(&root, &graph).unwrap();
         assert_eq!(snap.version, 1);
         assert_eq!(snap.path, root);
-        assert_eq!(snap.closure.len(), 2);
+        assert_eq!(snap.closure.len(), 3);
         let json = snap.to_json().unwrap();
         assert_eq!(ClosureSnapshot::parse(&json).unwrap(), snap);
 
         let view = snap.to_view();
-        assert_eq!(view.total_size, 3000);
-        assert_eq!(view.path_count, 2);
+        assert_eq!(view.total_size, 3500);
+        assert_eq!(view.path_count, 3);
         assert_eq!(view.entries[0].name, "glibc");
         assert_eq!(view.entries[0].nar_size, 2000);
+        assert_eq!(view.entries[0].referenced_by, 1);
+        assert_eq!(view.entries[0].why_path, vec![root, mid, leaf]);
         assert_eq!(view.entries[1].name, "app");
+
+        let narinfo = format!(
+            "StorePath: {}\nReferences: {} {}\n",
+            path('a', "app-1.0"),
+            path('b', "wrapper-1.0").trim_start_matches("/nix/store/"),
+            path('d', "glibc-2.40").trim_start_matches("/nix/store/"),
+        );
+        assert_eq!(parse_narinfo_references(&narinfo).len(), 2);
     }
 }

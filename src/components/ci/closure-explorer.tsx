@@ -10,9 +10,18 @@ import { Button } from "@/components/ui/button";
 import { formatSize, plural } from "@/lib/format";
 import { projectCacheHref } from "@/lib/project-route";
 
+function shortStoreLabel(storePath: string): string {
+  const prefix = "/nix/store/";
+  if (storePath.startsWith(prefix) && storePath.length > prefix.length + 33) {
+    return storePath.slice(prefix.length + 33);
+  }
+  return storePath;
+}
+
 /**
  * Interactive runtime closure breakdown for a cached Nix package output: proportional size bars,
- * live dependency search ("why is X in my closure?"), and a one-click `nix copy` command.
+ * live dependency search ("why is X in my closure?"), clickable `nix why-depends` reference
+ * chains, and a one-click `nix copy` command.
  */
 export function ClosureExplorer({
   path,
@@ -34,7 +43,8 @@ export function ClosureExplorer({
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
   const [query, setQuery] = React.useState("");
-  const [copied, setCopied] = React.useState(false);
+  const [copied, setCopied] = React.useState<string | null>(null);
+  const [selectedPath, setSelectedPath] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     let active = true;
@@ -96,12 +106,12 @@ export function ClosureExplorer({
             variant="secondary"
             onClick={() => {
               void navigator.clipboard.writeText(copyCmd).then(() => {
-                setCopied(true);
-                window.setTimeout(() => setCopied(false), 1800);
+                setCopied("copy");
+                window.setTimeout(() => setCopied(null), 1800);
               });
             }}
           >
-            {copied ? "Copied nix copy" : "Copy nix copy"}
+            {copied === "copy" ? "Copied nix copy" : "Copy nix copy"}
           </Button>
         )}
         {onClose && (
@@ -136,29 +146,89 @@ export function ClosureExplorer({
           {filtered.length === 0 ? (
             <p className="text-muted-foreground">No store paths match “{query.trim()}”.</p>
           ) : (
-            <ul className="max-h-72 divide-y divide-border overflow-auto rounded-md border bg-card">
+            <ul className="max-h-80 divide-y divide-border overflow-auto rounded-md border bg-card">
               {filtered.slice(0, 120).map((entry) => {
                 const pct =
                   snapshot.totalSize > 0 ? Math.round((entry.narSize / snapshot.totalSize) * 1000) / 10 : 0;
                 const barWidth = Math.max(2, Math.round((entry.narSize / Math.max(maxSize, 1)) * 100));
+                const expanded = selectedPath === entry.path;
+                const hasWhy = entry.whyPath.length > 1;
+                const whyCmd = `nix why-depends ${snapshot.root} ${entry.path}`;
                 return (
                   <li key={entry.path} className="flex flex-col gap-1 px-2.5 py-1.5" title={entry.path}>
-                    <div className="flex min-w-0 items-baseline gap-2">
-                      <span className="truncate font-mono font-semibold text-foreground">{entry.name}</span>
-                      {entry.version && (
-                        <span className="shrink-0 font-mono text-muted-foreground">{entry.version}</span>
-                      )}
-                      <div className="flex-1" />
-                      <span className="shrink-0 font-mono tabular-nums text-foreground">
-                        {formatSize(entry.narSize)}
-                      </span>
-                      <span className="w-11 shrink-0 text-end font-mono tabular-nums text-muted-foreground">
-                        {pct}%
-                      </span>
-                    </div>
-                    <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
-                      <div className="h-full rounded-full bg-accent/70" style={{ width: `${barWidth}%` }} />
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPath((cur) => (cur === entry.path ? null : entry.path))}
+                      className="flex min-w-0 flex-col gap-1 text-start"
+                    >
+                      <div className="flex min-w-0 items-baseline gap-2">
+                        <span className="truncate font-mono font-semibold text-foreground">{entry.name}</span>
+                        {entry.version && (
+                          <span className="shrink-0 font-mono text-muted-foreground">{entry.version}</span>
+                        )}
+                        {entry.referencedBy > 0 && (
+                          <span className="shrink-0 text-[11px] text-muted-foreground">
+                            · {entry.referencedBy} {plural(entry.referencedBy, "ref")}
+                          </span>
+                        )}
+                        <div className="flex-1" />
+                        <span className="shrink-0 font-mono tabular-nums text-foreground">
+                          {formatSize(entry.narSize)}
+                        </span>
+                        <span className="w-11 shrink-0 text-end font-mono tabular-nums text-muted-foreground">
+                          {pct}%
+                        </span>
+                      </div>
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-secondary">
+                        <div className="h-full rounded-full bg-accent/70" style={{ width: `${barWidth}%` }} />
+                      </div>
+                    </button>
+                    {expanded && (
+                      <div className="mt-1 flex flex-col gap-1.5 rounded border border-border bg-card-muted px-2 py-1.5 text-[11px]/[16px]">
+                        <code className="truncate font-mono text-muted-foreground" title={entry.path}>
+                          {entry.path}
+                        </code>
+                        {hasWhy ? (
+                          <div className="flex flex-wrap items-center gap-1 font-mono">
+                            <span className="font-sans font-semibold text-muted-foreground">why-depends:</span>
+                            {entry.whyPath.map((hop, index) => (
+                              <React.Fragment key={hop}>
+                                {index > 0 && <span className="text-muted-foreground">→</span>}
+                                <button
+                                  type="button"
+                                  onClick={() => setQuery(shortStoreLabel(hop))}
+                                  className="rounded bg-card px-1 py-0.5 text-foreground hover:underline"
+                                  title={`Filter by ${hop}`}
+                                >
+                                  {shortStoreLabel(hop)}
+                                </button>
+                              </React.Fragment>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-muted-foreground">
+                            {entry.path === snapshot.root
+                              ? "Root package output."
+                              : "Reference graph not recorded for this older snapshot."}
+                          </span>
+                        )}
+                        {entry.path !== snapshot.root && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard.writeText(whyCmd).then(() => {
+                                setCopied(entry.path);
+                                window.setTimeout(() => setCopied(null), 1600);
+                              });
+                            }}
+                            className="self-start font-mono text-accent hover:underline"
+                            title={whyCmd}
+                          >
+                            {copied === entry.path ? "Copied nix why-depends ✓" : "Copy nix why-depends"}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </li>
                 );
               })}

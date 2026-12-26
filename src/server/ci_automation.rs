@@ -567,9 +567,23 @@ pub async fn closure_snapshot(
     else {
         return Ok(None);
     };
-    let Ok(snap) = ClosureSnapshot::parse(&json) else {
+    let Ok(mut snap) = ClosureSnapshot::parse(&json) else {
         return Ok(None);
     };
+    if snap.closure.iter().all(|e| e.references.is_empty())
+        && let Ok(narinfos) = project.storage.read_all_narinfos(project.id).await
+    {
+        let refs_by_hash: std::collections::HashMap<String, Vec<String>> = narinfos
+            .into_iter()
+            .map(|(hash, text)| {
+                (
+                    hash,
+                    crate::server::nix_diff::parse_narinfo_references(&text),
+                )
+            })
+            .collect();
+        snap.hydrate_references(&refs_by_hash);
+    }
     Ok(Some(snap.to_view()))
 }
 

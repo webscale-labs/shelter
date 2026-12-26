@@ -1215,6 +1215,17 @@ impl Storage {
         Ok(row)
     }
 
+    /// Reads all `(path_hash, narinfo)` entries of `project` to hydrate runtime reference graphs
+    /// for older closure snapshots that did not store `references` inline.
+    pub async fn read_all_narinfos(&self, project: ProjectId) -> ApiResult<Vec<(String, String)>> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT path_hash, narinfo FROM shelter_nars WHERE project_id = ?")
+                .bind(project.as_bytes())
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows)
+    }
+
     /// Opens the NAR bytes named `nar_hash` in the project's cache with `range`. `None` if the
     /// cache has no NAR with that hash.
     pub async fn read_nar(
