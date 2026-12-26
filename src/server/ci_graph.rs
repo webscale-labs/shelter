@@ -156,7 +156,10 @@ impl BuildGraph {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 impl From<&playpen_nix::BuildGraph> for BuildGraph {
     fn from(graph: &playpen_nix::BuildGraph) -> Self {
         Self {

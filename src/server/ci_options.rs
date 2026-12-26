@@ -143,7 +143,10 @@ pub(crate) async fn clear_build_cache(
         .with_context(|| format!("project {path} has a malformed ID"))?;
     let (state_dir, project) = (state_dir(data), cache_project(project));
     // Elsewhere the call below says that CI can't run.
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    if cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )) {
         let jobs = unfinished_trunk_jobs(db, &project).await?;
         ensure!(
             jobs.running + jobs.queued == 0,

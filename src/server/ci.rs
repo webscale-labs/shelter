@@ -37,7 +37,10 @@ use crate::server::storage::ProjectId as StorageProjectId;
 use crate::server::subprojects::is_wiki;
 use crate::server::typeid::{ProjectId, ProposalId, UserId};
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub(super) use super::ci_guest as guest;
 
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -78,9 +81,12 @@ pub(crate) enum CacheAccess {
     ReadWrite,
 }
 
-/// Sandbox CI needs Playpen, which runs only on x86_64 Linux. Elsewhere no [`guest::Machine`]
-/// opens, so no [`Runner`] exists and nothing here can be reached.
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+/// Sandbox CI needs Playpen, which runs only on x86_64 or aarch64 Linux. Elsewhere no
+/// [`guest::Machine`] opens, so no [`Runner`] exists and nothing here can be reached.
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 pub(super) mod guest {
     use std::collections::HashSet;
     use std::path::Path;
@@ -91,7 +97,7 @@ pub(super) mod guest {
 
     impl Machine {
         pub(crate) fn open(_: &Path, _: &Path, _: &Path, _: &CiOptions) -> anyhow::Result<Self> {
-            anyhow::bail!("Sandbox CI requires x86_64 Linux")
+            anyhow::bail!("Sandbox CI requires x86_64 or aarch64 Linux")
         }
 
         pub(in crate::server) fn image_id(&self) -> &str {
@@ -104,7 +110,7 @@ pub(super) mod guest {
     }
 
     pub(in crate::server) fn clear_build_cache(_: &Path, _: &str) -> anyhow::Result<()> {
-        anyhow::bail!("Sandbox CI requires x86_64 Linux")
+        anyhow::bail!("Sandbox CI requires x86_64 or aarch64 Linux")
     }
 
     pub(crate) enum PreparedGuest {}

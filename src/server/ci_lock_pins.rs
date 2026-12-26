@@ -8,8 +8,11 @@
 //! merging, and `follows` resolution) and [`crate::server::tack::parse_pins_lock`] parses Tack's
 //! lockfile; this module validates the locked references they return.
 
-// The dependency fetch runs only in the Linux x86_64 sandbox; elsewhere nothing reads this.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+// The dependency fetch runs only in the Linux x86_64/aarch64 sandbox; elsewhere nothing reads this.
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};

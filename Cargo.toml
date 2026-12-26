@@ -163,7 +163,7 @@ zstd.workspace = true
 tower-http = { version = "0.6", features = ["trace"] }
 uuid = { version = "1", default-features = false, features = ["v7"] }
 
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 libc = "0.2"
 playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "c5051bce389bd01f57200592154050a622002e16" }
 playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "c5051bce389bd01f57200592154050a622002e16" }

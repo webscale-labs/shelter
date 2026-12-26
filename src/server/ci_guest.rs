@@ -1,7 +1,10 @@
 //! The Playpen side of sandbox CI: turns what `playpen-nix`, which boots the VMs and runs Nix in
 //! them, returns into Shelter's statuses, reports, and log text.
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 
 use std::collections::HashSet;
 use std::fmt::Write as _;

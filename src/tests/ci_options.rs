@@ -1,6 +1,6 @@
 //! `shelter-server clear-build-cache` ([`crate::server::ci_options`]).
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 use sea_orm::ConnectionTrait as _;
 
