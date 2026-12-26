@@ -96,6 +96,28 @@ async fn effective_visibility(
     Ok(row.visibility)
 }
 
+/// Returns true if `consumer_project` is allowed to read/export commits from `target` (always
+/// true for non-private targets and self-references; requires an explicit `project_input_grants`
+/// row for private targets).
+pub(crate) async fn consumer_allowed_private_target(
+    state: &AppState,
+    consumer_project: &ProjectId,
+    target: &project::Model,
+) -> anyhow::Result<bool> {
+    if target.id == *consumer_project {
+        return Ok(true);
+    }
+    if effective_visibility(state, target).await? != ProjectVisibility::Private {
+        return Ok(true);
+    }
+    let grant = project_input_grant::Entity::find()
+        .filter(project_input_grant::Column::TargetProjectId.eq(target.id.clone()))
+        .filter(project_input_grant::Column::ConsumerProjectId.eq(consumer_project.clone()))
+        .one(&state.db)
+        .await?;
+    Ok(grant.is_some())
+}
+
 /// Resolves and authorizes every `ShelterPin` for `consumer_project`.
 pub(crate) async fn resolve_shelter_pins(
     state: &AppState,

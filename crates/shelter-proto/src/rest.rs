@@ -421,6 +421,39 @@ pub struct ProposalLink {
     pub checks: Option<CheckStatus>,
 }
 
+/// One Shelter-hosted flake input pinned by a proposal (`GET …/proposals/{n}/pins`).
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProposalPinEntry {
+    pub input: Text,
+    pub project_path: Text,
+    pub rev: String,
+    pub status: String,
+    #[serde(default)]
+    pub proposal_number: Option<u64>,
+    #[serde(default)]
+    pub proposal_title: Option<Text>,
+    #[serde(default)]
+    pub target_commit_id: Option<String>,
+    #[serde(default)]
+    pub can_update: bool,
+    #[serde(default)]
+    pub has_depends_on_link: bool,
+    #[serde(default)]
+    pub warning: Option<Text>,
+    pub summary: Text,
+}
+
+/// Pinned Shelter flake inputs of a proposal (`GET …/proposals/{n}/pins`).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ProposalPinsView {
+    #[serde(default)]
+    pub pins: Vec<ProposalPinEntry>,
+    #[serde(default)]
+    pub warnings: Vec<Text>,
+    #[serde(default)]
+    pub manual_only: bool,
+}
+
 /// The plan of merging a proposal with everything it depends on
 /// (`POST …/proposals/{n}/merge-set?dry_run=true`).
 #[derive(Clone, Debug, Deserialize)]

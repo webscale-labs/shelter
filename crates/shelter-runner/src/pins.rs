@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use shelter_proto::pins::{self as shared, ShelterPin};
+use shelter_proto::pins::{
+    self as shared, ExtraFetchHost, GitPin, GitlabPin, ShelterPin, SourcehutPin,
+};
 
 use crate::backend::{SourcePin, TarballSourcePin};
 
@@ -10,20 +12,27 @@ use crate::backend::{SourcePin, TarballSourcePin};
 pub struct ExtractedPins {
     pub github: Vec<SourcePin>,
     pub tarballs: Vec<TarballSourcePin>,
+    pub git: Vec<GitPin>,
+    pub gitlab: Vec<GitlabPin>,
+    pub sourcehut: Vec<SourcehutPin>,
     pub shelter: Vec<ShelterPin>,
 }
 
-/// Extracts and validates deduplicated GitHub and allowlisted tarball pins from a checkout root.
+/// Extracts and validates deduplicated GitHub, tarball, Git, GitLab, and SourceHut pins from a
+/// checkout root.
+#[allow(dead_code)]
 pub fn extract_pins(source: &Path) -> anyhow::Result<ExtractedPins> {
-    extract_pins_with_origin(source, None)
+    extract_pins_with_options(source, None, &[])
 }
 
-/// Like [`extract_pins`], also extracting Shelter-hosted Git pins matching `shelter_origin`.
-pub fn extract_pins_with_origin(
+/// Like [`extract_pins`], also extracting Shelter-hosted Git pins matching `shelter_origin` and
+/// allowing project-configured `extra_hosts`.
+pub fn extract_pins_with_options(
     source: &Path,
     shelter_origin: Option<&str>,
+    extra_hosts: &[ExtraFetchHost],
 ) -> anyhow::Result<ExtractedPins> {
-    let extracted = shared::extract_source_pins(source, shelter_origin)?;
+    let extracted = shared::extract_source_pins_with_options(source, None, shelter_origin, extra_hosts)?;
     Ok(ExtractedPins {
         github: extracted
             .github
@@ -43,6 +52,9 @@ pub fn extract_pins_with_origin(
                 nar_hash: t.nar_hash,
             })
             .collect(),
+        git: extracted.git,
+        gitlab: extracted.gitlab,
+        sourcehut: extracted.sourcehut,
         shelter: extracted.shelter,
     })
 }

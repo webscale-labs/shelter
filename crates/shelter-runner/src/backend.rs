@@ -7,7 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use shelter_proto::runner::RunnerJobStatus;
+use shelter_proto::pins::{ExtraFetchHost, GitPin, GitlabPin, SourcehutPin};
+use shelter_proto::runner::{FetchCredentialsRef, RunnerJobStatus};
 use tokio::io::AsyncWrite;
 
 /// A validated GitHub source pin fetched by the sandbox's network stage.
@@ -45,7 +46,12 @@ pub struct BackendSessionSpec<'a> {
     pub source: &'a Path,
     pub github_pins: &'a [SourcePin],
     pub tarball_pins: &'a [TarballSourcePin],
+    pub git_pins: &'a [GitPin],
+    pub gitlab_pins: &'a [GitlabPin],
+    pub sourcehut_pins: &'a [SourcehutPin],
     pub pinned_trees: &'a [PinnedTreeInput],
+    pub extra_fetch_hosts: &'a [ExtraFetchHost],
+    pub fetch_credentials: Option<&'a FetchCredentialsRef>,
     pub cache: &'a CacheMode,
 }
 
@@ -177,9 +183,12 @@ mod linux_playpen {
     use anyhow::Context as _;
     use async_trait::async_trait;
     use playpen::CgroupMode;
+    use playpen::egress::{CredentialRule, HostPattern};
     use playpen_nix::{
-        CacheLimits, CacheScope, CheckStatus, GithubPin, Limits, NixRunner, NixSession, PinnedTree,
-        RunnerConfig, SessionSpec, TarballPin,
+        CacheLimits, CacheScope, CheckStatus, ExtraFetchHost as PlaypenExtraHost,
+        FetchCredentials, GitPin as PlaypenGitPin, GithubPin, GitlabPin as PlaypenGitlabPin,
+        Limits, NixRunner, NixSession, PinnedTree, RunnerConfig, SessionSpec,
+        SourcehutPin as PlaypenSourcehutPin, TarballPin,
     };
     use shelter_proto::runner::RunnerJobStatus;
     use tokio::io::AsyncWrite;
@@ -273,6 +282,38 @@ mod linux_playpen {
                     nar_hash: t.nar_hash.clone(),
                 })
                 .collect();
+            let git_pins: Vec<PlaypenGitPin> = spec
+                .git_pins
+                .iter()
+                .map(|g| PlaypenGitPin {
+                    url: g.url.clone(),
+                    rev: g.rev.clone(),
+                    nar_hash: g.nar_hash.clone(),
+                    ref_name: g.ref_name.clone(),
+                })
+                .collect();
+            let gitlab_pins: Vec<PlaypenGitlabPin> = spec
+                .gitlab_pins
+                .iter()
+                .map(|g| PlaypenGitlabPin {
+                    host: g.host.clone(),
+                    owner: g.owner.clone(),
+                    repo: g.repo.clone(),
+                    rev: g.rev.clone(),
+                    nar_hash: g.nar_hash.clone(),
+                })
+                .collect();
+            let sourcehut_pins: Vec<PlaypenSourcehutPin> = spec
+                .sourcehut_pins
+                .iter()
+                .map(|s| PlaypenSourcehutPin {
+                    host: s.host.clone(),
+                    owner: s.owner.clone(),
+                    repo: s.repo.clone(),
+                    rev: s.rev.clone(),
+                    nar_hash: s.nar_hash.clone(),
+                })
+                .collect();
             let pinned_trees: Vec<PinnedTree> = spec
                 .pinned_trees
                 .iter()
@@ -281,6 +322,32 @@ mod linux_playpen {
                     nar_hash: t.nar_hash.clone(),
                 })
                 .collect();
+            let extra_fetch_hosts: Vec<PlaypenExtraHost> = spec
+                .extra_fetch_hosts
+                .iter()
+                .map(|h| PlaypenExtraHost {
+                    host: h.host.clone(),
+                    allow_private: h.allow_private,
+                })
+                .collect();
+            let fetch_credentials: Option<FetchCredentials> =
+                spec.fetch_credentials.map(|creds| {
+                    let rules = creds
+                        .rules
+                        .iter()
+                        .filter_map(|r| {
+                            let pattern = r.host.parse::<HostPattern>().ok()?;
+                            Some(
+                                CredentialRule::inject(pattern, r.header.clone(), r.value.clone())
+                                    .with_id(r.rule_id.clone()),
+                            )
+                        })
+                        .collect();
+                    FetchCredentials {
+                        cache_scope: creds.cache_scope.clone(),
+                        rules,
+                    }
+                });
             let cache = match spec.cache {
                 CacheMode::Read { project } => CacheScope::Read {
                     project: project.clone(),
@@ -295,7 +362,12 @@ mod linux_playpen {
                     source: spec.source,
                     pins: &pins,
                     tarballs: &tarballs,
+                    git_pins: &git_pins,
+                    gitlab_pins: &gitlab_pins,
+                    sourcehut_pins: &sourcehut_pins,
                     pinned_trees: &pinned_trees,
+                    extra_fetch_hosts: &extra_fetch_hosts,
+                    fetch_credentials: fetch_credentials.as_ref(),
                     cache: &cache,
                 })
                 .await?;

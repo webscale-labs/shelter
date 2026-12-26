@@ -1480,9 +1480,11 @@ async fn cmd_view(
     ))
     .await
     .map_err(user_error)?;
+    let pins = net(client.proposal_pins(number)).await.unwrap_or_default();
     let mut out = ui.stdout();
     write_detail(&mut out, &detail, &url)?;
     write_links(&mut out, links, &entry.path)?;
+    write_pins(&mut out, &pins)?;
     Ok(())
 }
 
@@ -1578,6 +1580,26 @@ fn write_detail(
         }
         if proposal.next_group_mergeable {
             writeln!(out, "The next group can be merged.")?;
+        }
+    }
+    Ok(())
+}
+
+/// Renders Shelter flake.lock pins and any warnings in `shl pr view`.
+fn write_pins(
+    out: &mut dyn std::io::Write,
+    pins: &shelter_proto::rest::ProposalPinsView,
+) -> std::io::Result<()> {
+    if pins.pins.is_empty() {
+        return Ok(());
+    }
+    writeln!(out)?;
+    writeln!(out, "Pinned inputs:")?;
+    for pin in &pins.pins {
+        let action = if pin.can_update { " [update available]" } else { "" };
+        writeln!(out, "  {}  {}{action}", pin.input, pin.summary)?;
+        if let Some(warning) = &pin.warning {
+            writeln!(out, "    warning: {warning}")?;
         }
     }
     Ok(())

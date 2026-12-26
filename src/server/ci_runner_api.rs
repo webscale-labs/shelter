@@ -24,9 +24,10 @@ use parking_lot::Mutex;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
 use shelter_proto::runner::{
     ArtifactUploadResponse, ClaimedJob, CompleteRequest, CompleteResponse, DEFAULT_LEASE_TTL_SECS,
-    DEFAULT_POLL_TIMEOUT_SECS, HeartbeatRequest, HeartbeatResponse, JobLimits, LEASE_TOKEN_PREFIX,
-    PinnedTreeRef, PollRequest, ProgressRequest, ProgressResponse, RUNNER_API_PREFIX,
-    RunnerJobKind, RunnerJobStatus, normalize_labels, normalize_systems,
+    DEFAULT_POLL_TIMEOUT_SECS, ExtraFetchHostRef, FetchCredentialRuleRef, FetchCredentialsRef,
+    HeartbeatRequest, HeartbeatResponse, JobLimits, LEASE_TOKEN_PREFIX, PinnedTreeRef, PollRequest,
+    ProgressRequest, ProgressResponse, RUNNER_API_PREFIX, RunnerJobKind, RunnerJobStatus,
+    normalize_labels, normalize_systems,
 };
 use tokio::sync::{Notify, watch};
 use treat::axum::body::Body;
@@ -449,6 +450,19 @@ async fn try_claim_job(
             continue;
         }
 
+        // Projects with private source-fetch credentials may only dispatch to project-scoped or
+        // server-trusted runners so credentials never go to untrusted shared runners.
+        let project_fetch_creds =
+            crate::server::secrets::fetch_credentials_for_project(state, &job.project_id)
+                .await
+                .unwrap_or(None);
+        if project_fetch_creds.is_some()
+            && runner.trusted_for_effects == 0
+            && runner.scope_project_id.as_deref() != Some(job.project_id.as_str())
+        {
+            continue;
+        }
+
         let lease_token = ci_runners::mint_lease_token()?;
         let lease_hash = ci_runners::hash_token(&lease_token);
         let now = now_millis();
@@ -542,6 +556,32 @@ async fn try_claim_job(
             })
             .collect();
 
+        let extra_fetch_hosts: Vec<ExtraFetchHostRef> =
+            crate::server::fetch_hosts::list_for_project(&state.db, &job.project_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|h| ExtraFetchHostRef {
+                    host: h.host,
+                    allow_private: h.allow_private,
+                })
+                .collect();
+        let fetch_credentials: Option<FetchCredentialsRef> =
+            project_fetch_creds.map(|creds| FetchCredentialsRef {
+                cache_scope: Some(creds.cache_scope),
+                rules: creds
+                    .rules
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, r)| FetchCredentialRuleRef {
+                        rule_id: format!("{}:{idx}", r.secret_id.as_str()),
+                        host: r.host,
+                        header: r.header,
+                        value: r.value,
+                    })
+                    .collect(),
+            });
+
         return Ok(Some(ClaimedJob {
             job_id: job.id.to_string(),
             kind,
@@ -555,6 +595,8 @@ async fn try_claim_job(
             lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
             source_url: format!("{RUNNER_API_PREFIX}/jobs/{}/source", job.id),
             pinned_trees,
+            extra_fetch_hosts,
+            fetch_credentials,
             packages_to_build: Vec::new(),
             allow_cache_publish,
             read_write_build_cache,
@@ -988,9 +1030,14 @@ pub async fn handle_complete(
     {
         let storage_pid = StorageProjectId::new(*job.project_id.uuid().as_bytes());
         if let Ok(snap) = state.registry.snapshot_by_id(storage_pid).await {
-            if let Err(err) =
-                ci_automation::record_published(snap.project(), &job.commit_id, manifest, &uploaded)
-                    .await
+            if let Err(err) = ci_automation::record_published(
+                state,
+                snap.project(),
+                &job.commit_id,
+                manifest,
+                &uploaded,
+            )
+            .await
             {
                 if !log.is_empty() && !log.ends_with('\n') {
                     log.push('\n');

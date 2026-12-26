@@ -1034,6 +1034,10 @@ async fn store(
     Ok(())
 }
 
+/// Maximum changed packages built during a proposal check for closure & CVE diffing (§9),
+/// keeping proposal check runtime bounded.
+const MAX_PROPOSAL_PACKAGES: usize = 16;
+
 async fn run_isolated(
     state: &AppState,
     runner: &Runner,
@@ -1059,7 +1063,42 @@ async fn run_isolated(
         CacheAccess::Read,
     )
     .await?;
-    let result = guest::check(&guest, &[], Some(updates)).await;
+
+    // §9: Evaluate manifest so proposal checks also build changed packages and capture runtime
+    // closure snapshots (without publishing to the binary cache) for closure & CVE diffing.
+    let eval_manifest = guest::evaluate(&guest)
+        .await
+        .ok()
+        .and_then(|(bytes, _)| String::from_utf8(bytes).ok());
+    let (changed_drvs, drv_to_output) = match eval_manifest.as_deref() {
+        Some(manifest_json) => {
+            super::ci_automation::proposal_changed_packages(
+                state,
+                &checkout.project,
+                &consumer_project,
+                manifest_json,
+                MAX_PROPOSAL_PACKAGES,
+            )
+            .await
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+    let drv_refs: Vec<&str> = changed_drvs.iter().map(String::as_str).collect();
+    let result = guest::check(&guest, &drv_refs, Some(updates)).await;
+
+    if result.0 == CheckStatus::Passed && !drv_refs.is_empty() {
+        if let Ok(snap_bytes) = guest::snapshots(&guest, &drv_refs).await {
+            super::ci_automation::record_proposal_snapshots(
+                state,
+                &checkout.project,
+                &consumer_project,
+                commit,
+                &drv_to_output,
+                &snap_bytes,
+            )
+            .await;
+        }
+    }
     guest.close().await;
     Ok(result)
 }

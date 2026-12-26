@@ -191,6 +191,7 @@ fn responses_read_as_the_client_types() {
         head_commit_id: Some("ab".repeat(20)),
         merged_groups: 0,
         gates: vec![],
+        pin_update_after: None,
         error,
     };
     let plan: rest::MergeSetPlan = reread(&MergeSetPlan {

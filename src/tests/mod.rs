@@ -179,6 +179,7 @@ impl TestStore {
             nix_cache: Arc::new(Cache::from_seed([9u8; 32])),
             signer: Arc::new(signer),
             secrets: Arc::new(crate::server::secrets::SecretVault::from_seed([7u8; 32])),
+            data_dir: self.dir.path().to_path_buf(),
             auth,
             auth_runtime,
             live: crate::server::live::Live::new(),

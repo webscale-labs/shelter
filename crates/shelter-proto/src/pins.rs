@@ -48,6 +48,26 @@ pub const ALLOWED_TARBALL_HOSTS: &[&str] = &[
     "release-assets.githubusercontent.com",
 ];
 
+/// Public HTTPS Git hosts allowed by default in source fetch VMs.
+pub const ALLOWED_GIT_HOSTS: &[&str] = &[
+    "github.com",
+    "gitlab.com",
+    "git.sr.ht",
+    "codeberg.org",
+    "bitbucket.org",
+    "git.savannah.gnu.org",
+    "git.kernel.org",
+];
+
+/// Default host for `type = "gitlab"` flake inputs.
+pub const DEFAULT_GITLAB_HOST: &str = "gitlab.com";
+
+/// Default host for `type = "sourcehut"` flake inputs.
+pub const DEFAULT_SOURCEHUT_HOST: &str = "git.sr.ht";
+
+/// Maximum extra fetch hosts a project may configure.
+pub const MAX_EXTRA_FETCH_HOSTS: usize = 32;
+
 const LOCK_VERSIONS: std::ops::RangeInclusive<i64> = 5..=7;
 const FOLLOWS_CHECK_STEPS: usize = 1 << 18;
 const TACK_RESERVED_NAMES: &[&str] = &["_meta", "_patched", "_nested", "$declared"];
@@ -73,6 +93,46 @@ pub struct TarballPin {
     pub nar_hash: String,
 }
 
+/// An exact pinned HTTPS Git input (`type = "git"`) on an allowlisted public or project-configured host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPin {
+    pub url: String,
+    pub rev: String,
+    pub nar_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_name: Option<String>,
+}
+
+/// An exact pinned GitLab input (`type = "gitlab"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitlabPin {
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+    pub rev: String,
+    pub nar_hash: String,
+}
+
+/// An exact pinned SourceHut input (`type = "sourcehut"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourcehutPin {
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+    pub rev: String,
+    pub nar_hash: String,
+}
+
+/// An extra HTTPS host allowlisted by a project for fetching locked source inputs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraFetchHost {
+    /// Canonical lowercase `hostname` or `hostname:port` (port defaults to 443).
+    pub host: String,
+    /// Admin-approved permission to connect to private/CGNAT/ULA IPs for this host only.
+    #[serde(default)]
+    pub allow_private: bool,
+}
+
 /// An exact locked Git input hosted on this Shelter server, exported as a pinned tree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShelterPin {
@@ -93,6 +153,12 @@ pub struct ShelterPin {
 pub struct SourcePins {
     pub github: Vec<GithubPin>,
     pub tarballs: Vec<TarballPin>,
+    #[serde(default)]
+    pub git: Vec<GitPin>,
+    #[serde(default)]
+    pub gitlab: Vec<GitlabPin>,
+    #[serde(default)]
+    pub sourcehut: Vec<SourcehutPin>,
     pub shelter: Vec<ShelterPin>,
 }
 
@@ -105,7 +171,7 @@ pub fn extract_source_pins(
     source: &Path,
     shelter_origin: Option<&str>,
 ) -> anyhow::Result<SourcePins> {
-    extract_source_pins_for_groups(source, None, shelter_origin)
+    extract_source_pins_with_options(source, None, shelter_origin, &[])
 }
 
 /// Like [`extract_source_pins`], optionally restricting Tack pins to ungrouped inputs plus inputs
@@ -115,27 +181,59 @@ pub fn extract_source_pins_for_groups(
     groups: Option<&HashSet<String>>,
     shelter_origin: Option<&str>,
 ) -> anyhow::Result<SourcePins> {
+    extract_source_pins_with_options(source, groups, shelter_origin, &[])
+}
+
+/// Like [`extract_source_pins_for_groups`], also permitting `extra_hosts` (project-configured
+/// self-hosted Git/GitLab/SourceHut/tarball hosts).
+pub fn extract_source_pins_with_options(
+    source: &Path,
+    groups: Option<&HashSet<String>>,
+    shelter_origin: Option<&str>,
+    extra_hosts: &[ExtraFetchHost],
+) -> anyhow::Result<SourcePins> {
+    ensure!(
+        extra_hosts.len() <= MAX_EXTRA_FETCH_HOSTS,
+        "at most {MAX_EXTRA_FETCH_HOSTS} extra fetch hosts are supported"
+    );
     let normalized_origin = shelter_origin.and_then(normalize_origin);
     let mut github = BTreeMap::new();
     let mut tarballs = BTreeMap::new();
+    let mut git = BTreeMap::new();
+    let mut gitlab = BTreeMap::new();
+    let mut sourcehut = BTreeMap::new();
     let mut shelter = BTreeMap::new();
 
     collect_flake_lock(
         source,
         normalized_origin.as_deref(),
+        extra_hosts,
         &mut github,
+        &mut tarballs,
+        &mut git,
+        &mut gitlab,
+        &mut sourcehut,
         &mut shelter,
     )?;
     collect_tack_lock(
         source,
         groups,
         normalized_origin.as_deref(),
+        extra_hosts,
         &mut github,
         &mut tarballs,
+        &mut git,
+        &mut gitlab,
+        &mut sourcehut,
         &mut shelter,
     )?;
 
-    let total_net = github.len().saturating_add(tarballs.len());
+    let total_net = github
+        .len()
+        .saturating_add(tarballs.len())
+        .saturating_add(git.len())
+        .saturating_add(gitlab.len())
+        .saturating_add(sourcehut.len());
     ensure!(
         total_net <= MAX_SOURCE_PINS,
         "lock files have {total_net} pinned source inputs, more than the {MAX_SOURCE_PINS} supported"
@@ -159,6 +257,35 @@ pub fn extract_source_pins_for_groups(
         tarballs: tarballs
             .into_iter()
             .map(|(url, nar_hash)| TarballPin { url, nar_hash })
+            .collect(),
+        git: git
+            .into_iter()
+            .map(|((url, rev, ref_name), nar_hash)| GitPin {
+                url,
+                rev,
+                nar_hash,
+                ref_name,
+            })
+            .collect(),
+        gitlab: gitlab
+            .into_iter()
+            .map(|((host, owner, repo, rev), nar_hash)| GitlabPin {
+                host,
+                owner,
+                repo,
+                rev,
+                nar_hash,
+            })
+            .collect(),
+        sourcehut: sourcehut
+            .into_iter()
+            .map(|((host, owner, repo, rev), nar_hash)| SourcehutPin {
+                host,
+                owner,
+                repo,
+                rev,
+                nar_hash,
+            })
             .collect(),
         shelter: shelter
             .into_iter()
@@ -253,10 +380,16 @@ struct ParsedLockRef {
     attrs: Vec<(String, String)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_flake_lock(
     source: &Path,
     shelter_origin: Option<&str>,
+    extra_hosts: &[ExtraFetchHost],
     github: &mut BTreeMap<(String, String, String), String>,
+    tarballs: &mut BTreeMap<String, String>,
+    git: &mut BTreeMap<(String, String, Option<String>), String>,
+    gitlab: &mut BTreeMap<(String, String, String, String), String>,
+    sourcehut: &mut BTreeMap<(String, String, String, String), String>,
     shelter: &mut BTreeMap<(String, String, Option<String>), String>,
 ) -> anyhow::Result<()> {
     let path = source.join("flake.lock");
@@ -288,6 +421,10 @@ fn collect_flake_lock(
                 let pin = extract_github_pin(&key, &locked, "flake.lock")?;
                 insert_github_pin(github, pin, "flake.lock")?;
             }
+            "tarball" => {
+                let pin = extract_tarball_pin(&key, &locked, extra_hosts, "flake.lock")?;
+                insert_tarball_pin(tarballs, pin, "flake.lock")?;
+            }
             "git" => {
                 if let Some(origin) = shelter_origin
                     && let Some(url) = locked.url.as_deref()
@@ -295,7 +432,20 @@ fn collect_flake_lock(
                 {
                     let pin = extract_shelter_pin(&key, &locked, project_path, "flake.lock")?;
                     insert_shelter_pin(shelter, pin, "flake.lock")?;
+                } else if let Some(url) = locked.url.as_deref()
+                    && is_allowed_git_url(url, extra_hosts)
+                {
+                    let pin = extract_git_pin(&key, &locked, extra_hosts, "flake.lock")?;
+                    insert_git_pin(git, pin, "flake.lock")?;
                 }
+            }
+            "gitlab" => {
+                let pin = extract_gitlab_pin(&key, &locked, extra_hosts, "flake.lock")?;
+                insert_gitlab_pin(gitlab, pin, "flake.lock")?;
+            }
+            "sourcehut" => {
+                let pin = extract_sourcehut_pin(&key, &locked, extra_hosts, "flake.lock")?;
+                insert_sourcehut_pin(sourcehut, pin, "flake.lock")?;
             }
             _ => {}
         }
@@ -537,12 +687,17 @@ fn parse_lock_ref(locked: Option<&JsonValue>, info: Option<&JsonValue>) -> Optio
 
 // ---------- Tack lock parsing & validation ----------
 
+#[allow(clippy::too_many_arguments)]
 fn collect_tack_lock(
     source: &Path,
     groups: Option<&HashSet<String>>,
     shelter_origin: Option<&str>,
+    extra_hosts: &[ExtraFetchHost],
     github: &mut BTreeMap<(String, String, String), String>,
     tarballs: &mut BTreeMap<String, String>,
+    git: &mut BTreeMap<(String, String, Option<String>), String>,
+    gitlab: &mut BTreeMap<(String, String, String, String), String>,
+    sourcehut: &mut BTreeMap<(String, String, String, String), String>,
     shelter: &mut BTreeMap<(String, String, Option<String>), String>,
 ) -> anyhow::Result<()> {
     let tack_dir = source.join(".tack");
@@ -615,8 +770,8 @@ fn collect_tack_lock(
                 insert_github_pin(github, pin, ".tack/pins.lock.json")?;
             }
             Some("tarball") => {
-                let pin = extract_tarball_pin(name, &parsed)?;
-                insert_tarball_pin(tarballs, pin)?;
+                let pin = extract_tarball_pin(name, &parsed, extra_hosts, ".tack/pins.lock.json")?;
+                insert_tarball_pin(tarballs, pin, ".tack/pins.lock.json")?;
             }
             Some("git") => {
                 if let Some(origin) = shelter_origin
@@ -626,7 +781,21 @@ fn collect_tack_lock(
                     let pin =
                         extract_shelter_pin(name, &parsed, project_path, ".tack/pins.lock.json")?;
                     insert_shelter_pin(shelter, pin, ".tack/pins.lock.json")?;
+                } else if let Some(url) = parsed.url.as_deref()
+                    && is_allowed_git_url(url, extra_hosts)
+                {
+                    let pin = extract_git_pin(name, &parsed, extra_hosts, ".tack/pins.lock.json")?;
+                    insert_git_pin(git, pin, ".tack/pins.lock.json")?;
                 }
+            }
+            Some("gitlab") => {
+                let pin = extract_gitlab_pin(name, &parsed, extra_hosts, ".tack/pins.lock.json")?;
+                insert_gitlab_pin(gitlab, pin, ".tack/pins.lock.json")?;
+            }
+            Some("sourcehut") => {
+                let pin =
+                    extract_sourcehut_pin(name, &parsed, extra_hosts, ".tack/pins.lock.json")?;
+                insert_sourcehut_pin(sourcehut, pin, ".tack/pins.lock.json")?;
             }
             Some(_) => continue,
             None => bail!(
@@ -796,14 +965,19 @@ fn extract_github_pin(
     })
 }
 
-fn extract_tarball_pin(name: &str, locked: &ParsedLockRef) -> anyhow::Result<TarballPin> {
+fn extract_tarball_pin(
+    name: &str,
+    locked: &ParsedLockRef,
+    extra_hosts: &[ExtraFetchHost],
+    origin: &str,
+) -> anyhow::Result<TarballPin> {
     let url = locked
         .url
         .as_deref()
-        .filter(|url| valid_tarball_url(url))
+        .filter(|url| valid_tarball_url_with(url, extra_hosts))
         .with_context(|| {
             format!(
-                ".tack/pins.lock.json input {name:?} is a tarball input with an unsupported or \
+                "{origin} input {name:?} is a tarball input with an unsupported or \
                  unallowlisted URL"
             )
         })?;
@@ -811,11 +985,221 @@ fn extract_tarball_pin(name: &str, locked: &ParsedLockRef) -> anyhow::Result<Tar
         .nar_hash
         .as_deref()
         .filter(|hash| valid_sha256_sri(hash))
-        .with_context(|| {
-            format!(".tack/pins.lock.json input {name:?} has no SRI SHA-256 narHash")
-        })?;
+        .with_context(|| format!("{origin} input {name:?} has no SRI SHA-256 narHash"))?;
     Ok(TarballPin {
         url: url.to_owned(),
+        nar_hash: normalize_sha256_sri(nar_hash),
+    })
+}
+
+fn is_allowed_git_url(url: &str, extra_hosts: &[ExtraFetchHost]) -> bool {
+    let Some((host, port)) = parse_https_url_host_port(url, false) else {
+        return false;
+    };
+    (port == 443 && ALLOWED_GIT_HOSTS.contains(&host.as_str()))
+        || extra_host_matches(extra_hosts, &host, port)
+}
+
+fn extract_git_pin(
+    node: &str,
+    locked: &ParsedLockRef,
+    extra_hosts: &[ExtraFetchHost],
+    origin: &str,
+) -> anyhow::Result<GitPin> {
+    let url = locked
+        .url
+        .as_deref()
+        .filter(|u| is_allowed_git_url(u, extra_hosts))
+        .with_context(|| {
+            format!("{origin} input {node:?} is a git input with an unsupported URL")
+        })?;
+    let rev = locked
+        .rev
+        .as_deref()
+        .filter(|rev| valid_rev(rev))
+        .with_context(|| {
+            format!("{origin} input {node:?} is not locked to an exact 40-character commit")
+        })?;
+    let nar_hash = locked
+        .nar_hash
+        .as_deref()
+        .filter(|hash| valid_sha256_sri(hash))
+        .with_context(|| format!("{origin} input {node:?} has no SRI SHA-256 narHash"))?;
+    let ref_name = match locked.ref_name.as_deref() {
+        Some(r) => {
+            ensure!(
+                valid_git_ref(r),
+                "{origin} input {node:?} has an invalid git ref"
+            );
+            Some(r.to_owned())
+        }
+        None => None,
+    };
+    for (attr_name, attr_val) in &locked.attrs {
+        match attr_name.as_str() {
+            "revCount" => ensure!(
+                attr_val.parse::<u64>().is_ok(),
+                "{origin} input {node:?} has an invalid revCount"
+            ),
+            "dir" => ensure!(
+                valid_dir(attr_val),
+                "{origin} input {node:?} has an unsafe directory"
+            ),
+            "treeHash" => ensure!(
+                valid_rev(attr_val),
+                "{origin} input {node:?} has an invalid tree hash"
+            ),
+            "shallow" | "allRefs" => ensure!(
+                matches!(attr_val.as_str(), "true" | "false"),
+                "{origin} input {node:?} has invalid {attr_name}"
+            ),
+            "submodules" | "lfs" | "exportIgnore" => ensure!(
+                attr_val == "false",
+                "{origin} input {node:?} uses unsupported attribute {attr_name:?}"
+            ),
+            other => bail!(
+                "{origin} input {node:?} is a git input with an unsupported attribute {other:?}"
+            ),
+        }
+    }
+    Ok(GitPin {
+        url: url.to_owned(),
+        rev: rev.to_owned(),
+        nar_hash: normalize_sha256_sri(nar_hash),
+        ref_name,
+    })
+}
+
+fn extract_gitlab_pin(
+    node: &str,
+    locked: &ParsedLockRef,
+    extra_hosts: &[ExtraFetchHost],
+    origin: &str,
+) -> anyhow::Result<GitlabPin> {
+    let mut host = DEFAULT_GITLAB_HOST.to_owned();
+    for (attr_name, attr_val) in &locked.attrs {
+        match attr_name.as_str() {
+            "host" => host = attr_val.clone(),
+            "dir" => ensure!(
+                valid_dir(attr_val),
+                "{origin} input {node:?} has an unsafe directory"
+            ),
+            "treeHash" => ensure!(
+                valid_rev(attr_val),
+                "{origin} input {node:?} has an invalid tree hash"
+            ),
+            other => bail!(
+                "{origin} input {node:?} is a GitLab input with an unsupported attribute {other:?}"
+            ),
+        }
+    }
+    let Some((parsed_host, port)) = parse_fetch_host_port(&host) else {
+        bail!("{origin} input {node:?} has an invalid GitLab host {host:?}");
+    };
+    ensure!(
+        (port == 443 && parsed_host == DEFAULT_GITLAB_HOST)
+            || extra_host_matches(extra_hosts, &parsed_host, port),
+        "{origin} input {node:?} targets unallowlisted GitLab host {host:?}"
+    );
+    let canonical_host = if port == 443 {
+        parsed_host
+    } else {
+        format!("{parsed_host}:{port}")
+    };
+    let owner = locked
+        .owner
+        .as_deref()
+        .filter(|o| valid_gitlab_owner(o))
+        .with_context(|| format!("{origin} input {node:?} has no usable GitLab owner"))?;
+    let repo = locked
+        .repo
+        .as_deref()
+        .filter(|r| valid_repo(r))
+        .with_context(|| format!("{origin} input {node:?} has no usable GitLab repository"))?;
+    let rev = locked
+        .rev
+        .as_deref()
+        .filter(|r| valid_rev(r))
+        .with_context(|| {
+            format!("{origin} input {node:?} is not locked to an exact 40-character commit")
+        })?;
+    let nar_hash = locked
+        .nar_hash
+        .as_deref()
+        .filter(|h| valid_sha256_sri(h))
+        .with_context(|| format!("{origin} input {node:?} has no SRI SHA-256 narHash"))?;
+    Ok(GitlabPin {
+        host: canonical_host,
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+        rev: rev.to_owned(),
+        nar_hash: normalize_sha256_sri(nar_hash),
+    })
+}
+
+fn extract_sourcehut_pin(
+    node: &str,
+    locked: &ParsedLockRef,
+    extra_hosts: &[ExtraFetchHost],
+    origin: &str,
+) -> anyhow::Result<SourcehutPin> {
+    let mut host = DEFAULT_SOURCEHUT_HOST.to_owned();
+    for (attr_name, attr_val) in &locked.attrs {
+        match attr_name.as_str() {
+            "host" => host = attr_val.clone(),
+            "dir" => ensure!(
+                valid_dir(attr_val),
+                "{origin} input {node:?} has an unsafe directory"
+            ),
+            "treeHash" => ensure!(
+                valid_rev(attr_val),
+                "{origin} input {node:?} has an invalid tree hash"
+            ),
+            other => bail!(
+                "{origin} input {node:?} is a SourceHut input with an unsupported attribute {other:?}"
+            ),
+        }
+    }
+    let Some((parsed_host, port)) = parse_fetch_host_port(&host) else {
+        bail!("{origin} input {node:?} has an invalid SourceHut host {host:?}");
+    };
+    ensure!(
+        (port == 443 && parsed_host == DEFAULT_SOURCEHUT_HOST)
+            || extra_host_matches(extra_hosts, &parsed_host, port),
+        "{origin} input {node:?} targets unallowlisted SourceHut host {host:?}"
+    );
+    let canonical_host = if port == 443 {
+        parsed_host
+    } else {
+        format!("{parsed_host}:{port}")
+    };
+    let owner = locked
+        .owner
+        .as_deref()
+        .filter(|o| valid_sourcehut_owner(o))
+        .with_context(|| format!("{origin} input {node:?} has no usable SourceHut owner"))?;
+    let repo = locked
+        .repo
+        .as_deref()
+        .filter(|r| valid_repo(r))
+        .with_context(|| format!("{origin} input {node:?} has no usable SourceHut repository"))?;
+    let rev = locked
+        .rev
+        .as_deref()
+        .filter(|r| valid_rev(r))
+        .with_context(|| {
+            format!("{origin} input {node:?} is not locked to an exact 40-character commit")
+        })?;
+    let nar_hash = locked
+        .nar_hash
+        .as_deref()
+        .filter(|h| valid_sha256_sri(h))
+        .with_context(|| format!("{origin} input {node:?} has no SRI SHA-256 narHash"))?;
+    Ok(SourcehutPin {
+        host: canonical_host,
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+        rev: rev.to_owned(),
         nar_hash: normalize_sha256_sri(nar_hash),
     })
 }
@@ -914,6 +1298,7 @@ fn insert_github_pin(
 fn insert_tarball_pin(
     tarballs: &mut BTreeMap<String, String>,
     TarballPin { url, nar_hash }: TarballPin,
+    origin: &str,
 ) -> anyhow::Result<()> {
     match tarballs.entry(url) {
         Entry::Vacant(entry) => {
@@ -923,7 +1308,84 @@ fn insert_tarball_pin(
             let url = entry.key();
             ensure!(
                 *entry.get() == nar_hash,
-                ".tack/pins.lock.json locks {url} with two different hashes"
+                "{origin} locks {url} with two different hashes"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn insert_git_pin(
+    git: &mut BTreeMap<(String, String, Option<String>), String>,
+    GitPin {
+        url,
+        rev,
+        nar_hash,
+        ref_name,
+    }: GitPin,
+    origin: &str,
+) -> anyhow::Result<()> {
+    match git.entry((url, rev, ref_name)) {
+        Entry::Vacant(entry) => {
+            entry.insert(nar_hash);
+        }
+        Entry::Occupied(entry) => {
+            let (url, rev, _) = entry.key();
+            ensure!(
+                *entry.get() == nar_hash,
+                "{origin} locks {url} at {rev} with two different hashes"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn insert_gitlab_pin(
+    gitlab: &mut BTreeMap<(String, String, String, String), String>,
+    GitlabPin {
+        host,
+        owner,
+        repo,
+        rev,
+        nar_hash,
+    }: GitlabPin,
+    origin: &str,
+) -> anyhow::Result<()> {
+    match gitlab.entry((host, owner, repo, rev)) {
+        Entry::Vacant(entry) => {
+            entry.insert(nar_hash);
+        }
+        Entry::Occupied(entry) => {
+            let (host, owner, repo, rev) = entry.key();
+            ensure!(
+                *entry.get() == nar_hash,
+                "{origin} locks GitLab {host}/{owner}/{repo} at {rev} with two different hashes"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn insert_sourcehut_pin(
+    sourcehut: &mut BTreeMap<(String, String, String, String), String>,
+    SourcehutPin {
+        host,
+        owner,
+        repo,
+        rev,
+        nar_hash,
+    }: SourcehutPin,
+    origin: &str,
+) -> anyhow::Result<()> {
+    match sourcehut.entry((host, owner, repo, rev)) {
+        Entry::Vacant(entry) => {
+            entry.insert(nar_hash);
+        }
+        Entry::Occupied(entry) => {
+            let (host, owner, repo, rev) = entry.key();
+            ensure!(
+                *entry.get() == nar_hash,
+                "{origin} locks SourceHut {host}/{owner}/{repo} at {rev} with two different hashes"
             );
         }
     }
@@ -1051,38 +1513,98 @@ pub fn valid_dir(value: &str) -> bool {
         })
 }
 
-pub fn valid_tarball_url(url: &str) -> bool {
-    if url.len() > MAX_TARBALL_URL {
-        return false;
+/// Parses a fetch host spec (`hostname` or `hostname:port`, default port 443).
+pub fn parse_fetch_host_port(raw: &str) -> Option<(String, u16)> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 259 {
+        return None;
     }
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
+    let (host, port) = match raw.rsplit_once(':') {
+        Some((h, p)) => {
+            let port: u16 = p.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (h, port)
+        }
+        None => (raw, 443),
     };
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
+}
+
+fn extra_host_matches(extra_hosts: &[ExtraFetchHost], host: &str, port: u16) -> bool {
+    extra_hosts
+        .iter()
+        .any(|e| parse_fetch_host_port(&e.host).is_some_and(|(eh, ep)| eh == host && ep == port))
+}
+
+pub fn valid_gitlab_owner(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 200
+        && value != "."
+        && value != ".."
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'%'))
+}
+
+pub fn valid_sourcehut_owner(value: &str) -> bool {
+    let body = value.strip_prefix('~').unwrap_or(value);
+    valid_owner(body)
+}
+
+pub fn valid_git_ref(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && !value.starts_with('-')
+        && !value.starts_with('/')
+        && !value.ends_with('/')
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'@' | b'+' | b'-'))
+}
+
+fn parse_https_url_host_port(url: &str, allow_query: bool) -> Option<(String, u16)> {
+    if url.len() > MAX_TARBALL_URL {
+        return None;
+    }
+    let rest = url.strip_prefix("https://")?;
     if rest
         .bytes()
         .any(|b| !b.is_ascii() || b.is_ascii_control() || b == b' ')
     {
-        return false;
+        return None;
     }
     if rest.contains(['#', '\\', '"', '\'', '$', '`', ';', '|', '<', '>']) {
-        return false;
+        return None;
     }
-    let Some((authority, path_and_query)) = rest.split_once('/') else {
-        return false;
-    };
-    let mut parts = authority.split(':');
-    let Some(host) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some_and(|port| port != "443") || parts.next().is_some() {
-        return false;
+    let (authority, path_and_query) = rest.split_once('/')?;
+    if authority.contains('@') {
+        return None;
     }
-    let host = host.to_ascii_lowercase();
-    if !ALLOWED_TARBALL_HOSTS.contains(&host.as_str()) {
-        return false;
-    }
+    let (host, port) = parse_fetch_host_port(authority)?;
     let (path, query) = match path_and_query.split_once('?') {
-        Some((path, query)) => (path, Some(query)),
+        Some((path, query)) => {
+            if !allow_query {
+                return None;
+            }
+            (path, Some(query))
+        }
         None => (path_and_query, None),
     };
     if path.is_empty()
@@ -1111,10 +1633,11 @@ pub fn valid_tarball_url(url: &str) -> bool {
                     | b'@'
                     | b'/'
                     | b'-'
+                    | b'%'
             )
         })
     {
-        return false;
+        return None;
     }
     if let Some(query) = query
         && (query.is_empty()
@@ -1134,12 +1657,25 @@ pub fn valid_tarball_url(url: &str) -> bool {
                         | b'='
                         | b'+'
                         | b'-'
+                        | b'%'
                 )
             }))
     {
-        return false;
+        return None;
     }
-    true
+    Some((host, port))
+}
+
+pub fn valid_tarball_url(url: &str) -> bool {
+    valid_tarball_url_with(url, &[])
+}
+
+pub fn valid_tarball_url_with(url: &str, extra_hosts: &[ExtraFetchHost]) -> bool {
+    let Some((host, port)) = parse_https_url_host_port(url, true) else {
+        return false;
+    };
+    (port == 443 && ALLOWED_TARBALL_HOSTS.contains(&host.as_str()))
+        || extra_host_matches(extra_hosts, &host, port)
 }
 
 #[cfg(test)]
@@ -1307,5 +1843,72 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("Shelter pinned trees"), "{err}");
+    }
+
+    #[test]
+    fn extracts_git_gitlab_sourcehut_tarball_and_extra_hosts() {
+        let lock = format!(
+            r#"{{
+              "version": 7,
+              "root": "root",
+              "nodes": {{
+                "root": {{"inputs": {{"cb": "cb", "gl": "gl", "sr": "sr", "tb": "tb", "corp": "corp"}}}},
+                "cb": {{
+                  "locked": {{
+                    "type": "git",
+                    "url": "https://codeberg.org/alice/lib.git",
+                    "ref": "refs/heads/main",
+                    "rev": "{REV_A}",
+                    "narHash": "{HASH_A}"
+                  }}
+                }},
+                "gl": {{
+                  "locked": {{
+                    "type": "gitlab",
+                    "owner": "group%2Fsub",
+                    "repo": "proj",
+                    "rev": "{REV_A}",
+                    "narHash": "{HASH_A}"
+                  }}
+                }},
+                "sr": {{
+                  "locked": {{
+                    "type": "sourcehut",
+                    "owner": "~alice",
+                    "repo": "tools",
+                    "rev": "{REV_B}",
+                    "narHash": "{HASH_B}"
+                  }}
+                }},
+                "tb": {{
+                  "locked": {{
+                    "type": "tarball",
+                    "url": "https://releases.nixos.org/nixpkgs/nixpkgs-25.05/nixexprs.tar.xz",
+                    "narHash": "{HASH_A}"
+                  }}
+                }},
+                "corp": {{
+                  "locked": {{
+                    "type": "git",
+                    "url": "https://git.corp.internal:8443/team/sdk.git",
+                    "rev": "{REV_B}",
+                    "narHash": "{HASH_B}"
+                  }}
+                }}
+              }}
+            }}"#
+        );
+        let (_t, source) = tree(Some(&lock));
+        let extra = [ExtraFetchHost {
+            host: "git.corp.internal:8443".into(),
+            allow_private: true,
+        }];
+        let pins = extract_source_pins_with_options(&source, None, None, &extra).unwrap();
+        assert_eq!(pins.git.len(), 2);
+        assert_eq!(pins.gitlab.len(), 1);
+        assert_eq!(pins.gitlab[0].host, "gitlab.com");
+        assert_eq!(pins.sourcehut.len(), 1);
+        assert_eq!(pins.sourcehut[0].host, "git.sr.ht");
+        assert_eq!(pins.tarballs.len(), 1);
     }
 }

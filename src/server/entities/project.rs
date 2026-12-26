@@ -41,6 +41,10 @@ pub struct Model {
     pub trunk_merge_no_conflicts: bool,
     #[sea_orm(default_value = true)]
     pub trunk_moved_by_admin_push: bool,
+    /// When true, Shelter does not automatically commit pin bumps onto open proposals after a
+    /// pinned dependency merges; maintainers and authors click "Update pin" instead.
+    #[sea_orm(default_value = false)]
+    pub pin_updates_manual_only: bool,
     #[sea_orm(default_value = 0)]
     pub op_seq: i64,
     /// Last operation the proposal operation-log indexer has processed.

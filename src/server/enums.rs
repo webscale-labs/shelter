@@ -101,6 +101,8 @@ pub enum SecretAvailability {
     TrunkEffects,
     /// Available to trunk/deploy-bookmark effects and scheduled jobs.
     TrunkAndScheduled,
+    /// Available to host-side proxy rules in source fetch VMs (private flake inputs, never enters VM).
+    SourceFetch,
 }
 
 /// Discriminator for a [`crate::server::entities::work_item::Model`].

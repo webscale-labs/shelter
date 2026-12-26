@@ -40,6 +40,8 @@ pub struct GeneralSettings {
     pub server_signed: bool,
     pub no_conflicts: bool,
     pub admin_push: bool,
+    /// When true, Shelter offers a manual "Update pin" button instead of auto-bumping pins on merge.
+    pub pin_updates_manual_only: bool,
     /// Whether the viewer is a project admin, who alone can change the trunk bookmark and the
     /// trunk rules.
     pub can_edit_trunk: bool,
@@ -133,6 +135,7 @@ pub async fn general_settings(
         server_signed: rules.server_signed,
         no_conflicts: rules.no_conflicts,
         admin_push: rules.admin_push,
+        pin_updates_manual_only: project.pin_updates_manual_only,
         can_edit_trunk,
     }))
 }
@@ -187,6 +190,34 @@ pub async fn save_project_settings(
     let viewer = viewer.user();
     let project = writable_project(state, viewer, &form.path, &form.project_id).await?;
     apply_settings(state, viewer, project, form).await
+}
+
+/// Toggles the project's "Pin updates: manual only" setting (`agent-docs/combined-checks.md`).
+#[treat::rpc(browser)]
+pub async fn set_pin_updates_manual_only(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    manual_only: bool,
+) -> ApiResult<bool> {
+    let viewer = viewer.user();
+    let Some(project) = authorized_project(state, viewer, &path)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    else {
+        return Err(ApiError::forbidden(
+            "Only project maintainers can change pin update settings",
+        ));
+    };
+    project::ActiveModel {
+        id: Set(project.id),
+        pin_updates_manual_only: Set(manual_only),
+        ..Default::default()
+    }
+    .update(&state.db)
+    .await?;
+    state.live.touch(&path).await;
+    Ok(manual_only)
 }
 
 /// Saves `form` over `project`. A maintainer may save the description; changing the trunk

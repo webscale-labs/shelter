@@ -17,7 +17,8 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use crate::archive::{extract_source_tar_gz, has_nix_entrypoint};
 use crate::backend::{BackendSessionSpec, CacheMode, PinnedTreeInput, SandboxBackend};
 use crate::client::RunnerClient;
-use crate::pins::extract_pins;
+use crate::pins::extract_pins_with_options;
+use shelter_proto::pins::ExtraFetchHost;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(400);
@@ -276,9 +277,21 @@ async fn run_job_inner<B: SandboxBackend>(
         return Ok(cancelled_complete());
     }
 
-    // 2. Extract locked GitHub & allowlisted tarball source pins.
+    // 2. Extract locked GitHub, tarball, Git, GitLab, and SourceHut pins.
+    let extra_fetch_hosts: Vec<ExtraFetchHost> = job
+        .extra_fetch_hosts
+        .iter()
+        .map(|h| ExtraFetchHost {
+            host: h.host.clone(),
+            allow_private: h.allow_private,
+        })
+        .collect();
     let source_for_pins = source_dir.clone();
-    let pins = tokio::task::spawn_blocking(move || extract_pins(&source_for_pins)).await??;
+    let hosts_for_pins = extra_fetch_hosts.clone();
+    let pins = tokio::task::spawn_blocking(move || {
+        extract_pins_with_options(&source_for_pins, None, &hosts_for_pins)
+    })
+    .await??;
 
     let cache = if job.read_write_build_cache {
         CacheMode::ReadWrite {
@@ -323,7 +336,12 @@ async fn run_job_inner<B: SandboxBackend>(
             source: &source_dir,
             github_pins: &pins.github,
             tarball_pins: &pins.tarballs,
+            git_pins: &pins.git,
+            gitlab_pins: &pins.gitlab,
+            sourcehut_pins: &pins.sourcehut,
             pinned_trees: &pinned_trees,
+            extra_fetch_hosts: &extra_fetch_hosts,
+            fetch_credentials: job.fetch_credentials.as_ref(),
             cache: &cache,
         })
         .await?;
@@ -866,6 +884,8 @@ mod tests {
             lease_ttl_secs: 60,
             source_url: "/api/v1/runner/jobs/7/source".into(),
             pinned_trees: vec![],
+            extra_fetch_hosts: vec![],
+            fetch_credentials: None,
             packages_to_build: vec![],
             allow_cache_publish: true,
             read_write_build_cache: true,

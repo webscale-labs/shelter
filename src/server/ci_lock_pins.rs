@@ -10,39 +10,59 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use playpen_nix::{GithubPin, TarballPin};
-use shelter_proto::pins::{self as shared, ShelterPin};
+use playpen_nix::{GitPin, GithubPin, GitlabPin, SourcehutPin, TarballPin};
+use shelter_proto::pins::{self as shared, ExtraFetchHost, ShelterPin};
 
 /// Validated, deduplicated source pins extracted from `flake.lock` and `.tack/pins.lock.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct SourcePins {
     pub(super) github: Vec<GithubPin>,
     pub(super) tarballs: Vec<TarballPin>,
+    pub(super) git: Vec<GitPin>,
+    pub(super) gitlab: Vec<GitlabPin>,
+    pub(super) sourcehut: Vec<SourcehutPin>,
     pub(super) shelter: Vec<ShelterPin>,
 }
 
-/// The distinct GitHub, allowlisted tarball, and (when `shelter_origin` is set) Shelter pins of
-/// `source/flake.lock` and `source/.tack/pins.lock.json`, sorted and deduplicated.
+/// The distinct GitHub, allowlisted tarball, public Git/GitLab/SourceHut, and (when
+/// `shelter_origin` is set) Shelter pins of `source/flake.lock` and `source/.tack/pins.lock.json`,
+/// sorted and deduplicated.
+#[allow(dead_code)]
 pub(super) fn source_pins(source: &Path) -> anyhow::Result<SourcePins> {
-    source_pins_with_origin(source, None, None)
+    source_pins_with_options(source, None, None, &[])
 }
 
-/// Like [`source_pins`], also extracting Shelter-hosted Git pins matching `shelter_origin`.
+/// Like [`source_pins`], also extracting Shelter-hosted Git pins matching `shelter_origin` and
+/// allowing project-configured `extra_hosts`.
 pub(super) fn source_pins_for_origin(
     source: &Path,
     shelter_origin: Option<&str>,
+    extra_hosts: &[ExtraFetchHost],
 ) -> anyhow::Result<SourcePins> {
-    source_pins_with_origin(source, None, shelter_origin)
+    source_pins_with_options(source, None, shelter_origin, extra_hosts)
 }
 
 /// Like [`source_pins`], optionally restricting Tack pins to ungrouped inputs plus inputs
 /// belonging to `groups` (when `Some`).
+#[allow(dead_code)]
 pub(super) fn source_pins_with_origin(
     source: &Path,
     groups: Option<&HashSet<String>>,
     shelter_origin: Option<&str>,
 ) -> anyhow::Result<SourcePins> {
-    let extracted = shared::extract_source_pins_for_groups(source, groups, shelter_origin)?;
+    source_pins_with_options(source, groups, shelter_origin, &[])
+}
+
+/// Full pin extraction entry point with optional Tack group filtering, Shelter origin, and
+/// project-configured extra fetch hosts.
+pub(super) fn source_pins_with_options(
+    source: &Path,
+    groups: Option<&HashSet<String>>,
+    shelter_origin: Option<&str>,
+    extra_hosts: &[ExtraFetchHost],
+) -> anyhow::Result<SourcePins> {
+    let extracted =
+        shared::extract_source_pins_with_options(source, groups, shelter_origin, extra_hosts)?;
     Ok(SourcePins {
         github: extracted
             .github
@@ -60,6 +80,38 @@ pub(super) fn source_pins_with_origin(
             .map(|t| TarballPin {
                 url: t.url,
                 nar_hash: t.nar_hash,
+            })
+            .collect(),
+        git: extracted
+            .git
+            .into_iter()
+            .map(|g| GitPin {
+                url: g.url,
+                rev: g.rev,
+                nar_hash: g.nar_hash,
+                ref_name: g.ref_name,
+            })
+            .collect(),
+        gitlab: extracted
+            .gitlab
+            .into_iter()
+            .map(|g| GitlabPin {
+                host: g.host,
+                owner: g.owner,
+                repo: g.repo,
+                rev: g.rev,
+                nar_hash: g.nar_hash,
+            })
+            .collect(),
+        sourcehut: extracted
+            .sourcehut
+            .into_iter()
+            .map(|s| SourcehutPin {
+                host: s.host,
+                owner: s.owner,
+                repo: s.repo,
+                rev: s.rev,
+                nar_hash: s.nar_hash,
             })
             .collect(),
         shelter: extracted.shelter,

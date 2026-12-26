@@ -645,6 +645,9 @@ pub struct PlannedMerge {
     /// The gates of its unmerged groups in merge order, with the dependencies earlier in the
     /// plan counted as merged; empty when they cannot be evaluated.
     pub gates: Vec<MergeGates>,
+    /// Merge status note when this proposal pins an earlier proposal in the set and must stop for
+    /// a pin update after that dependency merges (P3 of `agent-docs/combined-checks.md`).
+    pub pin_update_after: Option<String>,
     /// Why it cannot merge; none when it is ready.
     pub error: Option<MergeFailure>,
 }
@@ -761,7 +764,9 @@ pub async fn plan(
 
     let mut projects: HashMap<String, (service::Target, service::Inputs)> = HashMap::new();
     let mut proposals: Vec<PlannedMerge> = Vec::new();
+    let mut earlier_ids: Vec<(ProposalId, String, i32)> = Vec::new();
     for member in in_merge_order(set_of(&state.db, &caller.id, &root).await?)? {
+        let member_path_str = member.path.clone();
         let (target, inputs) = match projects.entry(member.path) {
             Entry::Occupied(found) => found.into_mut(),
             Entry::Vacant(free) => {
@@ -784,11 +789,25 @@ pub async fn plan(
         let gate = DependencyGate::of(gate.unmerged, gate.hidden);
         let loaded = service::load_with(state, target, inputs, row, gate).await?;
         let mut planned = planned(state, caller, target, inputs, loaded).await?;
+        if let Ok(member_pp) = reads::project_path(&member_path_str)
+            && let Some((dep_path, dep_num)) =
+                super::pins::pinned_earlier_proposal(state, &member_pp, member.number, &earlier_ids)
+                    .await
+        {
+            let next_step = if target.row.pin_updates_manual_only {
+                "Then update the pin"
+            } else {
+                "Then the pin is updated"
+            };
+            planned.pin_update_after =
+                Some(format!("Merges after {dep_path}#{dep_num}. {next_step}"));
+        }
         if planned.error.is_none() {
             planned.error = spoiled_by(inputs, &proposals, &planned)
                 .await?
                 .map(Into::into);
         }
+        earlier_ids.push((member.id, member_path_str, member.number));
         proposals.push(planned);
     }
     Ok(MergeSetPlan {
@@ -826,6 +845,7 @@ async fn planned(
         head_commit_id: head,
         merged_groups: saturating_i64(merged_groups),
         gates: loaded.evaluation.gates,
+        pin_update_after: None,
         error,
     })
 }
@@ -942,7 +962,34 @@ async fn merge_confirmed(
         .collect::<ApiResult<Vec<_>>>()?;
     let mut steps = steps.into_iter();
     let mut merged = Vec::with_capacity(steps.len());
+    let mut merged_ids: Vec<(ProposalId, String, i32)> = Vec::new();
     while let Some((to, request, proposal)) = steps.next() {
+        // P3 of combined-checks: stop before merging a proposal whose flake.lock pins an earlier
+        // member that just merged in this set.
+        if !merged_ids.is_empty()
+            && let Some((dep_path, dep_num)) =
+                super::pins::pinned_earlier_proposal(state, &to.path, to.number, &merged_ids).await
+        {
+            return Ok(MergeSetResult {
+                merged,
+                failed: Some(FailedMerge {
+                    proposal,
+                    error: MergeFailure {
+                        code: "pin_update_needed".to_owned(),
+                        message: format!(
+                            "{}#{} pins {dep_path}#{dep_num}, which just merged; wait for the pin update and its check before merging the rest",
+                            to.path, to.number
+                        ),
+                    },
+                }),
+                not_tried: steps.map(|(_, _, proposal)| proposal).collect(),
+            });
+        }
+
+        let current_proposal_id = service::find_row(state, &to.path, to.number)
+            .await
+            .ok()
+            .map(|r| r.proposal.id);
         let landed = match merge::land(state, caller, &to.path, to.number, &request).await {
             Ok(_) => Ok(()),
             Err(err) if err.code == "proposal_merged" => {
@@ -951,7 +998,12 @@ async fn merge_confirmed(
             Err(err) => Err(err),
         };
         match landed {
-            Ok(()) => merged.push(proposal),
+            Ok(()) => {
+                if let Some(pid) = current_proposal_id {
+                    merged_ids.push((pid, to.path.as_str().to_owned(), to.number));
+                }
+                merged.push(proposal);
+            }
             Err(mut err) if merged.is_empty() => {
                 err.message = format!("{to}: {}", err.message);
                 return Err(err);

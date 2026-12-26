@@ -2,15 +2,18 @@
 
 import * as React from "react";
 import { type EvalCost, type ProposalNixImpact as NixImpactData, proposalNixImpact } from "$/ci_automation";
+import { type ProposalPinsView, proposalPins, updateProposalPin } from "$/proposals/pins";
 import { ClosureDiffView } from "@/components/ci/closure-diff";
 import { DrvDiffView } from "@/components/ci/drv-diff";
 import { LockDiffCards } from "@/components/ci/lock-diff";
 import { LiningFigures } from "@/components/lining-figures";
+import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ACCENT_LINK } from "@/components/text-links";
 import { formatSize, plural } from "@/lib/format";
-import { commitRev, projectHref } from "@/lib/project-route";
+import { commitRev, projectHref, proposalHref } from "@/lib/project-route";
 
 const changeTones = { added: "success", modified: "warning", removed: "danger" } as const;
 
@@ -71,8 +74,19 @@ function EvalCostView({ cost }: { cost: EvalCost }) {
  * output changes, per-output eval errors, evaluation cost, and runtime closure deltas. Asks again
  * while the tip's evaluation is queued or running.
  */
-export function ProposalNixImpact({ path, commit }: { path: string; commit: string }) {
+export function ProposalNixImpact({
+  path,
+  commit,
+  proposalNumber,
+}: {
+  path: string;
+  commit: string;
+  proposalNumber?: number;
+}) {
   const [impact, setImpact] = React.useState<NixImpactData | null>(null);
+  const [pins, setPins] = React.useState<ProposalPinsView | null>(null);
+  const [updatingPin, setUpdatingPin] = React.useState<string | null>(null);
+  const [pinError, setPinError] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     let active = true;
@@ -88,31 +102,62 @@ export function ProposalNixImpact({ path, commit }: { path: string; commit: stri
       );
     };
     load();
+    if (proposalNumber !== undefined) {
+      proposalPins(path, proposalNumber).then(
+        (data) => {
+          if (active) setPins(data);
+        },
+        () => {},
+      );
+    }
     return () => {
       active = false;
       window.clearTimeout(timer);
     };
-  }, [path, commit]);
+  }, [path, commit, proposalNumber]);
 
-  if (!impact || !impact.hasNix) return null;
+  const handleUpdatePin = async (input: string) => {
+    if (proposalNumber === undefined) return;
+    setUpdatingPin(input);
+    setPinError(null);
+    try {
+      await updateProposalPin(path, proposalNumber, input);
+      const refreshed = await proposalPins(path, proposalNumber);
+      setPins(refreshed);
+    } catch (err: unknown) {
+      setPinError(errorMessage(err));
+    } finally {
+      setUpdatingPin(null);
+    }
+  };
 
-  const hasLockDiffs = impact.lockDiffs.length > 0;
-  const changes = impact.outputChanges;
+  const hasPinnedProposals = pins !== null && pins.pins.some((p) => p.status !== "branch");
+  if ((!impact || !impact.hasNix) && !hasPinnedProposals) return null;
+
+  const hasLockDiffs = (impact?.lockDiffs.length ?? 0) > 0;
+  const changes = impact?.outputChanges ?? null;
   const hasOutputChanges = changes !== null && changes.length > 0;
+  const cveDiffs = impact?.cveDiffs ?? [];
+  const totalAddedCves = cveDiffs.reduce((sum, d) => sum + d.added.length, 0);
   const flakeHref = projectHref(path, "/flake/[...rev]", { rev: [commitRev(commit)] });
 
   return (
     <Card className="min-w-0 gap-3 p-4">
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="font-semibold">Nix impact</h2>
-        {impact.evaluating && (
+        {impact?.evaluating && (
           <Badge tone="neutral" size="sm">
             evaluating…
           </Badge>
         )}
-        {impact.headEvalErrors > 0 && (
+        {impact && impact.headEvalErrors > 0 && (
           <Badge tone="danger" size="sm">
             {impact.headEvalErrors} eval {plural(impact.headEvalErrors, "error")}
+          </Badge>
+        )}
+        {totalAddedCves > 0 && (
+          <Badge tone="danger" size="sm">
+            +{totalAddedCves} {plural(totalAddedCves, "CVE")}
           </Badge>
         )}
         {changes !== null && (
@@ -128,7 +173,79 @@ export function ProposalNixImpact({ path, commit }: { path: string; commit: stri
         </a>
       </div>
 
-      {hasLockDiffs && <LockDiffCards diffs={impact.lockDiffs} />}
+      {pins && pins.pins.some((p) => p.status !== "branch") && (
+        <div className="flex min-w-0 flex-col gap-1.5 text-caption">
+          <h3 className="font-semibold text-muted-foreground">Pinned Shelter inputs</h3>
+          <ul className="flex flex-col gap-1.5">
+            {pins.pins
+              .filter((p) => p.status !== "branch")
+              .map((pin) => (
+                <li key={pin.input} className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono font-semibold">{pin.input}</span>
+                      {pin.proposal_number !== null ? (
+                        <a className={ACCENT_LINK} href={proposalHref(pin.project_path, pin.proposal_number)}>
+                          {pin.summary}
+                        </a>
+                      ) : (
+                        <span>{pin.summary}</span>
+                      )}
+                      {(pin.status === "dangling" || pin.status === "closed_proposal") && (
+                        <Badge size="sm" tone="warning">warning</Badge>
+                      )}
+                    </div>
+                    {pin.warning && <p className="text-muted-foreground">{pin.warning}</p>}
+                  </div>
+                  {pin.can_update && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={updatingPin !== null}
+                      onClick={() => void handleUpdatePin(pin.input)}
+                    >
+                      {updatingPin === pin.input ? "Updating…" : "Update pin"}
+                    </Button>
+                  )}
+                </li>
+              ))}
+          </ul>
+          {pinError && <p role="alert" className="text-destructive">{pinError}</p>}
+        </div>
+      )}
+
+      {cveDiffs.length > 0 && (
+        <div className="flex min-w-0 flex-col gap-1.5 text-caption">
+          <h3 className="font-semibold text-muted-foreground">CVE changes vs. trunk</h3>
+          <ul className="flex flex-col gap-1">
+            {cveDiffs.map((diff) => (
+              <li key={`${diff.system}/${diff.attr}`} className="flex flex-col gap-0.5">
+                <span className="font-mono text-muted-foreground">
+                  packages.{diff.system}.{diff.attr}
+                  {diff.whitelistedCount > 0 && ` (${diff.whitelistedCount} whitelisted)`}
+                </span>
+                {diff.added.map((cve) => (
+                  <span key={`add-${cve.cveId}-${cve.package}-${cve.version}`} className="flex flex-wrap items-center gap-1.5 ps-2">
+                    <Badge size="sm" tone="danger">adds</Badge>
+                    <span className="font-mono font-semibold">{cve.cveId}</span>
+                    <span>({cve.package} {cve.version})</span>
+                  </span>
+                ))}
+                {diff.removed.map((cve) => (
+                  <span key={`rem-${cve.cveId}-${cve.package}-${cve.version}`} className="flex flex-wrap items-center gap-1.5 ps-2">
+                    <Badge size="sm" tone="success">fixes</Badge>
+                    <span className="font-mono">{cve.cveId}</span>
+                    <span className="text-muted-foreground">({cve.package} {cve.version})</span>
+                  </span>
+                ))}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {hasLockDiffs && impact && <LockDiffCards diffs={impact.lockDiffs} />}
 
       {hasOutputChanges && changes && (
         <div className="flex min-w-0 flex-col gap-1.5 text-caption">
@@ -162,13 +279,13 @@ export function ProposalNixImpact({ path, commit }: { path: string; commit: stri
         </div>
       )}
 
-      {impact.evalCost && <EvalCostView cost={impact.evalCost} />}
+      {impact?.evalCost && <EvalCostView cost={impact.evalCost} />}
 
-      {!hasLockDiffs && !hasOutputChanges && impact.headEvalErrors === 0 && (
+      {!hasLockDiffs && !hasOutputChanges && !hasPinnedProposals && cveDiffs.length === 0 && (impact?.headEvalErrors ?? 0) === 0 && (
         <p className="text-caption text-muted-foreground">
           {changes !== null
             ? "No lockfile or evaluated output changes against trunk."
-            : impact.evaluating
+            : impact?.evaluating
               ? "No lockfile changes against trunk. The outputs show once this revision is evaluated."
               : "No lockfile changes against trunk. The Nix outputs page shows the evaluation of this revision."}
         </p>

@@ -1884,6 +1884,13 @@ pub(super) async fn finalize(
     edit.update(&txn).await?;
     txn.commit().await?;
     links::touch_linked(state, proposal_id).await;
+    // Automatically bump dependent proposals pinning this proposal's commits (P2 of combined-checks).
+    super::pins::auto_bump_dependents_after_merge(
+        state.clone(),
+        pending.actor.clone(),
+        proposal_id.clone(),
+    )
+    .await;
     Ok(())
 }
 

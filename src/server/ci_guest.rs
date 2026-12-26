@@ -14,8 +14,10 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use playpen::CgroupMode;
+use playpen::egress::{CredentialRule, HostPattern};
 use playpen_nix::{
-    CacheLimits, CacheScope, Limits, NixRunner, NixSession, PinnedTree, RunnerConfig, SessionSpec,
+    CacheLimits, CacheScope, ExtraFetchHost, FetchCredentials, Limits, NixRunner, NixSession,
+    PinnedTree, RunnerConfig, SessionSpec,
 };
 use tokio::io::AsyncWriteExt as _;
 
@@ -25,6 +27,8 @@ use super::ci_lock_pins::source_pins_for_origin;
 use super::ci_options::{CgroupChoice, CiOptions};
 use super::ci_report::CheckReport;
 use super::ci_shelter_pins::{self, ExportedShelterTree};
+use super::fetch_hosts;
+use super::secrets;
 use crate::AppState;
 use crate::server::typeid::ProjectId;
 
@@ -113,9 +117,12 @@ pub(crate) async fn start(
 ) -> anyhow::Result<PreparedGuest> {
     let checkout = source.to_owned();
     let origin = state.auth_runtime.origin.clone();
-    let pins =
-        tokio::task::spawn_blocking(move || source_pins_for_origin(&checkout, Some(&origin)))
-            .await??;
+    let extra_hosts = fetch_hosts::list_for_project(&state.db, consumer_project).await?;
+    let extra_hosts_for_pins = extra_hosts.clone();
+    let pins = tokio::task::spawn_blocking(move || {
+        source_pins_for_origin(&checkout, Some(&origin), &extra_hosts_for_pins)
+    })
+    .await??;
     let exported_trees =
         ci_shelter_pins::export_shelter_trees(state, consumer_project, &pins.shelter).await?;
     let pinned_trees: Vec<PinnedTree> = exported_trees
@@ -125,6 +132,40 @@ pub(crate) async fn start(
             nar_hash: tree.nar_hash.clone(),
         })
         .collect();
+    let playpen_extra_hosts: Vec<ExtraFetchHost> = extra_hosts
+        .iter()
+        .map(|h| ExtraFetchHost {
+            host: h.host.clone(),
+            allow_private: h.allow_private,
+        })
+        .collect();
+    let project_creds = secrets::fetch_credentials_for_project(state, consumer_project).await?;
+    let mut rule_audit_meta = std::collections::HashMap::new();
+    let playpen_creds: Option<FetchCredentials> = project_creds.as_ref().map(|creds| {
+        let mut rules = Vec::with_capacity(creds.rules.len());
+        for (idx, rule) in creds.rules.iter().enumerate() {
+            let Ok(pattern) = rule.host.parse::<HostPattern>() else {
+                continue;
+            };
+            let rule_id = format!("{}:{idx}", rule.secret_id.as_str());
+            rule_audit_meta.insert(
+                rule_id.clone(),
+                (
+                    rule.secret_id.clone(),
+                    rule.secret_name.clone(),
+                    rule.host.clone(),
+                ),
+            );
+            rules.push(
+                CredentialRule::inject(pattern, rule.header.clone(), rule.value.clone())
+                    .with_id(rule_id),
+            );
+        }
+        FetchCredentials {
+            cache_scope: Some(creds.cache_scope.clone()),
+            rules,
+        }
+    });
     let project = project.to_owned();
     let cache = match access {
         CacheAccess::Read => CacheScope::Read { project },
@@ -137,10 +178,34 @@ pub(crate) async fn start(
             source,
             pins: &pins.github,
             tarballs: &pins.tarballs,
+            git_pins: &pins.git,
+            gitlab_pins: &pins.gitlab,
+            sourcehut_pins: &pins.sourcehut,
             pinned_trees: &pinned_trees,
+            extra_fetch_hosts: &playpen_extra_hosts,
+            fetch_credentials: playpen_creds.as_ref(),
             cache: &cache,
         })
         .await?;
+    for (rule_id, hits) in session.fetch_credential_hits() {
+        if *hits == 0 {
+            continue;
+        }
+        if let Some((secret_id, secret_name, host)) = rule_audit_meta.get(rule_id) {
+            let _ = secrets::record_audit_event(
+                state,
+                consumer_project,
+                Some(secret_id),
+                secret_name,
+                None,
+                host,
+                443,
+                "source_fetch",
+                *hits,
+            )
+            .await;
+        }
+    }
     Ok(PreparedGuest {
         session,
         _pinned_trees: exported_trees,
@@ -231,6 +296,12 @@ pub(crate) async fn evaluate(
         Ok(evaluation) => Ok((evaluation.manifest, evaluation.diagnostics)),
         Err(failure) => Err((failure.status.into(), failure.message)),
     }
+}
+
+/// Captures dix v1-compatible JSON closure snapshots for each built derivation or store path
+/// inside the offline VM (without publishing to the binary cache).
+pub(crate) async fn snapshots(guest: &PreparedGuest, outputs: &[&str]) -> anyhow::Result<Vec<u8>> {
+    Ok(guest.session.snapshots(outputs).await?)
 }
 
 /// The NARs of `outputs` and their runtime closures, as the tar `nix_cache::Bundle` reads, in an

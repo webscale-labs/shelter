@@ -531,6 +531,79 @@ impl Snapshot {
         .await
     }
 
+    /// Counts commits reachable from `commit` (excluding jj's synthetic `root()`), matching
+    /// `git rev-list --count`. Returns `Ok(None)` if the history exceeds `max` or times out.
+    pub async fn rev_count(
+        &self,
+        commit: &CommitId,
+        max: u64,
+    ) -> Result<Option<u64>, ResolveError> {
+        let repo = self.repo.clone();
+        let revset = format!("::commit_id({}) ~ root()", commit.hex());
+        let timeout = self.timeout();
+        let result = job::run(&self.project, Some(timeout), move || {
+            let evaluated = parse(&repo, &revset)?.evaluate(repo.repo.as_ref())?;
+            futures::executor::block_on(async {
+                let mut stream = evaluated.stream();
+                let mut count: u64 = 0;
+                while let Some(item) = stream.next().await {
+                    job::check()?;
+                    let _ = item?;
+                    count += 1;
+                    if count > max {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(count))
+            })
+        })
+        .await;
+        match result {
+            Err(ResolveError::Timeout) => Ok(None),
+            other => other,
+        }
+    }
+
+    /// Whether `commit` is reachable from `trunk()` or any local tag in this snapshot.
+    pub async fn is_in_trunk_or_tag(&self, commit: &CommitId) -> Result<bool, ResolveError> {
+        let repo = self.repo.clone();
+        let revset = format!("(trunk() | tags()) & commit_id({})::", commit.hex());
+        let timeout = self.timeout();
+        job::run(&self.project, Some(timeout), move || {
+            let evaluated = parse(&repo, &revset)?.evaluate(repo.repo.as_ref())?;
+            futures::executor::block_on(async {
+                match evaluated.stream().next().await {
+                    Some(item) => {
+                        let _ = item?;
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                }
+            })
+        })
+        .await
+    }
+
+    /// Whether `commit` is reachable from any local bookmark or tag in this snapshot.
+    pub async fn is_in_bookmark_or_tag(&self, commit: &CommitId) -> Result<bool, ResolveError> {
+        let repo = self.repo.clone();
+        let revset = format!("(bookmarks() | tags()) & commit_id({})::", commit.hex());
+        let timeout = self.timeout();
+        job::run(&self.project, Some(timeout), move || {
+            let evaluated = parse(&repo, &revset)?.evaluate(repo.repo.as_ref())?;
+            futures::executor::block_on(async {
+                match evaluated.stream().next().await {
+                    Some(item) => {
+                        let _ = item?;
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                }
+            })
+        })
+        .await
+    }
+
     /// The newest commit in the history of `commit` that changed `file`, or a path below it;
     /// `None` also when it isn't found within [`LAST_CHANGE_TIMEOUT`].
     pub async fn last_change(

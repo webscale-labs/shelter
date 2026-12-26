@@ -4,6 +4,7 @@ import type { DangerSettings, GeneralSettings, IssueTypeSettings } from "$/setti
 import type { WikiSettings } from "$/settings_wiki";
 import { LockUpdatesSettingsSection } from "@/components/ci/lock-updates";
 import { CiRunnersSection } from "@/components/ci/runners-settings";
+import { SecretsSettingsSection } from "@/components/ci/secrets-settings";
 import { CollaboratorsSection } from "@/components/project-collaborators";
 import { DangerSettingsSection, GeneralSettingsForm } from "@/components/project-settings-controls";
 import { SettingsNav, SettingsSection } from "@/components/settings-nav";
@@ -21,6 +22,7 @@ const sections = [
   ["issue-types", "Issue types"],
   ["wiki", "Wiki"],
   ["lock-updates", "Lockfile updates"],
+  ["secrets", "Secrets & inputs"],
   ["ci-runners", "CI runners"],
   ["danger-zone", "Danger zone"],
 ] as const;
@@ -65,6 +67,7 @@ export function SettingsPanel({ path, general, collaborators, issueTypes, wiki, 
       <IssueTypesSection path={path} settings={issueTypes} />
       <WikiSettingsSection path={path} settings={wiki} />
       <LockUpdatesSettingsSection path={path} />
+      <SecretsSettingsSection path={path} initialManualOnly={general.pinUpdatesManualOnly} />
       <CiRunnersSection scope="project" path={path} />
       <DangerSettingsSection key={danger.deleteAt ?? danger.projectId} path={path} settings={danger} />
     </Card>

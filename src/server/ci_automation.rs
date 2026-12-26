@@ -850,6 +850,8 @@ pub struct ProposalNixImpact {
     pub head_eval_errors: i64,
     /// Null unless both revisions were evaluated completely and under equal conditions.
     pub eval_cost: Option<EvalCost>,
+    /// Newly added/removed CVEs per changed output (head minus base, with repo TOML whitelist).
+    pub cve_diffs: Vec<crate::server::ci_cve::OutputCveDiff>,
     /// Whether an evaluation of the commit is queued or running, so asking again will show more.
     pub evaluating: bool,
 }
@@ -949,7 +951,8 @@ pub async fn proposal_nix_impact(
         _ => None,
     };
 
-    if let (Some(base), Some(changes)) = (base_hex.as_deref(), output_changes.as_mut()) {
+    let mut cve_diffs = Vec::new();
+    if let Some(base) = base_hex.as_deref() {
         let old_snaps = project
             .storage
             .read_closure_snapshots(project.id, base)
@@ -960,23 +963,30 @@ pub async fn proposal_nix_impact(
             .read_closure_snapshots(project.id, &head_hex)
             .await
             .unwrap_or_default();
-        for change in changes.iter_mut() {
-            if change.kind != PACKAGES || change.change != Change::Modified {
-                continue;
-            }
-            let Some(system) = change.system.as_deref() else {
-                continue;
-            };
-            let key = (system.to_owned(), change.name.clone());
-            if let (Some(old_json), Some(new_json)) = (old_snaps.get(&key), new_snaps.get(&key))
-                && let (Ok(old_snap), Ok(new_snap)) = (
-                    ClosureSnapshot::parse(old_json),
-                    ClosureSnapshot::parse(new_json),
-                )
-            {
-                change.closure_diff = Some(ClosureDiff::between(&old_snap, &new_snap));
+        if let Some(changes) = output_changes.as_mut() {
+            for change in changes.iter_mut() {
+                if change.kind != PACKAGES || change.change != Change::Modified {
+                    continue;
+                }
+                let Some(system) = change.system.as_deref() else {
+                    continue;
+                };
+                let key = (system.to_owned(), change.name.clone());
+                if let (Some(old_json), Some(new_json)) = (old_snaps.get(&key), new_snaps.get(&key))
+                    && let (Ok(old_snap), Ok(new_snap)) = (
+                        ClosureSnapshot::parse(old_json),
+                        ClosureSnapshot::parse(new_json),
+                    )
+                {
+                    change.closure_diff = Some(ClosureDiff::between(&old_snap, &new_snap));
+                }
             }
         }
+        let pid = crate::server::proposals::rows::project_id(project);
+        cve_diffs = crate::server::ci_cve::compute_proposal_cve_diffs(
+            state, &path, &pid, base, &head_hex, &old_snaps, &new_snaps,
+        )
+        .await;
     }
 
     let eval_cost = match &base_hex {
@@ -1010,6 +1020,7 @@ pub async fn proposal_nix_impact(
         output_changes,
         head_eval_errors,
         eval_cost,
+        cve_diffs,
         evaluating,
     })
 }
@@ -1557,8 +1568,14 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
                 let (cache_log, published) =
                     publish_cache(state, runner, &vm, &checkout.project, &packages).await;
                 log.push_str(&cache_log);
-                if let Err(error) =
-                    record_published(&checkout.project, &job.commit_id, &manifest, &published).await
+                if let Err(error) = record_published(
+                    state,
+                    &checkout.project,
+                    &job.commit_id,
+                    &manifest,
+                    &published,
+                )
+                .await
                 {
                     let _ = write!(
                         log,
@@ -1699,6 +1716,7 @@ async fn blocking<T: Send + 'static>(
 /// manifest output's derivation, so runtime-closure entries (which share no such deriver) are
 /// skipped.
 pub(super) async fn record_published(
+    state: &AppState,
     project: &Project,
     commit: &str,
     manifest: &Manifest,
@@ -1758,8 +1776,115 @@ pub(super) async fn record_published(
             .record_closure_snapshots(project.id, commit, &snapshots, now)
             .await
             .context("record the build's closure snapshots")?;
+        let pid = crate::server::proposals::rows::project_id(project);
+        crate::server::ci_cve::scan_and_store_snapshots(state, &pid, commit, &snapshots).await;
     }
     Ok(())
+}
+
+/// Computes changed `packages` derivations for a proposal check relative to `trunk()` (bounded by
+/// `max_packages`), returning `(derivation_paths, Vec<(derivation_path, attr, system)>)`.
+pub(super) async fn proposal_changed_packages(
+    state: &AppState,
+    project: &Project,
+    project_id: &ProjectId,
+    head_manifest_json: &str,
+    max_packages: usize,
+) -> (Vec<String>, Vec<(String, String, String)>) {
+    let Ok(head_manifest) = decode_stored_manifest(head_manifest_json) else {
+        return (Vec::new(), Vec::new());
+    };
+    let target_system = local_system();
+    let base_manifest = match state.registry.snapshot(&project.key).await {
+        Ok(snap) => match snap.resolve("trunk()").await {
+            Ok(base_id) => {
+                let base_hex = base_id.hex();
+                match saved_manifest_for_commit(&state.db, project_id.as_str(), &base_hex).await {
+                    Ok(Some(json)) => decode_stored_manifest(&json).ok(),
+                    _ => None,
+                }
+            }
+            Err(_) => None,
+        },
+        Err(_) => None,
+    };
+    let changes = base_manifest
+        .as_ref()
+        .map(|before| compare(before, &head_manifest));
+    let mut drvs: Vec<String> =
+        packages_to_build(&head_manifest, changes.as_deref(), target_system)
+            .into_iter()
+            .take(max_packages)
+            .map(str::to_owned)
+            .collect();
+    drvs.sort();
+    drvs.dedup();
+    let mapping: Vec<(String, String, String)> = head_manifest
+        .outputs
+        .iter()
+        .filter(|o| o.kind == PACKAGES)
+        .filter_map(|o| {
+            let drv = o.derivation.as_deref()?;
+            let sys = o.system.as_deref()?;
+            if drvs.iter().any(|d| d == drv) {
+                Some((drv.to_owned(), o.name.clone(), sys.to_owned()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    (drvs, mapping)
+}
+
+/// Parses `playpen-nix-closure-snapshot` JSON output from a proposal check, saves the runtime
+/// closure snapshots (without binary cache publication), and scans them for CVEs (§9).
+pub(super) async fn record_proposal_snapshots(
+    state: &AppState,
+    project: &Project,
+    project_id: &ProjectId,
+    commit: &str,
+    drv_to_output: &[(String, String, String)],
+    snap_bytes: &[u8],
+) {
+    #[derive(serde::Deserialize)]
+    struct SnapEntry {
+        deriver: Option<String>,
+        snapshot: ClosureSnapshot,
+    }
+    #[derive(serde::Deserialize)]
+    struct SnapPayload {
+        snapshots: Vec<SnapEntry>,
+    }
+    let Ok(payload) = serde_json::from_slice::<SnapPayload>(snap_bytes) else {
+        return;
+    };
+    let mut rows = Vec::new();
+    for entry in payload.snapshots {
+        let Some(deriver) = entry.deriver.as_deref() else {
+            continue;
+        };
+        let Some(json) = entry.snapshot.to_json() else {
+            continue;
+        };
+        for (drv, attr, system) in drv_to_output {
+            if drv == deriver {
+                rows.push((attr.clone(), system.clone(), json.clone()));
+            }
+        }
+    }
+    if rows.is_empty() {
+        return;
+    }
+    let now = now_millis();
+    if let Err(err) = project
+        .storage
+        .record_closure_snapshots(project.id, commit, &rows, now)
+        .await
+    {
+        tracing::warn!(%err, "failed storing proposal closure snapshots");
+        return;
+    }
+    crate::server::ci_cve::scan_and_store_snapshots(state, project_id, commit, &rows).await;
 }
 
 pub(super) async fn saved_manifest_for_commit(
@@ -2438,7 +2563,7 @@ mod tests {
                 bundle(&store_path, &derivation),
             )
             .await;
-            record_published(&checkout.project, &commit, &manifest, &published)
+            record_published(&f.state, &checkout.project, &commit, &manifest, &published)
                 .await
                 .unwrap();
             let held = async |project: &Project| {

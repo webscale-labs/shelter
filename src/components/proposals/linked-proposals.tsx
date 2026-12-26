@@ -6,6 +6,7 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import type { CheckStatus } from "$/ci";
 import type { ProposalLinkKind } from "$/enums";
 import type { ProposalLink, ProposalLinks } from "$/proposals/links";
+import { type ProposalPinsView, proposalPins, updateProposalPin } from "$/proposals/pins";
 import { addProposalLink, removeHiddenProposalLinks, removeProposalLink } from "$/proposals/rpc";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -43,11 +44,93 @@ export function LinkedProposals({ path, number, links, editable }: {
 }) {
   const heading = React.useRef<HTMLHeadingElement>(null);
   const [status, setStatus] = React.useState("");
+  const [pins, setPins] = React.useState<ProposalPinsView | null>(null);
+  const pinAction = useAction({ toastErrors: true });
+
+  React.useEffect(() => {
+    let active = true;
+    proposalPins(path, number).then(
+      (data) => {
+        if (active) setPins(data);
+      },
+      () => {},
+    );
+    return () => {
+      active = false;
+    };
+  }, [path, number]);
+
+  const notablePins = pins?.pins.filter((p) => p.status !== "branch") ?? [];
   const groups = linkGroups(links);
-  if (groups.length === 0 && !editable) return null;
+  if (groups.length === 0 && notablePins.length === 0 && !editable) return null;
   return (
     <Card className="gap-3 p-3.5">
       <h2 ref={heading} tabIndex={-1} className="font-semibold outline-none">Linked proposals</h2>
+      {notablePins.length > 0 && (
+        <section aria-label="Pinned inputs" className="grid gap-1.5">
+          <h3 className={cn(caption, "font-bold")}>Pinned in flake.lock</h3>
+          <ul className="grid gap-2">
+            {notablePins.map((pin) => (
+              <li key={pin.input} className="grid gap-1 text-caption">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="min-w-0 wrap-anywhere">
+                    <span className="font-mono font-semibold">{pin.input}</span>:{" "}
+                    {pin.proposal_number !== null ? (
+                      <a className="hover:underline" href={proposalHref(pin.project_path, pin.proposal_number)}>
+                        {pin.summary}
+                      </a>
+                    ) : (
+                      pin.summary
+                    )}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {pin.can_update && editable && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        disabled={pinAction.pending}
+                        onClick={() =>
+                          void pinAction.run(
+                            () => updateProposalPin(path, number, pin.input),
+                            () => {
+                              setStatus(`Updated pin ${pin.input}.`);
+                              void proposalPins(path, number).then(setPins, () => {});
+                            },
+                          )
+                        }
+                      >
+                        Update pin
+                      </Button>
+                    )}
+                    {pin.proposal_number !== null && !pin.has_depends_on_link && editable && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={pinAction.pending}
+                        onClick={() => {
+                          const targetRef = `${pin.project_path}#${pin.proposal_number}`;
+                          void pinAction.run(
+                            () => addProposalLink(path, number, targetRef, "depends_on"),
+                            () => {
+                              setStatus(`Added depends_on link to ${targetRef}.`);
+                              void proposalPins(path, number).then(setPins, () => {});
+                            },
+                          );
+                        }}
+                      >
+                        Link dependency
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                {pin.warning && <p className="text-muted-foreground">{pin.warning}</p>}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       {groups.map(({ label, items, hidden }) => (
         <section key={label} aria-label={label} className="grid gap-1">
           <h3 className={cn(caption, "font-bold")}>{label}</h3>

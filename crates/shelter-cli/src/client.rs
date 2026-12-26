@@ -37,6 +37,7 @@ use shelter_proto::rest::ProjectInvite;
 use shelter_proto::rest::ProjectRole;
 use shelter_proto::rest::ProposalDetail;
 use shelter_proto::rest::ProposalLinks;
+use shelter_proto::rest::ProposalPinsView;
 use shelter_proto::rest::ProposalPatch;
 use shelter_proto::rest::ProposalState;
 use shelter_proto::rest::ProposalSummary;
@@ -774,6 +775,12 @@ impl Client {
     /// The links of proposal `#number`, in both directions.
     pub async fn proposal_links(&self, number: u64) -> anyhow::Result<ProposalLinks> {
         let url = self.rest_url(&format!("proposals/{number}/links"));
+        self.rest(self.request(Method::GET, &url), &url).await
+    }
+
+    /// The Shelter flake inputs pinned by proposal `#number` (`GET …/proposals/{number}/pins`).
+    pub async fn proposal_pins(&self, number: u64) -> anyhow::Result<ProposalPinsView> {
+        let url = self.rest_url(&format!("proposals/{number}/pins"));
         self.rest(self.request(Method::GET, &url), &url).await
     }
 

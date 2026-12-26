@@ -406,6 +406,14 @@ pub(crate) async fn upsert(
     let availability = input
         .availability
         .unwrap_or(SecretAvailability::TrunkEffects);
+    if availability == SecretAvailability::SourceFetch
+        && input.kind != ProjectSecretKind::HttpHeader
+    {
+        return Err(ApiError::bad_request(
+            "bad_secret_availability",
+            "Source fetch availability is only supported for http_header secrets",
+        ));
+    }
     let dry_run_value = input
         .dry_run_value
         .map(|s| s.trim().to_owned())
@@ -552,6 +560,94 @@ pub(crate) async fn record_audit_event(
     Ok(())
 }
 
+/// One decrypted HTTP header credential rule for a source fetch VM.
+#[derive(Clone)]
+pub(crate) struct ProjectFetchRule {
+    pub secret_id: ProjectSecretId,
+    pub secret_name: String,
+    pub host: String,
+    pub header: String,
+    pub value: String,
+}
+
+impl fmt::Debug for ProjectFetchRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProjectFetchRule")
+            .field("secret_id", &self.secret_id)
+            .field("secret_name", &self.secret_name)
+            .field("host", &self.host)
+            .field("header", &self.header)
+            .field("value", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Decrypted source-fetch credentials and cache isolation key for a project.
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectFetchCredentials {
+    pub cache_scope: String,
+    pub rules: Vec<ProjectFetchRule>,
+}
+
+/// Loads `HttpHeader` secrets marked [`SecretAvailability::SourceFetch`] for `project_id`,
+/// producing host-side proxy rules and a deterministic version-bound `cache_scope` so credentialed
+/// source bundles are strictly isolated per project and invalidated on secret rotation/deletion.
+pub(crate) async fn fetch_credentials_for_project(
+    state: &AppState,
+    project_id: &ProjectId,
+) -> anyhow::Result<Option<ProjectFetchCredentials>> {
+    use sha2::Digest as _;
+    let rows = project_secret::Entity::find()
+        .filter(project_secret::Column::ProjectId.eq(project_id.clone()))
+        .filter(project_secret::Column::Kind.eq(ProjectSecretKind::HttpHeader))
+        .filter(project_secret::Column::Availability.eq(SecretAvailability::SourceFetch))
+        .order_by_asc(project_secret::Column::Name)
+        .all(&state.db)
+        .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut version_hash = sha2::Sha256::new();
+    version_hash.update(project_id.as_str().as_bytes());
+    version_hash.update(b"\0");
+    let mut rules = Vec::new();
+    for row in rows {
+        let plain_bytes = state.secrets.decrypt(project_id, &row.ciphertext)?;
+        let value = String::from_utf8(plain_bytes).context("decrypted secret is not UTF-8")?;
+        let allowed_hosts: Vec<String> =
+            serde_json::from_value(row.allowed_hosts).unwrap_or_default();
+        let header = row
+            .header_name
+            .unwrap_or_else(|| "authorization".to_owned());
+        version_hash.update(row.id.as_str().as_bytes());
+        version_hash.update(b":");
+        version_hash.update(row.version.to_be_bytes());
+        version_hash.update(b":");
+        version_hash.update(header.as_bytes());
+        version_hash.update(b"\0");
+        for host in allowed_hosts {
+            version_hash.update(host.as_bytes());
+            version_hash.update(b"\0");
+            rules.push(ProjectFetchRule {
+                secret_id: row.id.clone(),
+                secret_name: row.name.clone(),
+                host,
+                header: header.clone(),
+                value: value.clone(),
+            });
+        }
+    }
+    if rules.is_empty() {
+        return Ok(None);
+    }
+    let digest = version_hash.finalize();
+    let hex_digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(Some(ProjectFetchCredentials {
+        cache_scope: format!("{}:{hex_digest}", project_id.as_str()),
+        rules,
+    }))
+}
+
 /// Decrypts secrets of `project_id` available for a scheduled or trunk job.
 pub(crate) async fn decrypt_for_job(
     state: &AppState,
@@ -563,6 +659,11 @@ pub(crate) async fn decrypt_for_job(
     if scheduled {
         query = query
             .filter(project_secret::Column::Availability.eq(SecretAvailability::TrunkAndScheduled));
+    } else {
+        query = query.filter(project_secret::Column::Availability.is_in([
+            SecretAvailability::TrunkEffects,
+            SecretAvailability::TrunkAndScheduled,
+        ]));
     }
     let rows = query
         .order_by_asc(project_secret::Column::Name)

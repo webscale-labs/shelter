@@ -110,6 +110,48 @@ pub struct PinnedTreeRef {
     pub nar_hash: String,
 }
 
+/// An extra HTTPS host permitted in the job's source fetch VM.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraFetchHostRef {
+    pub host: String,
+    #[serde(default)]
+    pub allow_private: bool,
+}
+
+/// A host-side proxy credential rule delivered transiently to a trusted runner for fetching
+/// private flake inputs (held in runner memory for this lease only).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchCredentialRuleRef {
+    /// Stable secret audit identifier echoed back on completion.
+    pub rule_id: String,
+    /// Host pattern (e.g. `github.com:443` or `git.corp.internal:8443`).
+    pub host: String,
+    /// HTTP header name (e.g. `authorization` or `private-token`).
+    pub header: String,
+    /// Secret header value injected by Playpen's host-side proxy.
+    pub value: String,
+}
+
+impl std::fmt::Debug for FetchCredentialRuleRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchCredentialRuleRef")
+            .field("rule_id", &self.rule_id)
+            .field("host", &self.host)
+            .field("header", &self.header)
+            .field("value", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Private source fetch credentials and bundle cache isolation scope for a leased job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchCredentialsRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<String>,
+    #[serde(default)]
+    pub rules: Vec<FetchCredentialRuleRef>,
+}
+
 /// Response body of `POST /api/v1/runner/poll` when a job is claimed (HTTP 200).
 /// HTTP 204 No Content means no matching job became available before the poll window elapsed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +177,12 @@ pub struct ClaimedJob {
     /// Optional Shelter-hosted pinned trees required by `flake.lock` / Tack locks (C2).
     #[serde(default)]
     pub pinned_trees: Vec<PinnedTreeRef>,
+    /// Optional project-configured extra HTTPS fetch hosts (with admin-approved `allow_private`).
+    #[serde(default)]
+    pub extra_fetch_hosts: Vec<ExtraFetchHostRef>,
+    /// Optional host-side proxy credentials for private source inputs (trusted runners only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_credentials: Option<FetchCredentialsRef>,
     /// Optional pre-computed package derivation paths to build (empty means runner derives from manifest).
     #[serde(default)]
     pub packages_to_build: Vec<String>,
@@ -348,6 +396,8 @@ mod tests {
             lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
             source_url: "/api/v1/runner/jobs/42/source".into(),
             pinned_trees: vec![],
+            extra_fetch_hosts: vec![],
+            fetch_credentials: None,
             packages_to_build: vec![],
             allow_cache_publish: true,
             read_write_build_cache: true,

@@ -442,7 +442,7 @@ async function Checks({ path, number, detail, hrefs, groupId }: {
               <p className={caption}>No check target: this group has no boundary commit.</p>
               <p className={caption}>{checksCaption}</p>
             </Card>}
-          {tip && !check?.wiki && <ProposalNixImpact key={`nix-${tip}`} path={path} commit={tip} />}
+          {tip && !check?.wiki && <ProposalNixImpact key={`nix-${tip}`} path={path} commit={tip} proposalNumber={number} />}
         </div>
         <Card className={sidebar}>
           <h2 className="font-semibold">Check target</h2>

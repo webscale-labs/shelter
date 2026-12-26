@@ -691,9 +691,10 @@ async fn execute_lock_update(
                     "This repository has no flake.lock on trunk.",
                 ));
             };
-            let (json, updated, skipped) = update_flake_lock(&lock, filter_inputs, resolver)
-                .await
-                .map_err(|e| ApiError::bad_request("lock_update_failed", e.to_string()))?;
+            let (json, updated, skipped) =
+                update_flake_lock(Some((state, actor)), &lock, filter_inputs, resolver)
+                    .await
+                    .map_err(|e| ApiError::bad_request("lock_update_failed", e.to_string()))?;
             ("flake.lock", json, updated, skipped)
         }
         LockUpdateTarget::Auto => {
@@ -710,9 +711,10 @@ async fn execute_lock_update(
                 .map_err(|e| ApiError::bad_request("lock_update_failed", e.to_string()))?;
                 (".tack/pins.lock.json", json, updated, skipped)
             } else if let Some(lock) = flake_lock {
-                let (json, updated, skipped) = update_flake_lock(&lock, filter_inputs, resolver)
-                    .await
-                    .map_err(|e| ApiError::bad_request("lock_update_failed", e.to_string()))?;
+                let (json, updated, skipped) =
+                    update_flake_lock(Some((state, actor)), &lock, filter_inputs, resolver)
+                        .await
+                        .map_err(|e| ApiError::bad_request("lock_update_failed", e.to_string()))?;
                 ("flake.lock", json, updated, skipped)
             } else {
                 return Err(ApiError::bad_request(
@@ -1408,8 +1410,193 @@ async fn update_tack_lock(
     Ok((out, updated, skipped))
 }
 
-/// Updates eligible GitHub inputs in `flake.lock`, preserving `follows` and graph edges.
+/// Maximum commit ancestors walked when computing `revCount` for Shelter `flake.lock` entries.
+const MAX_REV_COUNT_WALK: u64 = 100_000;
+const MAX_REV_COUNT_CACHE: usize = 4096;
+
+/// Lock metadata computed for a specific commit of a Shelter-hosted Git repository, matching the
+/// fields Nix writes to `flake.lock` (`narHash`, `lastModified`, `rev`, `revCount`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShelterCommitLockMeta {
+    pub rev: String,
+    pub nar_hash: String,
+    pub last_modified: i64,
+    pub rev_count: Option<u64>,
+}
+
+fn cached_rev_count(project_path: &str, rev: &str) -> Option<u64> {
+    static CACHE: std::sync::LazyLock<
+        parking_lot::Mutex<std::collections::HashMap<(String, String), u64>>,
+    > = std::sync::LazyLock::new(Default::default);
+    CACHE
+        .lock()
+        .get(&(project_path.to_owned(), rev.to_owned()))
+        .copied()
+}
+
+fn store_rev_count(project_path: &str, rev: &str, count: u64) {
+    static CACHE: std::sync::LazyLock<
+        parking_lot::Mutex<std::collections::HashMap<(String, String), u64>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut cache = CACHE.lock();
+    if cache.len() >= MAX_REV_COUNT_CACHE {
+        cache.clear();
+    }
+    cache.insert((project_path.to_owned(), rev.to_owned()), count);
+}
+
+/// Computes `narHash`, `lastModified`, and bounded/cached `revCount` for `commit_id` in
+/// `target_path` off the async hot path (`spawn_blocking` for archive NAR hashing).
+pub(crate) async fn compute_shelter_commit_lock_meta(
+    state: &AppState,
+    target_path: &ProjectPath,
+    commit_id: &CommitId,
+) -> anyhow::Result<ShelterCommitLockMeta> {
+    let target_snap = state
+        .registry
+        .snapshot(target_path)
+        .await
+        .map_err(|e| anyhow::anyhow!("project unavailable: {e}"))?;
+    let rev = commit_id.hex();
+    let last_modified = target_snap
+        .commit(commit_id)
+        .await
+        .ok()
+        .map(|c| c.committer.timestamp.timestamp.0 / 1000)
+        .unwrap_or_else(|| now_millis() / 1000);
+    let archive = target_snap
+        .archive(commit_id, "src")
+        .await
+        .map_err(|e| anyhow::anyhow!("failed exporting archive: {e}"))?;
+    let bytes = archive.bytes;
+    let nar_hash = tokio::task::spawn_blocking(move || nar_hash_from_tar_gz(&bytes))
+        .await
+        .context("NAR hashing task failed")??;
+    let rev_count = match cached_rev_count(target_path.as_str(), &rev) {
+        Some(c) => Some(c),
+        None => {
+            let counted = target_snap
+                .rev_count(commit_id, MAX_REV_COUNT_WALK)
+                .await
+                .ok()
+                .flatten();
+            if let Some(c) = counted {
+                store_rev_count(target_path.as_str(), &rev, c);
+            }
+            counted
+        }
+    };
+    Ok(ShelterCommitLockMeta {
+        rev,
+        nar_hash,
+        last_modified,
+        rev_count,
+    })
+}
+
+/// Resolves an input path such as `"api"` or `"api/core"` inside `flake.lock` (following `follows`
+/// arrays) to its target node key.
+pub(crate) fn resolve_flake_lock_input_node(
+    root: &JsonValue,
+    input_path: &str,
+) -> anyhow::Result<String> {
+    let root_key = root
+        .get("root")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("root");
+    let nodes = root
+        .get("nodes")
+        .and_then(JsonValue::as_object)
+        .context("flake.lock is missing a nodes object")?;
+    let segments: Vec<&str> = input_path.split('/').filter(|s| !s.is_empty()).collect();
+    ensure!(!segments.is_empty(), "empty flake.lock input path");
+
+    fn follow_path<'a>(
+        nodes: &'a serde_json::Map<String, JsonValue>,
+        root_key: &'a str,
+        path: &[&str],
+        depth: usize,
+    ) -> anyhow::Result<&'a str> {
+        ensure!(depth < 64, "flake.lock follows cycle");
+        let mut current = root_key;
+        for seg in path {
+            let inputs = nodes
+                .get(current)
+                .and_then(JsonValue::as_object)
+                .and_then(|n| n.get("inputs"))
+                .and_then(JsonValue::as_object)
+                .with_context(|| format!("node {current:?} has no inputs"))?;
+            match inputs.get(*seg) {
+                Some(JsonValue::String(next)) => {
+                    ensure!(
+                        nodes.contains_key(next.as_str()),
+                        "missing flake.lock node {next:?}"
+                    );
+                    current = next.as_str();
+                }
+                Some(JsonValue::Array(arr)) => {
+                    let next_path: Vec<&str> = arr
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .context("non-string segment in flake.lock follows")
+                        })
+                        .collect::<anyhow::Result<_>>()?;
+                    current = follow_path(nodes, root_key, &next_path, depth + 1)?;
+                }
+                _ => bail!("input {seg:?} not found on flake.lock node {current:?}"),
+            }
+        }
+        Ok(current)
+    }
+
+    Ok(follow_path(nodes, root_key, &segments, 0)?.to_owned())
+}
+
+/// Rewrites one Shelter `type = "git"` input (`input_path`, e.g. `"api"` or `"api/core"`) in
+/// `flake.lock` with `meta` (and optional `new_ref` such as `"refs/heads/main"`), returning
+/// pretty-printed JSON matching Nix's formatting.
+pub(crate) fn rewrite_flake_lock_shelter_input(
+    lock_text: &str,
+    input_path: &str,
+    meta: &ShelterCommitLockMeta,
+    new_ref: Option<&str>,
+) -> anyhow::Result<String> {
+    let mut root: JsonValue = serde_json::from_str(lock_text).context("invalid flake.lock")?;
+    let target_key = resolve_flake_lock_input_node(&root, input_path)?;
+    let locked = root
+        .get_mut("nodes")
+        .and_then(JsonValue::as_object_mut)
+        .and_then(|nodes| nodes.get_mut(&target_key))
+        .and_then(JsonValue::as_object_mut)
+        .and_then(|node| node.get_mut("locked"))
+        .and_then(JsonValue::as_object_mut)
+        .with_context(|| format!("flake.lock node {target_key:?} has no locked object"))?;
+    ensure!(
+        locked.get("type").and_then(JsonValue::as_str) == Some("git"),
+        "flake.lock input {input_path:?} is not a git input"
+    );
+    locked.insert("rev".into(), JsonValue::String(meta.rev.clone()));
+    locked.insert("narHash".into(), JsonValue::String(meta.nar_hash.clone()));
+    locked.insert(
+        "lastModified".into(),
+        JsonValue::Number(meta.last_modified.into()),
+    );
+    if let Some(rev_count) = meta.rev_count {
+        locked.insert("revCount".into(), JsonValue::Number(rev_count.into()));
+    }
+    if let Some(ref_name) = new_ref {
+        locked.insert("ref".into(), JsonValue::String(ref_name.to_owned()));
+    }
+    let mut out = serde_json::to_string_pretty(&root).context("failed serializing flake.lock")?;
+    out.push('\n');
+    Ok(out)
+}
+
+/// Updates eligible GitHub and same-instance Shelter (`git+https`) inputs in `flake.lock`,
+/// preserving `follows` and graph edges.
 async fn update_flake_lock(
+    shelter: Option<(&AppState, &UserId)>,
     lock_text: &str,
     filter_raw: &str,
     resolver: &dyn UpstreamResolver,
@@ -1466,10 +1653,6 @@ async fn update_flake_lock(
         };
         let original = node.get("original").and_then(JsonValue::as_object);
         let kind = locked.get("type").and_then(JsonValue::as_str).unwrap_or("");
-        if kind != "github" {
-            skipped.push(format!("{display_name} ({kind})"));
-            continue;
-        }
         // Respect inputs pinned to an explicit commit SHA in `original.rev`.
         if original
             .and_then(|o| o.get("rev"))
@@ -1477,6 +1660,89 @@ async fn update_flake_lock(
             .is_some()
         {
             skipped.push(format!("{display_name} (pinned rev)"));
+            continue;
+        }
+
+        if kind == "git" {
+            let Some((state, actor)) = shelter else {
+                skipped.push(format!("{display_name} (git)"));
+                continue;
+            };
+            let url = locked.get("url").and_then(JsonValue::as_str).unwrap_or("");
+            let Some(shelter_path) =
+                shelter_proto::pins::match_shelter_git_url(url, &state.auth_runtime.origin)
+            else {
+                skipped.push(format!("{display_name} (external git)"));
+                continue;
+            };
+            let Some(target_path) = ProjectPath::parse(&shelter_path) else {
+                continue;
+            };
+            if access::readable(&state.db, actor, target_path.as_str())
+                .await
+                .is_err()
+            {
+                skipped.push(format!("{display_name} (no read access)"));
+                continue;
+            }
+            let Ok(target_snap) = state.registry.snapshot(&target_path).await else {
+                skipped.push(format!("{display_name} (project unavailable)"));
+                continue;
+            };
+            let ref_revset = original
+                .and_then(|o| o.get("ref"))
+                .or_else(|| locked.get("ref"))
+                .and_then(JsonValue::as_str)
+                .map(|r| r.strip_prefix("refs/heads/").unwrap_or(r))
+                .filter(|r| !r.is_empty())
+                .unwrap_or("trunk()");
+            let Ok(commit_id) = target_snap.resolve(ref_revset).await else {
+                skipped.push(format!("{display_name} (ref not found)"));
+                continue;
+            };
+            let current_rev = locked
+                .get("rev")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if commit_id.hex() == current_rev {
+                continue;
+            }
+            let meta = match compute_shelter_commit_lock_meta(state, &target_path, &commit_id).await
+            {
+                Ok(m) => m,
+                Err(err) => {
+                    skipped.push(format!("{display_name} ({err})"));
+                    continue;
+                }
+            };
+            if let Some(locked_mut) = nodes
+                .get_mut(&key)
+                .and_then(JsonValue::as_object_mut)
+                .and_then(|n| n.get_mut("locked"))
+                .and_then(JsonValue::as_object_mut)
+            {
+                locked_mut.insert("rev".into(), JsonValue::String(meta.rev.clone()));
+                locked_mut.insert("narHash".into(), JsonValue::String(meta.nar_hash));
+                locked_mut.insert(
+                    "lastModified".into(),
+                    JsonValue::Number(meta.last_modified.into()),
+                );
+                if let Some(rev_count) = meta.rev_count {
+                    locked_mut.insert("revCount".into(), JsonValue::Number(rev_count.into()));
+                }
+            }
+            updated.push(UpdatedInputSummary {
+                name: display_name,
+                old_rev: current_rev,
+                new_rev: meta.rev,
+                source: format!("shelter:{shelter_path}"),
+            });
+            continue;
+        }
+
+        if kind != "github" {
+            skipped.push(format!("{display_name} ({kind})"));
             continue;
         }
         let Some(owner) = locked
@@ -1912,7 +2178,7 @@ mod tests {
             .collect(),
         };
 
-        let (out, updated, skipped) = update_flake_lock(lock, "", &resolver).await.unwrap();
+        let (out, updated, skipped) = update_flake_lock(None, lock, "", &resolver).await.unwrap();
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].name, "nixpkgs");
         assert_eq!(updated[0].new_rev, new_rev);
@@ -2088,5 +2354,119 @@ mod tests {
         assert_eq!(sched.last_proposal_number, Some(prop_num));
         assert_eq!(sched.last_status.as_deref(), Some("updated"));
         assert!(sched.next_run_at.unwrap() > now);
+    }
+
+    #[tokio::test]
+    async fn flake_lock_updates_shelter_git_inputs_with_nar_hash_and_rev_count() {
+        let f = ProjectFixture::new("alice/web").await;
+        create_project(&f.app, "alice/api").await;
+        crate::tests::set_owner(&f.state, "alice/api", &f.alice).await;
+        let mut api_objs = Objects::new();
+        let c1 =
+            api_objs.commit_files(1, &[], "api v1", &[("flake.nix", "{ outputs = _: {}; }\n")]);
+        let c2 = api_objs.commit_files(
+            2,
+            &[&c1],
+            "api v2",
+            &[("flake.nix", "{ outputs = _: { v = 2; }; }\n")],
+        );
+        {
+            use prost::Message as _;
+            let req = crate::tests::push_request(
+                api_objs.finish(),
+                vec![update("main", None, Some(&c2))],
+            );
+            let reply = crate::tests::send_as(
+                &f.app,
+                "POST",
+                &format!("{}/push", crate::tests::project_uri("alice/api")),
+                Some(&f.alice.bearer()),
+                req.encode_to_vec(),
+            )
+            .await;
+            assert_eq!(reply.status, treat::axum::http::StatusCode::OK);
+        }
+
+        let origin = f.state.auth_runtime.origin.trim_end_matches('/');
+        let c1_hex = hex::encode(&c1);
+        let c2_hex = hex::encode(&c2);
+        let lock = format!(
+            r#"{{
+              "version": 7,
+              "root": "root",
+              "nodes": {{
+                "root": {{"inputs": {{"api": "api"}}}},
+                "api": {{
+                  "inputs": {{"core": "core"}},
+                  "locked": {{
+                    "type": "git",
+                    "url": "{origin}/alice/api.git",
+                    "ref": "refs/heads/main",
+                    "rev": "{c1_hex}",
+                    "revCount": 1,
+                    "lastModified": 1700000000,
+                    "narHash": "sha256-oldoldoldoldoldoldoldoldoldoldoldoldoldoldo="
+                  }},
+                  "original": {{
+                    "type": "git",
+                    "url": "{origin}/alice/api.git"
+                  }}
+                }},
+                "core": {{
+                  "locked": {{
+                    "type": "git",
+                    "url": "{origin}/alice/core.git",
+                    "rev": "1111111111111111111111111111111111111111",
+                    "narHash": "sha256-oldoldoldoldoldoldoldoldoldoldoldoldoldoldo="
+                  }}
+                }}
+              }}
+            }}"#
+        );
+        let resolver = StubResolver {
+            commits: Default::default(),
+            hashes: Default::default(),
+        };
+        let (out, updated, _skipped) =
+            update_flake_lock(Some((&f.state, &f.alice.user.id)), &lock, "", &resolver)
+                .await
+                .unwrap();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].name, "api");
+        assert_eq!(updated[0].new_rev, c2_hex);
+        assert_eq!(updated[0].source, "shelter:alice/api");
+        let parsed: JsonValue = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["nodes"]["api"]["locked"]["rev"], c2_hex);
+        assert_eq!(parsed["nodes"]["api"]["locked"]["revCount"], 2);
+        assert!(
+            parsed["nodes"]["api"]["locked"]["narHash"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256-")
+        );
+
+        // Verify nested path rewrite ("api/core") works cleanly.
+        let rewritten = rewrite_flake_lock_shelter_input(
+            &out,
+            "api/core",
+            &ShelterCommitLockMeta {
+                rev: "2222222222222222222222222222222222222222".into(),
+                nar_hash: "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=".into(),
+                last_modified: 1700005555,
+                rev_count: Some(7),
+            },
+            Some("refs/heads/main"),
+        )
+        .unwrap();
+        let reparsed: JsonValue = serde_json::from_str(&rewritten).unwrap();
+        assert_eq!(
+            reparsed["nodes"]["core"]["locked"]["rev"],
+            "2222222222222222222222222222222222222222"
+        );
+        assert_eq!(reparsed["nodes"]["core"]["locked"]["revCount"], 7);
+        assert_eq!(
+            reparsed["nodes"]["core"]["locked"]["ref"],
+            "refs/heads/main"
+        );
     }
 }

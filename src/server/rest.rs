@@ -177,6 +177,7 @@ use crate::server::entities::user;
 use crate::server::enums::{ProposalLinkKind, ProposalState};
 use crate::server::error::ApiError;
 use crate::server::error::ApiResult;
+use crate::server::fetch_hosts::{self, UpsertProjectFetchHost};
 use crate::server::nix_cache;
 use crate::server::proposals::dto::ProposalRepo;
 use crate::server::proposals::evolution;
@@ -184,6 +185,7 @@ use crate::server::proposals::links;
 use crate::server::proposals::links::{AddProposalLink, MergeSetRequest, Reference};
 use crate::server::proposals::merge;
 use crate::server::proposals::merge::MergeRequest;
+use crate::server::proposals::pins::{self, UpdateProposalPinBody};
 use crate::server::proposals::reviews;
 use crate::server::proposals::reviews::SubmitReview;
 use crate::server::proposals::service;
@@ -302,6 +304,10 @@ async fn resource(
             let number = proposal_number(n)?;
             Ok(json(&links::list(state, user()?, &path, number).await?))
         }
+        ["proposals", n, "pins"] => {
+            let number = proposal_number(n)?;
+            Ok(json(&pins::list_pins(state, caller, &path, number).await?))
+        }
         ["proposals", n, "threads"] => {
             let revision = number(query, "revision")?.map(|version| version as i64);
             let number = proposal_number(n)?;
@@ -352,6 +358,15 @@ async fn resource(
                 &secrets::list_audit(state, user()?, &path, limit).await?,
             ))
         }
+        ["fetch-hosts"] => Ok(json(
+            &fetch_hosts::list_fetch_hosts_inner(state, user()?, path.as_str()).await?,
+        )),
+        ["input-grants"] => Ok(json(
+            &fetch_hosts::list_input_grants_inner(state, user()?, path.as_str()).await?,
+        )),
+        ["trunk", "cves"] => Ok(json(
+            &crate::server::ci_cve::trunk_cves_inner(state, &path).await?,
+        )),
         ["releases"] => Ok(json(&releases::list(state, caller, &path).await?)),
         ["nix-cache"] | ["nix-cache", "nix-cache-info"] => {
             Ok(plain(nix_cache::info(state, path.as_str()).await?))
@@ -601,6 +616,45 @@ async fn apply(
             }
             Ok(StatusCode::NO_CONTENT.into_response())
         }
+        (&Method::POST, ["fetch-hosts"]) => {
+            let input: UpsertProjectFetchHost = from_json(body)?;
+            let summary =
+                fetch_hosts::upsert_fetch_host_inner(state, caller, path.as_str(), input).await?;
+            Ok((StatusCode::CREATED, Json(summary)).into_response())
+        }
+        (&Method::DELETE, ["fetch-hosts", host]) => {
+            if !fetch_hosts::delete_fetch_host_inner(state, caller, path.as_str(), host).await? {
+                return Err(ApiError::not_found(
+                    "fetch_host_not_found",
+                    format!("no extra fetch host {host:?}"),
+                ));
+            }
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        (&Method::POST, ["input-grants"]) => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct GrantBody {
+                consumer: String,
+            }
+            let input: GrantBody = from_json(body)?;
+            let summary =
+                fetch_hosts::add_input_grant_inner(state, caller, path.as_str(), &input.consumer)
+                    .await?;
+            Ok((StatusCode::CREATED, Json(summary)).into_response())
+        }
+        (&Method::DELETE, ["input-grants", owner, name]) => {
+            let consumer = format!("{owner}/{name}");
+            if !fetch_hosts::revoke_input_grant_inner(state, caller, path.as_str(), &consumer)
+                .await?
+            {
+                return Err(ApiError::not_found(
+                    "input_grant_not_found",
+                    format!("no input grant for {consumer:?}"),
+                ));
+            }
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
         (&Method::POST, ["proposals"]) => {
             let input: CreateProposal = from_json(body)?;
             let detail = service::create(state, caller, path, input).await?;
@@ -631,6 +685,12 @@ async fn apply(
             let number = proposal_number(n)?;
             let links = links::add(state, caller, path, number, input).await?;
             Ok((StatusCode::CREATED, Json(links)).into_response())
+        }
+        (&Method::POST, ["proposals", n, "pins", "update"]) => {
+            let input: UpdateProposalPinBody = from_json(body)?;
+            let number = proposal_number(n)?;
+            let result = pins::update_pin(state, caller, path, number, &input.input).await?;
+            Ok(json(&result))
         }
         (&Method::DELETE, ["proposals", n, "links", "hidden", kind]) => {
             let number = proposal_number(n)?;

@@ -44,6 +44,8 @@ pub struct AppState {
     pub(crate) signer: Arc<server::server_signing::ServerSigner>,
     /// Master encryption key (`secrets.key`) for per-project secrets and SSH CA keys.
     pub(crate) secrets: Arc<server::secrets::SecretVault>,
+    /// Server data directory (`--data` / `SHELTER_DATA`), used for shared caches like `vuln-db/`.
+    pub(crate) data_dir: PathBuf,
     pub auth: treat_auth::Auth<ShelterUsers>,
     pub auth_runtime: AuthRuntime,
     /// The live stamps of the projects' proposal and issue pages.
@@ -388,6 +390,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         nix_cache,
         signer,
         secrets,
+        data_dir: data_dir.to_path_buf(),
         auth: auth_service,
         auth_runtime,
         live: server::live::Live::new(),
@@ -398,6 +401,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     server::ci_runner_api::spawn_lease_reaper(state.clone());
     server::settings_deletion::spawn_due_janitor(state.clone());
     server::lock_update::spawn_scheduler(state.clone());
+    server::ci_cve::spawn_daily_refresh(state.data_dir.clone());
 
     // `npm run` builds the artifact and exports its path and fingerprint.
     let path = std::env::var("TREAT_TEST_BUN_ARTIFACT")
