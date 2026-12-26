@@ -21,7 +21,9 @@ use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_cache::{self, Bundle};
-use crate::server::nix_diff::{ClosureDiff, ClosureSnapshot, OutputClosureDiff};
+use crate::server::nix_diff::{
+    ClosureDiff, ClosureSnapshot, ClosureSnapshotView, OutputClosureDiff,
+};
 use crate::server::nix_store;
 use crate::server::project::Project;
 use crate::server::query::statement;
@@ -163,6 +165,14 @@ pub struct FlakeOutput {
     pub fingerprint: Option<String>,
     /// Per-output evaluation error when partial evaluation recorded a failure for this cell.
     pub error: Option<String>,
+    /// Store path published to the project's binary cache for this exact commit, if built.
+    pub cached_store_path: Option<String>,
+    /// NAR size in bytes of the cached top-level output, if published.
+    pub cached_nar_size: Option<i64>,
+    /// Total runtime closure size in bytes, when a closure snapshot was recorded.
+    pub closure_size: Option<i64>,
+    /// Number of store paths in the runtime closure, when recorded.
+    pub closure_paths: Option<i64>,
 }
 
 #[treat::schema(rename_all = "snake_case")]
@@ -232,6 +242,10 @@ impl From<RawManifest> for Manifest {
                 derivation: o.derivation,
                 fingerprint: o.fingerprint,
                 error: o.error,
+                cached_store_path: None,
+                cached_nar_size: None,
+                closure_size: None,
+                closure_paths: None,
             })
             .collect();
         let eval_status = if outputs.iter().any(|o| o.error.is_some()) {
@@ -347,7 +361,7 @@ impl Revision {
                 "could not read the saved flake evaluation: {error}"
             ))
         };
-        let manifest: Manifest = row
+        let mut manifest: Manifest = row
             .manifest
             .as_deref()
             .map(decode_stored_manifest)
@@ -379,17 +393,50 @@ impl Revision {
                     })
                     .collect()
             });
-        if let (Some(before), Some(list)) = (row.before_commit.as_deref(), changes.as_mut())
-            && let Ok(project) = state.registry.get(&self.path).await
+        let project = state.registry.get(&self.path).await.ok();
+        let new_snaps = match &project {
+            Some(project) => project
+                .storage
+                .read_closure_snapshots(project.id, &self.commit)
+                .await
+                .unwrap_or_default(),
+            None => std::collections::BTreeMap::new(),
+        };
+        if let Some(project) = &project {
+            let builds = project
+                .storage
+                .read_builds(project.id, &self.commit)
+                .await
+                .unwrap_or_default();
+            for output in &mut manifest.outputs {
+                if output.kind != PACKAGES {
+                    continue;
+                }
+                let Some(system) = output.system.as_deref() else {
+                    continue;
+                };
+                if let Some(build) = builds
+                    .iter()
+                    .find(|b| b.attr == output.name && b.system == system)
+                {
+                    output.cached_store_path = Some(build.store_path.clone());
+                    output.cached_nar_size = Some(build.nar_size);
+                }
+                if let Some(snap_json) = new_snaps.get(&(system.to_owned(), output.name.clone()))
+                    && let Ok(snap) = ClosureSnapshot::parse(snap_json)
+                {
+                    let view = snap.to_view();
+                    output.closure_size = Some(view.total_size);
+                    output.closure_paths = Some(view.path_count);
+                }
+            }
+        }
+        if let (Some(before), Some(list), Some(project)) =
+            (row.before_commit.as_deref(), changes.as_mut(), &project)
         {
             let old_snaps = project
                 .storage
                 .read_closure_snapshots(project.id, before)
-                .await
-                .unwrap_or_default();
-            let new_snaps = project
-                .storage
-                .read_closure_snapshots(project.id, &self.commit)
                 .await
                 .unwrap_or_default();
             for change in list.iter_mut() {
@@ -498,6 +545,31 @@ pub async fn closure_diff(
         return Ok(None);
     };
     Ok(Some(ClosureDiff::between(&old_snap, &new_snap)))
+}
+
+/// Full runtime closure breakdown for one cached package output at an exact commit.
+#[treat::rpc(browser)]
+pub async fn closure_snapshot(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    commit: String,
+    attr: String,
+    system: String,
+) -> ApiResult<Option<ClosureSnapshotView>> {
+    let path = access::project_path(state, &viewer.user().id, &path).await?;
+    let project = state.registry.get(&path).await?;
+    let Some(json) = project
+        .storage
+        .read_closure_snapshot(project.id, &commit, &system, &attr)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Ok(snap) = ClosureSnapshot::parse(&json) else {
+        return Ok(None);
+    };
+    Ok(Some(snap.to_view()))
 }
 
 /// The exact revision's recorded evaluation, if there is one.
@@ -1269,6 +1341,10 @@ mod tests {
                     derivation: Some((*derivation).into()),
                     fingerprint: None,
                     error: None,
+                    cached_store_path: None,
+                    cached_nar_size: None,
+                    closure_size: None,
+                    closure_paths: None,
                 })
                 .collect(),
         }

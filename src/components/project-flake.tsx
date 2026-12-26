@@ -139,6 +139,7 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
             path={path}
             commit={view.commit.commitId}
             evaluate={view.entrypoint !== null}
+            hasFlake={nix !== null}
             staticDescription={description}
           />
           {tack?.config && <TackSettings config={tack.config} />}

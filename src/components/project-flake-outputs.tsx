@@ -4,12 +4,15 @@ import * as React from "react";
 import { type FlakeEvaluation, type FlakeOutput, evaluateFlake, flakeEvaluation } from "$/ci_automation";
 import { BuildLog } from "@/components/ci/build-log";
 import { ClosureDiffView } from "@/components/ci/closure-diff";
+import { ClosureExplorer } from "@/components/ci/closure-explorer";
+import { useOrigin } from "@/components/shell/clone";
 import { errorMessage } from "@/components/problem";
 import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { plural } from "@/lib/format";
+import { formatSize, plural } from "@/lib/format";
+import { projectCacheHref, projectHref } from "@/lib/project-route";
 import { SANDBOX_STATUS } from "@/lib/sandbox-status";
 
 /** How often a queued or running evaluation is asked for its result again. */
@@ -74,8 +77,14 @@ function systemsOf(outputs: FlakeOutput[]): string[] {
   return [...known, ...rest];
 }
 
-/** A cell's content: whether the output exists for the system, or its evaluation error. */
-function Status({ outputs }: { outputs: FlakeOutput[] | undefined }) {
+/** A cell's content: whether the output exists for the system, cached size, or its evaluation error. */
+function Status({
+  outputs,
+  onInspect,
+}: {
+  outputs: FlakeOutput[] | undefined;
+  onInspect?: (output: FlakeOutput) => void;
+}) {
   const output = outputs?.[0];
   if (!output) return <span className="text-muted-foreground">—</span>;
   if (output.error !== null) {
@@ -87,11 +96,78 @@ function Status({ outputs }: { outputs: FlakeOutput[] | undefined }) {
       </span>
     );
   }
-  const identity = output.derivation ?? output.fingerprint;
+  const identity = output.cachedStorePath ?? output.derivation ?? output.fingerprint;
+  const cachedSize = output.closureSize ?? output.cachedNarSize;
   return (
-    <span className="flex items-center gap-1.5" title={identity ?? `${output.kind}.${output.name}`}>
+    <span className="flex flex-wrap items-center gap-1.5" title={identity ?? `${output.kind}.${output.name}`}>
       <span className="font-bold text-success">✓</span>
+      {output.cachedStorePath !== null && cachedSize !== null && onInspect && (
+        <button
+          type="button"
+          onClick={() => onInspect(output)}
+          className="rounded border border-border bg-card-muted px-1.5 py-0.5 font-mono text-[11px]/[14px] text-muted-foreground hover:border-foreground hover:text-foreground"
+          title={
+            output.closurePaths !== null
+              ? `Inspect runtime closure (${output.closurePaths} paths, ${formatSize(cachedSize)})`
+              : `Cached in binary cache (${formatSize(cachedSize)})`
+          }
+        >
+          {formatSize(cachedSize)}
+        </button>
+      )}
     </span>
+  );
+}
+
+function CopyOutputAction({
+  row,
+  path,
+  commit,
+  hasFlake,
+}: {
+  row: Row;
+  path: string;
+  commit: string;
+  hasFlake: boolean;
+}) {
+  const origin = useOrigin();
+  const [copied, setCopied] = React.useState(false);
+  const action = ACTIONS[row.kind];
+  if (!action) return null;
+
+  const cachedLinux = row.bySystem.get("x86_64-linux")?.[0];
+  const command = (() => {
+    if (!origin) return null;
+    if (hasFlake) {
+      const ref = `git+${origin}${projectHref(path)}.git?rev=${commit}`;
+      const target = row.kind === "packages" && row.name === "default" ? ref : `${ref}#${row.name}`;
+      return `${action} "${target}"`;
+    }
+    if (cachedLinux?.cachedStorePath) {
+      return `nix copy --from ${origin}${projectCacheHref(path)} ${cachedLinux.cachedStorePath}`;
+    }
+    return null;
+  })();
+
+  const label = !hasFlake && cachedLinux?.cachedStorePath ? "nix copy" : action;
+  if (!command) {
+    return <span className="text-caption font-mono text-muted-foreground">{action}</span>;
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        void navigator.clipboard.writeText(command).then(() => {
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 1600);
+        });
+      }}
+      title={`Copy: ${command}`}
+      className="rounded border border-transparent px-1.5 py-0.5 font-mono text-caption text-muted-foreground hover:border-border hover:bg-card-muted hover:text-foreground"
+    >
+      {copied ? "copied ✓" : label}
+    </button>
   );
 }
 
@@ -132,17 +208,20 @@ export function FlakeOutputs({
   path,
   commit,
   evaluate,
+  hasFlake = true,
   staticDescription = null,
 }: {
   path: string;
   commit: string;
   evaluate: boolean;
+  hasFlake?: boolean;
   staticDescription?: string | null;
 }) {
   const [evaluation, setEvaluation] = React.useState<FlakeEvaluation | null>(null);
   const [absent, setAbsent] = React.useState(false);
   const [failure, setFailure] = React.useState<string | null>(null);
   const [attempt, setAttempt] = React.useState(0);
+  const [inspected, setInspected] = React.useState<FlakeOutput | null>(null);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -292,17 +371,35 @@ export function FlakeOutputs({
                       {row.counted ? (
                         <Count row={row} system={system} />
                       ) : (
-                        <Status outputs={row.bySystem.get(system)} />
+                        <Status
+                          outputs={row.bySystem.get(system)}
+                          onInspect={(output) =>
+                            setInspected((cur) =>
+                              cur?.name === output.name && cur?.system === output.system ? null : output,
+                            )
+                          }
+                        />
                       )}
                     </TableCell>
                   ))}
-                  <TableCell className="text-caption font-mono text-muted-foreground">
-                    {ACTIONS[row.kind] ?? ""}
+                  <TableCell className="text-end">
+                    <CopyOutputAction row={row} path={path} commit={commit} hasFlake={hasFlake} />
                   </TableCell>
                 </TableRow>
               ))}
             </TableBody>
           </Table>
+        )}
+
+        {inspected && inspected.system && (
+          <ClosureExplorer
+            path={path}
+            commit={commit}
+            attr={inspected.name}
+            system={inspected.system}
+            storePath={inspected.cachedStorePath}
+            onClose={() => setInspected(null)}
+          />
         )}
 
         {erroredOutputs.length > 0 && (

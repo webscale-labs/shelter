@@ -170,6 +170,63 @@ pub struct OutputClosureDiff {
     pub diff: ClosureDiff,
 }
 
+/// One store path inside a runtime closure, prepared for the interactive Closure Explorer UI.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosureNodeView {
+    pub path: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub nar_size: i64,
+}
+
+/// Full runtime closure breakdown of a single built package output, sorted largest-first.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosureSnapshotView {
+    pub root: String,
+    pub total_size: i64,
+    pub path_count: i64,
+    pub entries: Vec<ClosureNodeView>,
+}
+
+impl ClosureSnapshot {
+    /// Converts this validated snapshot into a largest-first [`ClosureSnapshotView`] for the UI.
+    pub fn to_view(&self) -> ClosureSnapshotView {
+        let total = total_size(&self.closure);
+        let path_count = i64::try_from(self.closure.len()).unwrap_or(i64::MAX);
+        let mut entries: Vec<ClosureNodeView> = self
+            .closure
+            .iter()
+            .map(|entry| {
+                let (name, version) = entry
+                    .path
+                    .strip_prefix("/nix/store/")
+                    .and_then(|rest| rest.get(33..))
+                    .map(split_drv_name)
+                    .unwrap_or((entry.path.as_str(), ""));
+                ClosureNodeView {
+                    path: entry.path.clone(),
+                    name: name.to_owned(),
+                    version: (!version.is_empty()).then(|| version.to_owned()),
+                    nar_size: i64::try_from(entry.nar_size).unwrap_or(i64::MAX),
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            b.nar_size
+                .cmp(&a.nar_size)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        ClosureSnapshotView {
+            root: self.path.clone(),
+            total_size: total,
+            path_count,
+            entries,
+        }
+    }
+}
+
 #[derive(Default)]
 struct PackageBucket {
     paths: Vec<String>,
@@ -557,5 +614,12 @@ mod tests {
         assert_eq!(snap.closure.len(), 2);
         let json = snap.to_json().unwrap();
         assert_eq!(ClosureSnapshot::parse(&json).unwrap(), snap);
+
+        let view = snap.to_view();
+        assert_eq!(view.total_size, 3000);
+        assert_eq!(view.path_count, 2);
+        assert_eq!(view.entries[0].name, "glibc");
+        assert_eq!(view.entries[0].nar_size, 2000);
+        assert_eq!(view.entries[1].name, "app");
     }
 }

@@ -4,6 +4,7 @@ import { resolveRevision } from "$/reads";
 import { type ReleaseView, projectRelease, projectReleases, releaseWikiBookmarks } from "$/releases";
 import { WithAccount } from "@/components/shell/visiting";
 import { ClosureDiffView } from "@/components/ci/closure-diff";
+import { ClosureExplorer } from "@/components/ci/closure-explorer";
 import { EmptyState } from "@/components/empty-state";
 import { Markdown } from "@/components/markdown";
 import { Problem, settle } from "@/components/problem";
@@ -384,6 +385,29 @@ function Downloads({ path, release }: { path: string; release: ReleaseView }) {
           ))}
         </div>
       )}
+      {release.commit &&
+        files.some((file) => file.storePath !== null) && (
+          <div className="flex min-w-0 flex-col gap-1.5">
+            {files
+              .filter((file) => file.storePath !== null)
+              .map((file) => (
+                <details key={`closure-${file.name}`} className="text-caption">
+                  <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+                    Inspect runtime closure of <span className="font-mono">{file.label}</span> ({file.system})
+                  </summary>
+                  <div className="mt-1.5">
+                    <ClosureExplorer
+                      path={path}
+                      commit={release.commit!.commitId}
+                      attr={file.label}
+                      system={file.system}
+                      storePath={file.storePath}
+                    />
+                  </div>
+                </details>
+              ))}
+          </div>
+        )}
     </div>
   );
 }
