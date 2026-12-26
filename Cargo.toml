@@ -108,6 +108,25 @@ unicase = "2.10"
 # Parses `flake.nix` into a syntax tree (rowan's) for the static flake read; nothing is evaluated.
 rnix = "0.15"
 rowan = "0.17"
+# AST-based file outlines for the Code page's Symbols tab (`src/server/symbols.rs`). Every grammar
+# crate below is MIT or Apache-2.0 licensed.
+tree-sitter = "0.27"
+tree-sitter-bash = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-c-sharp = "0.25"
+tree-sitter-cpp = "0.23"
+tree-sitter-elixir = "0.3"
+tree-sitter-go = "0.25"
+tree-sitter-java = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-lua = "0.5"
+tree-sitter-nix = "0.3"
+tree-sitter-python = "0.25"
+tree-sitter-ruby = "0.23"
+tree-sitter-rust = "0.24"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-typescript = "0.23"
+tree-sitter-zig = "1.1"
 sea-orm = { version = "2.0", features = [
     "sqlx-sqlite",
     "sqlx-postgres",

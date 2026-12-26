@@ -776,7 +776,8 @@ const SYMBOL_GROUPS: { label: string; kinds: SymbolKind[] }[] = [
 ];
 
 const NO_OUTLINE: Record<NoOutline, string> = {
-  language: "Symbols are listed for Rust, TypeScript, JavaScript, Python, and Go files.",
+  language:
+    "Symbols are listed for Rust, TypeScript, JavaScript, Python, Go, Nix, C/C++, Zig, Shell, Java, C#, Ruby, Lua, Elixir, TOML, and Markdown files.",
   binary: "This file is binary, so it has no symbols.",
   too_large: "This file is too large to list its symbols.",
   conflict: "This file is conflicted at this revision, so its symbols are not listed.",

@@ -732,8 +732,8 @@ pub enum NoOutline {
     NotFile,
 }
 
-/// The declarations of a file, in file order. They come from a per-language line matcher, not a
-/// parser ([`crate::server::symbols`]).
+/// The declarations of a file, in file order, extracted from its syntax tree
+/// ([`crate::server::symbols`]).
 #[treat::schema]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileSymbols {
