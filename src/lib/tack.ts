@@ -58,3 +58,65 @@ export function latestTackTimestamp(lock: TackLock | null): number | null {
   }
   return latest;
 }
+
+const SAFE_HOST = /^[A-Za-z0-9.-]{1,200}$/;
+const SAFE_SLUG = /^[A-Za-z0-9._-]{1,100}$/;
+const SAFE_REV = /^[0-9a-fA-F]{7,64}$/;
+
+/** Clickable upstream repository and commit URLs for a locked Tack entry. */
+export function tackUpstreamUrls(entry: TackLockEntry | undefined): {
+  repoUrl: string | null;
+  revUrl: string | null;
+} {
+  if (!entry) return { repoUrl: null, revUrl: null };
+  const owner = entry.owner ?? "";
+  const repo = entry.repo ?? "";
+  const rev = entry.rev && SAFE_REV.test(entry.rev) ? entry.rev : null;
+
+  if (entry.kind === "github" && SAFE_SLUG.test(owner) && SAFE_SLUG.test(repo)) {
+    const host = entry.host && SAFE_HOST.test(entry.host) ? entry.host : "github.com";
+    const repoUrl = `https://${host}/${owner}/${repo}`;
+    return { repoUrl, revUrl: rev ? `${repoUrl}/tree/${rev}` : null };
+  }
+  if (entry.kind === "gitlab" && SAFE_SLUG.test(owner) && SAFE_SLUG.test(repo)) {
+    const host = entry.host && SAFE_HOST.test(entry.host) ? entry.host : "gitlab.com";
+    const repoUrl = `https://${host}/${owner}/${repo}`;
+    return { repoUrl, revUrl: rev ? `${repoUrl}/-/tree/${rev}` : null };
+  }
+  if (entry.kind === "sourcehut" && SAFE_SLUG.test(owner) && SAFE_SLUG.test(repo)) {
+    const host = entry.host && SAFE_HOST.test(entry.host) ? entry.host : "git.sr.ht";
+    const repoUrl = `https://${host}/${owner}/${repo}`;
+    return { repoUrl, revUrl: rev ? `${repoUrl}/tree/${rev}` : null };
+  }
+  if (
+    entry.kind === "tarball" &&
+    entry.url &&
+    (entry.url.startsWith("https://releases.nixos.org/nixpkgs/") ||
+      entry.url.startsWith("https://channels.nixos.org/nixpkgs"))
+  ) {
+    return {
+      repoUrl: "https://github.com/NixOS/nixpkgs",
+      revUrl: rev ? `https://github.com/NixOS/nixpkgs/tree/${rev}` : null,
+    };
+  }
+  return { repoUrl: null, revUrl: null };
+}
+
+export type TackPinDiagnostic = {
+  unlocked: boolean;
+  frozenMismatch: boolean;
+};
+
+/** Checks whether a Tack pin is declared without a lock entry or drifted from its frozen commit. */
+export function tackPinDiagnostic(pin: TackPin): TackPinDiagnostic {
+  const unlocked =
+    pin.declared !== undefined && pin.declared.topFollows === null && pin.locked === undefined;
+  const frozen = pin.declared?.frozen ?? null;
+  const frozenMismatch =
+    frozen !== null &&
+    frozen !== "true" &&
+    pin.locked?.rev !== null &&
+    pin.locked?.rev !== undefined &&
+    !pin.locked.rev.startsWith(frozen);
+  return { unlocked, frozenMismatch };
+}

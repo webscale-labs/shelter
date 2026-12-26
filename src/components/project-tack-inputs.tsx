@@ -7,7 +7,13 @@ import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { shortId } from "@/lib/format";
 import { changeHref, projectHref } from "@/lib/project-route";
-import { type TackPin, tackInputs, tackSourceLabel } from "@/lib/tack";
+import {
+  type TackPin,
+  tackInputs,
+  tackPinDiagnostic,
+  tackSourceLabel,
+  tackUpstreamUrls,
+} from "@/lib/tack";
 import { cn } from "@/lib/utils";
 
 const ALL_GROUPS = "__all__";
@@ -160,12 +166,18 @@ function TackPinRow({ pin }: { pin: TackPin }) {
   const pinType = pin.declared?.pinType;
   const shelterProject = pin.declared?.shelterProject ?? null;
   const lockedRev = pin.locked?.rev ?? null;
+  const upstream = shelterProject === null ? tackUpstreamUrls(pin.locked) : { repoUrl: null, revUrl: null };
+  const diag = tackPinDiagnostic(pin);
   return (
     <div className="flex min-w-0 items-center gap-1.5">
       <div className="flex min-w-0 flex-col gap-px text-caption leading-4">
         <span className="flex flex-wrap items-center gap-1 font-mono font-bold text-foreground">
           {shelterProject !== null ? (
             <a href={projectHref(shelterProject)} className="hover:underline">
+              {pin.name}
+            </a>
+          ) : upstream.repoUrl !== null ? (
+            <a href={upstream.repoUrl} target="_blank" rel="noreferrer" className="hover:underline">
               {pin.name}
             </a>
           ) : (
@@ -184,6 +196,16 @@ function TackPinRow({ pin }: { pin: TackPin }) {
           {pin.declared?.frozen && (
             <Badge tone="warning" size="sm" title={`frozen: ${pin.declared.frozen}`}>
               frozen
+            </Badge>
+          )}
+          {diag.unlocked && (
+            <Badge tone="warning" size="sm" title="Declared in .tack/pins.toml with no entry in .tack/pins.lock.json">
+              unlocked
+            </Badge>
+          )}
+          {diag.frozenMismatch && (
+            <Badge tone="danger" size="sm" title="Locked revision does not match the frozen revision in pins.toml">
+              frozen drift
             </Badge>
           )}
           {pin.locked?.signedBy && (
@@ -213,7 +235,25 @@ function TackPinRow({ pin }: { pin: TackPin }) {
           </span>
         ) : (
           <span className="truncate font-mono text-muted-foreground" title={tackSourceLabel(pin)}>
-            {tackSourceLabel(pin)}
+            {upstream.repoUrl ? (
+              <a href={upstream.repoUrl} target="_blank" rel="noreferrer" className="hover:text-foreground hover:underline">
+                {tackSourceLabel(pin)}
+              </a>
+            ) : (
+              tackSourceLabel(pin)
+            )}
+            {lockedRev && (
+              <>
+                {" @ "}
+                {upstream.revUrl ? (
+                  <a href={upstream.revUrl} target="_blank" rel="noreferrer" className="hover:text-foreground hover:underline">
+                    {shortId(lockedRev)}
+                  </a>
+                ) : (
+                  shortId(lockedRev)
+                )}
+              </>
+            )}
           </span>
         )}
       </div>

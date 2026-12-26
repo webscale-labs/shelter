@@ -1,8 +1,9 @@
-import type { FlakeLock, LockNode, NixAttr, NixInput, NixOutputs, NixValue } from "$/flake";
+import type { FlakeLock, NixAttr, NixOutputs, NixValue } from "$/flake";
 import { flakeInfo, resolveRevision } from "$/reads";
 import type { TackConfig, TackView } from "$/tack";
 import { EmptyState } from "@/components/empty-state";
 import { Problem, settle } from "@/components/problem";
+import { FlakeInputsCard } from "@/components/project-flake-inputs";
 import { FlakeOutputs } from "@/components/project-flake-outputs";
 import { FlakeBinaryCache, UseFlake } from "@/components/project-flake-use";
 import { TackInputsCard } from "@/components/project-tack-inputs";
@@ -12,7 +13,6 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
-import { type FlakeInput, flakeInputs, refLabel } from "@/lib/flake";
 import { shortId } from "@/lib/format";
 import { codeHref } from "@/lib/project-route";
 import { latestTackTimestamp } from "@/lib/tack";
@@ -157,8 +157,9 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
         <aside className="flex min-w-0 w-full shrink-0 flex-col gap-2.5 lg:w-[300px]">
           {tack !== null && <TackInputsCard tack={tack} title={hasFlake ? "Tack inputs" : "Inputs"} />}
           {hasFlake && (
-            <InputsCard
-              inputs={flakeInputs(nix?.inputs ?? [], view.lock)}
+            <FlakeInputsCard
+              declared={nix?.inputs ?? []}
+              lock={view.lock}
               title={tack !== null ? "Flake inputs" : "Inputs"}
             />
           )}
@@ -248,70 +249,6 @@ function TackSettings({ config }: { config: TackConfig }) {
       </div>
     </details>
   );
-}
-
-/** The flake's inputs as the sidebar lists them: where each comes from and when it was locked. */
-function InputsCard({ inputs, title }: { inputs: FlakeInput[]; title: string }) {
-  return (
-    <Card className="min-w-0 gap-2">
-      <h2 className="text-label font-bold text-foreground">{title}</h2>
-      {inputs.length === 0 ? (
-        <p className="text-caption text-muted-foreground">The flake declares no inputs.</p>
-      ) : (
-        inputs.map(({ name, declared, node }) => {
-          const date = modifiedDate(node?.locked?.lastModified ?? null);
-          return (
-            <div key={name} className="flex min-w-0 items-center gap-1.5">
-              <div className="flex min-w-0 flex-col gap-px text-caption leading-4">
-                <span className="flex items-center gap-1.5 font-mono font-bold text-foreground">
-                  {name}
-                  {(declared?.flake?.boolean === false || node?.flake === false) && (
-                    <Badge tone="outline" size="sm" title="flake = false: its source is used as it is">
-                      not a flake
-                    </Badge>
-                  )}
-                </span>
-                <span className="truncate font-mono text-muted-foreground">
-                  <Source declared={declared} node={node} />
-                </span>
-              </div>
-              <div className="flex-1" />
-              {date && (
-                <span className="shrink-0 text-caption text-muted-foreground">
-                  <Time value={date.toISOString()} />
-                </span>
-              )}
-            </div>
-          );
-        })
-      )}
-    </Card>
-  );
-}
-
-/**
- * Where an input comes from: flake.nix's `url` (unquoted when literal) or attributes, else the
- * lock file's `original`.
- */
-function Source({ declared, node }: { declared: NixInput | undefined; node: LockNode | undefined }) {
-  if (declared?.url?.string != null) return <>{declared.url.string}</>;
-  if (declared?.url) return <Value value={declared.url} />;
-  if (declared?.value) return <Value value={declared.value} />;
-  const attrs = declared?.attrs ?? [];
-  if (attrs.length > 0) {
-    return (
-      <>
-        {attrs.map((attr, index) => (
-          <span key={attr.name}>
-            {index > 0 && " "}
-            {attr.name} = <Value value={attr.value} />
-          </span>
-        ))}
-      </>
-    );
-  }
-  if (node?.original) return <>{refLabel(node.original)}</>;
-  return <>—</>;
 }
 
 /** The date of `lastModified` (seconds since the Unix epoch), unless it is negative or past what a `Date` holds. */
