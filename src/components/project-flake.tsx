@@ -2,6 +2,7 @@ import type { FlakeLock, NixAttr, NixOutputs, NixValue } from "$/flake";
 import { flakeInfo, projectRefs, resolveRevision } from "$/reads";
 import type { TackConfig, TackView } from "$/tack";
 import { FlakeHistory } from "@/components/ci/flake-history";
+import { NixModuleOptionsCard } from "@/components/ci/nix-options";
 import { EmptyState } from "@/components/empty-state";
 import { Problem, settle } from "@/components/problem";
 import { FlakeInputsCard } from "@/components/project-flake-inputs";
@@ -156,6 +157,7 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
             staticDescription={description}
           />
           <FlakeHistory path={path} />
+          <NixModuleOptionsCard path={path} commit={view.commit.commitId} />
           {tack?.config && <TackSettings config={tack.config} />}
           {nix && (nix.nixConfig.length > 0 || nix.attrs.length > 0 || nix.outputs !== null) && (
             <details className="text-caption">

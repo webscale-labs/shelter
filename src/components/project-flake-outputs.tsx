@@ -27,11 +27,26 @@ const ACTIONS: Record<string, string> = {
   packages: "nix build",
   apps: "nix run",
   devShells: "nix develop",
+  nixosConfigurations: "nixos-rebuild",
+  homeConfigurations: "home-manager",
+  templates: "nix flake init",
   checks: "nix build",
 };
 
 /** The kind of an output, in the order its rows come in. */
-const KIND_ORDER = ["packages", "apps", "devShells", "checks"];
+const KIND_ORDER = [
+  "packages",
+  "apps",
+  "devShells",
+  "nixosConfigurations",
+  "homeConfigurations",
+  "templates",
+  "nixosModules",
+  "homeManagerModules",
+  "darwinModules",
+  "overlays",
+  "checks",
+];
 
 type Row = {
   id: string;
@@ -146,6 +161,15 @@ function CopyOutputAction({
           ? "x86_64-linux"
           : [...row.bySystem.keys()][0] ?? "x86_64-linux";
         return `nix build "${ref}#checks.${sys}.${row.name}"`;
+      }
+      if (row.kind === "nixosConfigurations") {
+        return `nixos-rebuild build --flake "${ref}#${row.name}"`;
+      }
+      if (row.kind === "homeConfigurations") {
+        return `home-manager build --flake "${ref}#${row.name}"`;
+      }
+      if (row.kind === "templates") {
+        return `nix flake init -t "${ref}#${row.name}"`;
       }
       const target = row.kind === "packages" && row.name === "default" ? ref : `${ref}#${row.name}`;
       return `${action} "${target}"`;
@@ -414,22 +438,35 @@ export function FlakeOutputs({
                         })}
                       </span>
                     </TableCell>
-                    {systems.map((system) => (
-                      <TableCell key={system} className="hidden sm:table-cell">
-                        {row.counted ? (
-                          <Count row={row} system={system} />
-                        ) : (
-                          <Status
-                            outputs={row.bySystem.get(system)}
-                            onInspect={(output) =>
-                              setInspected((cur) =>
-                                cur?.name === output.name && cur?.system === output.system ? null : output,
-                              )
-                            }
-                          />
-                        )}
+                    {row.bySystem.has("") && systems.length > 0 ? (
+                      <TableCell colSpan={systems.length} className="hidden text-caption text-muted-foreground sm:table-cell">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="font-bold text-success">✓</span>
+                          <span className="truncate">
+                            {row.kind === "templates" && row.bySystem.get("")?.[0]?.fingerprint
+                              ? row.bySystem.get("")![0]!.fingerprint
+                              : "any system"}
+                          </span>
+                        </span>
                       </TableCell>
-                    ))}
+                    ) : (
+                      systems.map((system) => (
+                        <TableCell key={system} className="hidden sm:table-cell">
+                          {row.counted ? (
+                            <Count row={row} system={system} />
+                          ) : (
+                            <Status
+                              outputs={row.bySystem.get(system)}
+                              onInspect={(output) =>
+                                setInspected((cur) =>
+                                  cur?.name === output.name && cur?.system === output.system ? null : output,
+                                )
+                              }
+                            />
+                          )}
+                        </TableCell>
+                      ))
+                    )}
                     <TableCell className="text-end">
                       {!row.counted && (
                         <CopyOutputAction row={row} path={path} commit={commit} hasFlake={hasFlake} />
