@@ -1,0 +1,734 @@
+//! A static read of a Tack pinset: `.tack/pins.toml` and `.tack/pins.lock.json`.
+//!
+//! Nothing is evaluated or fetched. Both [`parse_pins_toml`] and [`parse_pins_lock`] are pure
+//! functions that take time near-linear in their input and report non-fatal schema issues as
+//! human-readable problems beside the parsed data.
+
+use std::collections::{BTreeMap, HashSet};
+
+use serde_json::{Map as JsonMap, Value as JsonValue};
+use toml::Value as TomlValue;
+
+/// Names reserved by Tack's lockfile and Nix resolver.
+const RESERVED_NAMES: &[&str] = &["_meta", "_patched", "_nested", "$declared"];
+
+/// Combined static view of `.tack/pins.toml` and `.tack/pins.lock.json`.
+#[treat::schema]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TackView {
+    /// `.tack/pins.toml`, when present and syntactically valid TOML.
+    pub config: Option<TackConfig>,
+    /// `.tack/pins.lock.json`, when present and valid JSON object.
+    pub lock: Option<TackLock>,
+}
+
+/// The declarative configuration from `.tack/pins.toml`.
+#[treat::schema]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TackConfig {
+    /// Default pin type from `[tack].type` (`flake`, `fetch`, or `fixed`; defaults to `flake`).
+    pub default_type: String,
+    /// Default fetch mode from `[tack].fetch_mode` (`eval` or `build`; defaults to `eval`).
+    pub fetch_mode: String,
+    /// Whether downstream Tack instances can override pins (`[tack].recomposable`).
+    pub recomposable: bool,
+    /// User-defined URL schemes from `[shorturls]`.
+    pub shorturls: Vec<TackKeyValue>,
+    /// Treewide follow rules from `[all_follow]`.
+    pub all_follow: Vec<TackAllFollow>,
+    /// Global omitted input names from `[omit_inputs].names`.
+    pub omit_inputs: Vec<String>,
+    /// Signer names defined under `[signers]`.
+    pub signers: Vec<String>,
+    /// Named groups declared under `[groups.*]` or via nested `[inputs.<group>.*]` tables.
+    pub groups: Vec<String>,
+    /// Declared inputs (flat and nested inside groups), sorted by name.
+    pub inputs: Vec<TackInput>,
+}
+
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TackKeyValue {
+    pub key: String,
+    pub value: String,
+}
+
+/// One rule from `[all_follow]`: every input matching `aliases` follows `target`.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TackAllFollow {
+    pub target: String,
+    pub aliases: Vec<String>,
+}
+
+/// One declared input from `[inputs.<name>]` or `[inputs.<group>.<name>]`.
+#[treat::schema]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TackInput {
+    pub name: String,
+    /// Source URL (or shorturl). `None` for a top-level follow (`follows = "other/pin"`).
+    pub url: Option<String>,
+    /// Effective pin type: `flake`, `fetch`, or `fixed`.
+    pub pin_type: String,
+    /// Group name, from `group = "..."` or nested `[inputs.<group>.<name>]`.
+    pub group: Option<String>,
+    /// For a top-level follow (`follows = "a/b"`), the target path it points to.
+    pub top_follows: Option<String>,
+    /// Per-input `follows = { child = "target" }` overrides.
+    pub follows: Vec<TackKeyValue>,
+    /// `dir` subdirectory when set.
+    pub dir: Option<String>,
+    /// `tag` version template when set.
+    pub tag: Option<String>,
+    /// Whether `submodules = true` is set.
+    pub submodules: bool,
+    /// `frozen = true` (stored as `"true"`) or a pinned commit rev when frozen.
+    pub frozen: Option<String>,
+    /// Signer names required to sign commits for this pin.
+    pub signers: Vec<String>,
+    /// Patch sources configured for this pin.
+    pub patches: Vec<String>,
+}
+
+/// The resolved lockfile from `.tack/pins.lock.json`.
+#[treat::schema]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TackLock {
+    /// Original declared URLs recorded in `$declared`.
+    pub declared: Vec<TackKeyValue>,
+    /// Locked pin entries, sorted by name.
+    pub entries: Vec<TackLockEntry>,
+}
+
+/// One locked entry in `.tack/pins.lock.json`.
+#[treat::schema]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TackLockEntry {
+    pub name: String,
+    /// The `type` field: `github`, `gitlab`, `git`, `tarball`, `fixed`, `indirect`, `path`, …
+    pub kind: Option<String>,
+    pub owner: Option<String>,
+    pub repo: Option<String>,
+    pub host: Option<String>,
+    pub url: Option<String>,
+    pub rev: Option<String>,
+    /// The `ref` attribute: a branch or tag.
+    pub ref_name: Option<String>,
+    pub nar_hash: Option<String>,
+    /// Used by `fixed` pins.
+    pub sha256: Option<String>,
+    /// Seconds since the Unix epoch.
+    pub last_modified: Option<i64>,
+    pub public: bool,
+    pub submodules: bool,
+    pub tag: Option<String>,
+    pub version: Option<String>,
+    /// Signer name from `signedBy.signer`, when verified.
+    pub signed_by: Option<String>,
+    /// Whether Tack recorded a `patched` tree alongside this entry.
+    pub patched: bool,
+    /// Other scalar/JSON attributes (`path`, `id`, `unpack`, `dir`, …).
+    pub attrs: Vec<TackKeyValue>,
+}
+
+/// Parses `.tack/pins.toml`. Syntactically invalid TOML is an error; per-field schema issues are
+/// returned in `problems` alongside the rest of the parsed configuration.
+pub fn parse_pins_toml(text: &str) -> Result<(TackConfig, Vec<String>), String> {
+    let value: TomlValue =
+        toml::from_str(text).map_err(|err| format!("is not valid TOML: {err}"))?;
+    let Some(root) = value.as_table() else {
+        return Err("is not a TOML table".to_owned());
+    };
+    let mut problems = Vec::new();
+    let mut config = TackConfig {
+        default_type: "flake".to_owned(),
+        fetch_mode: "eval".to_owned(),
+        ..TackConfig::default()
+    };
+
+    if let Some(tack_item) = root.get("tack") {
+        if let Some(tack) = tack_item.as_table() {
+            if let Some(pin_type) = tack.get("type") {
+                match pin_type.as_str() {
+                    Some(kind @ ("flake" | "fetch" | "fixed")) => {
+                        config.default_type = kind.to_owned();
+                    }
+                    Some(other) => problems.push(format!(
+                        "[tack].type has unknown value {other:?} (expected flake, fetch, or fixed)"
+                    )),
+                    None => problems.push("[tack].type must be a string".to_owned()),
+                }
+            }
+            if let Some(mode) = tack.get("fetch_mode") {
+                match mode.as_str() {
+                    Some(mode @ ("eval" | "build")) => config.fetch_mode = mode.to_owned(),
+                    Some(other) => problems.push(format!(
+                        "[tack].fetch_mode has unknown value {other:?} (expected eval or build)"
+                    )),
+                    None => problems.push("[tack].fetch_mode must be a string".to_owned()),
+                }
+            }
+            if let Some(recomposable) = tack.get("recomposable") {
+                match recomposable.as_bool() {
+                    Some(flag) => config.recomposable = flag,
+                    None => problems.push("[tack].recomposable must be a boolean".to_owned()),
+                }
+            }
+        } else {
+            problems.push("[tack] must be a table".to_owned());
+        }
+    }
+
+    if let Some(shorturls) = root.get("shorturls") {
+        if let Some(table) = shorturls.as_table() {
+            for (key, value) in table {
+                match value.as_str() {
+                    Some(template) => config.shorturls.push(TackKeyValue {
+                        key: key.clone(),
+                        value: template.to_owned(),
+                    }),
+                    None => problems.push(format!("shorturl {key:?} must be a string")),
+                }
+            }
+        } else {
+            problems.push("[shorturls] must be a table".to_owned());
+        }
+    }
+
+    if let Some(all_follow) = root.get("all_follow") {
+        if let Some(table) = all_follow.as_table() {
+            for (key, value) in table {
+                match value {
+                    TomlValue::String(target) => config.all_follow.push(TackAllFollow {
+                        target: target.clone(),
+                        aliases: vec![key.clone()],
+                    }),
+                    TomlValue::Array(items) => {
+                        let mut aliases = Vec::with_capacity(items.len());
+                        let mut ok = true;
+                        for item in items {
+                            if let Some(alias) = item.as_str() {
+                                aliases.push(alias.to_owned());
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            config.all_follow.push(TackAllFollow {
+                                target: key.clone(),
+                                aliases,
+                            });
+                        } else {
+                            problems.push(format!(
+                                "[all_follow].{key} array must contain only strings"
+                            ));
+                        }
+                    }
+                    _ => problems.push(format!(
+                        "[all_follow].{key} must be a string or an array of strings"
+                    )),
+                }
+            }
+        } else {
+            problems.push("[all_follow] must be a table".to_owned());
+        }
+    }
+
+    if let Some(omit) = root.get("omit_inputs") {
+        if let Some(table) = omit.as_table() {
+            if let Some(names) = table.get("names") {
+                config.omit_inputs = string_list(names, "[omit_inputs].names", &mut problems);
+            }
+        } else {
+            problems.push("[omit_inputs] must be a table".to_owned());
+        }
+    }
+
+    if let Some(signers) = root.get("signers") {
+        if let Some(table) = signers.as_table() {
+            config.signers = table.keys().cloned().collect();
+        } else {
+            problems.push("[signers] must be a table".to_owned());
+        }
+    }
+
+    let mut group_defaults: BTreeMap<String, &toml::map::Map<String, TomlValue>> = BTreeMap::new();
+    let mut group_names: HashSet<String> = HashSet::new();
+    if let Some(groups) = root.get("groups") {
+        if let Some(table) = groups.as_table() {
+            for (name, value) in table {
+                if let Some(defaults) = value.as_table() {
+                    group_defaults.insert(name.clone(), defaults);
+                    group_names.insert(name.clone());
+                } else {
+                    problems.push(format!("[groups.{name}] must be a table"));
+                }
+            }
+        } else {
+            problems.push("[groups] must be a table".to_owned());
+        }
+    }
+
+    let mut seen_inputs: HashSet<String> = HashSet::new();
+    if let Some(inputs_item) = root.get("inputs") {
+        if let Some(inputs_table) = inputs_item.as_table() {
+            for (name, entry) in inputs_table {
+                let Some(table) = entry.as_table() else {
+                    problems.push(format!("input {name:?} must be a table"));
+                    continue;
+                };
+                if is_nested_group(table) {
+                    group_names.insert(name.clone());
+                    for (pin_name, pin_value) in table {
+                        let Some(pin_table) = pin_value.as_table() else {
+                            problems.push(format!(
+                                "input {pin_name:?} in group {name:?} must be a table"
+                            ));
+                            continue;
+                        };
+                        if pin_table.contains_key("group") {
+                            problems.push(format!(
+                                "input {pin_name:?} sits under [inputs.{name}], so it cannot also set group"
+                            ));
+                        }
+                        if let Some(input) = parse_input(
+                            pin_name,
+                            pin_table,
+                            Some(name.as_str()),
+                            group_defaults.get(name.as_str()).copied(),
+                            &config.default_type,
+                            &mut seen_inputs,
+                            &mut problems,
+                        ) {
+                            config.inputs.push(input);
+                        }
+                    }
+                } else {
+                    let explicit_group = table
+                        .get("group")
+                        .and_then(TomlValue::as_str)
+                        .map(str::to_owned);
+                    if let Some(group) = &explicit_group {
+                        group_names.insert(group.clone());
+                    }
+                    let defaults = explicit_group
+                        .as_deref()
+                        .and_then(|group| group_defaults.get(group).copied());
+                    if let Some(input) = parse_input(
+                        name,
+                        table,
+                        explicit_group.as_deref(),
+                        defaults,
+                        &config.default_type,
+                        &mut seen_inputs,
+                        &mut problems,
+                    ) {
+                        config.inputs.push(input);
+                    }
+                }
+            }
+        } else {
+            problems.push("[inputs] must be a table".to_owned());
+        }
+    }
+
+    let mut groups: Vec<String> = group_names.into_iter().collect();
+    groups.sort();
+    config.groups = groups;
+    config.inputs.sort_by(|a, b| a.name.cmp(&b.name));
+
+    Ok((config, problems))
+}
+
+/// Matches Tack's own `isPinGroup` rule from `.tack/default.nix`: a table under `[inputs]` with
+/// no `url` key whose entries are all tables and at least one of them sets `url`.
+fn is_nested_group(table: &toml::map::Map<String, TomlValue>) -> bool {
+    !table.contains_key("url")
+        && !table.is_empty()
+        && table.values().all(TomlValue::is_table)
+        && table.values().any(|entry| {
+            entry
+                .as_table()
+                .is_some_and(|inner| inner.contains_key("url"))
+        })
+}
+
+fn parse_input(
+    name: &str,
+    table: &toml::map::Map<String, TomlValue>,
+    group: Option<&str>,
+    defaults: Option<&toml::map::Map<String, TomlValue>>,
+    default_type: &str,
+    seen: &mut HashSet<String>,
+    problems: &mut Vec<String>,
+) -> Option<TackInput> {
+    if RESERVED_NAMES.contains(&name) {
+        problems.push(format!("input name {name:?} is reserved by tack"));
+        return None;
+    }
+    if !seen.insert(name.to_owned()) {
+        problems.push(format!("input {name:?} is defined more than once"));
+        return None;
+    }
+
+    let get = |key: &str| table.get(key).or_else(|| defaults.and_then(|d| d.get(key)));
+
+    // Top-level follow: `[inputs.foo]` with `follows = "bar/baz"` and no `url`.
+    if let Some(TomlValue::String(target)) = table.get("follows") {
+        if table.len() > 1 {
+            problems.push(format!(
+                "top-level follow input {name:?} cannot set attributes other than follows"
+            ));
+        }
+        return Some(TackInput {
+            name: name.to_owned(),
+            pin_type: default_type.to_owned(),
+            group: group.map(str::to_owned),
+            top_follows: Some(target.clone()),
+            ..TackInput::default()
+        });
+    }
+
+    let url = match table.get("url") {
+        Some(TomlValue::String(url)) => Some(url.clone()),
+        Some(_) => {
+            problems.push(format!("input {name:?}: url must be a string"));
+            None
+        }
+        None => {
+            problems.push(format!("input {name:?} has no url"));
+            None
+        }
+    };
+
+    let pin_type = match (get("type"), get("flake")) {
+        (Some(TomlValue::String(kind)), _) => kind.clone(),
+        (Some(_), _) => {
+            problems.push(format!("input {name:?}: type must be a string"));
+            default_type.to_owned()
+        }
+        (None, Some(TomlValue::Boolean(false))) => "fetch".to_owned(),
+        (None, Some(TomlValue::Boolean(true)) | None) => default_type.to_owned(),
+        (None, Some(_)) => {
+            problems.push(format!("input {name:?}: flake must be a boolean"));
+            default_type.to_owned()
+        }
+    };
+
+    let mut follows = Vec::new();
+    if let Some(follows_val) = get("follows") {
+        if let Some(map) = follows_val.as_table() {
+            for (child, target) in map {
+                if let Some(target) = target.as_str() {
+                    follows.push(TackKeyValue {
+                        key: child.clone(),
+                        value: target.to_owned(),
+                    });
+                } else {
+                    problems.push(format!("input {name:?}: follows.{child} must be a string"));
+                }
+            }
+        } else {
+            problems.push(format!("input {name:?}: follows must be a table"));
+        }
+    }
+
+    let dir = get("dir").and_then(|v| match v.as_str() {
+        Some(s) => Some(s.to_owned()),
+        None => {
+            problems.push(format!("input {name:?}: dir must be a string"));
+            None
+        }
+    });
+
+    let tag = get("tag").and_then(|v| match v.as_str() {
+        Some(s) => Some(s.to_owned()),
+        None => {
+            problems.push(format!("input {name:?}: tag must be a string"));
+            None
+        }
+    });
+
+    let submodules = match get("submodules") {
+        Some(TomlValue::Boolean(b)) => *b,
+        Some(_) => {
+            problems.push(format!("input {name:?}: submodules must be a boolean"));
+            false
+        }
+        None => false,
+    };
+
+    let frozen = match table.get("frozen") {
+        Some(TomlValue::Boolean(true)) => Some("true".to_owned()),
+        Some(TomlValue::Boolean(false)) | None => None,
+        Some(TomlValue::String(rev)) => Some(rev.clone()),
+        Some(_) => {
+            problems.push(format!(
+                "input {name:?}: frozen must be a boolean or commit rev"
+            ));
+            None
+        }
+    };
+
+    let signers = get("signers")
+        .map(|v| string_list(v, &format!("input {name:?}: signers"), problems))
+        .unwrap_or_default();
+    let patches = get("patches")
+        .map(|v| string_list(v, &format!("input {name:?}: patches"), problems))
+        .unwrap_or_default();
+
+    Some(TackInput {
+        name: name.to_owned(),
+        url,
+        pin_type,
+        group: group.map(str::to_owned),
+        top_follows: None,
+        follows,
+        dir,
+        tag,
+        submodules,
+        frozen,
+        signers,
+        patches,
+    })
+}
+
+fn string_list(value: &TomlValue, context: &str, problems: &mut Vec<String>) -> Vec<String> {
+    let Some(array) = value.as_array() else {
+        problems.push(format!("{context} must be an array of strings"));
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(array.len());
+    for item in array {
+        if let Some(text) = item.as_str() {
+            out.push(text.to_owned());
+        } else {
+            problems.push(format!("{context} must contain only strings"));
+            break;
+        }
+    }
+    out
+}
+
+/// Parses `.tack/pins.lock.json`. Non-JSON or a non-object root is an error; individual malformed
+/// entries are reported in `problems` alongside the valid entries.
+pub fn parse_pins_lock(text: &str) -> Result<(TackLock, Vec<String>), String> {
+    let json: JsonValue =
+        serde_json::from_str(text).map_err(|err| format!("is not valid JSON: {err}"))?;
+    let object = json.as_object().ok_or("is not a JSON object")?;
+    let mut lock = TackLock::default();
+    let mut problems = Vec::new();
+
+    for (name, value) in object {
+        if name == "$declared" {
+            if let Some(map) = value.as_object() {
+                for (pin, url) in map {
+                    if let Some(url) = url.as_str() {
+                        lock.declared.push(TackKeyValue {
+                            key: pin.clone(),
+                            value: url.to_owned(),
+                        });
+                    } else {
+                        problems.push(format!("$declared.{pin} is not a string"));
+                    }
+                }
+            } else {
+                problems.push("$declared is not a JSON object".to_owned());
+            }
+            continue;
+        }
+
+        let Some(entry_obj) = value.as_object() else {
+            problems.push(format!("lock entry {name:?} is not a JSON object"));
+            continue;
+        };
+        lock.entries.push(parse_lock_entry(name, entry_obj));
+    }
+
+    lock.declared.sort_by(|a, b| a.key.cmp(&b.key));
+    lock.entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok((lock, problems))
+}
+
+fn parse_lock_entry(name: &str, object: &JsonMap<String, JsonValue>) -> TackLockEntry {
+    let mut entry = TackLockEntry {
+        name: name.to_owned(),
+        ..TackLockEntry::default()
+    };
+    let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+
+    for (key, value) in object {
+        match key.as_str() {
+            "type" if value.is_string() => entry.kind = value.as_str().map(str::to_owned),
+            "owner" if value.is_string() => entry.owner = value.as_str().map(str::to_owned),
+            "repo" if value.is_string() => entry.repo = value.as_str().map(str::to_owned),
+            "host" if value.is_string() => entry.host = value.as_str().map(str::to_owned),
+            "url" if value.is_string() => entry.url = value.as_str().map(str::to_owned),
+            "rev" if value.is_string() => entry.rev = value.as_str().map(str::to_owned),
+            "ref" if value.is_string() => entry.ref_name = value.as_str().map(str::to_owned),
+            "narHash" if value.is_string() => entry.nar_hash = value.as_str().map(str::to_owned),
+            "sha256" if value.is_string() => entry.sha256 = value.as_str().map(str::to_owned),
+            "lastModified" if value.as_i64().is_some() => entry.last_modified = value.as_i64(),
+            "public" if value.is_boolean() => entry.public = value.as_bool().unwrap_or(false),
+            "submodules" if value.is_boolean() => {
+                entry.submodules = value.as_bool().unwrap_or(false);
+            }
+            "tag" if value.is_string() => entry.tag = value.as_str().map(str::to_owned),
+            "version" if value.is_string() => entry.version = value.as_str().map(str::to_owned),
+            "signedBy" => {
+                if let Some(signer) = value.get("signer").and_then(JsonValue::as_str) {
+                    entry.signed_by = Some(signer.to_owned());
+                }
+            }
+            "patched" => {
+                entry.patched = value.is_object();
+            }
+            "archive" => {
+                // Internal build-time fetch cache hint; omitted from extra attrs.
+            }
+            other => {
+                let rendered = match value {
+                    JsonValue::String(text) => text.clone(),
+                    other => other.to_string(),
+                };
+                attrs.insert(other.to_owned(), rendered);
+            }
+        }
+    }
+
+    entry.attrs = attrs
+        .into_iter()
+        .map(|(key, value)| TackKeyValue { key, value })
+        .collect();
+    entry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_tack_pins_toml_and_lock() {
+        let toml = r#"
+[tack]
+recomposable = true
+
+[shorturls]
+gh = "github:{path}"
+
+[all_follow]
+nixpkgs = ["nixpkgs-unstable", "nixpkgs-stable"]
+systems = "systems"
+
+[groups.desktop]
+follows = { nixpkgs = "nixpkgs" }
+signers = ["alice"]
+
+[signers]
+alice = "ssh-ed25519 AAAA"
+
+[inputs.nixpkgs]
+url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst"
+
+[inputs.fenix]
+follows = { nixpkgs = "nixpkgs" }
+url = "github:nix-community/fenix"
+
+[inputs.desktop.niri]
+url = "gh:niri-wm/niri"
+tag = "v{version}"
+
+[inputs.hyprlang]
+follows = "niri/hyprlang"
+"#;
+        let (config, problems) = parse_pins_toml(toml).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(config.recomposable);
+        assert_eq!(config.default_type, "flake");
+        assert_eq!(config.fetch_mode, "eval");
+        assert_eq!(config.groups, ["desktop"]);
+        assert_eq!(config.signers, ["alice"]);
+        assert_eq!(config.shorturls.len(), 1);
+        assert_eq!(config.all_follow.len(), 2);
+
+        let by_name: BTreeMap<&str, &TackInput> = config
+            .inputs
+            .iter()
+            .map(|input| (input.name.as_str(), input))
+            .collect();
+        assert_eq!(by_name["niri"].group.as_deref(), Some("desktop"));
+        assert_eq!(by_name["niri"].signers, ["alice"]);
+        assert_eq!(by_name["niri"].follows[0].key, "nixpkgs");
+        assert_eq!(by_name["niri"].tag.as_deref(), Some("v{version}"));
+        assert_eq!(
+            by_name["hyprlang"].top_follows.as_deref(),
+            Some("niri/hyprlang")
+        );
+        assert!(by_name["hyprlang"].url.is_none());
+
+        let lock_json = r#"{
+          "$declared": {
+            "fenix": "github:nix-community/fenix",
+            "nixpkgs": "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst"
+          },
+          "fenix": {
+            "type": "github",
+            "owner": "nix-community",
+            "repo": "fenix",
+            "rev": "2fc69d738d83bb152abe53341709d49952ab45d5",
+            "narHash": "sha256-JqUYy8/hjsHZw/HnCyY3TcjUrsUdadkoZ2YZ3ap54ZA=",
+            "lastModified": 1797864182,
+            "public": true,
+            "signedBy": { "signer": "alice", "since": "abc" }
+          },
+          "nixpkgs": {
+            "type": "tarball",
+            "url": "https://releases.nixos.org/nixpkgs/nixpkgs-27.05/nixexprs.tar.zst",
+            "rev": "1e69be93f90631933f1b6cb823bc985c152d2575",
+            "narHash": "sha256-TqYGLvvevR9E1EF4SG3Juq2yTNZ3bhzbSDR5BchNoX4=",
+            "lastModified": 1797493581
+          }
+        }"#;
+        let (lock, lock_problems) = parse_pins_lock(lock_json).unwrap();
+        assert!(lock_problems.is_empty(), "{lock_problems:?}");
+        assert_eq!(lock.declared.len(), 2);
+        assert_eq!(lock.entries.len(), 2);
+        assert_eq!(lock.entries[0].name, "fenix");
+        assert!(lock.entries[0].public);
+        assert_eq!(lock.entries[0].signed_by.as_deref(), Some("alice"));
+        assert_eq!(lock.entries[1].kind.as_deref(), Some("tarball"));
+    }
+
+    #[test]
+    fn reports_reserved_and_duplicate_pins_as_problems() {
+        let toml = r#"
+[inputs._meta]
+url = "github:a/b"
+
+[inputs.dup]
+url = "github:a/b"
+
+[inputs.grp.dup]
+url = "github:c/d"
+group = "grp"
+"#;
+        let (config, problems) = parse_pins_toml(toml).unwrap();
+        assert_eq!(config.inputs.len(), 1);
+        assert_eq!(config.inputs[0].name, "dup");
+        assert!(problems.iter().any(|p| p.contains("reserved")));
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("defined more than once"))
+        );
+        assert!(problems.iter().any(|p| p.contains("cannot also set group")));
+    }
+
+    #[test]
+    fn rejects_invalid_syntax_and_non_object_lock() {
+        assert!(parse_pins_toml("not = [valid").is_err());
+        assert!(parse_pins_lock("[]").is_err());
+        assert!(parse_pins_lock("{bad}").is_err());
+    }
+}

@@ -20,6 +20,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Card } from "@/components/ui/card";
 import { ChangeId } from "@/components/ui/change-id";
 import { type FlakeInput, flakeInputs, refLabel } from "@/lib/flake";
+import { tackInputs, tackSourceLabel } from "@/lib/tack";
 import { firstLine, plural } from "@/lib/format";
 import {
   changeHref,
@@ -221,11 +222,16 @@ function Readme({ path, readme }: { path: string; readme: ReadmeView }) {
  */
 function ProjectSummary({ path, root, flake }: { path: string; root: PathView; flake: FlakeView | Failed | null }) {
   const entries = root.entries ?? [];
+  const tackOnly = flake !== null && !("failed" in flake) && flake.nix === null && flake.lock === null && flake.tack !== null;
   const inputs =
     flake === null || "failed" in flake
       ? []
-      : flakeInputs(flake.nix?.inputs ?? [], flake.lock).map((input) => ({ name: input.name, source: inputSource(input) }));
+      : tackOnly
+        ? tackInputs(flake.tack).map((pin) => ({ name: pin.name, source: tackSourceLabel(pin) }))
+        : flakeInputs(flake.nix?.inputs ?? [], flake.lock).map((input) => ({ name: input.name, source: inputSource(input) }));
   const more = entries.length - 3 + (root.entriesTruncated ? 1 : 0);
+  const nixLabel = tackOnly ? "Tack" : "Flake";
+  const nixFile = tackOnly ? ".tack/pins.toml" : "flake.nix";
   return (
     <>
       <Card className="gap-0 p-0 md:hidden">
@@ -241,7 +247,7 @@ function ProjectSummary({ path, root, flake }: { path: string; root: PathView; f
         {flake !== null && (
           <SummaryRow
             href={projectHref(path, "/flake")}
-            title="Flake"
+            title={nixLabel}
             detail={
               "failed" in flake ? "couldn’t be read" : `${inputs.length} ${plural(inputs.length, "input")}`
             }
@@ -280,7 +286,7 @@ function ProjectSummary({ path, root, flake }: { path: string; root: PathView; f
         </Card>
         {flake !== null && (
           <Card className="gap-1.75">
-            <h2 className="text-label font-bold text-foreground">Flake</h2>
+            <h2 className="text-label font-bold text-foreground">{nixLabel}</h2>
             {"failed" in flake ? (
               <p className="text-caption text-muted-foreground">{flake.failed}</p>
             ) : (
@@ -288,13 +294,13 @@ function ProjectSummary({ path, root, flake }: { path: string; root: PathView; f
             )}
             <WithAccount
               otherwise={
-                <a href={codeHref(path, "trunk()", "flake.nix")} className={cn("w-fit text-caption", ACCENT_LINK)}>
-                  View flake.nix →
+                <a href={codeHref(path, "trunk()", nixFile)} className={cn("w-fit text-caption", ACCENT_LINK)}>
+                  View {nixFile} →
                 </a>
               }
             >
               <a href={projectHref(path, "/flake")} className={cn("w-fit text-caption", ACCENT_LINK)}>
-                View flake.nix →
+                View {nixFile} →
               </a>
             </WithAccount>
           </Card>

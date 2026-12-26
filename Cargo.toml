@@ -135,6 +135,7 @@ tar = "0.4"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
+toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zlib-rs = "0.6"
@@ -162,3 +163,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[patch."ssh://git@github.com/webscale-labs/playpen.git"]
+playpen = { path = "../playpen/crates/playpen" }
+playpen-nix = { path = "../playpen/crates/playpen-nix" }

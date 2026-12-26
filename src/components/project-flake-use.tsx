@@ -13,37 +13,66 @@ function flakeUrl(origin: string, path: string, commit: string): string {
 }
 
 /**
- * How to run, develop with, or depend on this flake. Nix reads it over the project's Git Smart
+ * How to run, develop with, or depend on this project. Nix reads it over the project's Git Smart
  * HTTP endpoint, which takes an API token, so the caption names the netrc entry Nix needs.
  */
-export function UseFlake({ path, commit }: { path: string; commit: string }) {
+export function UseFlake({
+  path,
+  commit,
+  hasFlake = true,
+  hasTack = false,
+}: {
+  path: string;
+  commit: string;
+  hasFlake?: boolean;
+  hasTack?: boolean;
+}) {
   const origin = useOrigin();
   const url = origin === null ? null : flakeUrl(origin, path, commit);
   const host = origin === null ? null : new URL(origin).hostname;
+  const repoName = path.split("/").at(-1) || "shelter";
+  const tackLines =
+    url === null
+      ? [""]
+      : hasFlake
+        ? [`[inputs.${repoName}]`, `url = "${url}"`]
+        : [`[inputs.${repoName}]`, `url = "${url}"`, `type = "fetch"`];
   return (
     <Card className="min-w-0 gap-2.5">
-      <Tabs defaultValue="run" className="min-w-0 gap-2.5">
+      <Tabs defaultValue={hasFlake ? "run" : "tack"} className="min-w-0 gap-2.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h2 className="text-label font-bold text-foreground">Use this flake</h2>
+          <h2 className="text-label font-bold text-foreground">
+            {hasFlake ? "Use this flake" : "Use this pinset"}
+          </h2>
           <div className="flex-1" />
           <TabsList variant="segmented" size="lg">
-            <TabsTrigger value="run">Run</TabsTrigger>
-            <TabsTrigger value="develop">Develop</TabsTrigger>
-            <TabsTrigger value="input">As an input</TabsTrigger>
+            {hasFlake && <TabsTrigger value="run">Run</TabsTrigger>}
+            {hasFlake && <TabsTrigger value="develop">Develop</TabsTrigger>}
+            {hasFlake && <TabsTrigger value="input">As an input</TabsTrigger>}
+            {(hasTack || hasFlake) && <TabsTrigger value="tack">Tack</TabsTrigger>}
           </TabsList>
         </div>
-        <TabsContent value="run">
-          <Snippet prompt>{url === null ? "" : `nix run "${url}"`}</Snippet>
-        </TabsContent>
-        <TabsContent value="develop">
-          <Snippet prompt>{url === null ? "" : `nix develop "${url}"`}</Snippet>
-        </TabsContent>
-        <TabsContent value="input">
-          <Snippet lines={url === null ? [""] : [`inputs.shelter.url = "${url}";`]} />
+        {hasFlake && (
+          <TabsContent value="run">
+            <Snippet prompt>{url === null ? "" : `nix run "${url}"`}</Snippet>
+          </TabsContent>
+        )}
+        {hasFlake && (
+          <TabsContent value="develop">
+            <Snippet prompt>{url === null ? "" : `nix develop "${url}"`}</Snippet>
+          </TabsContent>
+        )}
+        {hasFlake && (
+          <TabsContent value="input">
+            <Snippet lines={url === null ? [""] : [`inputs.${repoName}.url = "${url}";`]} />
+          </TabsContent>
+        )}
+        <TabsContent value="tack">
+          <Snippet lines={tackLines} />
         </TabsContent>
       </Tabs>
       <p className="text-caption text-muted-foreground">
-        The URL pins commit <span className="font-mono">{shortId(commit)}</span>, so flake.lock
+        The URL pins commit <span className="font-mono">{shortId(commit)}</span>, so the lock file
         records the exact revision.
         {host !== null && (
           <>

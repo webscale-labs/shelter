@@ -58,6 +58,8 @@ use crate::server::repo::snapshot::NamedRef;
 use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::ProjectPath;
 use crate::server::symbols;
+use crate::server::tack;
+use crate::server::tack::TackView;
 use crate::server::visitors;
 
 /// The revset of a log that names none: every visible commit, in jj's order.
@@ -1174,6 +1176,8 @@ pub struct FlakeView {
     pub nix: Option<FlakeNix>,
     /// `flake.lock`, when the commit has it and it could be read.
     pub lock: Option<FlakeLock>,
+    /// `.tack/pins.toml` and `.tack/pins.lock.json`, when the commit has a Tack pinset.
+    pub tack: Option<TackView>,
     /// The `trusted-public-keys` line of the project's Nix binary cache, so the page shows the
     /// key an operator pins instead of naming where to find it.
     pub cache_public_key: String,
@@ -1212,9 +1216,10 @@ async fn flake_file(snapshot: &Snapshot, id: &CommitId, name: &str) -> ApiResult
     Ok(FlakeFile::Unreadable(format!("{name} {problem}")))
 }
 
-/// The flake of the one commit `rev` (default [`DEFAULT_FILES_REV`]) names; `None` when its root
-/// directory has neither `flake.nix` nor `flake.lock`. Both files are parsed as a job of the
-/// project, within its revset timeout, off the async workers.
+/// The flake or Tack pinset of the one commit `rev` (default [`DEFAULT_FILES_REV`]) names;
+/// `None` when its root directory has none of `flake.nix`, `flake.lock`, `.tack/pins.toml`, or
+/// `.tack/pins.lock.json`. Files are parsed as a job of the project, within its revset timeout,
+/// off the async workers.
 pub async fn flake(
     state: &AppState,
     path: &ProjectPath,
@@ -1230,15 +1235,25 @@ pub async fn flake(
             let id = snapshot.resolve(rev).await?;
             let nix_file = flake_file(&snapshot, &id, "flake.nix").await?;
             let lock_file = flake_file(&snapshot, &id, "flake.lock").await?;
-            if matches!(
+            let tack_toml_file = flake_file(&snapshot, &id, ".tack/pins.toml").await?;
+            let tack_lock_file = flake_file(&snapshot, &id, ".tack/pins.lock.json").await?;
+            let has_flake = !matches!(
                 (&nix_file, &lock_file),
                 (FlakeFile::Missing, FlakeFile::Missing)
-            ) {
+            );
+            let has_tack = !matches!(
+                (&tack_toml_file, &tack_lock_file),
+                (FlakeFile::Missing, FlakeFile::Missing)
+            );
+            if !has_flake && !has_tack {
                 return Ok(None);
             }
             let mut problems = Vec::new();
-            if matches!(nix_file, FlakeFile::Missing) {
+            if has_flake && matches!(nix_file, FlakeFile::Missing) {
                 problems.push("flake.lock has no flake.nix beside it".to_owned());
+            }
+            if has_tack && matches!(tack_toml_file, FlakeFile::Missing) {
+                problems.push(".tack/pins.lock.json has no .tack/pins.toml beside it".to_owned());
             }
             let mut text = |file: FlakeFile| match file {
                 FlakeFile::Text(text) => Some(text),
@@ -1249,9 +1264,10 @@ pub async fn flake(
                 FlakeFile::Missing => None,
             };
             let (nix_text, lock_text) = (text(nix_file), text(lock_file));
+            let (tack_toml_text, tack_lock_text) = (text(tack_toml_file), text(tack_lock_file));
             let project = snapshot.project();
             let timeout = project.limits().revset_timeout;
-            let (nix, lock, found) = job::run(project, Some(timeout), move || {
+            let (nix, lock, tack, found) = job::run(project, Some(timeout), move || {
                 let mut found = Vec::new();
                 let nix = nix_text.map(|text| {
                     let (nix, problems) = flake::parse_nix(&text);
@@ -1276,7 +1292,43 @@ pub async fn flake(
                         None
                     }
                 });
-                Ok::<_, ApiError>((nix, lock, found))
+                let tack_config =
+                    tack_toml_text.and_then(|text| match tack::parse_pins_toml(&text) {
+                        Ok((config, problems)) => {
+                            found.extend(
+                                problems
+                                    .into_iter()
+                                    .map(|problem| format!(".tack/pins.toml {problem}")),
+                            );
+                            Some(config)
+                        }
+                        Err(err) => {
+                            found.push(format!(".tack/pins.toml {err}"));
+                            None
+                        }
+                    });
+                let tack_lock =
+                    tack_lock_text.and_then(|text| match tack::parse_pins_lock(&text) {
+                        Ok((lock, problems)) => {
+                            found.extend(
+                                problems
+                                    .into_iter()
+                                    .map(|problem| format!(".tack/pins.lock.json {problem}")),
+                            );
+                            Some(lock)
+                        }
+                        Err(err) => {
+                            found.push(format!(".tack/pins.lock.json {err}"));
+                            None
+                        }
+                    });
+                let tack = (has_tack || tack_config.is_some() || tack_lock.is_some()).then_some(
+                    TackView {
+                        config: tack_config,
+                        lock: tack_lock,
+                    },
+                );
+                Ok::<_, ApiError>((nix, lock, tack, found))
             })
             .await?;
             problems.extend(found);
@@ -1287,6 +1339,7 @@ pub async fn flake(
                 commit: CommitSummary::from(&info),
                 nix,
                 lock,
+                tack,
                 cache_public_key: state.nix_cache.public_key(),
                 problems,
             }))

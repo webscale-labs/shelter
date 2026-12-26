@@ -1,11 +1,12 @@
-//! The GitHub inputs of a project's `flake.lock`: the exact commits a network VM may fetch.
+//! The GitHub and allowlisted tarball inputs of a project's `flake.lock` and
+//! `.tack/pins.lock.json`: the exact sources a network VM may fetch.
 //!
-//! A GitHub input becomes a pin only when it is exactly representable; every other input kind
-//! is left to the existing offline support, so no URL is copied into a network argument.
+//! An input becomes a pin only when it is exactly representable; every other input kind
+//! is left to the existing offline support, so no arbitrary URL is copied into a network argument.
 //!
-//! [`crate::server::flake::parse_lock`] does the graph work (versions 5 to 7, `info` merging,
-//! and `follows` resolution); this module validates the locked references of the reachable
-//! nodes it returns.
+//! [`crate::server::flake::parse_lock`] does the flake graph work (versions 5 to 7, `info`
+//! merging, and `follows` resolution) and [`crate::server::tack::parse_pins_lock`] parses Tack's
+//! lockfile; this module validates the locked references they return.
 
 // The dependency fetch runs only in the Linux x86_64 sandbox; elsewhere nothing reads this.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -20,11 +21,12 @@ use anyhow::{Context as _, bail, ensure};
 use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use playpen_nix::GithubPin;
+use playpen_nix::{GithubPin, TarballPin};
 use shelter_proto::ids::is_lower_hex;
 
 use crate::server::flake;
 use crate::server::reads::MAX_FLAKE_FILE;
+use crate::server::tack;
 
 /// Standard base64 that accepts the unpadded SRI hashes Nix writes and the padded form.
 const SRI_BASE64: GeneralPurpose = GeneralPurpose::new(
@@ -32,16 +34,62 @@ const SRI_BASE64: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
-/// Most distinct GitHub pins one lock file may need. A real flake has a few dozen at most.
+/// Most distinct source pins (GitHub and tarball together) one checkout may need.
 const MAX_GITHUB_PINS: usize = 128;
+const MAX_TARBALL_URL: usize = 2048;
 
-/// The distinct GitHub pins of `source/flake.lock`, sorted by owner, repository, revision, and
-/// hash. No lock file is no pins. A lock file that is unreadable, unsupported, or holds a
-/// GitHub input that is not exactly pinned is an error.
-pub(super) fn github_pins(source: &Path) -> anyhow::Result<Vec<GithubPin>> {
+const ALLOWED_TARBALL_HOSTS: &[&str] = &[
+    "releases.nixos.org",
+    "channels.nixos.org",
+    "github.com",
+    "codeload.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// Validated, deduplicated source pins extracted from `flake.lock` and `.tack/pins.lock.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct SourcePins {
+    pub(super) github: Vec<GithubPin>,
+    pub(super) tarballs: Vec<TarballPin>,
+}
+
+/// The distinct GitHub and allowlisted tarball pins of `source/flake.lock` and
+/// `source/.tack/pins.lock.json`, sorted and deduplicated. Missing lock files yield no pins.
+pub(super) fn source_pins(source: &Path) -> anyhow::Result<SourcePins> {
+    let mut github = BTreeMap::new();
+    let mut tarballs = BTreeMap::new();
+    collect_flake_lock(source, &mut github)?;
+    collect_tack_lock(source, &mut github, &mut tarballs)?;
+    let total = github.len().saturating_add(tarballs.len());
+    ensure!(
+        total <= MAX_GITHUB_PINS,
+        "lock files have {total} pinned source inputs, more than the {MAX_GITHUB_PINS} supported"
+    );
+    Ok(SourcePins {
+        github: github
+            .into_iter()
+            .map(|((owner, repo, rev), nar_hash)| GithubPin {
+                owner,
+                repo,
+                rev,
+                nar_hash,
+            })
+            .collect(),
+        tarballs: tarballs
+            .into_iter()
+            .map(|(url, nar_hash)| TarballPin { url, nar_hash })
+            .collect(),
+    })
+}
+
+fn collect_flake_lock(
+    source: &Path,
+    pins: &mut BTreeMap<(String, String, String), String>,
+) -> anyhow::Result<()> {
     let path = source.join("flake.lock");
     let Some(text) = read_lock(&path)? else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     let (lock, problems) = flake::parse_lock(&text).map_err(|problem| {
         anyhow::anyhow!(
@@ -55,7 +103,6 @@ pub(super) fn github_pins(source: &Path) -> anyhow::Result<Vec<GithubPin>> {
         path.display(),
         problems.join("; ")
     );
-    let mut pins = BTreeMap::new();
     for node in &lock.nodes {
         if node.key == lock.root {
             continue;
@@ -70,42 +117,313 @@ pub(super) fn github_pins(source: &Path) -> anyhow::Result<Vec<GithubPin>> {
         let Some(locked) = &node.locked else {
             bail!("flake.lock input {:?} has no locked reference", node.key);
         };
-        let Some(GithubPin {
-            owner,
-            repo,
-            rev,
-            nar_hash,
-        }) = github_pin(&node.key, locked)?
-        else {
+        let Some(pin) = github_pin(&node.key, locked)? else {
             continue;
         };
-        match pins.entry((owner, repo, rev)) {
-            Entry::Vacant(entry) => {
-                entry.insert(nar_hash);
-            }
-            Entry::Occupied(entry) => {
-                let (owner, repo, rev) = entry.key();
-                ensure!(
-                    *entry.get() == nar_hash,
-                    "flake.lock locks {owner} {repo} at {rev} with two different hashes"
-                );
+        insert_github_pin(pins, pin, "flake.lock")?;
+    }
+    Ok(())
+}
+
+fn collect_tack_lock(
+    source: &Path,
+    github: &mut BTreeMap<(String, String, String), String>,
+    tarballs: &mut BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    let tack_dir = source.join(".tack");
+    match tack_dir.symlink_metadata() {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "{} is a symbolic link, which is not followed",
+                tack_dir.display()
+            );
+            if !meta.is_dir() {
+                return Ok(());
             }
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not inspect {}", tack_dir.display()));
+        }
     }
+    let path = tack_dir.join("pins.lock.json");
+    let Some(text) = read_lock(&path)? else {
+        return Ok(());
+    };
+    let (lock, problems) = tack::parse_pins_lock(&text).map_err(|problem| {
+        anyhow::anyhow!(
+            "{} is not a supported tack lock file: {problem}",
+            path.display()
+        )
+    })?;
     ensure!(
-        pins.len() <= MAX_GITHUB_PINS,
-        "flake.lock has {} GitHub inputs, more than the {MAX_GITHUB_PINS} supported",
-        pins.len()
+        problems.is_empty(),
+        "{} has lock entries Tack cannot use: {}",
+        path.display(),
+        problems.join("; ")
     );
-    Ok(pins
-        .into_iter()
-        .map(|((owner, repo, rev), nar_hash)| GithubPin {
-            owner,
-            repo,
-            rev,
-            nar_hash,
+    for entry in &lock.entries {
+        match entry.kind.as_deref() {
+            Some("github") => {
+                let pin = tack_github_pin(entry)?;
+                insert_github_pin(github, pin, ".tack/pins.lock.json")?;
+            }
+            Some("tarball") => {
+                let pin = tack_tarball_pin(entry)?;
+                insert_tarball_pin(tarballs, pin)?;
+            }
+            Some(_) => continue,
+            None => bail!(
+                ".tack/pins.lock.json input {:?} has a locked reference without a type",
+                entry.name
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn insert_github_pin(
+    pins: &mut BTreeMap<(String, String, String), String>,
+    GithubPin {
+        owner,
+        repo,
+        rev,
+        nar_hash,
+    }: GithubPin,
+    origin: &str,
+) -> anyhow::Result<()> {
+    match pins.entry((owner, repo, rev)) {
+        Entry::Vacant(entry) => {
+            entry.insert(nar_hash);
+        }
+        Entry::Occupied(entry) => {
+            let (owner, repo, rev) = entry.key();
+            ensure!(
+                *entry.get() == nar_hash,
+                "{origin} locks {owner} {repo} at {rev} with two different hashes"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn insert_tarball_pin(
+    tarballs: &mut BTreeMap<String, String>,
+    TarballPin { url, nar_hash }: TarballPin,
+) -> anyhow::Result<()> {
+    match tarballs.entry(url) {
+        Entry::Vacant(entry) => {
+            entry.insert(nar_hash);
+        }
+        Entry::Occupied(entry) => {
+            let url = entry.key();
+            ensure!(
+                *entry.get() == nar_hash,
+                ".tack/pins.lock.json locks {url} with two different hashes"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn normalize_sha256_sri(nar_hash: &str) -> String {
+    if nar_hash.ends_with('=') {
+        nar_hash.to_owned()
+    } else {
+        format!("{nar_hash}=")
+    }
+}
+
+fn tack_github_pin(entry: &tack::TackLockEntry) -> anyhow::Result<GithubPin> {
+    let name = &entry.name;
+    ensure!(
+        entry.host.is_none(),
+        ".tack/pins.lock.json input {name:?} is a GitHub input with a custom host"
+    );
+    ensure!(
+        entry.url.is_none(),
+        ".tack/pins.lock.json input {name:?} is a GitHub input with a URL"
+    );
+    ensure!(
+        entry.ref_name.is_none(),
+        ".tack/pins.lock.json input {name:?} is a GitHub input with a ref"
+    );
+    let owner = entry
+        .owner
+        .as_deref()
+        .filter(|owner| valid_owner(owner))
+        .with_context(|| {
+            format!(".tack/pins.lock.json input {name:?} has no usable GitHub owner")
+        })?;
+    let repo = entry
+        .repo
+        .as_deref()
+        .filter(|repo| valid_repo(repo))
+        .with_context(|| {
+            format!(".tack/pins.lock.json input {name:?} has no usable GitHub repository")
+        })?;
+    let rev = entry
+        .rev
+        .as_deref()
+        .filter(|rev| valid_rev(rev))
+        .with_context(|| {
+            format!(
+                ".tack/pins.lock.json input {name:?} is not locked to an exact 40-character commit"
+            )
+        })?;
+    let nar_hash = entry
+        .nar_hash
+        .as_deref()
+        .filter(|hash| valid_sha256_sri(hash))
+        .with_context(|| {
+            format!(".tack/pins.lock.json input {name:?} has no SRI SHA-256 narHash")
+        })?;
+    for attr in &entry.attrs {
+        match attr.key.as_str() {
+            "dir" => ensure!(
+                valid_dir(&attr.value),
+                ".tack/pins.lock.json input {name:?} has an unsafe directory"
+            ),
+            "treeHash" => ensure!(
+                valid_rev(&attr.value),
+                ".tack/pins.lock.json input {name:?} has an invalid tree hash"
+            ),
+            other => bail!(
+                ".tack/pins.lock.json input {name:?} is a GitHub input with an unsupported \
+                 attribute {other:?}"
+            ),
+        }
+    }
+    Ok(GithubPin {
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+        rev: rev.to_owned(),
+        nar_hash: normalize_sha256_sri(nar_hash),
+    })
+}
+
+fn tack_tarball_pin(entry: &tack::TackLockEntry) -> anyhow::Result<TarballPin> {
+    let name = &entry.name;
+    let url = entry
+        .url
+        .as_deref()
+        .filter(|url| valid_tarball_url(url))
+        .with_context(|| {
+            format!(
+                ".tack/pins.lock.json input {name:?} is a tarball input with an unsupported or \
+                 unallowlisted URL"
+            )
+        })?;
+    let nar_hash = entry
+        .nar_hash
+        .as_deref()
+        .filter(|hash| valid_sha256_sri(hash))
+        .with_context(|| {
+            format!(".tack/pins.lock.json input {name:?} has no SRI SHA-256 narHash")
+        })?;
+    Ok(TarballPin {
+        url: url.to_owned(),
+        nar_hash: normalize_sha256_sri(nar_hash),
+    })
+}
+
+/// Validates an HTTPS tarball URL on an allowlisted public host (matching `playpen_nix::TarballPin`).
+fn valid_tarball_url(url: &str) -> bool {
+    if url.len() > MAX_TARBALL_URL {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if rest
+        .bytes()
+        .any(|b| !b.is_ascii() || b.is_ascii_control() || b == b' ')
+    {
+        return false;
+    }
+    if rest.contains(['#', '\\', '"', '\'', '$', '`', ';', '|', '<', '>']) {
+        return false;
+    }
+    let Some((authority, path_and_query)) = rest.split_once('/') else {
+        return false;
+    };
+    let mut parts = authority.split(':');
+    let Some(host) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some_and(|port| port != "443") || parts.next().is_some() {
+        return false;
+    }
+    let host = host.to_ascii_lowercase();
+    if !ALLOWED_TARBALL_HOSTS.contains(&host.as_str()) {
+        return false;
+    }
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (path_and_query, None),
+    };
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains("//")
+        || path
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        || path.bytes().any(|b| {
+            !matches!(
+                b,
+                b'A'..=b'Z'
+                    | b'a'..=b'z'
+                    | b'0'..=b'9'
+                    | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'&'
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b':'
+                    | b'@'
+                    | b'/'
+                    | b'-'
+            )
         })
-        .collect())
+    {
+        return false;
+    }
+    if let Some(query) = query {
+        if query.is_empty()
+            || query.bytes().any(|b| {
+                !matches!(
+                    b,
+                    b'A'..=b'Z'
+                        | b'a'..=b'z'
+                        | b'0'..=b'9'
+                        | b'.'
+                        | b'_'
+                        | b'~'
+                        | b':'
+                        | b'/'
+                        | b'?'
+                        | b'&'
+                        | b'='
+                        | b'+'
+                        | b'-'
+                )
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+fn github_pins(source: &Path) -> anyhow::Result<Vec<GithubPin>> {
+    Ok(source_pins(source)?.github)
 }
 
 /// The pin of one reachable locked reference, if it is a GitHub input. Kinds this module does
@@ -554,6 +872,108 @@ mod tests {
         let (_temp, source) = tree(Some(&text));
         let error = github_pins(&source).unwrap_err().to_string();
         assert!(error.contains("more than the 128"), "{error}");
+    }
+
+    #[test]
+    fn tack_lock_extracts_github_and_tarball_pins_and_merges_with_flake_lock() {
+        let flake_lock = lock(
+            &[node(
+                "fenix",
+                &github("nix-community", "fenix", REV_A, HASH_A),
+            )],
+            r#""fenix": "fenix""#,
+        );
+        let (_temp, source) = tree(Some(&flake_lock));
+        fs::create_dir(source.join(".tack")).unwrap();
+        let tack_lock = format!(
+            r#"{{
+              "$declared": {{
+                "fenix": "github:nix-community/fenix",
+                "nixpkgs": "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst"
+              }},
+              "fenix": {{
+                "type": "github",
+                "owner": "nix-community",
+                "repo": "fenix",
+                "rev": "{REV_A}",
+                "narHash": "{HASH_A}",
+                "lastModified": 1797864182,
+                "public": true
+              }},
+              "other": {{
+                "type": "github",
+                "owner": "manic-systems",
+                "repo": "tack",
+                "rev": "{REV_B}",
+                "narHash": "{HASH_B}",
+                "signedBy": {{ "signer": "alice" }}
+              }},
+              "nixpkgs": {{
+                "type": "tarball",
+                "url": "https://releases.nixos.org/nixpkgs/nixpkgs-27.05/nixexprs.tar.zst?lastModified=1&rev={REV_B}",
+                "rev": "{REV_B}",
+                "narHash": "{HASH_B}",
+                "lastModified": 1797493581
+              }},
+              "local": {{
+                "type": "path",
+                "path": "./vendor"
+              }}
+            }}"#
+        );
+        fs::write(source.join(".tack/pins.lock.json"), tack_lock).unwrap();
+
+        let pins = source_pins(&source).unwrap();
+        assert_eq!(pins.github.len(), 2);
+        assert_eq!(pins.github[0].owner, "manic-systems");
+        assert_eq!(pins.github[1].owner, "nix-community");
+        assert_eq!(pins.tarballs.len(), 1);
+        assert!(
+            pins.tarballs[0]
+                .url
+                .starts_with("https://releases.nixos.org/")
+        );
+        assert_eq!(pins.tarballs[0].nar_hash, HASH_B);
+    }
+
+    #[test]
+    fn tack_lock_refuses_symlinks_unallowlisted_tarballs_and_hash_conflicts() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, source.join(".tack")).unwrap();
+        let err = source_pins(&source).unwrap_err().to_string();
+        assert!(err.contains("symbolic link"), "{err}");
+
+        let (_temp, source) = tree(None);
+        fs::create_dir(source.join(".tack")).unwrap();
+        fs::write(
+            source.join(".tack/pins.lock.json"),
+            format!(
+                r#"{{"bad": {{"type": "tarball", "url": "https://evil.example/a.tar.gz", "narHash": "{HASH_A}"}}}}"#
+            ),
+        )
+        .unwrap();
+        let err = source_pins(&source).unwrap_err().to_string();
+        assert!(err.contains("unallowlisted URL"), "{err}");
+
+        let flake_lock = lock(
+            &[node("a", &github("o", "r", REV_A, HASH_A))],
+            r#""a": "a""#,
+        );
+        let (_temp, source) = tree(Some(&flake_lock));
+        fs::create_dir(source.join(".tack")).unwrap();
+        fs::write(
+            source.join(".tack/pins.lock.json"),
+            format!(
+                r#"{{"a": {{"type": "github", "owner": "o", "repo": "r", "rev": "{REV_A}", "narHash": "{HASH_B}"}}}}"#
+            ),
+        )
+        .unwrap();
+        let err = source_pins(&source).unwrap_err().to_string();
+        assert!(err.contains("two different hashes"), "{err}");
     }
 
     #[test]

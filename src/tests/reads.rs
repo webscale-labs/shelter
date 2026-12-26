@@ -2811,3 +2811,52 @@ async fn crafted_flakes_are_problems_not_crashes() {
             .all(|input| input.target.as_deref() == Some("n"))
     );
 }
+
+#[tokio::test]
+async fn tack_pinsets_read_from_dot_tack() {
+    use crate::server::reads;
+
+    let fixture = Fixture::new().await;
+    let pins_toml = br#"[tack]
+recomposable = true
+
+[inputs.nixpkgs]
+url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst"
+
+[inputs.desktop.niri]
+url = "github:niri-wm/niri"
+"#;
+    let pins_lock = br#"{
+  "$declared": {
+    "nixpkgs": "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst"
+  },
+  "nixpkgs": {
+    "type": "tarball",
+    "url": "https://releases.nixos.org/nixpkgs/nixpkgs-27.05/nixexprs.tar.zst",
+    "rev": "1e69be93f90631933f1b6cb823bc985c152d2575",
+    "narHash": "sha256-TqYGLvvevR9E1EF4SG3Juq2yTNZ3bhzbSDR5BchNoX4=",
+    "lastModified": 1797493581
+  }
+}"#;
+    let mut objects = Objects::new();
+    let tack_dir = objects.tree(&[("pins.lock.json", pins_lock), ("pins.toml", pins_toml)]);
+    let root = objects.tree_entries(&[("40000", ".tack", &tack_dir)]);
+    let commit = objects.commit(1, &[], &root, "tack only");
+    fixture.push(objects, &[("main", &commit)], &[]).await;
+
+    let view = reads::flake(&fixture.state, &Fixture::path(), Some("main"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(view.nix.is_none());
+    assert!(view.lock.is_none());
+    assert!(view.problems.is_empty(), "{:?}", view.problems);
+    let tack = view.tack.unwrap();
+    let config = tack.config.unwrap();
+    assert!(config.recomposable);
+    assert_eq!(config.groups, ["desktop"]);
+    assert_eq!(config.inputs.len(), 2);
+    let lock = tack.lock.unwrap();
+    assert_eq!(lock.entries.len(), 1);
+    assert_eq!(lock.entries[0].kind.as_deref(), Some("tarball"));
+}

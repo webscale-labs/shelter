@@ -17,7 +17,7 @@ use playpen_nix::{
 use tokio::io::AsyncWriteExt as _;
 
 use super::ci::{CacheAccess, CheckRun, CheckStatus, RunUpdates, Runner};
-use super::ci_lock_pins::github_pins;
+use super::ci_lock_pins::source_pins;
 use super::ci_options::{CgroupChoice, CiOptions};
 use super::ci_report::CheckReport;
 
@@ -99,7 +99,7 @@ pub(crate) async fn start(
     access: CacheAccess,
 ) -> anyhow::Result<PreparedGuest> {
     let checkout = source.to_owned();
-    let pins = tokio::task::spawn_blocking(move || github_pins(&checkout)).await??;
+    let pins = tokio::task::spawn_blocking(move || source_pins(&checkout)).await??;
     let project = project.to_owned();
     let cache = match access {
         CacheAccess::Read => CacheScope::Read { project },
@@ -110,7 +110,8 @@ pub(crate) async fn start(
         .nix
         .start(SessionSpec {
             source,
-            pins: &pins,
+            pins: &pins.github,
+            tarballs: &pins.tarballs,
             cache: &cache,
         })
         .await?;

@@ -1,5 +1,6 @@
 import type { FlakeLock, LockNode, NixAttr, NixInput, NixOutputs, NixValue } from "$/flake";
 import { flakeInfo, resolveRevision } from "$/reads";
+import type { TackConfig, TackView } from "$/tack";
 import { EmptyState } from "@/components/empty-state";
 import { Problem, settle } from "@/components/problem";
 import { FlakeOutputs } from "@/components/project-flake-outputs";
@@ -13,6 +14,7 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { type FlakeInput, flakeInputs, refLabel } from "@/lib/flake";
 import { shortId } from "@/lib/format";
 import { codeHref } from "@/lib/project-route";
+import { latestTackTimestamp, type TackPin, tackInputs, tackSourceLabel } from "@/lib/tack";
 
 /**
  * The Flake section: `/{owner}/{project}/flake[/{rev}]`, what `flake.nix` and `flake.lock` in the root
@@ -30,9 +32,9 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
     const commit = await resolveRevision(path, rev || "trunk()").catch(() => null);
     return (
       <div className="flex min-w-0 flex-col gap-3">
-        <EmptyState title="No flake">
-          {rev === null ? "The default bookmark" : <span className="font-mono">{rev}</span>} has no flake.nix or
-          flake.lock in its root directory.
+        <EmptyState title="No flake or Tack pinset">
+          {rev === null ? "The default bookmark" : <span className="font-mono">{rev}</span>} has no flake.nix,
+          flake.lock, or .tack/pins.toml in its root directory.
         </EmptyState>
         {commit && (
           <FlakeOutputs key={commit.commit.commitId} path={path} commit={commit.commit.commitId} evaluate={false} />
@@ -41,13 +43,17 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
     );
   }
   const nix = view.nix;
+  const tack = view.tack;
+  const hasFlake = nix !== null || view.lock !== null;
   const description = nix?.description?.string ?? null;
-  const lockedAt = latestInputDate(view.lock);
+  const lockedAt = latestInputDate(view.lock, tack);
   return (
     <div className="flex min-w-0 flex-col gap-3">
       <header className="flex min-w-0 flex-wrap items-start gap-3">
         <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-          <h1 className="font-display text-lead text-foreground">flake.nix</h1>
+          <h1 className="font-display text-lead text-foreground">
+            {hasFlake ? "flake.nix" : ".tack/pins.toml"}
+          </h1>
           {description !== null && <p className="text-label text-foreground">{description}</p>}
           <p className="flex flex-wrap items-center gap-x-1.5 text-caption text-muted-foreground">
             <span>evaluated at</span>
@@ -65,7 +71,17 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
             )}
           </p>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {tack?.lock !== null && tack !== null && (
+            <Button variant="secondary" render={<a href={codeHref(path, view.rev, ".tack/pins.lock.json")} />}>
+              pins.lock.json
+            </Button>
+          )}
+          {tack?.config !== null && tack !== null && (
+            <Button variant="secondary" render={<a href={codeHref(path, view.rev, ".tack/pins.toml")} />}>
+              View pins.toml
+            </Button>
+          )}
           {view.lock !== null && (
             <Button variant="secondary" render={<a href={codeHref(path, view.rev, "flake.lock")} />}>
               flake.lock
@@ -81,7 +97,10 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
 
       {view.problems.length > 0 && (
         <Alert tone="warning">
-          <AlertTitle>{view.problems.length === 1 ? "A problem" : "Some problems"} reading the flake</AlertTitle>
+          <AlertTitle>
+            {view.problems.length === 1 ? "A problem" : "Some problems"} reading{" "}
+            {hasFlake ? "the flake" : "the Tack pinset"}
+          </AlertTitle>
           <AlertDescription>
             <ul className="flex flex-col gap-1">
               {view.problems.map((problem, index) => (
@@ -103,13 +122,19 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
 
       <div className="flex min-w-0 flex-col gap-4 lg:flex-row lg:items-start">
         <div className="flex min-w-0 flex-1 flex-col gap-3.5">
-          <UseFlake path={path} commit={view.commit.commitId} />
+          <UseFlake
+            path={path}
+            commit={view.commit.commitId}
+            hasFlake={nix !== null}
+            hasTack={tack !== null}
+          />
           <FlakeOutputs
             key={view.commit.commitId}
             path={path}
             commit={view.commit.commitId}
             evaluate={nix !== null}
           />
+          {tack?.config && <TackSettings config={tack.config} />}
           {nix && (nix.nixConfig.length > 0 || nix.attrs.length > 0 || nix.outputs !== null) && (
             <details className="text-caption">
               <summary className="cursor-pointer text-muted-foreground">Everything else in flake.nix</summary>
@@ -122,7 +147,13 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
           )}
         </div>
         <aside className="flex min-w-0 w-full shrink-0 flex-col gap-2.5 lg:w-[300px]">
-          <InputsCard inputs={flakeInputs(nix?.inputs ?? [], view.lock)} />
+          {tack !== null && <TackInputsCard tack={tack} title={hasFlake ? "Tack inputs" : "Inputs"} />}
+          {hasFlake && (
+            <InputsCard
+              inputs={flakeInputs(nix?.inputs ?? [], view.lock)}
+              title={tack !== null ? "Flake inputs" : "Inputs"}
+            />
+          )}
           <FlakeBinaryCache path={path} publicKey={view.cachePublicKey} />
         </aside>
       </div>
@@ -139,9 +170,9 @@ function SectionTitle({ children }: { children: React.ReactNode }) {
   return <h2 className="text-label font-bold text-foreground">{children}</h2>;
 }
 
-/** The latest `lastModified` of the lock's nodes, as the time the inputs were locked. */
-function latestInputDate(lock: FlakeLock | null): Date | null {
-  let latest: number | null = null;
+/** The latest `lastModified` of `flake.lock` and `.tack/pins.lock.json`, as the time the inputs were locked. */
+function latestInputDate(lock: FlakeLock | null, tack: TackView | null): Date | null {
+  let latest: number | null = latestTackTimestamp(tack?.lock ?? null);
   for (const node of lock?.nodes ?? []) {
     const value = node.locked?.lastModified ?? null;
     if (value !== null && (latest === null || value > latest)) latest = value;
@@ -149,11 +180,160 @@ function latestInputDate(lock: FlakeLock | null): Date | null {
   return latest === null ? null : modifiedDate(latest);
 }
 
-/** The flake's inputs as the sidebar lists them: where each comes from and when it was locked. */
-function InputsCard({ inputs }: { inputs: FlakeInput[] }) {
+/** The Tack pinset's inputs, grouped by Tack group when present. */
+function TackInputsCard({ tack, title }: { tack: TackView; title: string }) {
+  const pins = tackInputs(tack);
+  const ungrouped = pins.filter((pin) => !pin.declared?.group);
+  const grouped = new Map<string, TackPin[]>();
+  for (const pin of pins) {
+    const group = pin.declared?.group;
+    if (!group) continue;
+    const list = grouped.get(group) ?? [];
+    list.push(pin);
+    grouped.set(group, list);
+  }
+  const groupEntries = [...grouped.entries()].sort(([a], [b]) => a.localeCompare(b));
   return (
     <Card className="min-w-0 gap-2">
-      <h2 className="text-label font-bold text-foreground">Inputs</h2>
+      <div className="flex items-center gap-1.5">
+        <h2 className="text-label font-bold text-foreground">{title}</h2>
+        {tack.config?.recomposable && (
+          <Badge tone="outline" size="sm">
+            recomposable
+          </Badge>
+        )}
+      </div>
+      {pins.length === 0 ? (
+        <p className="text-caption text-muted-foreground">The Tack pinset declares no inputs.</p>
+      ) : (
+        <div className="flex min-w-0 flex-col gap-2">
+          {ungrouped.map((pin) => (
+            <TackPinRow key={pin.name} pin={pin} />
+          ))}
+          {groupEntries.map(([group, items]) => (
+            <div key={group} className="flex min-w-0 flex-col gap-1.5 border-t border-border pt-2">
+              <span className="font-mono text-caption font-bold text-muted-foreground">{group}</span>
+              {items.map((pin) => (
+                <TackPinRow key={pin.name} pin={pin} />
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+function TackPinRow({ pin }: { pin: TackPin }) {
+  const date = modifiedDate(pin.locked?.lastModified ?? null);
+  const pinType = pin.declared?.pinType;
+  return (
+    <div className="flex min-w-0 items-center gap-1.5">
+      <div className="flex min-w-0 flex-col gap-px text-caption leading-4">
+        <span className="flex flex-wrap items-center gap-1 font-mono font-bold text-foreground">
+          {pin.name}
+          {pinType && pinType !== "flake" && (
+            <Badge tone="outline" size="sm">
+              {pinType}
+            </Badge>
+          )}
+          {pin.declared?.frozen && (
+            <Badge tone="warning" size="sm" title={`frozen: ${pin.declared.frozen}`}>
+              frozen
+            </Badge>
+          )}
+          {pin.locked?.signedBy && (
+            <Badge tone="success" size="sm" title={`Signed by ${pin.locked.signedBy}`}>
+              signed
+            </Badge>
+          )}
+          {pin.locked?.patched && (
+            <Badge tone="outline" size="sm">
+              patched
+            </Badge>
+          )}
+        </span>
+        <span className="truncate font-mono text-muted-foreground" title={tackSourceLabel(pin)}>
+          {tackSourceLabel(pin)}
+        </span>
+      </div>
+      <div className="flex-1" />
+      {date && (
+        <span className="shrink-0 text-caption text-muted-foreground">
+          <Time value={date.toISOString()} />
+        </span>
+      )}
+    </div>
+  );
+}
+
+function TackSettings({ config }: { config: TackConfig }) {
+  const hasExtra =
+    config.shorturls.length > 0 ||
+    config.allFollow.length > 0 ||
+    config.omitInputs.length > 0 ||
+    config.signers.length > 0;
+  if (!hasExtra) return null;
+  return (
+    <details className="text-caption">
+      <summary className="cursor-pointer text-muted-foreground">Tack settings</summary>
+      <div className="mt-2 flex flex-col gap-3">
+        {config.allFollow.length > 0 && (
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <SectionTitle>all_follow</SectionTitle>
+            <Table>
+              <TableBody>
+                {config.allFollow.map((rule) => (
+                  <TableRow key={`${rule.target}:${rule.aliases.join(",")}`}>
+                    <TableCell className="w-0 align-top font-mono">{rule.target}</TableCell>
+                    <TableCell className="align-top font-mono text-muted-foreground whitespace-normal">
+                      {rule.aliases.join(", ")}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+        {config.shorturls.length > 0 && (
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <SectionTitle>shorturls</SectionTitle>
+            <Table>
+              <TableBody>
+                {config.shorturls.map((entry) => (
+                  <TableRow key={entry.key}>
+                    <TableCell className="w-0 align-top font-mono">{entry.key}</TableCell>
+                    <TableCell className="align-top font-mono text-muted-foreground whitespace-normal">
+                      {entry.value}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+        {config.omitInputs.length > 0 && (
+          <p className="text-caption text-muted-foreground">
+            <span className="font-semibold text-foreground">Omitted inputs:</span>{" "}
+            <span className="font-mono">{config.omitInputs.join(", ")}</span>
+          </p>
+        )}
+        {config.signers.length > 0 && (
+          <p className="text-caption text-muted-foreground">
+            <span className="font-semibold text-foreground">Signers:</span>{" "}
+            <span className="font-mono">{config.signers.join(", ")}</span>
+          </p>
+        )}
+      </div>
+    </details>
+  );
+}
+
+/** The flake's inputs as the sidebar lists them: where each comes from and when it was locked. */
+function InputsCard({ inputs, title }: { inputs: FlakeInput[]; title: string }) {
+  return (
+    <Card className="min-w-0 gap-2">
+      <h2 className="text-label font-bold text-foreground">{title}</h2>
       {inputs.length === 0 ? (
         <p className="text-caption text-muted-foreground">The flake declares no inputs.</p>
       ) : (
