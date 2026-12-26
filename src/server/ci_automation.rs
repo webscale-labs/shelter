@@ -734,6 +734,116 @@ pub async fn proposal_nix_impact(
     })
 }
 
+#[treat::schema]
+pub struct FlakeHistoryOutput {
+    pub kind: String,
+    pub system: Option<String>,
+    pub name: String,
+    pub ok: bool,
+}
+
+#[treat::schema]
+pub struct FlakeHistoryClosure {
+    pub attr: String,
+    pub system: String,
+    pub total_size: i64,
+    pub path_count: i64,
+}
+
+#[treat::schema]
+pub struct FlakeHistoryEntry {
+    pub commit_id: String,
+    pub status: EvaluationStatus,
+    pub eval_status: EvalStatus,
+    pub outputs: Vec<FlakeHistoryOutput>,
+    pub closures: Vec<FlakeHistoryClosure>,
+}
+
+/// Recent trunk evaluation & build history for a project (Hydra/Garnix-style matrix and closure
+/// size trendline).
+#[treat::rpc(browser)]
+pub async fn flake_history(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    limit: Option<i64>,
+) -> ApiResult<Vec<FlakeHistoryEntry>> {
+    let path = access::project_path(state, &viewer.user().id, &path).await?;
+    let project = state.registry.get(&path).await?;
+    let project_type_id = crate::server::proposals::rows::project_id(&project).to_string();
+    let limit = limit.unwrap_or(12).clamp(1, 20);
+
+    #[derive(FromQueryResult)]
+    struct HistoryRow {
+        commit_id: String,
+        status: CheckStatus,
+        manifest: Option<String>,
+    }
+
+    let rows = HistoryRow::find_by_statement(statement(
+        "SELECT commit_id, status, manifest FROM sandbox_jobs
+         WHERE project_id = ? AND kind = 'trunk' AND status NOT IN ('queued', 'running')
+         ORDER BY id DESC LIMIT ?",
+        [project_type_id.as_str().into(), (limit * 2).into()],
+    ))
+    .all(&state.db)
+    .await?;
+
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    for row in rows {
+        if !seen.insert(row.commit_id.clone()) {
+            continue;
+        }
+        let manifest = row
+            .manifest
+            .as_deref()
+            .and_then(|json| decode_stored_manifest(json).ok())
+            .unwrap_or_default();
+        let outputs = manifest
+            .outputs
+            .into_iter()
+            .filter(|o| o.system.as_deref().is_none_or(|s| s == BUILD_SYSTEM))
+            .map(|o| FlakeHistoryOutput {
+                kind: o.kind,
+                system: o.system,
+                name: o.name,
+                ok: o.error.is_none(),
+            })
+            .collect();
+        let snaps = project
+            .storage
+            .read_closure_snapshots(project.id, &row.commit_id)
+            .await
+            .unwrap_or_default();
+        let mut closures: Vec<FlakeHistoryClosure> = snaps
+            .into_iter()
+            .filter_map(|((system, attr), json)| {
+                let snap = ClosureSnapshot::parse(&json).ok()?;
+                let view = snap.to_view();
+                Some(FlakeHistoryClosure {
+                    attr,
+                    system,
+                    total_size: view.total_size,
+                    path_count: view.path_count,
+                })
+            })
+            .collect();
+        closures.sort_by(|a, b| a.attr.cmp(&b.attr).then_with(|| a.system.cmp(&b.system)));
+        entries.push(FlakeHistoryEntry {
+            commit_id: row.commit_id,
+            status: row.status.into(),
+            eval_status: manifest.eval_status,
+            outputs,
+            closures,
+        });
+        if entries.len() >= usize::try_from(limit).unwrap_or(12) {
+            break;
+        }
+    }
+    Ok(entries)
+}
+
 /// The exact revision's recorded evaluation, if there is one.
 #[treat::rpc(browser)]
 pub async fn flake_evaluation(
