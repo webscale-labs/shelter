@@ -6439,6 +6439,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "shelter-runner"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "filetime",
+ "playpen",
+ "playpen-nix",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "shelter-proto",
+ "tar",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "zlib-rs",
+]
+
+[[package]]
 name = "shelter-server"
 version = "0.1.0"
 dependencies = [

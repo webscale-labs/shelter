@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 # The root package, the server, is a member too.
-members = ["crates/shelter-proto", "crates/shelter-cli"]
+members = ["crates/shelter-proto", "crates/shelter-cli", "crates/shelter-runner"]
 # Treat's crates belong to the workspace of its checkout, which setup links here.
 exclude = [".treat-local"]
 

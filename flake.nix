@@ -31,6 +31,16 @@
       ci-guest = {
         inherit (playpen.packages.${system}) vmm;
         image = playpen.packages.${system}.image-nix;
+        x86_64-linux = {
+          inherit (playpen.packages.x86_64-linux) vmm;
+          image = playpen.packages.x86_64-linux.image-nix;
+        };
+        aarch64-linux = {
+          inherit (playpen.packages.aarch64-linux) vmm;
+          image = playpen.packages.aarch64-linux.image-nix;
+        };
       };
+
+      nixosModules.shelter-runner = import ./nix/runner-module.nix;
     };
 }
