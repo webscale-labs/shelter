@@ -11,7 +11,15 @@ import type { ReleaseDownload } from "$/releases";
  * store path; the source archive installs as a flake at its absolute URL, with an API token as
  * the password of a `netrc` entry for this server. A visitor reads a public project, which needs none.
  */
-export function NixInstall({ href, cacheHref, packages }: { href: string; cacheHref: string; packages: ReleaseDownload[] }) {
+export function NixInstall({
+  href,
+  cacheHref,
+  packages,
+}: {
+  href: string | null;
+  cacheHref: string;
+  packages: ReleaseDownload[];
+}) {
   const origin = useOrigin();
   const host = origin === null ? "…" : new URL(origin).hostname;
   return (
@@ -33,19 +41,21 @@ export function NixInstall({ href, cacheHref, packages }: { href: string; cacheH
           </p>
         </div>
       )}
-      <div className="flex min-w-0 flex-col gap-1.5">
-        <span className="text-caption text-muted-foreground">Or install the source archive as a flake:</span>
-        <Snippet prompt copyButton="text">
-          {origin === null ? "" : `nix profile install ${origin}${href}`}
-        </Snippet>
-        <WithAccount>
-          <p className="text-caption text-muted-foreground">
-            Nix signs in with an API token: add{" "}
-            <span className="font-mono">machine {host} password &lt;token&gt;</span> to the netrc file that{" "}
-            <span className="font-mono">netrc-file</span> in nix.conf names.
-          </p>
-        </WithAccount>
-      </div>
+      {href !== null && (
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <span className="text-caption text-muted-foreground">Or install the source archive as a flake:</span>
+          <Snippet prompt copyButton="text">
+            {origin === null ? "" : `nix profile install ${origin}${href}`}
+          </Snippet>
+          <WithAccount>
+            <p className="text-caption text-muted-foreground">
+              Nix signs in with an API token: add{" "}
+              <span className="font-mono">machine {host} password &lt;token&gt;</span> to the netrc file that{" "}
+              <span className="font-mono">netrc-file</span> in nix.conf names.
+            </p>
+          </WithAccount>
+        </div>
+      )}
     </div>
   );
 }

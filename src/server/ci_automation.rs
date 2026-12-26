@@ -27,6 +27,7 @@ use crate::server::project::Project;
 use crate::server::query::statement;
 use crate::server::reads::project_path;
 use crate::server::repo::files::{EntryKind, PathRead};
+use crate::server::repo::snapshot::Snapshot;
 use crate::server::storage::{BuildArtifact, ProjectPath, now_millis};
 use crate::server::subprojects::is_wiki;
 use crate::server::typeid::{ProjectId, ProposalId};
@@ -466,14 +467,13 @@ pub async fn evaluate_flake(
         return Ok(FlakeEvaluation::empty(EvaluationStatus::Disabled, None));
     }
     let snapshot = state.registry.snapshot(&revision.path).await?;
-    let flake = RepoPathBuf::from_internal_string("flake.nix").expect("valid flake path");
-    if !matches!(
-        snapshot.read_path(&revision.id, &flake, Some(1)).await?,
-        PathRead::File(file) if file.kind == EntryKind::File
-    ) {
+    if !has_evaluable_nix(&snapshot, &revision.id).await? {
         return Ok(FlakeEvaluation::empty(
             EvaluationStatus::Error,
-            Some("This revision has no regular flake.nix.".into()),
+            Some(
+                "This revision has no regular flake.nix or Tack entrypoint (.tack/pins.toml with ci.nix or default.nix)."
+                    .into(),
+            ),
         ));
     }
     let inserted = state
@@ -668,7 +668,7 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
     };
     let checkout = ci::export_source(state, &job.project_id, &job.commit_id).await?;
     let source = checkout.source();
-    if !checkout.has_flake()? {
+    if !checkout.has_nix_entrypoint()? {
         return Ok(Outcome {
             status: CheckStatus::Passed,
             manifest: Some(serde_json::to_string(&empty)?),
@@ -970,7 +970,7 @@ async fn evaluate_baseline(
 ) -> anyhow::Result<Manifest> {
     let checkout = ci::export_source(state, project, commit).await?;
     let source = checkout.source();
-    if !checkout.has_flake()? {
+    if !checkout.has_nix_entrypoint()? {
         return Ok(Manifest::default());
     }
     // Use the same mount path as the new revision: the path participates in Nix identities.
@@ -996,6 +996,27 @@ async fn evaluate(vm: &PreparedGuest) -> Result<(Manifest, String), (CheckStatus
 
 fn output_key(output: &FlakeOutput) -> (&str, Option<&str>, &str) {
     (&output.kind, output.system.as_deref(), &output.name)
+}
+
+async fn has_regular_file(snapshot: &Snapshot, id: &CommitId, path: &str) -> ApiResult<bool> {
+    let repo_path = RepoPathBuf::from_internal_string(path).expect("valid static repo path");
+    Ok(matches!(
+        snapshot.read_path(id, &repo_path, Some(1)).await?,
+        PathRead::File(file) if file.kind == EntryKind::File
+    ))
+}
+
+async fn has_evaluable_nix(snapshot: &Snapshot, id: &CommitId) -> ApiResult<bool> {
+    if has_regular_file(snapshot, id, "flake.nix").await? {
+        return Ok(true);
+    }
+    if has_regular_file(snapshot, id, ".tack/pins.toml").await?
+        && (has_regular_file(snapshot, id, "ci.nix").await?
+            || has_regular_file(snapshot, id, "default.nix").await?)
+    {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn parse_manifest(bytes: &[u8]) -> anyhow::Result<Manifest> {

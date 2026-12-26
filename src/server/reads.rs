@@ -1178,6 +1178,8 @@ pub struct FlakeView {
     pub lock: Option<FlakeLock>,
     /// `.tack/pins.toml` and `.tack/pins.lock.json`, when the commit has a Tack pinset.
     pub tack: Option<TackView>,
+    /// Root Nix entrypoint that sandbox CI can evaluate (`flake.nix`, `ci.nix`, or `default.nix`).
+    pub entrypoint: Option<String>,
     /// The `trusted-public-keys` line of the project's Nix binary cache, so the page shows the
     /// key an operator pins instead of naming where to find it.
     pub cache_public_key: String,
@@ -1265,6 +1267,25 @@ pub async fn flake(
             };
             let (nix_text, lock_text) = (text(nix_file), text(lock_file));
             let (tack_toml_text, tack_lock_text) = (text(tack_toml_file), text(tack_lock_file));
+            let entrypoint = if nix_text.is_some() {
+                Some("flake.nix".to_owned())
+            } else if tack_toml_text.is_some() {
+                let mut found_entry = None;
+                for candidate in ["ci.nix", "default.nix"] {
+                    if matches!(
+                        snapshot
+                            .read_path(&id, &repo_path(candidate)?, Some(1))
+                            .await?,
+                        PathRead::File(file) if file.kind == files::EntryKind::File
+                    ) {
+                        found_entry = Some(candidate.to_owned());
+                        break;
+                    }
+                }
+                found_entry
+            } else {
+                None
+            };
             let project = snapshot.project();
             let timeout = project.limits().revset_timeout;
             let (nix, lock, tack, found) = job::run(project, Some(timeout), move || {
@@ -1340,6 +1361,7 @@ pub async fn flake(
                 nix,
                 lock,
                 tack,
+                entrypoint,
                 cache_public_key: state.nix_cache.public_key(),
                 problems,
             }))

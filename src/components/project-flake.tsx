@@ -82,6 +82,11 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
               View pins.toml
             </Button>
           )}
+          {nix === null && view.entrypoint !== null && (
+            <Button variant="secondary" render={<a href={codeHref(path, view.rev, view.entrypoint)} />}>
+              View {view.entrypoint}
+            </Button>
+          )}
           {view.lock !== null && (
             <Button variant="secondary" render={<a href={codeHref(path, view.rev, "flake.lock")} />}>
               flake.lock
@@ -132,7 +137,7 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
             key={view.commit.commitId}
             path={path}
             commit={view.commit.commitId}
-            evaluate={nix !== null}
+            evaluate={view.entrypoint !== null}
           />
           {tack?.config && <TackSettings config={tack.config} />}
           {nix && (nix.nixConfig.length > 0 || nix.attrs.length > 0 || nix.outputs !== null) && (

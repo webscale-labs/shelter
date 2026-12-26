@@ -2850,6 +2850,7 @@ url = "github:niri-wm/niri"
         .unwrap();
     assert!(view.nix.is_none());
     assert!(view.lock.is_none());
+    assert!(view.entrypoint.is_none());
     assert!(view.problems.is_empty(), "{:?}", view.problems);
     let tack = view.tack.unwrap();
     let config = tack.config.unwrap();
@@ -2859,4 +2860,38 @@ url = "github:niri-wm/niri"
     let lock = tack.lock.unwrap();
     assert_eq!(lock.entries.len(), 1);
     assert_eq!(lock.entries[0].kind.as_deref(), Some("tarball"));
+
+    // Adding default.nix (and ci.nix taking precedence) marks the pinset evaluable.
+    let mut objects = Objects::new();
+    let tack_dir = objects.tree(&[("pins.lock.json", pins_lock), ("pins.toml", pins_toml)]);
+    let default_nix = objects.raw(ObjectKind::File, b"{ packages = {}; }");
+    let root_default = objects.tree_entries(&[
+        ("40000", ".tack", &tack_dir),
+        ("100644", "default.nix", &default_nix),
+    ]);
+    let commit_default = objects.commit(2, &[&commit], &root_default, "tack default.nix");
+    let ci_nix = objects.raw(ObjectKind::File, b"{ checks = {}; }");
+    let root_ci = objects.tree_entries(&[
+        ("40000", ".tack", &tack_dir),
+        ("100644", "ci.nix", &ci_nix),
+        ("100644", "default.nix", &default_nix),
+    ]);
+    let commit_ci = objects.commit(3, &[&commit_default], &root_ci, "tack ci.nix");
+    fixture
+        .push(
+            objects,
+            &[("with-default", &commit_default), ("with-ci", &commit_ci)],
+            &[],
+        )
+        .await;
+    let default_view = reads::flake(&fixture.state, &Fixture::path(), Some("with-default"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(default_view.entrypoint.as_deref(), Some("default.nix"));
+    let ci_view = reads::flake(&fixture.state, &Fixture::path(), Some("with-ci"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ci_view.entrypoint.as_deref(), Some("ci.nix"));
 }

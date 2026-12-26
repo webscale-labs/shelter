@@ -254,13 +254,21 @@ export function ReleaseCard({
       )}
       <ReleaseWiki path={path} release={release} bookmarks={wikiBookmarks} />
       {release.downloads.length > 0 && <Downloads path={path} release={release} />}
-      {release.hasFlake && release.downloads[0] && (
-        <NixInstall
-          href={releaseDownloadHref(path, release.tag, release.downloads[0].name)}
-          cacheHref={projectCacheHref(path)}
-          packages={release.downloads.filter((file) => file.storePath !== null)}
-        />
-      )}
+      {(() => {
+        const pinnedPackages = release.downloads.filter((file) => file.storePath !== null);
+        if (!release.hasFlake && pinnedPackages.length === 0) return null;
+        return (
+          <NixInstall
+            href={
+              release.hasFlake && release.downloads[0]
+                ? releaseDownloadHref(path, release.tag, release.downloads[0].name)
+                : null
+            }
+            cacheHref={projectCacheHref(path)}
+            packages={pinnedPackages}
+          />
+        );
+      })()}
     </Card>
   );
 }

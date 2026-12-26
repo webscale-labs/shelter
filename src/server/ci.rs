@@ -44,8 +44,8 @@ const EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SOURCE_BYTES: usize = 64 << 20;
 const MAX_SOURCE_ENTRIES: usize = 20_000;
 pub(super) const MAX_LOG_BYTES: usize = 64 << 10;
-/// The log of a job for a commit without a flake.
-pub(super) const NO_FLAKE: &str = "No flake.nix at this revision; no packages or checks to run.";
+/// The log of a job for a commit without a flake or Tack entrypoint.
+pub(super) const NO_FLAKE: &str = "No flake.nix or Tack entrypoint (.tack/pins.toml with ci.nix or default.nix) at this revision; no packages or checks to run.";
 /// The line that starts a log whose beginning was dropped.
 pub(super) const TRUNCATED: &str = "[Earlier output truncated]\n";
 
@@ -897,7 +897,7 @@ async fn run_isolated(
     updates: &RunUpdates,
 ) -> anyhow::Result<(CheckStatus, String, Option<String>, Option<String>)> {
     let checkout = export_proposal(state, proposal, commit).await?;
-    if !checkout.has_flake()? {
+    if !checkout.has_nix_entrypoint()? {
         return Ok((CheckStatus::Passed, NO_FLAKE.into(), None, None));
     }
     updates.send_replace(Arc::new(LiveRunState {
@@ -953,8 +953,7 @@ impl Checkout {
         cache_project(self.project.id)
     }
 
-    /// Whether the commit has a flake at its root. Without one, a job has nothing to run and passes
-    /// with [`NO_FLAKE`].
+    /// Whether the commit has a flake at its root.
     pub(super) fn has_flake(&self) -> anyhow::Result<bool> {
         match self.source().join("flake.nix").symlink_metadata() {
             Ok(meta) => {
@@ -964,6 +963,37 @@ impl Checkout {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Whether the commit has an evaluable Nix entrypoint at its root: either a regular
+    /// `flake.nix`, or a regular `.tack/pins.toml` paired with a regular root `ci.nix` or
+    /// `default.nix`. Without one, a job has nothing to run and passes with [`NO_FLAKE`].
+    pub(super) fn has_nix_entrypoint(&self) -> anyhow::Result<bool> {
+        if self.has_flake()? {
+            return Ok(true);
+        }
+        let tack_dir = self.source().join(".tack");
+        match tack_dir.symlink_metadata() {
+            Ok(meta) => ensure!(meta.is_dir(), "The root .tack entry is not a directory"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        match tack_dir.join("pins.toml").symlink_metadata() {
+            Ok(meta) => ensure!(meta.is_file(), ".tack/pins.toml is not a regular file"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        for name in ["ci.nix", "default.nix"] {
+            match self.source().join(name).symlink_metadata() {
+                Ok(meta) => {
+                    ensure!(meta.is_file(), "The root {name} is not a regular file");
+                    return Ok(true);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -1183,6 +1213,86 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(checkout.has_flake().ok(), expected, "{name} {mode}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tack_entrypoint_requires_regular_pins_toml_and_nix_file() {
+        use crate::tests::fixture::ProjectFixture;
+        use crate::tests::objects::Objects;
+        use shelter_proto::ids::ObjectKind;
+
+        let f = ProjectFixture::new("alice/tack-ci").await;
+        let id = rows::project_id(&*f.project().await);
+        let cases: &[(&str, Option<&str>, Option<(&str, &str)>, Option<bool>)] = &[
+            (
+                "pins + ci.nix",
+                Some("100644"),
+                Some(("ci.nix", "100644")),
+                Some(true),
+            ),
+            (
+                "pins + default.nix",
+                Some("100644"),
+                Some(("default.nix", "100644")),
+                Some(true),
+            ),
+            ("pins only", Some("100644"), None, Some(false)),
+            (
+                "default.nix only",
+                None,
+                Some(("default.nix", "100644")),
+                Some(false),
+            ),
+            (
+                "pins symlink",
+                Some("120000"),
+                Some(("default.nix", "100644")),
+                None,
+            ),
+            (
+                "ci.nix symlink",
+                Some("100644"),
+                Some(("ci.nix", "120000")),
+                None,
+            ),
+        ];
+        for (index, (label, pins_mode, entry, expected)) in cases.iter().enumerate() {
+            let mut objects = Objects::new();
+            let mut root_entries = Vec::new();
+            let tack_dir_id;
+            if let Some(mode) = pins_mode {
+                let pins_obj = if *mode == "120000" {
+                    objects.raw(ObjectKind::Symlink, b"../other")
+                } else {
+                    objects.raw(ObjectKind::File, b"[inputs]\n")
+                };
+                tack_dir_id = objects.tree_entries(&[(mode, "pins.toml", &pins_obj)]);
+                root_entries.push(("40000", ".tack", tack_dir_id.as_ref()));
+            }
+            let entry_obj;
+            if let Some((name, mode)) = entry {
+                entry_obj = if *mode == "120000" {
+                    objects.raw(ObjectKind::Symlink, b"other.nix")
+                } else {
+                    objects.raw(ObjectKind::File, b"{ packages = {}; }")
+                };
+                root_entries.push((mode, name, entry_obj.as_ref()));
+            }
+            let tree = objects.tree_entries(&root_entries);
+            let seed = u8::try_from(index + 1).unwrap();
+            let commit = objects.commit_with(seed, &[], &tree, 1, "", label);
+            let bookmark = format!("t{index}");
+            f.push(
+                objects,
+                vec![crate::tests::update(&bookmark, None, Some(&commit))],
+            )
+            .await;
+            let checkout = export_source(&f.state, &id, &hex::encode(commit))
+                .await
+                .unwrap();
+            assert_eq!(checkout.has_nix_entrypoint().ok(), *expected, "{label}");
         }
     }
 
