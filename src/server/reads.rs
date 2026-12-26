@@ -1252,6 +1252,28 @@ pub async fn conflict(
 /// Most bytes of `flake.nix` or `flake.lock` that a flake read parses.
 pub const MAX_FLAKE_FILE: usize = 1 << 20;
 
+/// One recently published trunk build artifact in the project's Nix binary cache.
+#[treat::schema]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedBuildSummary {
+    pub commit_id: String,
+    pub attr: String,
+    pub system: String,
+    pub store_path: String,
+    pub nar_size: i64,
+    pub created_at: i64,
+}
+
+/// Live summary of a project's signed Nix binary cache (`shelter_nars` + `shelter_builds`).
+#[treat::schema]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BinaryCacheSummary {
+    pub nar_count: i64,
+    pub build_count: i64,
+    pub builds_bytes: i64,
+    pub recent_builds: Vec<CachedBuildSummary>,
+}
+
 /// The flake in the root directory of a commit. Whatever keeps a file from being read (a
 /// conflict, binary content, a size over [`MAX_FLAKE_FILE`], a JSON or syntax error) is one of
 /// the `problems`, each naming its file.
@@ -1273,6 +1295,8 @@ pub struct FlakeView {
     /// The `trusted-public-keys` line of the project's Nix binary cache, so the page shows the
     /// key an operator pins instead of naming where to find it.
     pub cache_public_key: String,
+    /// Live counts and recent published builds in the project's binary cache.
+    pub cache_summary: BinaryCacheSummary,
     pub problems: Vec<String>,
 }
 
@@ -1446,6 +1470,29 @@ pub async fn flake(
             })
             .await?;
             problems.extend(found);
+            let cache_summary = match project.storage.read_cache_summary(project.id, 8).await {
+                Ok((nar_count, build_count, builds_bytes, recent)) => BinaryCacheSummary {
+                    nar_count,
+                    build_count,
+                    builds_bytes,
+                    recent_builds: recent
+                        .into_iter()
+                        .map(
+                            |(commit_id, attr, system, store_path, nar_size, created_at)| {
+                                CachedBuildSummary {
+                                    commit_id,
+                                    attr,
+                                    system,
+                                    store_path,
+                                    nar_size,
+                                    created_at,
+                                }
+                            },
+                        )
+                        .collect(),
+                },
+                Err(_) => BinaryCacheSummary::default(),
+            };
             let info = snapshot.commit(&id).await?;
             Ok::<_, ApiError>(Some(FlakeView {
                 op_seq: saturating_i64(snapshot.op_seq()),
@@ -1456,6 +1503,7 @@ pub async fn flake(
                 tack,
                 entrypoint,
                 cache_public_key: state.nix_cache.public_key(),
+                cache_summary,
                 problems,
             }))
         })

@@ -1312,6 +1312,41 @@ impl Storage {
             .collect())
     }
 
+    /// Reads binary-cache summary counts and the most recently published trunk package builds.
+    pub async fn read_cache_summary(
+        &self,
+        project: ProjectId,
+        recent_limit: i64,
+    ) -> ApiResult<(
+        i64,
+        i64,
+        i64,
+        Vec<(String, String, String, String, i64, i64)>,
+    )> {
+        let (nar_count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM shelter_nars WHERE project_id = ?")
+                .bind(project.as_bytes())
+                .fetch_one(&self.pool)
+                .await?;
+        let (build_count, builds_bytes): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(nar_size), 0) FROM shelter_builds \
+             WHERE project_id = ? AND kind = 'packages'",
+        )
+        .bind(project.as_bytes())
+        .fetch_one(&self.pool)
+        .await?;
+        let recent: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(
+            "SELECT commit_id, attr, system, store_path, nar_size, created_at \
+             FROM shelter_builds WHERE project_id = ? AND kind = 'packages' \
+             ORDER BY created_at DESC, attr ASC LIMIT ?",
+        )
+        .bind(project.as_bytes())
+        .bind(recent_limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok((nar_count, build_count, builds_bytes, recent))
+    }
+
     /// Records `dix` v1 JSON closure snapshots for the package outputs built at `commit`.
     pub async fn record_closure_snapshots(
         &self,

@@ -163,7 +163,7 @@ export async function ProjectFlake({ path, rev }: { path: string; rev: string | 
               title={tack !== null ? "Flake inputs" : "Inputs"}
             />
           )}
-          <FlakeBinaryCache path={path} publicKey={view.cachePublicKey} />
+          <FlakeBinaryCache path={path} publicKey={view.cachePublicKey} summary={view.cacheSummary} />
         </aside>
       </div>
     </div>

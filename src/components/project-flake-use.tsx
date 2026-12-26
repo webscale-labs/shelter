@@ -1,11 +1,14 @@
 "use client";
 
+import * as React from "react";
+import type { BinaryCacheSummary } from "$/reads";
 import { useOrigin } from "@/components/shell/clone";
+import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { shortId } from "@/lib/format";
-import { projectCacheHref, projectHref } from "@/lib/project-route";
+import { formatSize, plural, shortId } from "@/lib/format";
+import { changeHref, projectCacheHref, projectHref } from "@/lib/project-route";
 
 /** The flake URL of the project at `path`, pinned to `commit`: `git+https://host/owner/name.git?rev=…`. */
 function flakeUrl(origin: string, path: string, commit: string): string {
@@ -113,16 +116,38 @@ export function UseFlake({
  * `trusted-public-keys`, which the server hands over with the flake so the page never tells the
  * reader to go find it in the startup log.
  */
-export function FlakeBinaryCache({ path, publicKey }: { path: string; publicKey: string }) {
+export function FlakeBinaryCache({
+  path,
+  publicKey,
+  summary,
+}: {
+  path: string;
+  publicKey: string;
+  summary: BinaryCacheSummary;
+}) {
   const origin = useOrigin();
+  const [copiedPath, setCopiedPath] = React.useState<string | null>(null);
   const substituter = origin === null ? null : `${origin}${projectCacheHref(path)}`;
   const label =
     origin === null
       ? "…"
       : `${new URL(origin).host}${projectCacheHref(path).replace(/^\/api\/v1\/projects\//, "/")}`;
+  const cacheName = path.replace("/", "-");
   return (
-    <Card className="min-w-0 gap-2">
-      <h2 className="text-label font-bold text-foreground">Binary cache</h2>
+    <Card className="min-w-0 gap-2.5">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <h2 className="text-label font-bold text-foreground">Binary cache</h2>
+        {summary.narCount > 0 && (
+          <Badge tone="outline" size="sm">
+            {summary.narCount} {plural(summary.narCount, "NAR")}
+          </Badge>
+        )}
+        {summary.buildCount > 0 && (
+          <Badge tone="outline" size="sm">
+            {summary.buildCount} {plural(summary.buildCount, "build")} · {formatSize(summary.buildsBytes)}
+          </Badge>
+        )}
+      </div>
       <div className="flex min-w-0 items-baseline gap-2 text-caption">
         <span className="text-muted-foreground">Substituter</span>
         <div className="flex-1" />
@@ -137,17 +162,98 @@ export function FlakeBinaryCache({ path, publicKey }: { path: string; publicKey:
           {publicKey}
         </span>
       </div>
-      <div className="mt-1 flex min-w-0 flex-col gap-1.5">
-        <Snippet
-          lines={[
-            `nix.settings.substituters = [ "${substituter ?? ""}" ];`,
-            `nix.settings.trusted-public-keys = [ "${publicKey}" ];`,
-          ]}
-        />
-        <p className="text-caption text-muted-foreground">
-          Built by CI in sandboxed microVMs from trunk; proposal builds are never pushed here.
-        </p>
-      </div>
+      <Tabs defaultValue="nixos" className="mt-0.5 min-w-0 gap-2">
+        <TabsList variant="segmented" size="default">
+          <TabsTrigger value="nixos">NixOS</TabsTrigger>
+          <TabsTrigger value="nixconf">nix.conf</TabsTrigger>
+          <TabsTrigger value="flake">flake.nix</TabsTrigger>
+          <TabsTrigger value="ncro">ncro</TabsTrigger>
+        </TabsList>
+        <TabsContent value="nixos">
+          <Snippet
+            lines={[
+              `nix.settings.extra-substituters = [ "${substituter ?? ""}" ];`,
+              `nix.settings.extra-trusted-public-keys = [ "${publicKey}" ];`,
+            ]}
+          />
+        </TabsContent>
+        <TabsContent value="nixconf">
+          <Snippet
+            lines={[
+              `extra-substituters = ${substituter ?? ""}`,
+              `extra-trusted-public-keys = ${publicKey}`,
+            ]}
+          />
+        </TabsContent>
+        <TabsContent value="flake">
+          <Snippet
+            lines={[
+              "nixConfig = {",
+              `  extra-substituters = [ "${substituter ?? ""}" ];`,
+              `  extra-trusted-public-keys = [ "${publicKey}" ];`,
+              "};",
+            ]}
+          />
+        </TabsContent>
+        <TabsContent value="ncro">
+          <Snippet
+            lines={[
+              `[[upstreams]]`,
+              `name = "${cacheName}"`,
+              `url = "${substituter ?? ""}"`,
+              `public_keys = ["${publicKey}"]`,
+            ]}
+          />
+        </TabsContent>
+      </Tabs>
+      {summary.recentBuilds.length > 0 && (
+        <details className="text-caption">
+          <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+            Recent cached builds ({summary.recentBuilds.length})
+          </summary>
+          <ul className="mt-1.5 divide-y divide-border rounded-md border bg-card-muted">
+            {summary.recentBuilds.map((build) => {
+              const cmd = substituter ? `nix copy --from ${substituter} ${build.storePath}` : null;
+              return (
+                <li
+                  key={`${build.commitId}:${build.system}:${build.attr}`}
+                  className="flex min-w-0 items-center gap-2 px-2 py-1.5 font-mono"
+                >
+                  <div className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate font-semibold text-foreground" title={build.storePath}>
+                      {build.attr}
+                    </span>
+                    <span className="text-[11px] text-muted-foreground">
+                      {build.system} · {formatSize(build.narSize)} ·{" "}
+                      <a href={changeHref(path, build.commitId)} className="hover:text-foreground hover:underline">
+                        {shortId(build.commitId)}
+                      </a>
+                    </span>
+                  </div>
+                  {cmd && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(cmd).then(() => {
+                          setCopiedPath(build.storePath);
+                          window.setTimeout(() => setCopiedPath(null), 1600);
+                        });
+                      }}
+                      className="shrink-0 rounded border border-border bg-card px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
+                      title={`Copy: ${cmd}`}
+                    >
+                      {copiedPath === build.storePath ? "copied ✓" : "copy"}
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </details>
+      )}
+      <p className="text-caption text-muted-foreground">
+        Built by CI in sandboxed microVMs from trunk; proposal builds are never pushed here.
+      </p>
     </Card>
   );
 }
