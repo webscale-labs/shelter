@@ -31,8 +31,8 @@ tracing-subscriber.workspace = true
 zlib-rs = "0.6"
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "c5051bce389bd01f57200592154050a622002e16" }
-playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "c5051bce389bd01f57200592154050a622002e16" }
+playpen = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "52719e8aa7cb0b28a7a4c16a00318689ff587704" }
+playpen-nix = { git = "ssh://git@github.com/webscale-labs/playpen.git", rev = "52719e8aa7cb0b28a7a4c16a00318689ff587704" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
