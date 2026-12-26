@@ -30,7 +30,7 @@ The Flake section (`/{owner}/{name}/flake[/{rev}]`) shows what can be read from 
 
 The static read renders first. `FlakeEvaluationPanel` looks up the exact commit ID so the
 results belong to the tree the page shows. With a readable `flake.nix`, a first visit queues
-evaluation only, without building. If the file is absent or unreadable, the page only looks
+evaluation only, without building; the tip of a proposal is queued when it is pushed. If the file is absent or unreadable, the page only looks
 up existing push results, so a push that removes `flake.nix` can still show removed outputs.
 A computed description is shown once it has been evaluated.
 

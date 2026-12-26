@@ -270,6 +270,17 @@ derivation sees only the inputs it declares, so a flake that reads undeclared
 files, such as tools in `/bin` or other store paths, fails even if it passes on a
 computer where the Nix sandbox is off.
 
+### Evaluation cost
+
+Shelter evaluates each new tip of a proposal, after the checks that wait. The
+**Nix impact** card on its Checks tab then compares the outputs with those of
+the default bookmark, and what evaluating them cost: the memory Nix allocated,
+and its thunks and function calls. These counts depend on the code, not on how
+busy the server is. The comparison is only information and never blocks a merge. It
+is missing if an output of either revision fails to evaluate, or if the guest
+image changed in between; the next push to the default bookmark brings it back
+for proposals pushed after that.
+
 ### Test results
 
 A check can write its test results into `test-results/` in any of its outputs,

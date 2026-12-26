@@ -877,11 +877,13 @@ async fn the_indexer_queues_sandbox_jobs_for_accepted_moves() {
         [
             format!("trunk|1|{t1_hex}||"),
             format!("proposal|{pid}:1|{}|{t1_hex}|2", hex::encode(&e)),
+            format!("eval|fetch-v1:{0}|{0}||2", hex::encode(&e)),
         ]
     );
 
     // A pushed head queues the next version; a head that returns to an earlier commit (A→B→A)
-    // still queues a fresh job, because the key is the revision version, not the commit.
+    // still queues a fresh check, because the key is the revision version, not the commit. Its
+    // evaluation would not differ, so it is not queued again.
     async fn push_proposal(
         project: &Project,
         objects: Objects,
@@ -923,7 +925,9 @@ async fn the_indexer_queues_sandbox_jobs_for_accepted_moves() {
         [
             format!("trunk|1|{t1_hex}||"),
             format!("proposal|{pid}:1|{}|{t1_hex}|2", hex::encode(&e)),
+            format!("eval|fetch-v1:{0}|{0}||2", hex::encode(&e)),
             format!("proposal|{pid}:2|{}|{t1_hex}|2", hex::encode(&g)),
+            format!("eval|fetch-v1:{0}|{0}||2", hex::encode(&g)),
             format!("proposal|{pid}:3|{}|{t1_hex}|2", hex::encode(&e)),
         ]
     );
@@ -947,7 +951,7 @@ async fn the_indexer_queues_sandbox_jobs_for_accepted_moves() {
     indexer::index_project_with_automation(&f.state, &project, None, true)
         .await
         .unwrap();
-    assert_eq!(sandbox_jobs(&f).await.len(), 4);
+    assert_eq!(sandbox_jobs(&f).await.len(), 6);
 
     // A later trunk move queues the exact old and new commit IDs.
     let mut objects = Objects::new();
@@ -980,7 +984,7 @@ async fn the_indexer_queues_sandbox_jobs_for_accepted_moves() {
             hex::encode(&t2)
         ))
     );
-    assert_eq!(jobs.len(), 4);
+    assert_eq!(jobs.len(), 6);
 
     // Without sandbox CI (the test harness default) no job is queued, though the revision is
     // still recorded.
@@ -991,7 +995,7 @@ async fn the_indexer_queues_sandbox_jobs_for_accepted_moves() {
         .await
         .unwrap();
     assert_eq!(f.revisions(2).await.last().unwrap().version, 4);
-    assert_eq!(sandbox_jobs(&f).await.len(), 5);
+    assert_eq!(sandbox_jobs(&f).await.len(), 7);
 }
 
 /// Whether the project pins `id`.

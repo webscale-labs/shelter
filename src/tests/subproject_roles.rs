@@ -542,7 +542,11 @@ async fn a_wiki_never_waits_for_checks_and_queues_none() {
     // The parent and its wiki get the same trunk and proposal, with sandbox CI on.
     for (path, checks, expected) in [
         (WIKI, "not_required", &[][..]),
-        (PARENT, "not_configured", &["nea/shelter|trunk", "nea/shelter|proposal"][..]),
+        (
+            PARENT,
+            "not_configured",
+            &["nea/shelter|trunk", "nea/shelter|proposal", "nea/shelter|eval"][..],
+        ),
     ] {
         f.0.path = path;
         let project = f.project().await;

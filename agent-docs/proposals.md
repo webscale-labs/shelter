@@ -274,6 +274,17 @@ check` for its exact tip. The **Checks** tab opens on that tip; maintainers can 
 rerun checks or select a different merge-group boundary. Results do not transfer to a new commit.
 A commit without a `flake.nix` at its root has nothing to run, so its check passes and the log says so.
 
+The same push queues an evaluation of the tip (`kind = 'eval'` with `proposal_number`, unless a job
+has evaluated the commit), without which the **Nix impact** card has no outputs to compare. It is a job
+of its own, so it neither delays nor changes the check. It runs after checks, trunk jobs and the
+evaluations that visits to the Flake page queue, and doesn't count toward the limit of those.
+
+The card also compares what evaluating the tip and trunk cost (`EvalCost`): allocated bytes, thunks and
+function calls. The guest puts them into the manifest as `stats`, and Shelter keeps them in
+`sandbox_jobs.eval_stats`. They don't vary with the load of the host, as times do. They are compared only
+between jobs with the same `image_id` and `target_system`, and a partial evaluation stores none. The card
+never affects the checks or merging.
+
 A push or merge that moves the default bookmark queues a separate job: Nix evaluates the new tree,
 builds added or changed `x86_64-linux` package derivations, and runs flake checks. The old tree's
 manifest comes from the finished job that evaluated it with the same guest image

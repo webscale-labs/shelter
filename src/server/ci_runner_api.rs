@@ -424,14 +424,16 @@ async fn try_claim_job(
     systems: &[String],
     labels: &[String],
 ) -> anyhow::Result<Option<ClaimedJob>> {
-    // Load up to 64 queued candidates in priority order (trunk/proposal before eval).
+    // Load up to 64 queued candidates in priority order (trunk/proposal, then evaluations for page
+    // visits, then those of proposal tips).
     let candidates = LeasedJobRow::find_by_statement(statement(
         "SELECT id, project_id, kind, commit_id, before_commit, proposal_id, proposal_number,
                 status, target_system, required_labels, runner_id, lease_token_hash, attempt
          FROM sandbox_jobs
          WHERE status = 'queued'
            AND (?1 IS NULL OR project_id = ?1)
-         ORDER BY CASE WHEN kind IN ('trunk', 'proposal') THEN 0 ELSE 1 END, id ASC
+         ORDER BY CASE WHEN kind IN ('trunk', 'proposal') THEN 0
+                       WHEN proposal_number IS NULL THEN 1 ELSE 2 END, id ASC
          LIMIT 64",
         [runner.scope_project_id.clone().into()],
     ))
@@ -921,6 +923,7 @@ pub async fn handle_complete(
                  log = ?,
                  image_id = ?,
                  build_graph = ?,
+                 eval_stats = ?,
                  lease_expires_at = NULL
              WHERE id = ? AND status = 'running'",
             [
@@ -930,6 +933,10 @@ pub async fn handle_complete(
                 log.as_str().into(),
                 image.into(),
                 valid_graph_json.as_deref().into(),
+                parsed_manifest
+                    .as_ref()
+                    .and_then(ci_automation::Manifest::stats_json)
+                    .into(),
                 job.id.into(),
             ],
         ))
@@ -1397,6 +1404,7 @@ mod tests {
         // Complete the job with the manifest referencing that derivation
         let manifest_json = serde_json::json!({
             "description": "demo",
+            "stats": { "allocated_bytes": 1, "thunks": 2, "function_calls": 3 },
             "outputs": [{
                 "kind": "packages",
                 "system": "aarch64-linux",
@@ -1441,6 +1449,24 @@ mod tests {
         .await;
         assert_eq!(retry_status, StatusCode::OK);
 
+        // The stats of the evaluation came with its manifest
+        let eval_stats: Option<String> = f
+            .state
+            .db
+            .query_one_raw(statement(
+                "SELECT eval_stats FROM sandbox_jobs WHERE id = ?",
+                [claimed.job_id.parse::<i64>().unwrap().into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(
+            eval_stats.as_deref(),
+            Some(r#"{"allocatedBytes":1,"thunks":2,"functionCalls":3}"#)
+        );
+
         // Verify shelter_builds recorded the aarch64-linux package
         let project = f.project().await;
         let builds = project
@@ -1452,6 +1478,54 @@ mod tests {
         assert_eq!(builds[0].system, "aarch64-linux");
         assert_eq!(builds[0].attr, "default");
         assert_eq!(builds[0].store_path, out_path);
+    }
+
+    #[tokio::test]
+    async fn runners_evaluate_visited_pages_before_proposal_tips() {
+        let f = ProjectFixture::new("alice/order").await;
+        let project_id = rows::project_id(&*f.project().await);
+        let runner = ci_runners::create_runner(
+            &f.state.db,
+            None,
+            "order",
+            &["x86_64-linux".into()],
+            &[],
+            4,
+            f.alice.user.id.as_str(),
+        )
+        .await
+        .unwrap();
+        for (kind, commit, proposal) in [
+            ("eval", "tip", Some(1)),
+            ("eval", "visit", None),
+            ("trunk", "trunk", None),
+        ] {
+            f.state
+                .db
+                .execute_raw(statement(
+                    "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, proposal_number)
+                     VALUES (?1, ?2, ?3, ?3, ?4)",
+                    [
+                        project_id.as_str().into(),
+                        kind.into(),
+                        commit.into(),
+                        proposal.into(),
+                    ],
+                ))
+                .await
+                .unwrap();
+        }
+        let row = ci_runners::find_by_token(&f.state.db, &runner.token)
+            .await
+            .unwrap()
+            .unwrap();
+        for expected in ["trunk", "visit", "tip"] {
+            let job = try_claim_job(&f.state, &row, &["x86_64-linux".into()], &[])
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.commit_id, expected);
+        }
     }
 
     #[tokio::test]

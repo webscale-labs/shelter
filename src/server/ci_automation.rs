@@ -62,11 +62,17 @@ pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              log TEXT,
              image_id TEXT,
              build_graph TEXT,
+             eval_stats TEXT,
              UNIQUE (project_id, kind, job_key)
          )",
         [],
     )).await?;
-    ci::add_missing_columns(db, "sandbox_jobs", &["image_id", "build_graph"]).await?;
+    ci::add_missing_columns(
+        db,
+        "sandbox_jobs",
+        &["image_id", "build_graph", "eval_stats"],
+    )
+    .await?;
     for index in [
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_queued ON sandbox_jobs (kind, id) WHERE status = 'queued'",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_commit ON sandbox_jobs (project_id, commit_id, kind, id)",
@@ -116,6 +122,9 @@ pub(crate) async fn queue_trunk(
     Ok(())
 }
 
+/// Queues the checks of a proposal's new tip, and its evaluation, which the Nix impact card compares
+/// with trunk's. `local` says whether this server runs jobs itself.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn queue_proposal(
     tx: &impl ConnectionTrait,
     project: &ProjectId,
@@ -124,6 +133,7 @@ pub(crate) async fn queue_proposal(
     commit: &str,
     base: &str,
     version: i32,
+    local: bool,
 ) -> Result<(), DbErr> {
     let systems = super::ci_runners::eligible_systems_conn(tx, project, true).await?;
     for system in systems {
@@ -148,7 +158,52 @@ pub(crate) async fn queue_proposal(
         ))
         .await?;
     }
+    queue_evaluation(tx, project, commit, Some(number), local).await?;
     Ok(())
+}
+
+/// Queues an evaluation of `commit`, unless a job has evaluated it or will. Returns whether it did.
+///
+/// `proposal` is the number of the proposal whose tip it is, or `None` for a page visit. Page visits
+/// run first, and only they are refused when the queue is full. The row's `proposal_id` stays empty:
+/// it marks the jobs that run a proposal's checks.
+async fn queue_evaluation(
+    db: &impl ConnectionTrait,
+    project: &ProjectId,
+    commit: &str,
+    proposal: Option<i32>,
+    local: bool,
+) -> Result<bool, DbErr> {
+    let systems = super::ci_runners::eligible_systems_conn(db, project, local).await?;
+    let target_system = systems
+        .iter()
+        .find(|s| s.as_str() == BUILD_SYSTEM)
+        .or_else(|| systems.first())
+        .map_or(BUILD_SYSTEM, String::as_str);
+    let inserted = db
+        .execute_raw(statement(
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, proposal_number)
+             SELECT ?1, 'eval', ?3, ?2, ?5, ?6
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM sandbox_jobs WHERE project_id = ?1 AND commit_id = ?2
+                 AND (kind = 'trunk' OR (kind = 'eval' AND (job_key = ?3 OR status = 'passed')))
+             )
+             AND (?6 IS NOT NULL OR ?4 > (
+                 SELECT count(*) FROM sandbox_jobs
+                 WHERE kind = 'eval' AND status = 'queued' AND proposal_number IS NULL
+             ))
+             ON CONFLICT (project_id, kind, job_key) DO NOTHING",
+            [
+                project.as_str().into(),
+                commit.into(),
+                evaluation_key(commit).into(),
+                MAX_QUEUED_EVALUATIONS.into(),
+                target_system.into(),
+                proposal.into(),
+            ],
+        ))
+        .await?;
+    Ok(inserted.rows_affected() > 0)
 }
 
 #[treat::schema(rename_all = "snake_case")]
@@ -227,6 +282,33 @@ fn is_built(kind: &str, system: Option<&str>) -> bool {
     kind == PACKAGES && system == Some(BUILD_SYSTEM)
 }
 
+/// What Nix did to evaluate a revision. Unlike its time, this depends only on the code and on Nix,
+/// so evaluations by the same guest image can be compared.
+#[treat::schema]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvalStats {
+    pub allocated_bytes: i64,
+    pub thunks: i64,
+    pub function_calls: i64,
+}
+
+impl EvalStats {
+    /// The stats a guest reported. The guest ran project code, so anything but counts that a browser
+    /// can represent is dropped.
+    fn from_guest(stats: &serde_json::Value) -> Option<Self> {
+        const MAX: i64 = (1 << 53) - 1;
+        let count = |name| {
+            let count = stats.get(name)?.as_i64()?;
+            (0..=MAX).contains(&count).then_some(count)
+        };
+        Some(Self {
+            allocated_bytes: count("allocated_bytes")?,
+            thunks: count("thunks")?,
+            function_calls: count("function_calls")?,
+        })
+    }
+}
+
 #[derive(Default, serde::Serialize)]
 pub(super) struct Manifest {
     pub(super) description: Option<String>,
@@ -234,6 +316,18 @@ pub(super) struct Manifest {
     pub(super) outputs: Vec<FlakeOutput>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) drvs: BTreeMap<String, DrvSnapshot>,
+    /// Stored in `sandbox_jobs.eval_stats`, not in the manifest. `None` for a partial evaluation: it
+    /// did less work, which would look like an improvement.
+    #[serde(skip)]
+    stats: Option<EvalStats>,
+}
+
+impl Manifest {
+    /// The value of `sandbox_jobs.eval_stats`.
+    pub(super) fn stats_json(&self) -> Option<String> {
+        self.stats
+            .and_then(|stats| serde_json::to_string(&stats).ok())
+    }
 }
 
 /// Deserialization wire struct that stays backward-compatible with manifests written before
@@ -248,6 +342,8 @@ struct RawManifest {
     outputs: Vec<RawFlakeOutput>,
     #[serde(default)]
     drvs: BTreeMap<String, DrvSnapshot>,
+    #[serde(default)]
+    stats: Option<serde_json::Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -287,13 +383,44 @@ impl From<RawManifest> for Manifest {
         } else {
             raw.eval_status
         };
+        let stats = match eval_status {
+            EvalStatus::Complete => raw.stats.as_ref().and_then(EvalStats::from_guest),
+            EvalStatus::Partial => None,
+        };
         Self {
             description: raw.description,
             eval_status,
             outputs,
             drvs: raw.drvs,
+            stats,
         }
     }
+}
+
+/// Reads `sandbox_jobs.changes`: [`FlakeChange`]s, of which older jobs stored fewer fields.
+fn stored_changes(json: &str) -> Result<Vec<FlakeChange>, serde_json::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct StoredChange {
+        kind: String,
+        system: Option<String>,
+        name: String,
+        change: Change,
+        #[serde(default)]
+        drv_diff: Option<DrvDiff>,
+    }
+    let changes: Vec<StoredChange> = serde_json::from_str(json)?;
+    Ok(changes
+        .into_iter()
+        .map(|item| FlakeChange {
+            kind: item.kind,
+            system: item.system,
+            name: item.name,
+            change: item.change,
+            closure_diff: None,
+            drv_diff: item.drv_diff,
+        })
+        .collect())
 }
 
 pub(super) fn decode_stored_manifest(json: &str) -> Result<Manifest, serde_json::Error> {
@@ -422,34 +549,12 @@ impl Revision {
             .transpose()
             .map_err(invalid)?
             .unwrap_or_default();
-        #[derive(serde::Deserialize)]
-        struct StoredChange {
-            kind: String,
-            system: Option<String>,
-            name: String,
-            change: Change,
-            #[serde(default)]
-            drv_diff: Option<DrvDiff>,
-        }
-        let mut changes: Option<Vec<FlakeChange>> = row
+        let mut changes = row
             .changes
             .as_deref()
-            .map(serde_json::from_str::<Vec<StoredChange>>)
+            .map(stored_changes)
             .transpose()
-            .map_err(invalid)?
-            .map(|items| {
-                items
-                    .into_iter()
-                    .map(|item| FlakeChange {
-                        kind: item.kind,
-                        system: item.system,
-                        name: item.name,
-                        change: item.change,
-                        closure_diff: None,
-                        drv_diff: item.drv_diff,
-                    })
-                    .collect()
-            });
+            .map_err(invalid)?;
         let project = state.registry.get(&self.path).await.ok();
         let new_snaps = match &project {
             Some(project) => project
@@ -674,8 +779,54 @@ pub async fn closure_snapshot(
     Ok(Some(snap.to_view()))
 }
 
+/// The evaluation cost of a proposal commit and of trunk, by the same guest image and for the same
+/// system.
+#[treat::schema]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvalCost {
+    pub before: EvalStats,
+    pub after: EvalStats,
+}
+
+/// What evaluating `head` and `base` cost, if finished jobs recorded both under equal conditions.
+async fn eval_cost(
+    db: &DatabaseConnection,
+    project: &str,
+    base: &str,
+    head: &str,
+) -> Result<Option<EvalCost>, DbErr> {
+    let Some(row) = db
+        .query_one_raw(statement(
+            "SELECT b.eval_stats, h.eval_stats FROM sandbox_jobs h
+             JOIN sandbox_jobs b ON b.project_id = h.project_id
+                 AND b.image_id = h.image_id AND b.target_system = h.target_system
+             WHERE h.project_id = ?1 AND h.commit_id = ?3 AND b.commit_id = ?2
+                 AND h.eval_stats IS NOT NULL AND b.eval_stats IS NOT NULL
+                 AND h.status IN ('passed', 'failed', 'timed_out')
+                 AND b.status IN ('passed', 'failed', 'timed_out')
+             ORDER BY h.target_system = ?4 DESC, h.id DESC, b.id DESC LIMIT 1",
+            [
+                project.into(),
+                base.into(),
+                head.into(),
+                BUILD_SYSTEM.into(),
+            ],
+        ))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let stats = |index| -> Result<Option<EvalStats>, DbErr> {
+        let json: String = row.try_get_by_index(index)?;
+        Ok(serde_json::from_str(&json).ok())
+    };
+    Ok(stats(0)?
+        .zip(stats(1)?)
+        .map(|(before, after)| EvalCost { before, after }))
+}
+
 /// Combined Nix impact of a proposal commit against the project's default bookmark (`trunk()`):
-/// lockfile changes, evaluated output changes, and runtime closure deltas.
+/// lockfile changes, evaluated output changes, evaluation cost, and runtime closure deltas.
 #[treat::schema]
 pub struct ProposalNixImpact {
     pub base_commit: Option<String>,
@@ -684,6 +835,10 @@ pub struct ProposalNixImpact {
     pub lock_diffs: Vec<LockFileDiff>,
     pub output_changes: Option<Vec<FlakeChange>>,
     pub head_eval_errors: i64,
+    /// Null unless both revisions were evaluated completely and under equal conditions.
+    pub eval_cost: Option<EvalCost>,
+    /// Whether an evaluation of the commit is queued or running, so asking again will show more.
+    pub evaluating: bool,
 }
 
 /// Computes the Nix impact (lockfile diffs, evaluated output changes, and closure deltas) of
@@ -811,6 +966,29 @@ pub async fn proposal_nix_impact(
         }
     }
 
+    let eval_cost = match &base_hex {
+        Some(base) => eval_cost(&state.db, &project_type_id, base, &head_hex).await?,
+        None => None,
+    };
+    // Without a runner, a queued job stays queued: do not make the page wait for it.
+    let evaluating = head_manifest.is_none()
+        && state
+            .db
+            .query_one_raw(statement(
+                "SELECT 1 FROM sandbox_jobs
+                 WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'eval')
+                 AND status IN ('queued', 'running') LIMIT 1",
+                [project_type_id.as_str().into(), head_hex.as_str().into()],
+            ))
+            .await?
+            .is_some()
+        && (state.ci.is_some()
+            || super::ci_runners::has_enabled_runner(
+                &state.db,
+                Some(&crate::server::proposals::rows::project_id(project)),
+            )
+            .await?);
+
     Ok(ProposalNixImpact {
         base_commit: base_hex,
         head_commit: head_hex,
@@ -818,6 +996,8 @@ pub async fn proposal_nix_impact(
         lock_diffs,
         output_changes,
         head_eval_errors,
+        eval_cost,
+        evaluating,
     })
 }
 
@@ -1075,38 +1255,18 @@ pub async fn evaluate_flake(
             ),
         ));
     }
-    let systems =
-        super::ci_runners::eligible_systems(&state.db, &project_id, state.ci.is_some()).await?;
-    let target_system = systems
-        .iter()
-        .find(|s| s.as_str() == BUILD_SYSTEM)
-        .or_else(|| systems.first())
-        .map(String::as_str)
-        .unwrap_or(BUILD_SYSTEM);
-    let inserted = state
-        .db
-        .execute_raw(statement(
-            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
-             SELECT ?1, 'eval', ?3, ?2, ?5
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM sandbox_jobs WHERE project_id = ?1 AND commit_id = ?2
-                 AND (kind = 'trunk' OR (kind = 'eval' AND (job_key = ?3 OR status = 'passed')))
-             )
-             AND (SELECT count(*) FROM sandbox_jobs WHERE kind = 'eval' AND status = 'queued') < ?4
-             ON CONFLICT (project_id, kind, job_key) DO NOTHING",
-            [
-                revision.project_id.as_str().into(),
-                revision.commit.as_str().into(),
-                evaluation_key(&revision.commit).into(),
-                MAX_QUEUED_EVALUATIONS.into(),
-                target_system.into(),
-            ],
-        ))
-        .await?;
-    if inserted.rows_affected() > 0 {
+    let queued = queue_evaluation(
+        &state.db,
+        &project_id,
+        &revision.commit,
+        None,
+        state.ci.is_some(),
+    )
+    .await?;
+    if queued {
         state.runner_hub.notify_jobs();
     }
-    if inserted.rows_affected() == 0 && revision.recorded(state).await?.is_none() {
+    if !queued && revision.recorded(state).await?.is_none() {
         return Ok(FlakeEvaluation::empty(
             EvaluationStatus::Error,
             Some("The evaluation queue is full. Reload this page to try again.".into()),
@@ -1168,7 +1328,7 @@ async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr>
              (SELECT id FROM sandbox_jobs
               WHERE kind = 'eval' AND status = 'queued'
                 AND target_system = ?1 AND required_labels = '[]'
-              ORDER BY id LIMIT 1)
+              ORDER BY proposal_number IS NOT NULL, id LIMIT 1)
          )",
         [BUILD_SYSTEM.into()],
     ))
@@ -1205,7 +1365,7 @@ async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr>
     state
         .db
         .execute_raw(statement(
-            "UPDATE sandbox_jobs SET status = ?, manifest = ?, changes = ?, log = ?, image_id = ?, build_graph = ?
+            "UPDATE sandbox_jobs SET status = ?, manifest = ?, changes = ?, log = ?, image_id = ?, build_graph = ?, eval_stats = ?
              WHERE id = ?",
             [
                 sea_orm::ActiveEnum::to_value(&result.status).into(),
@@ -1214,6 +1374,7 @@ async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr>
                 result.log.into(),
                 image.into(),
                 result.build_graph.into(),
+                result.eval_stats.into(),
                 job.id.into(),
             ],
         ))
@@ -1228,6 +1389,7 @@ struct Outcome {
     changes: Option<String>,
     log: String,
     build_graph: Option<String>,
+    eval_stats: Option<String>,
 }
 
 impl Outcome {
@@ -1238,6 +1400,7 @@ impl Outcome {
             manifest: None,
             changes: None,
             build_graph: None,
+            eval_stats: None,
         }
     }
 }
@@ -1298,6 +1461,7 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
                 .transpose()?,
             log: ci::NO_FLAKE.into(),
             build_graph: None,
+            eval_stats: None,
         });
     }
     let access = if trunk {
@@ -1328,6 +1492,7 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
                     manifest: None,
                     changes: None,
                     build_graph,
+                    eval_stats: None,
                 });
             }
         };
@@ -1374,6 +1539,7 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
         };
         Ok(Outcome {
             status,
+            eval_stats: manifest.stats_json(),
             manifest: Some(serde_json::to_string(&manifest)?),
             changes: changes
                 .map(|changes| serde_json::to_string(&changes))
@@ -1841,6 +2007,7 @@ mod tests {
 
     fn manifest(packages: &[(&str, &str, &str)]) -> Manifest {
         Manifest {
+            stats: None,
             description: None,
             eval_status: EvalStatus::Complete,
             drvs: BTreeMap::new(),
@@ -1996,6 +2163,126 @@ mod tests {
             assert_eq!(saved("two", &commit, "image").await, None, "{index}");
         }
         assert_eq!(saved("one", "commit", "image").await, None);
+    }
+
+    #[test]
+    fn only_a_complete_evaluation_with_sound_counts_has_stats() {
+        let stats = |stats: serde_json::Value, error: Option<&str>| {
+            let manifest = serde_json::json!({
+                "stats": stats,
+                "outputs": [{ "kind": "checks", "system": BUILD_SYSTEM, "name": "a", "error": error }],
+            });
+            let manifest = parse_manifest(manifest.to_string().as_bytes()).unwrap();
+            // The column holds them, so that the manifest does not depend on them.
+            assert!(!serde_json::to_string(&manifest).unwrap().contains("thunks"));
+            manifest.stats_json()
+        };
+        let good =
+            serde_json::json!({ "allocated_bytes": 3, "thunks": 0, "function_calls": 1_i64 << 40 });
+        let stored: EvalStats = serde_json::from_str(&stats(good.clone(), None).unwrap()).unwrap();
+        assert_eq!(
+            stored,
+            EvalStats {
+                allocated_bytes: 3,
+                thunks: 0,
+                function_calls: 1 << 40
+            }
+        );
+        assert_eq!(stats(good, Some("boom")), None);
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("x"),
+            serde_json::json!({ "thunks": 1 }),
+            serde_json::json!({ "allocated_bytes": -1, "thunks": 0, "function_calls": 0 }),
+            serde_json::json!({ "allocated_bytes": 1_i64 << 53, "thunks": 0, "function_calls": 0 }),
+            serde_json::json!({ "allocated_bytes": 1.5, "thunks": 0, "function_calls": 0 }),
+        ] {
+            assert_eq!(stats(bad.clone(), None), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn costs_are_compared_only_under_equal_conditions() {
+        let db = database().await;
+        ci::sync_schema(&db).await.unwrap();
+        super::super::ci_runners::sync_schema(&db).await.unwrap();
+        let stats = |count: i64| EvalStats {
+            allocated_bytes: count,
+            thunks: count,
+            function_calls: count,
+        };
+        let insert = async |kind: &str,
+                            commit: &str,
+                            status: &str,
+                            image: &str,
+                            system: &str,
+                            count| {
+            db.execute_raw(statement(
+                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, status, image_id, target_system, eval_stats)
+                 VALUES ('one', ?1, ?2 || ?4 || ?5, ?2, ?3, ?4, ?5, ?6)",
+                [
+                    kind.into(),
+                    commit.into(),
+                    status.into(),
+                    image.into(),
+                    system.into(),
+                    serde_json::to_string(&stats(count)).unwrap().into(),
+                ],
+            ))
+            .await
+            .unwrap();
+        };
+        let arm = "aarch64-linux";
+        insert("trunk", "base", "failed", "new", BUILD_SYSTEM, 10).await;
+        insert("trunk", "base", "passed", "new", arm, 20).await;
+        insert("eval", "same", "passed", "new", BUILD_SYSTEM, 11).await;
+        insert("eval", "arm", "passed", "new", arm, 21).await;
+        insert("eval", "old-image", "passed", "old", BUILD_SYSTEM, 12).await;
+        insert("eval", "broken", "error", "new", BUILD_SYSTEM, 13).await;
+        for (head, expected) in [
+            ("same", Some((10, 11))),
+            ("arm", Some((20, 21))),
+            ("old-image", None),
+            ("broken", None),
+            ("missing", None),
+        ] {
+            let expected = expected.map(|(before, after)| EvalCost {
+                before: stats(before),
+                after: stats(after),
+            });
+            assert_eq!(
+                eval_cost(&db, "one", "base", head).await.unwrap(),
+                expected,
+                "{head}"
+            );
+            assert_eq!(
+                eval_cost(&db, "two", "base", head).await.unwrap(),
+                None,
+                "{head}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn proposal_evaluations_leave_the_queue_to_page_visits() {
+        let f = crate::tests::fixture::ProjectFixture::new("alice/evals").await;
+        let db = &f.state.db;
+        let project = crate::server::proposals::rows::project_id(&*f.project().await);
+        let queue = async |commit: String, proposal: Option<i32>| {
+            queue_evaluation(db, &project, &commit, proposal, true)
+                .await
+                .unwrap()
+        };
+        let cap = i32::try_from(MAX_QUEUED_EVALUATIONS).unwrap();
+        for n in 0..=cap {
+            assert!(queue(format!("tip-{n}"), Some(n)).await);
+        }
+        assert!(!queue("tip-0".into(), None).await, "already queued");
+        for n in 0..cap {
+            assert!(queue(format!("visit-{n}"), None).await);
+        }
+        assert!(!queue("visit-more".into(), None).await, "full");
+        assert!(queue("tip-more".into(), Some(1)).await);
     }
 
     #[tokio::test]
@@ -2190,6 +2477,16 @@ mod tests {
         assert_eq!(diff.env_changes[0].key, "version");
         assert_eq!(diff.env_changes[0].old_value.as_deref(), Some("1.0"));
         assert_eq!(diff.env_changes[0].new_value.as_deref(), Some("1.1"));
+
+        // A job stores the changes and the Flake page reads them back.
+        let stored = serde_json::to_string(&changes).unwrap();
+        let read = stored_changes(&stored).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), stored);
+        assert_eq!(read[0].drv_diff.as_ref().unwrap().env_changes.len(), 1);
+        // Older jobs stored no diffs.
+        let old = r#"[{"kind":"packages","system":null,"name":"app","change":"modified"}]"#;
+        let read = stored_changes(old).unwrap();
+        assert!(read[0].drv_diff.is_none() && read[0].closure_diff.is_none());
     }
 
     #[tokio::test]

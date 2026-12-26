@@ -755,6 +755,7 @@ impl Run<'_> {
                             &latest.head,
                             &latest.base,
                             latest.version,
+                            self.state.ci.is_some(),
                         )
                         .await?;
                         queued_any = true;
