@@ -37,6 +37,7 @@ pub struct AppState {
     pub db: DatabaseConnection,
     pub(crate) work_item_search: server::work_item_search::WorkItemSearch,
     pub(crate) ci: Option<Arc<server::ci::Runner>>,
+    pub(crate) runner_hub: server::ci_runner_api::CiRunnerHub,
     /// The project binary caches' signing key and metadata.
     pub(crate) nix_cache: Arc<server::nix_cache::Cache>,
     /// Signs the commits the server writes for users.
@@ -377,6 +378,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
         db,
         work_item_search,
         ci,
+        runner_hub: server::ci_runner_api::CiRunnerHub::new(),
         nix_cache,
         signer,
         auth: auth_service,
@@ -386,6 +388,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     projects::reconcile(&state).await?;
     server::proposals::indexer::reconcile(&state).await?;
     server::ci_automation::spawn(&state);
+    server::ci_runner_api::spawn_lease_reaper(state.clone());
     server::settings_deletion::spawn_due_janitor(state.clone());
     server::lock_update::spawn_scheduler(state.clone());
 

@@ -201,12 +201,12 @@ fn is_built(kind: &str, system: Option<&str>) -> bool {
 }
 
 #[derive(Default, serde::Serialize)]
-struct Manifest {
-    description: Option<String>,
-    eval_status: EvalStatus,
-    outputs: Vec<FlakeOutput>,
+pub(super) struct Manifest {
+    pub(super) description: Option<String>,
+    pub(super) eval_status: EvalStatus,
+    pub(super) outputs: Vec<FlakeOutput>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    drvs: BTreeMap<String, DrvSnapshot>,
+    pub(super) drvs: BTreeMap<String, DrvSnapshot>,
 }
 
 /// Deserialization wire struct that stays backward-compatible with manifests written before
@@ -269,7 +269,7 @@ impl From<RawManifest> for Manifest {
     }
 }
 
-fn decode_stored_manifest(json: &str) -> Result<Manifest, serde_json::Error> {
+pub(super) fn decode_stored_manifest(json: &str) -> Result<Manifest, serde_json::Error> {
     serde_json::from_str::<RawManifest>(json).map(Manifest::from)
 }
 
@@ -358,7 +358,15 @@ impl Revision {
         else {
             return Ok(None);
         };
-        if state.ci.is_none() && matches!(row.status, CheckStatus::Queued | CheckStatus::Running) {
+        let has_remote = if let Ok(pid) = ProjectId::parse(&self.project_id) {
+            super::ci_runners::has_enabled_runner(&state.db, Some(&pid)).await?
+        } else {
+            false
+        };
+        if state.ci.is_none()
+            && !has_remote
+            && matches!(row.status, CheckStatus::Queued | CheckStatus::Running)
+        {
             return Ok(Some(FlakeEvaluation::empty(
                 EvaluationStatus::Disabled,
                 None,
@@ -982,7 +990,10 @@ pub async fn evaluate_flake(
             Some("The flake of a wiki is not evaluated.".into()),
         ));
     }
-    if state.ci.is_none() {
+    let project_id = ProjectId::parse(&revision.project_id)
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let has_remote = super::ci_runners::has_enabled_runner(&state.db, Some(&project_id)).await?;
+    if state.ci.is_none() && !has_remote {
         return Ok(FlakeEvaluation::empty(EvaluationStatus::Disabled, None));
     }
     let snapshot = state.registry.snapshot(&revision.path).await?;
@@ -995,11 +1006,19 @@ pub async fn evaluate_flake(
             ),
         ));
     }
+    let systems =
+        super::ci_runners::eligible_systems(&state.db, &project_id, state.ci.is_some()).await?;
+    let target_system = systems
+        .iter()
+        .find(|s| s.as_str() == BUILD_SYSTEM)
+        .or_else(|| systems.first())
+        .map(String::as_str)
+        .unwrap_or(BUILD_SYSTEM);
     let inserted = state
         .db
         .execute_raw(statement(
-            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id)
-             SELECT ?1, 'eval', ?3, ?2
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
+             SELECT ?1, 'eval', ?3, ?2, ?5
              WHERE NOT EXISTS (
                  SELECT 1 FROM sandbox_jobs WHERE project_id = ?1 AND commit_id = ?2
                  AND (kind = 'trunk' OR (kind = 'eval' AND (job_key = ?3 OR status = 'passed')))
@@ -1011,9 +1030,13 @@ pub async fn evaluate_flake(
                 revision.commit.as_str().into(),
                 evaluation_key(&revision.commit).into(),
                 MAX_QUEUED_EVALUATIONS.into(),
+                target_system.into(),
             ],
         ))
         .await?;
+    if inserted.rows_affected() > 0 {
+        state.runner_hub.notify_jobs();
+    }
     if inserted.rows_affected() == 0 && revision.recorded(state).await?.is_none() {
         return Ok(FlakeEvaluation::empty(
             EvaluationStatus::Error,
@@ -1070,11 +1093,21 @@ async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr>
     let Some(job) = Job::find_by_statement(statement(
         "SELECT id, project_id, kind, commit_id, before_commit, proposal_id
          FROM sandbox_jobs WHERE id = coalesce(
-             (SELECT min(id) FROM sandbox_jobs WHERE kind IN ('trunk', 'proposal') AND status = 'queued'),
-             (SELECT id FROM sandbox_jobs WHERE kind = 'eval' AND status = 'queued' ORDER BY id LIMIT 1)
+             (SELECT min(id) FROM sandbox_jobs
+              WHERE kind IN ('trunk', 'proposal') AND status = 'queued'
+                AND target_system = ?1 AND required_labels = '[]'),
+             (SELECT id FROM sandbox_jobs
+              WHERE kind = 'eval' AND status = 'queued'
+                AND target_system = ?1 AND required_labels = '[]'
+              ORDER BY id LIMIT 1)
          )",
-        [],
-    )).one(&state.db).await? else { return Ok(false) };
+        [BUILD_SYSTEM.into()],
+    ))
+    .one(&state.db)
+    .await?
+    else {
+        return Ok(false);
+    };
     let Ok(_permit) = runner.slot.acquire().await else {
         return Ok(false);
     };
@@ -1287,13 +1320,13 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
 
 /// A store path a trunk build published: enough to pin it as a release download and construct its
 /// runtime closure snapshot.
-struct Published {
-    store_path: String,
-    nar_hash: String,
-    nar_sha256: String,
-    nar_size: i64,
-    deriver: Option<String>,
-    references: Vec<String>,
+pub(super) struct Published {
+    pub(super) store_path: String,
+    pub(super) nar_hash: String,
+    pub(super) nar_sha256: String,
+    pub(super) nar_size: i64,
+    pub(super) deriver: Option<String>,
+    pub(super) references: Vec<String>,
 }
 
 /// Exports the built packages and their runtime closures from the guest and publishes them to
@@ -1326,7 +1359,7 @@ async fn publish_cache(
 }
 
 /// Publishes the entries of a validated export, as [`publish_cache`] says.
-async fn publish_bundle(
+pub(super) async fn publish_bundle(
     cache: &nix_cache::Cache,
     project: &Project,
     bundle: Arc<Bundle>,
@@ -1392,7 +1425,7 @@ async fn blocking<T: Send + 'static>(
 /// attribute and system. Only a top-level package output is recorded: its deriver is the
 /// manifest output's derivation, so runtime-closure entries (which share no such deriver) are
 /// skipped.
-async fn record_published(
+pub(super) async fn record_published(
     project: &Project,
     commit: &str,
     manifest: &Manifest,
@@ -1454,6 +1487,23 @@ async fn record_published(
             .context("record the build's closure snapshots")?;
     }
     Ok(())
+}
+
+pub(super) async fn saved_manifest_for_commit(
+    db: &DatabaseConnection,
+    project: &str,
+    commit: &str,
+) -> Result<Option<String>, DbErr> {
+    db.query_one_raw(statement(
+        "SELECT manifest FROM sandbox_jobs
+         WHERE project_id = ? AND commit_id = ? AND kind IN ('trunk', 'eval')
+         AND status IN ('passed', 'failed', 'timed_out') AND manifest IS NOT NULL
+         ORDER BY id DESC LIMIT 1",
+        [project.into(), commit.into()],
+    ))
+    .await?
+    .map(|row| row.try_get_by_index(0))
+    .transpose()
 }
 
 /// The manifest a finished job of `project` saved for `commit` under the guest image `image`. It
@@ -1552,7 +1602,7 @@ async fn has_evaluable_nix(snapshot: &Snapshot, id: &CommitId) -> ApiResult<bool
     Ok(false)
 }
 
-fn parse_manifest(bytes: &[u8]) -> anyhow::Result<Manifest> {
+pub(super) fn parse_manifest(bytes: &[u8]) -> anyhow::Result<Manifest> {
     let mut manifest: Manifest = serde_json::from_slice::<RawManifest>(bytes)
         .context("Invalid flake output manifest")?
         .into();
@@ -1645,7 +1695,7 @@ fn identities(manifest: &Manifest) -> BTreeMap<(&str, Option<&str>, &str), Optio
         .collect()
 }
 
-fn compare(old: &Manifest, new: &Manifest) -> Vec<FlakeChange> {
+pub(super) fn compare(old: &Manifest, new: &Manifest) -> Vec<FlakeChange> {
     let before = identities(old);
     let after = identities(new);
     let entry = |(kind, system, name): (&str, Option<&str>, &str),

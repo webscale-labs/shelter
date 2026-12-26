@@ -1,0 +1,1543 @@
+//! Server-side HTTP dispatcher for remote `shelter-runner` daemons (`/api/v1/runner/*`).
+//!
+//! Responsibilities:
+//! - Long-polling job dispatch (`POST /api/v1/runner/poll`) with strict project-scope, Nix
+//!   `system`, and capability label matching.
+//! - Deterministic commit checkout archive streaming (`GET /api/v1/runner/jobs/{id}/source`).
+//! - Lease heartbeats and cancellation signaling (`POST /api/v1/runner/jobs/{id}/heartbeat`).
+//! - Live log & build graph streaming into browser SSE (`/api/ci/events`)
+//!   (`POST /api/v1/runner/jobs/{id}/progress`).
+//! - Host-validated, host-signed NAR binary cache ingest for trunk builds only
+//!   (`POST /api/v1/runner/jobs/{id}/artifacts`).
+//! - Idempotent job completion (`POST /api/v1/runner/jobs/{id}/complete`).
+//! - Background lease reaper (`spawn_lease_reaper`) that requeues crashed/silent runners up to
+//!   `MAX_LEASE_ATTEMPTS` before marking the job `error`.
+
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt as _;
+use jj_lib::backend::CommitId;
+use parking_lot::Mutex;
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
+use shelter_proto::runner::{
+    ArtifactUploadResponse, ClaimedJob, CompleteRequest, CompleteResponse, DEFAULT_LEASE_TTL_SECS,
+    DEFAULT_POLL_TIMEOUT_SECS, HeartbeatRequest, HeartbeatResponse, JobLimits, LEASE_TOKEN_PREFIX,
+    PollRequest, ProgressRequest, ProgressResponse, RUNNER_API_PREFIX, RunnerJobKind,
+    RunnerJobStatus, normalize_labels, normalize_systems,
+};
+use tokio::sync::{Notify, watch};
+use treat::axum::body::Body;
+use treat::axum::http::{HeaderMap, StatusCode, header};
+use treat::axum::response::{IntoResponse, Response};
+
+use crate::AppState;
+use crate::server::ci::{self, CheckRun, CheckStatus, LiveRunState};
+use crate::server::ci_automation::{self, Published};
+use crate::server::ci_graph::{BuildGraph, BuildGraphHead};
+use crate::server::ci_options::cache_project;
+use crate::server::ci_report::CheckReportHead;
+use crate::server::ci_runners::{self, RunnerRow};
+use crate::server::nix_cache::Bundle;
+use crate::server::query::statement;
+use crate::server::storage::{ProjectId as StorageProjectId, now_millis};
+use crate::server::typeid::ProjectId;
+
+/// Maximum JSON request body size for poll/heartbeat/progress/complete (4 MiB).
+const MAX_JSON_BODY: usize = 4 << 20;
+
+/// Maximum raw NAR tar bundle size accepted by `/artifacts` (2 GiB, matching `playpen-nix`).
+const MAX_ARTIFACT_BYTES: u64 = 2 << 30;
+
+/// Maximum times a job may be claimed after lease timeouts before failing with `error`.
+const MAX_LEASE_ATTEMPTS: i64 = 2;
+
+/// Interval at which the lease reaper scans for expired running leases.
+const LEASE_REAP_INTERVAL: Duration = Duration::from_secs(15);
+
+/// In-memory coordination hub shared across `AppState`:
+/// - Wakes long-polling runners immediately when jobs are enqueued or re-queued.
+/// - Bridges remote `/progress` updates into browser SSE `/api/ci/events`.
+/// - Tracks published NAR metadata between `/artifacts` and `/complete` for trunk jobs.
+#[derive(Clone, Default)]
+pub struct CiRunnerHub {
+    job_notify: Arc<Notify>,
+    live_checks: Arc<Mutex<HashMap<(String, String), watch::Sender<Arc<LiveRunState>>>>>,
+    published_artifacts: Arc<Mutex<HashMap<i64, Vec<Published>>>>,
+}
+
+impl CiRunnerHub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Wakes all long-polling runners so newly queued or re-queued jobs are claimed immediately.
+    pub fn notify_jobs(&self) {
+        self.job_notify.notify_waiters();
+    }
+
+    /// Subscribes to live updates of a remote proposal check, if one is currently running.
+    pub(crate) fn subscribe_live(
+        &self,
+        proposal_id: &str,
+        commit_id: &str,
+    ) -> Option<watch::Receiver<Arc<LiveRunState>>> {
+        self.live_checks
+            .lock()
+            .get(&(proposal_id.to_owned(), commit_id.to_owned()))
+            .map(watch::Sender::subscribe)
+    }
+
+    fn start_live(&self, proposal_id: &str, commit_id: &str) {
+        let (tx, _rx) = watch::channel(Arc::new(LiveRunState {
+            run: CheckRun::running(String::new()),
+            graph: None,
+        }));
+        self.live_checks
+            .lock()
+            .insert((proposal_id.to_owned(), commit_id.to_owned()), tx);
+    }
+
+    fn push_live(
+        &self,
+        proposal_id: &str,
+        commit_id: &str,
+        update: impl FnOnce(&LiveRunState) -> LiveRunState,
+    ) {
+        let map = self.live_checks.lock();
+        if let Some(tx) = map.get(&(proposal_id.to_owned(), commit_id.to_owned())) {
+            let current = tx.borrow().clone();
+            let next = update(&current);
+            tx.send_replace(Arc::new(next));
+        }
+    }
+
+    fn finish_live(
+        &self,
+        proposal_id: &str,
+        commit_id: &str,
+        run: CheckRun,
+        graph: Option<BuildGraph>,
+    ) {
+        if let Some(tx) = self
+            .live_checks
+            .lock()
+            .remove(&(proposal_id.to_owned(), commit_id.to_owned()))
+        {
+            tx.send_replace(Arc::new(LiveRunState { run, graph }));
+        }
+    }
+
+    fn record_uploaded_artifacts(&self, job_id: i64, entries: Vec<Published>) {
+        self.published_artifacts
+            .lock()
+            .entry(job_id)
+            .or_default()
+            .extend(entries);
+    }
+
+    fn take_uploaded_artifacts(&self, job_id: i64) -> Vec<Published> {
+        self.published_artifacts
+            .lock()
+            .remove(&job_id)
+            .unwrap_or_default()
+    }
+}
+
+fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    let body = serde_json::json!({
+        "error": code,
+        "message": message.into(),
+    });
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+fn json_ok<T: serde::Serialize>(value: &T) -> Response {
+    match serde_json::to_string(value) {
+        Ok(body) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            body,
+        )
+            .into_response(),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "encode_error",
+            err.to_string(),
+        ),
+    }
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+async fn read_json_body<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Response> {
+    let bytes = treat::axum::body::to_bytes(body, MAX_JSON_BODY)
+        .await
+        .map_err(|_| {
+            json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body_too_large",
+                "Request body exceeds limit",
+            )
+        })?;
+    serde_json::from_slice(&bytes).map_err(|err| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            format!("Invalid JSON payload: {err}"),
+        )
+    })
+}
+
+fn parse_job_id(raw: &str) -> Result<i64, Response> {
+    raw.parse::<i64>()
+        .map_err(|_| json_error(StatusCode::BAD_REQUEST, "bad_job_id", "Invalid job ID"))
+}
+
+#[derive(Clone, Debug, FromQueryResult)]
+struct LeasedJobRow {
+    id: i64,
+    project_id: ProjectId,
+    kind: String,
+    commit_id: String,
+    before_commit: Option<String>,
+    proposal_id: Option<String>,
+    proposal_number: Option<i32>,
+    status: String,
+    target_system: String,
+    required_labels: String,
+    runner_id: Option<String>,
+    lease_token_hash: Option<String>,
+    attempt: i64,
+}
+
+async fn authenticate_lease(
+    db: &DatabaseConnection,
+    headers: &HeaderMap,
+    raw_job_id: &str,
+    allow_completed: bool,
+) -> Result<LeasedJobRow, Response> {
+    let job_id = parse_job_id(raw_job_id)?;
+    let Some(token) = bearer_token(headers) else {
+        return Err(json_error(
+            StatusCode::UNAUTHORIZED,
+            "missing_token",
+            "Missing Authorization: Bearer <lease_token>",
+        ));
+    };
+    if !token.starts_with(LEASE_TOKEN_PREFIX) {
+        return Err(json_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "Expected a job lease bearer token",
+        ));
+    }
+    let digest = ci_runners::hash_token(token);
+    let row = LeasedJobRow::find_by_statement(statement(
+        "SELECT id, project_id, kind, commit_id, before_commit, proposal_id, proposal_number,
+                status, target_system, required_labels, runner_id, lease_token_hash, attempt
+         FROM sandbox_jobs WHERE id = ?",
+        [job_id.into()],
+    ))
+    .one(db)
+    .await
+    .map_err(|err| {
+        json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            err.to_string(),
+        )
+    })?;
+
+    let Some(row) = row else {
+        return Err(json_error(
+            StatusCode::NOT_FOUND,
+            "job_not_found",
+            "Job does not exist",
+        ));
+    };
+    if row.lease_token_hash.as_deref() != Some(digest.as_str()) {
+        return Err(json_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_lease",
+            "Lease token is invalid or has expired",
+        ));
+    }
+    if !allow_completed && row.status != "running" {
+        return Err(json_error(
+            StatusCode::CONFLICT,
+            "lease_inactive",
+            format!("Job lease is no longer active (status: {})", row.status),
+        ));
+    }
+    Ok(row)
+}
+
+async fn runner_still_active(db: &DatabaseConnection, runner_id: Option<&str>) -> bool {
+    let Some(id) = runner_id else {
+        return false;
+    };
+    db.query_one_raw(statement(
+        "SELECT 1 FROM ci_runners WHERE id = ? AND enabled = 1",
+        [id.into()],
+    ))
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// `POST /api/v1/runner/poll`
+pub async fn handle_poll(state: &AppState, headers: HeaderMap, body: Body) -> Response {
+    let Some(raw_token) = bearer_token(&headers) else {
+        return json_error(
+            StatusCode::UNAUTHORIZED,
+            "missing_token",
+            "Missing Authorization: Bearer <runner_token>",
+        );
+    };
+    let runner = match ci_runners::find_by_token(&state.db, raw_token).await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "Unknown or revoked runner token",
+            );
+        }
+        Err(err) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                err.to_string(),
+            );
+        }
+    };
+    let req: PollRequest = match read_json_body(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+
+    let reported_systems = match normalize_systems(&req.systems) {
+        Ok(s) if !s.is_empty() => s,
+        Ok(_) => runner.parsed_systems(),
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, "bad_system", msg),
+    };
+    let reported_labels = match normalize_labels(&req.labels) {
+        Ok(l) => l,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, "bad_label", msg),
+    };
+    // Keep union of configured labels and runner-advertised labels if runner reported none.
+    let effective_labels = if req.labels.is_empty() {
+        runner.parsed_labels()
+    } else {
+        reported_labels
+    };
+    let max_jobs = i64::from(req.max_jobs.clamp(1, 64));
+    let active_jobs = i64::from(req.active_jobs);
+    let now = now_millis();
+
+    if let Err(err) = state
+        .db
+        .execute_raw(statement(
+            "UPDATE ci_runners
+             SET last_seen_at = ?, active_jobs = ?, concurrency = ?,
+                 systems = ?, labels = ?,
+                 image_id = COALESCE(?, image_id),
+                 version = COALESCE(?, version)
+             WHERE id = ?",
+            [
+                now.into(),
+                active_jobs.into(),
+                max_jobs.into(),
+                serde_json::to_string(&reported_systems)
+                    .unwrap_or_else(|_| "[]".into())
+                    .into(),
+                serde_json::to_string(&effective_labels)
+                    .unwrap_or_else(|_| "[]".into())
+                    .into(),
+                req.image_id.clone().into(),
+                req.version.clone().into(),
+                runner.id.as_str().into(),
+            ],
+        ))
+        .await
+    {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            err.to_string(),
+        );
+    }
+
+    if runner.enabled == 0 || req.active_jobs >= req.max_jobs.max(1) {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+
+    let wait_secs = req
+        .wait_secs
+        .unwrap_or(DEFAULT_POLL_TIMEOUT_SECS)
+        .min(DEFAULT_POLL_TIMEOUT_SECS);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+
+    loop {
+        // Register notification BEFORE checking DB to avoid missed wakeups.
+        let notified = state.runner_hub.job_notify.notified();
+        match try_claim_job(state, &runner, &reported_systems, &effective_labels).await {
+            Ok(Some(claimed)) => return json_ok(&claimed),
+            Ok(None) => {}
+            Err(err) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "claim_error",
+                    err.to_string(),
+                );
+            }
+        }
+        let now_inst = tokio::time::Instant::now();
+        if now_inst >= deadline {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        let remaining = deadline - now_inst;
+        let _ = tokio::time::timeout(remaining, notified).await;
+    }
+}
+
+async fn try_claim_job(
+    state: &AppState,
+    runner: &RunnerRow,
+    systems: &[String],
+    labels: &[String],
+) -> anyhow::Result<Option<ClaimedJob>> {
+    // Load up to 64 queued candidates in priority order (trunk/proposal before eval).
+    let candidates = LeasedJobRow::find_by_statement(statement(
+        "SELECT id, project_id, kind, commit_id, before_commit, proposal_id, proposal_number,
+                status, target_system, required_labels, runner_id, lease_token_hash, attempt
+         FROM sandbox_jobs
+         WHERE status = 'queued'
+           AND (?1 IS NULL OR project_id = ?1)
+         ORDER BY CASE WHEN kind IN ('trunk', 'proposal') THEN 0 ELSE 1 END, id ASC
+         LIMIT 64",
+        [runner.scope_project_id.clone().into()],
+    ))
+    .all(&state.db)
+    .await?;
+
+    for job in candidates {
+        if !systems.iter().any(|s| s == &job.target_system) {
+            continue;
+        }
+        let required: Vec<String> = serde_json::from_str(&job.required_labels).unwrap_or_default();
+        if !required
+            .iter()
+            .all(|req| labels.iter().any(|have| have == req))
+        {
+            continue;
+        }
+
+        let lease_token = ci_runners::mint_lease_token()?;
+        let lease_hash = ci_runners::hash_token(&lease_token);
+        let now = now_millis();
+        let expires_at = now + (DEFAULT_LEASE_TTL_SECS as i64) * 1000;
+
+        let res = state
+            .db
+            .execute_raw(statement(
+                "UPDATE sandbox_jobs
+                 SET status = 'running',
+                     runner_id = ?,
+                     lease_token_hash = ?,
+                     lease_expires_at = ?,
+                     attempt = attempt + 1
+                 WHERE id = ? AND status = 'queued'",
+                [
+                    runner.id.as_str().into(),
+                    lease_hash.into(),
+                    expires_at.into(),
+                    job.id.into(),
+                ],
+            ))
+            .await?;
+        if res.rows_affected() == 0 {
+            // Another runner claimed it concurrently; try the next candidate.
+            continue;
+        }
+
+        // Resolve project path for runner diagnostics & cache namespace.
+        let project_path: String = state
+            .db
+            .query_one_raw(statement(
+                "SELECT path FROM projects WHERE id = ?",
+                [job.project_id.as_str().into()],
+            ))
+            .await?
+            .and_then(|row| row.try_get_by_index::<String>(0).ok())
+            .unwrap_or_else(|| job.project_id.as_str().to_owned());
+
+        let kind = match job.kind.as_str() {
+            "trunk" => RunnerJobKind::Trunk,
+            "proposal" => RunnerJobKind::ProposalCheck,
+            _ => RunnerJobKind::Eval,
+        };
+
+        if let Some(proposal_id) = job.proposal_id.as_deref() {
+            let base = job.before_commit.as_deref();
+            state
+                .db
+                .execute_raw(statement(
+                    "INSERT INTO proposal_ci_runs
+                         (proposal_id, commit_id, base_commit_id, status, log, elapsed_ms, report, build_graph, target_system, runner_id)
+                     VALUES (?, ?, ?, 'running', '', NULL, NULL, NULL, ?, ?)
+                     ON CONFLICT (proposal_id, commit_id) DO UPDATE SET
+                         status = 'running',
+                         log = '',
+                         elapsed_ms = NULL,
+                         report = NULL,
+                         build_graph = NULL,
+                         base_commit_id = excluded.base_commit_id,
+                         target_system = excluded.target_system,
+                         runner_id = excluded.runner_id",
+                    [
+                        proposal_id.into(),
+                        job.commit_id.as_str().into(),
+                        base.into(),
+                        job.target_system.as_str().into(),
+                        runner.id.as_str().into(),
+                    ],
+                ))
+                .await?;
+            state.runner_hub.start_live(proposal_id, &job.commit_id);
+        }
+
+        let storage_pid = StorageProjectId::new(*job.project_id.uuid().as_bytes());
+        let allow_cache_publish = kind == RunnerJobKind::Trunk;
+        let read_write_build_cache = kind == RunnerJobKind::Trunk;
+
+        return Ok(Some(ClaimedJob {
+            job_id: job.id.to_string(),
+            kind,
+            project_path,
+            project_cache_key: cache_project(storage_pid),
+            commit_id: job.commit_id,
+            before_commit: job.before_commit,
+            proposal_number: job.proposal_number,
+            target_system: job.target_system,
+            lease_token,
+            lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
+            source_url: format!("{RUNNER_API_PREFIX}/jobs/{}/source", job.id),
+            packages_to_build: Vec::new(),
+            allow_cache_publish,
+            read_write_build_cache,
+            limits: JobLimits::default(),
+        }));
+    }
+
+    Ok(None)
+}
+
+/// `GET /api/v1/runner/jobs/{id}/source`
+pub async fn handle_source(state: &AppState, headers: HeaderMap, job_id: &str) -> Response {
+    let job = match authenticate_lease(&state.db, &headers, job_id, false).await {
+        Ok(j) => j,
+        Err(resp) => return resp,
+    };
+    let Some(commit_id) = CommitId::try_from_hex(&job.commit_id) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "bad_commit",
+            "Job commit ID is malformed",
+        );
+    };
+    let storage_pid = StorageProjectId::new(*job.project_id.uuid().as_bytes());
+    let snapshot = match state.registry.snapshot_by_id(storage_pid).await {
+        Ok(s) => s,
+        Err(err) => {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "project_missing",
+                format!("Could not open project: {err}"),
+            );
+        }
+    };
+    let archive = match snapshot.archive(&commit_id, "source").await {
+        Ok(a) => a,
+        Err(err) => return json_error(err.status, err.code, err.message),
+    };
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/gzip")],
+        archive.bytes,
+    )
+        .into_response()
+}
+
+/// `POST /api/v1/runner/jobs/{id}/heartbeat`
+pub async fn handle_heartbeat(
+    state: &AppState,
+    headers: HeaderMap,
+    job_id: &str,
+    body: Body,
+) -> Response {
+    let job = match authenticate_lease(&state.db, &headers, job_id, false).await {
+        Ok(j) => j,
+        Err(resp) => return resp,
+    };
+    let req: HeartbeatRequest = match read_json_body(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let active = runner_still_active(&state.db, job.runner_id.as_deref()).await;
+    let now = now_millis();
+    let expires_at = now + (DEFAULT_LEASE_TTL_SECS as i64) * 1000;
+    if active {
+        let _ = state
+            .db
+            .execute_raw(statement(
+                "UPDATE sandbox_jobs SET lease_expires_at = ? WHERE id = ? AND status = 'running'",
+                [expires_at.into(), job.id.into()],
+            ))
+            .await;
+    }
+    if let Some(runner_id) = job.runner_id.as_deref() {
+        let _ = state
+            .db
+            .execute_raw(statement(
+                "UPDATE ci_runners
+                 SET last_seen_at = ?, active_jobs = ?, image_id = COALESCE(?, image_id)
+                 WHERE id = ?",
+                [
+                    now.into(),
+                    i64::from(req.active_jobs).into(),
+                    req.image_id.into(),
+                    runner_id.into(),
+                ],
+            ))
+            .await;
+    }
+    json_ok(&HeartbeatResponse {
+        cancelled: !active,
+        lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
+    })
+}
+
+/// `POST /api/v1/runner/jobs/{id}/progress`
+pub async fn handle_progress(
+    state: &AppState,
+    headers: HeaderMap,
+    job_id: &str,
+    body: Body,
+) -> Response {
+    let job = match authenticate_lease(&state.db, &headers, job_id, false).await {
+        Ok(j) => j,
+        Err(resp) => return resp,
+    };
+    let req: ProgressRequest = match read_json_body(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let active = runner_still_active(&state.db, job.runner_id.as_deref()).await;
+    let now = now_millis();
+    let expires_at = now + (DEFAULT_LEASE_TTL_SECS as i64) * 1000;
+    let _ = state
+        .db
+        .execute_raw(statement(
+            "UPDATE sandbox_jobs SET lease_expires_at = ? WHERE id = ? AND status = 'running'",
+            [expires_at.into(), job.id.into()],
+        ))
+        .await;
+
+    let parsed_graph = req
+        .graph_json
+        .as_deref()
+        .and_then(|json| BuildGraph::parse(json).ok());
+    let graph_head = req.graph_json.as_deref().and_then(BuildGraphHead::of);
+
+    if let Some(proposal_id) = job.proposal_id.as_deref() {
+        state
+            .runner_hub
+            .push_live(proposal_id, &job.commit_id, |prev| {
+                let mut log = match (&req.log_reset, &req.log_chunk) {
+                    (Some(reset), _) => reset.clone(),
+                    (None, Some(chunk)) => {
+                        let mut next = prev.run.log.clone();
+                        next.push_str(chunk);
+                        next
+                    }
+                    (None, None) => prev.run.log.clone(),
+                };
+                if log.len() > ci::MAX_LOG_BYTES {
+                    ci::prefix_tail(&mut log, ci::TRUNCATED);
+                }
+                let next_graph = parsed_graph.clone().or_else(|| prev.graph.clone());
+                let next_head = graph_head.clone().or_else(|| prev.run.graph.clone());
+                LiveRunState {
+                    run: CheckRun {
+                        status: CheckStatus::Running,
+                        log,
+                        elapsed_ms: None,
+                        report: None,
+                        graph: next_head,
+                    },
+                    graph: next_graph,
+                }
+            });
+    }
+
+    json_ok(&ProgressResponse { cancelled: !active })
+}
+
+/// `POST /api/v1/runner/jobs/{id}/artifacts`
+pub async fn handle_artifacts(
+    state: &AppState,
+    headers: HeaderMap,
+    job_id: &str,
+    body: Body,
+) -> Response {
+    let job = match authenticate_lease(&state.db, &headers, job_id, false).await {
+        Ok(j) => j,
+        Err(resp) => return resp,
+    };
+    if job.kind != "trunk" {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "artifacts_forbidden",
+            "Only trunk jobs may publish artifacts to the project binary cache",
+        );
+    }
+
+    let mut file = match tempfile::tempfile() {
+        Ok(f) => f,
+        Err(err) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "temp_error",
+                err.to_string(),
+            );
+        }
+    };
+    let mut written: u64 = 0;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(err) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "stream_error",
+                    format!("Failed to read artifact upload: {err}"),
+                );
+            }
+        };
+        written = written.saturating_add(chunk.len() as u64);
+        if written > MAX_ARTIFACT_BYTES {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "artifact_too_large",
+                "NAR export bundle exceeds maximum allowed size",
+            );
+        }
+        if let Err(err) = file.write_all(&chunk) {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                err.to_string(),
+            );
+        }
+    }
+
+    // Host-side strict validation of every NAR hash, size, store path, and reference.
+    let bundle = match tokio::task::spawn_blocking(move || Bundle::open(file)).await {
+        Ok(Ok(b)) => Arc::new(b),
+        Ok(Err(err)) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_bundle",
+                format!("NAR export bundle rejected: {err:#}"),
+            );
+        }
+        Err(err) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "join_error",
+                err.to_string(),
+            );
+        }
+    };
+
+    let storage_pid = StorageProjectId::new(*job.project_id.uuid().as_bytes());
+    let project = match state.registry.snapshot_by_id(storage_pid).await {
+        Ok(snap) => snap.project().clone(),
+        Err(err) => {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "project_missing",
+                format!("Could not open project: {err}"),
+            );
+        }
+    };
+
+    let total = bundle.len() as u64;
+    let (log, published) = ci_automation::publish_bundle(&state.nix_cache, &project, bundle).await;
+    let count = published.len() as u64;
+    state
+        .runner_hub
+        .record_uploaded_artifacts(job.id, published);
+
+    json_ok(&ArtifactUploadResponse {
+        published: count,
+        total,
+        log,
+    })
+}
+
+/// `POST /api/v1/runner/jobs/{id}/complete`
+pub async fn handle_complete(
+    state: &AppState,
+    headers: HeaderMap,
+    job_id: &str,
+    body: Body,
+) -> Response {
+    let job = match authenticate_lease(&state.db, &headers, job_id, true).await {
+        Ok(j) => j,
+        Err(resp) => return resp,
+    };
+    if job.status != "running" {
+        // Idempotent retry of an already completed lease.
+        return json_ok(&CompleteResponse { accepted: true });
+    }
+    let req: CompleteRequest = match read_json_body(body).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+
+    let mut status = match req.status {
+        RunnerJobStatus::Passed => CheckStatus::Passed,
+        RunnerJobStatus::Failed => CheckStatus::Failed,
+        RunnerJobStatus::TimedOut => CheckStatus::TimedOut,
+        RunnerJobStatus::Error => CheckStatus::Error,
+    };
+    let mut log = req.log_tail;
+
+    // Validate optional build graph JSON.
+    let valid_graph_json = req
+        .graph_json
+        .as_deref()
+        .and_then(|json| BuildGraph::parse(json).ok().map(|_| json.to_owned()));
+
+    // Validate optional manifest JSON using the exact same bounds as local Playpen runs.
+    let mut stored_manifest_json: Option<String> = None;
+    let mut stored_changes_json: Option<String> = None;
+    let mut parsed_manifest = None;
+
+    if let Some(raw_manifest) = req.manifest_json.as_deref() {
+        match ci_automation::parse_manifest(raw_manifest.as_bytes()) {
+            Ok(manifest) => {
+                if let Some(before_commit) = job.before_commit.as_deref()
+                    && let Ok(Some(prev_json)) = ci_automation::saved_manifest_for_commit(
+                        &state.db,
+                        job.project_id.as_str(),
+                        before_commit,
+                    )
+                    .await
+                    && let Ok(before) = ci_automation::decode_stored_manifest(&prev_json)
+                {
+                    let diff = ci_automation::compare(&before, &manifest);
+                    stored_changes_json = serde_json::to_string(&diff).ok();
+                } else if job.kind == "trunk" && job.before_commit.is_none() {
+                    let empty = ci_automation::Manifest::default();
+                    let diff = ci_automation::compare(&empty, &manifest);
+                    stored_changes_json = serde_json::to_string(&diff).ok();
+                }
+                stored_manifest_json = serde_json::to_string(&manifest).ok();
+                parsed_manifest = Some(manifest);
+            }
+            Err(err) => {
+                status = CheckStatus::Error;
+                if !log.is_empty() && !log.ends_with('\n') {
+                    log.push('\n');
+                }
+                log.push_str(&format!("Remote runner manifest rejected: {err:#}"));
+            }
+        }
+    }
+
+    // Record trunk build outputs & runtime closure snapshots for any uploaded NARs.
+    let uploaded = state.runner_hub.take_uploaded_artifacts(job.id);
+    if job.kind == "trunk"
+        && status == CheckStatus::Passed
+        && !uploaded.is_empty()
+        && let Some(manifest) = parsed_manifest.as_ref()
+    {
+        let storage_pid = StorageProjectId::new(*job.project_id.uuid().as_bytes());
+        if let Ok(snap) = state.registry.snapshot_by_id(storage_pid).await {
+            if let Err(err) =
+                ci_automation::record_published(snap.project(), &job.commit_id, manifest, &uploaded)
+                    .await
+            {
+                if !log.is_empty() && !log.ends_with('\n') {
+                    log.push('\n');
+                }
+                log.push_str(&format!(
+                    "Nix binary cache: could not record the build's outputs: {err:#}"
+                ));
+            }
+        }
+    }
+
+    if log.len() > ci::MAX_LOG_BYTES {
+        ci::prefix_tail(&mut log, ci::TRUNCATED);
+    }
+
+    let status_val = sea_orm::ActiveEnum::to_value(&status);
+    let image = stored_manifest_json
+        .is_some()
+        .then(|| req.image_id.clone())
+        .flatten();
+
+    if let Err(err) = state
+        .db
+        .execute_raw(statement(
+            "UPDATE sandbox_jobs
+             SET status = ?,
+                 manifest = ?,
+                 changes = ?,
+                 log = ?,
+                 image_id = ?,
+                 build_graph = ?,
+                 lease_expires_at = NULL
+             WHERE id = ? AND status = 'running'",
+            [
+                status_val.clone().into(),
+                stored_manifest_json.into(),
+                stored_changes_json.into(),
+                log.as_str().into(),
+                image.into(),
+                valid_graph_json.as_deref().into(),
+                job.id.into(),
+            ],
+        ))
+        .await
+    {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            err.to_string(),
+        );
+    }
+
+    if let Some(proposal_id) = job.proposal_id.as_deref() {
+        let elapsed_ms = req
+            .elapsed_ms
+            .and_then(|ms| i32::try_from(ms.clamp(0, i64::from(i32::MAX))).ok());
+        let valid_report = req
+            .report_json
+            .as_deref()
+            .filter(|json| CheckReportHead::of(json).is_some())
+            .map(str::to_owned);
+        let _ = state
+            .db
+            .execute_raw(statement(
+                "UPDATE proposal_ci_runs
+                 SET status = ?, log = ?, elapsed_ms = ?, report = ?, build_graph = ?
+                 WHERE proposal_id = ? AND commit_id = ?",
+                [
+                    status_val.into(),
+                    log.as_str().into(),
+                    elapsed_ms.into(),
+                    valid_report.as_deref().into(),
+                    valid_graph_json.as_deref().into(),
+                    proposal_id.into(),
+                    job.commit_id.as_str().into(),
+                ],
+            ))
+            .await;
+
+        let parsed_graph = valid_graph_json
+            .as_deref()
+            .and_then(|json| BuildGraph::parse(json).ok());
+        let final_run = CheckRun {
+            status,
+            log,
+            elapsed_ms,
+            report: valid_report.as_deref().and_then(CheckReportHead::of),
+            graph: valid_graph_json.as_deref().and_then(BuildGraphHead::of),
+        };
+        state
+            .runner_hub
+            .finish_live(proposal_id, &job.commit_id, final_run, parsed_graph);
+    }
+
+    json_ok(&CompleteResponse { accepted: true })
+}
+
+/// Scans for expired remote runner leases, requeuing up to [`MAX_LEASE_ATTEMPTS`] or failing them.
+pub(crate) async fn reap_expired_leases(state: &AppState, now_ms: i64) -> Result<usize, DbErr> {
+    let expired = LeasedJobRow::find_by_statement(statement(
+        "SELECT id, project_id, kind, commit_id, before_commit, proposal_id, proposal_number,
+                status, target_system, required_labels, runner_id, lease_token_hash, attempt
+         FROM sandbox_jobs
+         WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
+        [now_ms.into()],
+    ))
+    .all(&state.db)
+    .await?;
+
+    let mut count = 0usize;
+    let mut requeued_any = false;
+    for job in expired {
+        state.runner_hub.take_uploaded_artifacts(job.id);
+        if job.attempt < MAX_LEASE_ATTEMPTS {
+            let res = state
+                .db
+                .execute_raw(statement(
+                    "UPDATE sandbox_jobs
+                     SET status = 'queued',
+                         runner_id = NULL,
+                         lease_token_hash = NULL,
+                         lease_expires_at = NULL
+                     WHERE id = ? AND status = 'running'",
+                    [job.id.into()],
+                ))
+                .await?;
+            if res.rows_affected() > 0 {
+                count += 1;
+                requeued_any = true;
+                if let Some(proposal_id) = job.proposal_id.as_deref() {
+                    let _ = state
+                        .db
+                        .execute_raw(statement(
+                            "DELETE FROM proposal_ci_runs
+                             WHERE proposal_id = ? AND commit_id = ? AND status = 'running'",
+                            [proposal_id.into(), job.commit_id.as_str().into()],
+                        ))
+                        .await;
+                    state.runner_hub.finish_live(
+                        proposal_id,
+                        &job.commit_id,
+                        CheckRun {
+                            status: CheckStatus::Queued,
+                            log: String::new(),
+                            elapsed_ms: None,
+                            report: None,
+                            graph: None,
+                        },
+                        None,
+                    );
+                }
+            }
+        } else {
+            let msg = "Remote CI runner lease timed out after retry.";
+            let res = state
+                .db
+                .execute_raw(statement(
+                    "UPDATE sandbox_jobs
+                     SET status = 'error',
+                         log = ?,
+                         lease_token_hash = NULL,
+                         lease_expires_at = NULL
+                     WHERE id = ? AND status = 'running'",
+                    [msg.into(), job.id.into()],
+                ))
+                .await?;
+            if res.rows_affected() > 0 {
+                count += 1;
+                if let Some(proposal_id) = job.proposal_id.as_deref() {
+                    let _ = state
+                        .db
+                        .execute_raw(statement(
+                            "UPDATE proposal_ci_runs SET status = 'error', log = ?
+                             WHERE proposal_id = ? AND commit_id = ? AND status = 'running'",
+                            [
+                                msg.into(),
+                                proposal_id.into(),
+                                job.commit_id.as_str().into(),
+                            ],
+                        ))
+                        .await;
+                    state.runner_hub.finish_live(
+                        proposal_id,
+                        &job.commit_id,
+                        CheckRun {
+                            status: CheckStatus::Error,
+                            log: msg.to_owned(),
+                            elapsed_ms: None,
+                            report: None,
+                            graph: None,
+                        },
+                        None,
+                    );
+                }
+            }
+        }
+    }
+    if requeued_any {
+        state.runner_hub.notify_jobs();
+    }
+    Ok(count)
+}
+
+/// Spawns the background lease expiry reaper task.
+pub(crate) fn spawn_lease_reaper(state: AppState) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(LEASE_REAP_INTERVAL);
+        loop {
+            interval.tick().await;
+            match reap_expired_leases(&state, now_millis()).await {
+                Ok(n) if n > 0 => {
+                    tracing::info!(reaped = n, "reaped expired remote CI runner leases");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(%err, "failed to reap expired CI runner leases");
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::proposals::rows;
+    use crate::tests::fixture::ProjectFixture;
+    use crate::tests::objects::Objects;
+    use crate::tests::update;
+    use http_body_util::BodyExt as _;
+    use treat::axum::http::HeaderValue;
+
+    fn auth_headers(token: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        h
+    }
+
+    async fn read_body_bytes(resp: Response) -> (StatusCode, Vec<u8>) {
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, bytes)
+    }
+
+    fn make_valid_nar_bundle(store_path: &str, deriver: &str, content: &[u8]) -> Vec<u8> {
+        let nar_hash = crate::server::nix_cache::nar_hash(content);
+        let manifest = serde_json::json!({
+            "entries": [{
+                "nar_hash": nar_hash,
+                "store_path": store_path,
+                "nar_size": content.len(),
+                "references": [],
+                "deriver": deriver,
+            }]
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(manifest_bytes.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        tar.append_data(&mut hdr, "manifest.json", &manifest_bytes[..])
+            .unwrap();
+
+        let mut nar_hdr = tar::Header::new_gnu();
+        nar_hdr.set_size(content.len() as u64);
+        nar_hdr.set_mode(0o644);
+        nar_hdr.set_cksum();
+        tar.append_data(&mut nar_hdr, format!("nar/{nar_hash}.nar"), content)
+            .unwrap();
+
+        tar.into_inner().unwrap()
+    }
+
+    #[tokio::test]
+    async fn runner_poll_isolates_project_scope_systems_and_labels() {
+        let f = ProjectFixture::new("alice/demo").await;
+        let project_id = rows::project_id(&*f.project().await);
+        crate::tests::create_project(&f.app, "alice/other").await;
+        let other_project_str: String = f
+            .state
+            .db
+            .query_one_raw(statement(
+                "SELECT id FROM projects WHERE path = 'alice/other'",
+                [],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        let other_project = ProjectId::parse(&other_project_str).unwrap();
+
+        // Queue a trunk job on `other_project` targeting aarch64-linux with label `big-ram`
+        f.state
+            .db
+            .execute_raw(statement(
+                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system, required_labels)
+                 VALUES (?, 'trunk', '1', '0000000000000000000000000000000000000001', 'aarch64-linux', '[\"big-ram\"]')",
+                [other_project.as_str().into()],
+            ))
+            .await
+            .unwrap();
+
+        // 1. Project-scoped runner for `alice/demo` must NOT claim `alice/other`'s job
+        let scoped = ci_runners::create_runner(
+            &f.state.db,
+            Some(&project_id),
+            "demo-arm",
+            &["aarch64-linux".into()],
+            &["big-ram".into()],
+            1,
+            f.alice.user.id.as_str(),
+        )
+        .await
+        .unwrap();
+        let poll_body = serde_json::to_vec(&PollRequest {
+            systems: vec!["aarch64-linux".into()],
+            labels: vec!["big-ram".into()],
+            image_id: Some("img1".into()),
+            version: Some("0.1.0".into()),
+            active_jobs: 0,
+            max_jobs: 1,
+            wait_secs: Some(0),
+        })
+        .unwrap();
+        let resp = handle_poll(
+            &f.state,
+            auth_headers(&scoped.token),
+            Body::from(poll_body.clone()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        // 2. Instance runner lacking `big-ram` label must NOT claim it
+        let inst_small = ci_runners::create_runner(
+            &f.state.db,
+            None,
+            "inst-small",
+            &["aarch64-linux".into()],
+            &[],
+            1,
+            f.alice.user.id.as_str(),
+        )
+        .await
+        .unwrap();
+        let small_body = serde_json::to_vec(&PollRequest {
+            systems: vec!["aarch64-linux".into()],
+            labels: vec![],
+            image_id: None,
+            version: None,
+            active_jobs: 0,
+            max_jobs: 1,
+            wait_secs: Some(0),
+        })
+        .unwrap();
+        let resp = handle_poll(
+            &f.state,
+            auth_headers(&inst_small.token),
+            Body::from(small_body),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        // 3. Instance runner with matching system & label claims it
+        let inst_big = ci_runners::create_runner(
+            &f.state.db,
+            None,
+            "inst-big",
+            &["aarch64-linux".into()],
+            &["big-ram".into()],
+            1,
+            f.alice.user.id.as_str(),
+        )
+        .await
+        .unwrap();
+        let resp = handle_poll(
+            &f.state,
+            auth_headers(&inst_big.token),
+            Body::from(poll_body),
+        )
+        .await;
+        let (status, bytes) = read_body_bytes(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        let claimed: ClaimedJob = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(claimed.target_system, "aarch64-linux");
+        assert!(claimed.allow_cache_publish);
+        assert!(claimed.lease_token.starts_with(LEASE_TOKEN_PREFIX));
+    }
+
+    #[tokio::test]
+    async fn trunk_runner_uploads_validated_nars_and_records_builds_while_rejecting_bad_bundles() {
+        let f = ProjectFixture::new("alice/cache").await;
+        let mut objs = Objects::new();
+        let commit = objs.commit_files(1, &[], "init", &[("flake.nix", "{ outputs = _: {}; }")]);
+        f.push(objs, vec![update("main", None, Some(&commit))])
+            .await;
+        let commit_hex = hex::encode(commit);
+        let project_id = rows::project_id(&*f.project().await);
+
+        let runner = ci_runners::create_runner(
+            &f.state.db,
+            None,
+            "arm-builder",
+            &["aarch64-linux".into()],
+            &[],
+            1,
+            f.alice.user.id.as_str(),
+        )
+        .await
+        .unwrap();
+
+        // Queue trunk job for aarch64-linux
+        f.state
+            .db
+            .execute_raw(statement(
+                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id, target_system)
+                 VALUES (?, 'trunk', '1:aarch64-linux', ?, 'aarch64-linux')",
+                [project_id.as_str().into(), commit_hex.as_str().into()],
+            ))
+            .await
+            .unwrap();
+
+        let poll_body = serde_json::to_vec(&PollRequest {
+            systems: vec!["aarch64-linux".into()],
+            labels: vec![],
+            image_id: Some("img-arm".into()),
+            version: Some("0.1.0".into()),
+            active_jobs: 0,
+            max_jobs: 1,
+            wait_secs: Some(0),
+        })
+        .unwrap();
+        let (status, bytes) = read_body_bytes(
+            handle_poll(&f.state, auth_headers(&runner.token), Body::from(poll_body)).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let claimed: ClaimedJob = serde_json::from_slice(&bytes).unwrap();
+
+        // Source download returns a valid gzip archive
+        let (src_status, src_bytes) = read_body_bytes(
+            handle_source(
+                &f.state,
+                auth_headers(&claimed.lease_token),
+                &claimed.job_id,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(src_status, StatusCode::OK);
+        assert!(src_bytes.starts_with(&[0x1f, 0x8b]));
+
+        // Corrupt artifact bundle is rejected with 400
+        let (bad_status, _) = read_body_bytes(
+            handle_artifacts(
+                &f.state,
+                auth_headers(&claimed.lease_token),
+                &claimed.job_id,
+                Body::from(b"not a tar".to_vec()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+
+        // Valid NAR bundle is accepted and signed by host
+        let drv = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo.drv";
+        let out_path = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-demo";
+        let nar = make_valid_nar_bundle(out_path, drv, b"hello-nar-bytes");
+        let (art_status, art_bytes) = read_body_bytes(
+            handle_artifacts(
+                &f.state,
+                auth_headers(&claimed.lease_token),
+                &claimed.job_id,
+                Body::from(nar),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            art_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&art_bytes)
+        );
+        let art_resp: ArtifactUploadResponse = serde_json::from_slice(&art_bytes).unwrap();
+        assert_eq!(art_resp.published, 1);
+
+        // Complete the job with the manifest referencing that derivation
+        let manifest_json = serde_json::json!({
+            "description": "demo",
+            "outputs": [{
+                "kind": "packages",
+                "system": "aarch64-linux",
+                "name": "default",
+                "derivation": drv,
+                "fingerprint": null
+            }]
+        })
+        .to_string();
+        let complete_body = serde_json::to_vec(&CompleteRequest {
+            status: RunnerJobStatus::Passed,
+            manifest_json: Some(manifest_json),
+            report_json: None,
+            graph_json: None,
+            log_tail: "built ok\n".into(),
+            elapsed_ms: Some(1234),
+            image_id: Some("img-arm".into()),
+        })
+        .unwrap();
+        let (comp_status, _) = read_body_bytes(
+            handle_complete(
+                &f.state,
+                auth_headers(&claimed.lease_token),
+                &claimed.job_id,
+                Body::from(complete_body.clone()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(comp_status, StatusCode::OK);
+
+        // Idempotent retry succeeds
+        let (retry_status, _) = read_body_bytes(
+            handle_complete(
+                &f.state,
+                auth_headers(&claimed.lease_token),
+                &claimed.job_id,
+                Body::from(complete_body),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(retry_status, StatusCode::OK);
+
+        // Verify shelter_builds recorded the aarch64-linux package
+        let project = f.project().await;
+        let builds = project
+            .storage
+            .read_builds(project.id, &commit_hex)
+            .await
+            .unwrap();
+        assert_eq!(builds.len(), 1);
+        assert_eq!(builds[0].system, "aarch64-linux");
+        assert_eq!(builds[0].attr, "default");
+        assert_eq!(builds[0].store_path, out_path);
+    }
+
+    #[tokio::test]
+    async fn lease_reaper_requeues_once_then_marks_error_and_artifacts_forbidden_on_eval() {
+        let f = ProjectFixture::new("alice/reap").await;
+        let project_id = rows::project_id(&*f.project().await);
+        let runner = ci_runners::create_runner(
+            &f.state.db,
+            None,
+            "flaky",
+            &["x86_64-linux".into()],
+            &[],
+            1,
+            f.alice.user.id.as_str(),
+        )
+        .await
+        .unwrap();
+
+        f.state
+            .db
+            .execute_raw(statement(
+                "INSERT INTO sandbox_jobs (project_id, kind, job_key, commit_id)
+                 VALUES (?, 'eval', 'k1', '0000000000000000000000000000000000000002')",
+                [project_id.as_str().into()],
+            ))
+            .await
+            .unwrap();
+
+        let poll = || {
+            serde_json::to_vec(&PollRequest {
+                systems: vec!["x86_64-linux".into()],
+                labels: vec![],
+                image_id: None,
+                version: None,
+                active_jobs: 0,
+                max_jobs: 1,
+                wait_secs: Some(0),
+            })
+            .unwrap()
+        };
+
+        // Attempt 1 claim
+        let (st, bytes) = read_body_bytes(
+            handle_poll(&f.state, auth_headers(&runner.token), Body::from(poll())).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let claimed: ClaimedJob = serde_json::from_slice(&bytes).unwrap();
+        assert!(!claimed.allow_cache_publish);
+
+        // Eval job is forbidden from uploading artifacts
+        let (art_st, _) = read_body_bytes(
+            handle_artifacts(
+                &f.state,
+                auth_headers(&claimed.lease_token),
+                &claimed.job_id,
+                Body::from(vec![]),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(art_st, StatusCode::FORBIDDEN);
+
+        // Expire lease in the future -> requeued (attempt 1 < 2)
+        let reaped = reap_expired_leases(&f.state, now_millis() + 120_000)
+            .await
+            .unwrap();
+        assert_eq!(reaped, 1);
+
+        // Attempt 2 claim
+        let (st2, _) = read_body_bytes(
+            handle_poll(&f.state, auth_headers(&runner.token), Body::from(poll())).await,
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+
+        // Expire lease again -> permanently marked `error`
+        let reaped2 = reap_expired_leases(&f.state, now_millis() + 240_000)
+            .await
+            .unwrap();
+        assert_eq!(reaped2, 1);
+
+        let status: String = f
+            .state
+            .db
+            .query_one_raw(statement(
+                "SELECT status FROM sandbox_jobs WHERE id = ?",
+                [claimed.job_id.parse::<i64>().unwrap().into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert_eq!(status, "error");
+    }
+}

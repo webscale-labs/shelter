@@ -175,6 +175,7 @@ impl TestStore {
             db,
             work_item_search,
             ci: None,
+            runner_hub: crate::server::ci_runner_api::CiRunnerHub::new(),
             nix_cache: Arc::new(Cache::from_seed([9u8; 32])),
             signer: Arc::new(signer),
             auth,

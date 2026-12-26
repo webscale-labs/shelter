@@ -373,10 +373,12 @@ pub async fn proposal_check(
 ) -> ApiResult<ProposalCheck> {
     let project = access::readable(&state.db, &viewer.user().id, &path).await?;
     let wiki = is_wiki(&path);
-    let enabled = state.ci.is_some() && !wiki;
+    let enabled = !wiki
+        && (state.ci.is_some()
+            || super::ci_runners::has_enabled_runner(&state.db, Some(&project.id)).await?);
     let can_run = enabled && can_maintain(state, &viewer.0, &path).await?;
     let run = match proposal_id(&state.db, &project.id, number).await? {
-        Some(proposal) => read_run(state, &proposal, &commit).await?,
+        Some(proposal) => read_run(state, &project.id, &proposal, &commit).await?,
         None => None,
     };
     Ok(ProposalCheck {
@@ -485,9 +487,12 @@ async fn proposal_id(
 
 async fn read_run_with_graph(
     state: &AppState,
+    project: &ProjectId,
     proposal: &ProposalId,
     commit: &str,
 ) -> Result<Option<(CheckRun, Option<BuildGraph>)>, DbErr> {
+    let ci_enabled = state.ci.is_some()
+        || super::ci_runners::has_enabled_runner(&state.db, Some(project)).await?;
     let row = StoredRun::find_by_statement(statement(
         "SELECT status, log, elapsed_ms, report, build_graph FROM proposal_ci_runs
          WHERE proposal_id = ?1 AND commit_id = ?2 AND status = 'running'
@@ -501,11 +506,7 @@ async fn read_run_with_graph(
          SELECT status, coalesce(log, ''), NULL, NULL, build_graph FROM sandbox_jobs
          WHERE proposal_id = ?1 AND commit_id = ?2 AND status = 'error'
          LIMIT 1",
-        [
-            proposal.as_str().into(),
-            commit.into(),
-            state.ci.is_some().into(),
-        ],
+        [proposal.as_str().into(), commit.into(), ci_enabled.into()],
     ))
     .one(&state.db)
     .await?;
@@ -520,10 +521,11 @@ async fn read_run_with_graph(
 
 async fn read_run(
     state: &AppState,
+    project: &ProjectId,
     proposal: &ProposalId,
     commit: &str,
 ) -> Result<Option<CheckRun>, DbErr> {
-    Ok(read_run_with_graph(state, proposal, commit)
+    Ok(read_run_with_graph(state, project, proposal, commit)
         .await?
         .map(|(run, _)| run))
 }
@@ -573,17 +575,24 @@ pub(crate) async fn follow(
     let proposal = proposal_id(&state.db, project, number)
         .await?
         .ok_or_else(treat::not_found)?;
-    let (mut initial, mut initial_graph) = read_run_with_graph(state, &proposal, commit)
+    let (mut initial, mut initial_graph) = read_run_with_graph(state, project, &proposal, commit)
         .await?
         .ok_or_else(treat::not_found)?;
-    let initial_live = state.ci.as_ref().and_then(|runner| {
-        runner
-            .live
-            .lock()
+    let subscribe_live = |state: &AppState, proposal: &ProposalId, commit: &str| {
+        state
+            .ci
             .as_ref()
-            .filter(|job| job.proposal == proposal.as_str() && job.commit == commit)
-            .map(|job| job.updates.clone())
-    });
+            .and_then(|runner| {
+                runner
+                    .live
+                    .lock()
+                    .as_ref()
+                    .filter(|job| job.proposal == proposal.as_str() && job.commit == commit)
+                    .map(|job| job.updates.clone())
+            })
+            .or_else(|| state.runner_hub.subscribe_live(proposal.as_str(), commit))
+    };
+    let initial_live = subscribe_live(state, &proposal, commit);
     if let Some(rx) = &initial_live {
         let current = rx.borrow().clone();
         initial = current.run.clone();
@@ -617,22 +626,28 @@ pub(crate) async fn follow(
                 (current.run.clone(), current.graph.clone())
             } else {
                 loop {
-                    live = state.ci.as_ref().and_then(|runner| {
-                        runner
-                            .live
-                            .lock()
-                            .as_ref()
-                            .filter(|job| {
-                                job.proposal == proposal.as_str() && job.commit == *commit
-                            })
-                            .map(|job| job.updates.clone())
-                    });
+                    live = state
+                        .ci
+                        .as_ref()
+                        .and_then(|runner| {
+                            runner
+                                .live
+                                .lock()
+                                .as_ref()
+                                .filter(|job| {
+                                    job.proposal == proposal.as_str() && job.commit == *commit
+                                })
+                                .map(|job| job.updates.clone())
+                        })
+                        .or_else(|| state.runner_hub.subscribe_live(proposal.as_str(), commit));
                     if let Some(rx) = live.as_mut() {
                         let current = rx.borrow_and_update().clone();
                         break (current.run.clone(), current.graph.clone());
                     }
                     let (current, current_graph) =
-                        read_run_with_graph(state, proposal, commit).await.ok()??;
+                        read_run_with_graph(state, project, proposal, commit)
+                            .await
+                            .ok()??;
                     if !current.pending() {
                         break (current, current_graph);
                     }
@@ -696,10 +711,6 @@ pub async fn run_proposal_check(
     viewer: Extract<SignedIn>,
     form: ValidatedForm<RunProposalCheckForm>,
 ) -> ActionResult<()> {
-    let runner = state
-        .ci
-        .clone()
-        .ok_or_else(|| ApiError::bad_request("ci_disabled", "Sandbox CI is not enabled"))?;
     let form = form.into_inner();
     let path = access::project_path(state, &viewer.user().id, &form.path).await?;
     if is_wiki(path.as_str()) {
@@ -709,7 +720,15 @@ pub async fn run_proposal_check(
         return Err(ApiError::forbidden("Only project maintainers can run checks").into());
     }
     let user = viewer.user();
+    let project_row = access::readable(&state.db, &viewer.user().id, &form.path).await?;
+    let project_id = project_row.id;
     let detail = crate::server::proposals::service::detail(state, user, &path, form.number).await?;
+    let has_remote = super::ci_runners::has_enabled_runner(&state.db, Some(&project_id))
+        .await
+        .map_err(ApiError::from)?;
+    if state.ci.is_none() && !has_remote {
+        return Err(ApiError::bad_request("ci_disabled", "Sandbox CI is not enabled").into());
+    }
     let is_current = detail.groups.iter().any(|group| {
         group.id == form.group
             && group.gates.is_some()
@@ -728,24 +747,62 @@ pub async fn run_proposal_check(
             "The proposal's target bookmark is unavailable",
         )
     })?;
-    let permit = runner
-        .slot
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| busy())?;
-    if !claim(&state.db, &detail.proposal.id, &form.commit, &base)
-        .await
-        .map_err(ApiError::from)?
+    if let Some(runner) = state.ci.clone()
+        && let Ok(permit) = runner.slot.clone().try_acquire_owned()
     {
+        if !claim(&state.db, &detail.proposal.id, &form.commit, &base)
+            .await
+            .map_err(ApiError::from)?
+        {
+            return Err(busy().into());
+        }
+        let state = state.clone();
+        let updates = live_updates(&runner, detail.proposal.id.clone(), &form.commit);
+        tokio::spawn(async move {
+            let _permit = permit;
+            run(&state, &runner, detail.proposal.id, form.commit, updates).await;
+            collect_caches(&state, &runner).await;
+        });
+        return Ok(());
+    }
+    if !has_remote {
         return Err(busy().into());
     }
-    let state = state.clone();
-    let updates = live_updates(&runner, detail.proposal.id.clone(), &form.commit);
-    tokio::spawn(async move {
-        let _permit = permit;
-        run(&state, &runner, detail.proposal.id, form.commit, updates).await;
-        collect_caches(&state, &runner).await;
-    });
+    // Enqueue onto sandbox_jobs for remote runners.
+    let systems = super::ci_runners::eligible_systems(&state.db, &project_id, state.ci.is_some())
+        .await
+        .map_err(ApiError::from)?;
+    let target_system = systems
+        .iter()
+        .find(|s| s.as_str() == "x86_64-linux")
+        .or_else(|| systems.first())
+        .map(String::as_str)
+        .unwrap_or("x86_64-linux");
+    let key = format!(
+        "manual:{}:{}:{}",
+        detail.proposal.id,
+        form.commit,
+        crate::server::storage::now_millis()
+    );
+    state
+        .db
+        .execute_raw(statement(
+            "INSERT INTO sandbox_jobs
+                 (project_id, kind, job_key, proposal_id, proposal_number, commit_id, before_commit, target_system)
+             VALUES (?, 'proposal', ?, ?, ?, ?, ?, ?)",
+            [
+                project_id.as_str().into(),
+                key.into(),
+                detail.proposal.id.as_str().into(),
+                form.number.into(),
+                form.commit.as_str().into(),
+                base.as_str().into(),
+                target_system.into(),
+            ],
+        ))
+        .await
+        .map_err(ApiError::from)?;
+    state.runner_hub.notify_jobs();
     Ok(())
 }
 
