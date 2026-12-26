@@ -105,6 +105,8 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
           log={run.log}
           running={running}
           downloadName={`proposal-${number}-${commit.slice(0, 8)}.log`}
+          projectPath={path}
+          commit={commit}
         />
       ) : (
         <p className={caption}>{running ? "The check is running." : pending ? "Waiting for the sandbox runner." : "The run produced no log output."}</p>

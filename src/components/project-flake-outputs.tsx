@@ -11,7 +11,7 @@ import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { formatSize, plural } from "@/lib/format";
+import { formatSeconds, formatSize, plural } from "@/lib/format";
 import { projectCacheHref, projectHref } from "@/lib/project-route";
 import { SANDBOX_STATUS } from "@/lib/sandbox-status";
 
@@ -27,6 +27,7 @@ const ACTIONS: Record<string, string> = {
   packages: "nix build",
   apps: "nix run",
   devShells: "nix develop",
+  checks: "nix build",
 };
 
 /** The kind of an output, in the order its rows come in. */
@@ -140,6 +141,12 @@ function CopyOutputAction({
     if (!origin) return null;
     if (hasFlake) {
       const ref = `git+${origin}${projectHref(path)}.git?rev=${commit}`;
+      if (row.kind === "checks") {
+        const sys = row.bySystem.has("x86_64-linux")
+          ? "x86_64-linux"
+          : [...row.bySystem.keys()][0] ?? "x86_64-linux";
+        return `nix build "${ref}#checks.${sys}.${row.name}"`;
+      }
       const target = row.kind === "packages" && row.name === "default" ? ref : `${ref}#${row.name}`;
       return `${action} "${target}"`;
     }
@@ -222,6 +229,7 @@ export function FlakeOutputs({
   const [failure, setFailure] = React.useState<string | null>(null);
   const [attempt, setAttempt] = React.useState(0);
   const [inspected, setInspected] = React.useState<FlakeOutput | null>(null);
+  const [checksOpen, setChecksOpen] = React.useState(false);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -260,6 +268,33 @@ export function FlakeOutputs({
   const erroredOutputs = outputs.filter((output) => output.error !== null);
   const rows = rowsOf(outputs);
   const systems = systemsOf(outputs);
+  const drvDurations = React.useMemo(() => {
+    const map = new Map<string, number>();
+    for (const node of evaluation?.graph?.nodes ?? []) {
+      if (node.drvPath && node.elapsedMs !== null) {
+        map.set(node.drvPath, node.elapsedMs);
+      }
+    }
+    return map;
+  }, [evaluation?.graph]);
+  const checkDetailRows = React.useMemo(() => {
+    const map = new Map<string, Row>();
+    for (const output of outputs) {
+      if (output.kind !== "checks") continue;
+      const id = `checks/${output.name}`;
+      const row = map.get(id) ?? {
+        id,
+        kind: "checks",
+        name: output.name,
+        bySystem: new Map(),
+        counted: false,
+      };
+      const sys = output.system ?? "";
+      row.bySystem.set(sys, [...(row.bySystem.get(sys) ?? []), output]);
+      map.set(id, row);
+    }
+    return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }, [outputs]);
   const caption = "text-caption text-muted-foreground";
   const removed = !evaluate && (evaluation?.changes?.length ?? 0) > 0;
   if (!evaluate && !pending && !failed && !removed) return null;
@@ -334,58 +369,102 @@ export function FlakeOutputs({
             </TableHeader>
             <TableBody>
               {rows.map((row) => (
-                <TableRow key={row.id}>
-                  <TableCell className="h-10">
-                    <span className="flex flex-wrap items-center gap-1.5 font-mono font-bold text-foreground">
-                      {row.counted ? "checks" : `${row.kind}.${row.name}`}
-                      {row.kind === "packages" && row.name === "default" && (
-                        <Badge tone="outline" size="sm" className="font-sans">
-                          default
-                        </Badge>
-                      )}
-                      {row.counted && (
-                        <span className="font-sans font-normal text-caption text-muted-foreground">
-                          {checkCount(row)} {plural(checkCount(row), "check")}
-                        </span>
-                      )}
-                    </span>
-                    {/* A phone has no system columns; each cell names its system instead. */}
-                    <span className="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 font-mono text-caption text-muted-foreground sm:hidden">
-                      {systems.map((system) => {
-                        const cell = row.bySystem.get(system);
-                        if (!cell || cell.length === 0) return null;
-                        const hasError = cell.some((item) => item.error !== null);
-                        return (
-                          <span key={system}>
-                            <span className={hasError ? "text-destructive" : "text-success"}>
-                              {hasError ? "✕" : "✓"}
-                            </span>{" "}
-                            {system}
-                          </span>
-                        );
-                      })}
-                    </span>
-                  </TableCell>
-                  {systems.map((system) => (
-                    <TableCell key={system} className="hidden sm:table-cell">
-                      {row.counted ? (
-                        <Count row={row} system={system} />
-                      ) : (
-                        <Status
-                          outputs={row.bySystem.get(system)}
-                          onInspect={(output) =>
-                            setInspected((cur) =>
-                              cur?.name === output.name && cur?.system === output.system ? null : output,
-                            )
-                          }
-                        />
+                <React.Fragment key={row.id}>
+                  <TableRow>
+                    <TableCell className="h-10">
+                      <span className="flex flex-wrap items-center gap-1.5 font-mono font-bold text-foreground">
+                        {row.counted ? (
+                          <button
+                            type="button"
+                            onClick={() => setChecksOpen((prev) => !prev)}
+                            className="inline-flex items-center gap-1.5 text-start hover:underline"
+                            aria-expanded={checksOpen}
+                          >
+                            <span aria-hidden className="text-caption text-muted-foreground">
+                              {checksOpen ? "▾" : "▸"}
+                            </span>
+                            checks
+                            <span className="font-sans font-normal text-caption text-muted-foreground">
+                              {checkCount(row)} {plural(checkCount(row), "check")}
+                            </span>
+                          </button>
+                        ) : (
+                          `${row.kind}.${row.name}`
+                        )}
+                        {row.kind === "packages" && row.name === "default" && (
+                          <Badge tone="outline" size="sm" className="font-sans">
+                            default
+                          </Badge>
+                        )}
+                      </span>
+                      {/* A phone has no system columns; each cell names its system instead. */}
+                      <span className="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 font-mono text-caption text-muted-foreground sm:hidden">
+                        {systems.map((system) => {
+                          const cell = row.bySystem.get(system);
+                          if (!cell || cell.length === 0) return null;
+                          const hasError = cell.some((item) => item.error !== null);
+                          return (
+                            <span key={system}>
+                              <span className={hasError ? "text-destructive" : "text-success"}>
+                                {hasError ? "✕" : "✓"}
+                              </span>{" "}
+                              {system}
+                            </span>
+                          );
+                        })}
+                      </span>
+                    </TableCell>
+                    {systems.map((system) => (
+                      <TableCell key={system} className="hidden sm:table-cell">
+                        {row.counted ? (
+                          <Count row={row} system={system} />
+                        ) : (
+                          <Status
+                            outputs={row.bySystem.get(system)}
+                            onInspect={(output) =>
+                              setInspected((cur) =>
+                                cur?.name === output.name && cur?.system === output.system ? null : output,
+                              )
+                            }
+                          />
+                        )}
+                      </TableCell>
+                    ))}
+                    <TableCell className="text-end">
+                      {!row.counted && (
+                        <CopyOutputAction row={row} path={path} commit={commit} hasFlake={hasFlake} />
                       )}
                     </TableCell>
-                  ))}
-                  <TableCell className="text-end">
-                    <CopyOutputAction row={row} path={path} commit={commit} hasFlake={hasFlake} />
-                  </TableCell>
-                </TableRow>
+                  </TableRow>
+                  {row.counted &&
+                    checksOpen &&
+                    checkDetailRows.map((checkRow) => {
+                      const linuxDrv = checkRow.bySystem.get("x86_64-linux")?.[0]?.derivation ?? null;
+                      const elapsed = linuxDrv ? (drvDurations.get(linuxDrv) ?? null) : null;
+                      return (
+                        <TableRow key={checkRow.id} className="bg-card-muted/50">
+                          <TableCell className="h-9 ps-7">
+                            <span className="flex flex-wrap items-center gap-1.5 font-mono text-caption text-foreground">
+                              {checkRow.name}
+                              {elapsed !== null && (
+                                <span className="text-[11px] text-muted-foreground">
+                                  · {formatSeconds(elapsed)}
+                                </span>
+                              )}
+                            </span>
+                          </TableCell>
+                          {systems.map((system) => (
+                            <TableCell key={system} className="hidden sm:table-cell">
+                              <Status outputs={checkRow.bySystem.get(system)} />
+                            </TableCell>
+                          ))}
+                          <TableCell className="text-end">
+                            <CopyOutputAction row={checkRow} path={path} commit={commit} hasFlake={hasFlake} />
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                </React.Fragment>
               ))}
             </TableBody>
           </Table>
@@ -464,6 +543,8 @@ export function FlakeOutputs({
                 graph={evaluation.graph}
                 log={evaluation.log ?? ""}
                 downloadName={`flake-${commit.slice(0, 8)}.log`}
+                projectPath={path}
+                commit={commit}
               />
             </div>
           </details>

@@ -8,37 +8,69 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleChevron, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { formatSeconds, plural } from "@/lib/format";
+import { codeHref, commitRev } from "@/lib/project-route";
 import { cn } from "@/lib/utils";
 
 const caption = "text-caption text-muted-foreground";
 const rawLogClass =
   "max-h-96 overflow-auto rounded-md border bg-card-muted px-3 py-2 font-mono text-[13px]/[20px] whitespace-pre-wrap break-words";
 
+/** Matches `/nix/store/<32-char>-<name>.drv` or relative `path/to/file.ext:123(:45)` locations. */
+const LOG_TOKEN_RE =
+  /(\/nix\/store\/[0-9a-z]{32}-[A-Za-z0-9+._?=-]{1,180}\.drv)|((?<![A-Za-z0-9_./:-])(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.(?:rs|ts|tsx|js|jsx|mjs|cjs|nix|py|go|c|cc|cpp|h|hpp|zig|sh|toml|json|md|java|cs|rb|lua|ex|exs):([1-9][0-9]{0,6})(?::[0-9]{1,5})?)/g;
+
 /**
- * Interactive Nix build log viewer backed by structured `@nix` internal-JSON events, with a
- * plain-text raw log tab and download button. Falls back directly to `<pre>` for legacy runs
- * without a build graph.
+ * Interactive Nix build log viewer backed by structured `@nix` internal-JSON events, with cache
+ * hit-rate summary, clickable `file:line` & `.drv` links, plain-text raw log tab, and download
+ * button. Falls back directly to linked `<pre>` for legacy runs without a build graph.
  */
 export function BuildLog({
   graph,
   log,
   running = false,
   downloadName = "sandbox.log",
+  projectPath,
+  commit,
 }: {
   graph: BuildGraph | null;
   log: string;
   running?: boolean;
   downloadName?: string;
+  projectPath?: string;
+  commit?: string;
 }) {
   const [hideSubstituted, setHideSubstituted] = React.useState(false);
+  const [tab, setTab] = React.useState("steps");
+  const [focusedDrv, setFocusedDrv] = React.useState<string | null>(null);
+
+  const drvIds = React.useMemo(() => {
+    const set = new Set<string>();
+    for (const node of graph?.nodes ?? []) {
+      if (node.drvPath) set.add(node.drvPath);
+    }
+    return set;
+  }, [graph]);
+
+  const jumpToDrv = React.useCallback((drvPath: string) => {
+    setHideSubstituted(false);
+    setTab("steps");
+    setFocusedDrv(drvPath);
+  }, []);
 
   const hasGraph = graph !== null && (graph.nodes.length > 0 || graph.diagnostics.length > 0);
   if (!hasGraph) {
-    return <pre className={rawLogClass}>{log}</pre>;
+    return (
+      <pre className={rawLogClass}>
+        <LinkedLogText text={log} projectPath={projectPath} commit={commit} />
+      </pre>
+    );
   }
 
   const { summary, nodes, diagnostics } = graph;
   const builtCount = Math.max(0, summary.succeeded - summary.substituted);
+  const totalFinished = builtCount + summary.substituted;
+  const cacheHitPct =
+    summary.substituted > 0 && totalFinished > 0 ? Math.round((summary.substituted / totalFinished) * 100) : null;
   const hasBuilds = nodes.some((node) => node.kind === "build");
   const visibleNodes = hideSubstituted
     ? nodes.filter((node) => node.kind !== "substitute" && node.kind !== "copy_path")
@@ -55,7 +87,7 @@ export function BuildLog({
   };
 
   return (
-    <Tabs defaultValue="steps" className="min-w-0 gap-2.5">
+    <Tabs value={tab} onValueChange={setTab} className="min-w-0 gap-2.5">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           {summary.running > 0 && (
@@ -77,6 +109,11 @@ export function BuildLog({
           {summary.substituted > 0 && (
             <Badge size="sm" tone="neutral">
               <LiningFigures>{`${summary.substituted} substituted`}</LiningFigures>
+            </Badge>
+          )}
+          {cacheHitPct !== null && (
+            <Badge size="sm" tone="outline" title={`${summary.substituted} of ${totalFinished} derivations came from cache`}>
+              <LiningFigures>{`${cacheHitPct}% cache hit`}</LiningFigures>
             </Badge>
           )}
         </div>
@@ -111,7 +148,13 @@ export function BuildLog({
               Nix diagnostics ({diagnostics.length})
             </p>
             <pre className="max-h-48 overflow-auto font-mono text-[12px]/[18px] whitespace-pre-wrap break-words text-foreground">
-              {diagnostics.join("\n")}
+              <LinkedLogText
+                text={diagnostics.join("\n")}
+                projectPath={projectPath}
+                commit={commit}
+                drvIds={drvIds}
+                onJumpDrv={jumpToDrv}
+              />
             </pre>
           </div>
         )}
@@ -119,7 +162,15 @@ export function BuildLog({
         {visibleNodes.length > 0 ? (
           <ul className="min-w-0 divide-y divide-border rounded-md border">
             {visibleNodes.map((node) => (
-              <BuildStepRow key={node.id} node={node} />
+              <BuildStepRow
+                key={node.id}
+                node={node}
+                focused={focusedDrv !== null && node.drvPath === focusedDrv}
+                projectPath={projectPath}
+                commit={commit}
+                drvIds={drvIds}
+                onJumpDrv={jumpToDrv}
+              />
             ))}
           </ul>
         ) : (
@@ -138,7 +189,15 @@ export function BuildLog({
 
       <TabsContent value="raw">
         {log.length > 0 ? (
-          <pre className={rawLogClass}>{log}</pre>
+          <pre className={rawLogClass}>
+            <LinkedLogText
+              text={log}
+              projectPath={projectPath}
+              commit={commit}
+              drvIds={drvIds}
+              onJumpDrv={jumpToDrv}
+            />
+          </pre>
         ) : (
           <p className={caption}>{running ? "Waiting for output…" : "No raw log output."}</p>
         )}
@@ -147,7 +206,91 @@ export function BuildLog({
   );
 }
 
-function BuildStepRow({ node }: { node: BuildNode }) {
+function LinkedLogText({
+  text,
+  projectPath,
+  commit,
+  drvIds,
+  onJumpDrv,
+}: {
+  text: string;
+  projectPath?: string;
+  commit?: string;
+  drvIds?: Set<string>;
+  onJumpDrv?: (drvPath: string) => void;
+}) {
+  if ((!projectPath || !commit) && (!drvIds || drvIds.size === 0)) {
+    return <>{text}</>;
+  }
+  const parts: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let key = 0;
+  LOG_TOKEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = LOG_TOKEN_RE.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(text.slice(lastIndex, match.index));
+    }
+    const [full, drvPath, fileLoc, lineNum] = match;
+    if (drvPath && drvIds?.has(drvPath) && onJumpDrv) {
+      parts.push(
+        <button
+          key={`drv-${key++}`}
+          type="button"
+          onClick={() => onJumpDrv(drvPath)}
+          className="text-accent underline decoration-dotted hover:decoration-solid"
+          title="Jump to derivation step"
+        >
+          {drvPath}
+        </button>,
+      );
+    } else if (fileLoc && lineNum && projectPath && commit) {
+      const colonIdx = fileLoc.indexOf(":");
+      const relPath = colonIdx === -1 ? fileLoc : fileLoc.slice(0, colonIdx);
+      const cleanPath = relPath.replace(/^\.\//, "");
+      if (!cleanPath.includes("..")) {
+        const href = `${codeHref(projectPath, commitRev(commit), cleanPath)}#L${lineNum}`;
+        parts.push(
+          <a key={`file-${key++}`} href={href} className="text-accent hover:underline">
+            {fileLoc}
+          </a>,
+        );
+      } else {
+        parts.push(full);
+      }
+    } else {
+      parts.push(full);
+    }
+    lastIndex = match.index + full.length;
+  }
+  if (lastIndex < text.length) {
+    parts.push(text.slice(lastIndex));
+  }
+  return <>{parts}</>;
+}
+
+function BuildStepRow({
+  node,
+  focused,
+  projectPath,
+  commit,
+  drvIds,
+  onJumpDrv,
+}: {
+  node: BuildNode;
+  focused: boolean;
+  projectPath?: string;
+  commit?: string;
+  drvIds: Set<string>;
+  onJumpDrv: (drvPath: string) => void;
+}) {
+  const rowRef = React.useRef<HTMLLIElement | null>(null);
+  React.useEffect(() => {
+    if (focused) {
+      rowRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [focused]);
+
   const hasLogs = node.logLines.length > 0 || node.logTruncated;
   const duration = node.elapsedMs !== null ? formatSeconds(node.elapsedMs) : null;
   const statusIcon =
@@ -202,13 +345,18 @@ function BuildStepRow({ node }: { node: BuildNode }) {
 
   if (!hasLogs) {
     return (
-      <li className="flex min-w-0 items-center gap-2 px-3 py-1.5">{headerContent}</li>
+      <li
+        ref={rowRef}
+        className={cn("flex min-w-0 items-center gap-2 px-3 py-1.5", focused && "bg-accent/10")}
+      >
+        {headerContent}
+      </li>
     );
   }
 
   return (
-    <li className="min-w-0">
-      <Collapsible defaultOpen={node.status === "failed"}>
+    <li ref={rowRef} className={cn("min-w-0", focused && "bg-accent/10")}>
+      <Collapsible defaultOpen={node.status === "failed" || focused}>
         <CollapsibleTrigger className="focus-ring flex w-full items-center gap-2 px-3 py-1.5 text-start outline-transparent hover:bg-secondary/50 focus-visible:outline-ring">
           {headerContent}
         </CollapsibleTrigger>
@@ -218,7 +366,13 @@ function BuildStepRow({ node }: { node: BuildNode }) {
               <p className="mb-1 text-caption text-muted-foreground">Earlier lines truncated.</p>
             )}
             <pre className="max-h-72 overflow-auto font-mono text-[12px]/[18px] whitespace-pre-wrap break-words text-foreground">
-              {node.logLines.join("\n")}
+              <LinkedLogText
+                text={node.logLines.join("\n")}
+                projectPath={projectPath}
+                commit={commit}
+                drvIds={drvIds}
+                onJumpDrv={onJumpDrv}
+              />
             </pre>
           </div>
         </CollapsibleContent>
