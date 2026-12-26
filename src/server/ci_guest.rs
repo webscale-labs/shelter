@@ -16,7 +16,8 @@ use playpen_nix::{
 };
 use tokio::io::AsyncWriteExt as _;
 
-use super::ci::{CacheAccess, CheckRun, CheckStatus, RunUpdates, Runner};
+use super::ci::{CacheAccess, CheckRun, CheckStatus, LiveRunState, RunUpdates, Runner};
+use super::ci_graph::BuildGraph;
 use super::ci_lock_pins::source_pins;
 use super::ci_options::{CgroupChoice, CiOptions};
 use super::ci_report::CheckReport;
@@ -161,18 +162,23 @@ fn read_report(bytes: Vec<u8>, log: &mut String) -> Option<String> {
     })
 }
 
-/// Builds `packages` and runs the flake checks, streaming the log to `updates` when given: the
-/// status, the log, and the JSON of a [`CheckReport`].
+/// Builds `packages` and runs the flake checks, streaming the log and structured build graph to
+/// `updates` when given: the status, the log, the JSON of a [`CheckReport`], and the JSON of a
+/// [`BuildGraph`].
 pub(crate) async fn check(
     guest: &PreparedGuest,
     packages: &[&str],
     updates: Option<&RunUpdates>,
-) -> (CheckStatus, String, Option<String>) {
+) -> (CheckStatus, String, Option<String>, Option<String>) {
     let outcome = guest
         .0
-        .check(packages, |log| {
+        .check_streaming(packages, |log, graph| {
             if let Some(updates) = updates {
-                updates.send_replace(Arc::new(CheckRun::running(log.to_owned())));
+                let graph = graph.map(BuildGraph::from);
+                updates.send_replace(Arc::new(LiveRunState {
+                    run: CheckRun::running(log.to_owned()),
+                    graph,
+                }));
             }
         })
         .await;
@@ -180,7 +186,12 @@ pub(crate) async fn check(
     let report = outcome
         .report
         .and_then(|bytes| read_report(bytes, &mut log));
-    (outcome.status.into(), log, report)
+    let graph = outcome
+        .graph
+        .as_ref()
+        .map(BuildGraph::from)
+        .and_then(|graph| graph.to_json());
+    (outcome.status.into(), log, report, graph)
 }
 
 /// Evaluates the checkout's flake: the manifest's JSON and the evaluator's diagnostics, or the

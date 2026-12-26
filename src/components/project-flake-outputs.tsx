@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { type FlakeEvaluation, type FlakeOutput, evaluateFlake, flakeEvaluation } from "$/ci_automation";
+import { BuildLog } from "@/components/ci/build-log";
 import { errorMessage } from "@/components/problem";
 import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -293,12 +294,16 @@ export function FlakeOutputs({
           </details>
         )}
 
-        {evaluation?.log && (
+        {(evaluation?.log || evaluation?.graph) && (
           <details open={failed || undefined} className="text-caption">
             <summary className="cursor-pointer text-muted-foreground">Sandbox log</summary>
-            <pre className="mt-1 max-h-96 overflow-auto rounded-md border bg-card-muted px-3 py-2 font-mono text-[13px]/[20px] whitespace-pre-wrap break-words">
-              {evaluation.log}
-            </pre>
+            <div className="mt-2">
+              <BuildLog
+                graph={evaluation.graph}
+                log={evaluation.log ?? ""}
+                downloadName={`flake-${commit.slice(0, 8)}.log`}
+              />
+            </div>
           </details>
         )}
         {failed && !evaluation?.log && <p className={caption}>The sandbox produced no log output.</p>}

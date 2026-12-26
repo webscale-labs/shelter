@@ -2,6 +2,7 @@
 
 use super::ci_automation as automation;
 pub(crate) use super::ci_automation::{queue_proposal, queue_trunk};
+use super::ci_graph::{BuildGraph, BuildGraphDelta, BuildGraphHead};
 use super::ci_options::{CiOptions, cache_project};
 use super::ci_report::{CheckReport, CheckReportHead};
 
@@ -127,7 +128,7 @@ pub(super) mod guest {
         guest: &PreparedGuest,
         _: &[&str],
         _: Option<&RunUpdates>,
-    ) -> (CheckStatus, String, Option<String>) {
+    ) -> (CheckStatus, String, Option<String>, Option<String>) {
         match *guest {}
     }
 
@@ -146,12 +147,17 @@ pub(super) mod guest {
     }
 }
 
-pub(super) type RunUpdates = tokio::sync::watch::Sender<Arc<CheckRun>>;
+pub(crate) struct LiveRunState {
+    pub(super) run: CheckRun,
+    pub(super) graph: Option<BuildGraph>,
+}
+
+pub(super) type RunUpdates = tokio::sync::watch::Sender<Arc<LiveRunState>>;
 
 struct LiveCheck {
     proposal: String,
     commit: String,
-    updates: tokio::sync::watch::Receiver<Arc<CheckRun>>,
+    updates: tokio::sync::watch::Receiver<Arc<LiveRunState>>,
 }
 
 /// Adds the `columns` that `table` of an older database lacks, as nullable text.
@@ -192,14 +198,20 @@ pub(crate) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              elapsed_ms INTEGER,
              base_commit_id TEXT,
              report TEXT,
+             build_graph TEXT,
              PRIMARY KEY (proposal_id, commit_id)
          ) WITHOUT ROWID",
         [],
     ))
     .await?;
-    // Runs recorded before candidate identity and structured reports existed stay advisory: their
-    // base_commit_id is null, so the checks gate treats them as not covering the candidate.
-    add_missing_columns(db, "proposal_ci_runs", &["base_commit_id", "report"]).await?;
+    // Runs recorded before candidate identity, structured reports, and build graphs existed stay
+    // compatible; missing columns are added non-destructively.
+    add_missing_columns(
+        db,
+        "proposal_ci_runs",
+        &["base_commit_id", "report", "build_graph"],
+    )
+    .await?;
     // The single active slot is global, not per project. SQLite enforces it across requests.
     db.execute_raw(statement(
         "CREATE UNIQUE INDEX IF NOT EXISTS proposal_ci_one_active ON proposal_ci_runs (status) WHERE status = 'running'",
@@ -241,6 +253,23 @@ pub struct CheckRun {
     pub log: String,
     pub elapsed_ms: Option<i32>,
     pub report: Option<CheckReportHead>,
+    pub graph: Option<BuildGraphHead>,
+}
+
+/// Incremental SSE event streamed by `/api/ci/events`.
+#[treat::schema]
+#[derive(Clone)]
+pub struct CheckStreamEvent {
+    /// Full state snapshot on initial connect or terminal completion.
+    pub snapshot: Option<CheckRun>,
+    /// Full build graph accompanying `snapshot` when available.
+    pub snapshot_graph: Option<BuildGraph>,
+    /// New suffix appended to `log` since the previous event.
+    pub log_append: Option<String>,
+    /// Full log replacement when earlier lines were truncated or replaced.
+    pub log_reset: Option<String>,
+    /// Changed build graph nodes and new diagnostics since the previous event.
+    pub graph_delta: Option<BuildGraphDelta>,
 }
 
 impl CheckRun {
@@ -250,6 +279,7 @@ impl CheckRun {
             log,
             elapsed_ms: None,
             report: None,
+            graph: None,
         }
     }
 
@@ -258,13 +288,14 @@ impl CheckRun {
     }
 }
 
-/// A run as stored, with the JSON of its report.
+/// A run as stored, with the JSON of its report and build graph.
 #[derive(Clone, FromQueryResult)]
 struct StoredRun {
     status: CheckStatus,
     log: String,
     elapsed_ms: Option<i32>,
     report: Option<String>,
+    build_graph: Option<String>,
 }
 
 impl From<StoredRun> for CheckRun {
@@ -274,6 +305,7 @@ impl From<StoredRun> for CheckRun {
             log: run.log,
             elapsed_ms: run.elapsed_ms,
             report: run.report.as_deref().and_then(CheckReportHead::of),
+            graph: run.build_graph.as_deref().and_then(BuildGraphHead::of),
         }
     }
 }
@@ -360,6 +392,48 @@ pub async fn proposal_check_report(
     })
 }
 
+/// The structured build graph of the run of proposal `#number` at `commit`, whose
+/// [`CheckRun::graph`] has the `id`. Another run may have replaced it.
+#[treat::rpc(browser)]
+pub async fn proposal_check_graph(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    number: i64,
+    commit: String,
+    id: String,
+) -> ApiResult<BuildGraph> {
+    let project = access::readable(&state.db, &viewer.user().id, &path).await?;
+    let graph = match proposal_id(&state.db, &project.id, number).await? {
+        Some(proposal) => stored_graph(&state.db, proposal.as_str(), &commit, &id).await?,
+        None => None,
+    };
+    graph.ok_or_else(|| {
+        ApiError::not_found("graph_not_found", "This run was replaced by a newer one")
+    })
+}
+
+async fn stored_graph(
+    db: &DatabaseConnection,
+    proposal: &str,
+    commit: &str,
+    id: &str,
+) -> Result<Option<BuildGraph>, DbErr> {
+    let row = db
+        .query_one_raw(statement(
+            "SELECT build_graph FROM proposal_ci_runs
+             WHERE proposal_id = ? AND commit_id = ? AND build_graph IS NOT NULL",
+            [proposal.into(), commit.into()],
+        ))
+        .await?;
+    let Some(row) = row else { return Ok(None) };
+    let json: String = row.try_get_by_index(0)?;
+    if BuildGraphHead::of(&json).is_none_or(|head| head.id != id) {
+        return Ok(None);
+    }
+    Ok(BuildGraph::parse(&json).ok())
+}
+
 async fn stored_report(
     db: &DatabaseConnection,
     proposal: &str,
@@ -393,22 +467,22 @@ async fn proposal_id(
     Ok(row.map(|row| row.proposal.id))
 }
 
-async fn read_run(
+async fn read_run_with_graph(
     state: &AppState,
     proposal: &ProposalId,
     commit: &str,
-) -> Result<Option<CheckRun>, DbErr> {
-    StoredRun::find_by_statement(statement(
-        "SELECT status, log, elapsed_ms, report FROM proposal_ci_runs
+) -> Result<Option<(CheckRun, Option<BuildGraph>)>, DbErr> {
+    let row = StoredRun::find_by_statement(statement(
+        "SELECT status, log, elapsed_ms, report, build_graph FROM proposal_ci_runs
          WHERE proposal_id = ?1 AND commit_id = ?2 AND status = 'running'
          UNION ALL
-         SELECT 'queued', '', NULL, NULL FROM sandbox_jobs
+         SELECT 'queued', '', NULL, NULL, NULL FROM sandbox_jobs
          WHERE proposal_id = ?1 AND commit_id = ?2 AND status IN ('queued', 'running') AND ?3
          UNION ALL
-         SELECT status, log, elapsed_ms, report FROM proposal_ci_runs
+         SELECT status, log, elapsed_ms, report, build_graph FROM proposal_ci_runs
          WHERE proposal_id = ?1 AND commit_id = ?2
          UNION ALL
-         SELECT status, coalesce(log, ''), NULL, NULL FROM sandbox_jobs
+         SELECT status, coalesce(log, ''), NULL, NULL, build_graph FROM sandbox_jobs
          WHERE proposal_id = ?1 AND commit_id = ?2 AND status = 'error'
          LIMIT 1",
         [
@@ -418,8 +492,24 @@ async fn read_run(
         ],
     ))
     .one(&state.db)
-    .await
-    .map(|row| row.map(CheckRun::from))
+    .await?;
+    Ok(row.map(|stored| {
+        let graph = stored
+            .build_graph
+            .as_deref()
+            .and_then(|json| BuildGraph::parse(json).ok());
+        (CheckRun::from(stored), graph)
+    }))
+}
+
+async fn read_run(
+    state: &AppState,
+    proposal: &ProposalId,
+    commit: &str,
+) -> Result<Option<CheckRun>, DbErr> {
+    Ok(read_run_with_graph(state, proposal, commit)
+        .await?
+        .map(|(run, _)| run))
 }
 
 /// An SQL expression: the [`CheckStatus`] of the run of a proposal's commit that [`read_run`]
@@ -452,24 +542,47 @@ pub(crate) async fn recorded_run(
     .await
 }
 
-/// The events of the check of proposal `#number` of `project` at `commit` until it ends, or until
-/// `user` may no longer read the project. The caller has checked that they may now. A move of the
-/// project changes nothing, whatever is at its path then.
+/// The incremental events of the check of proposal `#number` of `project` at `commit` until it
+/// ends, or until `user` may no longer read the project. The caller has checked that they may now.
+/// A move of the project changes nothing, whatever is at its path then.
 pub(crate) async fn follow(
     state: &AppState,
     user: &UserId,
     project: &ProjectId,
     number: i64,
     commit: &str,
-) -> treat::Result<impl futures::Stream<Item = treat::stream::StreamEvent<CheckRun>> + use<>> {
+) -> treat::Result<impl futures::Stream<Item = treat::stream::StreamEvent<CheckStreamEvent>> + use<>>
+{
     use futures::StreamExt as _;
     let proposal = proposal_id(&state.db, project, number)
         .await?
         .ok_or_else(treat::not_found)?;
-    let initial = read_run(state, &proposal, commit)
+    let (mut initial, mut initial_graph) = read_run_with_graph(state, &proposal, commit)
         .await?
         .ok_or_else(treat::not_found)?;
+    let initial_live = state.ci.as_ref().and_then(|runner| {
+        runner
+            .live
+            .lock()
+            .as_ref()
+            .filter(|job| job.proposal == proposal.as_str() && job.commit == commit)
+            .map(|job| job.updates.clone())
+    });
+    if let Some(rx) = &initial_live {
+        let current = rx.borrow().clone();
+        initial = current.run.clone();
+        initial_graph = current.graph.clone();
+    }
     let pending = initial.pending();
+    let prev_log = initial.log.clone();
+    let prev_graph = initial_graph.clone();
+    let first = CheckStreamEvent {
+        snapshot: Some(initial),
+        snapshot_graph: initial_graph,
+        log_append: None,
+        log_reset: None,
+        graph_delta: None,
+    };
     let target = (
         state.clone(),
         user.clone(),
@@ -477,15 +590,15 @@ pub(crate) async fn follow(
         proposal,
         commit.to_owned(),
     );
-    type Receiver = tokio::sync::watch::Receiver<Arc<CheckRun>>;
     let rest = futures::stream::unfold(
-        pending.then_some((target, None::<Receiver>)),
+        pending.then_some((target, initial_live, prev_log, prev_graph)),
         |next| async move {
-            let (target, mut live) = next?;
+            let (target, mut live, mut prev_log, mut prev_graph) = next?;
             let (state, user, project, proposal, commit) = &target;
-            let run = if let Some(rx) = live.as_mut() {
+            let (run, graph) = if let Some(rx) = live.as_mut() {
                 rx.changed().await.ok()?;
-                rx.borrow_and_update().as_ref().clone()
+                let current = rx.borrow_and_update().clone();
+                (current.run.clone(), current.graph.clone())
             } else {
                 loop {
                     live = state.ci.as_ref().and_then(|runner| {
@@ -499,11 +612,13 @@ pub(crate) async fn follow(
                             .map(|job| job.updates.clone())
                     });
                     if let Some(rx) = live.as_mut() {
-                        break rx.borrow_and_update().as_ref().clone();
+                        let current = rx.borrow_and_update().clone();
+                        break (current.run.clone(), current.graph.clone());
                     }
-                    let current = read_run(state, proposal, commit).await.ok()??;
+                    let (current, current_graph) =
+                        read_run_with_graph(state, proposal, commit).await.ok()??;
                     if !current.pending() {
-                        break current;
+                        break (current, current_graph);
                     }
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
@@ -511,11 +626,43 @@ pub(crate) async fn follow(
             if !access::may_read(&state.db, user, project).await.ok()? {
                 return None;
             }
-            let next = run.pending().then_some((target, live));
-            Some((treat::stream::StreamEvent::new(run), next))
+            let event = if !run.pending() {
+                CheckStreamEvent {
+                    snapshot: Some(run.clone()),
+                    snapshot_graph: graph.clone(),
+                    log_append: None,
+                    log_reset: None,
+                    graph_delta: None,
+                }
+            } else {
+                let (log_append, log_reset) = if run.log == prev_log {
+                    (None, None)
+                } else if run.log.starts_with(&prev_log) {
+                    (Some(run.log[prev_log.len()..].to_owned()), None)
+                } else {
+                    (None, Some(run.log.clone()))
+                };
+                let graph_delta = graph
+                    .as_ref()
+                    .filter(|next_graph| prev_graph.as_ref() != Some(*next_graph))
+                    .map(|next_graph| next_graph.delta_from(prev_graph.as_ref()));
+                prev_log = run.log.clone();
+                prev_graph = graph;
+                CheckStreamEvent {
+                    snapshot: None,
+                    snapshot_graph: None,
+                    log_append,
+                    log_reset,
+                    graph_delta,
+                }
+            };
+            let next = run
+                .pending()
+                .then_some((target, live, prev_log, prev_graph));
+            Some((treat::stream::StreamEvent::new(event), next))
         },
     );
-    Ok(futures::stream::once(async { treat::stream::StreamEvent::new(initial) }).chain(rest))
+    Ok(futures::stream::once(async { treat::stream::StreamEvent::new(first) }).chain(rest))
 }
 
 #[treat::schema]
@@ -612,8 +759,10 @@ async fn project_ids(db: &DatabaseConnection) -> Result<HashSet<String>, DbErr> 
 }
 
 pub(super) fn live_updates(runner: &Runner, proposal: String, commit: &str) -> RunUpdates {
-    let (updates, receive) =
-        tokio::sync::watch::channel(Arc::new(CheckRun::running(String::new())));
+    let (updates, receive) = tokio::sync::watch::channel(Arc::new(LiveRunState {
+        run: CheckRun::running(String::new()),
+        graph: None,
+    }));
     *runner.live.lock() = Some(LiveCheck {
         proposal,
         commit: commit.to_owned(),
@@ -638,7 +787,7 @@ pub(super) async fn claim(
     let result = db.execute_raw(statement(
         "INSERT INTO proposal_ci_runs (proposal_id, commit_id, base_commit_id, status)
          SELECT ?, ?, ?, 'running' WHERE NOT EXISTS (SELECT 1 FROM proposal_ci_runs WHERE status = 'running')
-         ON CONFLICT (proposal_id, commit_id) DO UPDATE SET status = 'running', log = '', elapsed_ms = NULL, report = NULL, base_commit_id = ?",
+         ON CONFLICT (proposal_id, commit_id) DO UPDATE SET status = 'running', log = '', elapsed_ms = NULL, report = NULL, build_graph = NULL, base_commit_id = ?",
         [proposal.into(), commit.into(), base.into(), base.into()],
     )).await?;
     Ok(result.rows_affected() == 1)
@@ -652,26 +801,35 @@ pub(super) async fn run(
     updates: RunUpdates,
 ) -> CheckStatus {
     let start = Instant::now();
-    let (status, log, report) = match run_isolated(state, runner, &proposal, &commit, &updates)
-        .await
+    let (status, log, report, build_graph) = match run_isolated(
+        state, runner, &proposal, &commit, &updates,
+    )
+    .await
     {
         Ok(outcome) => outcome,
         Err(error) => {
             tracing::warn!(%proposal, %commit, error = format_args!("{error:#}"), "sandbox CI could not run");
-            (CheckStatus::Error, format!("{error:#}"), None)
+            (CheckStatus::Error, format!("{error:#}"), None, None)
         }
     };
     let elapsed = i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX);
+    let parsed_graph = build_graph
+        .as_deref()
+        .and_then(|json| BuildGraph::parse(json).ok());
     let finished = StoredRun {
         status,
         log,
         elapsed_ms: Some(elapsed),
         report,
+        build_graph,
     };
     if let Err(error) = store(&state.db, &proposal, &commit, &finished).await {
         tracing::error!(%error, "failed to persist sandbox check result");
     }
-    updates.send_replace(Arc::new(finished.into()));
+    updates.send_replace(Arc::new(LiveRunState {
+        run: finished.into(),
+        graph: parsed_graph,
+    }));
     *runner.live.lock() = None;
     status
 }
@@ -715,13 +873,14 @@ async fn store(
     run: &StoredRun,
 ) -> Result<(), DbErr> {
     db.execute_raw(statement(
-        "UPDATE proposal_ci_runs SET status = ?, log = ?, elapsed_ms = ?, report = ?
+        "UPDATE proposal_ci_runs SET status = ?, log = ?, elapsed_ms = ?, report = ?, build_graph = ?
          WHERE proposal_id = ? AND commit_id = ? AND status = 'running'",
         [
             sea_orm::ActiveEnum::to_value(&run.status).into(),
             run.log.as_str().into(),
             run.elapsed_ms.into(),
             run.report.as_deref().into(),
+            run.build_graph.as_deref().into(),
             proposal.into(),
             commit.into(),
         ],
@@ -736,14 +895,15 @@ async fn run_isolated(
     proposal: &str,
     commit: &str,
     updates: &RunUpdates,
-) -> anyhow::Result<(CheckStatus, String, Option<String>)> {
+) -> anyhow::Result<(CheckStatus, String, Option<String>, Option<String>)> {
     let checkout = export_proposal(state, proposal, commit).await?;
     if !checkout.has_flake()? {
-        return Ok((CheckStatus::Passed, NO_FLAKE.into(), None));
+        return Ok((CheckStatus::Passed, NO_FLAKE.into(), None, None));
     }
-    updates.send_replace(Arc::new(CheckRun::running(
-        "Preparing locked dependencies…".into(),
-    )));
+    updates.send_replace(Arc::new(LiveRunState {
+        run: CheckRun::running("Preparing locked dependencies…".into()),
+        graph: None,
+    }));
     let guest = guest::start(
         runner,
         &checkout.source(),
@@ -938,7 +1098,7 @@ mod tests {
         mark_interrupted(&db).await.unwrap();
         assert!(claim(&db, "proposal", waiting, "base").await.unwrap());
         let previous: CheckRun = StoredRun::find_by_statement(statement(
-            "SELECT status, log, elapsed_ms, report FROM proposal_ci_runs WHERE proposal_id = ? AND commit_id = ?",
+            "SELECT status, log, elapsed_ms, report, build_graph FROM proposal_ci_runs WHERE proposal_id = ? AND commit_id = ?",
             ["proposal".into(), claimed.into()],
         )).one(&db).await.unwrap().unwrap().into();
         assert_eq!(previous.status, CheckStatus::Error);
@@ -1143,6 +1303,7 @@ mod tests {
                 log: String::new(),
                 elapsed_ms: Some(1),
                 report: stored.map(str::to_owned),
+                build_graph: None,
             };
             store(&db, "proposal", "tip", &run).await.unwrap();
             let read = stored_report(&db, "proposal", "tip", &id).await.unwrap();

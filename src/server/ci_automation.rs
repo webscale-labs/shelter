@@ -14,6 +14,7 @@ use treat::extract::Extract;
 
 use super::ci::guest::{self, PreparedGuest};
 use super::ci::{self, CacheAccess, CheckStatus, Runner};
+use super::ci_graph::BuildGraph;
 use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
@@ -52,11 +53,12 @@ pub(super) async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
              changes TEXT,
              log TEXT,
              image_id TEXT,
+             build_graph TEXT,
              UNIQUE (project_id, kind, job_key)
          )",
         [],
     )).await?;
-    ci::add_missing_columns(db, "sandbox_jobs", &["image_id"]).await?;
+    ci::add_missing_columns(db, "sandbox_jobs", &["image_id", "build_graph"]).await?;
     for index in [
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_queued ON sandbox_jobs (kind, id) WHERE status = 'queued'",
         "CREATE INDEX IF NOT EXISTS sandbox_jobs_commit ON sandbox_jobs (project_id, commit_id, kind, id)",
@@ -184,6 +186,7 @@ pub struct FlakeEvaluation {
     /// Null for on-demand evaluation or if the old tree could not be evaluated.
     pub changes: Option<Vec<FlakeChange>>,
     pub log: Option<String>,
+    pub graph: Option<BuildGraph>,
 }
 
 impl FlakeEvaluation {
@@ -194,6 +197,7 @@ impl FlakeEvaluation {
             description: None,
             outputs: Vec::new(),
             changes: None,
+            graph: None,
         }
     }
 }
@@ -204,6 +208,7 @@ struct StoredEvaluation {
     manifest: Option<String>,
     changes: Option<String>,
     log: Option<String>,
+    build_graph: Option<String>,
 }
 
 /// The key embeds the evaluator version: bump `fetch-v1` to retry evaluations that failed under
@@ -240,7 +245,7 @@ impl Revision {
 
     async fn recorded(&self, state: &AppState) -> ApiResult<Option<FlakeEvaluation>> {
         let Some(row) = StoredEvaluation::find_by_statement(statement(
-            "SELECT status, manifest, changes, log FROM sandbox_jobs
+            "SELECT status, manifest, changes, log, build_graph FROM sandbox_jobs
              WHERE project_id = ? AND commit_id = ?
              AND (kind = 'trunk' OR (kind = 'eval' AND (job_key = ? OR status = 'passed')))
              ORDER BY kind DESC, id DESC LIMIT 1",
@@ -279,12 +284,17 @@ impl Revision {
             .map(serde_json::from_str)
             .transpose()
             .map_err(invalid)?;
+        let graph = row
+            .build_graph
+            .as_deref()
+            .and_then(|json| BuildGraph::parse(json).ok());
         Ok(Some(FlakeEvaluation {
             status: row.status.into(),
             description: manifest.description,
             outputs: manifest.outputs,
             changes,
             log: row.log,
+            graph,
         }))
     }
 }
@@ -446,7 +456,7 @@ async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr>
     state
         .db
         .execute_raw(statement(
-            "UPDATE sandbox_jobs SET status = ?, manifest = ?, changes = ?, log = ?, image_id = ?
+            "UPDATE sandbox_jobs SET status = ?, manifest = ?, changes = ?, log = ?, image_id = ?, build_graph = ?
              WHERE id = ?",
             [
                 sea_orm::ActiveEnum::to_value(&result.status).into(),
@@ -454,6 +464,7 @@ async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr>
                 result.changes.into(),
                 result.log.into(),
                 image.into(),
+                result.build_graph.into(),
                 job.id.into(),
             ],
         ))
@@ -467,6 +478,7 @@ struct Outcome {
     manifest: Option<String>,
     changes: Option<String>,
     log: String,
+    build_graph: Option<String>,
 }
 
 impl Outcome {
@@ -476,6 +488,7 @@ impl Outcome {
             log,
             manifest: None,
             changes: None,
+            build_graph: None,
         }
     }
 }
@@ -535,6 +548,7 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
                 .map(|old| serde_json::to_string(&compare(old, &empty)))
                 .transpose()?,
             log: ci::NO_FLAKE.into(),
+            build_graph: None,
         });
     }
     let access = if trunk {
@@ -551,24 +565,32 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
             }
             Err((status, error)) => {
                 log.push_str(&error);
+                let mut build_graph = None;
                 // Checks still run if manifest evaluation fails for one output. Never guess a diff.
                 if trunk && status != CheckStatus::TimedOut {
-                    let (_, checks, _) = guest::check(&vm, &[], None).await;
+                    let (_, checks, _, graph) = guest::check(&vm, &[], None).await;
                     log.push_str("\n\nChecks:\n");
                     log.push_str(&checks);
+                    build_graph = graph;
                 }
-                return Ok(Outcome::without_manifest(status, log));
+                return Ok(Outcome {
+                    status,
+                    log,
+                    manifest: None,
+                    changes: None,
+                    build_graph,
+                });
             }
         };
         let changes = baseline.map(|old| compare(old, &manifest));
-        let status = if trunk {
+        let (status, build_graph) = if trunk {
             let packages = packages_to_build(&manifest, changes.as_deref());
             let _ = writeln!(
                 log,
                 "Building {} changed local derivation(s) and running flake checks.",
                 packages.len()
             );
-            let (status, checks, _) = guest::check(&vm, &packages, None).await;
+            let (status, checks, _, build_graph) = guest::check(&vm, &packages, None).await;
             log.push_str(&checks);
             // A trunk build records the outputs it published for the exact commit, so a release
             // of this commit can pin them as package downloads.
@@ -585,9 +607,9 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
                     );
                 }
             }
-            status
+            (status, build_graph)
         } else {
-            CheckStatus::Passed
+            (CheckStatus::Passed, None)
         };
         Ok(Outcome {
             status,
@@ -596,6 +618,7 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
                 .map(|changes| serde_json::to_string(&changes))
                 .transpose()?,
             log,
+            build_graph,
         })
     }
     .await;

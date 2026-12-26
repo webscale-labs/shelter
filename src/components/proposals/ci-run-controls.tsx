@@ -5,10 +5,13 @@ import { refresh } from "@treatjs/client";
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import { useEventStream } from "@treatjs/stream";
 import { href } from "$routes";
-import { CheckRun, runProposalCheck } from "$/ci";
+import { type CheckRun, CheckStreamEvent, proposalCheckGraph, runProposalCheck } from "$/ci";
+import type { BuildGraph } from "$/ci_graph";
+import { BuildLog } from "@/components/ci/build-log";
 import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { reduceCheckStream } from "@/lib/build-graph";
 import { formatSeconds } from "@/lib/format";
 import { withSearch } from "@/lib/project-route";
 import { SANDBOX_STATUS } from "@/lib/sandbox-status";
@@ -37,10 +40,25 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
   // The fragment is not sent: it only makes the URL of the next stream another one.
   const stream = useEventStream(
     follow ? `${withSearch(href("/api/ci/events"), new URLSearchParams({ path, number: String(number), commit }))}#${attempt}` : null,
-    { schema: CheckRun },
+    { schema: CheckStreamEvent },
   );
-  const live = stream.events.at(-1)?.value ?? null;
-  const run = live ?? recordedRun;
+  const reduced = React.useMemo(
+    () => reduceCheckStream(stream.events, recordedRun),
+    [stream.events, recordedRun],
+  );
+  const run = reduced.run;
+  const [fetchedGraph, setFetchedGraph] = React.useState<{ id: string; graph: BuildGraph } | null>(null);
+  const graphId = run?.graph?.id ?? null;
+  React.useEffect(() => {
+    if (reduced.graph !== null || graphId === null) return;
+    let active = true;
+    proposalCheckGraph(path, number, commit, graphId).then(
+      (graph) => { if (active) setFetchedGraph({ id: graphId, graph }); },
+      () => {},
+    );
+    return () => { active = false; };
+  }, [path, number, commit, graphId, reduced.graph]);
+  const graph = reduced.graph ?? (fetchedGraph?.id === graphId ? fetchedGraph.graph : null);
   const running = run?.status === "running";
   const pending = running || run?.status === "queued";
   const disconnected = stream.error !== undefined || (stream.done && pending);
@@ -81,8 +99,13 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
       </>}
       {!run ? (
         enabled && <p className={caption}>No sandbox check has run for this commit.</p>
-      ) : run.log ? (
-        <pre className="max-h-96 overflow-auto rounded-md border bg-card-muted px-3 py-2 font-mono text-[13px]/[20px] whitespace-pre-wrap break-words">{run.log}</pre>
+      ) : run.log || graph ? (
+        <BuildLog
+          graph={graph}
+          log={run.log}
+          running={running}
+          downloadName={`proposal-${number}-${commit.slice(0, 8)}.log`}
+        />
       ) : (
         <p className={caption}>{running ? "The check is running." : pending ? "Waiting for the sandbox runner." : "The run produced no log output."}</p>
       )}
