@@ -1,5 +1,6 @@
 import { type DiffView as Diff, resolveRevision, revisionDiff } from "$/reads";
 import { WithAccount } from "@/components/shell/visiting";
+import { LockDiffCards } from "@/components/ci/lock-diff";
 import { EmptyState } from "@/components/empty-state";
 import { Problem, settle } from "@/components/problem";
 import { CommitLine } from "@/components/commit-line";
@@ -97,7 +98,10 @@ export function DiffFiles({ diff, changeId, empty }: { diff: Diff; changeId?: st
       {diff.files.length === 0 ? (
         <EmptyState title="No changes">{empty}</EmptyState>
       ) : (
-        <DiffView files={diff.files.map((file) => toDiffFile(file, changeId))} />
+        <>
+          <LockDiffCards diffs={diff.lockDiffs} />
+          <DiffView files={diff.files.map((file) => toDiffFile(file, changeId))} />
+        </>
       )}
     </>
   );

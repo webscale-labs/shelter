@@ -9,6 +9,7 @@ import type { ProposalReviewProgress } from "$/proposals/reviews";
 import { proposalDiff, proposalEvolution, proposalInterdiff, proposalRangeThreads, proposalThreads } from "$/proposals/rpc";
 import { OutlineBar } from "@/components/shell/outline";
 import { WithAccount } from "@/components/shell/visiting";
+import { LockDiffCards } from "@/components/ci/lock-diff";
 import { EmptyState } from "@/components/empty-state";
 import { FileIcon, fileIconName } from "@/components/file-icon";
 import { LiningFigures } from "@/components/lining-figures";
@@ -296,21 +297,24 @@ export async function ProposalFiles({ path, detail, searchParams, progress, visi
           {diff.tooComplex ? <TooComplex diff={diff} since={range.from} /> : diff.files.length === 0 ? (
             <EmptyState title="No changes">This scope changes no files against its base.</EmptyState>
           ) : (
-            <ReviewDiff
-              key={`${diff.from?.commitId}:${range.to}`}
-              path={path}
-              number={number}
-              files={files}
-              threads={threads}
-              inlineLines={inlineLines}
-              threadAnchor={headAnchor(detail, toCommit)}
-              toCommit={toCommit}
-              commitDiff={false}
-              viewed={viewed}
-              viewedEditable={viewedEditable}
-              layout={layout}
-              commentable={reviewable}
-            />
+            <>
+              <LockDiffCards diffs={diff.lockDiffs} />
+              <ReviewDiff
+                key={`${diff.from?.commitId}:${range.to}`}
+                path={path}
+                number={number}
+                files={files}
+                threads={threads}
+                inlineLines={inlineLines}
+                threadAnchor={headAnchor(detail, toCommit)}
+                toCommit={toCommit}
+                commitDiff={false}
+                viewed={viewed}
+                viewedEditable={viewedEditable}
+                layout={layout}
+                commentable={reviewable}
+              />
+            </>
           )}
         </div>
       </div>
@@ -616,21 +620,24 @@ export async function ProposalChanges({ path, detail, searchParams, progress, vi
               ) : diff?.tooComplex ? (
                 <TooComplex diff={diff} since={range?.from} />
               ) : diff ? (
-                <ReviewDiff
-                  key={`${scope}:${toCommit}`}
-                  path={path}
-                  number={number}
-                  files={files}
-                  threads={threadsInDiff}
-                  inlineLines={inlineLines}
-                  threadAnchor={headAnchor(detail, toCommit)}
-                  toCommit={toCommit}
-                  commitDiff={commitDiff}
-                  viewed={undefined}
-                  viewedEditable={false}
-                  layout="stacked"
-                  commentable={active}
-                />
+                <>
+                  <LockDiffCards diffs={diff.lockDiffs} />
+                  <ReviewDiff
+                    key={`${scope}:${toCommit}`}
+                    path={path}
+                    number={number}
+                    files={files}
+                    threads={threadsInDiff}
+                    inlineLines={inlineLines}
+                    threadAnchor={headAnchor(detail, toCommit)}
+                    toCommit={toCommit}
+                    commitDiff={commitDiff}
+                    viewed={undefined}
+                    viewedEditable={false}
+                    layout="stacked"
+                    commentable={active}
+                  />
+                </>
               ) : null}
             </>
           )}

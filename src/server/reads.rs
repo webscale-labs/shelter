@@ -37,6 +37,7 @@ use crate::server::error::ApiResult;
 use crate::server::flake;
 use crate::server::flake::FlakeLock;
 use crate::server::flake::FlakeNix;
+use crate::server::lock_diff::{self, LockFileDiff};
 use crate::server::num::saturating_i64;
 use crate::server::project::Caches;
 use crate::server::project::Project;
@@ -884,6 +885,8 @@ pub struct DiffView {
     /// Added and deleted lines of the listed files.
     pub additions: i64,
     pub deletions: i64,
+    /// Human-readable input diffs for `flake.lock` and `.tack/pins.lock.json` when changed.
+    pub lock_diffs: Vec<LockFileDiff>,
 }
 
 pub(crate) fn diff_view(
@@ -922,7 +925,58 @@ pub(crate) fn diff_view(
         truncated: diff.truncated,
         too_complex,
         files,
+        lock_diffs: Vec::new(),
     })
+}
+
+async fn read_lock_text(snapshot: &Snapshot, id: &CommitId, name: &str) -> Option<String> {
+    match flake_file(snapshot, id, name).await.ok()? {
+        FlakeFile::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
+async fn attach_lock_diffs(
+    snapshot: &Snapshot,
+    from: Option<&CommitId>,
+    to: &CommitId,
+    origin: &str,
+    view: &mut DiffView,
+) {
+    if view.too_complex {
+        return;
+    }
+    let has_flake_lock = view.files.iter().any(|file| file.path == "flake.lock");
+    let has_tack_lock = view
+        .files
+        .iter()
+        .any(|file| file.path == ".tack/pins.lock.json");
+    if !has_flake_lock && !has_tack_lock {
+        return;
+    }
+    if has_flake_lock {
+        let old = match from {
+            Some(id) => read_lock_text(snapshot, id, "flake.lock").await,
+            None => None,
+        };
+        let new = read_lock_text(snapshot, to, "flake.lock").await;
+        if let Some(diff) = lock_diff::diff_flake_lock(old.as_deref(), new.as_deref(), origin) {
+            view.lock_diffs.push(diff);
+        }
+    }
+    if has_tack_lock {
+        let old = match from {
+            Some(id) => read_lock_text(snapshot, id, ".tack/pins.lock.json").await,
+            None => None,
+        };
+        let new = read_lock_text(snapshot, to, ".tack/pins.lock.json").await;
+        let toml = read_lock_text(snapshot, to, ".tack/pins.toml").await;
+        if let Some(diff) =
+            lock_diff::diff_tack_lock(old.as_deref(), new.as_deref(), toml.as_deref(), origin)
+        {
+            view.lock_diffs.push(diff);
+        }
+    }
 }
 
 /// The changes of the one commit `rev` names, against the merge of its parents.
@@ -936,8 +990,26 @@ pub async fn diff(state: &AppState, path: &ProjectPath, rev: &str) -> ApiResult<
         .read("diff", &(commit_id.as_str(),), async {
             let snapshot = state.registry.snapshot(path).await?;
             let id = full_commit_id(&commit_id, snapshot.repo().store().commit_id_length())?;
+            let parent_id = if commit.parents.len() == 1 {
+                full_commit_id(
+                    &commit.parents[0],
+                    snapshot.repo().store().commit_id_length(),
+                )
+                .ok()
+            } else {
+                None
+            };
             let diff = snapshot.commit_diff(&id).await;
-            diff_view(snapshot.op_seq(), None, commit, diff)
+            let mut view = diff_view(snapshot.op_seq(), None, commit, diff)?;
+            attach_lock_diffs(
+                &snapshot,
+                parent_id.as_ref(),
+                &id,
+                &state.auth_runtime.origin,
+                &mut view,
+            )
+            .await;
+            Ok::<_, ApiError>(view)
         })
         .await
 }
@@ -959,7 +1031,16 @@ pub async fn compare(
             let len = snapshot.repo().store().commit_id_length();
             let (from_id, to_id) = (full_commit_id(&from_id, len)?, full_commit_id(&to_id, len)?);
             let diff = snapshot.compare(&from_id, &to_id).await;
-            diff_view(snapshot.op_seq(), Some(from), to, diff)
+            let mut view = diff_view(snapshot.op_seq(), Some(from), to, diff)?;
+            attach_lock_diffs(
+                &snapshot,
+                Some(&from_id),
+                &to_id,
+                &state.auth_runtime.origin,
+                &mut view,
+            )
+            .await;
+            Ok::<_, ApiError>(view)
         })
         .await
 }
@@ -987,17 +1068,26 @@ pub(crate) async fn combined(
                 diff => diff.map(|(base, diff)| (base, Ok(diff)))?,
             };
             let (_, head) = ranges.last().expect("a combined diff has a range");
-            let head = snapshot.commit(head).await?;
-            let base = match base {
-                Some(id) => Some(snapshot.commit(&id).await?),
+            let head_info = snapshot.commit(head).await?;
+            let base_info = match &base {
+                Some(id) => Some(snapshot.commit(id).await?),
                 None => None,
             };
-            diff_view(
+            let mut view = diff_view(
                 snapshot.op_seq(),
-                base.as_ref().map(CommitSummary::from),
-                CommitSummary::from(&head),
+                base_info.as_ref().map(CommitSummary::from),
+                CommitSummary::from(&head_info),
                 diff,
+            )?;
+            attach_lock_diffs(
+                &snapshot,
+                base.as_ref(),
+                head,
+                &state.auth_runtime.origin,
+                &mut view,
             )
+            .await;
+            Ok::<_, ApiError>(view)
         })
         .await
 }
