@@ -367,29 +367,22 @@ async fn resource(
         ["trunk", "cves"] => Ok(json(
             &crate::server::ci_cve::trunk_cves_inner(state, &path).await?,
         )),
-        ["ssh-ca"] => {
-            let proj = access::readable(&state.db, &user()?.id, path.as_str()).await?;
-            Ok(json(
-                &crate::server::ssh_ca::rest_project_ssh_ca(state, user()?, &proj).await?,
+        ["ssh-ca"]
+        | ["effects"]
+        | ["ci-schedules"]
+        | ["scratch-runs"]
+        | ["scratch-runs", _]
+        | ["reproducibility"]
+        | ["scip", _] => {
+            let caller = user()?;
+            Box::pin(project_get_nix_forge(
+                state,
+                caller,
+                &path,
+                parts.as_slice(),
+                query,
             ))
-        }
-        ["effects"] => {
-            let proj = access::readable(&state.db, &user()?.id, path.as_str()).await?;
-            let bm = api::param(query, "bookmark");
-            let commit = api::param(query, "commit");
-            let limit = number(query, "limit")?.map_or(30, |n| n as u64);
-            Ok(json(
-                &crate::server::ci_effects::list_effects_for_project(
-                    &state.db, &proj.id, bm, commit, limit,
-                )
-                .await?,
-            ))
-        }
-        ["ci-schedules"] => {
-            let proj = access::readable(&state.db, &user()?.id, path.as_str()).await?;
-            Ok(json(
-                &crate::server::ci_schedules::list_for_project(&state.db, &proj.id).await?,
-            ))
+            .await
         }
         ["releases"] => Ok(json(&releases::list(state, caller, &path).await?)),
         ["nix-cache"] | ["nix-cache", "nix-cache-info"] => {
@@ -626,58 +619,19 @@ async fn apply(
                 .await?
                 .ok_or_else(|| unknown_resource(method, resource))
         }
-        (&Method::POST, ["secrets"]) => {
-            let input: UpsertProjectSecret = from_json(body)?;
-            let summary = secrets::upsert(state, caller, path, input).await?;
-            Ok((StatusCode::CREATED, Json(summary)).into_response())
-        }
-        (&Method::DELETE, ["secrets", name]) => {
-            if !secrets::delete(state, caller, path, name).await? {
-                return Err(ApiError::not_found(
-                    "secret_not_found",
-                    format!("no secret named {name:?}"),
-                ));
-            }
-            Ok(StatusCode::NO_CONTENT.into_response())
-        }
-        (&Method::POST, ["fetch-hosts"]) => {
-            let input: UpsertProjectFetchHost = from_json(body)?;
-            let summary =
-                fetch_hosts::upsert_fetch_host_inner(state, caller, path.as_str(), input).await?;
-            Ok((StatusCode::CREATED, Json(summary)).into_response())
-        }
-        (&Method::DELETE, ["fetch-hosts", host]) => {
-            if !fetch_hosts::delete_fetch_host_inner(state, caller, path.as_str(), host).await? {
-                return Err(ApiError::not_found(
-                    "fetch_host_not_found",
-                    format!("no extra fetch host {host:?}"),
-                ));
-            }
-            Ok(StatusCode::NO_CONTENT.into_response())
-        }
-        (&Method::POST, ["input-grants"]) => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct GrantBody {
-                consumer: String,
-            }
-            let input: GrantBody = from_json(body)?;
-            let summary =
-                fetch_hosts::add_input_grant_inner(state, caller, path.as_str(), &input.consumer)
-                    .await?;
-            Ok((StatusCode::CREATED, Json(summary)).into_response())
-        }
-        (&Method::DELETE, ["input-grants", owner, name]) => {
-            let consumer = format!("{owner}/{name}");
-            if !fetch_hosts::revoke_input_grant_inner(state, caller, path.as_str(), &consumer)
-                .await?
-            {
-                return Err(ApiError::not_found(
-                    "input_grant_not_found",
-                    format!("no input grant for {consumer:?}"),
-                ));
-            }
-            Ok(StatusCode::NO_CONTENT.into_response())
+        (
+            _,
+            ["secrets", ..] | ["fetch-hosts", ..] | ["input-grants", ..] | ["scratch-runs", ..],
+        ) => {
+            Box::pin(project_write_nix_forge(
+                state,
+                caller,
+                path,
+                method,
+                parts.as_slice(),
+                body,
+            ))
+            .await
         }
         (&Method::POST, ["proposals"]) => {
             let input: CreateProposal = from_json(body)?;
@@ -713,7 +667,8 @@ async fn apply(
         (&Method::POST, ["proposals", n, "pins", "update"]) => {
             let input: UpdateProposalPinBody = from_json(body)?;
             let number = proposal_number(n)?;
-            let result = pins::update_pin(state, caller, path, number, &input.input).await?;
+            let result =
+                Box::pin(pins::update_pin(state, caller, path, number, &input.input)).await?;
             Ok(json(&result))
         }
         (&Method::DELETE, ["proposals", n, "links", "hidden", kind]) => {
@@ -941,4 +896,189 @@ fn number(query: &QueryPairs, name: &str) -> ApiResult<Option<usize>> {
             })
         })
         .transpose()
+}
+
+async fn project_get_nix_forge(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    resource: &[&str],
+    query: &QueryPairs,
+) -> ApiResult<Response> {
+    let proj = access::readable(&state.db, &caller.id, path.as_str()).await?;
+    match resource {
+        ["ssh-ca"] => Ok(json(
+            &crate::server::ssh_ca::rest_project_ssh_ca(state, caller, &proj).await?,
+        )),
+        ["effects"] => {
+            let bm = api::param(query, "bookmark");
+            let commit = api::param(query, "commit");
+            let limit = number(query, "limit")?.map_or(30, |n| n as u64);
+            Ok(json(
+                &crate::server::ci_effects::list_effects_for_project(
+                    &state.db, &proj.id, bm, commit, limit,
+                )
+                .await?,
+            ))
+        }
+        ["ci-schedules"] => Ok(json(
+            &crate::server::ci_schedules::list_for_project(&state.db, &proj.id).await?,
+        )),
+        ["scratch-runs"] => {
+            let limit = number(query, "limit")?.map_or(20, |n| n as u64);
+            Ok(json(
+                &crate::server::ci_scratch::list_scratch_runs_inner(
+                    state, &caller.id, &proj.id, &proj.path, limit,
+                )
+                .await?,
+            ))
+        }
+        ["scratch-runs", id] => {
+            let scratch_id: i64 = id
+                .parse()
+                .map_err(|_| ApiError::bad_request("bad_id", "Invalid scratch run ID"))?;
+            Ok(json(
+                &crate::server::ci_scratch::get_scratch_run_inner(
+                    state, &caller.id, &proj.id, &proj.path, scratch_id,
+                )
+                .await?,
+            ))
+        }
+        ["reproducibility"] => Ok(json(
+            &crate::server::ci_repro::get_reproducibility_inner(&state.db, &proj.id).await?,
+        )),
+        ["scip", "status"] => Ok(json(
+            &crate::server::scip_index::project_status_inner(&state.db, &proj.id).await?,
+        )),
+        ["scip", "occurrences"] => {
+            let commit = api::param(query, "commit").ok_or_else(|| {
+                ApiError::bad_request("missing_commit", "commit query param required")
+            })?;
+            let file = api::param(query, "path").ok_or_else(|| {
+                ApiError::bad_request("missing_path", "path query param required")
+            })?;
+            Ok(json(
+                &crate::server::scip_index::read_file_occurrences(state, &proj.id, commit, file)
+                    .await?,
+            ))
+        }
+        ["scip", "definition"] => {
+            let commit = api::param(query, "commit").ok_or_else(|| {
+                ApiError::bad_request("missing_commit", "commit query param required")
+            })?;
+            let symbol = api::param(query, "symbol").ok_or_else(|| {
+                ApiError::bad_request("missing_symbol", "symbol query param required")
+            })?;
+            Ok(json(
+                &crate::server::scip_index::resolve_definitions(
+                    state, &proj.id, path, commit, symbol,
+                )
+                .await?,
+            ))
+        }
+        ["scip", "references"] => {
+            let commit = api::param(query, "commit").ok_or_else(|| {
+                ApiError::bad_request("missing_commit", "commit query param required")
+            })?;
+            let symbol = api::param(query, "symbol").ok_or_else(|| {
+                ApiError::bad_request("missing_symbol", "symbol query param required")
+            })?;
+            Ok(json(
+                &crate::server::scip_index::resolve_references(
+                    state, &proj.id, path, commit, symbol,
+                )
+                .await?,
+            ))
+        }
+        _ => Err(ApiError::not_found(
+            "not_found",
+            "unknown Nix forge REST resource",
+        )),
+    }
+}
+
+async fn project_write_nix_forge(
+    state: &AppState,
+    caller: &user::Model,
+    path: &ProjectPath,
+    method: &Method,
+    resource: &[&str],
+    body: &[u8],
+) -> ApiResult<Response> {
+    match (method, resource) {
+        (&Method::POST, ["secrets"]) => {
+            let input: UpsertProjectSecret = from_json(body)?;
+            let summary = secrets::upsert(state, caller, path, input).await?;
+            Ok((StatusCode::CREATED, Json(summary)).into_response())
+        }
+        (&Method::DELETE, ["secrets", name]) => {
+            if !secrets::delete(state, caller, path, name).await? {
+                return Err(ApiError::not_found(
+                    "secret_not_found",
+                    format!("no secret named {name:?}"),
+                ));
+            }
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        (&Method::POST, ["fetch-hosts"]) => {
+            let input: UpsertProjectFetchHost = from_json(body)?;
+            let summary =
+                fetch_hosts::upsert_fetch_host_inner(state, caller, path.as_str(), input).await?;
+            Ok((StatusCode::CREATED, Json(summary)).into_response())
+        }
+        (&Method::DELETE, ["fetch-hosts", host]) => {
+            if !fetch_hosts::delete_fetch_host_inner(state, caller, path.as_str(), host).await? {
+                return Err(ApiError::not_found(
+                    "fetch_host_not_found",
+                    format!("no extra fetch host {host:?}"),
+                ));
+            }
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        (&Method::POST, ["input-grants"]) => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct GrantBody {
+                consumer: String,
+            }
+            let input: GrantBody = from_json(body)?;
+            let summary =
+                fetch_hosts::add_input_grant_inner(state, caller, path.as_str(), &input.consumer)
+                    .await?;
+            Ok((StatusCode::CREATED, Json(summary)).into_response())
+        }
+        (&Method::DELETE, ["input-grants", owner, name]) => {
+            let consumer = format!("{owner}/{name}");
+            if !fetch_hosts::revoke_input_grant_inner(state, caller, path.as_str(), &consumer)
+                .await?
+            {
+                return Err(ApiError::not_found(
+                    "input_grant_not_found",
+                    format!("no input grant for {consumer:?}"),
+                ));
+            }
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        (&Method::POST, ["scratch-runs"]) => {
+            let input: crate::server::ci_scratch::CreateScratchRunRequest = from_json(body)?;
+            let view =
+                crate::server::ci_scratch::create_scratch_run(state, caller, path, input).await?;
+            Ok((StatusCode::CREATED, Json(view)).into_response())
+        }
+        (&Method::POST, ["scratch-runs", id, "edit"]) => {
+            let scratch_id: i64 = id
+                .parse()
+                .map_err(|_| ApiError::bad_request("bad_id", "Invalid scratch run ID"))?;
+            let input: crate::server::ci_scratch::EditScratchFileRequest = from_json(body)?;
+            let view = crate::server::ci_scratch::edit_and_rerun_inner(
+                state, caller, path, scratch_id, input,
+            )
+            .await?;
+            Ok((StatusCode::CREATED, Json(view)).into_response())
+        }
+        _ => Err(unknown_resource(
+            method,
+            &resource.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+        )),
+    }
 }

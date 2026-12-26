@@ -784,6 +784,25 @@ impl Client {
         self.rest(self.request(Method::GET, &url), &url).await
     }
 
+    /// Starts a scratch CI run (`POST …/scratch-runs`).
+    pub async fn create_scratch_run(
+        &self,
+        payload: &crate::ci::CreateScratchPayload,
+    ) -> anyhow::Result<crate::ci::ScratchRunResponse> {
+        let url = self.rest_url("scratch-runs");
+        self.rest(self.json_request(Method::POST, &url, payload)?, &url)
+            .await
+    }
+
+    /// Fetches status and log of scratch run `id` (`GET …/scratch-runs/{id}`).
+    pub async fn get_scratch_run(
+        &self,
+        id: i64,
+    ) -> anyhow::Result<crate::ci::ScratchRunResponse> {
+        let url = self.rest_url(&format!("scratch-runs/{id}"));
+        self.rest(self.request(Method::GET, &url), &url).await
+    }
+
     /// Adds a link to proposal `#number`; returns its links.
     pub async fn add_proposal_link(
         &self,

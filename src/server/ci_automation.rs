@@ -1474,6 +1474,8 @@ enum JobKind {
     Trunk,
     Proposal,
     Eval,
+    Scratch,
+    Reproducibility,
 }
 
 #[derive(FromQueryResult)]
@@ -1485,6 +1487,7 @@ struct Job {
     before_commit: Option<String>,
     proposal_id: Option<String>,
     target_system: String,
+    effect_name: Option<String>,
 }
 
 pub(crate) fn spawn(state: &AppState) {
@@ -1510,15 +1513,21 @@ pub(crate) fn spawn(state: &AppState) {
 
 async fn run_next(state: &AppState, runner: &Arc<Runner>) -> Result<bool, DbErr> {
     let Some(job) = Job::find_by_statement(statement(
-        "SELECT id, project_id, kind, commit_id, before_commit, proposal_id, target_system
+        "SELECT id, project_id, kind, commit_id, before_commit, proposal_id, target_system, effect_name
          FROM sandbox_jobs WHERE id = coalesce(
              (SELECT min(id) FROM sandbox_jobs
               WHERE kind IN ('trunk', 'proposal') AND status = 'queued'
                 AND target_system = ?1 AND required_labels = '[]'),
+             (SELECT min(id) FROM sandbox_jobs
+              WHERE kind = 'scratch' AND status = 'queued'
+                AND target_system = ?1 AND required_labels = '[]'),
              (SELECT id FROM sandbox_jobs
               WHERE kind = 'eval' AND status = 'queued'
                 AND target_system = ?1 AND required_labels = '[]'
-              ORDER BY proposal_number IS NOT NULL, id LIMIT 1)
+              ORDER BY proposal_number IS NOT NULL, id LIMIT 1),
+             (SELECT min(id) FROM sandbox_jobs
+              WHERE kind = 'reproducibility' AND status = 'queued'
+                AND target_system = ?1 AND required_labels = '[]')
          )",
         [local_system().into()],
     ))
@@ -1596,6 +1605,12 @@ impl Outcome {
 }
 
 async fn execute(state: &AppState, runner: &Arc<Runner>, job: &Job) -> anyhow::Result<Outcome> {
+    if job.kind == JobKind::Reproducibility {
+        return run_reproducibility(state, runner, job).await;
+    }
+    if job.kind == JobKind::Scratch {
+        return run_scratch(state, runner, job).await;
+    }
     if let Some(proposal) = &job.proposal_id {
         let base = job
             .before_commit
@@ -1618,6 +1633,130 @@ async fn execute(state: &AppState, runner: &Arc<Runner>, job: &Job) -> anyhow::R
         return Ok(Outcome::without_manifest(status, String::new()));
     }
     run_flake(state, runner, job).await
+}
+
+async fn run_scratch(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Result<Outcome> {
+    let checkout = ci::export_source(state, &job.project_id, &job.commit_id).await?;
+    let source = checkout.source();
+    if !checkout.has_nix_entrypoint()? {
+        return Ok(Outcome::without_manifest(
+            CheckStatus::Passed,
+            ci::NO_FLAKE.into(),
+        ));
+    }
+    let vm = guest::start(
+        state,
+        runner,
+        &job.project_id,
+        &source,
+        &checkout.cache(),
+        CacheAccess::Read,
+    )
+    .await?;
+    let mut log = String::new();
+    let res = async {
+        let (status, checks, _, build_graph) = guest::check(&vm, &[], None).await;
+        log.push_str(&checks);
+        Ok(Outcome {
+            status,
+            manifest: None,
+            changes: None,
+            log,
+            build_graph,
+            eval_stats: None,
+        })
+    }
+    .await;
+    vm.close().await;
+    res
+}
+
+async fn run_reproducibility(
+    state: &AppState,
+    runner: &Runner,
+    job: &Job,
+) -> anyhow::Result<Outcome> {
+    let checkout = ci::export_source(state, &job.project_id, &job.commit_id).await?;
+    let source = checkout.source();
+    if !checkout.has_nix_entrypoint()? {
+        return Ok(Outcome::without_manifest(
+            CheckStatus::Passed,
+            ci::NO_FLAKE.into(),
+        ));
+    }
+    let vm = guest::start(
+        state,
+        runner,
+        &job.project_id,
+        &source,
+        &checkout.cache(),
+        CacheAccess::Read,
+    )
+    .await?;
+    let mut log = String::new();
+    let selector = job.effect_name.as_deref().unwrap_or(PACKAGES);
+    let target_system = job.target_system.as_str();
+    let res = async {
+        let manifest = match evaluate(&vm).await {
+            Ok((m, diag)) => {
+                log.push_str(&diag);
+                m
+            }
+            Err((status, err)) => {
+                log.push_str(&err);
+                return Ok(Outcome::without_manifest(status, log));
+            }
+        };
+        let matching: Vec<&FlakeOutput> = manifest
+            .outputs
+            .iter()
+            .filter(|o| {
+                o.kind == selector
+                    && o.error.is_none()
+                    && o.derivation.is_some()
+                    && o.system.as_deref() == Some(target_system)
+            })
+            .collect();
+        let drvs: Vec<&str> = matching
+            .iter()
+            .filter_map(|o| o.derivation.as_deref())
+            .collect();
+        let entries = guest::rebuild(&vm, &drvs).await?;
+        let mut any_diff_or_fail = false;
+        for (out, entry) in matching.iter().zip(entries.iter()) {
+            if entry.status != "reproducible" {
+                any_diff_or_fail = true;
+            }
+            let _ = writeln!(log, "rebuild {}.{}: {}", out.kind, out.name, entry.status);
+            let _ = super::ci_repro::record_result(
+                &state.db,
+                &state.data_dir,
+                &job.project_id,
+                &job.commit_id,
+                target_system,
+                &out.name,
+                &entry.drv_path,
+                entry.store_path.as_deref(),
+                entry.status,
+                entry.original_nar.as_deref(),
+                entry.check_nar.as_deref(),
+                Some(&entry.log),
+            )
+            .await;
+        }
+        let _ = super::ci_repro::purge_expired_nars(&state.db, now_millis()).await;
+        Ok(Outcome::without_manifest(
+            if any_diff_or_fail {
+                CheckStatus::Failed
+            } else {
+                CheckStatus::Passed
+            },
+            log,
+        ))
+    }
+    .await;
+    vm.close().await;
+    res
 }
 
 async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Result<Outcome> {

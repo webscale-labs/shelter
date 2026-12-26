@@ -74,6 +74,9 @@ pub async fn sync_schema(db: &DatabaseConnection) -> Result<(), DbErr> {
     crate::server::ci_cve::sync_schema(db).await?;
     crate::server::ci_runners::sync_schema(db).await?;
     crate::server::ci_schedules::sync_schema(db).await?;
+    crate::server::ci_scratch::sync_schema(db).await?;
+    crate::server::ci_repro::sync_schema(db).await?;
+    crate::server::scip_index::sync_schema(db).await?;
     crate::server::lock_update::sync_schema(db).await?;
     // `#[sea_orm::model]` only declares single-column indexes; sync leaves non-unique indexes it
     // does not know about in place.

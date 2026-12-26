@@ -400,6 +400,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     server::ci_automation::spawn(&state);
     server::ci_effects::spawn_local_pool(state.clone());
     server::ci_schedules::spawn_scheduler(state.clone());
+    server::ci_scratch::spawn_expiry_janitor(state.db.clone());
     server::ci_runner_api::spawn_lease_reaper(state.clone());
     server::settings_deletion::spawn_due_janitor(state.clone());
     server::lock_update::spawn_scheduler(state.clone());

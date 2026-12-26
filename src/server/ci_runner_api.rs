@@ -432,7 +432,10 @@ async fn try_claim_job(
            AND (?1 IS NULL OR project_id = ?1)
          ORDER BY CASE WHEN kind IN ('trunk', 'proposal') THEN 0
                        WHEN kind = 'effect' THEN 1
-                       WHEN proposal_number IS NULL THEN 2 ELSE 3 END, id ASC
+                       WHEN kind = 'scratch' THEN 2
+                       WHEN kind = 'eval' AND proposal_number IS NULL THEN 3
+                       WHEN kind = 'eval' THEN 4
+                       ELSE 5 END, id ASC
          LIMIT 64",
         [runner.scope_project_id.clone().into()],
     ))

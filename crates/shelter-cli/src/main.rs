@@ -8,6 +8,7 @@
 //! `refs/remotes/<remote>/*`; nothing is ever sent over the Git protocol.
 
 mod auth;
+mod ci;
 mod client;
 mod clone;
 mod collaborators;
@@ -82,6 +83,9 @@ enum ShelterCommand {
     /// Work with proposals (Shelter's pull requests)
     #[command(visible_alias = "pr")]
     Proposal(proposal::ProposalArgs),
+    /// Run ephemeral scratch CI checks and dry-run effects
+    #[command(subcommand)]
+    Ci(ci::CiCommand),
     /// Manage Shelter remotes
     #[command(subcommand)]
     Remote(remotes::RemoteCommand),
@@ -221,6 +225,7 @@ async fn run_shelter_command(
         ShelterCommand::Fetch(args) => fetch::cmd_fetch(ui, command, &args).await,
         ShelterCommand::Push(args) => push::cmd_push(ui, command, &args).await,
         ShelterCommand::Proposal(args) => proposal::cmd_proposal(ui, command, &args).await,
+        ShelterCommand::Ci(subcommand) => ci::cmd_ci(ui, command, subcommand).await,
         ShelterCommand::Remote(subcommand) => remotes::cmd_remote(ui, command, subcommand).await,
         ShelterCommand::Project(subcommand) => project::cmd_project(ui, command, subcommand).await,
         ShelterCommand::Server(subcommand) => servers::cmd_server(ui, subcommand),

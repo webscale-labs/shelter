@@ -146,6 +146,22 @@ pub(super) mod guest {
         match *guest {}
     }
 
+    pub(crate) struct RebuildResult {
+        pub drv_path: String,
+        pub store_path: Option<String>,
+        pub status: &'static str,
+        pub original_nar: Option<Vec<u8>>,
+        pub check_nar: Option<Vec<u8>>,
+        pub log: String,
+    }
+
+    pub(crate) async fn rebuild(
+        guest: &PreparedGuest,
+        _: &[&str],
+    ) -> anyhow::Result<Vec<RebuildResult>> {
+        match *guest {}
+    }
+
     pub(crate) async fn export_cache(
         _: &Runner,
         guest: &PreparedGuest,

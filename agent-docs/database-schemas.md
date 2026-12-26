@@ -33,7 +33,7 @@ Optional structured JSON payloads use `Option<sea_orm::entity::prelude::Json>` d
 
 ## Entity Inventory (38 SeaORM Tables)
 
-*(Plus non-SeaORM CI/metadata tables synced in `db::sync_schema`: `work_item_numbers`, `sandbox_jobs` [widened CHECK constraints for `effect`/`scratch`/`reproducibility` and `superseded`], `proposal_ci_runs`, `ci_runners`, `ci_schedules`, `lock_update_schedules`, and `shelter_cve_reports`.)*
+*(Plus non-SeaORM CI/metadata tables synced in `db::sync_schema`: `work_item_numbers`, `sandbox_jobs` [widened CHECK constraints for `effect`/`scratch`/`reproducibility` and `superseded`], `proposal_ci_runs`, `ci_runners`, `ci_schedules`, `lock_update_schedules`, `shelter_cve_reports`, `shelter_scratch_runs`, `shelter_reproducibility_results`, `shelter_scip_commits`, and `shelter_scip_packages`.)*
 
 | Table | Module (`src/server/entities/`) | Primary Key | Constraints / Indexes | Foreign Keys & `ON DELETE` | Relations (`#[sea_orm::model]`) |
 |---|---|---|---|---|---|

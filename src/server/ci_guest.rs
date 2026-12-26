@@ -312,6 +312,40 @@ pub(crate) async fn snapshots(guest: &PreparedGuest, outputs: &[&str]) -> anyhow
     Ok(guest.session.snapshots(outputs).await?)
 }
 
+/// Rebuilds each derivation in `drvs` offline with `nix build --rebuild --keep-failed` and
+/// returns per-derivation reproducibility results (including original and `.check` NARs on diff).
+pub(crate) async fn rebuild(
+    guest: &PreparedGuest,
+    drvs: &[&str],
+) -> anyhow::Result<Vec<RebuildResult>> {
+    let outcome = guest.session.rebuild(drvs).await?;
+    Ok(outcome
+        .entries
+        .into_iter()
+        .map(|e| RebuildResult {
+            drv_path: e.drv_path,
+            store_path: e.store_path,
+            status: match e.status {
+                playpen_nix::RebuildStatus::Reproducible => "reproducible",
+                playpen_nix::RebuildStatus::Differs => "differs",
+                playpen_nix::RebuildStatus::Failed => "failed",
+            },
+            original_nar: e.original_nar,
+            check_nar: e.check_nar,
+            log: e.log,
+        })
+        .collect())
+}
+
+pub(crate) struct RebuildResult {
+    pub drv_path: String,
+    pub store_path: Option<String>,
+    pub status: &'static str,
+    pub original_nar: Option<Vec<u8>>,
+    pub check_nar: Option<Vec<u8>>,
+    pub log: String,
+}
+
 /// The NARs of `outputs` and their runtime closures, as the tar `nix_cache::Bundle` reads, in an
 /// unnamed file. It may take gigabytes, so it lies in the runner's directory rather than in a
 /// temporary one that memory may back.
