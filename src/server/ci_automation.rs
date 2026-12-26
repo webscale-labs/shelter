@@ -20,6 +20,7 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::lock_diff::{self, LockFileDiff};
 use crate::server::nix_cache::{self, Bundle};
 use crate::server::nix_diff::{
     ClosureDiff, ClosureSnapshot, ClosureSnapshotView, OutputClosureDiff,
@@ -570,6 +571,153 @@ pub async fn closure_snapshot(
         return Ok(None);
     };
     Ok(Some(snap.to_view()))
+}
+
+/// Combined Nix impact of a proposal commit against the project's default bookmark (`trunk()`):
+/// lockfile changes, evaluated output changes, and runtime closure deltas.
+#[treat::schema]
+pub struct ProposalNixImpact {
+    pub base_commit: Option<String>,
+    pub head_commit: String,
+    pub has_nix: bool,
+    pub lock_diffs: Vec<LockFileDiff>,
+    pub output_changes: Option<Vec<FlakeChange>>,
+    pub head_eval_errors: i64,
+}
+
+/// Computes the Nix impact (lockfile diffs, evaluated output changes, and closure deltas) of
+/// `commit` against `trunk()` without booting a VM.
+#[treat::rpc(browser)]
+pub async fn proposal_nix_impact(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    commit: String,
+) -> ApiResult<ProposalNixImpact> {
+    let path = access::project_path(state, &viewer.user().id, &path).await?;
+    let snapshot = state.registry.snapshot(&path).await?;
+    let head_id = snapshot.resolve(&commit).await?;
+    let head_hex = head_id.hex();
+    let base_id = snapshot.resolve("trunk()").await.ok();
+    let base_hex = base_id.as_ref().map(|id| id.hex());
+
+    let read_text = async |id: &CommitId, name: &str| -> Option<String> {
+        let rp = RepoPathBuf::from_internal_string(name).ok()?;
+        match snapshot.read_path(id, &rp, Some(256 << 10)).await.ok()? {
+            PathRead::File(file) if file.kind == EntryKind::File && !file.truncated => {
+                crate::server::repo::files::text(&file.bytes).map(str::to_owned)
+            }
+            _ => None,
+        }
+    };
+
+    let head_flake = read_text(&head_id, "flake.lock").await;
+    let head_tack = read_text(&head_id, ".tack/pins.lock.json").await;
+    let head_tack_toml = read_text(&head_id, ".tack/pins.toml").await;
+    let base_flake = match &base_id {
+        Some(id) => read_text(id, "flake.lock").await,
+        None => None,
+    };
+    let base_tack = match &base_id {
+        Some(id) => read_text(id, ".tack/pins.lock.json").await,
+        None => None,
+    };
+    let has_nix = head_flake.is_some()
+        || head_tack.is_some()
+        || head_tack_toml.is_some()
+        || base_flake.is_some()
+        || base_tack.is_some()
+        || has_evaluable_nix(&snapshot, &head_id)
+            .await
+            .unwrap_or(false);
+
+    let origin = &state.auth_runtime.origin;
+    let mut lock_diffs = Vec::new();
+    if base_flake != head_flake
+        && let Some(diff) =
+            lock_diff::diff_flake_lock(base_flake.as_deref(), head_flake.as_deref(), origin)
+    {
+        lock_diffs.push(diff);
+    }
+    if base_tack != head_tack
+        && let Some(diff) = lock_diff::diff_tack_lock(
+            base_tack.as_deref(),
+            head_tack.as_deref(),
+            head_tack_toml.as_deref(),
+            origin,
+        )
+    {
+        lock_diffs.push(diff);
+    }
+
+    let project = snapshot.project();
+    let project_type_id = crate::server::proposals::rows::project_id(project).to_string();
+    let load_manifest = async |commit_hex: &str| -> Option<Manifest> {
+        let row = state
+            .db
+            .query_one_raw(statement(
+                "SELECT manifest FROM sandbox_jobs
+                 WHERE project_id = ? AND commit_id = ? AND manifest IS NOT NULL
+                 ORDER BY kind DESC, id DESC LIMIT 1",
+                [project_type_id.as_str().into(), commit_hex.into()],
+            ))
+            .await
+            .ok()??;
+        let json: String = row.try_get_by_index(0).ok()?;
+        decode_stored_manifest(&json).ok()
+    };
+
+    let head_manifest = load_manifest(&head_hex).await;
+    let head_eval_errors = head_manifest
+        .as_ref()
+        .map(|m| m.outputs.iter().filter(|o| o.error.is_some()).count() as i64)
+        .unwrap_or(0);
+
+    let mut output_changes = match (&base_hex, &head_manifest) {
+        (Some(base), Some(after)) => load_manifest(base)
+            .await
+            .map(|before| compare(&before, after)),
+        _ => None,
+    };
+
+    if let (Some(base), Some(changes)) = (base_hex.as_deref(), output_changes.as_mut()) {
+        let old_snaps = project
+            .storage
+            .read_closure_snapshots(project.id, base)
+            .await
+            .unwrap_or_default();
+        let new_snaps = project
+            .storage
+            .read_closure_snapshots(project.id, &head_hex)
+            .await
+            .unwrap_or_default();
+        for change in changes.iter_mut() {
+            if change.kind != PACKAGES || change.change != Change::Modified {
+                continue;
+            }
+            let Some(system) = change.system.as_deref() else {
+                continue;
+            };
+            let key = (system.to_owned(), change.name.clone());
+            if let (Some(old_json), Some(new_json)) = (old_snaps.get(&key), new_snaps.get(&key))
+                && let (Ok(old_snap), Ok(new_snap)) = (
+                    ClosureSnapshot::parse(old_json),
+                    ClosureSnapshot::parse(new_json),
+                )
+            {
+                change.closure_diff = Some(ClosureDiff::between(&old_snap, &new_snap));
+            }
+        }
+    }
+
+    Ok(ProposalNixImpact {
+        base_commit: base_hex,
+        head_commit: head_hex,
+        has_nix,
+        lock_diffs,
+        output_changes,
+        head_eval_errors,
+    })
 }
 
 /// The exact revision's recorded evaluation, if there is one.
