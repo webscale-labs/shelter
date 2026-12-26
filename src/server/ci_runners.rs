@@ -406,8 +406,8 @@ pub(crate) async fn has_enabled_runner(
 
 /// Distinct Nix systems advertised by enabled runners eligible for `project_id` (always includes
 /// `x86_64-linux` when `include_local_default` is true).
-pub(crate) async fn eligible_systems(
-    db: &DatabaseConnection,
+pub(crate) async fn eligible_systems_conn<C: ConnectionTrait>(
+    db: &C,
     project_id: &ProjectId,
     include_local_default: bool,
 ) -> Result<Vec<String>, DbErr> {
@@ -436,21 +436,12 @@ pub(crate) async fn eligible_systems(
     Ok(set.into_iter().collect())
 }
 
-/// Looks up the display name of a runner by ID (for annotating CI run views).
-pub(crate) async fn runner_name(
+pub(crate) async fn eligible_systems(
     db: &DatabaseConnection,
-    runner_id: &str,
-) -> Result<Option<String>, DbErr> {
-    let row = db
-        .query_one_raw(statement(
-            "SELECT name FROM ci_runners WHERE id = ?",
-            [runner_id.into()],
-        ))
-        .await?;
-    match row {
-        Some(r) => Ok(Some(r.try_get_by_index(0)?)),
-        None => Ok(None),
-    }
+    project_id: &ProjectId,
+    include_local_default: bool,
+) -> Result<Vec<String>, DbErr> {
+    eligible_systems_conn(db, project_id, include_local_default).await
 }
 
 fn require_admin(viewer: &SignedIn) -> ApiResult<()> {

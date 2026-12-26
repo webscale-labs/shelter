@@ -5,7 +5,7 @@ import { refresh } from "@treatjs/client";
 import { FormErrors, useField, useForm } from "@treatjs/react";
 import { useEventStream } from "@treatjs/stream";
 import { href } from "$routes";
-import { type CheckRun, CheckStreamEvent, proposalCheckGraph, runProposalCheck } from "$/ci";
+import { type CheckRun, CheckStreamEvent, type ProposalSystemRun, proposalCheckGraph, runProposalCheck } from "$/ci";
 import type { BuildGraph } from "$/ci_graph";
 import { BuildLog } from "@/components/ci/build-log";
 import { Badge, BadgeDot } from "@/components/ui/badge";
@@ -20,7 +20,7 @@ import { CheckResults } from "./check-results";
 const caption = "text-caption text-muted-foreground";
 
 /** The sandbox check of one merge group tip: its status, test results, log, and the controls to run it. */
-export function CiRunControls({ path, number, commit, group, scope, wiki, enabled, canRun, eligible, run: recordedRun }: {
+export function CiRunControls({ path, number, commit, group, scope, wiki, enabled, canRun, eligible, run: recordedRun, systemRuns = [] }: {
   path: string;
   number: number;
   commit: string;
@@ -34,6 +34,7 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
   /** The commit is the tip of an unmerged group whose stack is readable. */
   eligible: boolean;
   run: CheckRun | null;
+  systemRuns?: ProposalSystemRun[];
 }) {
   const follow = recordedRun?.status === "running" || recordedRun?.status === "queued";
   const [attempt, setAttempt] = React.useState(0);
@@ -88,10 +89,28 @@ export function CiRunControls({ path, number, commit, group, scope, wiki, enable
       <div className="flex flex-wrap items-center gap-2">
         <h2 className="font-semibold">Sandbox check</h2>
         {run && <Badge size="sm" tone={SANDBOX_STATUS[run.status].tone}>{running && <BadgeDot pulse />}{SANDBOX_STATUS[run.status].label}</Badge>}
+        {run && (run.runnerName || run.targetSystem) && (
+          <Badge size="sm" tone="neutral">
+            <span className="font-mono">
+              {[run.runnerName, run.targetSystem].filter(Boolean).join(" · ")}
+            </span>
+          </Badge>
+        )}
         {scope && <span className={caption}>{scope}</span>}
         {run && duration && !running && <span className={caption}>· {duration}</span>}
         {enabled && <Button type="button" size="sm" variant="ghost" className="ms-auto" onClick={() => { refresh().catch(() => window.location.reload()); }}>Refresh</Button>}
       </div>
+      {systemRuns.length > 1 && (
+        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+          {systemRuns.map((sr) => (
+            <Badge key={sr.system} size="sm" tone={SANDBOX_STATUS[sr.status].tone}>
+              {sr.status === "running" && <BadgeDot pulse />}
+              <span className="font-mono">{sr.system}</span>
+              {sr.runnerName && <span className="opacity-80">· {sr.runnerName}</span>}
+            </Badge>
+          ))}
+        </div>
+      )}
       {!enabled && <p className={caption}>{wiki ? "A wiki has no sandbox checks. Its proposals merge without them." : "Sandbox CI is not enabled on this server."}</p>}
       {run?.report && <>
         <CheckResults key={run.report.id} path={path} number={number} commit={commit} head={run.report} />

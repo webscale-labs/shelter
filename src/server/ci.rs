@@ -270,6 +270,8 @@ pub struct CheckRun {
     pub elapsed_ms: Option<i32>,
     pub report: Option<CheckReportHead>,
     pub graph: Option<BuildGraphHead>,
+    pub target_system: Option<String>,
+    pub runner_name: Option<String>,
 }
 
 /// Incremental SSE event streamed by `/api/ci/events`.
@@ -296,6 +298,8 @@ impl CheckRun {
             elapsed_ms: None,
             report: None,
             graph: None,
+            target_system: None,
+            runner_name: None,
         }
     }
 
@@ -312,6 +316,8 @@ struct StoredRun {
     elapsed_ms: Option<i32>,
     report: Option<String>,
     build_graph: Option<String>,
+    target_system: Option<String>,
+    runner_name: Option<String>,
 }
 
 impl From<StoredRun> for CheckRun {
@@ -322,6 +328,8 @@ impl From<StoredRun> for CheckRun {
             elapsed_ms: run.elapsed_ms,
             report: run.report.as_deref().and_then(CheckReportHead::of),
             graph: run.build_graph.as_deref().and_then(BuildGraphHead::of),
+            target_system: run.target_system,
+            runner_name: run.runner_name,
         }
     }
 }
@@ -349,12 +357,21 @@ pub(super) fn prefix_tail(log: &mut String, head: &str) {
 }
 
 #[treat::schema]
+#[derive(Clone, Debug)]
+pub struct ProposalSystemRun {
+    pub system: String,
+    pub status: CheckStatus,
+    pub runner_name: Option<String>,
+}
+
+#[treat::schema]
 pub struct ProposalCheck {
     /// The project is a wiki, which has no checks, also on a server that runs them.
     pub wiki: bool,
     pub enabled: bool,
     pub can_run: bool,
     pub run: Option<CheckRun>,
+    pub system_runs: Vec<ProposalSystemRun>,
 }
 
 async fn can_maintain(state: &AppState, viewer: &SignedIn, path: &str) -> ApiResult<bool> {
@@ -377,15 +394,19 @@ pub async fn proposal_check(
         && (state.ci.is_some()
             || super::ci_runners::has_enabled_runner(&state.db, Some(&project.id)).await?);
     let can_run = enabled && can_maintain(state, &viewer.0, &path).await?;
-    let run = match proposal_id(&state.db, &project.id, number).await? {
-        Some(proposal) => read_run(state, &project.id, &proposal, &commit).await?,
-        None => None,
+    let (run, system_runs) = match proposal_id(&state.db, &project.id, number).await? {
+        Some(proposal) => (
+            read_run(state, &project.id, &proposal, &commit).await?,
+            read_proposal_system_runs(&state.db, &proposal, &commit).await?,
+        ),
+        None => (None, Vec::new()),
     };
     Ok(ProposalCheck {
         wiki,
         enabled,
         can_run,
         run,
+        system_runs,
     })
 }
 
@@ -485,6 +506,43 @@ async fn proposal_id(
     Ok(row.map(|row| row.proposal.id))
 }
 
+async fn read_proposal_system_runs(
+    db: &DatabaseConnection,
+    proposal: &ProposalId,
+    commit: &str,
+) -> Result<Vec<ProposalSystemRun>, DbErr> {
+    #[derive(FromQueryResult)]
+    struct Row {
+        target_system: String,
+        status: CheckStatus,
+        runner_name: Option<String>,
+    }
+    let rows = Row::find_by_statement(statement(
+        "SELECT j.target_system, j.status,
+                COALESCE(r.name, CASE WHEN j.runner_id IS NULL AND j.status != 'queued' THEN 'local' ELSE NULL END) AS runner_name
+         FROM sandbox_jobs j
+         LEFT JOIN ci_runners r ON r.id = j.runner_id
+         WHERE j.proposal_id = ? AND j.commit_id = ? AND j.kind = 'proposal'
+         ORDER BY j.id DESC",
+        [proposal.as_str().into(), commit.into()],
+    ))
+    .all(db)
+    .await?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        if seen.insert(row.target_system.clone()) {
+            out.push(ProposalSystemRun {
+                system: row.target_system,
+                status: row.status,
+                runner_name: row.runner_name,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.system.cmp(&b.system));
+    Ok(out)
+}
+
 async fn read_run_with_graph(
     state: &AppState,
     project: &ProjectId,
@@ -494,17 +552,27 @@ async fn read_run_with_graph(
     let ci_enabled = state.ci.is_some()
         || super::ci_runners::has_enabled_runner(&state.db, Some(project)).await?;
     let row = StoredRun::find_by_statement(statement(
-        "SELECT status, log, elapsed_ms, report, build_graph FROM proposal_ci_runs
-         WHERE proposal_id = ?1 AND commit_id = ?2 AND status = 'running'
+        "SELECT p.status, p.log, p.elapsed_ms, p.report, p.build_graph,
+                COALESCE(p.target_system, 'x86_64-linux') AS target_system,
+                COALESCE(r.name, CASE WHEN p.runner_id IS NULL THEN 'local' ELSE NULL END) AS runner_name
+         FROM proposal_ci_runs p
+         LEFT JOIN ci_runners r ON r.id = p.runner_id
+         WHERE p.proposal_id = ?1 AND p.commit_id = ?2 AND p.status = 'running'
          UNION ALL
-         SELECT 'queued', '', NULL, NULL, NULL FROM sandbox_jobs
-         WHERE proposal_id = ?1 AND commit_id = ?2 AND status IN ('queued', 'running') AND ?3
+         SELECT 'queued', '', NULL, NULL, NULL, j.target_system, NULL FROM sandbox_jobs j
+         WHERE j.proposal_id = ?1 AND j.commit_id = ?2 AND j.status IN ('queued', 'running') AND ?3
          UNION ALL
-         SELECT status, log, elapsed_ms, report, build_graph FROM proposal_ci_runs
-         WHERE proposal_id = ?1 AND commit_id = ?2
+         SELECT p.status, p.log, p.elapsed_ms, p.report, p.build_graph,
+                COALESCE(p.target_system, 'x86_64-linux') AS target_system,
+                COALESCE(r.name, CASE WHEN p.runner_id IS NULL THEN 'local' ELSE NULL END) AS runner_name
+         FROM proposal_ci_runs p
+         LEFT JOIN ci_runners r ON r.id = p.runner_id
+         WHERE p.proposal_id = ?1 AND p.commit_id = ?2
          UNION ALL
-         SELECT status, coalesce(log, ''), NULL, NULL, build_graph FROM sandbox_jobs
-         WHERE proposal_id = ?1 AND commit_id = ?2 AND status = 'error'
+         SELECT j.status, coalesce(j.log, ''), NULL, NULL, j.build_graph, j.target_system, r.name
+         FROM sandbox_jobs j
+         LEFT JOIN ci_runners r ON r.id = j.runner_id
+         WHERE j.proposal_id = ?1 AND j.commit_id = ?2 AND j.status = 'error'
          LIMIT 1",
         [proposal.as_str().into(), commit.into(), ci_enabled.into()],
     ))
@@ -895,6 +963,8 @@ pub(super) async fn run(
         elapsed_ms: Some(elapsed),
         report,
         build_graph,
+        target_system: Some("x86_64-linux".to_owned()),
+        runner_name: Some("local".to_owned()),
     };
     if let Err(error) = store(&state.db, &proposal, &commit, &finished).await {
         tracing::error!(%error, "failed to persist sandbox check result");
@@ -1201,7 +1271,8 @@ mod tests {
         mark_interrupted(&db).await.unwrap();
         assert!(claim(&db, "proposal", waiting, "base").await.unwrap());
         let previous: CheckRun = StoredRun::find_by_statement(statement(
-            "SELECT status, log, elapsed_ms, report, build_graph FROM proposal_ci_runs WHERE proposal_id = ? AND commit_id = ?",
+            "SELECT status, log, elapsed_ms, report, build_graph, target_system, NULL AS runner_name
+             FROM proposal_ci_runs WHERE proposal_id = ? AND commit_id = ?",
             ["proposal".into(), claimed.into()],
         )).one(&db).await.unwrap().unwrap().into();
         assert_eq!(previous.status, CheckStatus::Error);
@@ -1487,6 +1558,8 @@ mod tests {
                 elapsed_ms: Some(1),
                 report: stored.map(str::to_owned),
                 build_graph: None,
+                target_system: None,
+                runner_name: None,
             };
             store(&db, "proposal", "tip", &run).await.unwrap();
             let read = stored_report(&db, "proposal", "tip", &id).await.unwrap();

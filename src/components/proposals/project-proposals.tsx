@@ -436,7 +436,7 @@ async function Checks({ path, number, detail, hrefs, groupId }: {
       <div className={sideLayout}>
         <div className="flex min-w-0 flex-col gap-4">
           {tip && check ? <CiRunControls key={tip} path={path} number={number} commit={tip} group={group?.id ?? ""} scope={scopeNumber ? <LiningFigures>{`Group ${scopeNumber}`}</LiningFigures> : "Proposal tip"}
-            wiki={check.wiki} enabled={check.enabled} canRun={check.canRun} eligible={eligible} run={check.run} />
+            wiki={check.wiki} enabled={check.enabled} canRun={check.canRun} eligible={eligible} run={check.run} systemRuns={check.systemRuns} />
             : <Card className="p-4">
               <h2 className="font-semibold">Sandbox check</h2>
               <p className={caption}>No check target: this group has no boundary commit.</p>

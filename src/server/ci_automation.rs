@@ -93,17 +93,26 @@ pub(crate) async fn queue_trunk(
     before: Option<&str>,
     after: &str,
 ) -> Result<(), DbErr> {
-    tx.execute_raw(statement(
-        "INSERT INTO sandbox_jobs (project_id, kind, job_key, before_commit, commit_id)
-         VALUES (?, 'trunk', ?, ?, ?) ON CONFLICT (project_id, kind, job_key) DO NOTHING",
-        [
-            project.to_string().into(),
-            seq.to_string().into(),
-            before.into(),
-            after.into(),
-        ],
-    ))
-    .await?;
+    let systems = super::ci_runners::eligible_systems_conn(tx, project, true).await?;
+    for system in systems {
+        let job_key = if system == BUILD_SYSTEM {
+            seq.to_string()
+        } else {
+            format!("{seq}:{system}")
+        };
+        tx.execute_raw(statement(
+            "INSERT INTO sandbox_jobs (project_id, kind, job_key, before_commit, commit_id, target_system)
+             VALUES (?, 'trunk', ?, ?, ?, ?) ON CONFLICT (project_id, kind, job_key) DO NOTHING",
+            [
+                project.to_string().into(),
+                job_key.into(),
+                before.into(),
+                after.into(),
+                system.into(),
+            ],
+        ))
+        .await?;
+    }
     Ok(())
 }
 
@@ -116,16 +125,34 @@ pub(crate) async fn queue_proposal(
     base: &str,
     version: i32,
 ) -> Result<(), DbErr> {
-    tx.execute_raw(statement(
-        "INSERT INTO sandbox_jobs (project_id, kind, job_key, proposal_id, proposal_number, commit_id, before_commit)
-         VALUES (?, 'proposal', ?, ?, ?, ?, ?) ON CONFLICT (project_id, kind, job_key) DO NOTHING",
-        [project.to_string().into(), format!("{proposal}:{version}").into(), proposal.to_string().into(), number.into(), commit.into(), base.into()],
-    )).await?;
+    let systems = super::ci_runners::eligible_systems_conn(tx, project, true).await?;
+    for system in systems {
+        let job_key = if system == BUILD_SYSTEM {
+            format!("{proposal}:{version}")
+        } else {
+            format!("{proposal}:{version}:{system}")
+        };
+        tx.execute_raw(statement(
+            "INSERT INTO sandbox_jobs
+                 (project_id, kind, job_key, proposal_id, proposal_number, commit_id, before_commit, target_system)
+             VALUES (?, 'proposal', ?, ?, ?, ?, ?, ?) ON CONFLICT (project_id, kind, job_key) DO NOTHING",
+            [
+                project.to_string().into(),
+                job_key.into(),
+                proposal.to_string().into(),
+                number.into(),
+                commit.into(),
+                base.into(),
+                system.into(),
+            ],
+        ))
+        .await?;
+    }
     Ok(())
 }
 
 #[treat::schema(rename_all = "snake_case")]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum EvaluationStatus {
     Disabled,
     Queued,
@@ -274,6 +301,14 @@ pub(super) fn decode_stored_manifest(json: &str) -> Result<Manifest, serde_json:
 }
 
 #[treat::schema]
+#[derive(Clone, Debug)]
+pub struct SystemRunStatus {
+    pub system: String,
+    pub status: EvaluationStatus,
+    pub runner_name: Option<String>,
+}
+
+#[treat::schema]
 pub struct FlakeEvaluation {
     pub status: EvaluationStatus,
     pub eval_status: EvalStatus,
@@ -283,6 +318,8 @@ pub struct FlakeEvaluation {
     pub changes: Option<Vec<FlakeChange>>,
     pub log: Option<String>,
     pub graph: Option<BuildGraph>,
+    /// Per-system execution status and runner attribution for this commit.
+    pub system_runs: Vec<SystemRunStatus>,
 }
 
 impl FlakeEvaluation {
@@ -295,6 +332,7 @@ impl FlakeEvaluation {
             outputs: Vec::new(),
             changes: None,
             graph: None,
+            system_runs: Vec::new(),
         }
     }
 }
@@ -480,6 +518,36 @@ impl Revision {
             .build_graph
             .as_deref()
             .and_then(|json| BuildGraph::parse(json).ok());
+        #[derive(FromQueryResult)]
+        struct SysRunRow {
+            target_system: String,
+            status: CheckStatus,
+            runner_name: Option<String>,
+        }
+        let sys_rows = SysRunRow::find_by_statement(statement(
+            "SELECT j.target_system, j.status,
+                    COALESCE(r.name, CASE WHEN j.runner_id IS NULL AND j.status != 'queued' THEN 'local' ELSE NULL END) AS runner_name
+             FROM sandbox_jobs j
+             LEFT JOIN ci_runners r ON r.id = j.runner_id
+             WHERE j.project_id = ? AND j.commit_id = ? AND j.kind IN ('trunk', 'eval')
+             ORDER BY j.kind DESC, j.id DESC",
+            [self.project_id.as_str().into(), self.commit.as_str().into()],
+        ))
+        .all(&state.db)
+        .await
+        .unwrap_or_default();
+        let mut seen_systems = HashSet::new();
+        let mut system_runs = Vec::new();
+        for r in sys_rows {
+            if seen_systems.insert(r.target_system.clone()) {
+                system_runs.push(SystemRunStatus {
+                    system: r.target_system,
+                    status: r.status.into(),
+                    runner_name: r.runner_name,
+                });
+            }
+        }
+        system_runs.sort_by(|a, b| a.system.cmp(&b.system));
         Ok(Some(FlakeEvaluation {
             status: row.status.into(),
             eval_status: manifest.eval_status,
@@ -488,6 +556,7 @@ impl Revision {
             changes,
             log: row.log,
             graph,
+            system_runs,
         }))
     }
 }
@@ -2256,5 +2325,51 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn multi_system_fanout_queues_jobs_for_all_enabled_runner_architectures() {
+        let f = crate::tests::fixture::ProjectFixture::new("alice/multiarch").await;
+        let project_id = crate::server::proposals::rows::project_id(&*f.project().await);
+        super::super::ci_runners::create_runner(
+            &f.state.db,
+            None,
+            "hetzner-arm-1",
+            &["aarch64-linux".into()],
+            &[],
+            2,
+            f.alice.user.id.as_str(),
+        )
+        .await
+        .unwrap();
+
+        queue_trunk(
+            &f.state.db,
+            &project_id,
+            7,
+            None,
+            "0000000000000000000000000000000000000007",
+        )
+        .await
+        .unwrap();
+
+        #[derive(FromQueryResult)]
+        struct JobRow {
+            job_key: String,
+            target_system: String,
+        }
+        let rows = JobRow::find_by_statement(statement(
+            "SELECT job_key, target_system FROM sandbox_jobs
+             WHERE project_id = ? AND kind = 'trunk' ORDER BY target_system",
+            [project_id.as_str().into()],
+        ))
+        .all(&f.state.db)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].target_system, "aarch64-linux");
+        assert_eq!(rows[0].job_key, "7:aarch64-linux");
+        assert_eq!(rows[1].target_system, "x86_64-linux");
+        assert_eq!(rows[1].job_key, "7");
     }
 }

@@ -145,7 +145,9 @@ pub(super) async fn index_locked(
     project_id: &ProjectId,
     actor: Option<&Actor>,
 ) -> ApiResult<()> {
-    index_locked_with(state, project, project_id, actor, state.ci.is_some()).await
+    let automation = state.ci.is_some()
+        || crate::server::ci_runners::has_enabled_runner(&state.db, Some(project_id)).await?;
+    index_locked_with(state, project, project_id, actor, automation).await
 }
 
 async fn index_locked_with(
@@ -724,6 +726,7 @@ impl Run<'_> {
     ) -> ApiResult<()> {
         let now = Utc::now();
         let txn = self.state.db.begin().await?;
+        let mut queued_any = false;
         for step in &steps {
             match step {
                 Step::Record {
@@ -754,6 +757,7 @@ impl Run<'_> {
                             latest.version,
                         )
                         .await?;
+                        queued_any = true;
                     }
                     revision.clone().insert(&txn).await?;
                     for fix in cuts {
@@ -827,9 +831,13 @@ impl Run<'_> {
         }
         if let Some(trunk) = &trunk {
             ci::queue_trunk(&txn, project_id, seq, trunk.before.as_deref(), &trunk.after).await?;
+            queued_any = true;
         }
         advance_cursor(&txn, project_id, seq).await?;
         txn.commit().await?;
+        if queued_any {
+            self.state.runner_hub.notify_jobs();
+        }
         for step in steps {
             match step {
                 Step::Record {

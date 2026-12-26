@@ -339,7 +339,19 @@ export function FlakeOutputs({
             partial · {erroredOutputs.length} {plural(erroredOutputs.length, "error")}
           </Badge>
         )}
-        {evaluate && <span className={caption}>offline · x86_64-linux built</span>}
+        {evaluation && evaluation.systemRuns.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {evaluation.systemRuns.map((sr) => (
+              <Badge key={sr.system} size="sm" tone={SANDBOX_STATUS[sr.status].tone}>
+                {sr.status === "running" && <BadgeDot pulse />}
+                <span className="font-mono">{sr.system}</span>
+                {sr.runnerName && <span className="opacity-80">· {sr.runnerName}</span>}
+              </Badge>
+            ))}
+          </div>
+        ) : (
+          evaluate && <span className={caption}>offline · x86_64-linux built</span>
+        )}
         {failure && (
           <Button
             type="button"

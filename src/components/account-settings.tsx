@@ -5,6 +5,7 @@ import { signingKeys } from "$/signing_keys";
 import { apiTokens, cliSessions } from "$/tokens";
 import { ApiTokensSection, CliSessionsSection, SigningKeysSection } from "@/components/account-keys";
 import { BrowserSessionsSection } from "@/components/browser-sessions";
+import { CiRunnersSection } from "@/components/ci/runners-settings";
 import { ProfileSettingsForm } from "@/components/profile-settings-form";
 import { SettingsNav, SettingsSection } from "@/components/settings-nav";
 import { siteLinks } from "@/components/shell/links";
@@ -26,13 +27,16 @@ export async function AccountSettings() {
   const [user, tokens, keys, fresh, browsers, cli] = await Promise.all([
     currentUser(), apiTokens(), signingKeys(), deviceSessionFresh(), browserSessions(), cliSessions(),
   ]);
+  const navSections = user.isAdmin
+    ? [...sections, ["ci-runners", "CI runners"] as const]
+    : sections;
   return (
     <section aria-labelledby="account-settings-title" className="flex min-w-0 flex-col gap-4 md:gap-5">
       <header>
         <h1 id="account-settings-title" className="font-display text-tab">Settings</h1>
       </header>
       <div className="grid min-w-0 items-start gap-4 md:grid-cols-[11rem_minmax(0,1fr)] lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-6">
-        <SettingsNav label="Settings sections" base={siteLinks.settings} sections={sections} />
+        <SettingsNav label="Settings sections" base={siteLinks.settings} sections={navSections} />
         <div className="flex min-w-0 flex-col gap-4">
           <Card className="min-w-0 gap-0 p-0">
             <ProfileSettingsForm user={user} />
@@ -67,6 +71,11 @@ export async function AccountSettings() {
           <Card className="min-w-0 gap-0 p-0">
             <CliSessionsSection sessions={cli} />
           </Card>
+          {user.isAdmin && (
+            <Card className="min-w-0 gap-0 p-0">
+              <CiRunnersSection scope="instance" />
+            </Card>
+          )}
         </div>
       </div>
     </section>
