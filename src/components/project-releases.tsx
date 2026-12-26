@@ -3,6 +3,7 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import { resolveRevision } from "$/reads";
 import { type ReleaseView, projectRelease, projectReleases, releaseWikiBookmarks } from "$/releases";
 import { WithAccount } from "@/components/shell/visiting";
+import { ClosureDiffView } from "@/components/ci/closure-diff";
 import { EmptyState } from "@/components/empty-state";
 import { Markdown } from "@/components/markdown";
 import { Problem, settle } from "@/components/problem";
@@ -288,6 +289,7 @@ function DownloadChecksum({ sha256, name }: { sha256: string; name: string }) {
 /** A table on wider screens; on a phone, one row per file with its facts below its name. */
 function Downloads({ path, release }: { path: string; release: ReleaseView }) {
   const files = release.downloads.map((file) => ({ ...file, href: releaseDownloadHref(path, release.tag, file.name) }));
+  const diffs = files.filter((file) => file.closureDiff !== null);
   return (
     <div className="flex min-w-0 flex-col gap-3">
       <h3 className="text-label font-bold text-foreground">Downloads</h3>
@@ -360,6 +362,20 @@ function Downloads({ path, release }: { path: string; release: ReleaseView }) {
           </tbody>
         </table>
       </div>
+      {diffs.length > 0 && release.previous && (
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <h4 className="text-caption font-semibold text-muted-foreground">
+            Closure changes since {release.previous.tag}
+          </h4>
+          {diffs.map((file) => (
+            <ClosureDiffView
+              key={file.name}
+              diff={file.closureDiff!}
+              label={`${file.label} (${file.system})`}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }

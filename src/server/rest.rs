@@ -19,6 +19,7 @@
 //! | `diff/{rev…}` | [`DiffView`](crate::server::reads::DiffView) of the one commit `rev` names, against its parents |
 //! | `compare/{from}/{to}` | [`DiffView`](crate::server::reads::DiffView) from `from`'s tree to `to`'s |
 //! | `compare/{from}/{to}/changes` | [`CompareChanges`](crate::server::compare::CompareChanges): the changes of `from..to`, grouped by the merged proposal groups that landed them |
+//! | `compare/{from}/{to}/closures` | [`OutputClosureDiff`](crate::server::nix_diff::OutputClosureDiff)s for packages built at both `from` and `to` |
 //! | `conflicts/{rev}` | [`CommitConflicts`](crate::server::reads::CommitConflicts): the conflicted paths of the one commit `rev` names |
 //! | `conflicts/{rev}/{path…}` | [`ConflictDetail`](crate::server::reads::ConflictDetail): the conflict at the path, as regions |
 //! | `flake/{rev}` | [`FlakeView`](crate::server::reads::FlakeView) of the one commit `rev` names; `no_flake` (404) when it has neither `flake.nix` nor `flake.lock` |
@@ -169,6 +170,7 @@ use crate::AppState;
 use crate::server::access;
 use crate::server::api;
 use crate::server::api::{IMMUTABLE_PRIVATE, QueryPairs, attachment, param};
+use crate::server::ci_automation;
 use crate::server::collaborators;
 use crate::server::compare;
 use crate::server::entities::user;
@@ -387,6 +389,9 @@ async fn resource(
         ["compare", from, to, "changes"] => {
             Ok(json(&compare::changes(state, &path, from, to).await?))
         }
+        ["compare", from, to, "closures"] => Ok(json(
+            &ci_automation::compare_closures(state, &path, from, to).await?,
+        )),
         ["flake", rev] => match reads::flake(state, &path, Some(*rev)).await? {
             Some(view) => Ok(json(&view)),
             None => Err(ApiError::not_found(

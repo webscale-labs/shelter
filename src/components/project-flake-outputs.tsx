@@ -3,6 +3,7 @@
 import * as React from "react";
 import { type FlakeEvaluation, type FlakeOutput, evaluateFlake, flakeEvaluation } from "$/ci_automation";
 import { BuildLog } from "@/components/ci/build-log";
+import { ClosureDiffView } from "@/components/ci/closure-diff";
 import { errorMessage } from "@/components/problem";
 import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -279,14 +280,21 @@ export function FlakeOutputs({
             {evaluation.changes.length === 0 ? (
               <p className={`${caption} mt-1`}>This revision changes no evaluated outputs.</p>
             ) : (
-              <ul className="mt-1 flex flex-col gap-0.5 font-mono">
+              <ul className="mt-1 flex flex-col gap-1.5 font-mono">
                 {evaluation.changes.map((change) => (
-                  <li key={`${change.change}/${change.kind}/${change.system ?? ""}/${change.name}`}>
-                    <Badge tone={changeTones[change.change]} size="sm">
-                      {change.change}
-                    </Badge>{" "}
-                    {change.kind}
-                    {change.system ? `.${change.system}` : ""}.{change.name}
+                  <li key={`${change.change}/${change.kind}/${change.system ?? ""}/${change.name}`} className="flex flex-col gap-1">
+                    <span>
+                      <Badge tone={changeTones[change.change]} size="sm">
+                        {change.change}
+                      </Badge>{" "}
+                      {change.kind}
+                      {change.system ? `.${change.system}` : ""}.{change.name}
+                    </span>
+                    {change.closureDiff && (
+                      <div className="ps-2 font-sans">
+                        <ClosureDiffView diff={change.closureDiff} />
+                      </div>
+                    )}
                   </li>
                 ))}
               </ul>

@@ -196,6 +196,16 @@ CREATE TABLE IF NOT EXISTS shelter_builds (
     PRIMARY KEY (project_id, commit_id, kind, system, attr)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS shelter_builds_by_commit ON shelter_builds (project_id, commit_id);
+CREATE TABLE IF NOT EXISTS shelter_closure_snapshots (
+    project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
+    commit_id TEXT NOT NULL,
+    attr TEXT NOT NULL,
+    system TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, commit_id, system, attr)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS shelter_closure_snapshots_by_commit ON shelter_closure_snapshots (project_id, commit_id);
 CREATE TABLE IF NOT EXISTS shelter_deletions (
     project_id BLOB NOT NULL PRIMARY KEY REFERENCES shelter_projects (project_id) ON DELETE CASCADE,
     -- When the project is permanently deleted, in milliseconds since the epoch.
@@ -780,6 +790,7 @@ impl Storage {
             "DELETE FROM shelter_operations WHERE project_id = ?",
             "DELETE FROM shelter_pins WHERE project_id = ?",
             "DELETE FROM shelter_builds WHERE project_id = ?",
+            "DELETE FROM shelter_closure_snapshots WHERE project_id = ?",
             "DELETE FROM shelter_projects WHERE project_id = ?",
         ] {
             sqlx::query(delete)
@@ -1299,6 +1310,80 @@ impl Storage {
                 },
             )
             .collect())
+    }
+
+    /// Records `dix` v1 JSON closure snapshots for the package outputs built at `commit`.
+    pub async fn record_closure_snapshots(
+        &self,
+        project: ProjectId,
+        commit: &str,
+        snapshots: &[(String, String, String)],
+        now: i64,
+    ) -> ApiResult<()> {
+        if snapshots.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.queue.begin().await?;
+        for (attr, system, snapshot_json) in snapshots {
+            sqlx::query(
+                "INSERT INTO shelter_closure_snapshots (project_id, commit_id, attr, system, \
+                 snapshot_json, created_at) VALUES (?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (project_id, commit_id, system, attr) \
+                 DO UPDATE SET snapshot_json = excluded.snapshot_json, created_at = excluded.created_at",
+            )
+            .bind(project.as_bytes())
+            .bind(commit)
+            .bind(attr)
+            .bind(system)
+            .bind(snapshot_json)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| written(err, project))?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// All stored closure snapshots for `commit`, keyed by `(system, attr)`.
+    pub async fn read_closure_snapshots(
+        &self,
+        project: ProjectId,
+        commit: &str,
+    ) -> ApiResult<std::collections::BTreeMap<(String, String), String>> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT system, attr, snapshot_json FROM shelter_closure_snapshots \
+             WHERE project_id = ? AND commit_id = ? ORDER BY system, attr",
+        )
+        .bind(project.as_bytes())
+        .bind(commit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(system, attr, json)| ((system, attr), json))
+            .collect())
+    }
+
+    /// Stored closure snapshot JSON for one `(system, attr)` at `commit`.
+    pub async fn read_closure_snapshot(
+        &self,
+        project: ProjectId,
+        commit: &str,
+        system: &str,
+        attr: &str,
+    ) -> ApiResult<Option<String>> {
+        let row: Option<String> = sqlx::query_scalar(
+            "SELECT snapshot_json FROM shelter_closure_snapshots \
+             WHERE project_id = ? AND commit_id = ? AND system = ? AND attr = ?",
+        )
+        .bind(project.as_bytes())
+        .bind(commit)
+        .bind(system)
+        .bind(attr)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
     }
 
     /// Releases every clone snapshot of a project at once (prune: they may hold pruned

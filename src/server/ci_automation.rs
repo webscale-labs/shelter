@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use jj_lib::backend::CommitId;
+use jj_lib::object_id::ObjectId as _;
 use jj_lib::repo_path::RepoPathBuf;
 use sea_orm::sea_query::StringLen;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult};
@@ -20,6 +21,7 @@ use crate::server::access;
 use crate::server::auth::SignedIn;
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_cache::{self, Bundle};
+use crate::server::nix_diff::{ClosureDiff, ClosureSnapshot, OutputClosureDiff};
 use crate::server::nix_store;
 use crate::server::project::Project;
 use crate::server::query::statement;
@@ -165,6 +167,7 @@ pub struct FlakeChange {
     pub system: Option<String>,
     pub name: String,
     pub change: Change,
+    pub closure_diff: Option<ClosureDiff>,
 }
 
 /// Whether CI builds the output `kind` of `system`.
@@ -205,6 +208,7 @@ impl FlakeEvaluation {
 #[derive(FromQueryResult)]
 struct StoredEvaluation {
     status: CheckStatus,
+    before_commit: Option<String>,
     manifest: Option<String>,
     changes: Option<String>,
     log: Option<String>,
@@ -245,7 +249,7 @@ impl Revision {
 
     async fn recorded(&self, state: &AppState) -> ApiResult<Option<FlakeEvaluation>> {
         let Some(row) = StoredEvaluation::find_by_statement(statement(
-            "SELECT status, manifest, changes, log, build_graph FROM sandbox_jobs
+            "SELECT status, before_commit, manifest, changes, log, build_graph FROM sandbox_jobs
              WHERE project_id = ? AND commit_id = ?
              AND (kind = 'trunk' OR (kind = 'eval' AND (job_key = ? OR status = 'passed')))
              ORDER BY kind DESC, id DESC LIMIT 1",
@@ -278,12 +282,62 @@ impl Revision {
             .transpose()
             .map_err(invalid)?
             .unwrap_or_default();
-        let changes = row
+        #[derive(serde::Deserialize)]
+        struct StoredChange {
+            kind: String,
+            system: Option<String>,
+            name: String,
+            change: Change,
+        }
+        let mut changes: Option<Vec<FlakeChange>> = row
             .changes
             .as_deref()
-            .map(serde_json::from_str)
+            .map(serde_json::from_str::<Vec<StoredChange>>)
             .transpose()
-            .map_err(invalid)?;
+            .map_err(invalid)?
+            .map(|items| {
+                items
+                    .into_iter()
+                    .map(|item| FlakeChange {
+                        kind: item.kind,
+                        system: item.system,
+                        name: item.name,
+                        change: item.change,
+                        closure_diff: None,
+                    })
+                    .collect()
+            });
+        if let (Some(before), Some(list)) = (row.before_commit.as_deref(), changes.as_mut())
+            && let Ok(project) = state.registry.get(&self.path).await
+        {
+            let old_snaps = project
+                .storage
+                .read_closure_snapshots(project.id, before)
+                .await
+                .unwrap_or_default();
+            let new_snaps = project
+                .storage
+                .read_closure_snapshots(project.id, &self.commit)
+                .await
+                .unwrap_or_default();
+            for change in list.iter_mut() {
+                if change.kind != PACKAGES || change.change != Change::Modified {
+                    continue;
+                }
+                let Some(system) = change.system.as_deref() else {
+                    continue;
+                };
+                let key = (system.to_owned(), change.name.clone());
+                if let (Some(old_json), Some(new_json)) = (old_snaps.get(&key), new_snaps.get(&key))
+                    && let (Ok(old_snap), Ok(new_snap)) = (
+                        ClosureSnapshot::parse(old_json),
+                        ClosureSnapshot::parse(new_json),
+                    )
+                {
+                    change.closure_diff = Some(ClosureDiff::between(&old_snap, &new_snap));
+                }
+            }
+        }
         let graph = row
             .build_graph
             .as_deref()
@@ -297,6 +351,80 @@ impl Revision {
             graph,
         }))
     }
+}
+
+/// Closure diffs for every package output built at both `from` and `to` (REST & RPC helper).
+pub async fn compare_closures(
+    state: &AppState,
+    path: &ProjectPath,
+    from: &str,
+    to: &str,
+) -> ApiResult<Vec<OutputClosureDiff>> {
+    let snapshot = state.registry.snapshot(path).await?;
+    let from_id = snapshot.resolve(from).await?;
+    let to_id = snapshot.resolve(to).await?;
+    let project = snapshot.project();
+    let old_snaps = project
+        .storage
+        .read_closure_snapshots(project.id, &from_id.hex())
+        .await?;
+    let new_snaps = project
+        .storage
+        .read_closure_snapshots(project.id, &to_id.hex())
+        .await?;
+    let mut diffs = Vec::new();
+    for ((system, attr), new_json) in new_snaps {
+        let Some(old_json) = old_snaps.get(&(system.clone(), attr.clone())) else {
+            continue;
+        };
+        if let (Ok(old_snap), Ok(new_snap)) = (
+            ClosureSnapshot::parse(old_json),
+            ClosureSnapshot::parse(&new_json),
+        ) {
+            diffs.push(OutputClosureDiff {
+                attr,
+                system,
+                diff: ClosureDiff::between(&old_snap, &new_snap),
+            });
+        }
+    }
+    Ok(diffs)
+}
+
+/// Closure diff for a single `(system, attr)` package between two exact commits.
+#[treat::rpc(browser)]
+pub async fn closure_diff(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    from_commit: String,
+    to_commit: String,
+    attr: String,
+    system: String,
+) -> ApiResult<Option<ClosureDiff>> {
+    let path = access::project_path(state, &viewer.user().id, &path).await?;
+    let project = state.registry.get(&path).await?;
+    let Some(old_json) = project
+        .storage
+        .read_closure_snapshot(project.id, &from_commit, &system, &attr)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(new_json) = project
+        .storage
+        .read_closure_snapshot(project.id, &to_commit, &system, &attr)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Ok(old_snap) = ClosureSnapshot::parse(&old_json) else {
+        return Ok(None);
+    };
+    let Ok(new_snap) = ClosureSnapshot::parse(&new_json) else {
+        return Ok(None);
+    };
+    Ok(Some(ClosureDiff::between(&old_snap, &new_snap)))
 }
 
 /// The exact revision's recorded evaluation, if there is one.
@@ -626,13 +754,15 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
     result
 }
 
-/// A store path a trunk build published: enough to pin it as a release download.
+/// A store path a trunk build published: enough to pin it as a release download and construct its
+/// runtime closure snapshot.
 struct Published {
     store_path: String,
     nar_hash: String,
     nar_sha256: String,
     nar_size: i64,
     deriver: Option<String>,
+    references: Vec<String>,
 }
 
 /// Exports the built packages and their runtime closures from the guest and publishes them to
@@ -700,6 +830,7 @@ async fn publish_bundle(
                 nar_sha256: hex::encode(entry.nar_sha256()),
                 nar_size,
                 deriver: export.deriver.clone(),
+                references: export.references.clone(),
             }),
             Err(error) => {
                 let _ = writeln!(
@@ -760,11 +891,38 @@ async fn record_published(
     if builds.is_empty() {
         return Ok(());
     }
+    let now = now_millis();
     project
         .storage
-        .record_builds(project.id, commit, &builds, now_millis())
+        .record_builds(project.id, commit, &builds, now)
         .await
-        .context("record the build's outputs")
+        .context("record the build's outputs")?;
+    let graph: std::collections::HashMap<&str, (u64, &[String])> = published
+        .iter()
+        .filter_map(|entry| {
+            let size = u64::try_from(entry.nar_size).ok()?;
+            Some((
+                entry.store_path.as_str(),
+                (size, entry.references.as_slice()),
+            ))
+        })
+        .collect();
+    let snapshots: Vec<(String, String, String)> = builds
+        .iter()
+        .filter_map(|build| {
+            let snap = ClosureSnapshot::from_closure_graph(&build.store_path, &graph)?;
+            let json = snap.to_json()?;
+            Some((build.attr.clone(), build.system.clone(), json))
+        })
+        .collect();
+    if !snapshots.is_empty() {
+        project
+            .storage
+            .record_closure_snapshots(project.id, commit, &snapshots, now)
+            .await
+            .context("record the build's closure snapshots")?;
+    }
+    Ok(())
 }
 
 /// The manifest a finished job of `project` saved for `commit` under the guest image `image`. It
@@ -909,6 +1067,7 @@ fn compare(old: &Manifest, new: &Manifest) -> Vec<FlakeChange> {
         system: system.map(str::to_owned),
         name: name.to_owned(),
         change,
+        closure_diff: None,
     };
     let mut result = Vec::new();
     for (&key, drv) in &after {

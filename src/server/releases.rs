@@ -69,6 +69,7 @@ use crate::server::compare;
 use crate::server::entities::{project, release, user};
 use crate::server::enums::ReleaseState;
 use crate::server::error::{ApiError, ApiResult};
+use crate::server::nix_diff::{ClosureDiff, ClosureSnapshot};
 use crate::server::num::saturating_i64;
 use crate::server::projects::{self, can_maintain, maintains};
 use crate::server::proposals::service::{publish_server, usernames};
@@ -175,6 +176,9 @@ pub struct ReleaseDownload {
     /// `nix copy --from` the NAR and its dependencies from the project's cache; `None` for the
     /// source archive.
     pub store_path: Option<String>,
+    /// Closure size and dependency diff against the previous release's matching package, when
+    /// closure snapshots were recorded for both releases.
+    pub closure_diff: Option<ClosureDiff>,
 }
 
 /// A package a draft selects, by flake output attribute and Nix system.
@@ -613,14 +617,48 @@ async fn published_views(
                 size,
                 sha256: sha256.clone(),
                 store_path: None,
+                closure_diff: None,
             }],
             _ => Vec::new(),
         };
-        downloads.extend(
-            artifacts_of(row)
-                .into_iter()
-                .map(|artifact| artifact.download()),
-        );
+        let pinned = artifacts_of(row);
+        let (prev_snaps, cur_snaps) = match (
+            !pinned.is_empty(),
+            previous.as_ref().map(|p| p.commit_id.as_str()),
+            row.commit_id.as_deref(),
+        ) {
+            (true, Some(old_commit), Some(new_commit)) if !old_commit.is_empty() => {
+                let storage = &snapshot.project().storage;
+                let pid = snapshot.project().id;
+                (
+                    storage
+                        .read_closure_snapshots(pid, old_commit)
+                        .await
+                        .unwrap_or_default(),
+                    storage
+                        .read_closure_snapshots(pid, new_commit)
+                        .await
+                        .unwrap_or_default(),
+                )
+            }
+            _ => (Default::default(), Default::default()),
+        };
+        downloads.extend(pinned.into_iter().map(|artifact| {
+            let key = (artifact.system.clone(), artifact.attr.clone());
+            let closure_diff = match (prev_snaps.get(&key), cur_snaps.get(&key)) {
+                (Some(old_json), Some(new_json)) => match (
+                    ClosureSnapshot::parse(old_json),
+                    ClosureSnapshot::parse(new_json),
+                ) {
+                    (Ok(old_snap), Ok(new_snap)) => {
+                        Some(ClosureDiff::between(&old_snap, &new_snap))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            artifact.download(closure_diff)
+        }));
         let mut view = ReleaseView {
             commit: info.as_ref().map(CommitSummary::from),
             signer,
@@ -741,7 +779,7 @@ struct PinnedArtifact {
 impl PinnedArtifact {
     /// The download row of this artifact: bytes are the NAR of the output, named
     /// `<attr>-<system>.nar` (sanitized to a safe file name).
-    fn download(&self) -> ReleaseDownload {
+    fn download(&self, closure_diff: Option<ClosureDiff>) -> ReleaseDownload {
         ReleaseDownload {
             label: self.attr.clone(),
             name: format!("{}.nar", artifact_file(&self.attr, &self.system)),
@@ -749,6 +787,7 @@ impl PinnedArtifact {
             size: self.size,
             sha256: self.nar_sha256.clone(),
             store_path: Some(self.store_path.clone()),
+            closure_diff,
         }
     }
 }
@@ -1230,7 +1269,7 @@ pub async fn download(
     } else {
         let artifact = artifacts_of(&found)
             .into_iter()
-            .find(|artifact| artifact.download().name == file)
+            .find(|artifact| artifact.download(None).name == file)
             .ok_or_else(missing)?;
         let bytes = project
             .storage
