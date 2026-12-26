@@ -100,6 +100,7 @@ prost-reflect = { version = "0.16", features = ["serde"] }
 # Reads the text and the headings of wiki pages for search (`src/server/repo/page_text.rs`).
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
+reqwest = { workspace = true, features = ["json"] }
 unicode-normalization = "0.1"
 # Which new file names work in every checkout (`src/server/repo/names.rs`): git's rules, and names
 # that differ only in case.

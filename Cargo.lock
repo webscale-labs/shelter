@@ -6472,6 +6472,7 @@ dependencies = [
  "prost-reflect",
  "pulldown-cmark",
  "regex",
+ "reqwest",
  "rnix",
  "rowan",
  "sea-orm",

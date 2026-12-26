@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import type { CollaboratorSettings } from "$/collaborators";
 import type { DangerSettings, GeneralSettings, IssueTypeSettings } from "$/settings";
 import type { WikiSettings } from "$/settings_wiki";
+import { LockUpdatesSettingsSection } from "@/components/ci/lock-updates";
 import { CollaboratorsSection } from "@/components/project-collaborators";
 import { DangerSettingsSection, GeneralSettingsForm } from "@/components/project-settings-controls";
 import { SettingsNav, SettingsSection } from "@/components/settings-nav";
@@ -18,6 +19,7 @@ const sections = [
   ["collaborators", "Collaborators"],
   ["issue-types", "Issue types"],
   ["wiki", "Wiki"],
+  ["lock-updates", "Lockfile updates"],
   ["danger-zone", "Danger zone"],
 ] as const;
 
@@ -60,6 +62,7 @@ export function SettingsPanel({ path, general, collaborators, issueTypes, wiki, 
       {collaborators && <CollaboratorsSection path={path} settings={collaborators} />}
       <IssueTypesSection path={path} settings={issueTypes} />
       <WikiSettingsSection path={path} settings={wiki} />
+      <LockUpdatesSettingsSection path={path} />
       <DangerSettingsSection key={danger.deleteAt ?? danger.projectId} path={path} settings={danger} />
     </Card>
   );

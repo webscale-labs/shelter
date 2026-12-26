@@ -384,6 +384,7 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     server::proposals::indexer::reconcile(&state).await?;
     server::ci_automation::spawn(&state);
     server::settings_deletion::spawn_due_janitor(state.clone());
+    server::lock_update::spawn_scheduler(state.clone());
 
     // `npm run` builds the artifact and exports its path and fingerprint.
     let path = std::env::var("TREAT_TEST_BUN_ARTIFACT")
