@@ -74,10 +74,19 @@ function systemsOf(outputs: FlakeOutput[]): string[] {
   return [...known, ...rest];
 }
 
-/** A cell's content: whether the output exists for the system, and what identifies it. */
+/** A cell's content: whether the output exists for the system, or its evaluation error. */
 function Status({ outputs }: { outputs: FlakeOutput[] | undefined }) {
   const output = outputs?.[0];
   if (!output) return <span className="text-muted-foreground">—</span>;
+  if (output.error !== null) {
+    return (
+      <span className="flex items-center gap-1.5" title={output.error}>
+        <span className="font-bold text-destructive" aria-label={`Evaluation error: ${output.error}`}>
+          ✕
+        </span>
+      </span>
+    );
+  }
   const identity = output.derivation ?? output.fingerprint;
   return (
     <span className="flex items-center gap-1.5" title={identity ?? `${output.kind}.${output.name}`}>
@@ -86,13 +95,21 @@ function Status({ outputs }: { outputs: FlakeOutput[] | undefined }) {
   );
 }
 
-/** How many of the kind the manifest has for the system, or `—`. */
+/** How many of the kind the manifest has for the system (with error count if partial), or `—`. */
 function Count({ row, system }: { row: Row; system: string }) {
-  const count = row.bySystem.get(system)?.length ?? 0;
-  return count > 0 ? (
-    <span className="font-bold text-foreground">{count}</span>
-  ) : (
-    <span className="text-muted-foreground">—</span>
+  const items = row.bySystem.get(system) ?? [];
+  if (items.length === 0) return <span className="text-muted-foreground">—</span>;
+  const errored = items.filter((item) => item.error !== null);
+  const ok = items.length - errored.length;
+  if (errored.length === 0) {
+    return <span className="font-bold text-foreground">{ok}</span>;
+  }
+  const title = errored.map((item) => `${item.name}: ${item.error}`).join("\n");
+  return (
+    <span className="inline-flex items-center gap-1 font-mono" title={title}>
+      {ok > 0 && <span className="font-bold text-foreground">{ok}</span>}
+      <span className="font-bold text-destructive">{errored.length}✕</span>
+    </span>
   );
 }
 
@@ -115,10 +132,12 @@ export function FlakeOutputs({
   path,
   commit,
   evaluate,
+  staticDescription = null,
 }: {
   path: string;
   commit: string;
   evaluate: boolean;
+  staticDescription?: string | null;
 }) {
   const [evaluation, setEvaluation] = React.useState<FlakeEvaluation | null>(null);
   const [absent, setAbsent] = React.useState(false);
@@ -159,6 +178,7 @@ export function FlakeOutputs({
   const pending = status === "queued" || status === "running";
   const failed = status === "failed" || status === "timed_out" || status === "error";
   const outputs = evaluation?.outputs ?? [];
+  const erroredOutputs = outputs.filter((output) => output.error !== null);
   const rows = rowsOf(outputs);
   const systems = systemsOf(outputs);
   const caption = "text-caption text-muted-foreground";
@@ -173,6 +193,11 @@ export function FlakeOutputs({
           <Badge tone={SANDBOX_STATUS[status].tone} size="sm">
             {pending && <BadgeDot pulse />}
             {SANDBOX_STATUS[status].label}
+          </Badge>
+        )}
+        {evaluation?.evalStatus === "partial" && (
+          <Badge tone="warning" size="sm">
+            partial · {erroredOutputs.length} {plural(erroredOutputs.length, "error")}
           </Badge>
         )}
         {evaluate && <span className={caption}>offline · x86_64-linux built</span>}
@@ -193,6 +218,9 @@ export function FlakeOutputs({
       </div>
 
       <div className="flex min-w-0 flex-col gap-2 px-3.5 pb-3">
+        {staticDescription === null && evaluation?.description && (
+          <p className="text-caption text-foreground">{evaluation.description}</p>
+        )}
         {failure && (
           <p className="text-caption text-destructive">
             Could not evaluate the flake: {failure}
@@ -245,10 +273,15 @@ export function FlakeOutputs({
                     {/* A phone has no system columns; each cell names its system instead. */}
                     <span className="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 font-mono text-caption text-muted-foreground sm:hidden">
                       {systems.map((system) => {
-                        if (!row.bySystem.has(system)) return null;
+                        const cell = row.bySystem.get(system);
+                        if (!cell || cell.length === 0) return null;
+                        const hasError = cell.some((item) => item.error !== null);
                         return (
                           <span key={system}>
-                            <span className="text-success">✓</span> {system}
+                            <span className={hasError ? "text-destructive" : "text-success"}>
+                              {hasError ? "✕" : "✓"}
+                            </span>{" "}
+                            {system}
                           </span>
                         );
                       })}
@@ -270,6 +303,30 @@ export function FlakeOutputs({
               ))}
             </TableBody>
           </Table>
+        )}
+
+        {erroredOutputs.length > 0 && (
+          <details open className="text-caption">
+            <summary className="cursor-pointer font-medium text-destructive">
+              Evaluation errors ({erroredOutputs.length})
+            </summary>
+            <ul className="mt-1.5 flex flex-col gap-1.5 rounded-md border border-destructive/30 bg-card-muted px-3 py-2">
+              {erroredOutputs.map((output) => (
+                <li
+                  key={`${output.kind}/${output.system ?? ""}/${output.name}`}
+                  className="flex min-w-0 flex-col gap-0.5"
+                >
+                  <span className="font-mono font-bold text-foreground">
+                    {output.kind}
+                    {output.system ? `.${output.system}` : ""}.{output.name}
+                  </span>
+                  <span className="font-mono text-[12px]/[18px] break-words text-destructive">
+                    {output.error}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </details>
         )}
 
         {evaluation && evaluation.changes !== null && (

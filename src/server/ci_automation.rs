@@ -37,6 +37,7 @@ const PACKAGES: &str = "packages";
 const BUILD_SYSTEM: &str = "x86_64-linux";
 const MAX_OUTPUTS: usize = 1024;
 const MAX_DESCRIPTION_BYTES: usize = 4096;
+const MAX_OUTPUT_ERROR_BYTES: usize = 512;
 /// Page visits cannot occupy an unlimited fraction of the queue. Push jobs are not dropped.
 const MAX_QUEUED_EVALUATIONS: i64 = 32;
 
@@ -144,6 +145,14 @@ impl From<CheckStatus> for EvaluationStatus {
     }
 }
 
+#[treat::schema(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EvalStatus {
+    #[default]
+    Complete,
+    Partial,
+}
+
 #[treat::schema]
 pub struct FlakeOutput {
     pub kind: String,
@@ -152,6 +161,8 @@ pub struct FlakeOutput {
     pub derivation: Option<String>,
     /// Apps do not have a derivation; their evaluated program identifies the output.
     pub fingerprint: Option<String>,
+    /// Per-output evaluation error when partial evaluation recorded a failure for this cell.
+    pub error: Option<String>,
 }
 
 #[treat::schema(rename_all = "snake_case")]
@@ -176,15 +187,74 @@ fn is_built(kind: &str, system: Option<&str>) -> bool {
     kind == PACKAGES && system == Some(BUILD_SYSTEM)
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize)]
 struct Manifest {
     description: Option<String>,
+    eval_status: EvalStatus,
     outputs: Vec<FlakeOutput>,
+}
+
+/// Deserialization wire struct that stays backward-compatible with manifests written before
+/// `eval_status` and per-output `error` fields existed.
+#[derive(Default, serde::Deserialize)]
+struct RawManifest {
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    eval_status: EvalStatus,
+    #[serde(default)]
+    outputs: Vec<RawFlakeOutput>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawFlakeOutput {
+    kind: String,
+    #[serde(default)]
+    system: Option<String>,
+    name: String,
+    #[serde(default)]
+    derivation: Option<String>,
+    #[serde(default)]
+    fingerprint: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+impl From<RawManifest> for Manifest {
+    fn from(raw: RawManifest) -> Self {
+        let outputs: Vec<FlakeOutput> = raw
+            .outputs
+            .into_iter()
+            .map(|o| FlakeOutput {
+                kind: o.kind,
+                system: o.system,
+                name: o.name,
+                derivation: o.derivation,
+                fingerprint: o.fingerprint,
+                error: o.error,
+            })
+            .collect();
+        let eval_status = if outputs.iter().any(|o| o.error.is_some()) {
+            EvalStatus::Partial
+        } else {
+            raw.eval_status
+        };
+        Self {
+            description: raw.description,
+            eval_status,
+            outputs,
+        }
+    }
+}
+
+fn decode_stored_manifest(json: &str) -> Result<Manifest, serde_json::Error> {
+    serde_json::from_str::<RawManifest>(json).map(Manifest::from)
 }
 
 #[treat::schema]
 pub struct FlakeEvaluation {
     pub status: EvaluationStatus,
+    pub eval_status: EvalStatus,
     pub description: Option<String>,
     pub outputs: Vec<FlakeOutput>,
     /// Null for on-demand evaluation or if the old tree could not be evaluated.
@@ -197,6 +267,7 @@ impl FlakeEvaluation {
     fn empty(status: EvaluationStatus, log: Option<String>) -> Self {
         Self {
             status,
+            eval_status: EvalStatus::Complete,
             log,
             description: None,
             outputs: Vec::new(),
@@ -279,7 +350,7 @@ impl Revision {
         let manifest: Manifest = row
             .manifest
             .as_deref()
-            .map(serde_json::from_str)
+            .map(decode_stored_manifest)
             .transpose()
             .map_err(invalid)?
             .unwrap_or_default();
@@ -345,6 +416,7 @@ impl Revision {
             .and_then(|json| BuildGraph::parse(json).ok());
         Ok(Some(FlakeEvaluation {
             status: row.status.into(),
+            eval_status: manifest.eval_status,
             description: manifest.description,
             outputs: manifest.outputs,
             changes,
@@ -711,6 +783,13 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
             }
         };
         let changes = baseline.map(|old| compare(old, &manifest));
+        let has_local_eval_error = manifest.outputs.iter().any(|output| {
+            output.error.is_some()
+                && output
+                    .system
+                    .as_deref()
+                    .is_none_or(|system| system == BUILD_SYSTEM)
+        });
         let (status, build_graph) = if trunk {
             let packages = packages_to_build(&manifest, changes.as_deref());
             let _ = writeln!(
@@ -718,7 +797,7 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
                 "Building {} changed local derivation(s) and running flake checks.",
                 packages.len()
             );
-            let (status, checks, _, build_graph) = guest::check(&vm, &packages, None).await;
+            let (mut status, checks, _, build_graph) = guest::check(&vm, &packages, None).await;
             log.push_str(&checks);
             // A trunk build records the outputs it published for the exact commit, so a release
             // of this commit can pin them as package downloads.
@@ -735,7 +814,12 @@ async fn run_flake(state: &AppState, runner: &Runner, job: &Job) -> anyhow::Resu
                     );
                 }
             }
+            if has_local_eval_error && status == CheckStatus::Passed {
+                status = CheckStatus::Failed;
+            }
             (status, build_graph)
+        } else if has_local_eval_error {
+            (CheckStatus::Failed, None)
         } else {
             (CheckStatus::Passed, None)
         };
@@ -957,7 +1041,9 @@ async fn previous_manifest(
 ) -> anyhow::Result<Manifest> {
     let image = runner.machine.image_id();
     match saved_manifest(&state.db, project.as_str(), commit, image).await? {
-        Some(saved) => serde_json::from_str(&saved).context("Could not read the saved evaluation"),
+        Some(saved) => {
+            decode_stored_manifest(&saved).context("Could not read the saved evaluation")
+        }
         None => evaluate_baseline(state, runner, project, commit).await,
     }
 }
@@ -1020,21 +1106,35 @@ async fn has_evaluable_nix(snapshot: &Snapshot, id: &CommitId) -> ApiResult<bool
 }
 
 fn parse_manifest(bytes: &[u8]) -> anyhow::Result<Manifest> {
-    let mut manifest: Manifest =
-        serde_json::from_slice(bytes).context("Invalid flake output manifest")?;
+    let mut manifest: Manifest = serde_json::from_slice::<RawManifest>(bytes)
+        .context("Invalid flake output manifest")?
+        .into();
     // Bound both the DOM size and the later argv. Never pass arbitrary guest strings as options.
     ensure!(
         manifest.outputs.len() <= MAX_OUTPUTS,
         "Flake exposes more than {MAX_OUTPUTS} outputs"
     );
-    for output in &manifest.outputs {
+    for output in &mut manifest.outputs {
         ensure!(
             output.kind.len() <= 64
                 && output.name.len() <= 256
                 && output.system.as_ref().is_none_or(|s| s.len() <= 64),
             "Invalid flake output name"
         );
-        if let Some(drv) = output.derivation.as_deref() {
+        if let Some(error) = &mut output.error {
+            let trimmed = error.trim();
+            if trimmed.is_empty() {
+                output.error = None;
+            } else {
+                *error = truncate_utf8(trimmed, MAX_OUTPUT_ERROR_BYTES);
+            }
+        }
+        if output.error.is_some() {
+            ensure!(
+                output.derivation.is_none() && output.fingerprint.is_none(),
+                "Errored flake output cannot also carry a derivation or fingerprint"
+            );
+        } else if let Some(drv) = output.derivation.as_deref() {
             ensure!(
                 nix_store::is_drv_path(drv),
                 "Invalid derivation path in flake output"
@@ -1045,6 +1145,9 @@ fn parse_manifest(bytes: &[u8]) -> anyhow::Result<Manifest> {
                 "Flake package has no derivation path"
             );
         }
+    }
+    if manifest.outputs.iter().any(|o| o.error.is_some()) {
+        manifest.eval_status = EvalStatus::Partial;
     }
     ensure!(
         manifest
@@ -1064,6 +1167,17 @@ fn parse_manifest(bytes: &[u8]) -> anyhow::Result<Manifest> {
         "Duplicate flake output"
     );
     Ok(manifest)
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
 }
 
 /// Each output of `manifest` by its key, with its derivation (or fingerprint) as its identity.
@@ -1145,6 +1259,7 @@ mod tests {
     fn manifest(packages: &[(&str, &str, &str)]) -> Manifest {
         Manifest {
             description: None,
+            eval_status: EvalStatus::Complete,
             outputs: packages
                 .iter()
                 .map(|(system, name, derivation)| FlakeOutput {
@@ -1153,6 +1268,7 @@ mod tests {
                     name: (*name).into(),
                     derivation: Some((*derivation).into()),
                     fingerprint: None,
+                    error: None,
                 })
                 .collect(),
         }
@@ -1210,6 +1326,29 @@ mod tests {
             manifest.outputs[0].fingerprint.as_deref(),
             Some("/nix/store/00000000000000000000000000000000-demo/bin/demo")
         );
+        assert_eq!(manifest.eval_status, EvalStatus::Complete);
+    }
+
+    #[test]
+    fn parses_partial_failure_manifest_and_skips_errored_packages_from_builds() {
+        let data = br#"{"description":"partial","eval_status":"partial","outputs":[
+            {"kind":"packages","system":"x86_64-linux","name":"good",
+             "derivation":"/nix/store/00000000000000000000000000000000-good.drv","fingerprint":null,"error":null},
+            {"kind":"packages","system":"x86_64-linux","name":"broken",
+             "derivation":null,"fingerprint":null,"error":"attribute missing foo"},
+            {"kind":"checks","system":"aarch64-darwin","name":"*",
+             "derivation":null,"fingerprint":null,"error":"darwin unavailable"}
+        ]}"#;
+        let parsed = parse_manifest(data).unwrap();
+        assert_eq!(parsed.eval_status, EvalStatus::Partial);
+        assert_eq!(parsed.outputs.len(), 3);
+        assert_eq!(
+            packages_to_build(&parsed, None),
+            ["/nix/store/00000000000000000000000000000000-good.drv"]
+        );
+        let broken = parsed.outputs.iter().find(|o| o.name == "broken").unwrap();
+        assert_eq!(broken.error.as_deref(), Some("attribute missing foo"));
+        assert!(broken.derivation.is_none());
     }
 
     /// The tables other rows of `sandbox_jobs` refer to.
