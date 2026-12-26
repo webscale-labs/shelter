@@ -3,6 +3,7 @@
 import * as React from "react";
 import { type ProposalNixImpact as NixImpactData, proposalNixImpact } from "$/ci_automation";
 import { ClosureDiffView } from "@/components/ci/closure-diff";
+import { DrvDiffView } from "@/components/ci/drv-diff";
 import { LockDiffCards } from "@/components/ci/lock-diff";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
@@ -82,6 +83,11 @@ export function ProposalNixImpact({ path, commit }: { path: string; commit: stri
                 {change.closureDiff && (
                   <div className="ps-2 font-sans">
                     <ClosureDiffView diff={change.closureDiff} />
+                  </div>
+                )}
+                {change.drvDiff && (
+                  <div className="ps-2 font-sans">
+                    <DrvDiffView diff={change.drvDiff} />
                   </div>
                 )}
               </li>

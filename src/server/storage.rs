@@ -1323,6 +1323,155 @@ impl Storage {
             .collect())
     }
 
+    /// Computes which `path_hash` entries in `shelter_nars` are unreachable from `keep_commits`'s
+    /// builds (walking `.narinfo` `References:` edges via BFS).
+    async fn unreachable_nar_hashes(
+        &self,
+        project: ProjectId,
+        keep_commits: &std::collections::HashSet<String>,
+    ) -> ApiResult<(Vec<(String, String)>, usize)> {
+        let all_nars: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT path_hash, narinfo, nar_id FROM shelter_nars WHERE project_id = ?",
+        )
+        .bind(project.as_bytes())
+        .fetch_all(&self.pool)
+        .await?;
+        if all_nars.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let builds: Vec<(String, String)> =
+            sqlx::query_as("SELECT commit_id, store_path FROM shelter_builds WHERE project_id = ?")
+                .bind(project.as_bytes())
+                .fetch_all(&self.pool)
+                .await?;
+
+        let mut refs_by_hash: std::collections::HashMap<&str, Vec<String>> =
+            std::collections::HashMap::with_capacity(all_nars.len());
+        for (hash, narinfo, _) in &all_nars {
+            let refs = crate::server::nix_diff::parse_narinfo_references(narinfo)
+                .into_iter()
+                .filter_map(|p| {
+                    p.strip_prefix("/nix/store/")
+                        .and_then(|rest| rest.get(..32))
+                        .map(str::to_owned)
+                })
+                .collect();
+            refs_by_hash.insert(hash.as_str(), refs);
+        }
+
+        let mut reachable: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        for (commit_id, store_path) in builds {
+            if !keep_commits.contains(&commit_id) {
+                continue;
+            }
+            if let Some(hash) = store_path
+                .strip_prefix("/nix/store/")
+                .and_then(|rest| rest.get(..32))
+                && reachable.insert(hash.to_owned())
+            {
+                queue.push_back(hash.to_owned());
+            }
+        }
+        while let Some(curr) = queue.pop_front() {
+            if let Some(refs) = refs_by_hash.get(curr.as_str()) {
+                for next in refs {
+                    if refs_by_hash.contains_key(next.as_str()) && reachable.insert(next.clone()) {
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+
+        let unreachable: Vec<(String, String)> = all_nars
+            .iter()
+            .filter(|(hash, _, _)| !reachable.contains(hash))
+            .map(|(hash, _, nar_id)| (hash.clone(), nar_id.clone()))
+            .collect();
+        let protected = all_nars.len().saturating_sub(unreachable.len());
+        Ok((unreachable, protected))
+    }
+
+    /// Previews binary-cache garbage collection for `project`, protecting every NAR reachable from
+    /// builds of `keep_commits`. Returns `(reclaimable_nars, protected_nars)`.
+    pub async fn preview_binary_cache_gc(
+        &self,
+        project: ProjectId,
+        keep_commits: &std::collections::HashSet<String>,
+    ) -> ApiResult<(i64, i64)> {
+        let (unreachable, protected) = self.unreachable_nar_hashes(project, keep_commits).await?;
+        Ok((
+            i64::try_from(unreachable.len()).unwrap_or(i64::MAX),
+            i64::try_from(protected).unwrap_or(i64::MAX),
+        ))
+    }
+
+    /// Deletes unreachable `shelter_nars` entries (and their unreferenced NAR asset blobs) while
+    /// preserving all closures reachable from `keep_commits`. Returns `(removed_nars, kept_nars)`.
+    pub async fn gc_binary_cache(
+        &self,
+        project: ProjectId,
+        keep_commits: &std::collections::HashSet<String>,
+    ) -> ApiResult<(i64, i64)> {
+        let (unreachable, protected) = self.unreachable_nar_hashes(project, keep_commits).await?;
+        if unreachable.is_empty() {
+            return Ok((0, i64::try_from(protected).unwrap_or(i64::MAX)));
+        }
+        let mut tx = self.queue.begin().await?;
+        for (path_hash, _) in &unreachable {
+            sqlx::query("DELETE FROM shelter_nars WHERE project_id = ? AND path_hash = ?")
+                .bind(project.as_bytes())
+                .bind(path_hash)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        // Unreference underlying NAR assets that no remaining shelter_nars row references so the
+        // asset collector reclaims their bytes after the grace horizon.
+        let remaining_assets: std::collections::HashSet<String> =
+            sqlx::query_scalar("SELECT DISTINCT nar_id FROM shelter_nars WHERE project_id = ?")
+                .bind(project.as_bytes())
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .collect();
+        let ns = project.namespace();
+        let mut released_assets: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for (_, nar_id) in &unreachable {
+            if remaining_assets.contains(nar_id) || !released_assets.insert(nar_id.clone()) {
+                continue;
+            }
+            if let Ok(asset_id) = nar_id.parse::<AssetId>() {
+                self.assets
+                    .unreference(&mut tx, &ns, &asset_id, NARS)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok((
+            i64::try_from(unreachable.len()).unwrap_or(i64::MAX),
+            i64::try_from(protected).unwrap_or(i64::MAX),
+        ))
+    }
+
+    /// Reads the latest `limit` distinct build commit IDs of `project`, newest first.
+    pub async fn recent_build_commits(
+        &self,
+        project: ProjectId,
+        limit: i64,
+    ) -> ApiResult<Vec<String>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT commit_id FROM shelter_builds WHERE project_id = ? \
+             GROUP BY commit_id ORDER BY MAX(created_at) DESC LIMIT ?",
+        )
+        .bind(project.as_bytes())
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     /// Reads binary-cache summary counts and the most recently published trunk package builds.
     pub async fn read_cache_summary(
         &self,

@@ -5,6 +5,7 @@ import { type FlakeEvaluation, type FlakeOutput, evaluateFlake, flakeEvaluation 
 import { BuildLog } from "@/components/ci/build-log";
 import { ClosureDiffView } from "@/components/ci/closure-diff";
 import { ClosureExplorer } from "@/components/ci/closure-explorer";
+import { DrvDiffView } from "@/components/ci/drv-diff";
 import { useOrigin } from "@/components/shell/clone";
 import { errorMessage } from "@/components/problem";
 import { Badge, BadgeDot } from "@/components/ui/badge";
@@ -563,6 +564,11 @@ export function FlakeOutputs({
                     {change.closureDiff && (
                       <div className="ps-2 font-sans">
                         <ClosureDiffView diff={change.closureDiff} />
+                      </div>
+                    )}
+                    {change.drvDiff && (
+                      <div className="ps-2 font-sans">
+                        <DrvDiffView diff={change.drvDiff} />
                       </div>
                     )}
                   </li>

@@ -25,6 +25,7 @@ use crate::server::nix_cache::{self, Bundle};
 use crate::server::nix_diff::{
     ClosureDiff, ClosureSnapshot, ClosureSnapshotView, OutputClosureDiff,
 };
+use crate::server::nix_drv_diff::{DrvDiff, DrvSnapshot};
 use crate::server::nix_store;
 use crate::server::project::Project;
 use crate::server::query::statement;
@@ -191,6 +192,7 @@ pub struct FlakeChange {
     pub name: String,
     pub change: Change,
     pub closure_diff: Option<ClosureDiff>,
+    pub drv_diff: Option<DrvDiff>,
 }
 
 /// Whether CI builds the output `kind` of `system`.
@@ -203,10 +205,12 @@ struct Manifest {
     description: Option<String>,
     eval_status: EvalStatus,
     outputs: Vec<FlakeOutput>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    drvs: BTreeMap<String, DrvSnapshot>,
 }
 
 /// Deserialization wire struct that stays backward-compatible with manifests written before
-/// `eval_status` and per-output `error` fields existed.
+/// `eval_status`, per-output `error`, and `drvs` snapshot fields existed.
 #[derive(Default, serde::Deserialize)]
 struct RawManifest {
     #[serde(default)]
@@ -215,6 +219,8 @@ struct RawManifest {
     eval_status: EvalStatus,
     #[serde(default)]
     outputs: Vec<RawFlakeOutput>,
+    #[serde(default)]
+    drvs: BTreeMap<String, DrvSnapshot>,
 }
 
 #[derive(serde::Deserialize)]
@@ -258,6 +264,7 @@ impl From<RawManifest> for Manifest {
             description: raw.description,
             eval_status,
             outputs,
+            drvs: raw.drvs,
         }
     }
 }
@@ -375,6 +382,8 @@ impl Revision {
             system: Option<String>,
             name: String,
             change: Change,
+            #[serde(default)]
+            drv_diff: Option<DrvDiff>,
         }
         let mut changes: Option<Vec<FlakeChange>> = row
             .changes
@@ -391,6 +400,7 @@ impl Revision {
                         name: item.name,
                         change: item.change,
                         closure_diff: None,
+                        drv_diff: item.drv_diff,
                     })
                     .collect()
             });
@@ -842,6 +852,99 @@ pub async fn flake_history(
         }
     }
     Ok(entries)
+}
+
+#[treat::schema]
+pub struct BinaryCacheGcStatus {
+    pub reclaimable_nars: i64,
+    pub protected_nars: i64,
+    pub protected_commits: i64,
+    pub can_maintain: bool,
+}
+
+#[treat::schema]
+pub struct BinaryCacheGcResult {
+    pub removed_nars: i64,
+    pub kept_nars: i64,
+}
+
+async fn protected_cache_commits(
+    state: &AppState,
+    project: &Project,
+    keep_trunk_builds: i64,
+) -> ApiResult<HashSet<String>> {
+    let mut keep = HashSet::new();
+    let project_type_id = crate::server::proposals::rows::project_id(project).to_string();
+    let release_rows = state
+        .db
+        .query_all_raw(statement(
+            "SELECT commit_id FROM releases WHERE project_id = ? AND commit_id IS NOT NULL",
+            [project_type_id.as_str().into()],
+        ))
+        .await?;
+    for row in release_rows {
+        if let Ok(commit) = row.try_get_by_index::<String>(0) {
+            keep.insert(commit);
+        }
+    }
+    let recent = project
+        .storage
+        .recent_build_commits(project.id, keep_trunk_builds.clamp(1, 100))
+        .await?;
+    keep.extend(recent);
+    Ok(keep)
+}
+
+/// Previews binary-cache garbage collection (NARs unreachable from published releases + latest N
+/// trunk builds).
+#[treat::rpc(browser)]
+pub async fn binary_cache_gc_preview(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    keep_trunk_builds: Option<i64>,
+) -> ApiResult<BinaryCacheGcStatus> {
+    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
+    let project = state.registry.get(&project_path).await?;
+    let project_type_id = crate::server::proposals::rows::project_id(&project);
+    let can_maintain =
+        crate::server::projects::can_maintain(&state.db, &project_type_id, viewer.user()).await?;
+    let keep = protected_cache_commits(state, &project, keep_trunk_builds.unwrap_or(10)).await?;
+    let (reclaimable_nars, protected_nars) = project
+        .storage
+        .preview_binary_cache_gc(project.id, &keep)
+        .await?;
+    Ok(BinaryCacheGcStatus {
+        reclaimable_nars,
+        protected_nars,
+        protected_commits: i64::try_from(keep.len()).unwrap_or(i64::MAX),
+        can_maintain,
+    })
+}
+
+/// Runs binary-cache garbage collection for a project (maintainers only), preserving every NAR
+/// reachable from published releases and the latest `keep_trunk_builds` trunk commits.
+#[treat::rpc(browser)]
+pub async fn run_binary_cache_gc(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+    keep_trunk_builds: Option<i64>,
+) -> ApiResult<BinaryCacheGcResult> {
+    let project_path = access::project_path(state, &viewer.user().id, &path).await?;
+    let project = state.registry.get(&project_path).await?;
+    let project_type_id = crate::server::proposals::rows::project_id(&project);
+    if !crate::server::projects::can_maintain(&state.db, &project_type_id, viewer.user()).await? {
+        return Err(ApiError::forbidden(
+            "Only project maintainers can run binary cache garbage collection.",
+        ));
+    }
+    let keep = protected_cache_commits(state, &project, keep_trunk_builds.unwrap_or(10)).await?;
+    let (removed_nars, kept_nars) = project.storage.gc_binary_cache(project.id, &keep).await?;
+    Ok(BinaryCacheGcResult {
+        removed_nars,
+        kept_nars,
+    })
 }
 
 /// The exact revision's recorded evaluation, if there is one.
@@ -1510,6 +1613,10 @@ fn parse_manifest(bytes: &[u8]) -> anyhow::Result<Manifest> {
             .any(|pair| output_key(&pair[0]) == output_key(&pair[1])),
         "Duplicate flake output"
     );
+    manifest.drvs.retain(|path, _| nix_store::is_drv_path(path));
+    if manifest.drvs.len() > 64 {
+        manifest.drvs = manifest.drvs.into_iter().take(64).collect();
+    }
     Ok(manifest)
 }
 
@@ -1541,18 +1648,31 @@ fn identities(manifest: &Manifest) -> BTreeMap<(&str, Option<&str>, &str), Optio
 fn compare(old: &Manifest, new: &Manifest) -> Vec<FlakeChange> {
     let before = identities(old);
     let after = identities(new);
-    let entry = |(kind, system, name): (&str, Option<&str>, &str), change| FlakeChange {
+    let entry = |(kind, system, name): (&str, Option<&str>, &str),
+                 change,
+                 drv_diff: Option<DrvDiff>| FlakeChange {
         kind: kind.to_owned(),
         system: system.map(str::to_owned),
         name: name.to_owned(),
         change,
         closure_diff: None,
+        drv_diff,
     };
     let mut result = Vec::new();
     for (&key, drv) in &after {
         match before.get(&key) {
-            None => result.push(entry(key, Change::Added)),
-            Some(previous) if previous != drv => result.push(entry(key, Change::Modified)),
+            None => result.push(entry(key, Change::Added, None)),
+            Some(previous) if previous != drv => {
+                let drv_diff = match (*previous, *drv) {
+                    (Some(old_drv), Some(new_drv)) => old
+                        .drvs
+                        .get(old_drv)
+                        .zip(new.drvs.get(new_drv))
+                        .map(|(a, b)| DrvDiff::between(a, b)),
+                    _ => None,
+                };
+                result.push(entry(key, Change::Modified, drv_diff));
+            }
             Some(_) => (),
         }
     }
@@ -1560,7 +1680,7 @@ fn compare(old: &Manifest, new: &Manifest) -> Vec<FlakeChange> {
         before
             .keys()
             .filter(|key| !after.contains_key(*key))
-            .map(|&key| entry(key, Change::Removed)),
+            .map(|&key| entry(key, Change::Removed, None)),
     );
     result
         .sort_unstable_by(|a, b| (&a.kind, &a.system, &a.name).cmp(&(&b.kind, &b.system, &b.name)));
@@ -1604,6 +1724,7 @@ mod tests {
         Manifest {
             description: None,
             eval_status: EvalStatus::Complete,
+            drvs: BTreeMap::new(),
             outputs: packages
                 .iter()
                 .map(|(system, name, derivation)| FlakeOutput {
@@ -1903,5 +2024,187 @@ mod tests {
             let bytes = serde_json::to_vec(&manifest(&[(BUILD_SYSTEM, "invalid", path)])).unwrap();
             assert!(parse_manifest(&bytes).is_err(), "accepted {path}");
         }
+    }
+
+    #[test]
+    fn compare_populates_drv_diff_from_manifest_snapshots() {
+        let old_drv = "/nix/store/11111111111111111111111111111111-app-1.0.drv";
+        let new_drv = "/nix/store/22222222222222222222222222222222-app-1.1.drv";
+        let old_json = serde_json::json!({
+            "description": null,
+            "outputs": [{"kind":"packages","system":"x86_64-linux","name":"app","derivation":old_drv,"fingerprint":null}],
+            "drvs": {
+                old_drv: {
+                    "drv_path": old_drv,
+                    "name": "app-1.0",
+                    "system": "x86_64-linux",
+                    "builder": "/bin/sh",
+                    "args": ["-e", "build.sh"],
+                    "env": {"version": "1.0"},
+                    "input_drvs": {},
+                    "input_srcs": []
+                }
+            }
+        });
+        let new_json = serde_json::json!({
+            "description": null,
+            "outputs": [{"kind":"packages","system":"x86_64-linux","name":"app","derivation":new_drv,"fingerprint":null}],
+            "drvs": {
+                new_drv: {
+                    "drv_path": new_drv,
+                    "name": "app-1.1",
+                    "system": "x86_64-linux",
+                    "builder": "/bin/sh",
+                    "args": ["-e", "build.sh"],
+                    "env": {"version": "1.1"},
+                    "input_drvs": {},
+                    "input_srcs": []
+                }
+            }
+        });
+        let old = parse_manifest(&serde_json::to_vec(&old_json).unwrap()).unwrap();
+        let new = parse_manifest(&serde_json::to_vec(&new_json).unwrap()).unwrap();
+        let changes = compare(&old, &new);
+        assert_eq!(changes.len(), 1);
+        let diff = changes[0].drv_diff.as_ref().expect("expected drv_diff");
+        assert_eq!(diff.env_changes.len(), 1);
+        assert_eq!(diff.env_changes[0].key, "version");
+        assert_eq!(diff.env_changes[0].old_value.as_deref(), Some("1.0"));
+        assert_eq!(diff.env_changes[0].new_value.as_deref(), Some("1.1"));
+    }
+
+    #[tokio::test]
+    async fn binary_cache_gc_protects_reachable_closures_and_reclaims_unreferenced_nars() {
+        let f = ProjectFixture::new("alice/cache-gc").await;
+        let project = f.project().await;
+        let app_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let dep_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let orphan_hash = "cccccccccccccccccccccccccccccccc";
+        let app_path = format!("/nix/store/{app_hash}-app-1.0");
+        let dep_path = format!("/nix/store/{dep_hash}-dep-1.0");
+        let orphan_path = format!("/nix/store/{orphan_hash}-orphan-0.1");
+
+        let app_narinfo =
+            format!("StorePath: {app_path}\nURL: nar/app.nar\nReferences: {dep_hash}-dep-1.0\n");
+        let dep_narinfo = format!("StorePath: {dep_path}\nURL: nar/dep.nar\nReferences:\n");
+        let orphan_narinfo =
+            format!("StorePath: {orphan_path}\nURL: nar/orphan.nar\nReferences:\n");
+
+        project
+            .storage
+            .put_nar(
+                project.id,
+                app_hash,
+                "nar-app",
+                &app_narinfo,
+                b"app-bytes",
+                1,
+            )
+            .await
+            .unwrap();
+        project
+            .storage
+            .put_nar(
+                project.id,
+                dep_hash,
+                "nar-dep",
+                &dep_narinfo,
+                b"dep-bytes",
+                1,
+            )
+            .await
+            .unwrap();
+        project
+            .storage
+            .put_nar(
+                project.id,
+                orphan_hash,
+                "nar-orphan",
+                &orphan_narinfo,
+                b"orphan-bytes",
+                1,
+            )
+            .await
+            .unwrap();
+
+        project
+            .storage
+            .record_builds(
+                project.id,
+                "commit-keep",
+                &[crate::server::storage::BuildArtifact {
+                    kind: PACKAGES.into(),
+                    attr: "app".into(),
+                    system: BUILD_SYSTEM.into(),
+                    store_path: app_path.clone(),
+                    nar_hash: "nar-app".into(),
+                    nar_sha256: "00".into(),
+                    nar_size: 9,
+                }],
+                10,
+            )
+            .await
+            .unwrap();
+        project
+            .storage
+            .record_builds(
+                project.id,
+                "commit-old",
+                &[crate::server::storage::BuildArtifact {
+                    kind: PACKAGES.into(),
+                    attr: "orphan".into(),
+                    system: BUILD_SYSTEM.into(),
+                    store_path: orphan_path,
+                    nar_hash: "nar-orphan".into(),
+                    nar_sha256: "11".into(),
+                    nar_size: 12,
+                }],
+                5,
+            )
+            .await
+            .unwrap();
+
+        let keep: HashSet<String> = ["commit-keep".to_owned()].into_iter().collect();
+        assert_eq!(
+            project
+                .storage
+                .preview_binary_cache_gc(project.id, &keep)
+                .await
+                .unwrap(),
+            (1, 2),
+            "app + transitive dep should be protected, orphan reclaimable"
+        );
+        assert_eq!(
+            project
+                .storage
+                .gc_binary_cache(project.id, &keep)
+                .await
+                .unwrap(),
+            (1, 2)
+        );
+        assert!(
+            project
+                .storage
+                .read_narinfo(project.id, app_hash)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            project
+                .storage
+                .read_narinfo(project.id, dep_hash)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            project
+                .storage
+                .read_narinfo(project.id, orphan_hash)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

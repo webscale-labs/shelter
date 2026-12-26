@@ -1,9 +1,16 @@
 "use client";
 
 import * as React from "react";
+import {
+  type BinaryCacheGcStatus,
+  binaryCacheGcPreview,
+  runBinaryCacheGc,
+} from "$/ci_automation";
 import type { BinaryCacheSummary } from "$/reads";
 import { useOrigin } from "@/components/shell/clone";
+import { errorMessage } from "@/components/problem";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Snippet } from "@/components/ui/snippet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -251,9 +258,113 @@ export function FlakeBinaryCache({
           </ul>
         </details>
       )}
+      {summary.narCount > 0 && <BinaryCacheRetention path={path} />}
       <p className="text-caption text-muted-foreground">
         Built by CI in sandboxed microVMs from trunk; proposal builds are never pushed here.
       </p>
     </Card>
+  );
+}
+
+function BinaryCacheRetention({ path }: { path: string }) {
+  const [open, setOpen] = React.useState(false);
+  const [keepBuilds, setKeepBuilds] = React.useState(10);
+  const [status, setStatus] = React.useState<BinaryCacheGcStatus | null>(null);
+  const [message, setMessage] = React.useState<string | null>(null);
+  const [busy, setBusy] = React.useState(false);
+
+  const loadPreview = React.useCallback(
+    (keep: number, preserveMessage = false) => {
+      setBusy(true);
+      if (!preserveMessage) setMessage(null);
+      binaryCacheGcPreview(path, keep).then(
+        (res) => {
+          setStatus(res);
+          setBusy(false);
+        },
+        (err: unknown) => {
+          setMessage(errorMessage(err));
+          setBusy(false);
+        },
+      );
+    },
+    [path],
+  );
+
+  const runGc = () => {
+    setBusy(true);
+    setMessage(null);
+    runBinaryCacheGc(path, keepBuilds).then(
+      (res) => {
+        setMessage(
+          `Reclaimed ${res.removedNars} ${plural(res.removedNars, "NAR")}; ${res.keptNars} protected.`,
+        );
+        loadPreview(keepBuilds, true);
+      },
+      (err: unknown) => {
+        setMessage(errorMessage(err));
+        setBusy(false);
+      },
+    );
+  };
+
+  return (
+    <details
+      className="text-caption"
+      open={open}
+      onToggle={(event) => {
+        const next = (event.currentTarget as HTMLDetailsElement).open;
+        setOpen(next);
+        if (next && status === null) loadPreview(keepBuilds);
+      }}
+    >
+      <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+        Cache retention & garbage collection
+      </summary>
+      <div className="mt-2 flex flex-col gap-2 rounded-md border bg-card-muted p-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="flex items-center gap-1.5 text-muted-foreground">
+            <span>Keep releases + last</span>
+            <select
+              value={keepBuilds}
+              onChange={(event) => {
+                const next = Number(event.target.value);
+                setKeepBuilds(next);
+                loadPreview(next);
+              }}
+              className="h-6 rounded border border-input bg-background px-1.5 font-mono text-caption text-foreground"
+            >
+              {[3, 5, 10, 20, 50].map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+            <span>trunk builds</span>
+          </label>
+        </div>
+        {status && (
+          <p className="text-muted-foreground">
+            <span className="font-mono font-semibold text-foreground">{status.reclaimableNars}</span>{" "}
+            reclaimable ·{" "}
+            <span className="font-mono font-semibold text-foreground">{status.protectedNars}</span>{" "}
+            protected across {status.protectedCommits} {plural(status.protectedCommits, "commit")}.
+          </p>
+        )}
+        {status?.canMaintain && status.reclaimableNars > 0 && (
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            disabled={busy}
+            onClick={runGc}
+            className="self-start"
+          >
+            {busy ? "Reclaiming…" : `Reclaim ${status.reclaimableNars} ${plural(status.reclaimableNars, "NAR")}`}
+          </Button>
+        )}
+        {message && <p className="text-foreground">{message}</p>}
+      </div>
+    </details>
   );
 }
